@@ -603,9 +603,13 @@ class _Holding:
         while True:
             lock = self._get()
             await lock.acquire()
-            if self._get() is lock:  # (held by this task now, so not abandoned: the current lock, or replaced)
-                self._held = lock
-                return
+            # Under the lock replacements are made under: a thread that found this lock abandoned and is installing
+            # a new one has the install done before this check reads the server's lock (taken by this task now, the
+            # lock is no longer abandoned, and a check made meanwhile would find it the current one).
+            with _LOCKS_LOCK:
+                if self._get() is lock:
+                    self._held = lock
+                    return
             lock.release()
 
     async def __aexit__(self, *exc_info: object) -> None:
@@ -2262,6 +2266,12 @@ class MCPServer(ToolSet):
                     self._read_owner_error(task)
                 self._drop_caches()
             return  # a running loop's (ended, or opened since close() began): that loop's to forget
+        if self.service is not None:
+            # A service="api" server opens no session of its own (each run's connection is a server of its own, with
+            # its own locks, closed above): nothing here waits for anything, so no lock is taken, and a close() of
+            # one loop clearing the caches never refuses another loop's, which closes its own runs' connections.
+            self._drop_caches()
+            return
         # Nothing open nor opening is closed here too, which clears the caches.
         await self._close_session_here()
 

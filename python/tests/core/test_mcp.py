@@ -1209,17 +1209,23 @@ class TestPlatformConnectionLifetime:
 
     @pytest.mark.asyncio
     async def test_close_holds_what_it_took_so_a_new_connection_is_never_counted_as_one_of_them(self):
-        """close() let go of a connection, which closed, and still waits (here for the server's own lock): it holds
-        that connection, so a new one a run opens meanwhile cannot take its id (a freed one's id is the next one's
-        as a rule) and be counted as a connection close() set out to close and left open."""
+        """close() let go of a connection, which closed, and still waits (here for another connection's close): it
+        holds that connection, so a new one a run opens meanwhile cannot take its id (a freed one's id is the next
+        one's as a rule) and be counted as a connection close() set out to close and left open."""
         import gc
         import weakref
 
         from timbal.core.mcp import _RunConnection
 
+        first_closed, free = asyncio.Event(), asyncio.Event()
+
         class Server:
             async def close(self):
-                pass
+                first_closed.set()
+
+        class Slow:
+            async def close(self):
+                await free.wait()
 
         class Connection(_RunConnection):
             __slots__ = ("__weakref__",)  # for the test's weak reference only
@@ -1227,20 +1233,14 @@ class TestPlatformConnectionLifetime:
         service = MCPServer(transport="http", service="api")
         loop = asyncio.get_running_loop()
         service._run_connections["run"] = Connection(Server(), "fingerprint", loop)
+        service._run_connections["slow"] = Connection(Slow(), "fingerprint", loop)
         taken = weakref.ref(service._run_connections["run"])
         ident = id(taken())
-        holding, free = asyncio.Event(), asyncio.Event()
-
-        async def hold():
-            async with service._get_lock():
-                holding.set()
-                await free.wait()
-
-        holder = asyncio.ensure_future(hold())
-        await asyncio.wait_for(holding.wait(), 10)
-        closing = asyncio.ensure_future(service.close())  # its own session's close waits for the lock
+        closing = asyncio.ensure_future(service.close())  # waits for the slow connection's close
         try:
-            await until(lambda: "run" not in service._run_connections and not service._close_tasks)  # closed
+            await asyncio.wait_for(first_closed.wait(), 10)
+            # Closed, and its close's done callback run (it holds the entry until then): only the slow close is left.
+            await until(lambda: "run" not in service._run_connections and len(service._close_tasks) == 1)
             gc.collect()
             assert taken() is not None  # held by close() until it returns
             others = []  # a run's first call meanwhile: at the taken one's address, if that one were freed
@@ -1252,7 +1252,6 @@ class TestPlatformConnectionLifetime:
         finally:
             free.set()
         await asyncio.wait_for(closing, 10)  # nothing it set out to close is left open
-        await asyncio.wait_for(holder, 10)
 
     @pytest.mark.parametrize("reader", ["_wait_loop_closes", "_forget_close"])
     @pytest.mark.asyncio
@@ -1830,6 +1829,108 @@ class TestCloseOnAnotherLoop:
             thread.join(10)
         assert len(made) == 1
         assert got["first"] is got["second"] is getattr(server, attr)
+
+    def test_a_waiter_woken_while_the_lock_is_being_replaced_takes_the_new_one(self, monkeypatch):
+        """A task waits for the session lock a handshake on another loop holds, and that loop closes. A thread finds
+        the lock abandoned and is about to install a new one when the dead handshake lets go of the old lock (the
+        garbage collector closing its coroutine). The waiter takes the old lock, which its own live loop then holds,
+        and must not count it as the server's lock while the new one is being installed: the replacer would then
+        hold the new one beside it (two handshakes, one session left open after close()). Its check waits for the
+        install, and it takes the new lock."""
+        import threading
+
+        from timbal.core import mcp as mcp_module
+
+        server = MCPServer(transport="stdio", command="unused")
+        gone, old = asyncio.new_event_loop(), mcp_module._LoopLock()
+        asyncio.run(old._lock.acquire())  # held by the handshake of a loop that is about to close
+        old.loop = gone
+        server._lock = old
+        replacing, checking = threading.Event(), threading.Event()
+        make = mcp_module._LoopLock
+
+        def making():
+            replacing.set()  # the replacer: it found the lock abandoned and has not installed a new one yet
+            assert checking.wait(10)
+            return make()
+
+        class Watched:
+            """The lock replacements are made under: the waiter's arrival there means its check waits for them."""
+
+            def __init__(self):
+                self.lock = threading.RLock()
+
+            def __enter__(self):
+                if threading.current_thread().name != "replacer":
+                    checking.set()
+                return self.lock.__enter__()
+
+            def __exit__(self, *exc_info):
+                return self.lock.__exit__(*exc_info)
+
+        monkeypatch.setattr(mcp_module, "_LOCKS_LOCK", Watched())
+        got = {}
+
+        async def main():
+            holding = mcp_module._Holding(server._get_lock)
+            waiter = asyncio.ensure_future(holding.__aenter__())
+            await until(lambda: old._lock._waiters)  # (asyncio's own record) waiting for the old lock
+            gone.close()  # the handshake's loop closes with it: the old lock is abandoned
+            monkeypatch.setattr(mcp_module, "_LoopLock", making)
+            replacer = threading.Thread(
+                target=lambda: got.update(lock=server._get_lock()), name="replacer", daemon=True
+            )
+            replacer.start()
+            await asyncio.get_running_loop().run_in_executor(None, replacing.wait, 10)
+            old.release()  # what the dead handshake's exit does once its coroutine is closed
+            await asyncio.wait_for(waiter, 10)
+            checking.set()  # (a check that does not wait: the waiter is through, and the replacer goes on)
+            await asyncio.get_running_loop().run_in_executor(None, replacer.join, 10)
+            assert got["lock"] is server._lock
+            assert holding._held is server._lock  # the server's lock, not the one it replaced
+            await holding.__aexit__(None, None, None)
+
+        asyncio.run(main())
+
+    def test_a_service_servers_close_on_one_loop_does_not_refuse_anothers(self, monkeypatch):
+        """A service="api" server shared by two loops opens no session of its own: each run's connection is a server
+        of its own, with its own locks. While loop A's close() clears the shared caches, close() on loop B closes B's
+        idle connection, as on main, instead of being refused for a lock A held and leaving it pooled and open."""
+        import threading
+
+        from timbal.core.mcp import _RunConnection
+
+        closed = []
+
+        class Server:
+            async def close(self):
+                closed.append(self)
+
+        service = MCPServer(transport="http", service="api")
+        clearing, go_on = threading.Event(), threading.Event()
+        drop = MCPServer._drop_caches
+
+        def drop_caches(self):
+            if threading.current_thread().name == "a":
+                clearing.set()
+                assert go_on.wait(10)
+            drop(self)
+
+        monkeypatch.setattr(MCPServer, "_drop_caches", drop_caches)
+        a = threading.Thread(target=lambda: asyncio.run(asyncio.wait_for(service.close(), 10)), name="a", daemon=True)
+        a.start()
+        try:
+            assert clearing.wait(10)  # loop A's close() is clearing the caches
+
+            async def b():
+                service._run_connections["run"] = _RunConnection(Server(), "fingerprint", asyncio.get_running_loop())
+                await asyncio.wait_for(service.close(), 10)
+
+            asyncio.run(b())
+            assert "run" not in service._run_connections and len(closed) == 1
+        finally:
+            go_on.set()
+            a.join(10)
 
     def test_a_task_waiting_for_a_replaced_lock_takes_the_new_one(self, monkeypatch):
         """A task of this loop waits for the session lock that a handshake on another loop holds, and that loop
