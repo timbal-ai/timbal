@@ -547,6 +547,40 @@ def _outcome(span: Any) -> str:
     return _brief(span.error.get("message") if isinstance(span.error, dict) else span.output)
 
 
+# What tells a session's prompt in a stored run's memory: the ids of what the prompt was built from (its events, its
+# finished tasks, its wake: `format_user_message`, `format_session_notice`, `_turn_inputs`). No other message has them.
+_PROMPT_IDS = ("event_ids", "task_ids", "wake_id")
+
+
+def _own_memory(root: Any) -> list[Any]:
+    """The dead turn's own part of a stored run's memory, which holds the whole conversation: its prompt and what
+    came after it. Earlier turns are before it, and so is what the turn's start put ahead of its prompt (notices,
+    results it made up for an earlier turn's cut calls), none of it a call the turn made. A resume's prompt is the one
+    of the turn it resumes (re-sent, memory resolution drops it): what that turn did before its pause is the same turn.
+
+    Empty when the prompt is not found (a compaction inside the turn took it, a prompt with no text, one with no ids:
+    a trace of an earlier version): the turn's calls are then read from its own spans and the session's record alone
+    (:func:`_tool_calls`), which hold nothing of another run."""
+    memory = root.memory if isinstance(root.memory, list) else []
+    prompt = root.input.get("prompt") if isinstance(root.input, dict) else None
+    metadata = prompt.get("metadata") if isinstance(prompt, dict) else None
+    if not isinstance(metadata, dict):
+        return []
+    ids = {key: metadata[key] for key in _PROMPT_IDS if metadata.get(key)}
+    if not ids:
+        return []
+    for index in range(len(memory) - 1, -1, -1):
+        message = memory[index]
+        found = message.get("metadata") if isinstance(message, dict) else None
+        if (
+            isinstance(found, dict)
+            and message.get("role") == "user"
+            and all(found.get(key) == value for key, value in ids.items())
+        ):
+            return memory[index:]
+    return []
+
+
 @dataclass(frozen=True)
 class _Completed:
     """A dead turn's call that finished, for its recovery notice (:func:`_tool_calls`): its result as the stored
@@ -562,6 +596,12 @@ def _tool_calls(
     context: RunContext, dispatched: list[dict[str, Any]] | tuple = ()
 ) -> tuple[list[_Completed], list[str]]:
     """A dead turn's tool calls: completed (an outcome stored) and unconfirmed (asked for or started, no outcome).
+    Its own only: the run's spans are its own, and of its memory, which holds the whole conversation, only the turn's
+    part is read (:func:`_own_memory`). Read whole, an earlier turn's call was listed as one the dead turn completed,
+    and an earlier turn's result taken for a cut call whose id it shared (a model whose call ids repeat across turns).
+    Within the turn a call is its id, as in the session's record of it (:meth:`ChatSession._note_dispatch`): a model
+    that uses an id again inside one turn has its later call of that id listed with the earlier one's outcome, or not
+    at all (a known gap, pinned by a strict xfail in test_chat_session_durable.py).
 
     The model's requests come from its stored calls' outputs as well as the agent's memory: a save can land
     between a model call ending and its tool spans (or the memory) being stored. ``dispatched``: the calls the
@@ -575,7 +615,7 @@ def _tool_calls(
     root = context.root_span()
     llm_path = f"{root.path}.llm"
     children = [span for span in context._trace.as_records() if span.parent_call_id == root.call_id]
-    memory = root.memory if isinstance(root.memory, list) else []
+    memory = _own_memory(root)
     requests: dict[str, tuple[str, Any]] = {}
     for message in [span.output for span in children if span.path == llm_path] + memory:
         for block in _blocks(message, "tool_use"):

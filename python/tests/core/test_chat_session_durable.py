@@ -7,7 +7,7 @@ import time
 from typing import Any
 
 import pytest
-from timbal import Agent, Tool
+from timbal import Agent, Tool, Workflow
 from timbal.core.chat_session import ChatSession
 from timbal.core.test_model import TestModel
 from timbal.guardrails import Verdict, guardrail
@@ -1426,6 +1426,214 @@ class TestRestore:
         await records(restored, "turn_finished", 1, after=restored.log.forgotten_through)
         assert root_outputs(restored)[0].output.collect_text() == "echo: again"
         await restored.close()
+
+
+async def _second_turn(session, text):
+    session.send(text)
+
+
+async def _second_turn_by_an_event(session):
+    session.store.post_event("the ledger changed")  # an application's event starts a turn of its own
+
+
+async def _second_turn_by_a_wake(session):
+    session.wake("routine check", key="routine", tool_policy=None)
+
+
+async def _second_turn_resumed(session):
+    after = session.log.cursor_end
+    session.send("pay")  # `peek`, then the gated `charge`: the turn parks
+    await records(session, "turn_finished", 1, after=after)
+    (approval,) = session.state()["pending_approvals"]
+    session.resume({approval["approval_id"]: True})  # it runs `charge`, and the model calls `work` next
+
+
+_SECOND_TURNS = [
+    pytest.param(lambda session: _second_turn(session, "second"), id="a_users_message"),
+    pytest.param(_second_turn_by_an_event, id="an_event"),
+    pytest.param(_second_turn_by_a_wake, id="a_wake"),
+]
+# How the model numbers its calls: an id of each call's own, or each turn's calls from 0, so that turn two's calls have
+# the ids of turn one's, its cut `work` the id of turn one's second `lookup` (within a turn ids are unique, as the
+# session's record of its calls needs: see test_a_call_whose_id_the_turn_used_before_is_still_listed).
+_CALL_IDS = [
+    pytest.param(lambda name, n: f"call-{name}-{n}", id="ids_of_their_own"),
+    pytest.param(lambda _name, n: f"call_{n}", id="ids_numbered_per_turn"),
+]
+
+
+@pytest.mark.parametrize("ids", _CALL_IDS)
+class TestTheNoticeListsTheDeadTurnsOwnCalls:
+    """A dead run's stored memory holds the whole conversation, every earlier turn included. The recovery notice
+    listed the calls of all of them: "Completed before the restart: lookup(…)" for a call made a turn earlier, which
+    the recovery turn took for part of the turn that was cut. The lists are the dead turn's own: from its prompt on.
+    And a request is one call, not one id: keyed by id, a cut call took the result of another call of its id (the turn
+    before's, or its own earlier one), and a second call of an id was not listed."""
+
+    @staticmethod
+    def agent(provider, gate, ids):
+        def model(messages):
+            last, text = messages[-1], last_user_text(messages)
+            prompt = max(i for i, message in enumerate(messages) if message.role == "user")
+            made = sum(1 for message in messages[prompt:] if message.role == "assistant")
+
+            def call(name):
+                return tool_call(name, ids(name, made))
+
+            if "cut off by a server restart" in text:
+                return "recovered"
+            if last.role == "tool":
+                done = next(m for m in reversed(messages) if m.role == "assistant").content[0].name
+                if done == "peek":
+                    return call("charge") if text == "pay" else call("work")
+                if done == "lookup":
+                    return call("lookup") if made < 2 else "done"
+                return call("work") if done == "charge" else "done"
+            return call("lookup") if text == "first" else call("peek")  # the second turn, whatever started it
+
+        def peek() -> str:
+            return "3 queued"
+
+        return Agent(
+            name="agent",
+            model=TestModel(handler=model),
+            tools=[
+                Tool(name="lookup", handler=lambda: "2 unread"),
+                Tool(name="peek", handler=peek),
+                Tool(name="work", handler=gate.work),
+                Tool(name="charge", handler=lambda: "charged", requires_approval=True),
+                # A slash command (no model call) whose first step is stored before its second is cut.
+                Workflow(name="batch", command="batch").step(peek).step(gate.work, depends_on=["peek"]),
+            ],
+            tracing_provider=provider,
+        )
+
+    async def notice(self, db, second, ids):
+        """Turn one calls ``lookup`` twice and finishes; ``second`` starts turn two, which calls ``peek`` and dies in
+        ``work``. Also checks that the turn's own part of the stored memory was found: from its prompt, none of turn
+        one in it (else the calls would come from its spans alone, and the notice might read the same)."""
+        from timbal.core.chat_session import _own_memory
+
+        provider, store = db
+        gate = Gate()
+        session = ChatSession(self.agent(provider, gate, ids), session_store=store)
+        await one_turn(session, "first")
+        await second(session)
+        await asyncio.wait_for(gate.entered.wait(), 30)
+        dead_run = session.run_id
+        await crash(session)
+        provider.crashed = False
+        restored = await ChatSession.from_store(self.agent(provider, Gate(released=True), ids), store, session.id)
+        notice = restored._wakes[0].text
+        root = (await restored._load_run(dead_run)).root_span()
+        await restored.close()
+        own = _own_memory(root)
+        assert own and own[0]["role"] == "user", "the turn's prompt was not found in its stored memory"
+        called = [block["name"] for message in own for block in message["content"] if block["type"] == "tool_use"]
+        assert "lookup" not in called
+        return notice
+
+    @pytest.mark.parametrize("second", _SECOND_TURNS)
+    async def test_an_earlier_turns_call_is_not_listed(self, db, second, ids):
+        notice = await self.notice(db, second, ids)
+        assert "lookup" not in notice and "2 unread" not in notice
+        assert "Completed before the restart: peek({}) → 3 queued." in notice
+        assert "Started but not confirmed (each may or may not have run): work({})." in notice
+
+    async def test_a_resume_lists_what_its_turn_did_across_the_pause(self, db, ids):
+        """A resume continues its parked turn (the prompt it answers is that turn's): what the turn did is listed, the
+        call before the pause too (its span is in the run that paused: only the memory holds it), and nothing of the
+        turns before it."""
+        notice = await self.notice(db, _second_turn_resumed, ids)
+        assert "lookup" not in notice and "2 unread" not in notice
+        assert "Completed before the restart: peek({}) → 3 queued; charge({}) → charged." in notice
+        assert "Started but not confirmed (each may or may not have run): work({})." in notice
+
+    async def test_a_slash_command_lists_its_own_call(self, db, ids):
+        notice = await self.notice(db, lambda session: _second_turn(session, "/batch"), ids)
+        assert "lookup" not in notice and "Completed before the restart" not in notice
+        assert "Started but not confirmed (each may or may not have run): batch(" in notice
+
+
+def _prompt(event_id):
+    return {"role": "user", "content": [{"type": "text", "text": event_id}], "metadata": {"event_ids": [event_id]}}
+
+
+def _use(call_id, name):
+    return {"role": "assistant", "content": [{"type": "tool_use", "id": call_id, "name": name, "input": {}}]}
+
+
+def _result(call_id, text):
+    return {
+        "role": "tool",
+        "content": [{"type": "tool_result", "id": call_id, "content": [{"type": "text", "text": text}]}],
+    }
+
+
+def _stored_run(memory, prompt, llm_outputs, tool_spans):
+    """A dead run as ``_tool_calls`` reads it: its root (``memory``, its ``prompt``), its model calls, its tool spans
+    (``(name, tool_call_id, ended)``)."""
+    from types import SimpleNamespace
+
+    root = SimpleNamespace(path="agent", call_id="root", parent_call_id=None, input={"prompt": prompt}, memory=memory)
+    llms = [
+        SimpleNamespace(path="agent.llm", parent_call_id="root", output=output, metadata={}) for output in llm_outputs
+    ]
+    tools = [
+        SimpleNamespace(
+            path=f"agent.{name}",
+            parent_call_id="root",
+            metadata={"tool_call_id": call_id},
+            input={},
+            t1=1 if ended else None,
+            output=f"{name} output",
+        )
+        for name, call_id, ended in tool_spans
+    ]
+    records = [root, *llms, *tools]
+    return SimpleNamespace(root_span=lambda: root, _trace=SimpleNamespace(as_records=lambda: records)), tools
+
+
+class TestWhatTheNoticeReadsOfTheDeadRun:
+    def test_without_its_prompt_a_turns_calls_come_from_its_own_spans(self):
+        """Where the turn starts in its memory is found by its prompt (by the ids of what it was built from). A turn
+        whose prompt is not there (a compaction inside the turn took it; a prompt with no ids) has none of its memory
+        read: its calls come from its own model calls and spans, which hold nothing of an earlier run."""
+        from timbal.core.chat_session import _tool_calls
+
+        earlier = [_prompt("e1"), _use("c1", "lookup"), _result("c1", "2 unread")]
+        own = [_use("c2", "work"), _result("c2", "worked (as screened)")]
+        context, [work] = _stored_run(
+            [*earlier, _prompt("e2"), *own], _prompt("e2"), [_use("c2", "work")], [("work", "c2", True)]
+        )
+        completed, unconfirmed = _tool_calls(context)
+        assert [(call.call, call.result) for call in completed] == [("work({})", "worked (as screened)")]
+        assert unconfirmed == []
+
+        context.root_span().memory = [*earlier, *own]  # its prompt taken
+        completed, unconfirmed = _tool_calls(context)
+        assert [(call.call, call.span) for call in completed] == [("work({})", work)]  # worded from its span
+        assert unconfirmed == []
+
+    @pytest.mark.xfail(
+        strict=True,
+        reason="Known gap: within a turn a call is its id. A model that uses an id again inside one turn has its later "
+        "call recorded nowhere before it runs (ChatSession._note_dispatch keeps one entry per id) and listed with the "
+        "earlier call's outcome, or not at all (_tool_calls keys requests by id).",
+    )
+    def test_a_call_whose_id_the_turn_used_before_is_still_listed(self):
+        """Every call ``call_0`` (a model that numbers each response's calls from 0): ``peek`` completed, then ``work``
+        under the same id was cut before its span was stored, the usual crash. Only its model call holds it (the
+        session's record took the id for ``peek``'s), and it is not listed: the recovery turn is not told to check it."""
+        from timbal.core.chat_session import _tool_calls
+
+        memory = [_prompt("e1"), _use("call_0", "peek"), _result("call_0", "3 queued")]
+        context, _ = _stored_run(
+            memory, _prompt("e1"), [_use("call_0", "peek"), _use("call_0", "work")], [("peek", "call_0", True)]
+        )
+        completed, unconfirmed = _tool_calls(context, [{"id": "call_0", "name": "peek", "input": {}}])
+        assert [(call.call, call.result) for call in completed] == [("peek({})", "3 queued")]
+        assert unconfirmed == ["work({})"]
 
 
 class FlakyReads(CrashableSqlite):
