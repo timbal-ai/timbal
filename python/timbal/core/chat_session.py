@@ -1988,18 +1988,7 @@ class ChatSession:
         self._work.set()
         if self.closed:
             return
-        # An app or client event is queued by the task store (post_event), not by a method of the session, and so
-        # is a user message an application posts there (store.post_event, post_session_event) instead of sending
-        # it with send(). Task progress is not restored, so it is left alone.
-        restorable = [event for event in self._store.pending_events() if event.task_id is None and self._mine(event)]
-        for event in restorable:
-            if event.source == "user":
-                # Followed as send() follows its own (once: send() posts through the task store too).
-                self._watch(event)
-            elif event.id not in self._followed_events:
-                # Followed until a turn takes it: steered into a running one, it stays with that turn.
-                self._followed_events.add(event.id)
-                event.on_settle(self._event_settled)
+        restorable = self._follow_queued()
         if not self._hold_worker:
             # Stored like a message, or a restart loses it before the turn it was for. Not while from_store()
             # settles the stored state (it stores once, at its end).
@@ -2010,6 +1999,22 @@ class ChatSession:
         # An event or a finished task can be the session's first work: nothing else started the worker.
         with contextlib.suppress(RuntimeError):
             self._ensure_worker()
+
+    def _follow_queued(self) -> list[SessionEvent]:
+        """Follow the events the task store holds for this session until a turn takes them (steered into a running
+        one, an event stays with that turn: :meth:`_keep_with_turn`), and return them. An app or client event is
+        queued by the task store (post_event), not by a method of the session, and so is a user message an
+        application posts there (store.post_event, post_session_event) instead of sending it with send(). Task
+        progress is not restored, so it is left alone."""
+        restorable = [event for event in self._store.pending_events() if event.task_id is None and self._mine(event)]
+        for event in restorable:
+            if event.source == "user":
+                # Followed as send() follows its own (once: send() posts through the task store too).
+                self._watch(event)
+            elif event.id not in self._followed_events:
+                self._followed_events.add(event.id)
+                event.on_settle(self._event_settled)
+        return restorable
 
     async def _serve(self) -> None:
         try:
@@ -2030,6 +2035,10 @@ class ChatSession:
                 logger.warning("chat_session_restore_failed", session_id=self.id, error=str(error))
                 await asyncio.sleep(delay)
                 delay = min(delay * 2, _RESTORE_RETRY_MAX_S)
+        if not self.closed:
+            # What the task store held before anything arrived through it (the session was made on a store that
+            # had events, and the worker started for a wake): only turns take events, and this is before any.
+            self._follow_queued()
         scheduler = self._scheduler
         while not self.closed:
             self._work.clear()

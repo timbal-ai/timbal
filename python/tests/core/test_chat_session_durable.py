@@ -2262,6 +2262,49 @@ class TestSteeredMessages:
         assert started[1]["trigger"]["event_ids"] == [also.id]
         await restored.close()
 
+    @pytest.mark.parametrize("queued", ["user_message", "app_event"])
+    async def test_one_queued_before_the_session_existed_is_kept_with_the_turn_too(self, db, queued):
+        """The task store already held it when the session was made (posted to the run the session continues),
+        and nothing has arrived since to tell the session about it: the worker starts for a wake. Taken by the
+        first turn (a user message steered in after its tool, an application's event as it starts), it is kept
+        with that turn all the same."""
+        import uuid
+
+        from timbal.state import post_session_event
+
+        provider, store = db
+        parent = uuid.uuid4().hex
+        post_session_event(parent, "start also", source="user", create=True)
+        if queued == "user_message":
+            also = post_session_event(parent, "also", source="user", mode="steer")
+        else:
+            also = post_session_event(parent, "also: the invoice was paid elsewhere", lane="next")
+        first, second = Gate(), Gate()
+        session = ChatSession(steering_agent(provider, first, second), parent_id=parent, session_store=store)
+        session.wake("check in", key="w")
+        await asyncio.wait_for(first.entered.wait(), 30)
+        provider.crashed = True  # what is stored of the run from here on never lands
+        first.release.set()
+        await until(lambda: also.state == "delivered")
+        await session.flush()
+        stored = await store.load(session.id)
+        assert also.id not in [p["id"] for p in stored.pending]
+        assert also.id in [e["id"] for e in stored.in_flight["events"]]
+        if queued == "user_message":
+            # Steered in: the stored run does not show it, the snapshot is all that has it.
+            await crash(session)
+            provider.crashed = False
+            agent = steering_agent(provider, Gate(released=True), Gate(released=True))
+            restored = await ChatSession.from_store(agent, store, session.id)
+            assert also.id in [p["event_id"] for p in restored.state()["pending"]]
+            await until(lambda: not restored.busy and not restored.pending_messages() and not restored._wakes)
+            await restored.close()
+        else:
+            provider.crashed = False
+            second.release.set()
+            await until(lambda: not session.busy and not session._wakes)
+            await session.close()
+
     async def test_a_message_posted_through_the_task_store_is_settled_in_the_log_once(self, db):
         """Followed like one ``send()`` posted: its ``message_settled`` record says which run took it, once (a
         message ``send()`` posted is followed once too, though the task store tells the session about it)."""
