@@ -2158,10 +2158,12 @@ class TestCloseOnAnotherLoop:
 
     def test_a_call_while_close_takes_over_a_closed_home_runs_on_closes_loop(self, monkeypatch):
         """The session's loop closed with the session open. close() on another loop takes the home over (under the
-        home lock, its session forgotten) while a call arrives on a third loop: the call waits for that lock, then is
-        handed to close()'s loop, where it opens a session of its own once the close is done, and a close() there
-        leaves nothing (#340: forgetting the closed loop's session references was a check and then a write, and a
-        handshake another thread published between the two lost its owner reference)."""
+        home lock, its session forgotten) while a call arrives on a third loop: the call waits for that lock, then,
+        close() still at home, is handed to close()'s loop, where it opens a session of its own, which close() then
+        closes, leaving nothing (#340: forgetting the closed loop's session references was a check and then a write,
+        and a handshake another thread published between the two lost its owner reference). close() is held at home
+        until the call is done: let go of sooner, the home is free and the call takes it on its own loop, which is
+        right too but another case."""
         import threading
 
         from timbal.core import mcp as mcp_module
@@ -2193,6 +2195,13 @@ class TestCloseOnAnotherLoop:
                 assert watched.waiting.wait(10)
             take_over(self, gone)
 
+        called = threading.Event()
+        close_here = MCPServer._close_session_here
+
+        async def close_once_called(self):  # close() stays at home until the call it was handed is done
+            assert await asyncio.get_running_loop().run_in_executor(None, called.wait, 10)
+            await close_here(self)
+
         server = MCPServer(transport="stdio", command="unused")
         where = TestCallsFromAnotherLoop.where
         gone, close_gone = TestCallsFromAnotherLoop.own_loop()
@@ -2200,6 +2209,7 @@ class TestCloseOnAnotherLoop:
         close_gone()  # with its session open: its owner task stays pending for good
         monkeypatch.setattr(mcp_module, "_HOME_LOCK", watched)
         monkeypatch.setattr(MCPServer, "_take_over_home", take_over_slowly)
+        monkeypatch.setattr(MCPServer, "_close_session_here", close_once_called)
         (closer, close_closer), (caller, close_caller) = (
             TestCallsFromAnotherLoop.own_loop(),
             TestCallsFromAnotherLoop.own_loop(),
@@ -2208,10 +2218,10 @@ class TestCloseOnAnotherLoop:
             closing = asyncio.run_coroutine_threadsafe(server.close(), closer)
             assert taking_over.wait(10)
             calling = asyncio.run_coroutine_threadsafe(server._request(where, what="tools/call"), caller)
-            closing.result(10)
+            calling.add_done_callback(lambda _future: called.set())
             ran_on, session = calling.result(10)
+            closing.result(10)
             assert ran_on is closer and session is opened[1][0] and opened[1][1] is closer and len(opened) == 2
-            asyncio.run_coroutine_threadsafe(server.close(), closer).result(10)
             assert server._session is None and server._owner_task is None and server._home is None
         finally:
             close_closer()
