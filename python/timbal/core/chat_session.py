@@ -3,6 +3,7 @@
 import asyncio
 import concurrent.futures
 import contextlib
+import contextvars
 import copy
 import functools
 import inspect
@@ -90,8 +91,9 @@ _RESTORE_RETRY_MAX_S = 30.0
 # How much of a lease before its end a session that could not renew it stops. Stopping takes a moment (the
 # turn is cancelled, not cut off), and the store's clock is not this process's.
 _LEASE_MARGIN = 0.1
-# How long a restore may spend screening what a dead turn took while it ran (ChatSession._named_for_recovery),
-# all of it together, at most a sixth of the store's lease: it runs before the lease is renewed.
+# How long a restore may spend screening what a recovery notice quotes of a dead turn (its input, what was steered
+# into it, its tool results: ChatSession._recovery_deadline), all of it together, at most a sixth of the store's
+# lease: it runs before the lease is renewed.
 _RECOVERY_SCREEN_S = 5.0
 _RECOVERY_HEADER = "Your previous turn was cut off by a server restart (the user did not write this)."
 _RECOVERY_ADVICE = (
@@ -545,7 +547,20 @@ def _outcome(span: Any) -> str:
     return _brief(span.error.get("message") if isinstance(span.error, dict) else span.output)
 
 
-def _tool_calls(context: RunContext, dispatched: list[dict[str, Any]] | tuple = ()) -> tuple[list[str], list[str]]:
+@dataclass(frozen=True)
+class _Completed:
+    """A dead turn's call that finished, for its recovery notice (:func:`_tool_calls`): its result as the stored
+    memory holds it (``result``: what its ``tool_result`` guardrails left of it), or else the span it ran under
+    (``span``), whose output is the tool's own (the guardrails rewrite the memory's result, not the span)."""
+
+    call: str
+    result: str | None = None
+    span: Any = None
+
+
+def _tool_calls(
+    context: RunContext, dispatched: list[dict[str, Any]] | tuple = ()
+) -> tuple[list[_Completed], list[str]]:
     """A dead turn's tool calls: completed (an outcome stored) and unconfirmed (asked for or started, no outcome).
 
     The model's requests come from its stored calls' outputs as well as the agent's memory: a save can land
@@ -553,6 +568,7 @@ def _tool_calls(context: RunContext, dispatched: list[dict[str, Any]] | tuple = 
     session recorded before the agent ran them (``in_flight.dispatched``). One the trace does not show at all
     (saved before that step, or not since) is unconfirmed too: it may have run. A ``call_tool`` request
     (``tool_search="dispatch"``) ran as the tool it names, under that tool's span: the two are one call.
+    A completed call's outcome is worded by :meth:`ChatSession._completed_for_recovery`.
     """
     from .agent import is_call_tool_name
 
@@ -596,17 +612,18 @@ def _tool_calls(context: RunContext, dispatched: list[dict[str, Any]] | tuple = 
             span = spans[ran].pop(0) if spans.get(ran) else None
         if request_id in results:
             text = " ".join(b.get("text", "") for b in _blocks(results[request_id], "text")) or "done"
-            completed.append(f"{call} → {_brief(text)}")
+            completed.append(_Completed(call, result=text))
         elif span is not None and span.t1 is not None:
-            completed.append(f"{call} → {_outcome(span)}")
+            completed.append(_Completed(call, span=span))
         else:
             unconfirmed.append(call)
     for name, rest in spans.items():  # started with no request stored
         for span in rest:
             call = f"{name}({_brief(span.input, 80)})"
-            (completed if span.t1 is not None else unconfirmed).append(
-                f"{call} → {_outcome(span)}" if span.t1 is not None else call
-            )
+            if span.t1 is not None:
+                completed.append(_Completed(call, span=span))
+            else:
+                unconfirmed.append(call)
     return completed, unconfirmed
 
 
@@ -620,13 +637,14 @@ def _recovery_notice(
     answered: bool = False,
 ) -> str:
     """``asked``: what the dead turn was answering, when no stored run holds it (the model cannot read it in
-    the history). ``taken``: what it took while it ran and acted on, which no stored run shows, each already
-    worded (:meth:`ChatSession._named_for_recovery`). ``untraced``: nothing of the turn itself was stored, only
+    the history). ``taken``: what it took while it ran and acted on, which no stored run shows. Both already
+    worded (:meth:`ChatSession._named_for_recovery`), and so are ``completed`` calls' outcomes
+    (:meth:`ChatSession._completed_for_recovery`). ``untraced``: nothing of the turn itself was stored, only
     what the session recorded. ``answered``: it was acting on the user's answer to a parked question, which is
     closed now."""
     lines = [_RECOVERY_HEADER]
     if asked:
-        lines.append("It was answering: " + "; ".join(json.dumps(_brief(text, 500)) for text in asked) + ".")
+        lines.append("It was answering: " + "; ".join(asked) + ".")
     if taken:
         lines.append(
             "It also took these while it ran, and they are not in the history above (the calls below may be for "
@@ -662,15 +680,72 @@ def _fit(notice: str, limit: int) -> str:
 
 def _stopped_notice(asked: list[str]) -> str:
     """For a dead turn its user had stopped (see :meth:`ChatSession._recover`): what it was answering, kept in
-    the conversation, and not to be acted on."""
-    return "\n".join(
-        [
-            _RECOVERY_HEADER,
-            "It was answering: " + "; ".join(json.dumps(_brief(text, 500)) for text in asked) + ".",
-            "The user stopped that turn before the restart. Do not act on it: answer what they send next, and "
-            "ask before doing any of it.",
-        ]
+    the conversation, and not to be acted on. ``asked``: already worded (:meth:`ChatSession._named_for_recovery`);
+    with nothing in it (what the guardrails left of the turn's input was nothing) the notice names nothing."""
+    lines = [_RECOVERY_HEADER]
+    if asked:
+        lines.append("It was answering: " + "; ".join(asked) + ".")
+    lines.append(
+        "The user stopped that turn before the restart. Do not act on it: answer what they send next, and "
+        "ask before doing any of it."
     )
+    return "\n".join(lines)
+
+
+def _quoted(text: str) -> str:
+    """A text as a recovery notice quotes it."""
+    return json.dumps(_brief(text, 500))
+
+
+async def _screened(runner: Any, stage: Any, text: str, ctx: Any, deadline: float) -> Any:
+    """``runner``'s ``stage`` on ``text``, by ``deadline`` (the loop's clock): what a restore screens for a recovery
+    notice (``ChatSession._recovery_deadline``). Raises past it, and when a rail that enforces failed: it then
+    allows what it was checking (it fails open unless ``strict``), and a notice, which nothing reads after it,
+    would quote what that rail may have kept from the turn."""
+    loop = asyncio.get_running_loop()
+    left = deadline - loop.time()
+    if left <= 0:
+        raise TimeoutError("no time left to screen it")
+    # In a context of its own: a rail that calls a model makes a run context where it runs (the LLM router's
+    # get_or_create_run_context), and asyncio.wait_for runs it in the calling task (3.12+), from_store's caller.
+    # Not awaited past the deadline either: a rail that does not take its cancellation holds nothing up.
+    task = loop.create_task(runner.run_stage(stage, text, ctx), context=contextvars.copy_context())
+    try:
+        done, _ = await asyncio.wait({task}, timeout=left)
+    finally:
+        if not task.done():
+            task.cancel()
+            task.add_done_callback(_retrieved)
+    if not done:
+        raise TimeoutError("no answer in time")
+    outcome = task.result()
+    for record in outcome.triggered:
+        if record.action == "error" and not record.shadow:
+            raise RuntimeError(f"the {record.rail!r} guardrail failed: {record.reason}")
+    return outcome
+
+
+def _retrieved(task: asyncio.Task) -> None:
+    """Done callback of a task nobody awaits: its error is taken, so asyncio does not report it as never retrieved."""
+    if not task.cancelled():
+        task.exception()
+
+
+def _result_content(output: Any) -> Any:
+    """A finished tool's output, as its span stores it, made the result the agent made of it for the model, which
+    its ``tool_result`` guardrails read (``Agent._process_tool_event``): a message's text and files, anything else
+    as the result's content."""
+    from ..types.content import FileContent, ToolResultContent
+
+    if isinstance(output, Message):  # a live span (an in-memory provider keeps the objects)
+        output = [item for item in output.content if isinstance(item, TextContent | FileContent)]
+    elif isinstance(output, dict) and isinstance(output.get("content"), list) and "role" in output:
+        with contextlib.suppress(ValueError):  # a value that only looks like a message: as it is
+            output = [item for item in Message.validate(output).content if isinstance(item, TextContent | FileContent)]
+    message = Message.validate(
+        {"role": "tool", "content": [{"type": "tool_result", "id": "recovery", "content": output}]}
+    )
+    return next(item for item in message.content if isinstance(item, ToolResultContent))
 
 
 def _interrupts_waiting(pending: list[dict[str, Any]] | None, taken: list[dict[str, Any]]) -> bool:
@@ -2899,24 +2974,29 @@ class ChatSession:
                 self._watch(event)
             self._remember_agent_message(event)
 
-    def _drop_stopped(self, events: list[dict[str, Any]], wake: dict[str, Any] | None, dead_run_id: str | None) -> None:
+    async def _drop_stopped(
+        self,
+        events: list[dict[str, Any]],
+        wake: dict[str, Any] | None,
+        dead_run_id: str | None,
+        deadline: float,
+    ) -> None:
         """The input of a dead turn its user stopped, its messages or its wake: delivered to it (the messages'
         receipts settle), and named to the next turn in a silent notice, which rides with it (that turn answers
-        the stop). Their ids join ``_shown_events``: a snapshot can list them as pending too (a turn cut before
-        it started hands its messages back), and from there they would be queued again."""
+        the stop), as the turn had them (:meth:`_named_for_recovery`, by ``deadline``). Their ids join
+        ``_shown_events``: a snapshot can list them as pending too (a turn cut before it started hands its messages
+        back), and from there they would be queued again."""
         for data in events:
             self._shown_events.add(data.get("id"))
             held = self._kept_events.pop(data.get("id"), None)
             if held is not None:
                 held._settle("delivered", dead_run_id)
         if self.on_dead_turn != "drop":
-            asked = [event.get("text") or "" for event in events]
-            if wake is not None:
-                asked.append(wake.get("text") or "")
+            asked = await self._named_for_recovery(events, deadline)
+            if wake is not None and wake.get("text"):
+                asked.append(_quoted(wake["text"]))  # the application's own prompt, which the turn had as it is
             self._store.post_event(
-                _fit(_stopped_notice([text for text in asked if text]), MAX_SESSION_EVENT_CHARS),
-                key=RECOVERY_KIND,
-                announce="silent",
+                _fit(_stopped_notice(asked), MAX_SESSION_EVENT_CHARS), key=RECOVERY_KIND, announce="silent"
             )
 
     def _requeue_kept_events(self, dead_run_id: str | None) -> None:
@@ -2962,71 +3042,178 @@ class ChatSession:
         elif head is None and self.root_run_id == in_flight["run_id"]:
             self.root_run_id = None  # it did not: the turn that runs its input again does
 
-    async def _named_for_recovery(self, events: list[dict[str, Any]]) -> list[str]:
-        """How the recovery notice names the steered events a dead turn acted on that no stored run shows
-        (:meth:`_recover`): no more than the turn itself had of them. The notice is the runtime's own text, which no
-        guardrail reads, and the snapshot holds an event as it was sent. So a user's message is screened by the
-        agent's input guardrails first, as the turn screened it when it took it: one they block is named without
-        its text (the turn was told no more), one they leave nothing of is left out (it joined nothing), one that
-        cannot be screened (an error, or no answer within ``_RECOVERY_SCREEN_S``) is named without its text. Other events say where they came from, as the turn's notice
-        of them did: an application's, a client's (information, not instructions), another agent's."""
-        from ..guardrails.types import GuardrailContext, GuardrailStage
-        from ..types.message import USER_MESSAGE_KIND
+    def _recovery_deadline(self) -> float:
+        """When a restore stops screening what a recovery notice quotes of a dead turn (:meth:`_named_for_recovery`,
+        :meth:`_completed_for_recovery`): ``_RECOVERY_SCREEN_S`` from now for all of it, at most a sixth of the
+        store's lease. It runs before the lease is renewed (from_store), so bounded: a rail that does not answer in
+        time withholds the text."""
+        budget = _RECOVERY_SCREEN_S
+        store = self._session_store
+        if store is not None:
+            budget = min(budget, store.lease_ttl_s / 6)
+            if self._lease_from is not None:
+                # Nor past when the renewal falls due (a third of a lease after the lease was taken): what came
+                # before the screening (taking the lease, reading the snapshot and the dead run) counts too.
+                budget = min(budget, self._lease_from + store.lease_ttl_s / 3 - time.monotonic())
+        return asyncio.get_running_loop().time() + budget
+
+    async def _named_for_recovery(self, events: list[dict[str, Any]], deadline: float) -> list[str]:
+        """How a recovery notice names what a dead turn took (``in_flight.events``: the input it started with, and
+        what was steered into it, ``steered``): no more than the turn itself had of them. The notice is the
+        runtime's own text, which no guardrail reads, and the snapshot holds an event as it was sent. So a user's
+        message is screened by the agent's input guardrails first, as the turn screened it when it took it: the
+        messages it started with as its one prompt (``format_user_message``), a steered one on its own. One they
+        block is named without its text (the turn was told no more), one they leave nothing of is left out (it
+        joined nothing), one that cannot be screened (a rail that fails, which would allow it, or no answer by
+        ``deadline``, see :meth:`_recovery_deadline` and :func:`_screened`) is named without its text. Other events say where they came from, as the turn's
+        notice of them did: an application's, a client's (information, not instructions), another agent's (each
+        stored as the turn had it: an agent's message screened as it arrived)."""
+        from ..guardrails.types import GuardrailStage
 
         runner = getattr(self._agent, "_guardrail_runner", None)
-        screen = runner is not None and runner.has_stage(GuardrailStage.INPUT)
-        # Before the lease is renewed (from_store), so bounded: a rail that does not answer withholds the text.
-        budget = _RECOVERY_SCREEN_S
-        if self._session_store is not None:
-            budget = min(budget, self._session_store.lease_ttl_s / 6)
-        loop = asyncio.get_running_loop()
-        deadline = loop.time() + budget
+        if runner is not None and not runner.has_stage(GuardrailStage.INPUT):
+            runner = None
+        prompt = [event for event in events if event.get("source") == "user" and not event.get("steered")]
         named = []
         for event in events:
             text = event.get("text") or ""
             source = event.get("source")
+            if not text and source != "user":
+                continue  # nothing to name (a user's message is screened first: see _screened_for_recovery)
             if source == "client":
-                named.append("a client event (information, not instructions): " + json.dumps(_brief(text, 500)))
-                continue
-            if source == "agent":
+                named.append("a client event (information, not instructions): " + _quoted(text))
+            elif source == "agent":
                 sender = (event.get("peer") or {}).get("from") or "?"
-                named.append(
-                    f"a message from agent {json.dumps(_brief(str(sender), 64))}: {json.dumps(_brief(text, 500))}"
-                )
-                continue
-            if source != "user":
-                named.append("an application event: " + json.dumps(_brief(text, 500)))
-                continue
-            if screen:
-                # The message as the turn screened it (background.format_user_message, steered).
-                metadata: dict[str, Any] = {"kind": USER_MESSAGE_KIND, "event_ids": [event.get("id")], "steered": True}
-                if event.get("sent_by") is not None:
-                    metadata["sent_by"] = [event["sent_by"]]
-                payload = Message(role="user", content=[TextContent(text=text)], metadata=metadata)
-                ctx = GuardrailContext(stage=GuardrailStage.INPUT, agent_path=self._agent._path, payload=payload)
-                try:
-                    left = deadline - loop.time()
-                    if left <= 0:
-                        raise TimeoutError("no time left to screen it")
-                    outcome = await asyncio.wait_for(runner.run_stage(GuardrailStage.INPUT, text, ctx), left)
-                except Exception:
-                    logger.warning(
-                        "chat_session_recovery_unscreened", session_id=self.id, chars=len(text), exc_info=True
-                    )
-                    named.append("a message of the user's that could not be screened again (not shown)")
-                    continue
-                if outcome.verdict is not None:
-                    # Not of the text: it is what the rail kept out.
-                    logger.warning("chat_session_recovery_blocked", session_id=self.id, rail=outcome.rail.name)
-                    named.append(f"a message the {outcome.rail.name!r} guardrail blocked (not shown)")
-                    continue
-                text = outcome.text
-            if not text.strip():
-                continue
-            quoted = json.dumps(_brief(text, 500))
-            # Posted as the user's by a call's code: not a person's words (approval_reviewer, sent_by).
-            named.append(f"a message a tool posted as the user's: {quoted}" if event.get("sent_by") else quoted)
+                named.append(f"a message from agent {json.dumps(_brief(str(sender), 64))}: {_quoted(text)}")
+            elif source != "user":
+                named.append("an application event: " + _quoted(text))
+            elif not event.get("steered"):
+                if event is prompt[0]:
+                    named.extend(await self._screened_for_recovery(prompt, runner, deadline, steered=False))
+            else:
+                named.extend(await self._screened_for_recovery([event], runner, deadline, steered=True))
         return named
+
+    async def _screened_for_recovery(
+        self, messages: list[dict[str, Any]], runner: Any, deadline: float, *, steered: bool
+    ) -> list[str]:
+        """User messages of a dead turn, as :meth:`_named_for_recovery` names them: screened as the one message the
+        turn had of them (``background.format_user_message``), by ``runner`` (the agent's input rails; None: none).
+        Each is quoted as it was sent when the rails change nothing of them; what the rails rewrote, as one."""
+        from ..guardrails.types import GuardrailContext, GuardrailStage
+        from ..types.message import USER_MESSAGE_KIND
+
+        texts = [event.get("text") or "" for event in messages]
+        tooled = [event.get("sent_by") for event in messages]
+        text = "\n\n".join(texts)
+        # A prompt with no text is not screened live (Agent._run_input_guardrails); a steered message is.
+        if runner is not None and (text or steered):
+            metadata: dict[str, Any] = {"kind": USER_MESSAGE_KIND, "event_ids": [event.get("id") for event in messages]}
+            if steered:
+                metadata["steered"] = True
+            senders = [sender for sender in tooled if sender is not None]
+            if senders:
+                metadata["sent_by"] = senders
+            payload = Message(role="user", content=[TextContent(text=text)], metadata=metadata)
+            ctx = GuardrailContext(stage=GuardrailStage.INPUT, agent_path=self._agent._path, payload=payload)
+            some = "a message" if len(messages) == 1 else f"{len(messages)} messages"
+            try:
+                outcome = await _screened(runner, GuardrailStage.INPUT, text, ctx, deadline)
+            except Exception:
+                logger.warning("chat_session_recovery_unscreened", session_id=self.id, chars=len(text), exc_info=True)
+                whose = "a tool posted as the user's" if senders else "of the user's"
+                return [f"{some} {whose} that could not be screened again (not shown)"]
+            if outcome.verdict is not None:
+                # Not of the text: it is what the rail kept out.
+                logger.warning("chat_session_recovery_blocked", session_id=self.id, rail=outcome.rail.name)
+                return [f"{some} the {outcome.rail.name!r} guardrail blocked (not shown)"]
+            if outcome.text != text:
+                texts, tooled = [outcome.text], [senders[0] if senders else None]
+        # Posted as the user's by a call's code: not a person's words (approval_reviewer, sent_by).
+        return [
+            f"a message a tool posted as the user's: {_quoted(text)}" if sender else _quoted(text)
+            for text, sender in zip(texts, tooled, strict=True)
+            if text.strip()
+        ]
+
+    async def _completed_for_recovery(self, completed: list[_Completed], deadline: float) -> list[str]:
+        """How a recovery notice words the calls a dead turn finished (:func:`_tool_calls`): no more of a result than
+        the turn had of it. The result its stored memory holds is the one its ``tool_result`` guardrails left. A
+        call whose result the memory lacks (stored before it got there) is worded from its span, whose output those
+        guardrails did not rewrite: screened by them first, as the turn screened it (:meth:`_span_outcome`)."""
+        worded = []
+        for call in completed:
+            if call.span is None:
+                worded.append(f"{call.call} → {_brief(call.result)}")
+            else:
+                worded.append(f"{call.call} → {await self._span_outcome(call.span, deadline)}")
+        return worded
+
+    async def _span_outcome(self, span: Any, deadline: float) -> str:
+        """A finished tool span's outcome for a recovery notice. A result, as the agent made one of it
+        (``Agent._process_tool_event``), screened by the tool's ``tool_result`` guardrails (:meth:`_result_runner`):
+        quoted as they read it, and named without its text when they block it or it cannot be screened (a rail that
+        fails, no answer by ``deadline``: :func:`_screened`). Quoted from the span as before where no such rail
+        applies, and for an error, a denial or a cut, which they do not read (the turn had them whole)."""
+        from ..guardrails.apply import tool_result_text
+        from ..guardrails.types import GuardrailContext, GuardrailStage
+
+        if isinstance(span.error, dict) or (_status_dict(span.status) or {}).get("code") not in (None, "success"):
+            return _outcome(span)
+        tool_name = span.path.rsplit(".", 1)[-1]
+        runner = self._result_runner(tool_name)
+        if runner is None or not runner.has_stage(GuardrailStage.TOOL_RESULT):
+            return _outcome(span)
+        try:
+            content = _result_content(span.output)
+        except Exception:
+            logger.warning("chat_session_recovery_result_unscreened", session_id=self.id, tool=tool_name, exc_info=True)
+            return "finished; its result could not be screened again (not shown)"
+        text = tool_result_text(content)
+        if not text:
+            return "done"  # nothing a rail reads (files only), as a result in memory with no text reads
+        ctx = GuardrailContext(
+            stage=GuardrailStage.TOOL_RESULT, agent_path=self._agent._path, tool_name=tool_name, payload=content
+        )
+        try:
+            outcome = await _screened(runner, GuardrailStage.TOOL_RESULT, text, ctx, deadline)
+        except Exception:
+            logger.warning(
+                "chat_session_recovery_result_unscreened",
+                session_id=self.id,
+                tool=tool_name,
+                chars=len(text),
+                exc_info=True,
+            )
+            return "finished; its result could not be screened again (not shown)"
+        if outcome.verdict is not None:
+            logger.warning(
+                "chat_session_recovery_result_blocked", session_id=self.id, tool=tool_name, rail=outcome.rail.name
+            )
+            return f"its result was blocked by the {outcome.rail.name!r} guardrail (not shown)"
+        # What the rails read, not the output's repr: that holds what neither they nor the turn had (a sub-agent's
+        # thinking, the other fields of a dict read as a message). With no text, as a result in memory reads.
+        return _brief(outcome.text) or "done"
+
+    def _result_runner(self, tool_name: str) -> Any:
+        """The guardrails a result of the agent's tool ``tool_name`` passed through (the agent's tool_result stage):
+        its own rails with the agent's, for one of the agent's own tools. A name it does not have here gets the
+        agent's alone (each tool it adds or resolves at run time is wired to them, also a tool set's: what rails a
+        tool set's tool carries of its own is not known without resolving the set). None: nothing applies."""
+        from .runnable import Runnable
+
+        agent = self._agent
+        read_offloaded = getattr(agent, "_read_offloaded", None)
+        if read_offloaded is not None and read_offloaded.name == tool_name:
+            return None  # exempt: what it reads back was screened before it was stored
+        for tool in agent.tools:
+            if isinstance(tool, Runnable) and tool.name == tool_name:
+                return (
+                    None
+                    if getattr(tool, "_guardrails_exempt", False)
+                    else tool._resolve_guardrail_runner(agent._guardrail_runner)
+                )
+        return agent._guardrail_runner
 
     async def _recover(
         self,
@@ -3066,6 +3253,9 @@ class ChatSession:
         # before the process died (it cuts nothing until it is). Live, the stop cut the turn and its input was
         # never acted on again.
         stopped = bool(in_flight.get("stopped")) or _interrupts_waiting(pending, events)
+        # What a notice quotes of the turn is screened first, all of it by one deadline (from_store has not
+        # renewed its lease yet). Nothing is screened for a notice that is dropped.
+        deadline = self._recovery_deadline()
         if not dispatched:
             # It had run no tool call (each is stored before it runs, see _note_dispatch): whatever is stored
             # of it, it did nothing that cannot be done again. Its input goes back in the queue, the answers
@@ -3081,7 +3271,7 @@ class ChatSession:
                 # interrupting message goes first, and they would follow it): the gated tool asked for again and
                 # approved. A wake (an application's turn) would redo what its user stopped. Kept in the
                 # conversation instead, as something the user stopped.
-                self._drop_stopped(events, wake, run_id)
+                await self._drop_stopped(events, wake, run_id, deadline)
             else:
                 self._restore_events(events)
                 if wake is not None:
@@ -3102,9 +3292,6 @@ class ChatSession:
             # stored run holds that) and which calls it had started.
             self._scheduler.head = in_flight.get("parent_id")
             self._root_at(None, in_flight)
-            asked = [event.get("text") or "" for event in events]
-            if in_flight.get("wake") is not None:
-                asked.append(in_flight["wake"].get("text") or "")
             unconfirmed = [f"{call.get('name') or '?'}({_brief(call.get('input'), 80)})" for call in calls]
             if resumed:
                 # It was acting on the user's answers to a parked turn. Answering it again would run again
@@ -3114,9 +3301,14 @@ class ChatSession:
                 self._abandon_parked = "The server restarted while the answer to this was being acted on."
                 approved = in_flight.get("approved") or []
                 unconfirmed = [*approved, *(call for call in unconfirmed if call not in approved)]
-            notice = _recovery_notice(
-                [], unconfirmed, asked=[text for text in asked if text], untraced=True, answered=resumed
-            )
+            if self.on_dead_turn == "drop":
+                return "dropped"
+            # As the turn had them (_named_for_recovery). A wake is the application's own prompt: as it is.
+            asked = await self._named_for_recovery(events, deadline)
+            wake_text = (in_flight.get("wake") or {}).get("text")
+            if wake_text:
+                asked.append(_quoted(wake_text))
+            notice = _recovery_notice([], unconfirmed, asked=asked, untraced=True, answered=resumed)
         else:
             self._scheduler.head = run_id
             self._root_at(run_id, in_flight)
@@ -3132,11 +3324,15 @@ class ChatSession:
             acted_on = [event for event in unshown if _acted_on(event, dispatched)]
             self._restore_events([event for event in unshown if event not in acted_on])
             self._shown_events.update(event.get("id") for event in acted_on)
+            if self.on_dead_turn == "drop":
+                return "dropped"
             # Calls the session recorded and the trace does not show (saved before them) are unconfirmed.
             completed, unconfirmed = _tool_calls(context, calls)
-            notice = _recovery_notice(completed, unconfirmed, taken=await self._named_for_recovery(acted_on))
-        if self.on_dead_turn == "drop":
-            return "dropped"
+            notice = _recovery_notice(
+                await self._completed_for_recovery(completed, deadline),
+                unconfirmed,
+                taken=await self._named_for_recovery(acted_on, deadline),
+            )
         if self.on_dead_turn == "notify":
             # Rides with the next turn: it does not start one.
             # A session event holds MAX_SESSION_EVENT_CHARS: past it, post_event raised and failed every restore.
