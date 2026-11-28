@@ -747,6 +747,20 @@ class TestResponseStreamEnds:
             if collecting:
                 gc.enable()
 
+    def test_a_client_whose_build_request_is_not_a_method_is_left_as_it_is(self):
+        """A client class whose ``build_request`` is no plain method (a ``classmethod``, a ``staticmethod``: what
+        ``httpx.AsyncClient`` may be patched to) is not wrapped, and builds its requests as before: called with the
+        client as an extra argument it raised ``TypeError`` (review of the fix)."""
+
+        class Built(httpx.AsyncClient):
+            @classmethod
+            def build_request(cls, method, url, **kwargs):
+                return httpx.Request(method, url, **kwargs)
+
+        client = Built()
+        _note_posts(client)
+        assert client.build_request("POST", "http://127.0.0.1/mcp", json={}).method == "POST"
+
     async def test_a_tools_list_whose_stream_ends_is_asked_again(self):
         """``tools/list`` changes nothing, so a lost answer is asked for again, as after a lost connection."""
         with _cut_stream_server("eof", cut=("tools/list",)) as (server, url):

@@ -344,10 +344,12 @@ def _note_posts(client: httpx.AsyncClient) -> None:
     the event loop and allocated ~11× a large ``tools/call``'s arguments, and an identity provider's JSON-RPC request
     with the same id passed for the MCP request (review on dca23cb1). Wrapped on the instance, so the client is still
     whatever ``httpx.AsyncClient`` is when the session connects, and through a weak reference to it: the client, its
-    auth and its headers are freed when the session lets go of it, not at a cyclic collection (review of the fix). A
-    client with a ``build_request`` of its own on the instance is left as it is (nothing noted: as on ``main``)."""
-    build = getattr(type(client), "build_request", None)
-    if build is None or "build_request" in getattr(client, "__dict__", {}):
+    auth and its headers are freed when the session lets go of it, not at a cyclic collection (review of the fix).
+    Only a plain method is wrapped: a client with a ``build_request`` of its own on the instance, or whose class has
+    one that is no plain function (a ``classmethod``, a ``staticmethod``), is left as it is (nothing noted: as on
+    ``main``)."""
+    build = inspect.getattr_static(type(client), "build_request", None)
+    if not isinstance(build, types.FunctionType) or "build_request" in getattr(client, "__dict__", {}):
         return
     owner = weakref.ref(client)
 
