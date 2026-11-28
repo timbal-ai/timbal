@@ -307,12 +307,16 @@ class _Answered:
         self.answered = False
         self.read = False
         self.headers = False
+        self.stream: Any = None  # the body stream of the POST's request, once known (``_posted``)
+
+    def answers(self, request_id: Any) -> bool:
+        """Whether ``request_id`` is this request's, matched as the SDK matches it."""
+        return _normalized_id(request_id) == self._request_id
 
     async def send(self, item: Any) -> None:
         root = getattr(getattr(item, "message", None), "root", None)
-        if isinstance(root, mcp_types.JSONRPCResponse | mcp_types.JSONRPCError):
-            if _normalized_id(root.id) == self._request_id:
-                self.answered = True
+        if isinstance(root, mcp_types.JSONRPCResponse | mcp_types.JSONRPCError) and self.answers(root.id):
+            self.answered = True
         await self._writer.send(item)
 
     def __getattr__(self, name: str) -> Any:
@@ -332,20 +336,43 @@ _POSTING: contextvars.ContextVar["_Answered | None"] = contextvars.ContextVar("t
 request in a task of its own, and httpx runs its hooks in the task that sends."""
 
 
-async def _note_request_sent(_request: httpx.Request) -> None:
-    """httpx request hook: a request goes out for the POST being handled (again, after a redirect or an auth
-    challenge), which has no response yet."""
+def _posted(request: httpx.Request) -> "_Answered | None":
+    """The ``_Answered`` of the POST this task handles, when ``request`` is that POST's JSON-RPC request. Not a request
+    an auth flow makes of its own (an identity provider's token endpoint): a failure there is the auth's, and keeps its
+    cause (review on #343). Known by its body the first time (the JSON-RPC id), then by that body's stream: httpx
+    sends a request again after a 307/308 redirect with the same stream and does not read it again (``content`` then
+    raises), and an auth flow's retry sends the request object itself. So the body is parsed once per POST."""
     answered = _POSTING.get()
+    if answered is None or request.method != "POST":
+        return None
+    if answered.stream is not None:
+        return answered if request.stream is answered.stream else None
+    try:
+        payload = json.loads(request.content)
+    except (ValueError, httpx.RequestNotRead):
+        return None
+    if not isinstance(payload, dict) or "method" not in payload or "id" not in payload:
+        return None
+    if not answered.answers(payload["id"]):
+        return None
+    answered.stream = request.stream
+    return answered
+
+
+async def _note_request_sent(request: httpx.Request) -> None:
+    """httpx request hook: the POST's request goes out (again, after a redirect or an auth challenge), with no
+    response yet."""
+    answered = _posted(request)
     if answered is not None:
         answered.headers = False
 
 
 async def _note_response_headers(response: httpx.Response) -> None:
-    """httpx response hook: the response's headers arrived, before an auth flow reads its body. Only a success can
-    carry the request's answer: an error status (the old session's 404 from a server replaced meanwhile, a gateway's
-    5xx) is not a response that ended unanswered, and a read error on its body ends the session as before, so the
-    next request reconnects."""
-    answered = _POSTING.get()
+    """httpx response hook: the headers of the POST's response arrived, before an auth flow reads its body. Only a
+    success can carry the request's answer: an error status (the old session's 404 from a server replaced meanwhile,
+    a gateway's 5xx) is not a response that ended unanswered, and a read error on its body ends the session as before,
+    so the next request reconnects."""
+    answered = _posted(response.request)
     if answered is not None:
         answered.headers = response.is_success
 
@@ -1701,7 +1728,12 @@ class MCPServer(ToolSet):
         prepare = getattr(self.auth, "prepare", None)
         if prepare is not None:
             await prepare()
-        for attempt in (1, 2):
+        # Two retries, each at most once: one after a lost answer (an idempotent request only: a tools/call may have
+        # run), and one reset for a session the server no longer knows (it never saw that request). A retry after a
+        # lost answer can be what finds the session gone (a server replaced after it sent a response's headers), so
+        # the reset still has its turn then (review on #343).
+        asked_again = reset = False
+        while True:
             session = await self._connect()
             owner = self._session_task
             abort = call.abort if call is not None else None
@@ -1723,7 +1755,8 @@ class MCPServer(ToolSet):
                     raise abort.exception()  # type: ignore[misc]
                 if not done:
                     raise TimeoutError(f"MCP server '{self._label}': {what} timed out after {timeout}s")
-                if idempotent and attempt == 1:
+                if idempotent and not asked_again:
+                    asked_again = True
                     logger.warning("MCP connection lost; retrying", server=self.name, what=what)
                     continue
                 raise ConnectionError(f"MCP server '{self._label}': connection lost during {what}")
@@ -1731,7 +1764,8 @@ class MCPServer(ToolSet):
                 return request.result()
             except McpError as e:
                 if _stream_ended(e):  # its response ended unanswered (#292): as a lost connection
-                    if idempotent and attempt == 1:
+                    if idempotent and not asked_again:
+                        asked_again = True
                         logger.warning(
                             "MCP response stream ended without an answer; retrying", server=self.name, what=what
                         )
@@ -1740,7 +1774,8 @@ class MCPServer(ToolSet):
                         f"MCP server '{self._label}': connection lost during {what} (its response ended without an "
                         "answer)"
                     ) from None
-                if attempt == 1 and _is_session_terminated(e):
+                if not reset and _is_session_terminated(e):
+                    reset = True
                     logger.warning(
                         "MCP server no longer knows our session; reconnecting",
                         server=self.name,
@@ -1749,7 +1784,6 @@ class MCPServer(ToolSet):
                     await self._reset_session(owner)
                     continue
                 raise
-        raise AssertionError("unreachable")  # pragma: no cover
 
     # ---------------------------------------------------------- server callbacks
 

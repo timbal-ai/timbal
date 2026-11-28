@@ -324,7 +324,12 @@ class _CutStreamHandler(BaseHTTPRequestHandler):
     - ``html``: a ``200`` whose body is ``text/html``, no answer the SDK can read;
     - ``restarted``: sessions have ids (``s1``, ``s2``, …); the first ``tools/list`` is dropped before any response is
       sent, as a server replaced mid-request does, and the old session is then unknown (404);
-    - ``restarted, 404 cut``: the same, but the first ``tools/list`` gets that 404 at once, with its body cut short.
+    - ``restarted, 404 cut``: the same, but the first ``tools/list`` gets that 404 at once, with its body cut short;
+    - ``restarted, 200 cut``: the same, but the first ``tools/list`` gets ``200`` event-stream headers, and the server
+      goes away before its body ends.
+
+    ``POST /token`` answers ``200`` with a JSON body cut short: an identity provider an auth flow asks for a token.
+    ``/redirect`` answers every request with ``307`` to ``/mcp`` (the trailing-slash redirect of a web framework).
 
     A ``tools/call`` of the tool ``healthy`` is answered, as an event stream, only once a cut call's response has
     ended (``server.cut_done``). ``server.cut`` names the methods answered by ``mode`` (others get a JSON answer);
@@ -368,7 +373,19 @@ class _CutStreamHandler(BaseHTTPRequestHandler):
         data = json.dumps({"jsonrpc": "2.0", "id": request_id, "result": result}).encode()
         return b"event: message" + eol + b"data: " + data + eol + eol
 
+    def _redirected(self):
+        if not self.path.startswith("/redirect"):
+            return False
+        self.rfile.read(int(self.headers.get("Content-Length") or 0))
+        self.send_response(307)
+        self.send_header("Location", "/mcp")
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+        return True
+
     def do_GET(self):
+        if self._redirected():
+            return
         if self.server.mode == "resumed" and self.headers.get("Last-Event-ID") == "1":
             self.server.calls.append("resume")
             self._stream()
@@ -379,9 +396,24 @@ class _CutStreamHandler(BaseHTTPRequestHandler):
         self._empty(405)  # no standalone stream, and no resumption
 
     def do_DELETE(self):
+        if self._redirected():
+            return
         self._empty(204)
 
     def do_POST(self):
+        if self._redirected():
+            return
+        if self.path == "/token":  # an identity provider whose answer is cut short
+            self.rfile.read(int(self.headers.get("Content-Length") or 0))
+            self.server.calls.append("token")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", "64")
+            self.end_headers()
+            self.wfile.write(b'{"access_token": "')
+            self.wfile.flush()
+            self.close_connection = True
+            return
         body = json.loads(self.rfile.read(int(self.headers.get("Content-Length") or 0)) or b"{}")
         method, server = body.get("method"), self.server
         if method == "initialize":
@@ -403,6 +435,12 @@ class _CutStreamHandler(BaseHTTPRequestHandler):
         server.calls.append(method)
         if server.mode.startswith("restarted"):
             session = self.headers.get("Mcp-Session-Id")
+            if session == "s1" and server.mode == "restarted, 200 cut" and not server.cut_done.is_set():
+                server.cut_done.set()
+                self._stream()
+                self._chunk(b": working\n\n")
+                self.close_connection = True
+                return  # replaced after its headers: the body never ends
             if session == "s1" and server.mode == "restarted, 404 cut":
                 self.send_response(404)  # the old session, unknown: its body cut short
                 self.send_header("Content-Type", "application/json")
@@ -548,12 +586,16 @@ class TestResponseStreamEnds:
             finally:
                 await client.close()
 
+    @pytest.mark.parametrize("redirected", [False, True])
     @pytest.mark.parametrize("auth", [None, "reads bodies"])
-    async def test_a_cut_stream_fails_its_own_call_alone(self, auth):
+    async def test_a_cut_stream_fails_its_own_call_alone(self, auth, redirected):
         """Another call in flight on the session gets its answer, on the same session. With an auth flow that reads
         every body, the cut one's read error came out of the SDK's request task and tore the session down, failing
-        both calls (review on #343)."""
+        both calls (review on #343). Also when every request is redirected (307): the redirected request carries the
+        same body, which httpx does not read again, so it is known by that body's stream (review of the fix)."""
         with _cut_stream_server("reset") as (server, url):
+            if redirected:
+                url = url.rsplit("/", 1)[0] + "/redirect"
             client = MCPServer(name="cut", transport="http", url=url, timeout=60, auth=_ReadsBodies() if auth else None)
             try:
                 healthy = asyncio.ensure_future(
@@ -584,19 +626,49 @@ class TestResponseStreamEnds:
             finally:
                 await client.close()
 
-    @pytest.mark.parametrize("mode", ["restarted", "restarted, 404 cut"])
+    @pytest.mark.parametrize("mode", ["restarted", "restarted, 404 cut", "restarted, 200 cut"])
     @pytest.mark.parametrize("auth", [None, "reads bodies"])
     async def test_a_server_replaced_before_it_answers_still_ends_the_session(self, auth, mode):
         """A server that closes the connection before any response (replaced mid-request), or whose error response
         (the old session's 404) is cut short while an auth flow reads it, did not answer with a response that then
         ended: the session ends as before, and ``tools/list``, asked again, reconnects and gets its answer. Kept as a
         failure of the request alone, the retry went out on the old session, unknown to the new server, and failed
-        (``Session terminated``; reviews of the fix for #343's review)."""
+        (``Session terminated``; reviews of the fix for #343's review). A server replaced after it sent ``200``
+        headers: the request fails alone, its retry finds the old session gone (404), and the session is reset once
+        more for it, as for a first attempt: it reconnects and gets its answer (review on 265cab73)."""
         with _cut_stream_server(mode, cut=("tools/list",)) as (server, url):
             client = MCPServer(name="cut", transport="http", url=url, timeout=60, auth=_ReadsBodies() if auth else None)
             try:
                 assert await asyncio.wait_for(client.resolve(), 10) == []
                 assert server.inits == 2
+            finally:
+                await client.close()
+
+    async def test_a_token_request_cut_short_keeps_its_cause(self):
+        """An auth flow that asks an identity provider for a token before the request, which answers ``200`` and cuts
+        its body: that response is not the MCP request's, so its read error is not taken for an answer that ended. The
+        connection fails with the error itself, as on ``main`` (review on 265cab73: it read "the response ended
+        without an answer" though the MCP server received nothing)."""
+
+        class TokenFirst(httpx.Auth):
+            requires_response_body = True
+
+            def __init__(self, token_url):
+                self.token_url = token_url
+
+            def auth_flow(self, request):
+                yield httpx.Request("POST", self.token_url, data={"grant_type": "client_credentials"})
+                yield request
+
+        with _cut_stream_server("eof") as (server, url):
+            token_url = url.rsplit("/", 1)[0] + "/token"
+            client = MCPServer(name="cut", transport="http", url=url, timeout=60, auth=TokenFirst(token_url))
+            try:
+                with pytest.raises(ConnectionError) as failed:
+                    await asyncio.wait_for(client.resolve(), 10)
+                assert "RemoteProtocolError" in str(failed.value), failed.value
+                assert "ended without an answer" not in str(failed.value)
+                assert server.inits == 0 and server.calls[0] == "token"
             finally:
                 await client.close()
 
