@@ -614,6 +614,17 @@ async def interrupted(c):
     await c.settle()
 
 
+async def steered_then_interrupted(c):
+    """A message steered into the running turn, then the turn stopped (whether the turn took it first is up to the
+    timing). A restart neither loses it nor answers it twice. (Where it goes when the stopped turn took it and its
+    stored run does not show it is not checked here: ``TestSteeredMessages`` pins that, a known gap.)"""
+    await c.send("work")
+    if await c.until(lambda: c.calls["work"] or c.at_rest()):
+        await c.send("also", mode="steer")
+        await c.send("stop", mode="interrupt")
+    await c.settle()
+
+
 async def interrupted_as_it_ends(c):
     """The interrupt comes when the turn's tool is done and the turn is ending: with the trace store away it
     is still busy then, waiting for its trace."""
@@ -721,6 +732,7 @@ SCENARIOS = {
     "questioned": questioned,
     "woken": woken,
     "interrupted": interrupted,
+    "steered_then_interrupted": steered_then_interrupted,
     "interrupted_as_it_ends": interrupted_as_it_ends,
     "cut_now": cut_now,
     "batch": batch,

@@ -2291,6 +2291,67 @@ class TestSteeredMessages:
         assert messages == [start.id, sent.id]
         await session.close()
 
+    @pytest.mark.xfail(
+        strict=True,
+        reason="Known gap: _recover's traced-but-cut branch ignores in_flight.stopped and queues the message again "
+        "behind the stop. The fix names it in a recovery notice instead, which has to quote it as the guardrails "
+        "left it (the screening of what recovery notices quote is being reworked): fixed on top of that.",
+    )
+    @pytest.mark.parametrize("stop", ["only_its_message_stored", "stored_with_the_turn"])
+    @pytest.mark.parametrize("on_dead_turn", ["continue", "notify"])
+    async def test_one_steered_into_a_turn_its_user_stopped_is_not_queued_again(self, db, stop, on_dead_turn):
+        """The turn has run a tool and taken a steered message; the user stops it before it records a call for
+        that message, and the process dies with the trace store away (the stored run shows neither). Live, the
+        stop cut the turn with the message in its memory, and nothing acted on it again. Restored, it should not
+        be queued behind the stop either, where it would read as the user's latest words: the next turn should
+        be told about it as something the user stopped, as for a stopped turn that had run no tool call."""
+        provider, store = db
+        first = Gate()
+        session = ChatSession(steering_agent(provider, first, Gate(released=True)), session_store=store)
+        about_to_dispatch, record = asyncio.Event(), session._note_dispatch
+
+        async def held(in_flight, agent_path, calls):
+            if any(name == "second" for _, name, _ in calls):
+                about_to_dispatch.set()  # the write that would record it never lands
+                await asyncio.Event().wait()
+            await record(in_flight, agent_path, calls)
+
+        session._note_dispatch = held
+        session.send("start also")
+        await asyncio.wait_for(first.entered.wait(), 30)
+        provider.crashed = True  # what is stored of the run from here on never lands
+        also = session.send("also", mode="steer")
+        first.release.set()
+        await asyncio.wait_for(about_to_dispatch.wait(), 30)  # it took the steered message, and is acting on it
+        session.send("never mind", mode="interrupt", defer_cut=True)
+        if stop == "stored_with_the_turn":
+            session._in_flight["stopped"] = True  # the cut reached the turn; the process died before it ended
+            session._persist()
+        await session.flush()
+        stored = await store.load(session.id)
+        assert [call["name"] for call in stored.in_flight["dispatched"]] == ["first"]
+        assert [(e["id"], e.get("steered", False)) for e in stored.in_flight["events"]][1:] == [(also.id, True)]
+        await crash(session)
+        provider.crashed = False
+
+        second = Gate(released=True)
+        agent = steering_agent(provider, Gate(released=True), second)
+        restored = await ChatSession.from_store(agent, store, session.id, on_dead_turn=on_dead_turn)
+        assert also.id not in [p["event_id"] for p in restored.state()["pending"]], "queued behind the stop"
+        started = await records(restored, "turn_started", 2 if on_dead_turn == "continue" else 1, after=0)
+        await until(lambda: not restored.busy and not restored.pending_messages() and not restored._wakes)
+        assert not any(also.id in (s["trigger"].get("event_ids") or []) for s in started)
+        assert second.calls == 0
+        outputs = root_outputs(restored)
+        assert outputs[-1].output.collect_text() == "echo: never mind"
+        # Not lost: a turn read it, named as what the user stopped.
+        memory = []
+        for output in outputs:
+            memory += [str(m.get("content")) for m in (await restored._load_run(output.run_id)).root_span().memory]
+        notice = next(text for text in memory if "stopped that turn" in text)
+        assert '"also"' in notice
+        await restored.close()
+
     async def test_an_app_event_steered_in_stays_with_the_turn_too(self, db):
         provider, store = db
         first, second = Gate(), Gate()
