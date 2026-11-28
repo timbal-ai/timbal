@@ -318,6 +318,7 @@ class _CutStreamHandler(BaseHTTPRequestHandler):
     - ``event id``: an event that carries an id (and ``retry: 10``), then the end: the SDK resumes from it, and this
       server refuses the resumption (405);
     - ``resumed``: the same, and the resumption (GET with ``Last-Event-ID``) sends the answer;
+    - ``resume cut``: the same, and the resumption answers ``200`` and cuts its body;
     - ``cut in an event``: the stream ends inside an event, after its ``id`` line: no event was dispatched;
     - ``answer``, ``gzip answer``, ``bare cr answer``: the answer, as the last bytes of the stream (gzip-encoded, or
       with bare CR line endings, which the SDK's parser dispatches only at the end of the stream);
@@ -405,6 +406,10 @@ class _CutStreamHandler(BaseHTTPRequestHandler):
             self._chunk(self._answer(self.server.request_id))
             self._chunk(b"")
             self.close_connection = True
+            return
+        if self.server.mode == "resume cut" and self.headers.get("Last-Event-ID") == "1":
+            self._stream()  # the resumption's 200, its body cut short
+            self._chunk(b": working\n\n")
             return
         self._empty(405)  # no standalone stream, and no resumption
 
@@ -516,7 +521,7 @@ class _CutStreamHandler(BaseHTTPRequestHandler):
             self.close_connection = True
             return
         self._stream()
-        if mode in ("event id", "resumed"):
+        if mode in ("event id", "resumed", "resume cut"):
             note = {"jsonrpc": "2.0", "method": "notifications/message", "params": {"level": "info", "data": "x"}}
             self._chunk(b"id: 1\nretry: 10\ndata: %s\n\n" % json.dumps(note).encode())
         elif mode == "cut in an event":  # the body ends right after: the event never completes
@@ -578,13 +583,15 @@ class TestResponseStreamEnds:
     is done with the stream (and with resuming it), so a request whose answer did come is never failed."""
 
     @pytest.mark.parametrize(
-        "mode", ["eof", "reset", "cut in an event", "event id", "json reset", "json garbage", "html"]
+        "mode", ["eof", "reset", "cut in an event", "event id", "resume cut", "json reset", "json garbage", "html"]
     )
     @pytest.mark.parametrize("auth", [None, "reads bodies"])
     async def test_a_tool_call_whose_stream_ends_unanswered_fails_at_once(self, mode, auth):
         """Also when the stream is cut inside an event after its ``id`` (no event was dispatched, so the SDK has
         nothing to resume from), when the SDK resumes and the resumption fails (it gives up after two tries), and when
-        a JSON answer is cut short or is not JSON (the SDK passes the session the error instead of an answer). The
+        a JSON answer is cut short or is not JSON (the SDK passes the session the error instead of an answer). Also when
+        the resumption's own body is cut while an auth flow reads it: the SDK catches that error itself, so the session
+        stays up (Bugbot on 5e22dc69). The
         session stays up: nothing reconnects (review on #343), also with an auth flow that reads every body before
         the SDK does, whose read error the SDK did not catch."""
         with _cut_stream_server(mode) as (server, url):

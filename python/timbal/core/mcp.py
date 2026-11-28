@@ -313,7 +313,9 @@ class _Answered:
         return _normalized_id(request_id) == self._request_id
 
     def owns_read_error(self, error: httpx.RequestError) -> bool:
-        """HTTPX attaches the request to body read errors, including those from separate auth clients."""
+        """Whether ``error`` was raised for the POST's own request that got a successful response: httpx attaches the
+        request to every read error, so one from an identity provider (through the session's client or a separate one
+        an auth flow keeps) is that provider's request, and keeps its cause (review on 5e22dc69)."""
         try:
             return error.request is self.successful_request
         except RuntimeError:  # Custom auth may raise a RequestError without an attached request.
@@ -333,9 +335,12 @@ _RESPONSE_READ_ERRORS = (httpx.ReadError, httpx.RemoteProtocolError)
 """The errors of a response that fails as it is read (the connection reset, the body cut short): the SDK catches them
 while it reads a body itself, but an auth flow with ``requires_response_body`` reads the body first, inside the POST,
 and one raised there ended the SDK's request task and with it the transport, failing every call on the session. Only
-once the headers of a successful response arrived: the same errors before any response (a server replaced
-mid-request, ``Server disconnected without sending a response``), or on an error response's body, end the session as
-they always did, so the next request reconnects instead of going out on a session the new server does not know."""
+an error raised for the POST's own request that got a successful response's headers (``_Answered.owns_read_error``:
+httpx attaches the request to a read error): the same errors before any response (a server replaced mid-request,
+``Server disconnected without sending a response``), on an error response's body, or on a response the POST's request
+did not get (an identity provider's, through the session's client or one of the auth flow's own), end the session as
+they always did, with their cause, so the next request reconnects instead of going out on a session the new server
+does not know."""
 
 _POSTING: contextvars.ContextVar["_Answered | None"] = contextvars.ContextVar("timbal_mcp_posting", default=None)
 """The request the SDK is POSTing in this task (its ``_Answered``), for the session's httpx client and hooks: the SDK
@@ -385,10 +390,10 @@ def _posted(request: httpx.Request) -> "_Answered | None":
 
 async def _note_request_sent(_request: httpx.Request) -> None:
     """httpx request hook: a request goes out while the SDK handles a POST in this task, with no response yet: the
-    POST's (again, after a redirect or an auth challenge) or one an auth flow makes of its own. A read error is the
-    latest request's, so it counts as the POST's response failing only while that request is the POST's, with a
-    success's headers: a token request an auth flow makes after the POST's ``200`` keeps its cause (review of the
-    fix: those headers were still counted for it)."""
+    POST's (again, after a redirect or an auth challenge) or one an auth flow makes of its own. Whatever it was, the
+    POST has no successful response now (``successful_request``) until ``_note_response_headers`` says so for one of
+    its own. The SDK's resumption GETs clear it too, after the POST's response was read: the SDK catches their errors
+    (``_handle_reconnection``), so none of them reaches the wrapper."""
     answered = _POSTING.get()
     if answered is not None:
         answered.successful_request = None
@@ -396,9 +401,9 @@ async def _note_request_sent(_request: httpx.Request) -> None:
 
 async def _note_response_headers(response: httpx.Response) -> None:
     """httpx response hook: the headers of the POST's response arrived, before an auth flow reads its body. Only a
-    success can carry the request's answer: an error status (the old session's 404 from a server replaced meanwhile,
-    a gateway's 5xx) is not a response that ended unanswered, and a read error on its body ends the session as before,
-    so the next request reconnects."""
+    success can carry the request's answer, so only a success's request is noted (``successful_request``): an error
+    status (the old session's 404 from a server replaced meanwhile, a gateway's 5xx) is not a response that ended
+    unanswered, and a read error on its body ends the session as before, so the next request reconnects."""
     answered = _posted(response.request)
     if answered is not None and response.is_success:
         answered.successful_request = response.request
@@ -411,9 +416,9 @@ def _fail_unanswered(get_session_id: Any) -> None:
     When a response was read for the request and the SDK is done with the POST without its answer having gone through
     (the stream ended, the body was cut short or was not JSON), nothing will answer it, and the SDK left it pending:
     ``_request`` waited its whole ``timeout``. So does a body of a type the SDK cannot read an answer from
-    (``_handle_unexpected_content_type``). A response that failed as an auth flow read it, after its headers and before
-    the SDK read it, counts as read (``_RESPONSE_READ_ERRORS``): the SDK's request task ended on it, and the transport
-    and every call with it. Wrapped for this session's transport alone: the request then gets a connection-closed
+    (``_handle_unexpected_content_type``). A successful response whose body failed as an auth flow read it, before the
+    SDK read it, counts as read (``_RESPONSE_READ_ERRORS``, an error raised for that response's request): the SDK's
+    request task ended on it, and the transport and every call with it. Wrapped for this session's transport alone: the request then gets a connection-closed
     error through the SDK's own writer, in the SDK's task, after all the response did send, which ``_request`` raises
     as ``ConnectionError``. Decided once the SDK is done with the POST, not from its bytes, which an auth flow may read
     first, which may be compressed, and whose last event the SDK may dispatch only at their end. A POST with no body
