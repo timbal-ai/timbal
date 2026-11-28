@@ -526,6 +526,13 @@ def _elsewhere(owner: asyncio.AbstractEventLoop | None, loop: asyncio.AbstractEv
     return owner is not None and owner is not loop and not owner.is_closed()
 
 
+def _read_outcome(future: asyncio.Future) -> None:
+    """Done callback for a future whose outcome is read elsewhere: marks its exception as read, which asyncio would
+    otherwise report as never retrieved once the future is collected."""
+    if not future.cancelled():
+        future.exception()
+
+
 def _gone(owner: asyncio.AbstractEventLoop | None, loop: asyncio.AbstractEventLoop) -> bool:
     """Whether ``owner`` is another event loop than ``loop`` that has closed: what it held went with it."""
     return owner is not None and owner is not loop and owner.is_closed()
@@ -1653,6 +1660,10 @@ class MCPServer(ToolSet):
         request = self._request(send, what=what, idempotent=idempotent, call=call, timeout=timeout)
         there = asyncio.run_coroutine_threadsafe(request, loop)  # a thread-safe future: its state is read from here
         handed = asyncio.wrap_future(there)
+        # Its outcome is read from ``there``, also when its loop closed before the result reached ``handed``: an
+        # error copied here, whether the request failed or this caller stopped waiting, would be reported as never
+        # retrieved (Bugbot on #346).
+        handed.add_done_callback(_read_outcome)
         waiting: set[asyncio.Future] = {handed}
         here = asyncio.get_running_loop()
         abort = call.abort if call is not None and call.abort.get_loop() is here else None  # raced on its own loop

@@ -2946,6 +2946,46 @@ class TestCallsFromAnotherLoop:
             stop()
 
     @pytest.mark.parametrize("what", ["tools/call", "tools/list"])
+    def test_a_handed_request_that_fails_there_leaves_no_unread_error_here(self, monkeypatch, what):
+        """The request fails on the session's loop (the tool's error, a timeout, a lost connection): the caller gets
+        that error, read from the hand-off's thread-safe future, and its copy on the caller's loop is read too, so
+        asyncio reports nothing as never retrieved when that copy is collected (Bugbot on #346: it reported it once
+        the cycle through the error's traceback was collected, on every failed call made from another loop)."""
+        from timbal.core import mcp as mcp_module
+
+        class Boom(Exception):
+            pass
+
+        opened, handed = [], []
+        self.fake_session(monkeypatch, opened)
+        wrap_future = asyncio.wrap_future
+
+        def kept(future, **kwargs):
+            handed.append(wrap_future(future, **kwargs))
+            return handed[-1]
+
+        monkeypatch.setattr(mcp_module.asyncio, "wrap_future", kept)
+        owner_loop, stop = TestCloseOnAnotherLoop.owner_thread()
+        server = MCPServer(transport="stdio", command="unused")
+
+        async def fails_there(_session):
+            raise Boom("the tool failed")
+
+        async def call():
+            with pytest.raises(Boom):
+                await server._request(fails_there, what=what, idempotent=what == "tools/list")
+            await asyncio.sleep(0)  # (callbacks of the copy run)
+            assert len(handed) == 1 and handed[0].done()
+            assert not handed[0]._log_traceback  # (asyncio's own mark: an exception set and never read)
+
+        try:
+            asyncio.run_coroutine_threadsafe(server._connect(), owner_loop).result(10)
+            asyncio.run(asyncio.wait_for(call(), 10))
+            asyncio.run_coroutine_threadsafe(server.close(), owner_loop).result(10)
+        finally:
+            stop()
+
+    @pytest.mark.parametrize("what", ["tools/call", "tools/list"])
     def test_a_handed_request_cancelled_by_its_loop_is_a_lost_connection(self, monkeypatch, what):
         """The session's loop shuts down (its tasks cancelled, then closed) with the request in it: the caller, cut by
         nobody, gets a lost connection, as for a dead transport (a ``CancelledError`` reached it, and its tool call
