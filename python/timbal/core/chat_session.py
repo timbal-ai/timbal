@@ -582,13 +582,16 @@ def _tool_calls(context: RunContext, dispatched: list[dict[str, Any]] | tuple = 
     record holds the turn's calls only, in the order they ran. What the model asked for and did not run (an answer
     a 'now' message cut, a batch that never got its record) is not one of them, nor is an earlier turn's call.
     The trace says what became of each: its result as the model was told it (what follows the call in the turn's
-    own memory, :func:`_own_part`), else its span (``metadata.tool_call_id``, set as the tool starts, and its tool),
-    ended by itself, not cut. Each is paired by its id and its tool, in order: a provider may give calls of several
-    steps one id (``call_0``), also a call a resume ran before the turn's first model call. A ``call_tool`` call
-    (``tool_search="dispatch"``) ran as the tool it names, under that tool's span: paired by its id. A span no
+    own memory, :func:`_own_part`), else its span (``metadata.tool_call_id``, set as the tool starts, and the tool it
+    ran as), ended by itself, not cut. Each is paired in the order the calls ran: a provider may give calls of
+    several steps one id (``call_0``), also a call a resume ran before the turn's first model call. A ``call_tool``
+    call (``tool_search="dispatch"``) ran as the tool it names, under that tool's span (``ran_as``). A span no
     recorded call accounts for (a record written before every call was kept: main recorded a reused id once) is
     listed as it is.
     """
+    from .agent import is_call_tool_name
+    from .tool_result_offload import LEGACY_READ_OFFLOADED_NAMES, READ_OFFLOADED_TOOL
+
     root = context.root_span()
     llm_path = f"{root.path}.llm"
     children = [span for span in context._trace.as_records() if span.parent_call_id == root.call_id]
@@ -613,27 +616,32 @@ def _tool_calls(context: RunContext, dispatched: list[dict[str, Any]] | tuple = 
                 if name is not None:
                     told.setdefault((block.get("id"), name), []).append(block)
     spans = [span for span in children if span.path != llm_path]
-    # Each record's span, in order: by its id and tool for all of them first (so none takes another's), then by its
-    # id alone (a dispatch runs under the tool it names, a call under a tool's older name under the tool's span),
-    # then, for a span that recorded no id, by its tool.
-    span_of: dict[int, Any] = {}
     taken: set[int] = set()
-    for matches in (
-        lambda record, span_id, span_name: span_id == record.get("id") and span_name == record.get("name"),
-        lambda record, span_id, _span_name: span_id == record.get("id"),
-        lambda record, span_id, span_name: span_id is None and span_name == record.get("name"),
-    ):
-        for index, record in enumerate(dispatched):
-            if index in span_of:
-                continue
-            for span in spans:
-                metadata = span.metadata if isinstance(span.metadata, dict) else {}
-                if id(span) not in taken and matches(
-                    record, metadata.get("tool_call_id"), span.path.rsplit(".", 1)[-1]
-                ):
-                    span_of[index] = span
-                    taken.add(id(span))
-                    break
+
+    def first(matches: Callable[[Any, str], bool]) -> Any:
+        for span in spans:
+            metadata = span.metadata if isinstance(span.metadata, dict) else {}
+            if id(span) not in taken and matches(metadata.get("tool_call_id"), span.path.rsplit(".", 1)[-1]):
+                taken.add(id(span))
+                return span
+        return None
+
+    # Each record's span, in the order the calls ran (so none takes a later call's), by its id and the tool it ran
+    # as: its own, the one a dispatch names (``ran_as``), the read-back tool for its older names. A dispatch whose
+    # record does not say (main's), by its id. A span that recorded no id, by its tool.
+    span_of: dict[int, Any] = {}
+    for index, record in enumerate(dispatched):
+        call_id, name = record.get("id"), record.get("name") or "?"
+        names = {name, *([record["ran_as"]] if isinstance(record.get("ran_as"), str) else [])}
+        if name in LEGACY_READ_OFFLOADED_NAMES:
+            names.add(READ_OFFLOADED_TOOL)
+        span = first(lambda span_id, span_name, call_id=call_id, names=names: span_id == call_id and span_name in names)
+        if span is None and is_call_tool_name(name) and "ran_as" not in record:
+            span = first(lambda span_id, _span_name, call_id=call_id: span_id == call_id)
+        if span is None:
+            span = first(lambda span_id, span_name, names=names: span_id is None and span_name in names)
+        if span is not None:
+            span_of[index] = span
 
     completed, unconfirmed = [], []
     for index, record in enumerate(dispatched):
@@ -2652,11 +2660,15 @@ class ChatSession:
         # and a message steered in is acted on by any dispatch after it (_acted_on). And every call it runs is
         # recorded, the same id, tool and arguments as an earlier one included: a provider whose ids repeat
         # (``call_0``) gives a retry of a failed call exactly that, and the retry may have run (_tool_calls).
+        from .agent import is_call_tool_name
+
         in_flight["dispatches"] = seq = in_flight.get("dispatches", 0) + 1
-        recorded.extend(
-            {"id": call_id, "name": name, "input": _brief(arguments, 200), "seq": seq}
-            for call_id, name, arguments in calls
-        )
+        for call_id, name, arguments in calls:
+            record = {"id": call_id, "name": name, "input": _brief(arguments, 200), "seq": seq}
+            target = arguments.get("name") if is_call_tool_name(name) and isinstance(arguments, dict) else None
+            if isinstance(target, str):
+                record["ran_as"] = target  # a dispatch runs under the tool it names (Agent._dispatched)
+            recorded.append(record)
         # What the turn had of each user message steered into it (its input guardrails screened it as it took it),
         # stored with these calls before they run: a restart quotes no more of it (_named_for_recovery).
         texts: dict[str, str | None] | None = None

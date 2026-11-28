@@ -1190,6 +1190,7 @@ class TestRestore:
         await asyncio.wait_for(gate.entered.wait(), 30)
         dispatched = (await store.load(session.id)).in_flight["dispatched"]
         assert [call["name"] for call in dispatched] == ["call_tool", "call_tool"]  # as the model asked for them
+        assert [call.get("ran_as") for call in dispatched] == ["lookup", "work"]  # under the tool it names
         await crash(session)
         provider.crashed = False
 
@@ -2282,6 +2283,54 @@ def test_two_calls_of_one_batch_with_one_id_take_no_result_of_the_other():
     ]
     completed, unconfirmed = _tool_calls(_dead_run(given, own, [(batch, "success")], tools), dispatched)
     assert completed == ["lookup({}) → looked up"] and unconfirmed == ["charge({})"]
+
+
+def test_a_direct_call_takes_no_span_of_an_earlier_dispatch_with_its_id():
+    """``tool_search="dispatch"`` and ids that repeat (``call_0``): ``call_tool(name="charge")`` charged 5 under the
+    ``charge`` span; then the model called ``charge`` itself, for 500, and the crash cut it. Matched by id and tool
+    for every call before the dispatch was matched at all, the direct call took the dispatch's span: "charge
+    (500) → charged 5", and the cut charge was not among those that may have run. Each call is matched in order,
+    as the tool it ran as (a dispatch: the tool it names)."""
+    from timbal.core.chat_session import _tool_calls
+
+    dispatch_input = {"name": "charge", "arguments": {"amount": 5}}
+    given = [{"role": "user", "content": [{"type": "text", "text": "pay"}]}]
+    dispatch = {
+        "role": "assistant",
+        "content": [{"type": "tool_use", "id": "call_0", "name": "call_tool", "input": dispatch_input}],
+    }
+    direct = {
+        "role": "assistant",
+        "content": [{"type": "tool_use", "id": "call_0", "name": "charge", "input": {"amount": 500}}],
+    }
+    own = [dispatch, _result("call_0", "charged 5"), direct]
+    context = _dead_run(
+        given, own, [(dispatch, "success"), (direct, "success")], [("charge", "call_0", "charged 5", True)]
+    )
+    cut = next(span for span in context._trace.as_records() if span.path == "agent.charge")
+    context._trace["tool-cut"] = {
+        "path": "agent.charge",
+        "call_id": "tool-cut",
+        "parent_call_id": "root",
+        "t0": 20,
+        "t1": 21,
+        "input": {"amount": 500},
+        "status": {"code": "cancelled", "reason": "interrupted"},
+        "metadata": {"tool_call_id": "call_0"},
+    }
+    assert cut.output == "charged 5"
+    dispatched = [
+        {"id": "call_0", "name": "call_tool", "input": repr(dispatch_input), "seq": 1, "ran_as": "charge"},
+        {"id": "call_0", "name": "charge", "input": "{'amount': 500}", "seq": 2},
+    ]
+    completed, unconfirmed = _tool_calls(context, dispatched)
+    assert completed == [f"call_tool({repr(dispatch_input)}) → charged 5"]
+    assert unconfirmed == ["charge({'amount': 500})"]
+    # Without the memory (a compaction): the same, from the spans alone.
+    context.root_span().memory = given + [{"role": "user", "content": [{"type": "text", "text": "compacted"}]}]
+    completed, unconfirmed = _tool_calls(context, dispatched)
+    assert completed == [f"call_tool({repr(dispatch_input)}) → charged 5"]
+    assert unconfirmed == ["charge({'amount': 500})"]
 
 
 def test_a_notice_too_long_for_a_session_event_keeps_the_calls_that_may_have_run():
