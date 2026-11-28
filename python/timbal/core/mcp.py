@@ -571,6 +571,10 @@ class _Left:
 # How many times close() comes back to wait for closes still running before it counts what is owed.
 _SETTLE_ROUNDS = 3
 
+_HANDOFF_POLL_S = 1.0
+"""How often the caller of a request run on another loop (``_request_on``) checks that loop still runs: its timeout
+runs there, and a loop that stops or closes with the request in it leaves the caller nothing to wait for."""
+
 
 async def _wait_all_closed(tasks: set[asyncio.Task], label: str, timeout: float | None = None) -> None:
     """``_wait_closed`` for several closes at once, for at most ``timeout`` seconds: the closes go on after it."""
@@ -1546,13 +1550,30 @@ class MCPServer(ToolSet):
         """
         if timeout is _USE_SERVER_TIMEOUT:
             timeout = self.timeout
+        elsewhere = self._session_loop_elsewhere()
+        if elsewhere is not None:
+            return await self._request_on(elsewhere, send, what=what, idempotent=idempotent, call=call, timeout=timeout)
         prepare = getattr(self.auth, "prepare", None)
         if prepare is not None:
             await prepare()
+        here = asyncio.get_running_loop()
         for attempt in (1, 2):
             session = await self._connect()
+            # Again after the awaits above: another loop may have opened the session meanwhile (during prepare(), or
+            # while this call waited for the lock), and a retry reconnects (review of the fix for #340). A session
+            # forgotten there (its loop had closed) is replaced, and checked the same way.
+            for _ in range(3):
+                elsewhere = self._session_loop_elsewhere()
+                if elsewhere is not None:
+                    return await self._request_on(
+                        elsewhere, send, what=what, idempotent=idempotent, call=call, timeout=timeout
+                    )
+                if self._session is session:
+                    break
+                session = await self._connect()
             owner = self._session_task
-            abort = call.abort if call is not None else None
+            # The caller's abort future, raced where it was made: one of another loop is _request_on's to race.
+            abort = call.abort if call is not None and call.abort.get_loop() is here else None
             if call is not None:
                 call.session = session  # before the request can reach the server
             request: asyncio.Future = asyncio.ensure_future(send(session))
@@ -1564,7 +1585,7 @@ class MCPServer(ToolSet):
                     waiting.add(abort)
                 done, _ = await asyncio.wait(waiting, timeout=timeout, return_when=asyncio.FIRST_COMPLETED)
             finally:
-                if not request.done():
+                if not request.done() and not request.get_loop().is_closed():  # a closed loop has nothing to cancel
                     request.cancel()
             if request not in done:
                 if abort is not None and abort in done:
@@ -1588,6 +1609,74 @@ class MCPServer(ToolSet):
                     continue
                 raise
         raise AssertionError("unreachable")  # pragma: no cover
+
+    def _session_loop_elsewhere(self) -> asyncio.AbstractEventLoop | None:
+        """The loop of a live session this server has on another loop than the running one (a standalone server used
+        from two threads), whose requests run there (``_request_on``); ``None`` when the session is this loop's, or
+        there is none. A session whose loop has closed went with it: forgotten here, and the call opens one on its
+        own loop (it used the dead session and waited for an answer that never came)."""
+        owner = self._session_task
+        if owner is None or owner.done():
+            return None
+        loop = owner.get_loop()
+        if loop is asyncio.get_running_loop():
+            return None
+        if loop.is_closed():
+            if self._session_task is owner:
+                self._forget_session(owner)
+            return None
+        return loop
+
+    async def _request_on(
+        self,
+        loop: asyncio.AbstractEventLoop,
+        send: Callable[[ClientSession], Awaitable[T]],
+        *,
+        what: str,
+        idempotent: bool,
+        call: "_InflightCall | None",
+        timeout: float | None,
+    ) -> T:
+        """A request made on another loop than its session's, run on the session's loop (#340): its owner task, locks
+        and streams are that loop's, and driven from the caller's thread a request worked only by luck (the session's
+        loop need not wake for its answer). Awaited here, raced against the call's abort future when it is this loop's
+        (a hand-off on to a third loop leaves it to the first); cutting the caller cancels the request there. One
+        cancelled there (its loop shutting down), or whose loop stops or closes with it, is a lost connection, not
+        asked again from here. A session whose loop is not running (an ``asyncio.Runner`` between two ``run()``
+        calls) cannot answer until it runs again: refused at once."""
+        if not loop.is_running():
+            raise RuntimeError(
+                f"MCP server {self._label!r}: its session belongs to an event loop that is not running (an "
+                f"asyncio.Runner between two run() calls), so {what} cannot run until it does. Make the call on that "
+                "loop, or close() the server there so that this loop opens its own session."
+            )
+        request = self._request(send, what=what, idempotent=idempotent, call=call, timeout=timeout)
+        there = asyncio.run_coroutine_threadsafe(request, loop)  # a thread-safe future: its state is read from here
+        handed = asyncio.wrap_future(there)
+        waiting: set[asyncio.Future] = {handed}
+        here = asyncio.get_running_loop()
+        abort = call.abort if call is not None and call.abort.get_loop() is here else None  # raced on its own loop
+        if abort is not None:
+            waiting.add(abort)
+        try:
+            # The request's own timeout runs there. This only notices that its loop stopped (a Runner whose run()
+            # returned: nothing runs the request until it runs again) or closed with the request in it.
+            while True:
+                done, _ = await asyncio.wait(waiting, timeout=_HANDOFF_POLL_S, return_when=asyncio.FIRST_COMPLETED)
+                if done or there.done() or not loop.is_running():
+                    break
+        finally:
+            if not there.done() and not loop.is_closed():
+                handed.cancel()  # cancels the request on its loop (a closed one has nothing left to cancel)
+        if abort is not None and abort in done:
+            raise abort.exception()  # type: ignore[misc]
+        if there.done() and not there.cancelled():
+            return there.result()  # also when its loop closed before the result reached ``handed``
+        # Cancelled there (its loop shutting down), or its loop stopped or closed with it: the connection was lost, as
+        # a dead transport is reported, not a cut of this caller, and never asked again from here: the session it
+        # would go to is the one going away (review of the fix for #340).
+        stopped = "" if there.done() else " (the session's event loop stopped with the request in it)"
+        raise ConnectionError(f"MCP server '{self._label}': connection lost during {what}{stopped}")
 
     # ---------------------------------------------------------- server callbacks
 

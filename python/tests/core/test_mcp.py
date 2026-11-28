@@ -1478,7 +1478,7 @@ class TestCloseOnAnotherLoop:
         import threading
 
         loop = asyncio.new_event_loop()
-        thread = threading.Thread(target=loop.run_forever)
+        thread = threading.Thread(target=loop.run_forever, daemon=True)  # a stuck loop never holds the process
         thread.start()
 
         async def cancel_the_rest():  # every task still pending there, cancelled and awaited on its loop
@@ -1488,11 +1488,15 @@ class TestCloseOnAnotherLoop:
             await asyncio.gather(*others, return_exceptions=True)
 
         def stop():
-            if loop.is_running():
-                asyncio.run_coroutine_threadsafe(cancel_the_rest(), loop).result(10)
-            loop.call_soon_threadsafe(loop.stop)
-            thread.join(10)
-            loop.close()
+            try:
+                if loop.is_running():
+                    asyncio.run_coroutine_threadsafe(cancel_the_rest(), loop).result(10)
+            finally:  # stopped whatever that left (a task that would not end: a broken change under test)
+                if not loop.is_closed():
+                    loop.call_soon_threadsafe(loop.stop)
+                    thread.join(10)
+                    if not thread.is_alive():
+                        loop.close()
 
         return loop, stop
 
@@ -2834,6 +2838,323 @@ class TestInflightCallsPerSession:
             assert server._inflight == {theirs.key: theirs}
             tried += 1
         assert tried >= 1
+
+
+class TestCallsFromAnotherLoop:
+    """A standalone server's session belongs to the loop that opened it (its owner task, its streams). A request made
+    on another loop runs on the session's loop, awaited where it was made (#340): used from the caller's loop, the
+    session's streams were driven from the wrong thread, and a call worked only by luck."""
+
+    @staticmethod
+    def fake_session(monkeypatch, opened):
+        """A transport that connects at once, on the loop that opens it, and stays up until closed."""
+
+        async def run_session(_self, ready, closed):
+            session = object()
+            opened.append((session, asyncio.get_running_loop()))
+            ready.set_result(session)
+            await closed.wait()
+
+        monkeypatch.setattr(MCPServer, "_run_session", run_session)
+
+    @staticmethod
+    async def where(session):
+        """A request that answers where it ran, and on which session."""
+        return asyncio.get_running_loop(), session
+
+    def test_a_call_from_another_loop_runs_on_the_sessions_loop(self, monkeypatch):
+        opened = []
+        self.fake_session(monkeypatch, opened)
+        owner_loop, stop = TestCloseOnAnotherLoop.owner_thread()
+        server = MCPServer(transport="stdio", command="unused")
+        try:
+            asyncio.run_coroutine_threadsafe(server._connect(), owner_loop).result(10)
+            ran_on, session = asyncio.run(asyncio.wait_for(server._request(self.where, what="tools/call"), 10))
+            assert ran_on is owner_loop and session is opened[0][0] and len(opened) == 1
+            asyncio.run_coroutine_threadsafe(server.close(), owner_loop).result(10)
+        finally:
+            stop()
+
+    def test_a_call_cut_where_it_was_made_is_cut_on_the_sessions_loop(self, monkeypatch):
+        """The caller is cancelled while its request waits on the session's loop: the request is cancelled there too,
+        and nothing of it is left running."""
+        import threading
+
+        opened, started, outcome = [], threading.Event(), []
+        self.fake_session(monkeypatch, opened)
+        owner_loop, stop = TestCloseOnAnotherLoop.owner_thread()
+        server = MCPServer(transport="stdio", command="unused")
+
+        async def waits(_session):
+            outcome.append(asyncio.get_running_loop())
+            started.set()
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                outcome.append("cancelled")
+                raise
+
+        async def cut():
+            calling = asyncio.ensure_future(server._request(waits, what="tools/call"))
+            await asyncio.get_running_loop().run_in_executor(None, started.wait, 10)
+            calling.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await calling
+
+        try:
+            asyncio.run_coroutine_threadsafe(server._connect(), owner_loop).result(10)
+            asyncio.run(asyncio.wait_for(cut(), 10))
+            asyncio.run_coroutine_threadsafe(until(lambda: "cancelled" in outcome, 10), owner_loop).result(15)
+            assert outcome == [owner_loop, "cancelled"]
+            asyncio.run_coroutine_threadsafe(server.close(), owner_loop).result(10)
+        finally:
+            stop()
+
+    def test_a_session_another_loop_opens_while_the_call_prepares_gets_the_call(self, monkeypatch):
+        """The call waits in ``auth.prepare()`` (a token fetch) and another loop opens the session meanwhile: the call
+        still runs on that loop, checked again once connected (it ran on the caller's loop, on the other loop's
+        session)."""
+        import threading
+
+        import httpx
+
+        opened, entered, release = [], threading.Event(), threading.Event()
+        self.fake_session(monkeypatch, opened)
+
+        class Auth(httpx.Auth):
+            async def prepare(self):
+                if not entered.is_set():
+                    entered.set()
+                    await asyncio.get_running_loop().run_in_executor(None, release.wait, 10)
+
+        owner_loop, stop = TestCloseOnAnotherLoop.owner_thread()
+        server = MCPServer(transport="http", url="http://unused.test/mcp", auth=Auth())
+
+        async def call_while_another_loop_connects():
+            calling = asyncio.ensure_future(server._request(self.where, what="tools/call"))
+            await asyncio.get_running_loop().run_in_executor(None, entered.wait, 10)
+            await asyncio.wrap_future(asyncio.run_coroutine_threadsafe(server._connect(), owner_loop))
+            release.set()
+            return await asyncio.wait_for(calling, 10)
+
+        try:
+            ran_on, session = asyncio.run(asyncio.wait_for(call_while_another_loop_connects(), 20))
+            assert ran_on is owner_loop and session is opened[0][0] and len(opened) == 1
+            asyncio.run_coroutine_threadsafe(server.close(), owner_loop).result(10)
+        finally:
+            release.set()
+            stop()
+
+    @pytest.mark.parametrize("what", ["tools/call", "tools/list"])
+    def test_a_handed_request_cancelled_by_its_loop_is_a_lost_connection(self, monkeypatch, what):
+        """The session's loop shuts down (its tasks cancelled, then closed) with the request in it: the caller, cut by
+        nobody, gets a lost connection, as for a dead transport (a ``CancelledError`` reached it, and its tool call
+        ended as interrupted). Not asked again from here, ``tools/list`` neither: the session it would go to is the
+        one going away. Nothing is logged for the closed loop."""
+        import threading
+
+        opened, started, logged = [], threading.Event(), []
+        self.fake_session(monkeypatch, opened)
+        owner_loop, stop = TestCloseOnAnotherLoop.owner_thread()
+        server = MCPServer(transport="stdio", command="unused")
+
+        async def waits_there(_session):
+            started.set()
+            await asyncio.Event().wait()
+
+        async def call_while_its_loop_shuts_down():
+            loop = asyncio.get_running_loop()
+            loop.set_exception_handler(lambda _loop, context: logged.append(context.get("message")))
+            calling = asyncio.ensure_future(server._request(waits_there, what=what, idempotent=what == "tools/list"))
+            await loop.run_in_executor(None, started.wait, 10)
+            await loop.run_in_executor(None, stop)  # cancels every task there, then closes it
+            try:
+                return await asyncio.wait_for(calling, 10)
+            finally:
+                await server.close()
+
+        asyncio.run_coroutine_threadsafe(server._connect(), owner_loop).result(10)
+        with pytest.raises(ConnectionError, match=f"connection lost during {what}"):
+            asyncio.run(asyncio.wait_for(call_while_its_loop_shuts_down(), 20))
+        assert len(opened) == 1 and not logged
+
+    def test_a_result_its_loop_closed_before_handing_over_is_kept(self, monkeypatch):
+        """The request finished on the session's loop, which then closed before the result reached the caller's loop:
+        the caller still gets it (the tool ran; reported as a lost connection, it would be called again)."""
+        import concurrent.futures
+
+        from timbal.core import mcp as mcp_module
+
+        opened = []
+        self.fake_session(monkeypatch, opened)
+        owner_loop, stop = TestCloseOnAnotherLoop.owner_thread()
+        server = MCPServer(transport="stdio", command="unused")
+        pending = []
+
+        def never_handed_over(future: concurrent.futures.Future):  # the caller's loop has not taken the result yet
+            pending.append(future)
+            return asyncio.get_running_loop().create_future()
+
+        monkeypatch.setattr(mcp_module.asyncio, "wrap_future", never_handed_over)
+
+        async def answers(_session):
+            return "the tool ran"
+
+        async def call_then_its_loop_closes():
+            calling = asyncio.ensure_future(server._request(answers, what="tools/call"))
+            await until(lambda: pending and pending[0].done(), 10)  # finished there
+            await asyncio.get_running_loop().run_in_executor(None, stop)  # and its loop closes
+            return await asyncio.wait_for(calling, 10)
+
+        asyncio.run_coroutine_threadsafe(server._connect(), owner_loop).result(10)
+        try:
+            assert asyncio.run(asyncio.wait_for(call_then_its_loop_closes(), 20)) == "the tool ran"
+        finally:
+            stop()
+
+    def test_a_handed_request_whose_loop_stops_is_a_lost_connection(self, monkeypatch):
+        """The session's loop is an ``asyncio.Runner`` whose ``run()`` returns while the request is in it: nothing runs
+        it until the Runner runs again, so the caller gets a lost connection at once instead of waiting past its
+        timeout (or forever), as a call made while that loop was paused is refused."""
+        import threading
+
+        opened, started, outcome = [], threading.Event(), []
+        self.fake_session(monkeypatch, opened)
+        server = MCPServer(transport="stdio", command="unused", timeout=1)
+
+        async def waits_there(_session):
+            started.set()
+            await asyncio.Event().wait()
+
+        def caller():
+            try:
+                asyncio.run(asyncio.wait_for(server._request(waits_there, what="tools/call"), 15))
+            except BaseException as error:  # noqa: BLE001 - the outcome is what the test checks
+                outcome.append(error)
+
+        with asyncio.Runner() as runner:
+            runner.run(asyncio.wait_for(server._connect(), 10))
+            thread = threading.Thread(target=caller, daemon=True)
+
+            async def until_handed():
+                thread.start()
+                await asyncio.get_running_loop().run_in_executor(None, started.wait, 10)
+
+            runner.run(asyncio.wait_for(until_handed(), 10))  # returns: the Runner's loop stops with the request
+            thread.join(10)
+            assert len(outcome) == 1 and isinstance(outcome[0], ConnectionError), outcome
+            assert "stopped with the request in it" in str(outcome[0])
+            runner.run(asyncio.wait_for(server.close(), 10))
+
+    def test_a_handed_request_whose_loop_closes_under_it_is_a_lost_connection_quietly(self, monkeypatch, caplog):
+        """The session's loop stops and closes with the request still pending in it (its tasks never cancelled): the
+        caller gets a lost connection, and cancelling a request on a closed loop is not attempted
+        (``concurrent.futures`` logged "exception calling callback", the cancel reaching a closed loop)."""
+        import logging
+        import threading
+
+        caplog.set_level(logging.ERROR, logger="concurrent.futures")
+        opened, started, logged = [], threading.Event(), []
+        self.fake_session(monkeypatch, opened)
+        gone = asyncio.new_event_loop()
+        thread = threading.Thread(target=gone.run_forever, daemon=True)
+        thread.start()
+        server = MCPServer(transport="stdio", command="unused")
+
+        async def waits_there(_session):
+            started.set()
+            await asyncio.Event().wait()
+
+        def close_it_under_the_request():
+            gone.call_soon_threadsafe(gone.stop)
+            thread.join(10)
+            gone.close()
+
+        async def call():
+            loop = asyncio.get_running_loop()
+            loop.set_exception_handler(lambda _loop, context: logged.append(context.get("message")))
+            calling = asyncio.ensure_future(server._request(waits_there, what="tools/call"))
+            await loop.run_in_executor(None, started.wait, 10)
+            await loop.run_in_executor(None, close_it_under_the_request)
+            return await asyncio.wait_for(calling, 10)
+
+        asyncio.run_coroutine_threadsafe(server._connect(), gone).result(10)
+        with pytest.raises(ConnectionError, match="connection lost during tools/call"):
+            asyncio.run(asyncio.wait_for(call(), 20))
+        assert not logged, logged
+        assert not [r for r in caplog.records if r.name == "concurrent.futures"], caplog.records
+
+    def test_a_stateless_question_during_a_handed_call_fails_it_where_it_was_made(self, monkeypatch):
+        """A stateless server asks a question during a call handed to the session's loop: the call fails at once on
+        the caller's loop through its abort future, which the handed request never races there (it belongs to the
+        caller's loop: raced from the session's, asyncio's debug check refused the cross-thread wake-up)."""
+        opened, seen = [], []
+        self.fake_session(monkeypatch, opened)
+        owner_loop, stop = TestCloseOnAnotherLoop.owner_thread()
+        owner_loop.set_debug(True)
+        owner_loop.set_exception_handler(lambda _loop, context: seen.append(repr(context.get("exception"))))
+        server = MCPServer(transport="stdio", command="unused")
+
+        async def asks(session):  # the stateless callback, on the session's loop, then no answer
+            server._abort_inflight_for_stateless(server._calls_on(session), "elicitation")
+            await asyncio.Event().wait()
+
+        async def call():
+            loop = asyncio.get_running_loop()
+            loop.set_debug(True)
+            loop.set_exception_handler(lambda _loop, context: seen.append(repr(context.get("exception"))))
+            record = server._begin_call("ask")
+            try:
+                await asyncio.wait_for(server._request(asks, what="tools/call", call=record), 10)
+            finally:
+                server._end_call(record)
+
+        try:
+            asyncio.run_coroutine_threadsafe(server._connect(), owner_loop).result(10)
+            with pytest.raises(RuntimeError, match="stateless"):
+                asyncio.run(asyncio.wait_for(call(), 20))
+            assert not [message for message in seen if "Non-thread-safe" in message], seen
+            asyncio.run_coroutine_threadsafe(server.close(), owner_loop).result(10)
+        finally:
+            stop()
+
+    def test_a_call_to_a_session_whose_loop_is_paused_is_refused(self, monkeypatch):
+        """The session's loop is an ``asyncio.Runner`` between two ``run()`` calls: nothing would run the request until
+        it runs again, so the call is refused at once, saying so, instead of waiting."""
+        opened = []
+        self.fake_session(monkeypatch, opened)
+        server = MCPServer(transport="stdio", command="unused")
+        with asyncio.Runner() as runner:
+            runner.run(asyncio.wait_for(server._connect(), 10))
+            with pytest.raises(RuntimeError, match="not running"):
+                asyncio.run(asyncio.wait_for(server._request(self.where, what="tools/call"), 10))
+            runner.run(asyncio.wait_for(server.close(), 10))
+
+    def test_a_call_to_a_session_whose_loop_closed_opens_its_own(self, monkeypatch):
+        """The session's loop closed under it, its owner task never ended: the session went with it, so the call
+        opens a session on its own loop (it used the dead one, and waited for an answer that never came)."""
+        import threading
+
+        opened = []
+        self.fake_session(monkeypatch, opened)
+        gone = asyncio.new_event_loop()
+        thread = threading.Thread(target=gone.run_forever)
+        thread.start()
+        server = MCPServer(transport="stdio", command="unused")
+        asyncio.run_coroutine_threadsafe(server._connect(), gone).result(10)
+        gone.call_soon_threadsafe(gone.stop)
+        thread.join(10)
+        gone.close()  # its tasks never cancelled: the owner stays pending
+
+        async def call_and_close():
+            try:
+                return await asyncio.wait_for(server._request(self.where, what="tools/call"), 10)
+            finally:
+                await server.close()
+
+        ran_on, session = asyncio.run(call_and_close())
+        assert len(opened) == 2 and opened[1][1] is not gone
+        assert session is opened[1][0] and ran_on is opened[1][1]
 
 
 class TestPlatformConnectionOutsideARun:
