@@ -574,91 +574,90 @@ def _own_part(memory: list[Any], llm_spans: list[Any]) -> list[Any]:
     return memory[len(given) :]
 
 
-class _Occurrences:
-    """The k-th time an id comes up in one sequence: the id itself the first time, ``id#k`` after."""
-
-    def __init__(self) -> None:
-        self._seen: dict[Any, int] = {}
-
-    def key(self, call_id: Any) -> Any:
-        count = self._seen.get(call_id, 0)
-        self._seen[call_id] = count + 1
-        return call_id if count == 0 else f"{call_id}#{count}"
-
-
 def _tool_calls(context: RunContext, dispatched: list[dict[str, Any]] | tuple = ()) -> tuple[list[str], list[str]]:
-    """A dead turn's tool calls: completed (an outcome stored) and unconfirmed (asked for or started, no outcome).
+    """A dead turn's tool calls: completed (an outcome stored) and unconfirmed (started, no outcome).
 
-    The model's requests come from its stored calls' outputs as well as the agent's memory: a save can land
-    between a model call ending and its tool spans (or the memory) being stored. ``dispatched``: the calls the
-    session recorded before the agent ran them (``in_flight.dispatched``). One the trace does not show at all
-    (saved before that step, or not since) is unconfirmed too: it may have run. A ``call_tool`` request
-    (``tool_search="dispatch"``) ran as the tool it names, under that tool's span: the two are one call.
+    The calls are the ones the session recorded before the agent ran them (``dispatched``, ``in_flight.dispatched``):
+    in a durable session no call runs before its record is stored (:meth:`ChatSession._note_dispatch`), and the
+    record holds the turn's calls only, in the order they ran. What the model asked for and did not run (an answer
+    a 'now' message cut, a batch that never got its record) is not one of them, nor is an earlier turn's call.
+    The trace says what became of each: its result as the model was told it (what follows the call in the turn's
+    own memory, :func:`_own_part`), else its span (``metadata.tool_call_id``, set as the tool starts, and its tool),
+    ended by itself, not cut. Each is paired by its id and its tool, in order: a provider may give calls of several
+    steps one id (``call_0``), also a call a resume ran before the turn's first model call. A ``call_tool`` call
+    (``tool_search="dispatch"``) ran as the tool it names, under that tool's span: paired by its id. A span no
+    recorded call accounts for (a record from before it kept repeated ids) is listed as it is.
     """
     from .agent import is_call_tool_name
 
     root = context.root_span()
     llm_path = f"{root.path}.llm"
     children = [span for span in context._trace.as_records() if span.parent_call_id == root.call_id]
-    llm_spans = [span for span in children if span.path == llm_path]
-    memory = _own_part(root.memory if isinstance(root.memory, list) else [], llm_spans)
-    # Keyed by id and occurrence (_Occurrences): a model may give calls of several steps, or of one batch, the
-    # same id, and each is a call with an outcome of its own. Each source holds the turn's calls only, in the order
-    # they were made, so the k-th call with an id is the same call in all of them.
-    requests: dict[str, tuple[str, Any]] = {}
-    for source in ([span.output for span in llm_spans], memory):
-        seen = _Occurrences()
-        for message in source:
-            for block in _blocks(message, "tool_use"):
-                if block.get("id"):
-                    requests.setdefault(seen.key(block["id"]), (block.get("name") or "?", block.get("input")))
-    seen = _Occurrences()
-    for call in dispatched:
-        if call.get("id"):
-            requests.setdefault(seen.key(call["id"]), (call.get("name") or "?", call.get("input")))
-    seen = _Occurrences()
-    results = {seen.key(block.get("id")): block for message in memory for block in _blocks(message, "tool_result")}
-    # A span records the tool call it ran for (``metadata.tool_call_id``, set as the tool starts): that is
-    # its request, whatever its name. Pairing by name alone gave an earlier dispatched call the span of a
-    # later one that failed as ``call_tool`` (an unknown target), and listed its real span a second time.
-    # By name only for a span without the id (a trace from before spans recorded it, a tool cut as it started).
-    by_request: dict[str, Any] = {}
-    spans: dict[str, list[Any]] = {}
-    seen = _Occurrences()
-    for span in children:
-        if span.path == llm_path:
-            continue
-        request_id = span.metadata.get("tool_call_id") if isinstance(span.metadata, dict) else None
-        request_id = seen.key(request_id) if isinstance(request_id, str) else None
-        if request_id is not None and request_id in requests and request_id not in by_request:
-            by_request[request_id] = span
-        else:
-            spans.setdefault(span.path.rsplit(".", 1)[-1], []).append(span)
+    memory = _own_part(
+        root.memory if isinstance(root.memory, list) else [], [span for span in children if span.path == llm_path]
+    )
+    # The results the model was told, by the call they answer: a result answers the earliest call before it with
+    # its id that has none yet.
+    told: dict[tuple[Any, str], list[Any]] = {}
+    unanswered: dict[Any, list[str]] = {}
+    for message in memory:
+        for block in _blocks(message, "tool_use"):
+            unanswered.setdefault(block.get("id"), []).append(block.get("name") or "?")
+        for block in _blocks(message, "tool_result"):
+            names = unanswered.get(block.get("id"))
+            if names:
+                told.setdefault((block.get("id"), names.pop(0)), []).append(block)
+    spans = [span for span in children if span.path != llm_path]
+    taken: set[int] = set()
+
+    def span_of(call_id: Any, name: str) -> Any:
+        """The first span not taken yet that ran this call: by its id and tool; for a dispatch, by its id; for a
+        span that recorded no id, by its tool."""
+        dispatch = is_call_tool_name(name)
+        for by_id, by_name in ((True, True), (dispatch, False), (False, True)):
+            for span in spans:
+                metadata = span.metadata if isinstance(span.metadata, dict) else {}
+                span_id = metadata.get("tool_call_id")
+                if id(span) in taken or (by_id and span_id != call_id) or (not by_id and span_id is not None):
+                    continue
+                if by_name and span.path.rsplit(".", 1)[-1] != name:
+                    continue
+                if not by_id and not by_name:
+                    continue
+                taken.add(id(span))
+                return span
+        return None
+
     completed, unconfirmed = [], []
-    for request_id, (name, args) in requests.items():
-        call = f"{name}({_brief(args, 80)})"
-        span = by_request.get(request_id)
-        if span is None:
-            ran = name
-            if is_call_tool_name(name) and not spans.get(name) and isinstance(args, dict):
-                target = args.get("name")
-                if isinstance(target, str) and spans.get(target):
-                    ran = target
-            span = spans[ran].pop(0) if spans.get(ran) else None
-        if request_id in results:
-            text = " ".join(b.get("text", "") for b in _blocks(results[request_id], "text")) or "done"
+    for record in dispatched:
+        call_id, name = record.get("id"), record.get("name") or "?"
+        call = f"{name}({_brief(record.get('input'), 80)})"
+        span = span_of(call_id, name)
+        results = told.get((call_id, name))
+        if results:
+            text = " ".join(b.get("text", "") for b in _blocks(results.pop(0), "text")) or "done"
             completed.append(f"{call} → {_brief(text)}")
-        elif span is not None and span.t1 is not None:
+        elif span is not None and _span_ended_by_itself(span):
             completed.append(f"{call} → {_outcome(span)}")
         else:
             unconfirmed.append(call)
-    for name, rest in spans.items():  # started with no request stored
-        for span in rest:
-            call = f"{name}({_brief(span.input, 80)})"
-            (completed if span.t1 is not None else unconfirmed).append(
-                f"{call} → {_outcome(span)}" if span.t1 is not None else call
-            )
+    for span in spans:  # ran with no record that accounts for it
+        if id(span) in taken:
+            continue
+        call = f"{span.path.rsplit('.', 1)[-1]}({_brief(span.input, 80)})"
+        if _span_ended_by_itself(span):
+            completed.append(f"{call} → {_outcome(span)}")
+        else:
+            unconfirmed.append(call)
     return completed, unconfirmed
+
+
+def _span_ended_by_itself(span: Any) -> bool:
+    """A tool's span that ended with an outcome of its own (it returned, or failed): not one cut (a shutdown, an
+    interrupt) or left waiting (an approval, a question), which may have done its work, part of it, or none."""
+    if span.t1 is None:
+        return False
+    return (_status_dict(span.status) or {}).get("code") in (None, "success", "error")
 
 
 def _quoted(items: list[tuple[str | None, str | None]], chars: int) -> str:

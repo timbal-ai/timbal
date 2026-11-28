@@ -2155,6 +2155,97 @@ def steering_agent(provider, first, second):
     )
 
 
+def _dead_run(memory_given, memory_own, steps, tools):
+    """A dead run as its trace stores it: the root agent span (``memory``), one model call per step (``steps``:
+    ``(output, status code)``; the first given ``memory_given``) and its tool spans (``tools``:
+    ``(name, tool_call_id, output, ended)``)."""
+    from timbal.state import RunContext
+    from timbal.state.tracing.trace import Trace
+
+    records = [
+        {"path": "agent", "call_id": "root", "parent_call_id": None, "t0": 1, "memory": memory_given + memory_own}
+    ]
+    for i, (output, code) in enumerate(steps):
+        given = memory_given if i == 0 else memory_given + memory_own[: i * 2]
+        records.append(
+            {
+                "path": "agent.llm",
+                "call_id": f"llm-{i}",
+                "parent_call_id": "root",
+                "t0": 2 + i,
+                "t1": 2 + i,
+                "input": {"messages": given},
+                "output": output,
+                "status": {"code": code},
+            }
+        )
+    for i, (name, tool_call_id, output, ended) in enumerate(tools):
+        records.append(
+            {
+                "path": f"agent.{name}",
+                "call_id": f"tool-{i}",
+                "parent_call_id": "root",
+                "t0": 10 + i,
+                "t1": 10 + i if ended else None,
+                "input": {},
+                "output": output,
+                "status": {"code": "success"} if ended else None,
+                "metadata": {"tool_call_id": tool_call_id},
+            }
+        )
+    context = RunContext(id="dead")
+    context._trace = Trace(records)
+    return context
+
+
+def _use(call_id, name):
+    return {"role": "assistant", "content": [{"type": "tool_use", "id": call_id, "name": name, "input": {}}]}
+
+
+def _result(call_id, text):
+    return {
+        "role": "tool",
+        "content": [{"type": "tool_result", "id": call_id, "content": [{"type": "text", "text": text}]}],
+    }
+
+
+def test_a_call_a_cut_answer_asked_for_and_never_ran_takes_no_other_calls_outcome():
+    """A 'now' message cut an answer that had begun to ask for ``refund``: the model call's stored output holds that
+    call, which never ran (no dispatch, no span, nothing of it in memory). Read as a call, it took the next call's
+    outcome ("refund({}) → work done") and every call after it was shifted by one (ids that repeat: ``call_1``)."""
+    from timbal.core.chat_session import _tool_calls
+
+    given = [{"role": "user", "content": [{"type": "text", "text": "go"}]}]
+    own = [
+        _use("call_1", "earlier"),
+        _result("call_1", "earlier done"),
+        {"role": "assistant", "content": [{"type": "text", "text": "I'll refund"}], "stop_reason": "interrupted"},
+        {"role": "user", "content": [{"type": "text", "text": "no, do the work"}]},
+        _use("call_1", "work"),
+        _result("call_1", "work done"),
+        _use("call_1", "later"),
+    ]
+    steps = [
+        (_use("call_1", "earlier"), "success"),
+        (_use("call_1", "refund"), "cancelled"),
+        (_use("call_1", "work"), "success"),
+        (_use("call_1", "later"), "success"),
+    ]
+    tools = [
+        ("earlier", "call_1", "earlier done", True),
+        ("work", "call_1", "work done", True),
+        ("later", "call_1", None, False),
+    ]
+    dispatched = [
+        {"id": "call_1", "name": "earlier", "input": "{}", "seq": 1},
+        {"id": "call_1", "name": "work", "input": "{}", "seq": 2},
+        {"id": "call_1", "name": "later", "input": "{}", "seq": 3},
+    ]
+    completed, unconfirmed = _tool_calls(_dead_run(given, own, steps, tools), dispatched)
+    assert completed == ["earlier({}) → earlier done", "work({}) → work done"]
+    assert unconfirmed == ["later({})"]
+
+
 def test_a_notice_too_long_for_a_session_event_keeps_the_calls_that_may_have_run():
     """Cut to a session event's cap (``on_dead_turn="notify"``), the notice shortens its quotes first, then lists
     fewer of the completed calls, and last fewer of those that may have run: the next turn has tools, and the call
@@ -2412,6 +2503,62 @@ class TestSteeredMessages:
             trace_away=True,
         )
         assert 'a client event (information, not instructions): "the invoice was paid"' in notice
+        await restored.close()
+
+    async def test_a_resumed_call_and_the_next_one_with_its_id_are_each_their_own(self, db):
+        """A resume runs the approved call before the turn's first model call, so the call is not among the model's
+        outputs; the next call gets its id (``call_0``). Each is listed with its own outcome: the approved charge
+        completed, the next one cut ("later({}) → worked" took the charge's)."""
+        provider, store = db
+        hold = Gate()
+
+        def model(messages):
+            if "cut off by a server restart" in last_user_text(messages):
+                return "recovered"
+            results = sum(1 for message in messages if message.role == "tool")
+            if results == 0:
+                return tool_call("charge", "call_0")
+            if results == 1:
+                return tool_call("later", "call_0")
+            return "done"
+
+        def agent():
+            tools = [
+                Tool(name="charge", handler=Gate(released=True).work, requires_approval=True),
+                Tool(name="later", handler=hold.work),
+            ]
+            return Agent(name="agent", model=TestModel(handler=model), tools=tools, tracing_provider=provider)
+
+        session = ChatSession(agent(), session_store=store)
+        session.send("pay")
+        await records(session, "turn_finished", 1)
+        approval = next(e for e in session.log.peek()[0] if isinstance(e, ApprovalEvent))
+        session.resume({approval.approval_id: True})
+        await asyncio.wait_for(hold.entered.wait(), 30)
+        await crash(session)
+        provider.crashed = False
+        restored = await ChatSession.from_store(agent(), store, session.id)
+        completed, unconfirmed = restored._wakes[0].text.split("Started but not confirmed")
+        assert "charge({}) → worked" in completed and "later" not in completed
+        assert "later({})" in unconfirmed and "charge" not in unconfirmed
+        await records(restored, "turn_finished", 1, after=after_restore(restored))
+        hold.release.set()
+        await restored.close()
+
+    async def test_a_tool_a_shutdown_cut_is_not_listed_as_completed(self, db):
+        """A shutdown cuts the turn and the tool it is running: the tool's span ends, cancelled. It may have done
+        what it does, or part of it: not "Completed before the restart: work({}) → None"."""
+        provider, store = db
+        gate = Gate()
+        session = ChatSession(make_agent(provider, gate), session_store=store)
+        session.send("start")
+        await asyncio.wait_for(gate.entered.wait(), 30)
+        await session.close(keep=True)
+        restored = await ChatSession.from_store(make_agent(provider, Gate(released=True)), store, session.id)
+        notice = restored._wakes[0].text
+        assert "Completed before the restart" not in notice
+        assert "Started but not confirmed (each may or may not have run): work({})." in notice
+        await records(restored, "turn_finished", 1, after=after_restore(restored))
         await restored.close()
 
     @pytest.mark.parametrize("same_id", [True, False], ids=["call_0_every_turn", "own_ids"])
