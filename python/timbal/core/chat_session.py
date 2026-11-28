@@ -95,6 +95,10 @@ _LEASE_MARGIN = 0.1
 # into it, its tool results: ChatSession._recovery_deadline), all of it together, at most a sixth of the store's
 # lease: it runs before the lease is renewed.
 _RECOVERY_SCREEN_S = 5.0
+# Longest recovery notice a recovery wake carries (on_dead_turn="continue"; posted as a session event it has that
+# event's cap, MAX_SESSION_EVENT_CHARS): what one tool result keeps inline by default (ToolResultLimit). It lists the
+# dead turn's own calls only, so it grows with that turn, not with the conversation; a turn of many calls is cut.
+_RECOVERY_WAKE_CHARS = 20_000
 _RECOVERY_HEADER = "Your previous turn was cut off by a server restart (the user did not write this)."
 _RECOVERY_ADVICE = (
     "Continue where you left off. Do not repeat completed actions. Before redoing one that is not confirmed, "
@@ -708,14 +712,28 @@ def _recovery_notice(
 
 
 def _fit(notice: str, limit: int) -> str:
-    """``notice`` in at most ``limit`` characters (a session event's cap, for a notice posted as one): its first line
-    (what it is) and its last (what to do) whole, what is between them cut short."""
+    """``notice`` in at most ``limit`` characters (a session event's cap, for a notice posted as one; for a recovery
+    wake, ``_RECOVERY_WAKE_CHARS``): its first line (what it is) and its last (what to do) whole, and each line between
+    them (what the turn was answering, the calls it completed, the calls not confirmed) cut to one length, the longest
+    that fits, so that no line crowds out another: one shorter than that is kept whole. Cutting what was between them
+    from its end, as before, dropped the calls not confirmed, the line a recovery turn most needs, behind a long list
+    of completed ones."""
     if len(notice) <= limit:
         return notice
-    head, _, rest = notice.partition("\n")
-    middle, _, tail = rest.rpartition("\n")
-    fitted = f"{head}\n{middle[: max(limit - len(head) - len(tail) - 3, 0)]}…\n{tail}"
-    return fitted if len(fitted) <= limit else notice[: limit - 1] + "…"
+    lines = notice.split("\n")
+    head, middle, tail = lines[0], lines[1:-1], lines[-1]
+    room = limit - len(head) - len(tail) - (len(lines) - 1)  # what the lines between have, after the line breaks
+
+    def used(cap: int) -> int:  # by the lines between when each is cut to ``cap`` (and marked "…")
+        return sum(len(line) if len(line) <= cap else cap + 1 for line in middle)
+
+    if not middle or used(0) > room:
+        return notice[: limit - 1] + "…"
+    low, high = 0, max(len(line) for line in middle)
+    while low < high:
+        cap = (low + high + 1) // 2
+        low, high = (cap, high) if used(cap) <= room else (low, cap - 1)
+    return "\n".join([head, *(line if len(line) <= low else line[:low] + "…" for line in middle), tail])
 
 
 def _stopped_notice(asked: list[str]) -> str:
@@ -3381,7 +3399,8 @@ class ChatSession:
         self._wakes.insert(
             0,
             _Wake(
-                text=notice,
+                # A wake's text has no cap of its own (an application's is its own prompt); this one is the runtime's.
+                text=_fit(notice, _RECOVERY_WAKE_CHARS),
                 key=RECOVERY_KIND,
                 # Read-only, and no further than the dead turn itself was allowed: a turn that reports on a
                 # run under a narrow policy must not reach past it, however read-only what it reaches is.

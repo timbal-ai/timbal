@@ -1635,6 +1635,45 @@ class TestWhatTheNoticeReadsOfTheDeadRun:
         assert [(call.call, call.result) for call in completed] == [("peek({})", "3 queued")]
         assert unconfirmed == ["work({})"]
 
+    async def test_a_long_notice_is_cut_for_its_wake_and_keeps_the_calls_not_confirmed(self, db, monkeypatch):
+        """A recovery wake's text has no cap of its own: one long turn made a notice as long as all its calls. It is
+        cut to ``_RECOVERY_WAKE_CHARS``, each line between the first and the last to one length."""
+        import timbal.core.chat_session as chat_session_module
+        from timbal.core.chat_session import _RECOVERY_ADVICE, _RECOVERY_HEADER
+
+        monkeypatch.setattr(chat_session_module, "_RECOVERY_WAKE_CHARS", 600, raising=False)
+        provider, store = db
+        gate = Gate()
+
+        def agent(gate):
+            def model(messages):
+                if "cut off by a server restart" in last_user_text(messages):
+                    return "recovered"
+                if messages[-1].role == "tool":
+                    return tool_call("work", "call-work")
+                lookups = [ToolUseContent(id=f"call-{i}", name="lookup", input={}) for i in range(30)]
+                return Message(role="assistant", content=lookups, stop_reason="tool_use")
+
+            return Agent(
+                name="agent",
+                model=TestModel(handler=model),
+                tools=[Tool(name="lookup", handler=lambda: "2 unread"), Tool(name="work", handler=gate.work)],
+                tracing_provider=provider,
+            )
+
+        session = ChatSession(agent(gate), session_store=store)
+        session.send("go")
+        await asyncio.wait_for(gate.entered.wait(), 30)
+        await crash(session)
+        provider.crashed = False
+        restored = await ChatSession.from_store(agent(Gate(released=True)), store, session.id)
+        notice = restored._wakes[0].text
+        await restored.close()
+        assert len(notice) <= 600
+        assert notice.startswith(_RECOVERY_HEADER + "\n") and notice.endswith("\n" + _RECOVERY_ADVICE)
+        assert "\nCompleted before the restart: lookup({}) → 2 unread; lookup({})" in notice and "…\n" in notice
+        assert "\nStarted but not confirmed (each may or may not have run): work({}).\n" in notice
+
 
 class FlakyReads(CrashableSqlite):
     """The next ``fail_reads`` reads of a run fail; the next ``slow_reads`` take ``read_delay`` seconds."""
@@ -2373,6 +2412,22 @@ def test_a_notice_posted_as_a_session_event_keeps_its_first_and_last_lines():
     fitted = _fit(notice, 4_000)
     assert len(fitted) <= 4_000 and fitted.startswith("header\nline 0: ") and fitted.endswith("…\nwhat to do")
     assert _fit("header\nshort\nwhat to do", 4_000) == "header\nshort\nwhat to do"
+
+
+def test_a_notice_cut_to_fit_keeps_every_line_between_its_first_and_last():
+    """Each line between them is cut to one length, and one shorter is kept whole: cut from its end, what was between
+    them lost the calls not confirmed (the line a recovery turn most needs) behind a long list of completed ones."""
+    from timbal.core.chat_session import _fit
+
+    unconfirmed = "Started but not confirmed (each may or may not have run): work({})."
+    asked = 'It was answering: "' + "y" * 498 + '".'
+    completed = "Completed before the restart: " + "; ".join(["lookup({}) → 2 unread"] * 300) + "."
+    notice = "\n".join(["header", asked, completed, unconfirmed, "what to do"])
+    fitted = _fit(notice, 1_000)
+    assert len(fitted) <= 1_000 and fitted.startswith("header\nIt was answering: ") and fitted.endswith("\nwhat to do")
+    assert f"\n{unconfirmed}\n" in fitted
+    _, asked_cut, completed_cut, _, _ = fitted.split("\n")
+    assert asked_cut.endswith("…") and completed_cut.endswith("…") and len(asked_cut) == len(completed_cut)
 
 
 class TestSteeredMessages:
