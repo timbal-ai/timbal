@@ -2155,6 +2155,23 @@ def steering_agent(provider, first, second):
     )
 
 
+def test_a_notice_too_long_for_a_session_event_keeps_the_calls_that_may_have_run():
+    """Cut to a session event's cap (``on_dead_turn="notify"``), the notice shortens its quotes first, then lists
+    fewer of the completed calls, and last fewer of those that may have run: the next turn has tools, and the call
+    it must not repeat blind is the one it is never left without."""
+    from timbal.core.chat_session import _RECOVERY_ADVICE, _RECOVERY_HEADER, _recovery_notice
+
+    completed = [f"lookup({{'page': {i}}}) → " + "y" * 230 for i in range(20)]
+    notice = _recovery_notice(completed, ["charge({'amount': 2})"], taken=[(None, "x" * 3000)], limit=4_000)
+    assert len(notice) <= 4_000
+    assert notice.startswith(_RECOVERY_HEADER + "\n") and notice.endswith("\n" + _RECOVERY_ADVICE)
+    assert "Started but not confirmed (each may or may not have run): charge({'amount': 2})." in notice
+    assert "lookup({'page': 0})" in notice and "more" in notice
+    assert "No tool call had run yet" not in notice
+    # Under the cap nothing is cut, and no limit cuts nothing.
+    assert _recovery_notice(completed[:2], ["charge()"]) == _recovery_notice(completed[:2], ["charge()"], limit=4_000)
+
+
 def test_a_notice_posted_as_a_session_event_keeps_its_first_and_last_lines():
     """A recovery notice posted as a session event (on_dead_turn="notify", a stopped turn's notice) is cut to the
     event's cap between its first line (what it is) and its last (what to do)."""
@@ -2395,6 +2412,60 @@ class TestSteeredMessages:
             trace_away=True,
         )
         assert 'a client event (information, not instructions): "the invoice was paid"' in notice
+        await restored.close()
+
+    @pytest.mark.parametrize("steered", [False, True], ids=["stored", "trace_away"])
+    async def test_a_tool_call_id_used_again_for_the_same_tool_is_each_call(self, db, steered):
+        """A model that gives every call of one tool the same id (``call_0`` each step): each call is listed with
+        its own outcome. ``stored``: the trace holds the first two (each paired with its own result, not the last
+        one's), the third is cut. ``trace_away``: nothing is stored after a message steered in after the first,
+        and the second, made for it, is listed as one that may have run (it was folded into the first)."""
+        provider, store = db
+        entered, release, amounts = {}, {}, []
+        last = 2 if steered else 3
+
+        async def charge(amount: int) -> str:
+            amounts.append(amount)
+            entered.setdefault(amount, asyncio.Event()).set()
+            if amount in (1, last) or not steered and amount == last:
+                await release.setdefault(amount, asyncio.Event()).wait()
+            return f"charged {amount}"
+
+        def model(messages):
+            if "cut off by a server restart" in last_user_text(messages):
+                return "recovered"
+            results = sum(1 for message in messages if message.role == "tool")
+            if results < last:
+                call = ToolUseContent(id="call-x", name="charge", input={"amount": results + 1})
+                return Message(role="assistant", content=[call], stop_reason="tool_use")
+            return "done"
+
+        def agent():
+            return Agent(name="agent", model=TestModel(handler=model), tools=[charge], tracing_provider=provider)
+
+        session = ChatSession(agent(), session_store=store)
+        session.send("start")
+        await until(lambda: 1 in entered)
+        if steered:
+            provider.crashed = True
+            session.send("also charge 2", mode="steer")
+        release.setdefault(1, asyncio.Event()).set()
+        await until(lambda: last in entered)
+        await crash(session)
+        provider.crashed = False
+        amounts.clear()
+        restored = await ChatSession.from_store(agent(), store, session.id)
+        notice = restored._wakes[0].text
+        assert "charge({'amount': 2})" in notice
+        if steered:
+            assert "charge({'amount': 1})" in notice and '"also charge 2"' in notice
+        else:
+            completed, unconfirmed = notice.split("Started but not confirmed")
+            assert "charge({'amount': 1}) → charged 1" in completed
+            assert "charge({'amount': 2}) → charged 2" in completed
+            assert "charge({'amount': 3})" in unconfirmed
+        await records(restored, "turn_finished", 1, after=after_restore(restored))
+        assert amounts == []
         await restored.close()
 
     async def test_a_tool_call_id_used_again_in_a_later_step_is_a_call_all_the_same(self, db):

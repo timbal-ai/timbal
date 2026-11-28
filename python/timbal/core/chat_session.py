@@ -557,6 +557,18 @@ def _outcome(span: Any) -> str:
     return _brief(span.error.get("message") if isinstance(span.error, dict) else span.output)
 
 
+class _Occurrences:
+    """The k-th time an id comes up in one sequence: the id itself the first time, ``id#k`` after."""
+
+    def __init__(self) -> None:
+        self._seen: dict[Any, int] = {}
+
+    def key(self, call_id: Any) -> Any:
+        count = self._seen.get(call_id, 0)
+        self._seen[call_id] = count + 1
+        return call_id if count == 0 else f"{call_id}#{count}"
+
+
 def _tool_calls(context: RunContext, dispatched: list[dict[str, Any]] | tuple = ()) -> tuple[list[str], list[str]]:
     """A dead turn's tool calls: completed (an outcome stored) and unconfirmed (asked for or started, no outcome).
 
@@ -572,33 +584,35 @@ def _tool_calls(context: RunContext, dispatched: list[dict[str, Any]] | tuple = 
     llm_path = f"{root.path}.llm"
     children = [span for span in context._trace.as_records() if span.parent_call_id == root.call_id]
     memory = root.memory if isinstance(root.memory, list) else []
+    # Keyed by id and occurrence (_Occurrences): a model may give calls of several steps, or of one batch, the
+    # same id, and each is a call with an outcome of its own. Each source lists the turn's calls in the order they
+    # were made, so the k-th call with an id is the same call in all of them.
     requests: dict[str, tuple[str, Any]] = {}
-    for message in [span.output for span in children if span.path == llm_path] + memory:
-        for block in _blocks(message, "tool_use"):
-            if block.get("id"):
-                requests.setdefault(block["id"], (block.get("name") or "?", block.get("input")))
+    for source in ([span.output for span in children if span.path == llm_path], memory):
+        seen = _Occurrences()
+        for message in source:
+            for block in _blocks(message, "tool_use"):
+                if block.get("id"):
+                    requests.setdefault(seen.key(block["id"]), (block.get("name") or "?", block.get("input")))
+    seen = _Occurrences()
     for call in dispatched:
-        call_id = call.get("id")
-        if not call_id:
-            continue
-        request = (call.get("name") or "?", call.get("input"))
-        if call_id in requests and requests[call_id][0] != request[0]:
-            # The id of an earlier call of the turn, given to another tool in a later step (a model whose ids
-            # repeat): a call of its own, paired with its tool's span by name.
-            call_id = f"{call_id}#{call.get('seq')}"
-        requests.setdefault(call_id, request)
-    results = {block.get("id"): block for message in memory for block in _blocks(message, "tool_result")}
+        if call.get("id"):
+            requests.setdefault(seen.key(call["id"]), (call.get("name") or "?", call.get("input")))
+    seen = _Occurrences()
+    results = {seen.key(block.get("id")): block for message in memory for block in _blocks(message, "tool_result")}
     # A span records the tool call it ran for (``metadata.tool_call_id``, set as the tool starts): that is
     # its request, whatever its name. Pairing by name alone gave an earlier dispatched call the span of a
     # later one that failed as ``call_tool`` (an unknown target), and listed its real span a second time.
     # By name only for a span without the id (a trace from before spans recorded it, a tool cut as it started).
     by_request: dict[str, Any] = {}
     spans: dict[str, list[Any]] = {}
+    seen = _Occurrences()
     for span in children:
         if span.path == llm_path:
             continue
         request_id = span.metadata.get("tool_call_id") if isinstance(span.metadata, dict) else None
-        if isinstance(request_id, str) and request_id in requests and request_id not in by_request:
+        request_id = seen.key(request_id) if isinstance(request_id, str) else None
+        if request_id is not None and request_id in requests and request_id not in by_request:
             by_request[request_id] = span
         else:
             spans.setdefault(span.path.rsplit(".", 1)[-1], []).append(span)
@@ -653,14 +667,32 @@ def _recovery_notice(
     ``(label, text)`` (:meth:`ChatSession._named_for_recovery`). ``untraced``: nothing of the turn itself was stored,
     only what the session recorded. ``answered``: it was acting on the user's answer to a parked question, which
     is closed now. ``limit``: at most that many characters (a notice posted as a session event): the quotes are
-    cut short first, and what is said of the calls, which may have run, last (:func:`_fit`)."""
+    cut short first, then fewer of the completed calls are listed, and fewer of those that may have run last
+    (the next turn may have tools: those are the calls it must not repeat blind)."""
     items = [(None, text) for text in asked or ()]
+    ran = bool(completed or unconfirmed)
     notice = ""
     for chars in (500, 200, 80, 30, 1):
-        notice = _notice_lines(completed, unconfirmed, items, taken or [], untraced, answered, chars)
+        notice = _notice_lines(completed, unconfirmed, items, taken or [], untraced, answered, chars, ran)
         if limit is None or len(notice) <= limit:
             return notice
+    shown = {"completed": list(completed), "unconfirmed": list(unconfirmed)}
+    for kind in ("completed", "unconfirmed"):
+        while shown[kind] and len(notice) > limit:
+            shown[kind].pop()
+            listed = {
+                key: _and_more(calls, len(completed if key == "completed" else unconfirmed))
+                for key, calls in shown.items()
+            }
+            notice = _notice_lines(
+                listed["completed"], listed["unconfirmed"], items, taken or [], untraced, answered, 1, ran
+            )
     return _fit(notice, limit)
+
+
+def _and_more(calls: list[str], total: int) -> list[str]:
+    """``calls``, the first of ``total``, with a last item that says how many are left out."""
+    return calls if len(calls) == total else [*calls, f"and {total - len(calls)} more (left out for length)"]
 
 
 def _notice_lines(
@@ -671,6 +703,7 @@ def _notice_lines(
     untraced: bool,
     answered: bool,
     chars: int,
+    ran: bool,
 ) -> str:
     lines = [_RECOVERY_HEADER]
     if asked:
@@ -691,7 +724,7 @@ def _notice_lines(
         lines.append("Started but not confirmed (each may or may not have run): " + "; ".join(unconfirmed) + ".")
     if untraced:
         lines.append("The rest of that turn was not recorded before the restart.")
-    elif not completed and not unconfirmed:
+    elif not ran:
         lines.append("No tool call had run yet.")
     lines.append(_RECOVERY_ADVICE)
     return "\n".join(lines)
