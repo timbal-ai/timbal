@@ -1769,6 +1769,68 @@ class TestCloseOnAnotherLoop:
             runner.run(finish())
             assert server._session is None and server._owner_task is None
 
+    @pytest.mark.parametrize("attr, get", [("_lock", "_get_lock"), ("_tools_lock", "_get_tools_lock")])
+    @pytest.mark.parametrize("found", ["abandoned", "none_yet"])
+    def test_two_threads_that_find_no_usable_lock_get_the_same_new_one(self, monkeypatch, attr, get, found):
+        """Two threads (as two event loops' threads would) ask for a server lock at once and both find none they can take: one a
+        closed loop's task held, or none made yet. They get one new lock between them. Each making and installing its
+        own, the first could take its lock and pass ``_Holding``'s check before the second installed another, and the
+        two would hold the server's lock at once (two handshakes, one session left open after close())."""
+        import threading
+
+        from timbal.core import mcp as mcp_module
+
+        server = MCPServer(transport="stdio", command="unused")
+        if found == "abandoned":
+            gone = asyncio.new_event_loop()
+            gone.close()
+            dead = mcp_module._LoopLock()
+            dead.loop = gone  # its holder's loop closed with the lock held
+            setattr(server, attr, dead)
+        building, second_arrived = threading.Event(), threading.Event()
+        made, make = [], mcp_module._LoopLock
+
+        def making():
+            made.append(lock := make())
+            if threading.current_thread().name == "first":  # between finding no lock and installing its own
+                building.set()
+                assert second_arrived.wait(10)
+            else:
+                second_arrived.set()  # it made one too
+            return lock
+
+        class Watched:
+            """The lock that makes and installs a server's lock: the second thread's arrival there is what the first
+            waits for (it then waits its turn), as is its making a lock of its own where nothing makes it wait."""
+
+            def __init__(self):
+                self.lock = threading.RLock()
+
+            def __enter__(self):
+                if threading.current_thread().name == "second":
+                    second_arrived.set()
+                return self.lock.__enter__()
+
+            def __exit__(self, *exc_info):
+                return self.lock.__exit__(*exc_info)
+
+        monkeypatch.setattr(mcp_module, "_LoopLock", making)
+        monkeypatch.setattr(mcp_module, "_LOCKS_LOCK", Watched(), raising=False)
+        got = {}
+
+        def ask(name):
+            if name == "second":
+                assert building.wait(10)
+            got[name] = getattr(server, get)()
+
+        threads = [threading.Thread(target=ask, args=(name,), name=name, daemon=True) for name in ("first", "second")]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(10)
+        assert len(made) == 1
+        assert got["first"] is got["second"] is getattr(server, attr)
+
     def test_a_task_waiting_for_a_replaced_lock_takes_the_new_one(self, monkeypatch):
         """A task of this loop waits for the session lock that a handshake on another loop holds, and that loop
         closes: the lock is replaced for the next caller, whose handshake runs. When the dead handshake lets go of the

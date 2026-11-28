@@ -11,6 +11,7 @@ import os
 import re
 import secrets
 import string
+import threading
 import types
 import unicodedata
 import weakref
@@ -529,6 +530,22 @@ def _elsewhere(owner: asyncio.AbstractEventLoop | None, loop: asyncio.AbstractEv
 def _gone(owner: asyncio.AbstractEventLoop | None, loop: asyncio.AbstractEventLoop) -> bool:
     """Whether ``owner`` is another event loop than ``loop`` that has closed: what it held went with it."""
     return owner is not None and owner is not loop and owner.is_closed()
+
+
+# Makes and installs a server's lock (``MCPServer._get_lock`` / ``_get_tools_lock``) one thread at a time: two threads
+# that each found none they could take and each installed their own would both pass ``_Holding``'s check, holding the
+# server's lock at once. Re-entrant: an allocation under it may set off a collection that closes a dead holder's
+# coroutine on this thread. Replaced in a forked child, where a thread that held it no longer exists.
+_LOCKS_LOCK = threading.RLock()
+
+
+def _new_locks_lock() -> None:
+    global _LOCKS_LOCK
+    _LOCKS_LOCK = threading.RLock()
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_new_locks_lock)
 
 
 class _LoopLock:
@@ -1074,7 +1091,10 @@ class MCPServer(ToolSet):
         # coroutine, at a time nothing can tell: a new one (``_Holding``).
         lock = self._lock
         if lock is None or lock.abandoned():
-            lock = self._lock = _LoopLock()
+            with _LOCKS_LOCK:  # found again under it: another thread may have installed one meanwhile
+                lock = self._lock
+                if lock is None or lock.abandoned():
+                    lock = self._lock = _LoopLock()
         return lock
 
     def _get_tools_lock(self) -> _LoopLock:
@@ -1082,7 +1102,10 @@ class MCPServer(ToolSet):
         session lock is, when a closed loop's task held it (a listing in ``auth.prepare()`` when its loop closed)."""
         lock = self._tools_lock
         if lock is None or lock.abandoned():
-            lock = self._tools_lock = _LoopLock()
+            with _LOCKS_LOCK:
+                lock = self._tools_lock
+                if lock is None or lock.abandoned():
+                    lock = self._tools_lock = _LoopLock()
         return lock
 
     @property
