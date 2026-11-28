@@ -1427,6 +1427,10 @@ class ChatSession:
                 withdrawn = self._drop_replaced(self._wakes, work_id)
         if withdrawn:
             self._persist()
+            if self.closed:
+                # Handed back after the close (a turn that never started) and taken back by its route: nothing
+                # may be left in the task store, which the close kept registered for a restore here to adopt.
+                forget_idle_background_store(self._store)
         return withdrawn
 
     def _drop_replaced(self, holders: list[_Wake], wake_id: str) -> bool:

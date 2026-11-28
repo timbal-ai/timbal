@@ -822,5 +822,169 @@ class TestBugbotOn341:
         assert response.status_code == 409, response.text
 
 
+class TestReviewRound3On341:
+    """Findings of the third review on timbal#341, each reproduced before its fix."""
+
+    def test_a_message_a_turn_took_before_its_copy_was_lost_is_not_queued_again(self, client, monkeypatch):
+        """A running turn took the message (steered into it: its trace has it) while the snapshot save was still
+        out, and then the lease moved: it cannot be taken back, and queued again it was a second copy, under a
+        new event id, in the restored conversation."""
+        session_id = client.post("/chat/sessions", json={}).json()["session_id"]
+        session = client.app.state.chat_sessions[session_id]
+        TestBugbotOn341()._taken_elsewhere(client, session_id)
+        real_send = session.send
+
+        def taken_by_a_turn_then_lost(*args, **kwargs):
+            event = real_send(*args, **kwargs)
+            session._store.drain_events("run_steered", where=lambda e: e.id == event.id)  # as a steering turn does
+            session._lose("taken while it was stored")
+            return event
+
+        monkeypatch.setattr(session, "send", taken_by_a_turn_then_lost)
+        monkeypatch.setattr(session, "apply_queued", _nothing_queued)
+        response = post(client, session_id, "messages", {"text": "steered in", "mode": "steer"})
+        assert response.status_code == 503 and "Retry-After" not in response.headers, response.text
+        assert "do not resend" in response.json()["detail"].lower()
+        assert waiting(client, session_id) == []  # not a second copy for the new owner
+
+    @pytest.mark.parametrize(
+        ("route", "body"),
+        [
+            ("messages", {"text": "hello", "mode": "steer"}),
+            ("wake", {"text": "check in"}),
+            ("agent_messages", {"from": "bob", "text": "news", "message_id": "am_z"}),
+        ],
+    )
+    def test_work_a_turn_that_never_started_took_is_queued_for_the_new_owner(self, client, monkeypatch, route, body):
+        """An idle session: its worker takes the request for a turn, whose start waits on the same save as the
+        route, and that save finds another owner. Not taken back at once (the turn holds it), but no run started
+        with it: it hands it back as the copy closes. Answered "do not resend", it was nowhere the new owner looks.
+        And taken back from the closed copy once it is back there: left, a restore in this process would bring it
+        back next to the queued item (a review of the fix for the test above)."""
+        session_id = client.post("/chat/sessions", json={}).json()["session_id"]
+        session = client.app.state.chat_sessions[session_id]
+        TestBugbotOn341()._taken_elsewhere(client, session_id)  # no patched send: a real save conflict
+        monkeypatch.setattr(session, "apply_queued", _nothing_queued)
+        response = post(client, session_id, route, body)
+        assert response.status_code == 202 and response.json()["queued"] == "inbox", response.text
+        assert len(waiting(client, session_id)) == 1
+        client.portal.call(session.wait_closed)
+        assert [e.text for e in session._store.pending_events()] == []
+        # Nothing is left in it: not kept registered for a restore here to adopt (it was, until one did).
+        from timbal.state.background import _STORES_BY_RUN_ID
+
+        assert session._store not in _STORES_BY_RUN_ID.values()
+
+    @pytest.mark.parametrize("sender", ["bob", " bob "])
+    def test_an_agent_message_a_turn_took_before_its_copy_was_lost_is_not_queued_again(
+        self, client, monkeypatch, sender
+    ):
+        """As for a user message: an urgent message from an agent, steered into the running turn, then the lease
+        moved. The event was looked up by the sender's name as it came, which the session keeps trimmed: a name
+        with spaces around it found nothing, and the message was queued as a second copy."""
+        session_id = client.post("/chat/sessions", json={}).json()["session_id"]
+        session = client.app.state.chat_sessions[session_id]
+        TestBugbotOn341()._taken_elsewhere(client, session_id)
+        real_receive = session.receive_agent_message
+
+        async def steered_then_lost(*args, **kwargs):
+            receipt = await real_receive(*args, **kwargs)
+            session._store.drain_events("run_steered", where=lambda e: e.id == receipt["event_id"])
+            session._lose("taken while it was stored")
+            return receipt
+
+        monkeypatch.setattr(session, "receive_agent_message", steered_then_lost)
+        monkeypatch.setattr(session, "apply_queued", _nothing_queued)
+        body = {"from": sender, "text": "news", "message_id": "am_u", "priority": "urgent"}
+        response = post(client, session_id, "agent_messages", body)
+        assert response.status_code == 503 and "Retry-After" not in response.headers, response.text
+        assert waiting(client, session_id) == []
+
+    def test_a_message_the_closed_copy_cannot_give_back_is_not_queued(self, client, monkeypatch):
+        """Not taken back once the copy is done closing, and no run started with it: something else holds it
+        (nothing found today does), and queued it could be a second copy. Answered "do not resend" instead."""
+        session_id = client.post("/chat/sessions", json={}).json()["session_id"]
+        session = client.app.state.chat_sessions[session_id]
+        TestBugbotOn341()._taken_elsewhere(client, session_id)
+        monkeypatch.setattr(session, "apply_queued", _nothing_queued)
+        monkeypatch.setattr(session, "withdraw", lambda _work_id: False)
+        response = post(client, session_id, "messages", {"text": "hello"})
+        assert response.status_code == 503 and "Retry-After" not in response.headers, response.text
+        assert waiting(client, session_id) == []
+
+    def test_a_post_that_lands_while_the_watch_reads_an_empty_inbox_keeps_it_watching(self, client, monkeypatch):
+        """The watch read the inbox empty (the owner took the first item) while a second post was in flight: that
+        post found the watch alive and left it to the watch, which then ended on what it had read. Once the owner
+        let the session go, nobody applied the second message."""
+        import threading
+
+        import timbal.server.chat as chat_module
+
+        monkeypatch.setattr(chat_module, "_RESTORE_RETRY_S", 0.05)
+        session_id = served_elsewhere(client)
+        store = client.app.state.chat_store
+        real_waiting = store.inbox_waiting
+        read_empty, release = threading.Event(), asyncio.Event()
+
+        async def a_slow_read(sid):
+            count = await real_waiting(sid)
+            if count == 0 and not read_empty.is_set():
+                read_empty.set()
+                await release.wait()  # its answer arrives after the next post's 202
+            return count
+
+        monkeypatch.setattr(store, "inbox_waiting", a_slow_read)
+        assert post(client, session_id, "messages", {"text": "first"}).json()["queued"] == "inbox"
+        first = waiting(client, session_id)
+        client.portal.call(store.ack_inbox, session_id, ELSEWHERE, [i["id"] for i in first])  # the owner took it
+        assert read_empty.wait(10)
+        assert post(client, session_id, "messages", {"text": "second"}).json()["queued"] == "inbox"
+        client.portal.call(release.set)
+        client.portal.call(store.release_lease, session_id, ELSEWHERE)  # let go before it took the second one
+        sessions = client.app.state.chat_sessions
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline and not (sessions.get(session_id) and sessions[session_id].turns == 1):
+            time.sleep(0.02)
+        assert sessions.get(session_id) is not None and sessions[session_id].turns == 1
+
+    def test_a_retry_of_a_coalesced_agent_message_names_no_event_it_did_not_become(self, client):
+        """Two queued messages from one sender with the same text and two ids are delivered once: the second is a
+        duplicate of the first's event. Its retry, once the session forgot both (a turn took the event, a restore),
+        is found by its key, and answered with an event id made from its own inbox row, an event that never was."""
+        from timbal.server.chat import _agent_message_key
+
+        session_id = client.post("/chat/sessions", json={}).json()["session_id"]
+        session = client.app.state.chat_sessions[session_id]
+        store = client.app.state.chat_store
+        go, real_admit = asyncio.Event(), session._admit
+
+        async def admit():  # no turn takes the first before the second arrives
+            await go.wait()
+            await real_admit()
+
+        session._admit = admit
+        ids = {}
+        for message_id in ("am_c1", "am_c2"):
+            body = {"from": "bob", "text": "the same news", "message_id": message_id, "reply_to": None}
+            body.update(priority="normal", hops=0)
+            key = _agent_message_key("bob", message_id)
+            ids[message_id] = client.portal.call(
+                lambda b=body, k=key: store.post_inbox(session_id, "agent_message", b, idempotency_key=k)
+            )
+        client.portal.call(session.apply_queued)
+        client.portal.call(go.set)
+        _state, records = settled(client, session_id, lambda st, _rs: st["turns"] == 1)
+        applied = {r["inbox_id"]: r for r in records if r["kind"] == "inbox_item"}
+        assert applied[ids["am_c2"]]["duplicate"] is True  # coalesced into the first's event
+        TestReviewOn341()._restored_anew(client, session_id)
+        retried = post(
+            client, session_id, "agent_messages", {"from": "bob", "text": "the same news", "message_id": "am_c2"}
+        )
+        assert retried.status_code == 202, retried.text
+        answer = retried.json()
+        assert answer["duplicate"] is True and answer.get("event_id") in (None, applied[ids["am_c2"]]["event_id"])
+        assert answer == {"queued": "inbox", "inbox_id": ids["am_c2"], "session_id": session_id, "duplicate": True}
+
+
 async def _nothing_queued():
     return None

@@ -840,6 +840,18 @@ class TestRemotePeer:
             "duplicate": False,
         }
 
+    @pytest.mark.parametrize(("flag", "duplicate"), [(True, True), (False, False), ("yes", False), (None, False)])
+    async def test_a_queued_answer_says_whether_it_was_a_repeat(self, monkeypatch, flag, duplicate):
+        """The serving worker answers a retry of a queued message as that item (it names no event): the sender's
+        model is told it was a duplicate, as for a receipt that says so. Only a boolean counts."""
+        answer = {"queued": "inbox", "inbox_id": "in_7", "session_id": "s", "duplicate": flag}
+        self._mock(monkeypatch, lambda _request: httpx.Response(202, json=answer))
+        receipt = await RemotePeer(url="https://bots.example", session_id="s").deliver(
+            {"from": "a", "text": "x", "message_id": "am_1"}
+        )
+        assert receipt["state"] == "queued" and receipt["inbox_id"] == "in_7" and receipt["event_id"] is None
+        assert receipt["duplicate"] is duplicate
+
     @pytest.mark.parametrize(
         "answer",
         [

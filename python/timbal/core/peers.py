@@ -160,8 +160,10 @@ def _receipt(body: Any) -> dict[str, Any] | None:
 
 def _queued(body: Any, envelope: dict[str, Any]) -> dict[str, Any] | None:
     """What the route answers for a message it queued for the worker that serves the session (``{"queued":
-    "inbox", "inbox_id"}``): sent, and waiting there (``state="queued"``), with no event yet. Only the inbox id
-    comes from the answer (an id, as in :func:`_receipt`); the rest is the sender's own envelope. None: not that."""
+    "inbox", "inbox_id"}``): sent, and waiting there (``state="queued"``), with no event yet; or for a retry of
+    one, answered as that item (``"duplicate": true``, the serving worker's answer). Only the inbox id (an id, as in
+    :func:`_receipt`) and that flag (a boolean) come from the answer; the rest is the sender's own envelope. None:
+    not that."""
     if not isinstance(body, dict) or body.get("queued") != "inbox":
         return None
     inbox_id = body.get("inbox_id")
@@ -175,7 +177,7 @@ def _queued(body: Any, envelope: dict[str, Any]) -> dict[str, Any] | None:
         "run_id": None,
         "message_id": message_id if isinstance(message_id, str) else None,
         "inbox_id": inbox_id,
-        "duplicate": False,
+        "duplicate": body.get("duplicate") is True,
     }
 
 

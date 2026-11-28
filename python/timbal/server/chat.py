@@ -19,7 +19,7 @@ import json
 import math
 import os
 import time
-from collections.abc import AsyncGenerator, Collection
+from collections.abc import AsyncGenerator, Callable, Collection
 from pathlib import Path
 from typing import Any
 
@@ -325,25 +325,35 @@ def _watch_queued(app: Any, agent: Any, store: ChatSessionStore, session_id: str
         return
     watches: dict[str, asyncio.Task] = getattr(app.state, "chat_queued_watch", None) or {}
     app.state.chat_queued_watch = watches
+    # Counted for the watch that lives: one reading the inbox empty as this post lands looks again before it ends.
+    posts: dict[str, int] = getattr(app.state, "chat_queued_posts", None) or {}
+    app.state.chat_queued_posts = posts
+    posts[session_id] = posts.get(session_id, 0) + 1
     task = watches.get(session_id)
     if task is not None and not task.done():
         return
-    task = watches[session_id] = asyncio.get_running_loop().create_task(_watch_inbox(app, agent, store, session_id))
-    task.add_done_callback(lambda done: _watch_done(watches, session_id, done))
+    watch = _watch_inbox(app, agent, store, session_id, posts)
+    task = watches[session_id] = asyncio.get_running_loop().create_task(watch)
+    task.add_done_callback(lambda done: _watch_done(watches, posts, session_id, done))
 
 
-async def _watch_inbox(app: Any, agent: Any, store: ChatSessionStore, session_id: str) -> None:
+async def _watch_inbox(app: Any, agent: Any, store: ChatSessionStore, session_id: str, posts: dict[str, int]) -> None:
     """Every third of a lease, while items wait in the session's inbox: nothing to do while this process serves the
     session (its drain takes them) or another live one does (its lease holds); restored here once it is free, which
     applies them. Ends once nothing waits, whatever other work the session has (a turn, a parked question): its
-    owner's own business, and each round of a restore attempt is a write to the store."""
+    owner's own business, and each round of a restore attempt is a write to the store. Not on a read that a post
+    counted in ``posts`` (:func:`_watch_queued`) came after: that read may be older than the post, which left the
+    session to this watch."""
     interval = _RESTORE_RETRY_S if _RESTORE_RETRY_S is not None else max(store.lease_ttl_s / 3, 0.05)
     while not getattr(app.state, "chat_closing", False):
         await asyncio.sleep(interval)
         if getattr(app.state, "chat_closing", False):
             return
         try:
+            seen = posts.get(session_id, 0)
             if not await asyncio.wait_for(store.inbox_waiting(session_id), _STARTUP_DISCOVERY_S):
+                if posts.get(session_id, 0) != seen:
+                    continue  # a post answered while it read: looked at again
                 return
             sessions = _app_sessions(app)
             current = sessions.get(session_id)
@@ -364,9 +374,10 @@ async def _watch_inbox(app: Any, agent: Any, store: ChatSessionStore, session_id
             logger.warning("chat_session_inbox_watch_failed", session_id=session_id, error=str(e) or type(e).__name__)
 
 
-def _watch_done(watches: dict[str, asyncio.Task], session_id: str, task: asyncio.Task) -> None:
+def _watch_done(watches: dict[str, asyncio.Task], posts: dict[str, int], session_id: str, task: asyncio.Task) -> None:
     if watches.get(session_id) is task:
         del watches[session_id]
+        posts.pop(session_id, None)  # (a watch that took its place keeps the count)
     if not task.cancelled():
         task.exception()  # retrieved (it logs what it meets)
 
@@ -404,10 +415,22 @@ class _LetGo(Exception):
     route queues it for whoever serves the session now."""
 
 
-async def _stored_here(request: Request, session: ChatSession, mark: int, undo: Any) -> None:
+async def _stored_here(
+    request: Request, session: ChatSession, mark: int, undo: Any, ran: Callable[[], bool] | None = None
+) -> None:
     """:func:`_stored` for a request the route took itself. :class:`_LetGo` when the copy was let go before the
-    request was stored, with a store that has an inbox (without one, the ``409`` as before). Stored before it was
-    let go, it stands; a write that may hold it still out is a ``503`` that says not to resend."""
+    request was stored, with a store that has an inbox (without one, the ``409`` as before): nothing of it is
+    stored, and the route queues it for whoever serves the session now. Stored before it was let go, it stands;
+    a write that may hold it still out is a ``503`` that says not to resend, and so is a request a run that started
+    here has (``ran``: a message steered into the running turn, whose trace recovery reads), which queued again
+    would be a second copy there.
+
+    ``undo`` takes the request back (None: a copy of one the session has, with nothing of its own). Not taken back
+    at once, it may be held by a turn that never started (its start waits on the same save, and it hands its work
+    back as the copy stops): the copy is waited for until it is done closing, and the request taken back then, so
+    that it does not come back with a restore in this process next to the queued item. No run starts with it
+    meanwhile: a turn's start is stored first, and that write would have stored the request too (``stored_since``).
+    A wake is never taken by a running turn (``ran`` None)."""
     try:
         await _stored(session, mark, undo)
     except HTTPException as e:
@@ -421,9 +444,29 @@ async def _stored_here(request: Request, session: ChatSession, mark: int, undo: 
                 detail=f"Chat session {session.id!r} moved to another process while this was stored: it may have "
                 "been stored. Do not resend.",
             ) from e
-        if undo is not None:
-            undo()
+        if ran is not None and ran():
+            raise _taken_here(session) from e
+        if undo is None or not undo():
+            try:
+                await asyncio.wait_for(session.wait_closed(), _store_timeout())
+            except TimeoutError:
+                raise _taken_here(session) from e  # still held where this cannot see: it may come back here
+            if ran is not None and ran():
+                raise _taken_here(session) from e
+            # Handed back to the closed copy: taken out of it. A wake is not handed back (a closed session drops
+            # what a turn that never started took); an event that is not there is held by something else, and
+            # queued it could be a second copy.
+            if undo is not None and not undo() and ran is not None:
+                raise _taken_here(session) from e
         raise _LetGo from e
+
+
+def _taken_here(session: ChatSession) -> HTTPException:
+    return HTTPException(
+        status_code=503,
+        detail=f"Chat session {session.id!r} moved to another process after this was taken here: it may not "
+        "survive the move. Do not resend.",
+    )
 
 
 def _app_sessions(app: Any) -> dict[str, ChatSession]:
@@ -957,7 +1000,9 @@ async def _send_here(request: Request, session: ChatSession, text: str, mode: An
             raise _LetGo from e  # closed and kept since the route found it: nothing was posted
         raise HTTPException(status_code=409, detail=str(e)) from e
     mark = session.mark()
-    await _stored_here(request, session, mark, lambda: session.withdraw(event.id))  # a 202 survives a restart
+    # A 202 survives a restart. A run that started has it once it is delivered (steered into a running turn).
+    ran = lambda: event.state == "delivered"  # noqa: E731
+    await _stored_here(request, session, mark, lambda: session.withdraw(event.id), ran)
     session.cut_for(event, mode)
     return _json(
         {"message": {**event.receipt(), "text": event.text}, "mode": mode or session.busy_mode, "busy": busy},
@@ -1053,7 +1098,7 @@ async def agent_message(request: Request, session_id: str) -> JSONResponse:
 async def _receive_here(
     request: Request, session: ChatSession, session_id: str, body: dict[str, Any], sender: str, text: str, hops: int
 ) -> JSONResponse:
-    from ..core.peers import PeerRejected
+    from ..core.peers import PeerRejected, _check_name
 
     # The message's key in the store, also here: queued before (to another worker, or to this one before a restore,
     # which forgets what the session held in memory), it is that item. Asked only when the session's own dedupe
@@ -1077,10 +1122,10 @@ async def _receive_here(
             key = _agent_message_key(known_sender, known_id)
             found = await _bounded(store.find_inbox_key(session_id, key), session_id)
             if found is not None and not session.refused_from_inbox(found[0]):
-                item_id, acked = found
-                receipt = {"event_id": item_id, "key": None, "state": "delivered" if acked else "pending"}
-                receipt.update(run_id=None, message_id=known_id, duplicate=True)
-                return _json(receipt, status_code=202)
+                # Answered as that item, the answer its post had (_queue): which event it became is not kept (one
+                # with the same text and sender, pending as it was applied, stands for it), so none is named.
+                answer = {"queued": "inbox", "inbox_id": found[0], "session_id": session_id, "duplicate": True}
+                return _json(answer, status_code=202)
     try:
         receipt = await session.receive_agent_message(
             text,
@@ -1097,9 +1142,13 @@ async def _receive_here(
             status_code=_REJECTED_STATUS.get(e.reason, 422), content={"detail": str(e), "reason": e.reason}
         )
     mark = session.mark()
-    # A copy of one it has: nothing new to take back if the store fails.
+    # A copy of one it has: nothing new to take back if the store fails. A run that started has it once that event
+    # (the one it stands for, for a copy) is delivered.
     undo = None if receipt["duplicate"] else (lambda: session.withdraw(receipt["event_id"]))
-    await _stored_here(request, session, mark, undo)
+    # By the name the session keeps (trimmed): the one the request carries may have spaces around it.
+    name = _check_name(sender)  # (taken, so a name it accepts)
+    event = session._agent_message(name, receipt["message_id"]) if receipt.get("message_id") else None
+    await _stored_here(request, session, mark, undo, lambda: event is not None and event.state == "delivered")
     return _json(receipt, status_code=202)
 
 
