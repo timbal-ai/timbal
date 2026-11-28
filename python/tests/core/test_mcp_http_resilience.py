@@ -318,9 +318,17 @@ class _CutStreamHandler(BaseHTTPRequestHandler):
     - ``resumed``: the same, and the resumption (GET with ``Last-Event-ID``) sends the answer;
     - ``cut in an event``: the stream ends inside an event, after its ``id`` line: no event was dispatched;
     - ``answer``, ``gzip answer``, ``bare cr answer``: the answer, as the last bytes of the stream (gzip-encoded, or
-      with bare CR line endings, which the SDK's parser dispatches only at the end of the stream).
+      with bare CR line endings, which the SDK's parser dispatches only at the end of the stream);
+    - ``string id answer``: the answer, its id echoed as a string (``"1"`` for ``1``), which the SDK matches;
+    - ``json reset`` / ``json garbage``: a JSON answer cut short (fewer bytes than its ``Content-Length``) / not JSON;
+    - ``html``: a ``200`` whose body is ``text/html``, no answer the SDK can read;
+    - ``restarted``: sessions have ids (``s1``, ``s2``, …); the first ``tools/list`` is dropped before any response is
+      sent, as a server replaced mid-request does, and the old session is then unknown (404);
+    - ``restarted, 404 cut``: the same, but the first ``tools/list`` gets that 404 at once, with its body cut short.
 
-    ``server.cut`` names the methods answered that way (others get a JSON answer); ``server.calls`` counts them."""
+    A ``tools/call`` of the tool ``healthy`` is answered, as an event stream, only once a cut call's response has
+    ended (``server.cut_done``). ``server.cut`` names the methods answered by ``mode`` (others get a JSON answer);
+    ``server.calls`` counts them, ``server.names`` the tools called, ``server.inits`` the sessions initialized."""
 
     protocol_version = "HTTP/1.1"
 
@@ -337,6 +345,8 @@ class _CutStreamHandler(BaseHTTPRequestHandler):
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(out)))
+        if getattr(self, "session_header", None):
+            self.send_header("Mcp-Session-Id", self.session_header)
         self.end_headers()
         self.wfile.write(out)
 
@@ -375,6 +385,8 @@ class _CutStreamHandler(BaseHTTPRequestHandler):
         body = json.loads(self.rfile.read(int(self.headers.get("Content-Length") or 0)) or b"{}")
         method, server = body.get("method"), self.server
         if method == "initialize":
+            server.inits += 1
+            self.session_header = f"s{server.inits}" if server.mode.startswith("restarted") else None
             return self._json(
                 {
                     "jsonrpc": "2.0",
@@ -389,11 +401,61 @@ class _CutStreamHandler(BaseHTTPRequestHandler):
         if method not in ("tools/call", "tools/list"):  # notifications, our answers to the server
             return self._empty(202)
         server.calls.append(method)
+        if server.mode.startswith("restarted"):
+            session = self.headers.get("Mcp-Session-Id")
+            if session == "s1" and server.mode == "restarted, 404 cut":
+                self.send_response(404)  # the old session, unknown: its body cut short
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", "64")
+                self.end_headers()
+                self.wfile.write(b'{"error": "unknown ')
+                self.wfile.flush()
+                self.close_connection = True
+                return
+            if session == "s1" and not server.cut_done.is_set():
+                server.cut_done.set()
+                self.close_connection = True
+                return  # replaced before it answered: no response at all
+            if session == "s1":
+                return self._empty(404)  # the new server does not know the old session
+            return self._json({"jsonrpc": "2.0", "id": body["id"], "result": {"tools": []}})
+        name = (body.get("params") or {}).get("name")
+        server.names.append(name)
+        if name == "healthy":  # answered once the cut call's response has ended
+            server.cut_done.wait(10)
+            time.sleep(0.3)
+            self._stream()
+            self._chunk(self._answer(body["id"]))
+            self._chunk(b"")
+            self.close_connection = True
+            return
         if method not in server.cut or (method == "tools/list" and server.calls.count("tools/list") > 1):
             return self._json({"jsonrpc": "2.0", "id": body["id"], "result": {"tools": []}})
         server.request_id, mode = body["id"], server.mode
-        if mode in ("answer", "gzip answer", "bare cr answer"):
-            payload = self._answer(body["id"], b"\r" if mode == "bare cr answer" else b"\n")
+        if mode == "html":
+            page = b"<html>gateway error</html>"
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html")
+            self.send_header("Content-Length", str(len(page)))
+            self.end_headers()
+            self.wfile.write(page)
+            server.cut_done.set()
+            return
+        if mode in ("json reset", "json garbage"):
+            data = json.dumps({"jsonrpc": "2.0", "id": body["id"], "result": {"content": []}}).encode()
+            data = data[: len(data) // 2] if mode == "json reset" else b"{not json"
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(data) + (40 if mode == "json reset" else 0)))
+            self.end_headers()
+            self.wfile.write(data)
+            self.wfile.flush()
+            self.close_connection = True
+            server.cut_done.set()
+            return
+        if mode in ("answer", "gzip answer", "bare cr answer", "string id answer"):
+            answer_id = str(body["id"]) if mode == "string id answer" else body["id"]
+            payload = self._answer(answer_id, b"\r" if mode == "bare cr answer" else b"\n")
             self._stream(gzip_body=mode == "gzip answer")
             self._chunk(gzip.compress(payload) if mode == "gzip answer" else payload)
             self._chunk(b"")
@@ -413,12 +475,14 @@ class _CutStreamHandler(BaseHTTPRequestHandler):
         if mode != "reset":
             self._chunk(b"")  # the chunked body's end: a clean end of the stream
         self.close_connection = True
+        server.cut_done.set()
 
 
 @contextlib.contextmanager
 def _cut_stream_server(mode, cut=("tools/call",)):
     server = ThreadingHTTPServer(("127.0.0.1", 0), _CutStreamHandler)
     server.mode, server.cut, server.calls, server.request_id = mode, cut, [], None
+    server.names, server.inits, server.cut_done = [], 0, threading.Event()
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     try:
@@ -459,12 +523,18 @@ class TestResponseStreamEnds:
     waits too: it reads the stream, finds no answer, and returns without failing the request. Decided once the SDK
     is done with the stream (and with resuming it), so a request whose answer did come is never failed."""
 
-    @pytest.mark.parametrize("mode", ["eof", "reset", "cut in an event", "event id"])
-    async def test_a_tool_call_whose_stream_ends_unanswered_fails_at_once(self, mode):
+    @pytest.mark.parametrize(
+        "mode", ["eof", "reset", "cut in an event", "event id", "json reset", "json garbage", "html"]
+    )
+    @pytest.mark.parametrize("auth", [None, "reads bodies"])
+    async def test_a_tool_call_whose_stream_ends_unanswered_fails_at_once(self, mode, auth):
         """Also when the stream is cut inside an event after its ``id`` (no event was dispatched, so the SDK has
-        nothing to resume from), and when the SDK resumes and the resumption fails (it gives up after two tries)."""
+        nothing to resume from), when the SDK resumes and the resumption fails (it gives up after two tries), and when
+        a JSON answer is cut short or is not JSON (the SDK passes the session the error instead of an answer). The
+        session stays up: nothing reconnects (review on #343), also with an auth flow that reads every body before
+        the SDK does, whose read error the SDK did not catch."""
         with _cut_stream_server(mode) as (server, url):
-            client = MCPServer(name="cut", transport="http", url=url, timeout=60)
+            client = MCPServer(name="cut", transport="http", url=url, timeout=60, auth=_ReadsBodies() if auth else None)
             try:
                 t0 = time.monotonic()
                 with pytest.raises(ConnectionError, match="connection lost during tools/call"):
@@ -474,10 +544,31 @@ class TestResponseStreamEnds:
                 with pytest.raises(ConnectionError):  # the session is still up: the next call is its own
                     await _call(client)
                 assert server.calls == ["tools/call", "tools/call"]
+                assert server.inits == 1
             finally:
                 await client.close()
 
-    @pytest.mark.parametrize("mode", ["answer", "gzip answer", "bare cr answer", "resumed"])
+    @pytest.mark.parametrize("auth", [None, "reads bodies"])
+    async def test_a_cut_stream_fails_its_own_call_alone(self, auth):
+        """Another call in flight on the session gets its answer, on the same session. With an auth flow that reads
+        every body, the cut one's read error came out of the SDK's request task and tore the session down, failing
+        both calls (review on #343)."""
+        with _cut_stream_server("reset") as (server, url):
+            client = MCPServer(name="cut", transport="http", url=url, timeout=60, auth=_ReadsBodies() if auth else None)
+            try:
+                healthy = asyncio.ensure_future(
+                    asyncio.wait_for(client._request(lambda s: s.call_tool("healthy", {}), what="tools/call"), 20)
+                )
+                await until(lambda: "healthy" in server.names, 10)
+                with pytest.raises(ConnectionError, match="connection lost during tools/call"):
+                    await _call(client)
+                result = await healthy
+                assert result.content[0].text == "answered" and not result.isError
+                assert server.inits == 1
+            finally:
+                await client.close()
+
+    @pytest.mark.parametrize("mode", ["answer", "gzip answer", "bare cr answer", "string id answer", "resumed"])
     @pytest.mark.parametrize("auth", [None, "reads bodies"])
     async def test_a_tool_call_whose_answer_comes_gets_it(self, mode, auth):
         """An answer that comes is never taken for a missing one: as the stream's last bytes, compressed, with bare
@@ -490,6 +581,22 @@ class TestResponseStreamEnds:
                 assert result.content[0].text == "answered" and not result.isError
                 assert server.calls.count("tools/call") == 1
                 assert ("resume" in server.calls) == (mode == "resumed")
+            finally:
+                await client.close()
+
+    @pytest.mark.parametrize("mode", ["restarted", "restarted, 404 cut"])
+    @pytest.mark.parametrize("auth", [None, "reads bodies"])
+    async def test_a_server_replaced_before_it_answers_still_ends_the_session(self, auth, mode):
+        """A server that closes the connection before any response (replaced mid-request), or whose error response
+        (the old session's 404) is cut short while an auth flow reads it, did not answer with a response that then
+        ended: the session ends as before, and ``tools/list``, asked again, reconnects and gets its answer. Kept as a
+        failure of the request alone, the retry went out on the old session, unknown to the new server, and failed
+        (``Session terminated``; reviews of the fix for #343's review)."""
+        with _cut_stream_server(mode, cut=("tools/list",)) as (server, url):
+            client = MCPServer(name="cut", transport="http", url=url, timeout=60, auth=_ReadsBodies() if auth else None)
+            try:
+                assert await asyncio.wait_for(client.resolve(), 10) == []
+                assert server.inits == 2
             finally:
                 await client.close()
 
@@ -522,3 +629,25 @@ class TestResponseStreamEnds:
                 assert not [entry for entry in logs if entry.get("event") == "MCP session error"], logs
             finally:
                 await client.close()
+
+
+class TestAnsweredWriter:
+    """What ``_fail_unanswered`` takes for a request's answer, without a server."""
+
+    async def test_an_answer_whose_id_is_a_string_is_its_answer(self):
+        """The SDK matches a response to its request after turning a string id into an int (``"1"`` for ``1``):
+        so does the check. Compared as they came, the answer was taken for none, and a connection-closed error
+        followed the caller's result into the session (review on #343)."""
+        from mcp.shared.message import SessionMessage
+        from timbal.core.mcp import _Answered
+
+        sent = []
+
+        class Writer:
+            async def send(self, item):
+                sent.append(item)
+
+        answered = _Answered(Writer(), 1)
+        answer = mcp_types.JSONRPCResponse(jsonrpc="2.0", id="1", result={})
+        await answered.send(SessionMessage(mcp_types.JSONRPCMessage(answer)))
+        assert answered.answered and len(sent) == 1
