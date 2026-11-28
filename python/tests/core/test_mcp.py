@@ -3037,16 +3037,16 @@ class TestCancelledHandshake:
 
     @staticmethod
     def alive(pid: int) -> bool:
-        try:
-            os.kill(pid, 0)
-        except ProcessLookupError:
-            return False
-        return True
+        """Whether the subprocess still runs, without signalling it: on Windows ``os.kill(pid, 0)`` terminates it."""
+        from timbal.state.chat_store import _pid_alive
+
+        return _pid_alive(pid)
 
     @contextlib.asynccontextmanager
     async def gated(self, tmp_path, mode="gate", **options):
         import signal
 
+        kill = getattr(signal, "SIGKILL", signal.SIGTERM)  # Windows has no SIGKILL: there SIGTERM terminates
         script, files = tmp_path / "server.py", {name: tmp_path / name for name in ("pid", "gate", "marker")}
         script.write_text(GATED_STDIO_SERVER)
         args = [str(script), str(files["pid"]), str(files["gate"]), mode, str(files["marker"])]
@@ -3060,7 +3060,7 @@ class TestCancelledHandshake:
             loop.set_exception_handler(handler)
             files["gate"].write_text("open")
             if files["pid"].exists() and files["pid"].read_text() and self.alive(int(files["pid"].read_text())):
-                os.kill(int(files["pid"].read_text()), signal.SIGKILL)
+                os.kill(int(files["pid"].read_text()), kill)
             with contextlib.suppress(Exception):
                 await asyncio.wait_for(server.close(), 10)
 
@@ -3075,7 +3075,8 @@ class TestCancelledHandshake:
         import gc
 
         await asyncio.wait_for(server.close(), 15)
-        assert not self.alive(int(files["pid"].read_text()))
+        pid = int(files["pid"].read_text())
+        await until(lambda: not self.alive(pid), 10)  # Windows ends a job's processes without waiting for them
         assert server._owner_task is None and not [t for t in server._owners_closing if not t.done()]
         gc.collect()
         assert not [message for message in self.unretrieved if "never retrieved" in message], self.unretrieved
@@ -3105,6 +3106,105 @@ class TestCancelledHandshake:
             await self.closed_with_no_subprocess(server, files)
 
     @pytest.mark.asyncio
+    async def test_a_refusal_after_a_connect_timeout_caller_is_cut_twice_is_read(self, tmp_path, monkeypatch):
+        """With ``connect_timeout`` the opener waits on ``ready`` without awaiting it, so a cut leaves ``ready``
+        pending. The server refuses the handshake, the caller is cut while the owner closes the transport, and cut
+        again while the opener waits for it: the refusal, set on ``ready`` after the opener left, is read (it was read
+        only by the opener's wait, which the second cut skipped; review on #345)."""
+        closing, refused, run_session, handshake = [], [], MCPServer._run_session, MCPServer._handshake
+
+        async def recording(self, ready, closed):
+            closing.append(closed)
+            return await run_session(self, ready, closed)
+
+        async def noting(self, session):
+            try:
+                return await handshake(self, session)
+            except Exception:
+                refused.append(True)  # the owner has the refusal: it now closes the transport
+                raise
+
+        monkeypatch.setattr(MCPServer, "_run_session", recording)
+        monkeypatch.setattr(MCPServer, "_handshake", noting)
+        async with self.gated(tmp_path, mode="fail", connect_timeout=30) as (server, files):
+            resolving = asyncio.ensure_future(server.resolve())
+            await until(lambda: refused)
+            resolving.cancel()
+            await until(lambda: closing and closing[0].is_set())  # the opener now waits for the cleanup
+            await self.cut(resolving)
+            del resolving  # its error's traceback holds the opener's frames, and with them the owner
+            await self.closed_with_no_subprocess(server, files)
+
+    @pytest.mark.asyncio
+    async def test_a_refusal_its_caller_sees_is_not_logged_as_left_behind(self, tmp_path, monkeypatch):
+        """A refused handshake whose caller waits for it: the caller gets the error, and nothing says its caller let go
+        of it (review on #345)."""
+        from timbal.core import mcp as mcp_module
+
+        logged = []
+
+        class Recorder:
+            def __getattr__(self, level):
+                return lambda event, **_fields: logged.append(event)
+
+        monkeypatch.setattr(mcp_module, "logger", Recorder())
+        async with self.gated(tmp_path, mode="fail") as (server, files):
+            with pytest.raises(ConnectionError, match="refused"):
+                await asyncio.wait_for(server.resolve(), 15)
+            await self.closed_with_no_subprocess(server, files)
+        assert not [event for event in logged if "let go of it" in event], logged
+
+    @pytest.mark.asyncio
+    async def test_a_connect_timeout_after_a_refused_handshake_leaves_no_subprocess(self, tmp_path):
+        """The server refused the handshake and ignores stdin closing while the owner closes the transport, when
+        ``connect_timeout`` expires: the connect fails, and the subprocess is gone. The timeout cancelled the owner,
+        which cut the SDK's stdio shutdown short, and anyio's process close then waited for the server to exit
+        (review on #345)."""
+        async with self.gated(tmp_path, mode="fail", connect_timeout=0.5) as (server, files):
+            resolving = asyncio.ensure_future(server.resolve())
+            # Not wait_for: cancelling a connect stuck in that shutdown waits for it again; this fails instead, and
+            # the cleanup's kill ends the server, and with it the connect.
+            done, _ = await asyncio.wait({resolving}, timeout=10)
+            assert done, "the connect never ended"
+            with pytest.raises(ConnectionError, match="timed out after 0.5s"):
+                resolving.result()
+            del resolving
+            await self.closed_with_no_subprocess(server, files)
+
+    @pytest.mark.asyncio
+    async def test_a_refusal_set_as_the_caller_is_cut_is_read(self, monkeypatch):
+        """With ``connect_timeout``, the owner sets the refusal in the same step the caller is cut: ``ready`` is done
+        when the opener leaves, with an error it never saw, and that error is read (review on #345)."""
+        import gc
+
+        readies = []
+
+        async def run_session(_self, ready, closed):
+            readies.append(ready)
+            await closed.wait()
+
+        monkeypatch.setattr(MCPServer, "_run_session", run_session)
+        loop, unretrieved = asyncio.get_running_loop(), []
+        handler = loop.get_exception_handler()
+        loop.set_exception_handler(lambda _loop, context: unretrieved.append(context.get("message", "")))
+        try:
+            server = MCPServer(transport="stdio", command="unused", connect_timeout=30)
+            connecting = asyncio.ensure_future(server._connect())
+            await until(lambda: readies)
+            connecting.cancel()
+            readies[0].set_exception(ConnectionError("refused"))  # in the same step
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(asyncio.shield(connecting), 10)
+            del connecting, readies[:]
+            await asyncio.wait_for(server.close(), 10)
+            gc.collect()
+            await asyncio.sleep(0)  # the reader runs as a callback
+            gc.collect()
+            assert not [message for message in unretrieved if "never retrieved" in message], unretrieved
+        finally:
+            loop.set_exception_handler(handler)
+
+    @pytest.mark.asyncio
     async def test_a_connect_timeout_during_the_handshake_leaves_no_subprocess(self, tmp_path):
         """``connect_timeout`` expires while the server holds its handshake: the connect fails at the deadline, and the
         subprocess is gone with it."""
@@ -3114,14 +3214,21 @@ class TestCancelledHandshake:
             await self.closed_with_no_subprocess(server, files)
 
     @pytest.mark.asyncio
-    async def test_a_cut_after_a_connect_timeout_leaves_the_shutdown_to_finish(self, tmp_path):
+    async def test_a_cut_after_a_connect_timeout_leaves_the_shutdown_to_finish(self, tmp_path, monkeypatch):
         """The connect timed out and its owner is closing the transport (the SDK's stdio shutdown, up to 2 s), when the
         caller is cut: the shutdown is not cut with it, so the caller ends and the subprocess is gone. Cutting the
         owner a second time stopped that shutdown short, and anyio's process close then waited for a server that
         ignores stdin closing (review of the fix for #331)."""
+        closing, run_session = [], MCPServer._run_session
+
+        async def recording(self, ready, closed):
+            closing.append(closed)
+            return await run_session(self, ready, closed)
+
+        monkeypatch.setattr(MCPServer, "_run_session", recording)
         async with self.gated(tmp_path, connect_timeout=0.5) as (server, files):
             resolving = asyncio.ensure_future(server.resolve())
-            await until(lambda: server._owner_task is not None and server._owner_task.cancelling())
+            await until(lambda: closing and closing[0].is_set())  # timed out: the owner closes the transport
             await self.cut(resolving)
             del resolving  # its error's traceback holds the opener's frames, and with them the owner
             await self.closed_with_no_subprocess(server, files)
@@ -3136,6 +3243,158 @@ class TestCancelledHandshake:
             await self.cut(resolving)
             del resolving  # its error's traceback holds the opener's frames, and with them the owner
             await self.closed_with_no_subprocess(server, files)
+
+
+class TestCancelledHttpHandshake:
+    """An HTTP handshake whose caller is cut (#331's case, over HTTP): the server has allocated a session when the
+    caller is cancelled, and its ``initialize`` answer, which carries the session id, is still on its way."""
+
+    @staticmethod
+    @contextlib.contextmanager
+    def stateful_server(release, hold=10):
+        import json
+        import threading
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+        seen = {"initialize": threading.Event(), "deleted": []}
+
+        class Handler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, *_):
+                pass
+
+            def _empty(self, status):
+                self.send_response(status)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
+            def do_GET(self):
+                self._empty(405)
+
+            def do_DELETE(self):
+                seen["deleted"].append(self.headers.get("Mcp-Session-Id"))
+                self._empty(200)
+
+            def do_POST(self):
+                body = json.loads(self.rfile.read(int(self.headers.get("Content-Length") or 0)) or b"{}")
+                if body.get("method") != "initialize":
+                    return self._empty(202)
+                seen["initialize"].set()  # the session is allocated
+                release.wait(hold)  # its answer, with the session id, is held
+                result = {
+                    "protocolVersion": body["params"]["protocolVersion"],
+                    "capabilities": {"tools": {}},
+                    "serverInfo": {"name": "stateful", "version": "0"},
+                }
+                out = json.dumps({"jsonrpc": "2.0", "id": body["id"], "result": result}).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Mcp-Session-Id", "the-session")
+                self.send_header("Content-Length", str(len(out)))
+                self.end_headers()
+                self.wfile.write(out)
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            yield f"http://127.0.0.1:{server.server_address[1]}/mcp", seen
+        finally:
+            release.set()
+            server.shutdown()
+            server.server_close()
+            thread.join(10)
+
+    @pytest.mark.asyncio
+    async def test_a_cut_http_handshake_waits_no_longer_than_connect_timeout(self):
+        """The server never answers ``initialize`` and the caller is cut: the cut connect waits for the answer no longer
+        than what is left of ``connect_timeout``, then its owner is cancelled as on the timeout, and ``close()``
+        returns. It waited for the answer for good, holding the connect lock (review on #345)."""
+        import threading
+        import time
+
+        release = threading.Event()  # never set before the end: the answer never comes
+        with self.stateful_server(release, hold=60) as (url, seen):
+            server = MCPServer(transport="http", url=url, connect_timeout=1.0)
+            try:
+                resolving = asyncio.ensure_future(server.resolve())
+                loop = asyncio.get_running_loop()
+                assert await asyncio.wait_for(loop.run_in_executor(None, seen["initialize"].wait, 10), 15)
+                started = time.monotonic()
+                resolving.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await asyncio.wait_for(asyncio.shield(resolving), 10)
+                await asyncio.wait_for(server.close(), 10)
+                assert time.monotonic() - started < 8  # the deadline, not the server's 60 s
+            finally:
+                release.set()
+                with contextlib.suppress(Exception):
+                    await asyncio.wait_for(server.close(), 10)
+
+    @pytest.mark.asyncio
+    async def test_an_http_handshake_cut_twice_is_still_stopped_at_its_deadline(self, monkeypatch):
+        """As above, and the caller is cut again while the cut connect waits (as an anyio cancel scope does at every
+        await): the owner is still stopped at the deadline, and ``close()`` returns. The second cut skipped the stop and
+        the opener's bookkeeping, leaving an owner waiting for an answer that never comes, which close() could not
+        end (review on #345)."""
+        import threading
+
+        closing, run_session = [], MCPServer._run_session
+
+        async def recording(self, ready, closed):
+            closing.append(closed)
+            return await run_session(self, ready, closed)
+
+        monkeypatch.setattr(MCPServer, "_run_session", recording)
+        release = threading.Event()
+        with self.stateful_server(release, hold=60) as (url, seen):
+            server = MCPServer(transport="http", url=url, connect_timeout=1.0)
+            try:
+                resolving = asyncio.ensure_future(server.resolve())
+                loop = asyncio.get_running_loop()
+                assert await asyncio.wait_for(loop.run_in_executor(None, seen["initialize"].wait, 10), 15)
+                owner = server._owner_task
+                resolving.cancel()
+                await until(lambda: closing and closing[0].is_set())  # the cut connect now waits for its owner
+                resolving.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await asyncio.wait_for(asyncio.shield(resolving), 10)
+                await asyncio.wait_for(asyncio.wait({owner}), 8)  # stopped at the deadline
+                assert owner.done()
+                await asyncio.wait_for(server.close(), 10)
+            finally:
+                release.set()
+                with contextlib.suppress(Exception):
+                    await asyncio.wait_for(server.close(), 10)
+
+    @pytest.mark.asyncio
+    async def test_a_cut_http_handshake_still_closes_the_servers_session(self):
+        """The cut connect still learns the session id from the answer and closes the session (``DELETE``) once the
+        caller has left. Cut in its handshake, the request was cancelled before its answer came, so the client never
+        knew the id, sent no ``DELETE``, and left the session open on the server (review on #345)."""
+        import threading
+
+        release = threading.Event()
+        with self.stateful_server(release) as (url, seen):
+            server = MCPServer(transport="http", url=url)
+            try:
+                resolving = asyncio.ensure_future(server.resolve())
+                loop = asyncio.get_running_loop()
+                assert await asyncio.wait_for(loop.run_in_executor(None, seen["initialize"].wait, 10), 15)
+                resolving.cancel()
+                # The answer stays held while a connect that does not wait for it closes (it then never learns the
+                # id); one that waits for it is still waiting here.
+                await asyncio.wait({resolving}, timeout=2)
+                release.set()
+                with pytest.raises(asyncio.CancelledError):
+                    await asyncio.wait_for(asyncio.shield(resolving), 10)
+                await asyncio.wait_for(server.close(), 10)
+                assert seen["deleted"] == ["the-session"]
+            finally:
+                release.set()
+                with contextlib.suppress(Exception):
+                    await asyncio.wait_for(server.close(), 10)
 
 
 class TestMCPConnectConcurrency:
