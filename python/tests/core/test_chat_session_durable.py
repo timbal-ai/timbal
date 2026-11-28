@@ -1190,8 +1190,6 @@ class TestRestore:
         await asyncio.wait_for(gate.entered.wait(), 30)
         dispatched = (await store.load(session.id)).in_flight["dispatched"]
         assert [call["name"] for call in dispatched] == ["call_tool", "call_tool"]  # as the model asked for them
-        assert [call.get("ran_as") for call in dispatched] == ["lookup", "work"]  # under the tool it names
-        assert [call.get("ran_args") for call in dispatched] == [{}, {}]  # with no arguments
         await crash(session)
         provider.crashed = False
 
@@ -2348,53 +2346,41 @@ def _span(context, call_id, name, tool_call_id, tool_input, *, output=None, ende
     }
 
 
-@pytest.mark.parametrize("first", ["dispatch", "direct"])
+@pytest.mark.parametrize("first", ["dispatch", "direct", "fewer_arguments"])
 def test_a_call_whose_span_is_not_stored_takes_no_other_calls_span(first):
     """Platform delta saves leave out spans still running: a stored trace can hold a later call's span and not an
     earlier one's. With ids that repeat (``call_0``) the earlier call took the later one's span: "charge(5) →
-    charged 500", and the 500 charge was listed as one that may have run. A call takes only a span whose input
-    carries its own arguments (``args``, ``ran_args`` for a dispatch's target)."""
-    from timbal.core.chat_session import _args_digests, _tool_calls
+    charged 500", and the 500 charge was listed as one that may have run. Which span is whose is not known there,
+    by tool or by arguments (``fewer_arguments``: a call whose arguments the later one's include): no span is used
+    for those calls, and with nothing in memory each reads as one that may have run."""
+    from timbal.core.chat_session import _tool_calls
 
     given = [{"role": "user", "content": [{"type": "text", "text": "pay"}]}]
     context = _dead_run(given, [], [], [])
-    _span(context, "s-500", "charge", "call_0", {"amount": 500}, output="charged 500")
-    if first == "dispatch":
-        earlier = {"name": "call_tool", "input": "{'name': 'charge', 'arguments': {'amount': 5}}"}
-        earlier["args"] = _args_digests({"name": "charge", "arguments": {"amount": 5}})
-        earlier["ran_as"], earlier["ran_args"] = "charge", _args_digests({"amount": 5})
-    else:
-        earlier = {"name": "charge", "input": "{'amount': 5}", "args": _args_digests({"amount": 5})}
+    _span(context, "s-500", "charge", "call_0", {"to": "bob", "amount": 500}, output="charged 500")
+    earlier = {
+        "dispatch": {"name": "call_tool", "input": "{'name': 'charge', 'arguments': {'amount': 5}}"},
+        "direct": {"name": "charge", "input": "{'amount': 5}"},
+        "fewer_arguments": {"name": "charge", "input": "{'to': 'bob'}"},
+    }[first]
     dispatched = [
         {"id": "call_0", "seq": 1, **earlier},
-        {
-            "id": "call_0",
-            "name": "charge",
-            "input": "{'amount': 500}",
-            "seq": 1,
-            "args": _args_digests({"amount": 500}),
-        },
+        {"id": "call_0", "name": "charge", "input": "{'to': 'bob', 'amount': 500}", "seq": 1},
     ]
     completed, unconfirmed = _tool_calls(context, dispatched)
-    assert completed == ["charge({'amount': 500}) → charged 500"]
-    assert unconfirmed == [f"{earlier['name']}({earlier['input']})"]
+    assert completed == []
+    assert unconfirmed == [f"{earlier['name']}({earlier['input']})", "charge({'to': 'bob', 'amount': 500})"]
 
 
-def test_a_span_whose_input_holds_the_tools_defaults_too_is_the_calls():
-    """A span's input is the call's arguments merged with the tool's default parameters: it carries the call's
-    arguments, and more."""
-    from timbal.core.chat_session import _args_digests, _tool_calls
+def test_a_span_whose_input_differs_from_the_call_is_still_its_own():
+    """A span's input is the call's arguments merged with the tool's defaults, rounded where dumped (floats), or
+    redacted for an approval: with an id of its own the span is the call's all the same, listed once."""
+    from timbal.core.chat_session import _tool_calls
 
     context = _dead_run([{"role": "user", "content": [{"type": "text", "text": "pay"}]}], [], [], [])
-    _span(context, "s-5", "charge", "call_0", {"amount": 5, "currency": "EUR"}, output="charged 5")
-    record = {
-        "id": "call_0",
-        "name": "charge",
-        "input": "{'amount': 5}",
-        "seq": 1,
-        "args": _args_digests({"amount": 5}),
-    }
-    assert _tool_calls(context, [record]) == (["charge({'amount': 5}) → charged 5"], [])
+    _span(context, "s-1", "charge", "call_1", {"amount": 0.3333333333, "currency": "EUR"}, output="charged")
+    record = {"id": "call_1", "name": "charge", "input": "{'amount': 0.3333333333333333}", "seq": 1}
+    assert _tool_calls(context, [record]) == (["charge({'amount': 0.3333333333333333}) → charged"], [])
 
 
 def test_a_notice_too_long_for_a_session_event_keeps_the_calls_that_may_have_run():
@@ -2658,8 +2644,10 @@ class TestSteeredMessages:
 
     async def test_a_resumed_call_and_the_next_one_with_its_id_are_each_their_own(self, db):
         """A resume runs the approved call before the turn's first model call, so the call is not among the model's
-        outputs; the next call gets its id (``call_0``). Each is listed with its own outcome: the approved charge
-        completed, the next one cut ("later({}) → worked" took the charge's)."""
+        outputs; the next call gets its id (``call_0``) and is cut, its span not stored yet. "later({}) → worked"
+        took the charge's outcome. With ids that repeat and a span missing, which span is whose is not known: no
+        call takes another's outcome, and each reads as one that may have run (the charge's result is not in the
+        turn's own memory: a resume's results come before its first model call)."""
         provider, store = db
         hold = Gate()
 
@@ -2689,9 +2677,9 @@ class TestSteeredMessages:
         await crash(session)
         provider.crashed = False
         restored = await ChatSession.from_store(agent(), store, session.id)
-        completed, unconfirmed = restored._wakes[0].text.split("Started but not confirmed")
-        assert "charge({}) → worked" in completed and "later" not in completed
-        assert "later({})" in unconfirmed and "charge" not in unconfirmed
+        notice = restored._wakes[0].text
+        assert "Completed before the restart" not in notice  # "later({}) → worked" before
+        assert "Started but not confirmed (each may or may not have run): charge({}); later({})." in notice
         await records(restored, "turn_finished", 1, after=after_restore(restored))
         hold.release.set()
         await restored.close()
@@ -2716,7 +2704,8 @@ class TestSteeredMessages:
         """A provider that gives every call ``call_0``: the charge fails ("gateway timeout"), the model tries it again
         with the same arguments, and the process dies with nothing of the retry stored but its record. Recorded once
         (by id, tool and arguments), the retry was not in the notice at all, which said only that the charge failed:
-        the recovery turn would charge again, after a charge that may have gone through."""
+        the recovery turn would charge again, after a charge that may have gone through. Both are listed now; with
+        the retry's span missing, which span is whose is not known, and each reads as one that may have run."""
         provider, store = db
         hold, attempts = asyncio.Event(), []
 
@@ -2744,9 +2733,8 @@ class TestSteeredMessages:
         await crash(session)
         provider.crashed = False
         restored = await ChatSession.from_store(agent(), store, session.id)
-        completed, unconfirmed = restored._wakes[0].text.split("Started but not confirmed")
-        assert "charge({}) → " in completed and "gateway timeout" in completed
-        assert "charge({})" in unconfirmed
+        notice = restored._wakes[0].text
+        assert "Started but not confirmed (each may or may not have run): charge({}); charge({})." in notice
         await records(restored, "turn_finished", 1, after=after_restore(restored))
         hold.set()
         await restored.close()

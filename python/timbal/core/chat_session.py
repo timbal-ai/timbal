@@ -5,7 +5,6 @@ import concurrent.futures
 import contextlib
 import copy
 import functools
-import hashlib
 import inspect
 import json
 import math
@@ -558,32 +557,6 @@ def _outcome(span: Any) -> str:
     return _brief(span.error.get("message") if isinstance(span.error, dict) else span.output)
 
 
-def _value_digest(value: Any) -> str:
-    try:
-        text = json.dumps(value, sort_keys=True, default=str)
-    except (TypeError, ValueError):
-        text = repr(value)  # keys of mixed types, a cycle
-    return hashlib.sha256(text.encode("utf-8", "surrogatepass")).hexdigest()[:16]
-
-
-def _args_digests(arguments: Any) -> dict[str, str] | None:
-    """A call's arguments as their values' digests, by name: what the input of the call's tool span carries (it is
-    the arguments merged with the tool's defaults, ``Runnable._resolve_input_params``). None for arguments that are
-    not an object."""
-    if not isinstance(arguments, dict):
-        return None
-    return {str(key): _value_digest(value) for key, value in arguments.items()}
-
-
-def _carries(span_input: Any, digests: dict[str, str] | None) -> bool:
-    """Whether a tool span's input holds these arguments (a record written before they were kept: any)."""
-    if not isinstance(digests, dict):
-        return True
-    if not isinstance(span_input, dict):
-        return False
-    return all(key in span_input and _value_digest(span_input[key]) == digest for key, digest in digests.items())
-
-
 def _own_part(memory: list[Any], llm_spans: list[Any]) -> list[Any]:
     """What a run's own steps added to its stored memory: what follows the messages its first model call was given
     (a model call is given the agent's memory as it is, `Agent.handler`: the history, the prompt, and what came
@@ -608,26 +581,23 @@ def _tool_calls(context: RunContext, dispatched: list[dict[str, Any]] | tuple = 
     in a durable session no call runs before its record is stored (:meth:`ChatSession._note_dispatch`), and the
     record holds the turn's calls only, in the order they ran. What the model asked for and did not run (an answer
     a 'now' message cut, a batch that never got its record) is not one of them, nor is an earlier turn's call.
-    The trace says what became of each: its result as the model was told it (what follows the call in the turn's
-    own memory, :func:`_own_part`), else its span (``metadata.tool_call_id``, set as the tool starts, and the tool it
-    ran as), ended by itself, not cut. Each is paired in the order the calls ran: a provider may give calls of
-    several steps one id (``call_0``), also a call a resume ran before the turn's first model call. A ``call_tool``
-    call (``tool_search="dispatch"``) ran as the tool it names, under that tool's span (``ran_as``). A span no
-    recorded call accounts for (a record written before every call was kept: main recorded a reused id once) is
-    listed as it is.
-    """
-    from .agent import is_call_tool_name
-    from .tool_result_offload import LEGACY_READ_OFFLOADED_NAMES, READ_OFFLOADED_TOOL
 
+    What became of each is read where it cannot be another call's. First its result as the model was told it, in
+    the turn's own memory (:func:`_own_part`), where a result follows its call: the k-th result for an id and a
+    tool answers the k-th such call (not for calls of one batch that share an id: their results join memory as
+    each call ends). Else its tool span (``metadata.tool_call_id``, set as the tool starts), ended by itself, not
+    cut: only where each recorded call with that id has its span, the k-th by start (calls start in the order they
+    are recorded, also a dispatch, under the tool it names, and a resumed call). Where a span is missing (platform
+    delta saves leave out the running ones) and ids repeat (``call_0``), which span is whose is not known: those
+    calls take no span, and read as unconfirmed unless memory says. A span no recorded call accounts for (records
+    written by main kept one call per id) is listed as it is.
+    """
     root = context.root_span()
     llm_path = f"{root.path}.llm"
     children = [span for span in context._trace.as_records() if span.parent_call_id == root.call_id]
     memory = _own_part(
         root.memory if isinstance(root.memory, list) else [], [span for span in children if span.path == llm_path]
     )
-    # The results the model was told, by the call they answer: a result answers the earliest call before it with
-    # its id that has none yet. Not for calls of one batch that share an id: their results join memory as each call
-    # ends, so which answers which is not known there (their spans say).
     told: dict[tuple[Any, str], list[Any]] = {}
     unanswered: dict[Any, list[str | None]] = {}
     for message in memory:
@@ -642,44 +612,39 @@ def _tool_calls(context: RunContext, dispatched: list[dict[str, Any]] | tuple = 
                 name = names.pop(0)
                 if name is not None:
                     told.setdefault((block.get("id"), name), []).append(block)
-    spans = [span for span in children if span.path != llm_path]
-    taken: set[int] = set()
-
-    def first(record: dict[str, Any], matches: Callable[[Any, str], bool]) -> Any:
-        for span in spans:
-            metadata = span.metadata if isinstance(span.metadata, dict) else {}
-            span_name = span.path.rsplit(".", 1)[-1]
-            # With the arguments it ran with: those it gave the tool it names, for a dispatch run as that tool.
-            ran = span_name == record.get("ran_as") and span_name != record.get("name")
-            if (
-                id(span) not in taken
-                and matches(metadata.get("tool_call_id"), span_name)
-                and _carries(span.input, record.get("ran_args" if ran else "args"))
-            ):
-                taken.add(id(span))
-                return span
-        return None
-
-    # Each record's span, in the order the calls ran: one with its id, a tool it ran as (its own, the one a dispatch
-    # names, ``ran_as``, the read-back tool for its older names) and an input that carries its arguments. A call
-    # never takes another call's span, also where a span is not stored (platform delta saves leave out the
-    # running ones) and ids repeat, except one identical to it. A dispatch whose record does not say what it ran as
-    # (main's), by its id. A span that recorded no id, by its tool.
-    span_of: dict[int, Any] = {}
+    spans = sorted((span for span in children if span.path != llm_path), key=lambda span: span.t0 or 0)
+    by_id: dict[Any, list[Any]] = {}
+    for span in spans:
+        span_id = span.metadata.get("tool_call_id") if isinstance(span.metadata, dict) else None
+        by_id.setdefault(span_id, []).append(span)
+    calls_by_id: dict[Any, list[int]] = {}
     for index, record in enumerate(dispatched):
-        call_id, name = record.get("id"), record.get("name") or "?"
-        names = {name, *([record["ran_as"]] if isinstance(record.get("ran_as"), str) else [])}
-        if name in LEGACY_READ_OFFLOADED_NAMES:
-            names.add(READ_OFFLOADED_TOOL)
-        span = first(
-            record, lambda span_id, span_name, call_id=call_id, names=names: span_id == call_id and span_name in names
-        )
-        if span is None and is_call_tool_name(name) and "ran_as" not in record:
-            span = first(record, lambda span_id, _span_name, call_id=call_id: span_id == call_id)
-        if span is None:
-            span = first(record, lambda span_id, span_name, names=names: span_id is None and span_name in names)
-        if span is not None:
-            span_of[index] = span
+        calls_by_id.setdefault(record.get("id"), []).append(index)
+    span_of: dict[int, Any] = {}
+    accounted: set[int] = set()
+    for call_id, indexes in calls_by_id.items():
+        with_id = by_id.get(call_id, []) if call_id is not None else []
+        if len(with_id) >= len(indexes):
+            # Each call has its span (more: records written by main, one per id: the first ones are theirs).
+            for index, span in zip(indexes, with_id, strict=False):
+                span_of[index] = span
+        accounted.update(id(span) for span in with_id[: len(indexes)])
+        if len(with_id) < len(indexes):
+            accounted.update(id(span) for span in with_id)  # theirs, but whose is not known: none is used
+    for index, record in enumerate(dispatched):
+        if index not in span_of:
+            # A span that recorded no id (a trace from before spans did), by its tool, once.
+            span = next(
+                (
+                    s
+                    for s in by_id.get(None, [])
+                    if id(s) not in accounted and s.path.rsplit(".", 1)[-1] == record.get("name")
+                ),
+                None,
+            )
+            if span is not None:
+                span_of[index] = span
+                accounted.add(id(span))
 
     completed, unconfirmed = [], []
     for index, record in enumerate(dispatched):
@@ -695,7 +660,7 @@ def _tool_calls(context: RunContext, dispatched: list[dict[str, Any]] | tuple = 
         else:
             unconfirmed.append(call)
     for span in spans:  # ran with no record that accounts for it
-        if id(span) in taken:
+        if id(span) in accounted:
             continue
         call = f"{span.path.rsplit('.', 1)[-1]}({_brief(span.input, 80)})"
         if _span_ended_by_itself(span):
@@ -2698,27 +2663,11 @@ class ChatSession:
         # and a message steered in is acted on by any dispatch after it (_acted_on). And every call it runs is
         # recorded, the same id, tool and arguments as an earlier one included: a provider whose ids repeat
         # (``call_0``) gives a retry of a failed call exactly that, and the retry may have run (_tool_calls).
-        from .agent import is_call_tool_name
-
         in_flight["dispatches"] = seq = in_flight.get("dispatches", 0) + 1
-        for call_id, name, arguments in calls:
-            record = {"id": call_id, "name": name, "input": _brief(arguments, 200), "seq": seq}
-            # What its span's input will carry: a call takes only a span with its own arguments (_tool_calls).
-            args = _args_digests(arguments)
-            if args is not None:
-                record["args"] = args
-            target = arguments.get("name") if is_call_tool_name(name) and isinstance(arguments, dict) else None
-            if isinstance(target, str):
-                # A dispatch runs under the tool it names, with the arguments it gives it (Agent._dispatched).
-                record["ran_as"] = target
-                inner = arguments.get("arguments")
-                if isinstance(inner, str):
-                    with contextlib.suppress(ValueError):
-                        inner = json.loads(inner)
-                ran_args = _args_digests({} if inner is None else inner)
-                if ran_args is not None:
-                    record["ran_args"] = ran_args
-            recorded.append(record)
+        recorded.extend(
+            {"id": call_id, "name": name, "input": _brief(arguments, 200), "seq": seq}
+            for call_id, name, arguments in calls
+        )
         # What the turn had of each user message steered into it (its input guardrails screened it as it took it),
         # stored with these calls before they run: a restart quotes no more of it (_named_for_recovery).
         texts: dict[str, str | None] | None = None
