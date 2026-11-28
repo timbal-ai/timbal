@@ -2430,6 +2430,15 @@ def test_a_notice_cut_to_fit_keeps_every_line_between_its_first_and_last():
     assert asked_cut.endswith("…") and completed_cut.endswith("…") and len(asked_cut) == len(completed_cut)
 
 
+def test_a_notice_quotes_text_as_it_was_written():
+    """Escaped as JSON's default escapes it, ``é`` was ``\\u00e9``: six times as long against a notice's cap, and the
+    model read the escape. A surrogate, which no UTF-8 text carries, stays escaped."""
+    from timbal.core.chat_session import _quoted
+
+    assert _quoted('café "à la carte"\n✓') == '"café \\"à la carte\\" ✓"'
+    assert _quoted("a\ud800b") == '"a\\ud800b"' and _quoted("a\ud800b").encode("utf-8")
+
+
 class TestSteeredMessages:
     """A message steered into a running turn is no longer pending: it stays with the turn in the snapshot."""
 
