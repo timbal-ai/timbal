@@ -177,6 +177,13 @@ def _note_served(key: tuple[Any, str], session: "ChatSession", *, claimed: bool 
             session._served_key = key
 
 
+def served_here(store: ChatSessionStore, session_id: str) -> bool:
+    """Whether a copy of the session is served in this process (by any server of it), or being restored here."""
+    key = _served_key(store, session_id)
+    with _SERVED_LOCK:
+        return _serving(_SERVED.get(key))
+
+
 def _release_claim(key: tuple[Any, str]) -> None:
     """A restore that held ``key`` failed: let go of its hold (claims are exclusive, so a hold there is its own)."""
     with _SERVED_LOCK:

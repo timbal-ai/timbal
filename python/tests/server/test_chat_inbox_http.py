@@ -1422,6 +1422,39 @@ class TestReviewRound6On341:
             assert session_id in second.app.state.chat_sessions
 
 
+class TestBugbotOn341Round2:
+    def test_a_lease_this_process_kept_after_letting_go_does_not_hold_up_recovery(self, tmp_path, monkeypatch):
+        """A copy closed and kept whose lease was not let go (the store did not answer in time, or the release
+        failed): the lease is this process's own, unexpired, with no copy here serving it. Read as a live owner's,
+        the sweep and the watches left its items for a whole lease (30 s); whether a copy here serves a session is
+        the registry's to say, so they restore it at once."""
+        import timbal.server.chat as chat_module
+
+        monkeypatch.setattr(chat_module, "_INBOX_SWEEP_S", 0.05)
+        monkeypatch.setattr(chat_module, "_RESTORE_RETRY_S", 0.05)
+        (tmp_path / "agent.py").write_text(AGENT)
+        monkeypatch.setenv("E2E_DIR", str(tmp_path))
+        monkeypatch.setenv("TIMBAL_RUNNABLE", f"{tmp_path / 'agent.py'}::agent")
+        monkeypatch.delenv("TIMBAL_CHAT_STORE", raising=False)
+        with TestClient(create_app()) as client:
+            store = client.app.state.chat_store
+            session_id = client.post("/chat/sessions", json={}).json()["session_id"]
+            session = client.app.state.chat_sessions.pop(session_id)
+
+            async def kept_its_lease(*_args, **_kwargs):
+                return None  # the release did not happen
+
+            monkeypatch.setattr(store, "release_lease", kept_its_lease)
+            client.portal.call(lambda: session.close(keep=True))
+            assert client.portal.call(store.lease_held, session_id)  # held, by this process, for ~30 s more
+            client.portal.call(lambda: store.post_inbox(session_id, "message", {"text": "x", "mode": None}))
+            sessions = client.app.state.chat_sessions
+            deadline = time.monotonic() + 10  # a hang guard, well under the lease
+            while time.monotonic() < deadline and not (sessions.get(session_id) and sessions[session_id].turns == 1):
+                time.sleep(0.02)
+            assert sessions.get(session_id) is not None and sessions[session_id].turns == 1
+
+
 async def _all_applied():
     return True
 

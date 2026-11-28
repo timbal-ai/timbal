@@ -27,7 +27,7 @@ import structlog
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
 
-from ..core.chat_session import SEND_MODES, ChatSession, check_agent_message, check_wake
+from ..core.chat_session import SEND_MODES, ChatSession, check_agent_message, check_wake, served_here
 from ..state.background import BACKGROUND_LOG_GAPPED
 from ..state.chat_store import (
     MAX_INBOX_KEY_CHARS,
@@ -36,6 +36,7 @@ from ..state.chat_store import (
     SessionLeased,
     SessionNotStored,
     SqliteChatSessionStore,
+    process_owner,
 )
 from ..utils import json_response_carries
 
@@ -387,9 +388,12 @@ async def _watch_inbox(app: Any, agent: Any, store: ChatSessionStore, session_id
                 await asyncio.wait_for(current.wait_closed(), _STARTUP_DISCOVERY_S)
                 if sessions.get(session_id) is current:
                     sessions.pop(session_id)
-            if await asyncio.wait_for(store.lease_held(session_id), _STARTUP_DISCOVERY_S):
-                # A live owner serves it (another process, or another server of this one, which shares this
-                # process's lease owner): its drain takes them. Looked at, not taken and let go: a write per round.
+            held = store.lease_held(session_id, ignoring=process_owner())
+            if await asyncio.wait_for(held, _STARTUP_DISCOVERY_S) or served_here(store, session_id):
+                # A live owner serves it: another process (its lease), or another server of this one (which shares
+                # this process's lease owner, so the lease cannot say: its own record does). Its drain takes them.
+                # Looked at, not taken and let go: a write per round. A lease this process holds with no copy here
+                # serving it (a release that did not happen as a copy was let go) holds nothing up.
                 backoff, said = 1, None
                 continue
             await asyncio.wait_for(_restore_once(app, agent, store, session_id), _STARTUP_DISCOVERY_S)
@@ -420,7 +424,9 @@ async def _sweep_inboxes(app: Any, agent: Any, store: ChatSessionStore) -> None:
         if getattr(app.state, "chat_closing", False):
             return
         try:
-            waiting = await asyncio.wait_for(store.unheld_sessions_with_items(agent.name), _STARTUP_DISCOVERY_S)
+            # A lease this process holds counts only where a copy here serves the session (served_here, below).
+            unheld = store.unheld_sessions_with_items(agent.name, ignoring=process_owner())
+            waiting = await asyncio.wait_for(unheld, _STARTUP_DISCOVERY_S)
         except Exception as e:
             error = str(e) or type(e).__name__
             if error != said:  # once per cause, not once a round for as long as the store is away
@@ -432,8 +438,8 @@ async def _sweep_inboxes(app: Any, agent: Any, store: ChatSessionStore) -> None:
         sessions = _app_sessions(app)
         for session_id in waiting:
             current = sessions.get(session_id)
-            if current is not None and not current.handed_off:
-                continue  # served here: its drain takes them
+            if (current is not None and not current.handed_off) or served_here(store, session_id):
+                continue  # served here (by this server, or another of this process): its drain takes them
             _watch_queued(app, agent, store, session_id, posted=False)
 
 

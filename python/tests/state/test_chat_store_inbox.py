@@ -370,6 +370,10 @@ class TestFindingSessionsWithItems:
         assert sorted(await store.unheld_sessions_with_items("agent")) == ["a", "dead", "expired"]
         assert await store.unheld_sessions_with_items("other") == ["theirs"]
         assert await store.unheld_sessions_with_items("nobody") == []
+        # A lease the caller itself holds does not count (whether it serves the session is its own record's to say).
+        assert sorted(await store.unheld_sessions_with_items("agent", ignoring=OWNER)) == ["a", "c", "dead", "expired"]
+        assert await store.lease_held("c", ignoring=OWNER) is False
+        assert await store.lease_held("c", ignoring=OTHER) is True
         assert [await store.lease_held(s) for s in ("a", "c", "expired", "dead", "missing")] == [
             False,
             True,

@@ -87,10 +87,11 @@ def _holder_alive(owner: str | None) -> bool:
     return _pid_alive(int(pid))
 
 
-def _lease_live(owner: str | None, until: float | None, now: float) -> bool:
+def _lease_live(owner: str | None, until: float | None, now: float, ignoring: str | None = None) -> bool:
     """Whether a lease keeps the session from anyone else now: held, not run out, and not by a process of this host
-    that no longer exists (as :meth:`ChatSessionStore.acquire_lease` decides)."""
-    return owner is not None and until is not None and until > now and _holder_alive(owner)
+    that no longer exists (as :meth:`ChatSessionStore.acquire_lease` decides). One ``ignoring`` holds does not
+    count (the caller's own: what of it is served is for the caller to say)."""
+    return owner is not None and owner != ignoring and until is not None and until > now and _holder_alive(owner)
 
 
 def _pid_alive(pid: int) -> bool:
@@ -410,19 +411,21 @@ class ChatSessionStore(ABC):
         request directly asks whether it was queued before. A store without it answers None."""
         return None
 
-    async def unheld_sessions_with_items(self, agent: str) -> list[str]:  # noqa: ARG002
+    async def unheld_sessions_with_items(self, agent: str, *, ignoring: str | None = None) -> list[str]:  # noqa: ARG002
         """The open sessions of ``agent`` with items waiting in their inbox that no live owner holds (no lease
-        needed). Every running worker of the agent asks, so that what a worker queued and then left (it shut down
-        before the item was applied, and its watch with it) is found by another; a session a live owner holds is
-        its owner's to drain. The base class lists none: a store written before it is not swept, as before (the
-        posting worker's watch and a server's start remain)."""
+        needed), a lease ``ignoring`` holds not counted. Every running worker of the agent asks, so that what a
+        worker queued and then left (it shut down before the item was applied, and its watch with it) is found by
+        another; a session a live owner holds is its owner's to drain. The base class lists none: a store written
+        before it is not swept, as before (the posting worker's watch and a server's start remain)."""
         return []
 
-    async def lease_held(self, session_id: str) -> bool:  # noqa: ARG002
-        """Whether a live owner holds the session's lease now, whoever it is: another process, or another server of
-        this one (servers in one process share its owner, so taking the lease as "the same owner" would make a
-        second copy). Only reads: the server's recovery looks before it tries to take a lease, which is a write.
-        The base class answers False: the write decides, as before."""
+    async def lease_held(self, session_id: str, *, ignoring: str | None = None) -> bool:  # noqa: ARG002
+        """Whether a live owner other than ``ignoring`` holds the session's lease now. Only reads: the server's
+        recovery looks before it tries to take a lease, which is a write. It passes its own owner as ``ignoring``:
+        a lease this process holds says nothing of whether a copy here serves the session (servers in one process
+        share the owner; one that let the session go may still hold it, its release not done), which this
+        process's own record says (``chat_session.served_here``). The base class answers False: the write decides,
+        as before."""
         return False
 
     async def inbox_waiting(self, session_id: str) -> int:
@@ -600,17 +603,20 @@ class InMemoryChatSessionStore(ChatSessionStore):
     async def inbox_waiting(self, session_id: str) -> int:
         return len(self._waiting(session_id))
 
-    async def unheld_sessions_with_items(self, agent: str) -> list[str]:
+    async def unheld_sessions_with_items(self, agent: str, *, ignoring: str | None = None) -> list[str]:
         now = time.time()
         return [
             sid
             for sid, (snap, holder, until) in self._rows.items()
-            if not snap.closed and snap.agent == agent and self._waiting(sid) and not _lease_live(holder, until, now)
+            if not snap.closed
+            and snap.agent == agent
+            and self._waiting(sid)
+            and not _lease_live(holder, until, now, ignoring)
         ]
 
-    async def lease_held(self, session_id: str) -> bool:
+    async def lease_held(self, session_id: str, *, ignoring: str | None = None) -> bool:
         row = self._rows.get(session_id)
-        return row is not None and _lease_live(row[1], row[2], time.time())
+        return row is not None and _lease_live(row[1], row[2], time.time(), ignoring)
 
     def _pull(self, session_id: str, owner: str) -> list[dict[str, Any]]:
         self._holder(session_id, owner, running=True)
@@ -1129,14 +1135,14 @@ class SqliteChatSessionStore(ChatSessionStore):
 
         return await self._run(query)
 
-    async def unheld_sessions_with_items(self, agent: str) -> list[str]:
+    async def unheld_sessions_with_items(self, agent: str, *, ignoring: str | None = None) -> list[str]:
         def query(conn):
             return _settled(conn).execute(_AGENT_WITH_INBOX_SQL, (agent,)).fetchall()
 
         now = time.time()
-        return [sid for sid, owner, until in await self._run(query) if not _lease_live(owner, until, now)]
+        return [sid for sid, owner, until in await self._run(query) if not _lease_live(owner, until, now, ignoring)]
 
-    async def lease_held(self, session_id: str) -> bool:
+    async def lease_held(self, session_id: str, *, ignoring: str | None = None) -> bool:
         def query(conn):
             return (
                 _settled(conn)
@@ -1145,7 +1151,7 @@ class SqliteChatSessionStore(ChatSessionStore):
             )
 
         row = await self._run(query)
-        return row is not None and _lease_live(row[0], row[1], time.time())
+        return row is not None and _lease_live(row[0], row[1], time.time(), ignoring)
 
     def _sessions_with_items(self, session_ids: list[str]) -> set[str]:
         """For the watch's thread: which of ``session_ids`` have items waiting."""
