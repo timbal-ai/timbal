@@ -3004,6 +3004,140 @@ class TestMCPToolNamespacing:
             await named.close()
 
 
+GATED_STDIO_SERVER = """
+import json, os, pathlib, sys, time
+
+pid_file, gate, mode, marker = sys.argv[1:5]
+pathlib.Path(pid_file).write_text(str(os.getpid()))
+for line in sys.stdin:
+    message = json.loads(line)
+    if message.get("method") == "initialize":
+        if mode == "fail":  # refuse the handshake, then ignore stdin closing: only a signal ends this process
+            error = {"code": -32603, "message": "refused"}
+            print(json.dumps({"jsonrpc": "2.0", "id": message["id"], "error": error}), flush=True)
+            pathlib.Path(marker).write_text("answered")
+            while True:
+                time.sleep(1)
+        while not os.path.exists(gate):  # the handshake waits for the test's gate
+            time.sleep(0.05)
+        result = {
+            "protocolVersion": message["params"]["protocolVersion"],
+            "capabilities": {"tools": {}},
+            "serverInfo": {"name": "gated", "version": "0"},
+        }
+        print(json.dumps({"jsonrpc": "2.0", "id": message["id"], "result": result}), flush=True)
+"""
+
+
+class TestCancelledHandshake:
+    """A stdio server's handshake is cut: the caller of ``resolve()`` is cancelled while the server has not answered
+    ``initialize`` (#331), or while the session's owner is already closing the transport. The server ignores stdin
+    closing while it holds its handshake, so only the SDK's shutdown (stdin closed, then SIGTERM after 2 s) ends it.
+    Every wait is bounded: a regression fails, and the test's cleanup kills what is left."""
+
+    @staticmethod
+    def alive(pid: int) -> bool:
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return False
+        return True
+
+    @contextlib.asynccontextmanager
+    async def gated(self, tmp_path, mode="gate", **options):
+        import signal
+
+        script, files = tmp_path / "server.py", {name: tmp_path / name for name in ("pid", "gate", "marker")}
+        script.write_text(GATED_STDIO_SERVER)
+        args = [str(script), str(files["pid"]), str(files["gate"]), mode, str(files["marker"])]
+        server = MCPServer(transport="stdio", command=sys.executable, args=args, **options)
+        loop, self.unretrieved = asyncio.get_running_loop(), []
+        handler = loop.get_exception_handler()
+        loop.set_exception_handler(lambda _loop, context: self.unretrieved.append(context.get("message", "")))
+        try:
+            yield server, files
+        finally:
+            loop.set_exception_handler(handler)
+            files["gate"].write_text("open")
+            if files["pid"].exists() and files["pid"].read_text() and self.alive(int(files["pid"].read_text())):
+                os.kill(int(files["pid"].read_text()), signal.SIGKILL)
+            with contextlib.suppress(Exception):
+                await asyncio.wait_for(server.close(), 10)
+
+    async def cut(self, resolving):
+        resolving.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(asyncio.shield(resolving), 10)
+
+    async def closed_with_no_subprocess(self, server, files):
+        """``close()`` returns with the subprocess gone, and no error of the cut connect is left unread (the owner's,
+        or ``ready``'s): asyncio would log each as never retrieved."""
+        import gc
+
+        await asyncio.wait_for(server.close(), 15)
+        assert not self.alive(int(files["pid"].read_text()))
+        assert server._owner_task is None and not [t for t in server._owners_closing if not t.done()]
+        gc.collect()
+        assert not [message for message in self.unretrieved if "never retrieved" in message], self.unretrieved
+
+    @pytest.mark.parametrize("cuts", [1, 2])
+    @pytest.mark.asyncio
+    async def test_a_cut_handshake_leaves_no_subprocess_once_closed(self, tmp_path, monkeypatch, cuts):
+        """The cancelled ``resolve()`` ends without waiting for the server to answer, and once ``close()`` returns the
+        subprocess has exited, also when the caller is cut a second time while it waits for the transport's cleanup.
+        The opener only signalled the owner to close, which the handshake never looked at: one cut waited for the
+        server's answer, and a second left the owner and its subprocess running for ``close()`` to wait on."""
+        closing, run_session = [], MCPServer._run_session
+
+        async def recording(self, ready, closed):
+            closing.append(closed)
+            return await run_session(self, ready, closed)
+
+        monkeypatch.setattr(MCPServer, "_run_session", recording)
+        async with self.gated(tmp_path) as (server, files):
+            resolving = asyncio.ensure_future(server.resolve())
+            await until(lambda: files["pid"].exists() and files["pid"].read_text())
+            if cuts == 2:
+                resolving.cancel()
+                await until(lambda: closing and closing[0].is_set())  # the opener now waits for the cleanup
+            await self.cut(resolving)
+            del resolving  # its error's traceback holds the opener's frames, and with them the owner
+            await self.closed_with_no_subprocess(server, files)
+
+    @pytest.mark.asyncio
+    async def test_a_connect_timeout_during_the_handshake_leaves_no_subprocess(self, tmp_path):
+        """``connect_timeout`` expires while the server holds its handshake: the connect fails at the deadline, and the
+        subprocess is gone with it."""
+        async with self.gated(tmp_path, connect_timeout=1.0) as (server, files):
+            with pytest.raises(ConnectionError, match="timed out after 1.0s"):
+                await asyncio.wait_for(server.resolve(), 10)
+            await self.closed_with_no_subprocess(server, files)
+
+    @pytest.mark.asyncio
+    async def test_a_cut_after_a_connect_timeout_leaves_the_shutdown_to_finish(self, tmp_path):
+        """The connect timed out and its owner is closing the transport (the SDK's stdio shutdown, up to 2 s), when the
+        caller is cut: the shutdown is not cut with it, so the caller ends and the subprocess is gone. Cutting the
+        owner a second time stopped that shutdown short, and anyio's process close then waited for a server that
+        ignores stdin closing (review of the fix for #331)."""
+        async with self.gated(tmp_path, connect_timeout=0.5) as (server, files):
+            resolving = asyncio.ensure_future(server.resolve())
+            await until(lambda: server._owner_task is not None and server._owner_task.cancelling())
+            await self.cut(resolving)
+            del resolving  # its error's traceback holds the opener's frames, and with them the owner
+            await self.closed_with_no_subprocess(server, files)
+
+    @pytest.mark.asyncio
+    async def test_a_cut_after_a_refused_handshake_leaves_the_shutdown_to_finish(self, tmp_path):
+        """The server refused the handshake and the owner is closing the transport, when the caller is cut: the
+        shutdown finishes, and the subprocess is gone (review of the fix for #331)."""
+        async with self.gated(tmp_path, mode="fail") as (server, files):
+            resolving = asyncio.ensure_future(server.resolve())
+            await until(lambda: files["marker"].exists())  # refused: the owner is closing the transport
+            await self.cut(resolving)
+            del resolving  # its error's traceback holds the opener's frames, and with them the owner
+            await self.closed_with_no_subprocess(server, files)
+
+
 class TestMCPConnectConcurrency:
     @pytest.mark.asyncio
     async def test_parallel_connect_opens_session_once(self):

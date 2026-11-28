@@ -374,6 +374,28 @@ def _fail_future(future: asyncio.Future, error: BaseException) -> None:
         future.set_exception(error)
 
 
+_SESSION_CLOSING: contextvars.ContextVar[asyncio.Event | None] = contextvars.ContextVar(
+    "timbal_mcp_session_closing", default=None
+)
+"""The event the opener sets to close a session (``closed``), in its owner task's context (``_open_session``): the
+handshake watches it (``_handshake``)."""
+
+
+class _HandshakeCut(Exception):
+    """The opener let go of the connect during its handshake (``_handshake``): nothing to report."""
+
+
+def _only_cut(error: BaseException) -> bool:
+    """Whether ``error`` is ``_HandshakeCut`` and nothing else: the transport's anyio task groups wrap it in exception
+    groups on its way out."""
+    if isinstance(error, _HandshakeCut):
+        return True
+    if isinstance(error, BaseExceptionGroup):
+        cut, rest = error.split(_HandshakeCut)
+        return cut is not None and rest is None
+    return False
+
+
 _CALL_KEYS = itertools.count(1)
 """Keys of in-flight call records, unique in the process and never reused: ``next()`` of a count is one step, so
 calls begun on two threads at once never share a key (an attribute's ``+= 1`` could hand both the same one)."""
@@ -1268,6 +1290,32 @@ class MCPServer(ToolSet):
             message_handler=self._on_message,
         )
 
+    async def _handshake(self, session: ClientSession) -> None:
+        """``initialize``, cut when the opener lets go of the connect (its caller cut: ``closed`` set,
+        ``_SESSION_CLOSING``). A handshake looks at nothing else, and the opener only sets ``closed``, so a connect cut
+        in its handshake waited for the server's answer, and one cut twice left the owner and its subprocess running
+        for close() to wait on (#331). Cut here, the request alone is cancelled (in a task of its own) and
+        ``_HandshakeCut`` leaves the transport's ``async with`` the usual way: its shutdown runs uncut (for stdio:
+        stdin closed, the process given 2 s, then terminated). A cancel of the owner task would not leave it uncut
+        once its teardown has begun (a failed handshake, a ``connect_timeout``): anyio's process close then waits for
+        the server to exit, which one that ignores stdin closing never does (review of the fix for #331)."""
+        closing = _SESSION_CLOSING.get()
+        if closing is None:
+            await session.initialize()
+            return
+        initializing = asyncio.ensure_future(session.initialize())
+        closed = asyncio.ensure_future(closing.wait())
+        try:
+            await asyncio.wait({initializing, closed}, return_when=asyncio.FIRST_COMPLETED)
+        finally:
+            closed.cancel()
+            if not initializing.done():
+                initializing.cancel()
+                await asyncio.wait({initializing})
+        if initializing.cancelled():
+            raise _HandshakeCut
+        initializing.result()  # the handshake's own error, if any
+
     @asynccontextmanager
     async def _connect_stdio(self):
         assert self.command is not None
@@ -1278,7 +1326,7 @@ class MCPServer(ToolSet):
         )
         async with stdio_client(server_params) as (read, write):
             async with self._client_session(read, write) as session:
-                await session.initialize()
+                await self._handshake(session)
                 logger.info("Connected to MCP server via stdio", command=self.command)
                 yield session
 
@@ -1310,7 +1358,7 @@ class MCPServer(ToolSet):
         ) as http_client:
             async with streamable_http_client(self.url, http_client=http_client) as (read, write, get_session_id):
                 async with self._client_session(read, write) as session:
-                    await session.initialize()
+                    await self._handshake(session)
                     self._get_session_id = get_session_id
                     logger.info("Connected to MCP server via http", url=self.url)
                     if self._stateless_http() and (self.elicitation or self.sampling_model):
@@ -1377,6 +1425,10 @@ class MCPServer(ToolSet):
                     ready.set_result(session)
                 await closed.wait()
         except BaseException as e:
+            if _only_cut(e):  # the opener let go of it: its transport is closed, nothing to report
+                if not ready.done():
+                    ready.cancel()
+                return
             if not ready.done():
                 # Connect failed: hand the error to the opener and end quietly.
                 if isinstance(e, asyncio.CancelledError):
@@ -1387,6 +1439,13 @@ class MCPServer(ToolSet):
                     wrapped = ConnectionError(f"MCP server '{self._label}' failed to connect: {_describe_error(e)}")
                     wrapped.__cause__ = e
                     ready.set_exception(wrapped)
+                return
+            if ready.cancelled() and isinstance(e, Exception):
+                # The connect failed after its opener let go of it (a refused handshake, then a cut): nobody waits for
+                # this error, which asyncio would otherwise log as never retrieved.
+                logger.debug(
+                    "MCP connect failed after its caller let go of it", server=self.name, error=_describe_error(e)
+                )
                 return
             raise
 
@@ -1459,11 +1518,14 @@ class MCPServer(ToolSet):
         closed = asyncio.Event()
         # A fresh context: the owner task (and the SDK receive loop inside it) must not
         # pin the opener's RunContext for the life of the connection. Callbacks find
-        # the current run through ``_inflight``, not contextvars.
+        # the current run through ``_inflight``, not contextvars. It carries ``closed``
+        # alone, which the handshake watches (``_handshake``).
+        context = contextvars.Context()
+        context.run(_SESSION_CLOSING.set, closed)
         task = loop.create_task(
             self._run_session(ready, closed),
             name=f"mcp-session:{self.name or self.transport}",
-            context=contextvars.Context(),
+            context=context,
         )
         self._owner_task = task
         try:
@@ -1482,6 +1544,9 @@ class MCPServer(ToolSet):
             closed.set()
             try:
                 await asyncio.wait({task})
+                if ready.done() and not ready.cancelled() and (error := ready.exception()) is not None:
+                    # Read: this opener has left, and nobody else waits on ready.
+                    logger.debug("MCP connect failed after its caller let go of it", server=self.name, error=str(error))
             finally:  # also when this wait is cut too (a connect cancelled twice)
                 if not task.done():  # signalled and still shutting down: the next close() waits for it
                     self._owners_closing.add(task)
