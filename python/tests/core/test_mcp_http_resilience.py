@@ -340,6 +340,14 @@ class _CutStreamHandler(BaseHTTPRequestHandler):
     def log_message(self, *_):
         pass
 
+    def handle(self):
+        super().handle()
+        # Slow to close a connection it is done with, as a busy CI runner is, so a response that ends its connection
+        # without saying so (``Connection: close``) fails every time instead of now and then: the client keeps that
+        # connection for its next request (the SDK's ``tools/list`` after a ``tools/call``'s answer, a test's second
+        # call), which this close then fails ("Server disconnected without sending a response"), ending the session.
+        time.sleep(0.1)
+
     def _empty(self, status):
         self.send_response(status)
         self.send_header("Content-Length", "0")
@@ -360,11 +368,14 @@ class _CutStreamHandler(BaseHTTPRequestHandler):
         self.wfile.flush()
 
     def _stream(self, gzip_body=False):
+        """Event-stream headers for a response that ends the connection (``Connection: close``, which also sets
+        ``close_connection``): every stream here is the last response on its connection."""
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")
         if gzip_body:
             self.send_header("Content-Encoding", "gzip")
         self.send_header("Transfer-Encoding", "chunked")
+        self.send_header("Connection", "close")
         self.end_headers()
 
     @staticmethod
@@ -409,6 +420,7 @@ class _CutStreamHandler(BaseHTTPRequestHandler):
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", "64")
+            self.send_header("Connection", "close")
             self.end_headers()
             self.wfile.write(b'{"access_token": "')
             self.wfile.flush()
@@ -445,6 +457,7 @@ class _CutStreamHandler(BaseHTTPRequestHandler):
                 self.send_response(404)  # the old session, unknown: its body cut short
                 self.send_header("Content-Type", "application/json")
                 self.send_header("Content-Length", "64")
+                self.send_header("Connection", "close")
                 self.end_headers()
                 self.wfile.write(b'{"error": "unknown ')
                 self.wfile.flush()
@@ -485,6 +498,7 @@ class _CutStreamHandler(BaseHTTPRequestHandler):
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(data) + (40 if mode == "json reset" else 0)))
+            self.send_header("Connection", "close")
             self.end_headers()
             self.wfile.write(data)
             self.wfile.flush()
