@@ -1792,6 +1792,18 @@ class MCPServer(ToolSet):
             if self._home is loop and self._home_users <= 0 and self._nothing_at_home():
                 self._home = None
 
+    def _holds_home(self, loop: asyncio.AbstractEventLoop) -> bool:
+        """Whether ``loop`` still holds the home, as ``_enter_home`` decides it: it is the home, has not closed nor
+        belongs to another process, and something of the server is on it. The home a call chose may have closed or been
+        let go of before the hand-off looks at it (``_run_at_home``)."""
+        with _HOME_LOCK:
+            return (
+                self._home is loop
+                and not loop.is_closed()
+                and self._home_pid == _current_pid()
+                and (self._home_users > 0 or not self._nothing_at_home())
+            )
+
     def _nothing_at_home(self) -> bool:
         owner = self._owner_task
         if owner is not None and not owner.done():
@@ -2137,8 +2149,14 @@ class MCPServer(ToolSet):
         it ends, so a result reached there is not lost to a loop that stops right after (review of #346). Work
         cancelled there (its loop shutting down), or whose loop stops or closes with it, is a lost connection, not
         asked again from here; work its loop never started, because that loop closed first, runs here instead, the
-        home taken over. A home loop that is not running (an ``asyncio.Runner`` between two ``run()`` calls) cannot
-        do it until it runs again: refused at once."""
+        home taken over. A loop that no longer holds the home when the hand-off begins (it closed, or let go of it,
+        since the call chose it) has the work run here, finding the home anew; one that holds it and is not running
+        (an ``asyncio.Runner`` between two ``run()`` calls) cannot do it until it runs again: refused at once."""
+        if not self._holds_home(loop):
+            # Closed, or let go of the home, since this call chose it (another thread acted meanwhile, or a token fetch
+            # took its time): run() finds the home anew here, and takes a closed one over, instead of being refused, or
+            # handed to a loop that would claim the home again (Bugbot on #346).
+            return await run()
         if not loop.is_running():
             raise RuntimeError(
                 f"MCP server {self._label!r}: its session, or work on it under way (opening it, listing its tools), "
@@ -2193,7 +2211,7 @@ class MCPServer(ToolSet):
             return outcome.result()  # (an answer that came back stands, also next to an abort, as in _send)
         if abort is not None and abort in done:
             raise abort.exception()  # type: ignore[misc]
-        if not started and loop.is_closed():
+        if loop.is_closed() and not started:  # (closed first: a loop that ran it last would have said so by now)
             coroutine.close()  # never started there: nothing of it ran, so it runs here, the home taken over
             return await run()
         # Cancelled there (its loop shutting down), or its loop stopped or closed with it: the connection was lost, as
@@ -2649,7 +2667,7 @@ class MCPServer(ToolSet):
         home = self._enter_home()
         if home is not None:
             if not prepared:
-                await self._prepare()
+                await self._prepare()  # (a home that closed or let go meanwhile is found anew by _run_at_home)
             return await self._run_at_home(home, lambda: self._refresh_tools(run_id, prepared=True), what="tools/list")
         here = asyncio.get_running_loop()
         try:

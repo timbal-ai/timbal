@@ -3550,6 +3550,112 @@ class TestCallsFromAnotherLoop:
         finally:
             stop()
 
+    def test_a_home_that_closed_after_it_was_chosen_is_taken_over(self, monkeypatch):
+        """The home loop closes after a call chose it and before the hand-off looks at it (another thread closed it
+        meanwhile): the call takes the home over and runs on its own loop, instead of being refused as if that loop
+        were only paused (Bugbot on #346)."""
+        opened = []
+        self.fake_session(monkeypatch, opened)
+        owner_loop, close = self.own_loop()
+        server = MCPServer(transport="stdio", command="unused")
+
+        async def call_on_a_closed_home():
+            answer = await server._run_at_home(
+                owner_loop,
+                lambda: server._send(self.where, what="tools/call", idempotent=False, call=None, timeout=10),
+                what="tools/call",
+            )
+            await server.close()
+            return answer, asyncio.get_running_loop()
+
+        try:
+            asyncio.run_coroutine_threadsafe(server._connect(), owner_loop).result(10)
+            close()  # with its session open, after the call chose it
+            (ran_on, session), here = asyncio.run(asyncio.wait_for(call_on_a_closed_home(), 10))
+            assert ran_on is here and session is opened[1][0] and len(opened) == 2
+        finally:
+            close()
+
+    @pytest.mark.parametrize("then", ["let go, still running", "paused", "closed"])
+    def test_a_refresh_finds_the_home_anew_after_its_auths_prepare(self, monkeypatch, then):
+        """``resolve()`` from another loop waits in ``auth.prepare()`` while the home changes: its loop closes the
+        server and goes on running, or closes it and pauses (an ``asyncio.Runner`` between two ``run()`` calls), or
+        closes. The refresh then finds the home anew instead of handing off to the loop it saw before the token
+        fetch: free or closed, it is taken here, and the session opened here (Bugbot on #346: it was refused as if
+        that loop still held the session, or, that loop still running, reopened the session there)."""
+        import threading
+        from types import SimpleNamespace
+
+        import httpx
+
+        opened, preparing, release, done = [], threading.Event(), threading.Event(), threading.Event()
+        connected = threading.Event()
+
+        class Session:
+            async def list_tools(self):
+                return SimpleNamespace(tools=[])
+
+        async def run_session(_self, ready, closed):
+            opened.append((Session(), asyncio.get_running_loop()))
+            ready.set_result(opened[-1][0])
+            await closed.wait()
+
+        class Auth(httpx.Auth):
+            async def prepare(self):
+                if threading.current_thread() is threading.main_thread() and not preparing.is_set():
+                    preparing.set()  # the refresh from the other loop
+                    await asyncio.get_running_loop().run_in_executor(None, release.wait, 10)
+
+        monkeypatch.setattr(MCPServer, "_run_session", run_session)
+        server = MCPServer(transport="http", url="http://unused.test/mcp", auth=Auth())
+
+        def home_thread():
+            if then == "let go, still running":
+                loop = asyncio.new_event_loop()
+                running = threading.Thread(target=loop.run_forever, daemon=True)
+                running.start()
+                try:
+                    asyncio.run_coroutine_threadsafe(server._connect(), loop).result(10)
+                    connected.set()
+                    assert preparing.wait(10)
+                    asyncio.run_coroutine_threadsafe(server.close(), loop).result(10)  # it goes on running
+                    release.set()
+                    assert done.wait(10)
+                finally:
+                    loop.call_soon_threadsafe(loop.stop)
+                    running.join(10)
+                    loop.close()
+            elif then == "paused":
+                with asyncio.Runner() as runner:
+                    runner.run(server._connect())
+                    connected.set()
+                    assert preparing.wait(10)
+                    runner.run(server.close())  # nothing of the server left on it, and the Runner pauses
+                    release.set()
+                    assert done.wait(10)  # paused until the refresh is over
+            else:
+                loop = asyncio.new_event_loop()
+                loop.run_until_complete(server._connect())
+                connected.set()
+                assert preparing.wait(10)
+                loop.close()  # with the session open: the home's loop closed
+                release.set()
+
+        homes = threading.Thread(target=home_thread, daemon=True)
+
+        async def refresh():
+            homes.start()
+            assert await asyncio.get_running_loop().run_in_executor(None, connected.wait, 10)  # its home is that loop
+            return await asyncio.wait_for(server.resolve(), 10), asyncio.get_running_loop()
+
+        try:
+            tools, here = asyncio.run(refresh())
+            assert tools == [] and opened[-1][1] is here and len(opened) == 2
+        finally:
+            release.set()
+            done.set()
+            homes.join(10)
+
     @pytest.mark.parametrize("what", ["tools/call", "tools/list"])
     def test_a_handed_request_that_fails_there_leaves_no_unread_error_here(self, monkeypatch, what):
         """The request fails on the session's loop (the tool's error, a timeout, a lost connection): the caller gets
