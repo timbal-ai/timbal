@@ -245,7 +245,7 @@ async def ask() -> None:
 For long-running processes (servers, bots), create the `MCPServer` once and reuse it across runs — reconnecting per request adds latency, especially for stdio servers that spawn a subprocess.
 </Warning>
 
-Each connection is owned by a dedicated task, so `close()` can be called from any task of the event loop that opened it, and in any order across servers. From another event loop it raises `RuntimeError` without touching the connection, because only the loop that owns it can close it. Calls are different: a tool called from another event loop runs on the loop that owns the connection, and waits for it there. If that loop isn't running (an `asyncio.Runner` between two `run()` calls), the call raises `RuntimeError` instead of waiting. Call `close()` there instead:
+Each connection is owned by a dedicated task, so `close()` can be called from any task of the event loop that opened it, and in any order across servers. From another event loop it raises `RuntimeError` without touching the connection, because only the loop that owns it can close it. That includes a loop that is only opening the connection, or listing tools before it connects (for example while your auth's `prepare()` fetches a token). Calls are different: a tool called, or tools listed, from another event loop run on the loop that owns the connection, and wait for it there. Your auth's `prepare()` still runs on the calling loop, once per request. If the owning loop isn't running (an `asyncio.Runner` between two `run()` calls), the call raises `RuntimeError` instead of waiting. Call `close()` there instead:
 
 ```python fragment
 import asyncio
