@@ -870,6 +870,8 @@ class ChatSession:
         self._queued_events: tuple[str, ...] = ()
         # App and client events still queued that the session follows until a turn takes them (_work_arrived).
         self._followed_events: set[str] = set()
+        # The user messages it follows the same way (_watch): sent through it, or posted to its task store.
+        self._watched: set[str] = set()
 
     # -- Public API -------------------------------------------------------------
 
@@ -1986,11 +1988,15 @@ class ChatSession:
         self._work.set()
         if self.closed:
             return
-        # An app or client event is queued by the task store (post_event), not by a method of the session.
-        # Task progress is not restored, so it is left alone.
+        # An app or client event is queued by the task store (post_event), not by a method of the session, and so
+        # is a user message an application posts there (store.post_event, post_session_event) instead of sending
+        # it with send(). Task progress is not restored, so it is left alone.
         restorable = [event for event in self._store.pending_events() if event.task_id is None and self._mine(event)]
         for event in restorable:
-            if event.source != "user" and event.id not in self._followed_events:
+            if event.source == "user":
+                # Followed as send() follows its own (once: send() posts through the task store too).
+                self._watch(event)
+            elif event.id not in self._followed_events:
                 # Followed until a turn takes it: steered into a running one, it stays with that turn.
                 self._followed_events.add(event.id)
                 event.on_settle(self._event_settled)
@@ -3057,11 +3063,15 @@ class ChatSession:
         return "continued"
 
     def _watch(self, event: SessionEvent) -> None:
-        if self.closed:
+        """Follow a user message until a turn takes it (see :meth:`_keep_with_turn`): one :meth:`send` posted, one
+        posted to the task store directly, one restored. Once per message, however many of those name it."""
+        if self.closed or event.id in self._watched:
             return
+        self._watched.add(event.id)
         event.on_settle(self._settled)
 
     def _settled(self, event: SessionEvent) -> None:
+        self._watched.discard(event.id)
         if self._close_done.is_set():
             return  # the session restored after this one follows it now (same process, same task store)
         self._keep_with_turn(event)
