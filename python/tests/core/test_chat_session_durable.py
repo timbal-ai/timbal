@@ -1572,6 +1572,48 @@ class TestAStoppedTurnThatDied:
         assert root_outputs(restored)[-1].output.collect_text() == "echo: never mind"
         await restored.close()
 
+    async def test_long_messages_it_was_answering_still_fit_its_notice(self, db):
+        """The notice quotes each message, 500 characters JSON-escaped (six per character outside ASCII), and is
+        posted as a session event, which refuses more than 4,000: two long messages in another script made every
+        restore of the session fail (ValueError), so it never came back. It fits, cut shorter."""
+        provider, store = db
+        charge = Charge(released=True)
+
+        def model(messages):
+            if messages[-1].role == "tool":
+                return "done"
+            return tool_call("charge", f"call-{len(messages)}")
+
+        session = ChatSession(
+            gated_agent(provider, charge, model_handler=model),
+            session_store=store,
+            busy_mode="collect",
+            collect_window=0.0,
+        )
+        about_to_dispatch = asyncio.Event()
+
+        async def held(_in_flight, _agent_path, _calls):
+            about_to_dispatch.set()
+            await asyncio.Event().wait()
+
+        session._note_dispatch = held
+        session.send("長" * 400)
+        session.send("語" * 400)  # (the same step: one batch)
+        await asyncio.wait_for(about_to_dispatch.wait(), 30)
+        session.send("never mind", mode="interrupt", defer_cut=True)
+        await session.flush()
+        assert len((await store.load(session.id)).in_flight["events"]) == 2
+        restored = await self._restored(provider, store, session, charge)
+        assert not restored.parked and charge.gate.calls == 0
+        outputs = root_outputs(restored)
+        assert [output.output.collect_text() for output in outputs] == ["echo: never mind"]
+        run = await restored._load_run(outputs[-1].run_id)
+        notice = next(
+            text for text in (str(m.get("content")) for m in run.root_span().memory) if "stopped that turn" in text
+        )
+        assert "cut off by a server restart" in notice and r"\u9577" in notice and r"\u8a9e" in notice
+        await restored.close()
+
     async def test_a_wake_turn_stopped_before_its_tool_does_not_run_again(self, db):
         """A turn the application started (a wake) is stopped by the user's message; the process dies before the
         turn records its call. The wake is not run again after the restart (it would redo what was stopped):
@@ -3500,6 +3542,60 @@ class TestAStopThatReachesATurnAtItsEdges:
         (asked,) = seen
         assert _stopped(asked[:-1], "tidy up the drafts") and asked[-1] == "next"
         await session.close()
+
+    async def test_long_messages_it_took_still_fit_its_notice(self, db):
+        """Two long messages in another script, collected into the turn the user stops before it started: the
+        notice that names them is a session event (at most 4,000 characters). Refused, it took the worker down,
+        with the messages settled and named nowhere, and the interrupting message never answered."""
+        provider, store = db
+        seen = []
+
+        def model(messages):
+            seen.append([m.collect_text() for m in messages if m.role == "user"])
+            return handler(messages)
+
+        session = ChatSession(
+            gated_agent(provider, Charge(released=True), model_handler=model),
+            session_store=store,
+            busy_mode="collect",
+            collect_window=0.0,
+        )
+        real_pump, cut = session._pump, []
+
+        def pump(*args, **kwargs):
+            turn = real_pump(*args, **kwargs)
+            if not cut:
+                cut.append(None)  # (before the first step of the turn's task)
+                asyncio.get_running_loop().call_soon(lambda: session.send("never mind", mode="interrupt"))
+            return turn
+
+        session._pump = pump
+        long = [session.send("長" * 400), session.send("語" * 400)]  # (the same step: one batch)
+        await records(session, "turn_finished", 1)
+        assert [event.state for event in long] == ["delivered", "delivered"]
+        assert root_outputs(session)[-1].output.collect_text() == "echo: never mind"
+        (asked,) = seen
+        (notice,) = [text for text in asked if "stopped before it started" in text]
+        assert r"\u9577" in notice and r"\u8a9e" in notice
+        await session.close()
+
+
+def test_a_stopped_turns_notice_fits_a_session_event():
+    """Whatever the stopped turn took. Short texts are quoted as before."""
+    from timbal.core.chat_session import _stopped_notice
+    from timbal.state.background import MAX_SESSION_EVENT_CHARS
+
+    assert _stopped_notice(["pay", "now"]) == (
+        "Your previous turn was cut off by a server restart (the user did not write this).\n"
+        'It was answering: "pay"; "now".\n'
+        "The user stopped that turn before the restart. Do not act on it: answer what they send next, and ask before "
+        "doing any of it."
+    )
+    for asked in (["長" * 400] * 2, ["😀" * 600], ["x" * 600] * 9, [f"message {i}" for i in range(500)]):
+        for live in (False, True):
+            notice = _stopped_notice(asked, live=live)
+            assert len(notice) <= MAX_SESSION_EVENT_CHARS and "It was answering: " in notice
+    assert "; and " in _stopped_notice([f"message {i}" for i in range(500)])  # counted, past what fits
 
 
 def _stopped(notices: list[str], text: str) -> bool:

@@ -632,15 +632,33 @@ def _recovery_notice(
 def _stopped_notice(asked: list[str], *, live: bool = False) -> str:
     """For a dead turn its user had stopped (see :meth:`ChatSession._recover`), or with ``live`` one they stopped
     before it started (:meth:`ChatSession._drop_stopped_turn`): what it was answering, kept in the conversation,
-    and not to be acted on."""
-    return "\n".join(
-        [
-            _STOPPED_HEADER if live else _RECOVERY_HEADER,
-            "It was answering: " + "; ".join(json.dumps(_brief(text, 500)) for text in asked) + ".",
-            f"The user stopped that turn {'before it started' if live else 'before the restart'}. Do not act on "
-            "it: answer what they send next, and ask before doing any of it.",
-        ]
+    and not to be acted on.
+
+    Within ``MAX_SESSION_EVENT_CHARS``, since it is posted as a session event, which refuses anything longer (and a
+    refused notice took the worker, or the restore, down with it): each text is cut to 500 characters, shorter
+    when they do not fit together (JSON escapes a character outside ASCII as six), and texts that still do not
+    fit are counted instead of quoted."""
+    header = _STOPPED_HEADER if live else _RECOVERY_HEADER
+    footer = (
+        f"The user stopped that turn {'before it started' if live else 'before the restart'}. Do not act on "
+        "it: answer what they send next, and ask before doing any of it."
     )
+
+    def notice(quoted: list[str], more: int) -> str:
+        listed = "; ".join(quoted) + (f"; and {more} more" if more else "")
+        return "\n".join([header, f"It was answering: {listed}.", footer])
+
+    limit = 500
+    while True:
+        quoted = [json.dumps(_brief(text, limit)) for text in asked]
+        text = notice(quoted, 0)
+        if len(text) <= MAX_SESSION_EVENT_CHARS or limit <= 16:
+            break
+        limit //= 2
+    while len(text) > MAX_SESSION_EVENT_CHARS and quoted:
+        quoted.pop()
+        text = notice(quoted, len(asked) - len(quoted))
+    return text
 
 
 def _stopped_before_it_started(turn: asyncio.Task | None, in_flight: dict[str, Any] | None) -> bool:
@@ -2340,9 +2358,12 @@ class ChatSession:
             scheduler.turn_finished(_left_parked(turn))
             # Its user stopped it before it started (a close cuts it too: then a restore decides, as for any turn
             # it cuts). What it took is not handed back to run after the stop.
-            stopped = not stopping and self.turns == turns and _stopped_before_it_started(turn, in_flight)
-            if stopped:
-                self._drop_stopped_turn(followup, wake, in_flight["run_id"])
+            stopped = (
+                not stopping
+                and self.turns == turns
+                and _stopped_before_it_started(turn, in_flight)
+                and self._drop_stopped_turn(followup, wake, in_flight["run_id"])
+            )
             if followup is not None:
                 # Handed back unless a run started with it (then this does nothing). Here as well as in the
                 # turn's own task: one cancelled before its first step never runs any of its code.
@@ -2425,26 +2446,33 @@ class ChatSession:
             **({"error": {k: output.error.get(k) for k in ("type", "message")}} if output.error else {}),
         )
 
-    def _drop_stopped_turn(self, followup: Followup | None, wake: _Wake | None, run_id: str) -> None:
+    def _drop_stopped_turn(self, followup: Followup | None, wake: _Wake | None, run_id: str) -> bool:
         """A turn its user stopped before it started (an interrupt while its start was being stored, or before
         its task ran): what it took is not run again, as after a restart (:meth:`_drop_stopped`). Handed back,
         its messages ran after the stop, behind the message that interrupted when there was one and read as the
         user's latest words (a charge asked for again), and its wake redid what its user stopped. Its events are
         settled as delivered to it and named, with its wake, to the next turn in a silent notice. Finished
-        background tasks go back: their results are not what the user stopped, and are still to be told."""
-        asked = []
+        background tasks go back: their results are not what the user stopped, and are still to be told.
+
+        False, with nothing changed, when the notice cannot be posted (a closed session): the work is then handed
+        back as before, never settled with nothing left to say what it was."""
+        events = list(followup.events) if followup is not None and not followup.is_started else []
+        asked = [text for text in [*(event.text for event in events), wake.text if wake is not None else ""] if text]
+        if self.closed:
+            return False
+        if asked:
+            try:
+                self._store.post_event(_stopped_notice(asked, live=True), announce="silent")
+            except Exception as e:  # (refused by the store: nothing of the turn is dropped)
+                logger.error("chat_session_stopped_notice_failed", session_id=self.id, run_id=run_id, error=str(e))
+                return False
         if followup is not None and not followup.is_started:
             followup.is_started = True  # nothing more of it goes back (release() does nothing now)
             if followup.completions:
                 followup.store.requeue(followup.completions, [])
-            for event in followup.events:
+            for event in events:
                 event._settle("delivered", run_id)
-                asked.append(event.text)
-        if wake is not None:
-            asked.append(wake.text)
-        asked = [text for text in asked if text]
-        if asked and not self.closed:
-            self._store.post_event(_stopped_notice(asked, live=True), announce="silent")
+        return True
 
     async def _pump(
         self,
