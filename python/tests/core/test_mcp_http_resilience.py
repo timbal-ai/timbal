@@ -699,6 +699,25 @@ class TestResponseStreamEnds:
             finally:
                 await client.close()
 
+    async def test_auth_using_a_separate_client_preserves_its_read_error(self):
+        with _cut_stream_server("eof") as (server, url), _cut_stream_server("eof") as (identity_server, identity_url):
+            async with httpx.AsyncClient() as verifier:
+
+                class VerifyResponse(httpx.Auth):
+                    async def async_auth_flow(self, request):
+                        response = yield request
+                        response.raise_for_status()
+                        await verifier.post(identity_url.rsplit("/", 1)[0] + "/token")
+
+                client = MCPServer(transport="http", url=url, auth=VerifyResponse())
+                try:
+                    with pytest.raises(ConnectionError, match="RemoteProtocolError"):
+                        await asyncio.wait_for(client.resolve(), 10)
+                    assert server.inits == 1
+                    assert identity_server.calls == ["token"]
+                finally:
+                    await client.close()
+
     async def test_a_requests_body_is_not_decoded_again(self, monkeypatch):
         """The session knows the POST's own request by the stream its client built it with, not by decoding its body:
         a ``tools/call``'s arguments are not parsed a second time on the event loop, on every request, auth or not

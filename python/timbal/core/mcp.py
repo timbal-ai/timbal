@@ -298,20 +298,26 @@ class _Answered:
     """A request's read-stream writer, as the SDK's handling of its POST sends through it: notes whether the request's
     answer (a response or an error with its id, matched as the SDK matches it) went through, whether a response body
     was read for it at all (``read``: a JSON answer, an event stream or a body of another type was handled, or failed
-    while being read), and whether the latest request sent while the SDK handles it is its own and got a success's
-    headers (``headers``: set by the session's httpx hooks, ``_POSTING``)."""
+    while being read), and which HTTP request received successful response headers for this POST."""
 
     def __init__(self, writer: Any, request_id: Any) -> None:
         self._writer = writer
         self._request_id = _normalized_id(request_id)
         self.answered = False
         self.read = False
-        self.headers = False
+        self.successful_request: httpx.Request | None = None
         self.stream: Any = None  # the body stream of the request built for the POST (``_note_posts``)
 
     def answers(self, request_id: Any) -> bool:
         """Whether ``request_id`` is this request's, matched as the SDK matches it."""
         return _normalized_id(request_id) == self._request_id
+
+    def owns_read_error(self, error: httpx.RequestError) -> bool:
+        """HTTPX attaches the request to body read errors, including those from separate auth clients."""
+        try:
+            return error.request is self.successful_request
+        except RuntimeError:  # Custom auth may raise a RequestError without an attached request.
+            return False
 
     async def send(self, item: Any) -> None:
         root = getattr(getattr(item, "message", None), "root", None)
@@ -385,7 +391,7 @@ async def _note_request_sent(_request: httpx.Request) -> None:
     fix: those headers were still counted for it)."""
     answered = _POSTING.get()
     if answered is not None:
-        answered.headers = False
+        answered.successful_request = None
 
 
 async def _note_response_headers(response: httpx.Response) -> None:
@@ -394,8 +400,8 @@ async def _note_response_headers(response: httpx.Response) -> None:
     a gateway's 5xx) is not a response that ended unanswered, and a read error on its body ends the session as before,
     so the next request reconnects."""
     answered = _posted(response.request)
-    if answered is not None:
-        answered.headers = response.is_success
+    if answered is not None and response.is_success:
+        answered.successful_request = response.request
 
 
 def _fail_unanswered(get_session_id: Any) -> None:
@@ -433,8 +439,8 @@ def _fail_unanswered(get_session_id: Any) -> None:
         try:
             await post(dataclasses.replace(ctx, read_stream_writer=answered), *args, **kwargs)
         except _RESPONSE_READ_ERRORS as error:
-            if not answered.headers:
-                raise  # no response at all: as the SDK has it
+            if not answered.owns_read_error(error):
+                raise
             logger.debug("MCP response failed as it was read", error=_describe_error(error))
             answered.read = True
         finally:
