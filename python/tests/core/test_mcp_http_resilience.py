@@ -658,11 +658,14 @@ class TestResponseStreamEnds:
             finally:
                 await client.close()
 
-    async def test_a_token_request_cut_short_keeps_its_cause(self):
+    @pytest.mark.parametrize("token_request", ["form", "json-rpc login"])
+    async def test_a_token_request_cut_short_keeps_its_cause(self, token_request):
         """An auth flow that asks an identity provider for a token before the request, which answers ``200`` and cuts
         its body: that response is not the MCP request's, so its read error is not taken for an answer that ended. The
         connection fails with the error itself, as on ``main`` (review on 265cab73: it read "the response ended
-        without an answer" though the MCP server received nothing)."""
+        without an answer" though the MCP server received nothing). Also when the token request is a JSON-RPC request
+        whose id is the pending ``initialize``'s (0): known by its body, it was taken for the MCP request (review on
+        dca23cb1)."""
 
         class TokenFirst(httpx.Auth):
             requires_response_body = True
@@ -671,7 +674,10 @@ class TestResponseStreamEnds:
                 self.token_url = token_url
 
             def auth_flow(self, request):
-                yield httpx.Request("POST", self.token_url, data={"grant_type": "client_credentials"})
+                if token_request == "form":
+                    yield httpx.Request("POST", self.token_url, data={"grant_type": "client_credentials"})
+                else:
+                    yield httpx.Request("POST", self.token_url, json={"jsonrpc": "2.0", "method": "login", "id": 0})
                 yield request
 
         with _cut_stream_server("eof") as (server, url):
@@ -683,6 +689,38 @@ class TestResponseStreamEnds:
                 assert "RemoteProtocolError" in str(failed.value), failed.value
                 assert "ended without an answer" not in str(failed.value)
                 assert server.inits == 0 and server.calls[0] == "token"
+            finally:
+                await client.close()
+
+    async def test_a_requests_body_is_not_decoded_again(self, monkeypatch):
+        """The session knows the POST's own request by the stream its client built it with, not by decoding its body:
+        a ``tools/call``'s arguments are not parsed a second time on the event loop, on every request, auth or not
+        (review on dca23cb1: 42.7 MiB of extra allocations for a 3.9 MiB call)."""
+        marker = "rows-" + "x" * 64
+
+        class Decodes:
+            """``json`` as ``timbal.core.mcp`` sees it, noting what it decodes."""
+
+            def __init__(self):
+                self.texts = []
+
+            def loads(self, text, *args, **kwargs):
+                self.texts.append(text if isinstance(text, str) else bytes(text).decode(errors="replace"))
+                return json.loads(text, *args, **kwargs)
+
+            def __getattr__(self, name):
+                return getattr(json, name)
+
+        decodes = Decodes()
+        monkeypatch.setattr(sys.modules[MCPServer.__module__], "json", decodes)
+        with _cut_stream_server("answer") as (_server, url):
+            client = MCPServer(name="cut", transport="http", url=url, timeout=60)
+            try:
+                result = await asyncio.wait_for(
+                    client._request(lambda s: s.call_tool("anything", {"rows": marker}), what="tools/call"), 10
+                )
+                assert result.content[0].text == "answered"
+                assert not [text for text in decodes.texts if marker in text]
             finally:
                 await client.close()
 

@@ -307,7 +307,7 @@ class _Answered:
         self.answered = False
         self.read = False
         self.headers = False
-        self.stream: Any = None  # the body stream of the POST's request, once known (``_posted``)
+        self.stream: Any = None  # the body stream of the request built for the POST (``_note_posts``)
 
     def answers(self, request_id: Any) -> bool:
         """Whether ``request_id`` is this request's, matched as the SDK matches it."""
@@ -332,30 +332,41 @@ mid-request, ``Server disconnected without sending a response``), or on an error
 they always did, so the next request reconnects instead of going out on a session the new server does not know."""
 
 _POSTING: contextvars.ContextVar["_Answered | None"] = contextvars.ContextVar("timbal_mcp_posting", default=None)
-"""The request the SDK is POSTing in this task (its ``_Answered``), for the session's httpx hooks: the SDK handles each
-request in a task of its own, and httpx runs its hooks in the task that sends."""
+"""The request the SDK is POSTing in this task (its ``_Answered``), for the session's httpx client and hooks: the SDK
+handles each request in a task of its own, and httpx builds the request and runs its hooks in the task that sends."""
+
+
+def _note_posts(client: httpx.AsyncClient) -> None:
+    """The HTTP session's client notes the request it builds for the POST the SDK is handling in this task
+    (``_POSTING``): the first POST built there. The SDK builds its POST with ``client.stream`` / ``build_request``
+    before sending it, and an auth flow's own requests are made while it is being sent, as ``httpx.Request``. The
+    request is then known by its body's stream (``_posted``), never by its body: decoding that on every request held
+    the event loop and allocated ~11× a large ``tools/call``'s arguments, and an identity provider's JSON-RPC request
+    with the same id passed for the MCP request (review on dca23cb1). Wrapped on the instance, so the client is still
+    whatever ``httpx.AsyncClient`` is when the session connects."""
+    build = getattr(client, "build_request", None)
+    if build is None:
+        return
+
+    def build_request(*args: Any, **kwargs: Any) -> Any:
+        request = build(*args, **kwargs)
+        answered = _POSTING.get()
+        if answered is not None and answered.stream is None and getattr(request, "method", None) == "POST":
+            answered.stream = request.stream
+        return request
+
+    client.build_request = build_request  # type: ignore[method-assign]
 
 
 def _posted(request: httpx.Request) -> "_Answered | None":
-    """The ``_Answered`` of the POST this task handles, when ``request`` is that POST's JSON-RPC request. Not a request
-    an auth flow makes of its own (an identity provider's token endpoint): a failure there is the auth's, and keeps its
-    cause (review on #343). Known by its body the first time (the JSON-RPC id), then by that body's stream: httpx
-    sends a request again after a 307/308 redirect with the same stream and does not read it again (``content`` then
-    raises), and an auth flow's retry sends the request object itself. So the body is parsed once per POST."""
+    """The ``_Answered`` of the POST this task handles, when ``request`` is the request the session's client built for
+    it (``_note_posts``): known by its body's stream, which httpx sends again after a 307/308 redirect (``content`` is
+    not read again), as an auth flow's retry sends the request object itself. Not a request an auth flow makes of its
+    own (an identity provider's token endpoint): a failure there is the auth's, and keeps its cause (review on #343).
+    Nor a redirect httpx turns into a ``GET``, whose stream is a new one (not the POST any more: as the SDK has it)."""
     answered = _POSTING.get()
-    if answered is None or request.method != "POST":
+    if answered is None or answered.stream is None or request.stream is not answered.stream:
         return None
-    if answered.stream is not None:
-        return answered if request.stream is answered.stream else None
-    try:
-        payload = json.loads(request.content)
-    except (ValueError, httpx.RequestNotRead):
-        return None
-    if not isinstance(payload, dict) or "method" not in payload or "id" not in payload:
-        return None
-    if not answered.answers(payload["id"]):
-        return None
-    answered.stream = request.stream
     return answered
 
 
@@ -391,8 +402,9 @@ def _fail_unanswered(get_session_id: Any) -> None:
     as ``ConnectionError``. Decided once the SDK is done with the POST, not from its bytes, which an auth flow may read
     first, which may be compressed, and whose last event the SDK may dispatch only at their end. A POST with no body
     read (``202 Accepted``), and every other error (a status the SDK raises for, a connection refused, a server that
-    closes before any response), stay as the SDK has them. Needs the session's httpx client to carry the hooks
-    ``_note_request_sent`` / ``_note_response_headers``. An SDK without these pieces is left as it is."""
+    closes before any response), stay as the SDK has them. Needs the session's httpx client to note its POSTs
+    (``_note_posts``) and carry the hooks ``_note_request_sent`` / ``_note_response_headers``. An SDK without these
+    pieces is left as it is."""
     transport = getattr(get_session_id, "__self__", None)
     post = getattr(transport, "_handle_post_request", None)
     read_json = getattr(transport, "_handle_json_response", None)
@@ -1486,6 +1498,7 @@ class MCPServer(ToolSet):
             follow_redirects=True,
             event_hooks={"request": [_note_request_sent], "response": [_note_response_headers]},  # _fail_unanswered
         ) as http_client:
+            _note_posts(http_client)  # _fail_unanswered
             async with streamable_http_client(self.url, http_client=http_client) as (read, write, get_session_id):
                 _fail_unanswered(get_session_id)  # before any request goes out
                 async with self._client_session(read, write) as session:
