@@ -60,6 +60,12 @@ _DISCOVERY_RETRY_S: tuple[float, ...] = (1.0, 2.0, 5.0, 10.0, 30.0)
 # How often sessions skipped at startup (another process still held them) are tried again. None: every
 # third of the store's lease, as often as a live holder renews it.
 _RESTORE_RETRY_S: float | None = None
+# How often every worker looks for its agent's sessions with inbox items waiting (_sweep_inboxes). None: every
+# third of the store's lease.
+_INBOX_SWEEP_S: float | None = None
+# A watch whose restore of its session fails (the run's trace cannot be read) waits twice as long after each failure,
+# up to this many times its round: every worker watches such a session, and each try takes and lets go of its lease.
+_WATCH_BACKOFF_MAX = 8
 
 
 def _session_ttl() -> float:
@@ -322,11 +328,12 @@ def _posts_take_agent(store: ChatSessionStore) -> bool:
         return False
 
 
-def _watch_queued(app: Any, agent: Any, store: ChatSessionStore, session_id: str) -> None:
+def _watch_queued(app: Any, agent: Any, store: ChatSessionStore, session_id: str, *, posted: bool = True) -> None:
     """After queuing for a session (or a post that may have landed): the worker that serves it, this one or
     another, may let it go (idle reaping, a shutdown) before it takes the item, and nothing else would restore the
     session until a request asked for it or a server started. So this worker watches it (``_watch_inbox``) until
-    nothing waits in its inbox. One per session."""
+    nothing waits in its inbox. One per session. ``posted``: a post was answered (counted for a watch reading the
+    inbox empty meanwhile); False for the sweep, which found items waiting and has nothing to count."""
     if getattr(app.state, "chat_closing", False):
         return
     watches: dict[str, asyncio.Task] = getattr(app.state, "chat_queued_watch", None) or {}
@@ -334,7 +341,8 @@ def _watch_queued(app: Any, agent: Any, store: ChatSessionStore, session_id: str
     # Counted for the watch that lives: one reading the inbox empty as this post lands looks again before it ends.
     posts: dict[str, int] = getattr(app.state, "chat_queued_posts", None) or {}
     app.state.chat_queued_posts = posts
-    posts[session_id] = posts.get(session_id, 0) + 1
+    if posted:
+        posts[session_id] = posts.get(session_id, 0) + 1
     task = watches.get(session_id)
     if task is not None and not task.done():
         return
@@ -349,10 +357,14 @@ async def _watch_inbox(app: Any, agent: Any, store: ChatSessionStore, session_id
     applies them. Ends once nothing waits, whatever other work the session has (a turn, a parked question): its
     owner's own business, and each round of a restore attempt is a write to the store. Not on a read that a post
     counted in ``posts`` (:func:`_watch_queued`) came after: that read may be older than the post, which left the
-    session to this watch."""
+    session to this watch. A restore that fails (also one this agent cannot make as it is configured, ``ValueError``)
+    is tried again after twice the wait each time, up to ``_WATCH_BACKOFF_MAX`` times its round, by a watch that stays
+    (the sweep would only start it again): every worker watches such a session, and each try is a lease taken and let
+    go."""
     interval = _RESTORE_RETRY_S if _RESTORE_RETRY_S is not None else max(store.lease_ttl_s / 3, 0.05)
+    backoff, said = 1, None
     while not getattr(app.state, "chat_closing", False):
-        await asyncio.sleep(interval)
+        await asyncio.sleep(interval * backoff)
         if getattr(app.state, "chat_closing", False):
             return
         try:
@@ -372,12 +384,48 @@ async def _watch_inbox(app: Any, agent: Any, store: ChatSessionStore, session_id
                 if sessions.get(session_id) is current:
                     sessions.pop(session_id)
             await asyncio.wait_for(_restore_once(app, agent, store, session_id), _STARTUP_DISCOVERY_S)
+            backoff, said = 1, None
         except SessionLeased:
+            backoff, said = 1, None
             continue  # another worker serves it
-        except (LookupError, ValueError):
-            return  # gone, or not this agent's
-        except Exception as e:  # (a timeout included) looked at again next round
-            logger.warning("chat_session_inbox_watch_failed", session_id=session_id, error=str(e) or type(e).__name__)
+        except LookupError:
+            return  # gone
+        except Exception as e:  # (a timeout included) looked at again, later each time
+            backoff = min(backoff * 2, max(_WATCH_BACKOFF_MAX, 1))
+            error = str(e) or type(e).__name__
+            if error != said:  # once per cause, not once a round
+                said = error
+                logger.warning("chat_session_inbox_watch_failed", session_id=session_id, error=error)
+
+
+async def _sweep_inboxes(app: Any, agent: Any, store: ChatSessionStore) -> None:
+    """Every third of a lease, in every worker: the agent's sessions with items waiting in their inbox, each watched
+    (:func:`_watch_inbox`) unless this process serves it. The worker that queued an item watches its session only
+    while it lives: one that shut down or died before the item was applied (its owner let the session go first,
+    or it was that owner) left the item to the next request for the session, or the next server to start. Here
+    any running worker of the agent finds it, and restores the session once nobody holds it."""
+    said: str | None = None
+    while not getattr(app.state, "chat_closing", False):
+        interval = _INBOX_SWEEP_S if _INBOX_SWEEP_S is not None else max(store.lease_ttl_s / 3, 0.05)
+        await asyncio.sleep(interval)
+        if getattr(app.state, "chat_closing", False):
+            return
+        try:
+            waiting = await asyncio.wait_for(store.sessions_with_items(agent.name), _STARTUP_DISCOVERY_S)
+        except Exception as e:
+            error = str(e) or type(e).__name__
+            if error != said:  # once per cause, not once a round for as long as the store is away
+                said = error
+                logger.warning("chat_session_inbox_sweep_failed", error=error)
+            continue
+        said = None
+        app.state.chat_inbox_sweeps = getattr(app.state, "chat_inbox_sweeps", 0) + 1
+        sessions = _app_sessions(app)
+        for session_id in waiting:
+            current = sessions.get(session_id)
+            if current is not None and not current.handed_off:
+                continue  # served here: its drain takes them
+            _watch_queued(app, agent, store, session_id, posted=False)
 
 
 def _watch_done(watches: dict[str, asyncio.Task], posts: dict[str, int], session_id: str, task: asyncio.Task) -> None:
@@ -555,6 +603,9 @@ async def restore_chat_sessions(app: Any) -> list[str]:
     if store is None:
         return []
     _app_sessions(app)  # the map exists from here on, whether or not the store can be read yet
+    if store.supports_inbox:
+        # What a worker queued and then left with nobody watching it (it shut down first) is found by the others.
+        app.state.chat_inbox_sweep = asyncio.get_running_loop().create_task(_sweep_inboxes(app, runnable, store))
     try:
         # Bounded: a store that hangs (a stalled network mount) must not hold the server's start either.
         session_ids = await asyncio.wait_for(store.list_ids(with_work=True), _STARTUP_DISCOVERY_S)
@@ -726,7 +777,8 @@ async def close_chat_sessions(app: Any) -> None:
     app.state.chat_closing = True  # no restore starts from here on
     timeout = _store_timeout()
     watches = list((getattr(app.state, "chat_queued_watch", None) or {}).items())
-    named = [(name, getattr(app.state, name, None)) for name in ("chat_discovery", "chat_restore_retry")]
+    names = ("chat_discovery", "chat_restore_retry", "chat_inbox_sweep")
+    named = [(name, getattr(app.state, name, None)) for name in names]
     for name, task in named + [(f"chat_queued_watch:{session_id}", task) for session_id, task in watches]:
         if task is not None and not task.done():
             task.cancel()

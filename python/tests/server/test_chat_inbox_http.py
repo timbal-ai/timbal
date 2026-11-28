@@ -1124,6 +1124,7 @@ class TestReviewRound4On341:
                 client.portal.call(lambda s=sid: store.find_inbox_key(s, "k1"))
                 client.portal.call(lambda s=sid: store.inbox_waiting(s))
             client.portal.call(lambda: store.list_ids(with_work=True))
+            client.portal.call(lambda: store.sessions_with_items("agent"))  # the sweep's listing
             snapshot = client.portal.call(lambda: store.load("s1"))
             closing = SessionSnapshot(session_id="s1", agent="agent", closed=True)
             client.portal.call(lambda: store.save(closing, expect_version=snapshot.version, owner=ELSEWHERE))
@@ -1139,6 +1140,7 @@ class TestReviewRound4On341:
         statements = sorted(
             {s for s in sent if "chat_inbox" in s and not s.lstrip().upper().startswith(("CREATE", "EXPLAIN"))}
         )
+        assert any("agent = " in s for s in statements)  # (the sweep's listing was recorded)
         assert any("acked_at <" in s for s in statements) and any(
             s.startswith("DELETE FROM chat_inbox WHERE session_id = '") and s.rstrip().endswith("'") for s in statements
         )
@@ -1176,6 +1178,116 @@ class TestReviewRound4On341:
         response = post(client, session_id, "messages", {"text": "hi"})
         client.portal.call(session.wait_closed)
         assert response.status_code == 409, response.text
+
+
+class TestReviewRound5On341:
+    """Findings of the fifth review on timbal#341, each reproduced before its fix."""
+
+    @pytest.fixture
+    def swept(self, tmp_path, monkeypatch):
+        """A server whose inbox sweep and watches look every 50 ms (a third of a lease, 10 s, by default)."""
+        import timbal.server.chat as chat_module
+
+        monkeypatch.setattr(chat_module, "_INBOX_SWEEP_S", 0.05, raising=False)
+        monkeypatch.setattr(chat_module, "_RESTORE_RETRY_S", 0.05)
+        (tmp_path / "agent.py").write_text(AGENT)
+        monkeypatch.setenv("E2E_DIR", str(tmp_path))
+        monkeypatch.setenv("TIMBAL_RUNNABLE", f"{tmp_path / 'agent.py'}::agent")
+        monkeypatch.delenv("TIMBAL_CHAT_STORE", raising=False)
+        with TestClient(create_app()) as client:
+            yield client
+
+    def test_a_running_worker_applies_what_a_worker_that_shut_down_queued(self, swept):
+        """Another worker queued a keyed wake for a session it served, and shut down before it applied it: its
+        watch went with it. This one, already running, left the wake waiting until a request asked for the
+        session. It finds it now, and runs it once the session is free."""
+        client = swept
+        session_id = served_elsewhere(client)  # (another worker holds it)
+        store = client.app.state.chat_store
+        wake = {"text": "check in", "key": None, "tool_policy": "read_only", "silent_ok": True, "trigger": None}
+        client.portal.call(lambda: store.post_inbox(session_id, "wake", wake, idempotency_key="w1"))
+        client.portal.call(store.release_lease, session_id, ELSEWHERE)  # it shut down
+        sessions = client.app.state.chat_sessions
+        deadline = time.monotonic() + 10  # a hang guard
+        while time.monotonic() < deadline and not (sessions.get(session_id) and sessions[session_id].turns == 1):
+            time.sleep(0.02)
+        assert sessions.get(session_id) is not None and sessions[session_id].turns == 1
+
+    def test_the_sweep_leaves_another_agents_sessions_alone(self, swept, monkeypatch):
+        """Several agents may share a store: the sweep never takes the lease of a session that is not this
+        agent's, however long its items wait."""
+        from timbal.state.chat_store import SessionSnapshot
+
+        client = swept
+        store = client.app.state.chat_store
+        client.portal.call(lambda: store.save(SessionSnapshot(session_id="theirs", agent="other"), expect_version=None))
+        client.portal.call(lambda: store.post_inbox("theirs", "message", {"text": "x", "mode": None}))
+        leased, real_acquire = [], store.acquire_lease
+
+        async def acquire(session_id, owner):
+            leased.append(session_id)
+            return await real_acquire(session_id, owner)
+
+        monkeypatch.setattr(store, "acquire_lease", acquire)
+        swept_before = getattr(client.app.state, "chat_inbox_sweeps", 0)
+        deadline = time.monotonic() + 10  # a hang guard: until it has swept a few times
+        while time.monotonic() < deadline and getattr(client.app.state, "chat_inbox_sweeps", 0) < swept_before + 3:
+            time.sleep(0.02)
+        assert getattr(client.app.state, "chat_inbox_sweeps", 0) >= swept_before + 3  # it does sweep
+        assert "theirs" not in leased and "theirs" not in client.app.state.chat_sessions
+
+    def test_a_watch_whose_restore_keeps_failing_backs_off(self, swept, monkeypatch):
+        """A session with items waiting that cannot be restored for now (its run's trace cannot be read): every
+        worker's watch now tries, and each try takes and lets go of the session's lease. It backs off instead of
+        trying every round, and stays (the sweep would only start it again)."""
+        from timbal.core.chat_session import ChatSession
+
+        client = swept
+        session_id = served_elsewhere(client)
+        tries = []
+
+        async def unreadable(cls, agent, store, sid, **kwargs):
+            tries.append(time.monotonic())
+            raise RuntimeError("the trace store cannot be read")
+
+        monkeypatch.setattr(ChatSession, "from_store", classmethod(unreadable))
+        store = client.app.state.chat_store
+        client.portal.call(lambda: store.post_inbox(session_id, "message", {"text": "x", "mode": None}))
+        client.portal.call(store.release_lease, session_id, ELSEWHERE)
+        deadline = time.monotonic() + 10  # a hang guard: until it has tried
+        while time.monotonic() < deadline and not tries:
+            time.sleep(0.01)
+        assert tries
+        time.sleep(1.5)
+        # Rounds of 50 ms: every round is 30 tries in 1.5 s. Doubling to 8 rounds is at most 1 + 4 + 3 = 8 or so
+        # (sleeps never end early, so a slow machine only tries less).
+        assert len(tries) <= 12, len(tries)
+        watches = getattr(client.app.state, "chat_queued_watch", None) or {}
+        assert session_id in watches  # still watching, not started again by every sweep
+
+    def test_the_cleanup_of_old_keys_seeks_them_by_their_ack(self, client):
+        """On each ack, the session's keys older than a day go, in the write's transaction: found by the session
+        alone, that visited every key it kept (25,000 on a busy one), for none to delete."""
+        from timbal.state.chat_store import SessionSnapshot
+
+        store = client.app.state.chat_store
+        sent: list[str] = []
+        client.portal.call(
+            lambda: store.save(SessionSnapshot(session_id="s", agent="agent"), expect_version=None, owner=ELSEWHERE)
+        )
+        item = client.portal.call(
+            lambda: store.post_inbox("s", "message", {"text": "x", "mode": None}, idempotency_key="k")
+        )
+        client.portal.call(lambda: store._run(lambda conn: conn.set_trace_callback(sent.append)))
+        try:
+            client.portal.call(lambda: store.ack_inbox("s", ELSEWHERE, [item]))
+        finally:
+            client.portal.call(lambda: store._run(lambda conn: conn.set_trace_callback(None)))
+        cleanup = next(s for s in sent if s.startswith("DELETE FROM chat_inbox") and "acked_at <" in s)
+        plan = client.portal.call(
+            lambda: store._run(lambda conn: [row[3] for row in conn.execute("EXPLAIN QUERY PLAN " + cleanup)])
+        )
+        assert any("acked_at<?" in line for line in plan), plan
 
 
 async def _all_applied():

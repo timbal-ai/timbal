@@ -313,6 +313,11 @@ def _ensure_schema(conn: sqlite3.Connection) -> None:
     # planner took it for the sessions with items waiting (the inbox watch's poll, every quarter of a second) and
     # walked every row, a day of acked keys included, instead of the partial index of waiting ones.
     conn.execute("CREATE INDEX IF NOT EXISTS idx_chat_inbox_by_session ON chat_inbox (session_id)")
+    # A session's acked keys by their age: the cleanup on each ack seeks the expired ones instead of visiting every
+    # key the session keeps (a day of them, on a busy one). Partial, so the queries for waiting items cannot take it.
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_chat_inbox_acked ON chat_inbox (session_id, acked_at) WHERE acked_at IS NOT NULL"
+    )
     conn.execute(
         "CREATE UNIQUE INDEX IF NOT EXISTS idx_chat_inbox_key ON chat_inbox (session_id, idempotency_key) "
         "WHERE idempotency_key IS NOT NULL"

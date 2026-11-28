@@ -404,6 +404,13 @@ class ChatSessionStore(ABC):
         request directly asks whether it was queued before. A store without it answers None."""
         return None
 
+    async def sessions_with_items(self, agent: str) -> list[str]:  # noqa: ARG002
+        """The open sessions of ``agent`` with items waiting in their inbox (no lease needed). Every running worker
+        of the agent asks, so that what a worker queued and then left (it shut down before the item was applied,
+        and its watch with it) is found by another. The base class lists none: a store written before it is not
+        swept, as before (the posting worker's watch and a server's start remain)."""
+        return []
+
     async def inbox_waiting(self, session_id: str) -> int:
         """How many items wait in the session's inbox (no lease needed: a worker that queued for a session another
         serves looks, to restore it if that one lets it go with items waiting). The base class answers from
@@ -578,6 +585,13 @@ class InMemoryChatSessionStore(ChatSessionStore):
 
     async def inbox_waiting(self, session_id: str) -> int:
         return len(self._waiting(session_id))
+
+    async def sessions_with_items(self, agent: str) -> list[str]:
+        return [
+            sid
+            for sid, (snap, _, _) in self._rows.items()
+            if not snap.closed and snap.agent == agent and self._waiting(sid)
+        ]
 
     def _pull(self, session_id: str, owner: str) -> list[dict[str, Any]]:
         self._holder(session_id, owner, running=True)
@@ -762,6 +776,12 @@ _WITH_INBOX_SQL = (
     "WHERE session_id IN (SELECT session_id FROM chat_inbox WHERE acked_at IS NULL)"
 )
 _WAITING_SESSIONS_SQL = "SELECT DISTINCT session_id FROM chat_inbox WHERE acked_at IS NULL"
+# One agent's sessions with items waiting (the inbox sweep): from the index of waiting items, as above, and the
+# sessions found by their key, never by reading every row of the table.
+_AGENT_WITH_INBOX_SQL = (
+    "SELECT session_id FROM chat_sessions WHERE agent = ? "
+    "AND session_id IN (SELECT session_id FROM chat_inbox WHERE acked_at IS NULL)"
+)
 # SQLite's smallest limit on the parameters of one statement is 999.
 _IDS_PER_STATEMENT = 500
 
@@ -1087,6 +1107,12 @@ class SqliteChatSessionStore(ChatSessionStore):
                 .execute("SELECT count(*) FROM chat_inbox WHERE session_id = ? AND acked_at IS NULL", (session_id,))
                 .fetchone()[0]
             )
+
+        return await self._run(query)
+
+    async def sessions_with_items(self, agent: str) -> list[str]:
+        def query(conn):
+            return [row[0] for row in _settled(conn).execute(_AGENT_WITH_INBOX_SQL, (agent,)).fetchall()]
 
         return await self._run(query)
 
