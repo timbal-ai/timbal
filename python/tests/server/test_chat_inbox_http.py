@@ -1461,3 +1461,116 @@ async def _all_applied():
 
 async def _nothing_queued():
     return None
+
+
+class TestReviewRound7On341:
+    """Findings of the seventh review on timbal#341, each reproduced before its fix."""
+
+    def test_the_startup_retry_leaves_sessions_a_live_owner_holds_alone(self, tmp_path, monkeypatch):
+        """Sessions whose only work is items in their inbox, skipped at startup because a healthy worker holds
+        them: every retry round took and let go of each one's lease (two writes a session), and listed the whole
+        store once per session to learn it had items. It asks the session's own inbox, and reads the lease first,
+        as the watch does."""
+        import timbal.server.chat as chat_module
+        from timbal.state.chat_store import SessionSnapshot, SqliteChatSessionStore
+
+        (tmp_path / "agent.py").write_text(AGENT)
+        monkeypatch.setenv("E2E_DIR", str(tmp_path))
+        monkeypatch.setenv("TIMBAL_RUNNABLE", f"{tmp_path / 'agent.py'}::agent")
+        monkeypatch.delenv("TIMBAL_CHAT_STORE", raising=False)
+        monkeypatch.setattr(chat_module, "_RESTORE_RETRY_S", 0.05)
+        store = SqliteChatSessionStore(tmp_path / "timbal.db")
+        store.lease_ttl_s = 60.0
+        ids = [f"s{n}" for n in range(4)]
+
+        async def seed():
+            for session_id in ids:
+                snapshot = SessionSnapshot(session_id=session_id, agent="agent")
+                await store.save(snapshot, expect_version=None, owner=ELSEWHERE)
+                await store.post_inbox(session_id, "message", {"text": "for the live owner", "mode": None})
+
+        asyncio.run(seed())
+        calls: dict[str, int] = {"acquire": 0, "release": 0, "list": 0, "load": 0}
+        real = {name: getattr(SqliteChatSessionStore, name) for name in ("acquire_lease", "release_lease", "list_ids")}
+        real_load = SqliteChatSessionStore.load
+
+        def counted(name, key):
+            async def call(self, *args, **kwargs):
+                calls[key] += 1
+                return await real[name](self, *args, **kwargs)
+
+            return call
+
+        async def load(self, session_id):
+            if session_id in ids:
+                calls["load"] += 1
+            return await real_load(self, session_id)
+
+        with TestClient(create_app()) as client:
+            assert not any(session_id in client.app.state.chat_sessions for session_id in ids)  # skipped: held
+            for name, key in (("acquire_lease", "acquire"), ("release_lease", "release"), ("list_ids", "list")):
+                monkeypatch.setattr(SqliteChatSessionStore, name, counted(name, key))
+            monkeypatch.setattr(SqliteChatSessionStore, "load", load)
+            deadline = time.monotonic() + 10  # a hang guard: until the retry has gone round a few times
+            while time.monotonic() < deadline and calls["load"] < 4 * len(ids):
+                time.sleep(0.02)
+            assert calls["load"] >= 4 * len(ids)
+            assert (calls["acquire"], calls["release"], calls["list"]) == (0, 0, 0), calls
+
+    def test_the_sweep_reads_the_file_once_a_round_not_once_a_session(self, client, monkeypatch):
+        """The sweep asked whether a copy here served each session it found, and each ask stat-ed the store's
+        file on the event loop: with 40 sessions and a slow mount, the loop stood still for every one. The file is
+        found on its own thread, once a round; what the loop still reads (the lookup of that thread, which every
+        store call makes) does not grow with the sessions."""
+        import os
+        import threading
+        import types
+
+        import timbal.server.chat as chat_module
+
+        store = client.app.state.chat_store
+        ids = [f"s{n}" for n in range(40)]
+        watched, on_loop, real_stat, real_lstat = [], [], os.stat, os.lstat
+        loop_thread: dict[str, int] = {}
+
+        def seen(path):
+            if threading.get_ident() == loop_thread.get("id") and os.fspath(path).endswith("timbal.db"):
+                on_loop.append(os.fspath(path))
+
+        def stat(path, *args, **kwargs):
+            seen(path)
+            return real_stat(path, *args, **kwargs)
+
+        def lstat(path, *args, **kwargs):
+            seen(path)
+            return real_lstat(path, *args, **kwargs)
+
+        async def unheld(_agent, *, ignoring=None):  # noqa: ARG001
+            return list(ids)
+
+        app = types.SimpleNamespace(state=types.SimpleNamespace(chat_closing=False, chat_sessions={}))
+        monkeypatch.setattr(store, "unheld_sessions_with_items", unheld)
+        monkeypatch.setattr(chat_module, "_INBOX_SWEEP_S", 0.01)
+        monkeypatch.setattr(
+            chat_module, "_watch_queued", lambda _app, _agent, _store, session_id, **_: watched.append(session_id)
+        )
+
+        async def one_round():
+            loop_thread["id"] = threading.get_ident()
+            monkeypatch.setattr(os, "stat", stat)
+            monkeypatch.setattr(os, "lstat", lstat)
+            sweep = asyncio.ensure_future(chat_module._sweep_inboxes(app, types.SimpleNamespace(name="agent"), store))
+            try:
+                deadline = time.monotonic() + 10  # a hang guard
+                while time.monotonic() < deadline and len(watched) < len(ids):
+                    await asyncio.sleep(0.01)
+            finally:
+                monkeypatch.setattr(os, "stat", real_stat)
+                monkeypatch.setattr(os, "lstat", real_lstat)
+                sweep.cancel()
+                await asyncio.wait({sweep})
+
+        client.portal.call(one_round)
+        assert len(watched) >= len(ids)
+        rounds = app.state.chat_inbox_sweeps
+        assert len(on_loop) <= rounds, (len(on_loop), rounds)  # (it was 40 a round, a stat per session)

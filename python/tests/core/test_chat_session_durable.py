@@ -3,6 +3,7 @@
 import asyncio
 import copy
 import inspect
+import os
 import time
 from typing import Any
 
@@ -4499,9 +4500,7 @@ class TestOneCopyPerProcess:
 
         async def save(snapshot, **kwargs):
             if kwargs.get("expect_version") is None:
-                key = chat_session._served_key(store, snapshot.session_id)
-                with chat_session._SERVED_LOCK:
-                    joined.append(chat_session._serving(chat_session._SERVED.get(key)))
+                joined.append(await chat_session.served_here(store, snapshot.session_id))
             return await real_save(snapshot, **kwargs)
 
         monkeypatch.setattr(store, "save", save)
@@ -4510,3 +4509,281 @@ class TestOneCopyPerProcess:
         await session.flush()
         assert joined == [True]
         await session.close()
+
+    @pytest.mark.parametrize("file_exists", [True, False], ids=["file-exists", "first-write-makes-the-file"])
+    async def test_a_restore_that_claimed_the_id_first_keeps_its_creator_from_writing(
+        self, db, monkeypatch, file_exists
+    ):
+        """Seventh review on #341 (P1): a restore claimed the id just before the session creating it wrote its
+        first row. The creator was not registered (the claim held the id) but wrote the row all the same, and
+        the restore then read it: two copies with this process's lease, and the creator lost its next save. The
+        creator's first write waits for the claim: the restore finds no row and lets go, and the creator writes.
+        Also where that write is the one that makes the database file."""
+        provider, store = db
+        if file_exists:
+            await store.list_ids()  # as in a server
+        session = ChatSession(make_agent(provider, Gate(released=True)), session_store=store)
+        claimed, wrote_while_claimed = asyncio.Event(), asyncio.Event()
+        real_acquire, real_save = store.acquire_lease, store.save
+
+        async def acquire(session_id, owner):
+            claimed.set()  # the restore holds the id from here (it claims before it takes the lease)
+            # The window the creator wrote in. Fixed, it writes nothing here and the window just ends.
+            await asyncio.wait({asyncio.ensure_future(wrote_while_claimed.wait())}, timeout=0.5)
+            return await real_acquire(session_id, owner)
+
+        async def save(snapshot, **kwargs):
+            if kwargs.get("expect_version") is None and not restore.done():
+                wrote_while_claimed.set()
+            return await real_save(snapshot, **kwargs)
+
+        monkeypatch.setattr(store, "acquire_lease", acquire)
+        monkeypatch.setattr(store, "save", save)
+        restore = asyncio.ensure_future(
+            ChatSession.from_store(make_agent(provider, Gate(released=True)), store, session.id)
+        )
+        await asyncio.wait_for(claimed.wait(), 10)
+        session.persist()
+        await asyncio.wait_for(session.flush(), 10)
+        assert not wrote_while_claimed.is_set()
+        with pytest.raises(LookupError):
+            await restore  # there was no row to restore
+        session.persist()
+        await asyncio.wait_for(session.flush(), 10)  # its next save lands: it is the one copy
+        assert not session.lost
+        await session.close()
+
+    async def test_two_spellings_of_one_file_are_one_store(self, db, tmp_path):
+        """Seventh review on #341: SQLite opens ``missing/../timbal.db`` as ``timbal.db`` where a stat of that
+        spelling fails, so the registry keyed one by its path and the other by its inode, and a restore through
+        the second spelling made a second copy of a session served through the first."""
+        provider, store = db
+        session = ChatSession(make_agent(provider, Gate(released=True)), session_store=store)
+        session.persist()
+        await session.flush()
+        other = SqliteChatSessionStore(tmp_path / "missing" / ".." / "timbal.db")
+        with pytest.raises(SessionLeased):
+            await ChatSession.from_store(make_agent(provider, Gate(released=True)), other, session.id)
+        session.persist()
+        await session.flush()
+        assert not session.lost
+        await session.close()
+
+    def test_a_restore_claim_left_on_a_loop_that_has_closed_holds_nothing(self, db):
+        """A restore's claim is let go in a ``finally``, which a task destroyed with its loop never runs: kept, the
+        claim made every later restore of the session here a ``SessionLeased``, and a session created with the id
+        would have waited on it for good. A claim counts while its loop is open, like a copy."""
+        provider, store = db
+
+        async def first():
+            session = ChatSession(make_agent(provider, Gate(released=True)), session_store=store)
+            session.persist()
+            await session.flush()
+            await session.close(keep=True)
+            chat_session._claim_restore(await chat_session._served_key(store, session.id))  # never let go
+            return session.id
+
+        session_id = asyncio.run(first())
+
+        async def second():
+            restored = await ChatSession.from_store(make_agent(provider, Gate(released=True)), store, session_id)
+            await restored.close(keep=True)
+
+        asyncio.run(second())
+
+    def test_a_first_save_that_failed_claims_the_id_again_before_it_writes(self, db, monkeypatch):
+        """Independent review of the seventh round: the claim was made once, before the first attempt. That attempt
+        failed, its loop closed (the claim with it), and a restore on another loop found no row and let go of the
+        key; the next attempt wrote the row with no entry here, and a restore beside it made a second copy. Every
+        attempt claims until the row is there."""
+        provider, store = db
+        session = ChatSession(make_agent(provider, Gate(released=True)), session_store=store)
+        failures, real_save = [2], store.save
+
+        async def save(snapshot, **kwargs):
+            if failures[0]:
+                failures[0] -= 1
+                raise OSError("the store is away")
+            return await real_save(snapshot, **kwargs)
+
+        monkeypatch.setattr(store, "save", save)
+
+        async def first():
+            session.persist()
+            with pytest.raises(SessionNotStored):
+                await session.flush()
+
+        asyncio.run(first())
+
+        async def second():
+            with pytest.raises(LookupError):  # no row yet: it lets go of the key
+                await ChatSession.from_store(make_agent(provider, Gate(released=True)), store, session.id)
+
+        asyncio.run(second())
+
+        async def third():
+            session.persist()
+            await session.flush()
+            with pytest.raises(SessionLeased):
+                await ChatSession.from_store(make_agent(provider, Gate(released=True)), store, session.id)
+            session.persist()
+            await session.flush()
+            assert not session.lost
+            await session.close()
+
+        asyncio.run(third())
+
+    async def test_a_file_uri_of_the_same_file_is_the_same_store(self, db, tmp_path):
+        """Independent review of the seventh round: a ``file:`` URI that SQLite reads as one opens the same file,
+        but its spelling cannot be stat-ed, so the store was keyed by the spelling and a restore through it made a
+        second copy. The file is the one SQLite says it opened."""
+        import sqlite3
+
+        provider, store = db
+        uri = f"file:{tmp_path / 'timbal.db'}?mode=rwc"
+        probe = sqlite3.connect(uri)
+        try:
+            opened = next(row[2] for row in probe.execute("PRAGMA database_list") if row[1] == "main")
+        finally:
+            probe.close()
+        if not opened or os.path.realpath(opened) != os.path.realpath(tmp_path / "timbal.db"):
+            pytest.skip("this SQLite build does not read file names as URIs")
+        session = ChatSession(make_agent(provider, Gate(released=True)), session_store=store)
+        session.persist()
+        await session.flush()
+        with pytest.raises(SessionLeased):
+            await ChatSession.from_store(
+                make_agent(provider, Gate(released=True)), SqliteChatSessionStore(uri), session.id
+            )
+        assert not session.lost
+        await session.close()
+
+    def test_a_late_wake_of_a_claim_no_longer_waited_for_does_not_spin(self, monkeypatch):
+        """Second independent review of the seventh round: a creator waiting on a restore's claim looked again,
+        found that restore had let go and another claimed the key, and waited on the new claim; the first claim's
+        settle then came late and set the same wake, which was never cleared again. Each wait returned at once,
+        and the loop spun without yielding (the second restore, on that loop, never ended). A wake is cleared
+        before every look."""
+        import concurrent.futures
+        import threading
+
+        monkeypatch.setattr(chat_session, "_CLAIM_RECHECK_S", 0.05)
+        result: dict[str, Any] = {}
+
+        class Creator:
+            pass
+
+        async def scenario():
+            loop = asyncio.get_running_loop()
+
+            def watched_claim():
+                claim, hooked = chat_session._Restoring(loop), asyncio.Event()
+
+                class Hooked(concurrent.futures.Future):
+                    def add_done_callback(self, fn):
+                        hooked.set()  # the creator waits on this claim from here
+                        super().add_done_callback(fn)
+
+                claim.done = Hooked()
+                return claim, hooked
+
+            key = (("store", "late-wake"), "s")
+            first, first_hooked = watched_claim()
+            chat_session._SERVED[key] = first
+            creator = asyncio.ensure_future(chat_session._claim_new(key, Creator()))
+            await asyncio.wait_for(first_hooked.wait(), 5)
+            second, second_hooked = watched_claim()
+            with chat_session._SERVED_LOCK:  # the first restore lets go and another claims, before the first settles
+                del chat_session._SERVED[key]
+                chat_session._SERVED[key] = second
+            await asyncio.wait_for(second_hooked.wait(), 5)  # the creator looked again, and waits on the second
+            first.settle()  # the first's settle, late
+
+            async def second_lets_go():
+                await asyncio.sleep(0.1)
+                chat_session._release_claim(key, second)
+
+            letting_go = asyncio.ensure_future(second_lets_go())
+            result["claimed"] = await asyncio.wait_for(creator, 5)
+            await letting_go
+            chat_session._SERVED.pop(key, None)
+
+        thread = threading.Thread(target=lambda: asyncio.run(scenario()), daemon=True)
+        thread.start()
+        thread.join(10)  # (a loop that spins never returns: a hang guard)
+        assert result.get("claimed") is True
+
+    def test_the_registry_lock_can_be_taken_again_by_its_holder(self):
+        """Independent review of the seventh round: an abandoned ``close()`` (its loop closed under it) is
+        finalized by the garbage collector on whatever thread allocates, one holding the registry's lock included,
+        and its ``finally`` takes that lock: with a plain lock the thread waited on itself for good."""
+        import threading
+
+        done = threading.Event()
+
+        def hold_and_forget():
+            with chat_session._SERVED_LOCK:
+                chat_session._forget_served((("store", 0), "nobody"), object())  # as a finalized close() does
+            done.set()
+
+        threading.Thread(target=hold_and_forget, daemon=True).start()
+        assert done.wait(5)
+
+    async def test_a_close_while_waiting_to_claim_the_id_reports_no_row_left_open(self, db):
+        """Independent review of the seventh round: a session waiting to claim its id (a restore holds it) has
+        written nothing; a close that stopped waiting for it said the row might still be open (``close_error``,
+        a ``DELETE`` answered ``503``)."""
+        provider, store = db
+        session = ChatSession(make_agent(provider, Gate(released=True)), session_store=store)
+        key = await chat_session._served_key(store, session.id)
+        claim = chat_session._claim_restore(key)  # a restore holds the id
+        try:
+            session.persist()
+            await asyncio.sleep(0)  # its save starts, and waits for the claim
+            await session.close(store_timeout=0.2)
+            assert session.close_timed_out and session.close_error is None
+        finally:
+            chat_session._release_claim(key, claim)
+
+    def test_a_session_made_outside_a_loop_is_let_go_with_the_loop_that_saved_it(self, db):
+        """Seventh review on #341: made with no loop running and first saved under ``asyncio.run``, the session
+        had no loop of its own (``_loop`` stayed None), so once that run was over it still counted as served and
+        no restore could have it. It counts on the loop that runs it, which is gone."""
+        provider, store = db
+        session = ChatSession(make_agent(provider, Gate(released=True)), session_store=store)
+
+        async def first():
+            session.persist()
+            await session.flush()
+
+        asyncio.run(first())
+
+        async def second():
+            restored = await ChatSession.from_store(make_agent(provider, Gate(released=True)), store, session.id)
+            await restored.close(keep=True)
+            return restored
+
+        assert asyncio.run(second()).id == session.id
+
+    def test_a_session_run_on_another_loop_than_it_was_made_on_still_counts(self, db):
+        """Seventh review on #341, the other way round: made under one ``asyncio.run`` and served under the next,
+        the session was judged by the loop it was made on, which had closed, and a restore beside it made a second
+        copy while its lease task ran on."""
+        provider, store = db
+
+        async def make():
+            return ChatSession(make_agent(provider, Gate(released=True)), session_store=store)
+
+        session = asyncio.run(make())
+
+        async def serve():
+            session.persist()
+            await session.flush()
+            with pytest.raises(SessionLeased):
+                await ChatSession.from_store(make_agent(provider, Gate(released=True)), store, session.id)
+            session.persist()
+            await session.flush()
+            assert not session.lost
+            await session.close()
+
+        asyncio.run(serve())

@@ -898,6 +898,26 @@ class SqliteChatSessionStore(ChatSessionStore):
         # On the file's own thread (_StoreThread), never the loop's shared pool.
         return await _store_thread(self.path).call(locked)
 
+    async def _served_identity(self) -> tuple:
+        """The file SQLite opened, by its device and inode (what ``chat_session``'s registry of the copies a process
+        serves keys this store by), as SQLite itself names it (``PRAGMA database_list``): every spelling of the path
+        is the same file, ``missing/../x.db`` too (SQLite opens it as ``x.db`` where a stat of that spelling fails)
+        and a ``file:`` URI that SQLite reads as one. Opened (made if absent) and stat-ed on the file's own thread,
+        like every call (whose lookup of that thread resolves the path on the caller's)."""
+
+        def which():
+            db = self._db()
+            with db.lock:
+                rows = db.conn.execute("PRAGMA database_list").fetchall()
+            name = next((row[2] for row in rows if row[1] == "main"), "")
+            with contextlib.suppress(OSError):
+                if name:
+                    found = os.stat(name)
+                    return ("file", found.st_dev, found.st_ino)
+            return ("file", *db._file) if db._file is not None else ("path", os.fspath(db.path))
+
+        return await _store_thread(self.path).call(which)
+
     async def load(self, session_id: str) -> SessionSnapshot | None:
         def query(conn):
             return conn.execute(

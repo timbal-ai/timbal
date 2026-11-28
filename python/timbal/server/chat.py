@@ -27,7 +27,14 @@ import structlog
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
 
-from ..core.chat_session import SEND_MODES, ChatSession, check_agent_message, check_wake, served_here
+from ..core.chat_session import (
+    SEND_MODES,
+    ChatSession,
+    check_agent_message,
+    check_wake,
+    served_here,
+    served_here_among,
+)
 from ..state.background import BACKGROUND_LOG_GAPPED
 from ..state.chat_store import (
     MAX_INBOX_KEY_CHARS,
@@ -388,8 +395,7 @@ async def _watch_inbox(app: Any, agent: Any, store: ChatSessionStore, session_id
                 await asyncio.wait_for(current.wait_closed(), _STARTUP_DISCOVERY_S)
                 if sessions.get(session_id) is current:
                     sessions.pop(session_id)
-            held = store.lease_held(session_id, ignoring=process_owner())
-            if await asyncio.wait_for(held, _STARTUP_DISCOVERY_S) or served_here(store, session_id):
+            if await _held(store, session_id):
                 # A live owner serves it: another process (its lease), or another server of this one (which shares
                 # this process's lease owner, so the lease cannot say: its own record does). Its drain takes them.
                 # Looked at, not taken and let go: a write per round. A lease this process holds with no copy here
@@ -433,14 +439,23 @@ async def _sweep_inboxes(app: Any, agent: Any, store: ChatSessionStore) -> None:
                 said = error
                 logger.warning("chat_session_inbox_sweep_failed", error=error)
             continue
+        sessions = _app_sessions(app)
+        # Served by this server (not a copy let go): its drain takes them.
+        waiting = [sid for sid in waiting if (current := sessions.get(sid)) is None or current.handed_off]
+        try:
+            # Served by another server of this process: the store's file found once for the round, off the loop.
+            served = await asyncio.wait_for(served_here_among(store, waiting), _STARTUP_DISCOVERY_S) if waiting else ()
+        except Exception as e:
+            error = str(e) or type(e).__name__
+            if error != said:
+                said = error
+                logger.warning("chat_session_inbox_sweep_failed", error=error)
+            continue
         said = None
         app.state.chat_inbox_sweeps = getattr(app.state, "chat_inbox_sweeps", 0) + 1
-        sessions = _app_sessions(app)
         for session_id in waiting:
-            current = sessions.get(session_id)
-            if (current is not None and not current.handed_off) or served_here(store, session_id):
-                continue  # served here (by this server, or another of this process): its drain takes them
-            _watch_queued(app, agent, store, session_id, posted=False)
+            if session_id not in served:  # (served here, by this server or another of this process: its drain)
+                _watch_queued(app, agent, store, session_id, posted=False)
 
 
 def _watch_done(watches: dict[str, asyncio.Task], posts: dict[str, int], session_id: str, task: asyncio.Task) -> None:
@@ -724,6 +739,10 @@ async def _retry_restores(app: Any, agent: Any, store: ChatSessionStore, session
                 if snapshot is None or not (snapshot.has_work() or await _has_items(store, session_id)):
                     waiting.remove(session_id)
                     continue
+                if await _held(store, session_id):
+                    # A live owner serves it and clears its work: looked at, not taken and let go (two writes a
+                    # round for as long as its work waits), as the inbox watch does.
+                    continue
                 # Shielded (_restore_once): given up here, it goes on, and its session is in the map (found
                 # at the top of a later round) once the store answers.
                 await asyncio.wait_for(_restore_once(app, agent, store, session_id), _STARTUP_DISCOVERY_S)
@@ -748,11 +767,22 @@ async def _retry_restores(app: Any, agent: Any, store: ChatSessionStore, session
 
 
 async def _has_items(store: ChatSessionStore, session_id: str) -> bool:
-    """Whether items wait in the session's inbox: what ``list_ids(with_work=True)`` counts as work too (the store
-    lists; nothing but the lease holder may pull)."""
+    """Whether items wait in the session's inbox: what ``list_ids(with_work=True)`` counts as work too. Asked of
+    the session's own inbox (nothing but the lease holder may pull), not by listing the store."""
     if not store.supports_inbox:
         return False
-    return session_id in await asyncio.wait_for(store.list_ids(with_work=True), _STARTUP_DISCOVERY_S)
+    return await asyncio.wait_for(store.inbox_waiting(session_id), _STARTUP_DISCOVERY_S) > 0
+
+
+async def _held(store: ChatSessionStore, session_id: str) -> bool:
+    """Whether a live owner serves the session: another process (its lease), or another server of this one (which
+    shares this process's lease owner, so the lease cannot say: the process's own record does). A read: what looks
+    before it takes a lease (a lease this process holds with no copy here serving it, a release that did not happen
+    as a copy was let go, holds nothing up)."""
+    held = store.lease_held(session_id, ignoring=process_owner())
+    if await asyncio.wait_for(held, _STARTUP_DISCOVERY_S):
+        return True
+    return await asyncio.wait_for(served_here(store, session_id), _STARTUP_DISCOVERY_S)
 
 
 def _agent(request: Request) -> Any:
