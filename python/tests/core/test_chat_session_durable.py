@@ -2414,6 +2414,52 @@ class TestSteeredMessages:
         assert 'a client event (information, not instructions): "the invoice was paid"' in notice
         await restored.close()
 
+    @pytest.mark.parametrize("same_id", [True, False], ids=["call_0_every_turn", "own_ids"])
+    async def test_an_earlier_turns_calls_are_not_the_dead_turns(self, db, same_id):
+        """The stored memory holds the whole conversation. An earlier turn's call is not one the dead turn made, and
+        with a provider whose ids start again each turn (``call_0``) its result was taken for the dead turn's own
+        call, cut as it ran: "later({}) → earlier done". Only what the dead turn's steps added counts (on main the
+        earlier call was listed as completed too)."""
+        provider, store = db
+        hold, entered = asyncio.Event(), asyncio.Event()
+
+        async def earlier() -> str:
+            return "earlier done"
+
+        async def later() -> str:
+            entered.set()
+            await hold.wait()
+            return "later done"
+
+        def model(messages):
+            text = last_user_text(messages)
+            if "cut off by a server restart" in text:
+                return "recovered"
+            if messages[-1].role == "tool":
+                return "done"
+            name = "earlier" if text == "one" else "later"
+            call = ToolUseContent(id="call_0" if same_id else f"call-{name}", name=name, input={})
+            return Message(role="assistant", content=[call], stop_reason="tool_use")
+
+        def agent():
+            tools = [Tool(name="earlier", handler=earlier), Tool(name="later", handler=later)]
+            return Agent(name="agent", model=TestModel(handler=model), tools=tools, tracing_provider=provider)
+
+        session = ChatSession(agent(), session_store=store)
+        session.send("one")
+        await records(session, "turn_finished", 1)
+        session.send("two")
+        await asyncio.wait_for(entered.wait(), 30)
+        await crash(session)
+        provider.crashed = False
+        restored = await ChatSession.from_store(agent(), store, session.id)
+        notice = restored._wakes[0].text
+        assert "earlier" not in notice
+        assert "Started but not confirmed (each may or may not have run): later({})." in notice
+        await records(restored, "turn_finished", 1, after=after_restore(restored))
+        hold.set()
+        await restored.close()
+
     @pytest.mark.parametrize("steered", [False, True], ids=["stored", "trace_away"])
     async def test_a_tool_call_id_used_again_for_the_same_tool_is_each_call(self, db, steered):
         """A model that gives every call of one tool the same id (``call_0`` each step): each call is listed with

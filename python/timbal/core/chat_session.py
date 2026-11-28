@@ -557,6 +557,23 @@ def _outcome(span: Any) -> str:
     return _brief(span.error.get("message") if isinstance(span.error, dict) else span.output)
 
 
+def _own_part(memory: list[Any], llm_spans: list[Any]) -> list[Any]:
+    """What a run's own steps added to its stored memory: what follows the messages its first model call was given
+    (a model call is given the agent's memory as it is, `Agent.handler`: the history, the prompt, and what came
+    before that call, a resume's results among them).
+
+    The memory holds the earlier turns too. Their calls are not this run's, and with a provider whose ids start
+    again each turn (``call_0``) their results were taken for this run's own calls. Empty when that first call is
+    not stored, or the memory no longer begins with what it was given (a compaction rewrote it, a redactor that
+    differs between the two): the calls' spans and the session's record of them say what is known then."""
+    if not llm_spans or not isinstance(llm_spans[0].input, dict):
+        return []
+    given = llm_spans[0].input.get("messages")
+    if not isinstance(given, list) or len(memory) < len(given) or memory[: len(given)] != given:
+        return []
+    return memory[len(given) :]
+
+
 class _Occurrences:
     """The k-th time an id comes up in one sequence: the id itself the first time, ``id#k`` after."""
 
@@ -583,12 +600,13 @@ def _tool_calls(context: RunContext, dispatched: list[dict[str, Any]] | tuple = 
     root = context.root_span()
     llm_path = f"{root.path}.llm"
     children = [span for span in context._trace.as_records() if span.parent_call_id == root.call_id]
-    memory = root.memory if isinstance(root.memory, list) else []
+    llm_spans = [span for span in children if span.path == llm_path]
+    memory = _own_part(root.memory if isinstance(root.memory, list) else [], llm_spans)
     # Keyed by id and occurrence (_Occurrences): a model may give calls of several steps, or of one batch, the
-    # same id, and each is a call with an outcome of its own. Each source lists the turn's calls in the order they
-    # were made, so the k-th call with an id is the same call in all of them.
+    # same id, and each is a call with an outcome of its own. Each source holds the turn's calls only, in the order
+    # they were made, so the k-th call with an id is the same call in all of them.
     requests: dict[str, tuple[str, Any]] = {}
-    for source in ([span.output for span in children if span.path == llm_path], memory):
+    for source in ([span.output for span in llm_spans], memory):
         seen = _Occurrences()
         for message in source:
             for block in _blocks(message, "tool_use"):
