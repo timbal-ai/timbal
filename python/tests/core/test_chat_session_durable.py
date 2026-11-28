@@ -1191,6 +1191,7 @@ class TestRestore:
         dispatched = (await store.load(session.id)).in_flight["dispatched"]
         assert [call["name"] for call in dispatched] == ["call_tool", "call_tool"]  # as the model asked for them
         assert [call.get("ran_as") for call in dispatched] == ["lookup", "work"]  # under the tool it names
+        assert [call.get("ran_args") for call in dispatched] == [{}, {}]  # with no arguments
         await crash(session)
         provider.crashed = False
 
@@ -2331,6 +2332,69 @@ def test_a_direct_call_takes_no_span_of_an_earlier_dispatch_with_its_id():
     completed, unconfirmed = _tool_calls(context, dispatched)
     assert completed == [f"call_tool({repr(dispatch_input)}) → charged 5"]
     assert unconfirmed == ["charge({'amount': 500})"]
+
+
+def _span(context, call_id, name, tool_call_id, tool_input, *, output=None, ended=True, code="success"):
+    context._trace[call_id] = {
+        "path": f"agent.{name}",
+        "call_id": call_id,
+        "parent_call_id": "root",
+        "t0": 30 + len(context._trace),
+        "t1": 31 + len(context._trace) if ended else None,
+        "input": tool_input,
+        "output": output,
+        "status": {"code": code},
+        "metadata": {"tool_call_id": tool_call_id},
+    }
+
+
+@pytest.mark.parametrize("first", ["dispatch", "direct"])
+def test_a_call_whose_span_is_not_stored_takes_no_other_calls_span(first):
+    """Platform delta saves leave out spans still running: a stored trace can hold a later call's span and not an
+    earlier one's. With ids that repeat (``call_0``) the earlier call took the later one's span: "charge(5) →
+    charged 500", and the 500 charge was listed as one that may have run. A call takes only a span whose input
+    carries its own arguments (``args``, ``ran_args`` for a dispatch's target)."""
+    from timbal.core.chat_session import _args_digests, _tool_calls
+
+    given = [{"role": "user", "content": [{"type": "text", "text": "pay"}]}]
+    context = _dead_run(given, [], [], [])
+    _span(context, "s-500", "charge", "call_0", {"amount": 500}, output="charged 500")
+    if first == "dispatch":
+        earlier = {"name": "call_tool", "input": "{'name': 'charge', 'arguments': {'amount': 5}}"}
+        earlier["args"] = _args_digests({"name": "charge", "arguments": {"amount": 5}})
+        earlier["ran_as"], earlier["ran_args"] = "charge", _args_digests({"amount": 5})
+    else:
+        earlier = {"name": "charge", "input": "{'amount': 5}", "args": _args_digests({"amount": 5})}
+    dispatched = [
+        {"id": "call_0", "seq": 1, **earlier},
+        {
+            "id": "call_0",
+            "name": "charge",
+            "input": "{'amount': 500}",
+            "seq": 1,
+            "args": _args_digests({"amount": 500}),
+        },
+    ]
+    completed, unconfirmed = _tool_calls(context, dispatched)
+    assert completed == ["charge({'amount': 500}) → charged 500"]
+    assert unconfirmed == [f"{earlier['name']}({earlier['input']})"]
+
+
+def test_a_span_whose_input_holds_the_tools_defaults_too_is_the_calls():
+    """A span's input is the call's arguments merged with the tool's default parameters: it carries the call's
+    arguments, and more."""
+    from timbal.core.chat_session import _args_digests, _tool_calls
+
+    context = _dead_run([{"role": "user", "content": [{"type": "text", "text": "pay"}]}], [], [], [])
+    _span(context, "s-5", "charge", "call_0", {"amount": 5, "currency": "EUR"}, output="charged 5")
+    record = {
+        "id": "call_0",
+        "name": "charge",
+        "input": "{'amount': 5}",
+        "seq": 1,
+        "args": _args_digests({"amount": 5}),
+    }
+    assert _tool_calls(context, [record]) == (["charge({'amount': 5}) → charged 5"], [])
 
 
 def test_a_notice_too_long_for_a_session_event_keeps_the_calls_that_may_have_run():
