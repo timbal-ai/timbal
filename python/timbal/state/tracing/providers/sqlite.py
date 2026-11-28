@@ -308,6 +308,11 @@ def _ensure_schema(conn: sqlite3.Connection) -> None:
     # The waiting items, by session: what pulls, counts and the startup listing read (the keys kept after an ack
     # are not in it).
     conn.execute("CREATE INDEX IF NOT EXISTS idx_chat_inbox_waiting ON chat_inbox (session_id) WHERE acked_at IS NULL")
+    # A session's rows, acked or not: its old keys go on each ack (in the write's transaction), and all of them with
+    # its close or delete. Without it those scanned every session's rows. The session alone: with acked_at in it the
+    # planner took it for the sessions with items waiting (the inbox watch's poll, every quarter of a second) and
+    # walked every row, a day of acked keys included, instead of the partial index of waiting ones.
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_chat_inbox_by_session ON chat_inbox (session_id)")
     conn.execute(
         "CREATE UNIQUE INDEX IF NOT EXISTS idx_chat_inbox_key ON chat_inbox (session_id, idempotency_key) "
         "WHERE idempotency_key IS NOT NULL"

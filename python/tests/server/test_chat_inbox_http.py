@@ -986,5 +986,201 @@ class TestReviewRound3On341:
         assert answer == {"queued": "inbox", "inbox_id": ids["am_c2"], "session_id": session_id, "duplicate": True}
 
 
+class TestReviewRound4On341:
+    """Findings of the fourth review on timbal#341, each reproduced before its fix."""
+
+    def test_a_coalesced_retry_whose_copy_is_lost_before_its_id_is_stored_is_not_queued(self, client, monkeypatch):
+        """A retry under another id, with the text of a message the session has pending (stored): delivered once,
+        its id remembered with that message, and the lease moved before that was stored. Queued under its own id,
+        it reached a new owner that had taken the message it repeats, did not know the id, and started a second
+        turn. It has nothing of its own: a 503 that says not to resend."""
+        session_id = client.post("/chat/sessions", json={}).json()["session_id"]
+        session = client.app.state.chat_sessions[session_id]
+        go, real_admit = asyncio.Event(), session._admit
+
+        async def admit():  # the first stays pending
+            await go.wait()
+            await real_admit()
+
+        session._admit = admit
+        first = post(client, session_id, "agent_messages", {"from": "bob", "text": "the build", "message_id": "am_1"})
+        assert first.status_code == 202 and first.json()["duplicate"] is False, first.text  # stored
+        TestBugbotOn341()._taken_elsewhere(client, session_id)
+        real_receive = session.receive_agent_message
+
+        async def then_lost(*args, **kwargs):
+            receipt = await real_receive(*args, **kwargs)
+            session._lose("taken before the retry's id was stored")
+            return receipt
+
+        monkeypatch.setattr(session, "receive_agent_message", then_lost)
+        monkeypatch.setattr(session, "apply_queued", _all_applied)
+        retry = post(client, session_id, "agent_messages", {"from": "bob", "text": "the build", "message_id": "am_2"})
+        client.portal.call(go.set)
+        assert retry.status_code == 503 and "Retry-After" not in retry.headers, retry.text
+        assert waiting(client, session_id) == []
+
+    @pytest.mark.parametrize("where", ["post", "queued", "key", "stored", "restore", "create"])
+    def test_a_store_that_times_out_with_no_route_deadline_is_a_503(self, client, monkeypatch, where):
+        """TIMBAL_CHAT_STORE_TIMEOUT_S=0 (no deadline) and a store whose own call times out: the 503's text read
+        the deadline as a number, and the route answered 500 (a post that had landed was then not watched)."""
+        import timbal.server.chat as chat_module
+        from timbal.core.chat_session import ChatSession
+
+        monkeypatch.setenv("TIMBAL_CHAT_STORE_TIMEOUT_S", "0")
+        store = client.app.state.chat_store
+
+        async def times_out(*_args, **_kwargs):
+            raise TimeoutError
+
+        if where == "post":
+            session_id = served_elsewhere(client)
+            real_post = store.post_inbox
+
+            async def lands_then_times_out(*args, **kwargs):
+                await real_post(*args, **kwargs)
+                raise TimeoutError
+
+            monkeypatch.setattr(store, "post_inbox", lands_then_times_out)
+            response = post(client, session_id, "messages", {"text": "hi"})
+            watches = getattr(client.app.state, "chat_queued_watch", None) or {}
+            assert session_id in watches  # watched: it landed
+        elif where in ("queued", "key", "stored"):
+            session_id = client.post("/chat/sessions", json={}).json()["session_id"]
+            session = client.app.state.chat_sessions[session_id]
+            if where == "queued":
+                monkeypatch.setattr(session, "apply_queued", times_out)
+            elif where == "key":
+                monkeypatch.setattr(store, "find_inbox_key", times_out)
+            else:
+                monkeypatch.setattr(session, "flush", times_out)
+            route, body = (
+                ("agent_messages", {"from": "bob", "text": "x", "message_id": "am_1"})
+                if where == "key"
+                else ("messages", {"text": "hi"})
+            )
+            response = post(client, session_id, route, body)
+        elif where == "restore":
+            monkeypatch.setattr(chat_module, "_restore_once", times_out)
+            response = client.get("/chat/sessions/not-here")
+        else:
+            monkeypatch.setattr(ChatSession, "flush", times_out)
+            response = client.post("/chat/sessions", json={})
+        assert response.status_code == 503, response.text
+        assert "timed out" in response.json()["detail"], response.text
+
+    def test_a_direct_request_is_queued_behind_an_item_that_had_to_wait(self, client, monkeypatch):
+        """The item queued first could not be taken yet (a message from an agent for a session served on a loop
+        that is not running): the read of what is queued stopped there, and the route took the request ahead of
+        it. Queued behind it instead, in the order they came."""
+        from timbal.core import chat_session as chat_session_module
+        from timbal.core.chat_session import ChatSession
+
+        session_id = client.post("/chat/sessions", json={}).json()["session_id"]
+        session = client.app.state.chat_sessions[session_id]
+        store = client.app.state.chat_store
+        real_apply = ChatSession._apply_inbox
+
+        async def must_wait(self, item_id, item):
+            if self is session and item["kind"] == "agent_message":
+                return chat_session_module._INBOX_LATER
+            return await real_apply(self, item_id, item)
+
+        monkeypatch.setattr(ChatSession, "_apply_inbox", must_wait)
+        body = {"from": "bob", "text": "first", "message_id": "am_w", "reply_to": None, "priority": "normal", "hops": 0}
+        client.portal.call(lambda: store.post_inbox(session_id, "agent_message", body))
+        response = post(client, session_id, "messages", {"text": "second"})
+        assert response.status_code == 202 and response.json().get("queued") == "inbox", response.text
+        items = client.portal.call(lambda: store.pull_inbox(session_id, process_owner()))
+        assert [item["kind"] for item in items] == ["agent_message", "message"]
+        assert session.turns == 0  # the direct message did not go first
+
+    def test_no_inbox_statement_scans_the_table(self, client):
+        """Every statement the store sends on its inbox finds its rows by an index: the cleanup of a session's old
+        keys (on each ack, in the write's transaction) and a session's close and delete scanned every session's
+        rows."""
+        from timbal.state.chat_store import SessionSnapshot
+
+        store = client.app.state.chat_store
+        sent: list[str] = []
+        client.portal.call(lambda: store._run(lambda conn: conn.set_trace_callback(sent.append)))
+        try:
+            for n in range(3):
+                sid = f"s{n}"
+                client.portal.call(
+                    lambda s=sid: store.save(
+                        SessionSnapshot(session_id=s, agent="agent"), expect_version=None, owner=ELSEWHERE
+                    )
+                )
+                for k in range(3):
+                    key = f"k{k}" if k else None
+                    client.portal.call(
+                        lambda s=sid, key=key: store.post_inbox(
+                            s, "message", {"text": "x", "mode": None}, idempotency_key=key
+                        )
+                    )
+                items = client.portal.call(lambda s=sid: store.pull_inbox(s, ELSEWHERE))
+                client.portal.call(lambda s=sid, i=items: store.ack_inbox(s, ELSEWHERE, [x["id"] for x in i[:2]]))
+                client.portal.call(lambda s=sid: store.find_inbox_key(s, "k1"))
+                client.portal.call(lambda s=sid: store.inbox_waiting(s))
+            client.portal.call(lambda: store.list_ids(with_work=True))
+            snapshot = client.portal.call(lambda: store.load("s1"))
+            closing = SessionSnapshot(session_id="s1", agent="agent", closed=True)
+            client.portal.call(lambda: store.save(closing, expect_version=snapshot.version, owner=ELSEWHERE))
+            client.portal.call(lambda: store.delete("s2", owner=ELSEWHERE))
+        finally:
+            client.portal.call(lambda: store._run(lambda conn: conn.set_trace_callback(None)))
+
+        def plan(statement):
+            return client.portal.call(
+                lambda: store._run(lambda conn: [row[3] for row in conn.execute("EXPLAIN QUERY PLAN " + statement)])
+            )
+
+        statements = sorted(
+            {s for s in sent if "chat_inbox" in s and not s.lstrip().upper().startswith(("CREATE", "EXPLAIN"))}
+        )
+        assert any("acked_at <" in s for s in statements) and any(
+            s.startswith("DELETE FROM chat_inbox WHERE session_id = '") and s.rstrip().endswith("'") for s in statements
+        )
+        # A scan is of the table, or of every entry of an index: only the partial index of waiting items is small
+        # enough for that (the sessions with items waiting, which the inbox watch asks every quarter of a second).
+        scans = {
+            s: lines
+            for s in statements
+            for lines in [plan(s)]
+            if any(line.startswith("SCAN chat_inbox") and not line.endswith("idx_chat_inbox_waiting") for line in lines)
+        }
+        assert scans == {}, scans
+
+    def test_a_direct_request_on_a_session_deleted_while_it_reads_the_inbox_is_refused_as_closed(
+        self, client, monkeypatch
+    ):
+        """A DELETE as a direct request reads what is queued (the session closes, not kept): the read stopped there
+        and the request was queued, with a 202, in an inbox the delete then cleared. Refused as closed, as before."""
+        store = client.app.state.chat_store
+        real_pull, held = store.pull_inbox, {}
+
+        async def deleted_meanwhile(sid, owner, **kwargs):
+            if kwargs.get("wait_s"):
+                await asyncio.Event().wait()  # the drain: it never takes the item here
+            items = await real_pull(sid, owner, **kwargs)
+            if items and "session" in held:  # the route's read
+                asyncio.ensure_future(held["session"].close())
+                await asyncio.sleep(0)  # (closed from here on; the row goes when the close gets to it)
+            return items
+
+        monkeypatch.setattr(store, "pull_inbox", deleted_meanwhile)
+        session_id = client.post("/chat/sessions", json={}).json()["session_id"]
+        session = held["session"] = client.app.state.chat_sessions[session_id]
+        client.portal.call(lambda: store.post_inbox(session_id, "message", {"text": "queued", "mode": None}))
+        response = post(client, session_id, "messages", {"text": "hi"})
+        client.portal.call(session.wait_closed)
+        assert response.status_code == 409, response.text
+
+
+async def _all_applied():
+    return True
+
+
 async def _nothing_queued():
     return None

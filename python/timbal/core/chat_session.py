@@ -2889,17 +2889,23 @@ class ChatSession:
         else:
             self._inbox_seen.append(item_id)
 
-    async def apply_queued(self) -> None:
+    async def apply_queued(self) -> bool:
         """Apply what other processes queued for the session and the drain has not taken yet, without waiting for
         more. A route calls it before it takes a request itself: an item queued before that request (its sender
         had its ``202``) comes before it, also when the drain has not seen it yet (another process's post reaches
         a waiting pull at the watch's next look). Nothing to do without a store that has an inbox, or the lease.
         A pull that fails raises: a route then answers ``503`` and takes nothing (taken now, the request would go
         ahead of work another worker accepted first). Its caller bounds the wait (``server/chat.py``). One that finds
-        the lease gone (:class:`~timbal.state.chat_store.SessionLeased`) lets the session go first."""
+        the lease gone (:class:`~timbal.state.chat_store.SessionLeased`) lets the session go first.
+
+        False when it stopped at an item that cannot be taken yet (a message from another agent for a session whose
+        loop is not running): that item waits, with those after it, and so does what a route was about to take
+        itself (it queues it behind them). A session that closed meanwhile is True: the route's own request meets
+        the close (a session let go is the route's ``handed_off``; one deleted refuses it as closed, and queued it
+        would be cleared with the inbox by that delete)."""
         store = self._session_store
         if store is None or not store.supports_inbox or not self._leased or self.closed or self._lost:
-            return
+            return True
         try:
             items = await store.pull_inbox(self.id, process_owner())
         except SessionLeased as e:
@@ -2908,11 +2914,12 @@ class ChatSession:
             self._lose(str(e))
             raise
         if not items:
-            return
+            return True
         async with self._inbox_lock:
-            _, fresh, _ = await self._take_items(items)
+            _, fresh, outcome = await self._take_items(items)
         if fresh:
             self._persist()  # stored with the caller's own change (and acked with it, by a store that acks so)
+        return outcome is not _INBOX_LATER
 
     async def _drain_inbox(self) -> None:
         """Apply what other processes queued for the session (a message, a wake, a message from another agent sent

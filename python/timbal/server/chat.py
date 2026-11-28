@@ -82,6 +82,12 @@ def _store_timeout() -> float | None:
     return timeout if math.isfinite(timeout) and timeout > 0 else None
 
 
+def _within(timeout: float | None) -> str:
+    """The routes' store bound in a message: none (``TIMBAL_CHAT_STORE_TIMEOUT_S`` 0) when the store's own call timed
+    out."""
+    return f"within {timeout:g} s" if timeout is not None else "in time (the store's own call timed out)"
+
+
 def _sessions(request: Request) -> dict[str, ChatSession]:
     sessions = getattr(request.app.state, "chat_sessions", None)
     if sessions is None:
@@ -203,7 +209,7 @@ async def _restore(request: Request, session_id: str) -> ChatSession | None:
         raise HTTPException(
             status_code=503,
             detail=f"Chat session {session_id!r} could not be restored: the session store did not answer "
-            f"within {timeout:g} s.",
+            f"{_within(timeout)}.",
             headers=_RETRY,
         ) from e
     except LookupError:
@@ -293,7 +299,7 @@ async def _queue(
         raise HTTPException(status_code=400, detail=str(e)) from e
     except Exception as e:
         hung = isinstance(e, TimeoutError)
-        why = f"The session store did not answer within {timeout:g} s" if hung else f"The session store failed: {e}"
+        why = f"The session store did not answer {_within(timeout)}" if hung else f"The session store failed: {e}"
         logger.error("chat_session_inbox_post_failed", session_id=session_id, kind=kind, error=why)
         then = (
             "a retry with the same Idempotency-Key is the same item"
@@ -387,17 +393,19 @@ async def _apply_queued(session: ChatSession) -> bool:
     (:meth:`ChatSession.apply_queued`), within the routes' store bound. When that cannot be read the request is
     not taken (taken, it would go ahead of work another worker accepted first): ``503`` with ``Retry-After``, since
     nothing of it was accepted. False: the store says another process holds the session now (this copy has let
-    it go), and the route queues the request for that one, as for any session another worker serves."""
+    it go), and the route queues the request for that one, as for any session another worker serves; or an item
+    queued first could not be taken yet (it waits, with those after it), and the route queues the request behind
+    it."""
     timeout = _store_timeout()
     try:
-        await asyncio.wait_for(session.apply_queued(), timeout)
+        applied = await asyncio.wait_for(session.apply_queued(), timeout)
     except SessionLeased:
         return False
     except Exception as e:
         # A timeout may be the store, or a batch the drain is applying (another agent's message being screened):
         # either way the request would go ahead of it.
         hung = isinstance(e, TimeoutError)
-        why = f"not done within {timeout:g} s" if hung else f"the session store failed: {e}"
+        why = f"not done {_within(timeout)}" if hung else f"the session store failed: {e}"
         logger.error("chat_session_inbox_read_failed", session_id=session.id, error=why)
         raise HTTPException(
             status_code=503,
@@ -406,7 +414,7 @@ async def _apply_queued(session: ChatSession) -> bool:
             headers=_RETRY,
         ) from e
     # Let go meanwhile (another request found the lease gone, idle reaping): this copy takes nothing more.
-    return not session.handed_off
+    return applied is not False and not session.handed_off
 
 
 class _LetGo(Exception):
@@ -425,7 +433,8 @@ async def _stored_here(
     here has (``ran``: a message steered into the running turn, whose trace recovery reads), which queued again
     would be a second copy there.
 
-    ``undo`` takes the request back (None: a copy of one the session has, with nothing of its own). Not taken back
+    ``undo`` takes the request back (None: a copy of one the session has, with nothing of its own, which is the
+    same ``503``: queued under its own id, it would be a second message once the one it repeats is taken). Not taken back
     at once, it may be held by a turn that never started (its start waits on the same save, and it hands its work
     back as the copy stops): the copy is waited for until it is done closing, and the request taken back then, so
     that it does not come back with a restore in this process next to the queued item. No run starts with it
@@ -446,7 +455,16 @@ async def _stored_here(
             ) from e
         if ran is not None and ran():
             raise _taken_here(session) from e
-        if undo is None or not undo():
+        if undo is None:
+            # A copy of a message the session has (a duplicate receipt): nothing of its own to take back. Queued
+            # under its own id it was a second message, where the new owner had taken the one it repeats first: the
+            # id it adds to that one, or a message coalesced with it by its text, is not stored.
+            raise HTTPException(
+                status_code=503,
+                detail=f"Chat session {session.id!r} moved to another process while this was stored. It repeats a "
+                "message the session already had, whose own answer says what became of it. Do not resend.",
+            ) from e
+        if not undo():
             try:
                 await asyncio.wait_for(session.wait_closed(), _store_timeout())
             except TimeoutError:
@@ -786,7 +804,7 @@ async def _stored(session: ChatSession, mark: int, undo: Any = None, *, taken: s
         if session.stored_since(mark):
             return
         hung = isinstance(e, TimeoutError)
-        why = f"The session store did not answer within {timeout:g} s" if hung else str(e)
+        why = f"The session store did not answer {_within(timeout)}" if hung else str(e)
         if hung:
             logger.error("chat_session_store_timeout", session_id=session.id, timeout_s=timeout)
             if session.may_be_stored(mark):
@@ -916,7 +934,7 @@ async def create_session(request: Request) -> JSONResponse:
     except (SessionNotStored, SessionLeased, TimeoutError) as e:
         if isinstance(e, SessionLeased) or not session.stored_since(mark):
             hung = isinstance(e, TimeoutError)
-            why = f"The session store did not answer within {timeout:g} s" if hung else str(e)
+            why = f"The session store did not answer {_within(timeout)}" if hung else str(e)
             # Never acknowledged: nothing of it stays here. With a store that hangs the close does not wait
             # for it again; a row its first write may still leave is one nobody was given the id of.
             await session.close(store_timeout=0.0 if hung else timeout)
@@ -971,8 +989,8 @@ async def send_message(request: Request, session_id: str) -> JSONResponse:
     session, held, key = await _session_or_held(request, session_id)
     text, mode = _message_fields(await _body(request))
     if session is not None and key is None and not await _apply_queued(session):
-        # What other workers queued comes first; and a copy that finds its lease gone has let the session go: the
-        # request is queued for the process that holds it now.
+        # What other workers queued comes first (queued behind it when it could not be taken yet); and a copy that
+        # finds its lease gone has let the session go: the request is queued for the process that holds it now.
         session, held = None, _HeldElsewhere(session_id)
     if session is not None and key is None:
         try:
@@ -1067,8 +1085,8 @@ async def agent_message(request: Request, session_id: str) -> JSONResponse:
     body = await _body(request)
     sender, text, hops = _agent_message_fields(body)
     if session is not None and key is None and not await _apply_queued(session):
-        # What other workers queued comes first; and a copy that finds its lease gone has let the session go: the
-        # request is queued for the process that holds it now.
+        # What other workers queued comes first (queued behind it when it could not be taken yet); and a copy that
+        # finds its lease gone has let the session go: the request is queued for the process that holds it now.
         session, held = None, _HeldElsewhere(session_id)
     if session is not None and key is None:
         try:
@@ -1167,7 +1185,7 @@ async def _bounded(call: Any, session_id: str) -> Any:
         return await asyncio.wait_for(call, timeout)
     except Exception as e:
         hung = isinstance(e, TimeoutError)
-        why = f"The session store did not answer within {timeout:g} s" if hung else f"The session store failed: {e}"
+        why = f"The session store did not answer {_within(timeout)}" if hung else f"The session store failed: {e}"
         logger.error("chat_session_inbox_key_failed", session_id=session_id, error=why)
         raise HTTPException(status_code=503, detail=f"{why}. Nothing was accepted: retry.", headers=_RETRY) from e
 
@@ -1202,8 +1220,8 @@ async def wake_session(request: Request, session_id: str) -> JSONResponse:
     body = await _body(request)
     text, policy, trigger = _wake_fields(body)
     if session is not None and key is None and not await _apply_queued(session):
-        # What other workers queued comes first; and a copy that finds its lease gone has let the session go: the
-        # request is queued for the process that holds it now.
+        # What other workers queued comes first (queued behind it when it could not be taken yet); and a copy that
+        # finds its lease gone has let the session go: the request is queued for the process that holds it now.
         session, held = None, _HeldElsewhere(session_id)
     if session is not None and key is None:
         try:
