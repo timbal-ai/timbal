@@ -7,6 +7,7 @@ Runs a real FastMCP streamable-http server in a subprocess so the transport code
 
 import asyncio
 import contextlib
+import gc
 import gzip
 import json
 import socket
@@ -14,12 +15,13 @@ import subprocess
 import sys
 import threading
 import time
+import weakref
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import httpx
 import pytest
 import structlog
-from timbal.core.mcp import MCPServer
+from timbal.core.mcp import MCPServer, _note_posts
 from timbal.core.test_model import TestModel
 
 try:
@@ -658,14 +660,15 @@ class TestResponseStreamEnds:
             finally:
                 await client.close()
 
-    @pytest.mark.parametrize("token_request", ["form", "json-rpc login"])
+    @pytest.mark.parametrize("token_request", ["form", "json-rpc login", "after the answer"])
     async def test_a_token_request_cut_short_keeps_its_cause(self, token_request):
         """An auth flow that asks an identity provider for a token before the request, which answers ``200`` and cuts
         its body: that response is not the MCP request's, so its read error is not taken for an answer that ended. The
         connection fails with the error itself, as on ``main`` (review on 265cab73: it read "the response ended
         without an answer" though the MCP server received nothing). Also when the token request is a JSON-RPC request
         whose id is the pending ``initialize``'s (0): known by its body, it was taken for the MCP request (review on
-        dca23cb1)."""
+        dca23cb1). And when the flow asks for its token after the MCP request's own ``200``: the headers that response
+        got were still counted for the token request's cut body (review of the fix)."""
 
         class TokenFirst(httpx.Auth):
             requires_response_body = True
@@ -674,6 +677,10 @@ class TestResponseStreamEnds:
                 self.token_url = token_url
 
             def auth_flow(self, request):
+                if token_request == "after the answer":
+                    yield request
+                    yield httpx.Request("POST", self.token_url, data={"grant_type": "client_credentials"})
+                    return
                 if token_request == "form":
                     yield httpx.Request("POST", self.token_url, data={"grant_type": "client_credentials"})
                 else:
@@ -688,7 +695,7 @@ class TestResponseStreamEnds:
                     await asyncio.wait_for(client.resolve(), 10)
                 assert "RemoteProtocolError" in str(failed.value), failed.value
                 assert "ended without an answer" not in str(failed.value)
-                assert server.inits == 0 and server.calls[0] == "token"
+                assert server.inits == (token_request == "after the answer") and server.calls[0] == "token"
             finally:
                 await client.close()
 
@@ -723,6 +730,22 @@ class TestResponseStreamEnds:
                 assert not [text for text in decodes.texts if marker in text]
             finally:
                 await client.close()
+
+    def test_noting_posts_leaves_the_client_to_its_reference_count(self):
+        """The client that notes its POSTs holds no reference to itself: a session's client, with its auth and its
+        headers, is freed when the session lets go of it, not at the next cyclic collection (review of the fix)."""
+        client = httpx.AsyncClient(headers={"Authorization": "Bearer secret"})
+        _note_posts(client)
+        assert client.build_request("POST", "http://127.0.0.1/mcp", json={}).method == "POST"
+        freed = weakref.ref(client)
+        collecting = gc.isenabled()
+        gc.disable()
+        try:
+            del client
+            assert freed() is None
+        finally:
+            if collecting:
+                gc.enable()
 
     async def test_a_tools_list_whose_stream_ends_is_asked_again(self):
         """``tools/list`` changes nothing, so a lost answer is asked for again, as after a lost connection."""

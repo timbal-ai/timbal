@@ -298,8 +298,8 @@ class _Answered:
     """A request's read-stream writer, as the SDK's handling of its POST sends through it: notes whether the request's
     answer (a response or an error with its id, matched as the SDK matches it) went through, whether a response body
     was read for it at all (``read``: a JSON answer, an event stream or a body of another type was handled, or failed
-    while being read), and whether the latest request sent for it got a response's headers (``headers``: set by the
-    session's httpx hooks, ``_POSTING``)."""
+    while being read), and whether the latest request sent while the SDK handles it is its own and got a success's
+    headers (``headers``: set by the session's httpx hooks, ``_POSTING``)."""
 
     def __init__(self, writer: Any, request_id: Any) -> None:
         self._writer = writer
@@ -343,13 +343,16 @@ def _note_posts(client: httpx.AsyncClient) -> None:
     request is then known by its body's stream (``_posted``), never by its body: decoding that on every request held
     the event loop and allocated ~11× a large ``tools/call``'s arguments, and an identity provider's JSON-RPC request
     with the same id passed for the MCP request (review on dca23cb1). Wrapped on the instance, so the client is still
-    whatever ``httpx.AsyncClient`` is when the session connects."""
-    build = getattr(client, "build_request", None)
-    if build is None:
+    whatever ``httpx.AsyncClient`` is when the session connects, and through a weak reference to it: the client, its
+    auth and its headers are freed when the session lets go of it, not at a cyclic collection (review of the fix). A
+    client with a ``build_request`` of its own on the instance is left as it is (nothing noted: as on ``main``)."""
+    build = getattr(type(client), "build_request", None)
+    if build is None or "build_request" in getattr(client, "__dict__", {}):
         return
+    owner = weakref.ref(client)
 
     def build_request(*args: Any, **kwargs: Any) -> Any:
-        request = build(*args, **kwargs)
+        request = build(owner(), *args, **kwargs)
         answered = _POSTING.get()
         if answered is not None and answered.stream is None and getattr(request, "method", None) == "POST":
             answered.stream = request.stream
@@ -363,17 +366,22 @@ def _posted(request: httpx.Request) -> "_Answered | None":
     it (``_note_posts``): known by its body's stream, which httpx sends again after a 307/308 redirect (``content`` is
     not read again), as an auth flow's retry sends the request object itself. Not a request an auth flow makes of its
     own (an identity provider's token endpoint): a failure there is the auth's, and keeps its cause (review on #343).
-    Nor a redirect httpx turns into a ``GET``, whose stream is a new one (not the POST any more: as the SDK has it)."""
+    Nor a redirect httpx turns into a ``GET``, whose stream is a new one (not the POST any more: as the SDK has it).
+    Nor a request an auth flow builds anew in the POST's place instead of sending the one it was given (no flow of the
+    SDK, of httpx or of timbal does): a read error on its response ends the session, as on ``main``."""
     answered = _POSTING.get()
     if answered is None or answered.stream is None or request.stream is not answered.stream:
         return None
     return answered
 
 
-async def _note_request_sent(request: httpx.Request) -> None:
-    """httpx request hook: the POST's request goes out (again, after a redirect or an auth challenge), with no
-    response yet."""
-    answered = _posted(request)
+async def _note_request_sent(_request: httpx.Request) -> None:
+    """httpx request hook: a request goes out while the SDK handles a POST in this task, with no response yet: the
+    POST's (again, after a redirect or an auth challenge) or one an auth flow makes of its own. A read error is the
+    latest request's, so it counts as the POST's response failing only while that request is the POST's, with a
+    success's headers: a token request an auth flow makes after the POST's ``200`` keeps its cause (review of the
+    fix: those headers were still counted for it)."""
+    answered = _POSTING.get()
     if answered is not None:
         answered.headers = False
 
