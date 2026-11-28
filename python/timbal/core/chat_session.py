@@ -586,10 +586,9 @@ def _tool_calls(context: RunContext, dispatched: list[dict[str, Any]] | tuple = 
     ended by itself, not cut. Each is paired by its id and its tool, in order: a provider may give calls of several
     steps one id (``call_0``), also a call a resume ran before the turn's first model call. A ``call_tool`` call
     (``tool_search="dispatch"``) ran as the tool it names, under that tool's span: paired by its id. A span no
-    recorded call accounts for (a record from before it kept repeated ids) is listed as it is.
+    recorded call accounts for (a record written before every call was kept: main recorded a reused id once) is
+    listed as it is.
     """
-    from .agent import is_call_tool_name
-
     root = context.root_span()
     llm_path = f"{root.path}.llm"
     children = [span for span in context._trace.as_records() if span.parent_call_id == root.call_id]
@@ -597,42 +596,50 @@ def _tool_calls(context: RunContext, dispatched: list[dict[str, Any]] | tuple = 
         root.memory if isinstance(root.memory, list) else [], [span for span in children if span.path == llm_path]
     )
     # The results the model was told, by the call they answer: a result answers the earliest call before it with
-    # its id that has none yet.
+    # its id that has none yet. Not for calls of one batch that share an id: their results join memory as each call
+    # ends, so which answers which is not known there (their spans say).
     told: dict[tuple[Any, str], list[Any]] = {}
-    unanswered: dict[Any, list[str]] = {}
+    unanswered: dict[Any, list[str | None]] = {}
     for message in memory:
-        for block in _blocks(message, "tool_use"):
-            unanswered.setdefault(block.get("id"), []).append(block.get("name") or "?")
+        uses = _blocks(message, "tool_use")
+        batch_ids = [block.get("id") for block in uses]
+        for block in uses:
+            shared = batch_ids.count(block.get("id")) > 1
+            unanswered.setdefault(block.get("id"), []).append(None if shared else block.get("name") or "?")
         for block in _blocks(message, "tool_result"):
             names = unanswered.get(block.get("id"))
             if names:
-                told.setdefault((block.get("id"), names.pop(0)), []).append(block)
+                name = names.pop(0)
+                if name is not None:
+                    told.setdefault((block.get("id"), name), []).append(block)
     spans = [span for span in children if span.path != llm_path]
+    # Each record's span, in order: by its id and tool for all of them first (so none takes another's), then by its
+    # id alone (a dispatch runs under the tool it names, a call under a tool's older name under the tool's span),
+    # then, for a span that recorded no id, by its tool.
+    span_of: dict[int, Any] = {}
     taken: set[int] = set()
-
-    def span_of(call_id: Any, name: str) -> Any:
-        """The first span not taken yet that ran this call: by its id and tool; for a dispatch, by its id; for a
-        span that recorded no id, by its tool."""
-        dispatch = is_call_tool_name(name)
-        for by_id, by_name in ((True, True), (dispatch, False), (False, True)):
+    for matches in (
+        lambda record, span_id, span_name: span_id == record.get("id") and span_name == record.get("name"),
+        lambda record, span_id, _span_name: span_id == record.get("id"),
+        lambda record, span_id, span_name: span_id is None and span_name == record.get("name"),
+    ):
+        for index, record in enumerate(dispatched):
+            if index in span_of:
+                continue
             for span in spans:
                 metadata = span.metadata if isinstance(span.metadata, dict) else {}
-                span_id = metadata.get("tool_call_id")
-                if id(span) in taken or (by_id and span_id != call_id) or (not by_id and span_id is not None):
-                    continue
-                if by_name and span.path.rsplit(".", 1)[-1] != name:
-                    continue
-                if not by_id and not by_name:
-                    continue
-                taken.add(id(span))
-                return span
-        return None
+                if id(span) not in taken and matches(
+                    record, metadata.get("tool_call_id"), span.path.rsplit(".", 1)[-1]
+                ):
+                    span_of[index] = span
+                    taken.add(id(span))
+                    break
 
     completed, unconfirmed = [], []
-    for record in dispatched:
+    for index, record in enumerate(dispatched):
         call_id, name = record.get("id"), record.get("name") or "?"
         call = f"{name}({_brief(record.get('input'), 80)})"
-        span = span_of(call_id, name)
+        span = span_of.get(index)
         results = told.get((call_id, name))
         if results:
             text = " ".join(b.get("text", "") for b in _blocks(results.pop(0), "text")) or "done"
@@ -2642,15 +2649,14 @@ class ChatSession:
         if agent_path != self._agent._path and recorded:
             return  # a sub-agent's calls: the root agent's call that runs it is recorded, recovery reads that
         # Every dispatch counts, whatever ids its calls carry: a model may give a call the id of an earlier step's,
-        # and a message steered in is acted on by any dispatch after it (_acted_on). A call is the same call when
-        # its id, its tool and its arguments are (one told twice: a slash command run as the call it was stored as).
+        # and a message steered in is acted on by any dispatch after it (_acted_on). And every call it runs is
+        # recorded, the same id, tool and arguments as an earlier one included: a provider whose ids repeat
+        # (``call_0``) gives a retry of a failed call exactly that, and the retry may have run (_tool_calls).
         in_flight["dispatches"] = seq = in_flight.get("dispatches", 0) + 1
-        known = {(call["id"], call["name"], call["input"]) for call in recorded}
-        for call_id, name, arguments in calls:
-            call = {"id": call_id, "name": name, "input": _brief(arguments, 200), "seq": seq}
-            if (call_id, name, call["input"]) not in known:
-                known.add((call_id, name, call["input"]))
-                recorded.append(call)
+        recorded.extend(
+            {"id": call_id, "name": name, "input": _brief(arguments, 200), "seq": seq}
+            for call_id, name, arguments in calls
+        )
         # What the turn had of each user message steered into it (its input guardrails screened it as it took it),
         # stored with these calls before they run: a restart quotes no more of it (_named_for_recovery).
         texts: dict[str, str | None] | None = None

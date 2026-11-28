@@ -2246,6 +2246,44 @@ def test_a_call_a_cut_answer_asked_for_and_never_ran_takes_no_other_calls_outcom
     assert unconfirmed == ["later({})"]
 
 
+def test_a_call_under_an_older_name_is_listed_once():
+    """A call made under a tool's older name (``read_tool_result``) runs under its span (``agent.read_offloaded``):
+    paired by its id, not listed a second time as a span no call accounts for."""
+    from timbal.core.chat_session import _tool_calls
+
+    given = [{"role": "user", "content": [{"type": "text", "text": "read it"}]}]
+    own = [_use("call-y", "read_tool_result"), _result("call-y", "page 1")]
+    steps = [(_use("call-y", "read_tool_result"), "success")]
+    tools = [("read_offloaded", "call-y", "page 1", True)]
+    dispatched = [{"id": "call-y", "name": "read_tool_result", "input": "{}", "seq": 1}]
+    completed, unconfirmed = _tool_calls(_dead_run(given, own, steps, tools), dispatched)
+    assert completed == ["read_tool_result({}) → page 1"] and unconfirmed == []
+
+
+def test_two_calls_of_one_batch_with_one_id_take_no_result_of_the_other():
+    """A provider that gives two calls of one batch the same id: their results join memory as each call ends, so
+    which answers which is not known there. Each takes its own span's outcome ("charge({}) → looked up" was the
+    result of the call that ended first)."""
+    from timbal.core.chat_session import _tool_calls
+
+    given = [{"role": "user", "content": [{"type": "text", "text": "go"}]}]
+    batch = {
+        "role": "assistant",
+        "content": [
+            {"type": "tool_use", "id": "call_0", "name": "charge", "input": {}},
+            {"type": "tool_use", "id": "call_0", "name": "lookup", "input": {}},
+        ],
+    }
+    own = [batch, _result("call_0", "looked up")]
+    tools = [("charge", "call_0", None, False), ("lookup", "call_0", "looked up", True)]
+    dispatched = [
+        {"id": "call_0", "name": "charge", "input": "{}", "seq": 1},
+        {"id": "call_0", "name": "lookup", "input": "{}", "seq": 1},
+    ]
+    completed, unconfirmed = _tool_calls(_dead_run(given, own, [(batch, "success")], tools), dispatched)
+    assert completed == ["lookup({}) → looked up"] and unconfirmed == ["charge({})"]
+
+
 def test_a_notice_too_long_for_a_session_event_keeps_the_calls_that_may_have_run():
     """Cut to a session event's cap (``on_dead_turn="notify"``), the notice shortens its quotes first, then lists
     fewer of the completed calls, and last fewer of those that may have run: the next turn has tools, and the call
@@ -2559,6 +2597,45 @@ class TestSteeredMessages:
         assert "Completed before the restart" not in notice
         assert "Started but not confirmed (each may or may not have run): work({})." in notice
         await records(restored, "turn_finished", 1, after=after_restore(restored))
+        await restored.close()
+
+    async def test_a_call_retried_with_its_id_and_arguments_is_listed_as_one_that_may_have_run(self, db):
+        """A provider that gives every call ``call_0``: the charge fails ("gateway timeout"), the model tries it again
+        with the same arguments, and the process dies with nothing of the retry stored but its record. Recorded once
+        (by id, tool and arguments), the retry was not in the notice at all, which said only that the charge failed:
+        the recovery turn would charge again, after a charge that may have gone through."""
+        provider, store = db
+        hold, attempts = asyncio.Event(), []
+
+        async def charge() -> str:
+            attempts.append(1)
+            if len(attempts) == 1:
+                raise RuntimeError("gateway timeout")
+            await hold.wait()
+            return "charged"
+
+        def model(messages):
+            if "cut off by a server restart" in last_user_text(messages):
+                return "recovered"
+            results = sum(1 for message in messages if message.role == "tool")
+            if results == 1:
+                provider.crashed = True  # nothing of the retry is stored but the session's record of it
+            return tool_call("charge", "call_0") if results < 2 else "done"
+
+        def agent():
+            return Agent(name="agent", model=TestModel(handler=model), tools=[charge], tracing_provider=provider)
+
+        session = ChatSession(agent(), session_store=store)
+        session.send("pay")
+        await until(lambda: len(attempts) == 2)
+        await crash(session)
+        provider.crashed = False
+        restored = await ChatSession.from_store(agent(), store, session.id)
+        completed, unconfirmed = restored._wakes[0].text.split("Started but not confirmed")
+        assert "charge({}) → " in completed and "gateway timeout" in completed
+        assert "charge({})" in unconfirmed
+        await records(restored, "turn_finished", 1, after=after_restore(restored))
+        hold.set()
         await restored.close()
 
     @pytest.mark.parametrize("same_id", [True, False], ids=["call_0_every_turn", "own_ids"])
