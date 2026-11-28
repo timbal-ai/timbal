@@ -44,16 +44,32 @@ def _slow_storage(delay: float) -> None:
     trace save waits ``delay`` first, like the disk of a loaded CI runner. A test that only passes because
     storage is fast on the machine it was written on fails here, not on Windows a week later.
     ``TIMBAL_TEST_SLOW_IO_JITTER=1`` waits a random time in [0, delay] instead (orderings vary too;
-    ``TIMBAL_TEST_SLOW_IO_SEED`` picks the sequence)."""
+    ``TIMBAL_TEST_SLOW_IO_SEED`` picks the sequence).
+
+    Except what a slow disk cannot change: a SQLite file's session-store calls run on its one thread in the order
+    they were made (``_StoreThread``), on the thread its path named when the call was made. So a slowed store
+    read or write takes its file's queue when it is made, as the store does, and joins it after its wait and
+    after the calls made on it before it on the same event loop, however long each waits. Not held to that:
+    calls on other files, trace saves, calls made on another event loop (ordered by their waits alone, as before:
+    holding one loop's call for another's would let a loop that stalls hold up the calls of every other, which
+    the store never does), and the store calls this does not slow (leases, deletes, listings), which join at
+    once, as before, also ahead of a slowed one made earlier. Nor the file a call opens: its job finds the
+    database by the path when it runs (``_run``), here after the wait, so a call whose path is moved while it
+    waits writes to the file the path names then (as before; no test moves a path under a waiting call)."""
     import asyncio
+    import contextvars
     import functools
     import random
 
+    from timbal.state import chat_store
     from timbal.state.chat_store import SqliteChatSessionStore
     from timbal.state.tracing.providers import JsonlTracingProvider, SqliteTracingProvider
 
     jitter = os.environ.get("TIMBAL_TEST_SLOW_IO_JITTER") == "1"
     rng = random.Random(int(os.environ.get("TIMBAL_TEST_SLOW_IO_SEED", "0")))
+
+    def draw() -> float:
+        return rng.uniform(0, delay) if jitter else delay
 
     def slowed(cls, name):
         real = cls.__dict__[name]
@@ -61,15 +77,78 @@ def _slow_storage(delay: float) -> None:
 
         @functools.wraps(inner)
         async def wrapped(*args, **kwargs):
-            await asyncio.sleep(rng.uniform(0, delay) if jitter else delay)
+            await asyncio.sleep(draw())
             return await inner(*args, **kwargs)
 
         setattr(cls, name, classmethod(wrapped) if isinstance(real, classmethod) else wrapped)
 
-    slowed(SqliteChatSessionStore, "save")
-    slowed(SqliteChatSessionStore, "load")
     slowed(SqliteTracingProvider, "_store")
     slowed(JsonlTracingProvider, "_store")
+
+    # The session store. `_run` takes its queue from `_store_thread(path)` with no await before joining it; a
+    # slowed call hands it the queue it took when it was made instead.
+    queue_for = chat_store._store_thread
+    taken: contextvars.ContextVar = contextvars.ContextVar("slow_io_taken_queue", default=None)
+
+    def store_thread(path):
+        queue = taken.get()
+        return queue if queue is not None else queue_for(path)
+
+    chat_store._store_thread = store_thread
+    # (loop, a file's queue) -> done once the latest slowed call made on that loop has joined that queue.
+    joined: dict[tuple, asyncio.Future] = {}
+
+    async def in_line(queue, wait: float) -> None:
+        """Wait ``wait``, and until the call made on ``queue`` before this one (on this loop) has joined it.
+        The caller joins the queue with no await after this returns: the call made after it, woken by this one's
+        future on a later step of the loop, wakes only once it has."""
+        loop = asyncio.get_running_loop()
+        key = (loop, queue)
+        ahead, mine = joined.get(key), loop.create_future()
+        joined[key] = mine
+
+        def forget(_=None):
+            if joined.get(key) is mine:
+                del joined[key]
+
+        mine.add_done_callback(forget)
+        try:
+            await asyncio.sleep(wait)
+            if ahead is not None and not ahead.done():
+                await asyncio.wait([ahead])  # (not `await ahead`: cancelling this call must not cancel it)
+        except BaseException:
+            # Cancelled before it joined (a caller's timeout): it never does, and the call behind it still
+            # waits for the one ahead of it.
+            if loop.is_closed():
+                forget()  # closed with its loop gone (a task destroyed pending): nothing is left to wake
+            elif ahead is None or ahead.done():
+                mine.set_result(None)
+            else:
+                ahead.add_done_callback(lambda _: mine.set_result(None))
+            raise
+        mine.set_result(None)
+
+    def slowed_in_line(name):
+        inner = SqliteChatSessionStore.__dict__[name]
+
+        @functools.wraps(inner)
+        async def wrapped(store, *args, **kwargs):
+            wait = draw()
+            queue = queue_for(store.path)  # taken when the call is made, as `_run` takes it
+            await in_line(queue, wait)
+            token = taken.set(queue)
+            try:
+                return await inner(store, *args, **kwargs)
+            finally:
+                try:
+                    taken.reset(token)
+                except ValueError:
+                    pass  # closed outside its task (destroyed pending): that task's context is gone with it
+
+        setattr(SqliteChatSessionStore, name, wrapped)
+
+    slowed_in_line("save")
+    slowed_in_line("load")
 
 
 @pytest.fixture(scope="session")
