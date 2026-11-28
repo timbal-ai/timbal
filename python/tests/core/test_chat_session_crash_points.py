@@ -333,11 +333,14 @@ def model(messages):
     plan = next((steps for key, steps in PLANS.items() if key in text), [])
     done = sum(1 for m in messages[last_user:] if m.role == "assistant")
     if done < len(plan):
+        # "same": the model gives every call one id, from one step to the next (some providers' ids repeat).
         return Message(
             role="assistant",
             content=[
                 ToolUseContent(
-                    id=f"{name}-{len(messages)}", name=name, input={"prompt": "dig"} if name == "child" else {}
+                    id="same-id" if "same" in text else f"{name}-{len(messages)}",
+                    name=name,
+                    input={"prompt": "dig"} if name == "child" else {},
                 )
                 for name in plan[done]
             ],
@@ -581,6 +584,15 @@ async def steered_into_work(c):
     await c.settle()
 
 
+async def steered_into_work_same_id(c):
+    """As ``steered_into_work``, from a model that gives the call it makes for the steered message the id of the
+    turn's earlier call: a call all the same."""
+    await c.send("check same")
+    if await c.until(lambda: c.calls["lookup"] or c.at_rest()):
+        await c.send("work same", mode="steer")
+    await c.settle()
+
+
 async def approved(c):
     await c.send("pay")
     await c.settle()  # parks on the approval, answers it, runs the charge
@@ -706,6 +718,7 @@ SCENARIOS = {
     "queued": queued,
     "steered": steered,
     "steered_into_work": steered_into_work,
+    "steered_into_work_same_id": steered_into_work_same_id,
     "approved": approved,
     "questioned": questioned,
     "woken": woken,
