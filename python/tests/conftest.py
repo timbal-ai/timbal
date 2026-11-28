@@ -47,15 +47,17 @@ def _slow_storage(delay: float) -> None:
     ``TIMBAL_TEST_SLOW_IO_SEED`` picks the sequence).
 
     Except what a slow disk cannot change: a SQLite file's session-store calls run on its one thread in the order
-    they were made (``_StoreThread``), on the thread its path named when the call was made. So a slowed store
-    read or write takes its file's queue when it is made, as the store does, and joins it after its wait and
-    after the calls made on it before it on the same event loop, however long each waits. Not held to that:
-    calls on other files, trace saves, calls made on another event loop (ordered by their waits alone, as before:
-    holding one loop's call for another's would let a loop that stalls hold up the calls of every other, which
-    the store never does), and the store calls this does not slow (leases, deletes, listings), which join at
-    once, as before, also ahead of a slowed one made earlier. Nor the file a call opens: its job finds the
-    database by the path when it runs (``_run``), here after the wait, so a call whose path is moved while it
-    waits writes to the file the path names then (as before; no test moves a path under a waiting call)."""
+    they were made (``_StoreThread``). So a slowed store read or write waits where it joins the queue the store
+    chose for it (``_StoreThread.call``, which ``_run`` reaches with no await once the call is made), and joins
+    it after the calls made on that queue before it on the same event loop, however long each waits. What the
+    call takes before that (a save's snapshot, timestamps and lease) it takes when it is made, as the store does.
+    The harness never picks a queue: a store that picks the wrong one fails here as it does without the harness.
+    Not held to that: calls on other files, trace saves, calls made on another event loop (ordered by their waits
+    alone, as before: holding one loop's call for another's would let a loop that stalls hold up the calls of
+    every other, which the store never does), and the store calls this does not slow (leases, deletes,
+    listings), which join at once, as before, also ahead of a slowed one made earlier. Nor the file a call opens:
+    its job finds the database by the path when it runs, here after the wait, so a call whose path is moved while
+    it waits writes to the file the path names then (as before; no test moves a path under a waiting call)."""
     import asyncio
     import contextvars
     import functools
@@ -85,31 +87,24 @@ def _slow_storage(delay: float) -> None:
     slowed(SqliteTracingProvider, "_store")
     slowed(JsonlTracingProvider, "_store")
 
-    # The session store. `_run` takes its queue from `_store_thread(path)` with no await before joining it; a
-    # slowed call hands it the queue it took when it was made instead.
-    queue_for = chat_store._store_thread
-    taken: contextvars.ContextVar = contextvars.ContextVar("slow_io_taken_queue", default=None)
-
-    def store_thread(path):
-        queue = taken.get()
-        return queue if queue is not None else queue_for(path)
-
-    chat_store._store_thread = store_thread
-    # (loop, a file's queue) -> done once the latest slowed call made on that loop has joined that queue.
-    joined: dict[tuple, asyncio.Future] = {}
+    # The session store: the wait a slowed save/load drew when it was made, for the one queue its `_run` joins.
+    slow_wait: contextvars.ContextVar = contextvars.ContextVar("slow_io_wait", default=None)
 
     async def in_line(queue, wait: float) -> None:
         """Wait ``wait``, and until the call made on ``queue`` before this one (on this loop) has joined it.
         The caller joins the queue with no await after this returns: the call made after it, woken by this one's
         future on a later step of the loop, wakes only once it has."""
         loop = asyncio.get_running_loop()
-        key = (loop, queue)
-        ahead, mine = joined.get(key), loop.create_future()
-        joined[key] = mine
+        # A file's queue -> done once the latest slowed call made on it has joined it. Kept on the loop: one that
+        # closes with calls still in line (shutdown cancels them, and the last hand on their place in callbacks
+        # that never run) takes them with it.
+        line = vars(loop).setdefault("_timbal_slow_io_line", {})
+        ahead, mine = line.get(queue), loop.create_future()
+        line[queue] = mine
 
         def forget(_=None):
-            if joined.get(key) is mine:
-                del joined[key]
+            if line.get(queue) is mine:
+                del line[queue]
 
         mine.add_done_callback(forget)
         try:
@@ -132,16 +127,13 @@ def _slow_storage(delay: float) -> None:
         inner = SqliteChatSessionStore.__dict__[name]
 
         @functools.wraps(inner)
-        async def wrapped(store, *args, **kwargs):
-            wait = draw()
-            queue = queue_for(store.path)  # taken when the call is made, as `_run` takes it
-            await in_line(queue, wait)
-            token = taken.set(queue)
+        async def wrapped(*args, **kwargs):
+            token = slow_wait.set(draw())  # drawn when the call is made, in the order calls are made
             try:
-                return await inner(store, *args, **kwargs)
+                return await inner(*args, **kwargs)
             finally:
                 try:
-                    taken.reset(token)
+                    slow_wait.reset(token)
                 except ValueError:
                     pass  # closed outside its task (destroyed pending): that task's context is gone with it
 
@@ -149,6 +141,17 @@ def _slow_storage(delay: float) -> None:
 
     slowed_in_line("save")
     slowed_in_line("load")
+    join = chat_store._StoreThread.call
+
+    @functools.wraps(join)
+    async def call(queue, fn):
+        wait = slow_wait.get()
+        if wait is not None:
+            slow_wait.set(None)  # the one call its `_run` makes
+            await in_line(queue, wait)
+        return await join(queue, fn)
+
+    chat_store._StoreThread.call = call
 
 
 @pytest.fixture(scope="session")
