@@ -374,11 +374,30 @@ def _fail_future(future: asyncio.Future, error: BaseException) -> None:
         future.set_exception(error)
 
 
-_SESSION_CLOSING: contextvars.ContextVar[asyncio.Event | None] = contextvars.ContextVar(
-    "timbal_mcp_session_closing", default=None
-)
-"""The event the opener sets to close a session (``closed``), in its owner task's context (``_open_session``): the
-handshake watches it (``_handshake``)."""
+@dataclass(eq=False)
+class _Connecting:
+    """A connect as its owner task goes, in that task's context (``_CONNECTING``, set by ``_open_session``): the event
+    the opener sets to close the session, which a stdio handshake watches (``_handshake``), and how far the connect
+    got (``stage``), which says how one nobody waits for is stopped without cutting a shutdown (``_stop_handshake``,
+    ``_stop_at_deadline``).
+
+    ``stage``: ``"starting"`` while the transport starts (a stdio server's process), with nothing to shut down yet;
+    ``"up"`` once the transport is up (for stdio, from the moment its process exists: from there on the SDK's
+    shutdown may run), its handshake running or about to; ``"ended"`` once the handshake has ended (answered, refused
+    or cut): from then on the owner serves the session, or closes the transport, which a cancel could cut."""
+
+    closed: asyncio.Event
+    stage: Literal["starting", "up", "ended"] = "starting"
+
+
+def _note_up() -> None:
+    """Note that the connect in this owner task has its transport up (``_Connecting.stage``); nothing outside one."""
+    connecting = _CONNECTING.get()
+    if connecting is not None:
+        connecting.stage = "up"
+
+
+_CONNECTING: contextvars.ContextVar[_Connecting | None] = contextvars.ContextVar("timbal_mcp_connecting", default=None)
 
 
 class _HandshakeCut(Exception):
@@ -1291,31 +1310,44 @@ class MCPServer(ToolSet):
         )
 
     async def _handshake(self, session: ClientSession) -> None:
-        """A stdio server's ``initialize``, cut when the opener lets go of the connect (its caller cut: ``closed`` set,
-        ``_SESSION_CLOSING``). Not HTTP's, whose answer carries the session id the transport closes the server's
-        session with (``_connect_http``). A handshake looks at nothing else, and the opener only sets ``closed``, so
-        a connect cut in its handshake waited for the server's answer, and one cut twice left the owner and its
-        subprocess running for close() to wait on (#331). Cut here, the request alone is cancelled (in a task of its
-        own) and ``_HandshakeCut`` leaves the transport's ``async with`` the usual way: its shutdown runs uncut
-        (stdin closed, the process given 2 s, then terminated). A cancel of the owner task would not leave it uncut
-        once its teardown has begun (a failed handshake, a ``connect_timeout``): anyio's process close then waits for
-        the server to exit, which one that ignores stdin closing never does (review of the fix for #331)."""
-        closing = _SESSION_CLOSING.get()
-        if closing is None:
+        """The server's ``initialize``, its end noted on the connect (``_Connecting.stage``: the owner then closes the
+        transport, or is about to, which the deadline of a cut HTTP connect leaves uncut; ``_stop_at_deadline``).
+
+        stdio: cut when the opener lets go of the connect (its caller cut: ``closed`` set). A handshake looked at
+        nothing else, and the opener only sets ``closed``, so a connect cut in its handshake waited for the server's
+        answer, and one cut twice left the owner and its subprocess running for close() to wait on (#331). Cut here,
+        the request alone is cancelled (in a task of its own) and ``_HandshakeCut`` leaves the transport's ``async
+        with`` the usual way: its shutdown runs uncut (stdin closed, the process given 2 s, then terminated). A cancel
+        of the owner task would not leave it uncut once its teardown has begun (a failed handshake, a
+        ``connect_timeout``): anyio's process close then waits for the server to exit, which one that ignores stdin
+        closing never does (review of the fix for #331).
+
+        HTTP: not cut. The answer carries the session id, which the transport needs to close the server's session on
+        its way out (``DELETE``); cut before it came, that session stayed open on the server (review on #345). A cut
+        HTTP connect waits for the answer for what is left of ``connect_timeout`` (``_open_session``), and without one
+        for as long as it takes, as before."""
+        connecting = _CONNECTING.get()
+        if connecting is None:
             await session.initialize()
             return
-        initializing = asyncio.ensure_future(session.initialize())
-        closed = asyncio.ensure_future(closing.wait())
         try:
-            await asyncio.wait({initializing, closed}, return_when=asyncio.FIRST_COMPLETED)
+            if self.transport != "stdio":
+                await session.initialize()
+                return
+            initializing = asyncio.ensure_future(session.initialize())
+            closed = asyncio.ensure_future(connecting.closed.wait())
+            try:
+                await asyncio.wait({initializing, closed}, return_when=asyncio.FIRST_COMPLETED)
+            finally:
+                closed.cancel()
+                if not initializing.done():
+                    initializing.cancel()
+                    await asyncio.wait({initializing})
+            if initializing.cancelled():
+                raise _HandshakeCut
+            initializing.result()  # the handshake's own error, if any
         finally:
-            closed.cancel()
-            if not initializing.done():
-                initializing.cancel()
-                await asyncio.wait({initializing})
-        if initializing.cancelled():
-            raise _HandshakeCut
-        initializing.result()  # the handshake's own error, if any
+            connecting.stage = "ended"
 
     @asynccontextmanager
     async def _connect_stdio(self):
@@ -1326,6 +1358,9 @@ class MCPServer(ToolSet):
             env=self.env if self.env else None,
         )
         async with stdio_client(server_params) as (read, write):
+            # Before any await: in the SDK's stdio_client nothing awaits between the process start and here, so a
+            # connect still noted "starting" is in that start, with no shutdown of the process to cut.
+            _note_up()
             async with self._client_session(read, write) as session:
                 await self._handshake(session)
                 logger.info("Connected to MCP server via stdio", command=self.command)
@@ -1358,12 +1393,9 @@ class MCPServer(ToolSet):
             follow_redirects=True,
         ) as http_client:
             async with streamable_http_client(self.url, http_client=http_client) as (read, write, get_session_id):
+                _note_up()
                 async with self._client_session(read, write) as session:
-                    # Not cut (_handshake): the answer carries the session id, which the transport needs to close the
-                    # server's session on its way out (DELETE). Cut before it came, that session stayed open on the
-                    # server (review on #345). A cut HTTP connect waits for the answer for what is left of
-                    # connect_timeout (_open_session), and without one for as long as it takes, as before.
-                    await session.initialize()
+                    await self._handshake(session)  # not cut: its answer carries the session id
                     self._get_session_id = get_session_id
                     logger.info("Connected to MCP server via http", url=self.url)
                     if self._stateless_http() and (self.elicitation or self.sampling_model):
@@ -1523,10 +1555,12 @@ class MCPServer(ToolSet):
         closed = asyncio.Event()
         # A fresh context: the owner task (and the SDK receive loop inside it) must not
         # pin the opener's RunContext for the life of the connection. Callbacks find
-        # the current run through ``_inflight``, not contextvars. It carries ``closed``
-        # alone, which the handshake watches (``_handshake``).
+        # the current run through ``_inflight``, not contextvars. It carries the connect
+        # alone (``_Connecting``: ``closed``, which a stdio handshake watches, and how far
+        # the connect got).
+        connecting = _Connecting(closed)
         context = contextvars.Context()
-        context.run(_SESSION_CLOSING.set, closed)
+        context.run(_CONNECTING.set, connecting)
         task = loop.create_task(
             self._run_session(ready, closed),
             name=f"mcp-session:{self.name or self.transport}",
@@ -1538,9 +1572,9 @@ class MCPServer(ToolSet):
             if self.connect_timeout is not None:
                 done, _ = await asyncio.wait({ready}, timeout=self.connect_timeout)
                 if not done:
-                    # The owner is still inside the transport / initialize(); only stopping its handshake can unwind
-                    # that (_stop_handshake). _run_session() then cancels ready.
-                    self._stop_handshake(task, closed)
+                    # The owner is still starting the transport, in its handshake, or closing a transport whose
+                    # handshake failed; only stopping it ends that (_stop_handshake).
+                    self._stop_handshake(task, connecting)
                     await asyncio.wait({task})
                     raise ConnectionError(
                         f"MCP server '{self._label}' failed to connect: timed out after {self.connect_timeout}s"
@@ -1554,10 +1588,11 @@ class MCPServer(ToolSet):
                 # #345).
                 ready.add_done_callback(self._read_after_caller_left)
             if deadline is not None and self.transport != "stdio" and not task.done():
-                # HTTP's handshake is not cut (_connect_http): the caller let go of it, but the owner waits for the
-                # answer no longer than connect_timeout would have, then stops as on the timeout. Armed on the loop,
-                # so a second cut of the wait below cannot skip it (review on #345).
-                loop.call_at(deadline, self._stop_handshake, task, closed)
+                # HTTP's handshake is not cut (_handshake): the caller let go of it, but the owner waits for the
+                # answer no longer than connect_timeout would have (_stop_at_deadline). Armed on the loop, so a second
+                # cut of the wait below cannot skip it, and disarmed when the owner ends (review on #345).
+                stop = loop.call_at(deadline, self._stop_at_deadline, task, connecting)
+                task.add_done_callback(lambda _task: stop.cancel())
             try:
                 await asyncio.wait({task})
             finally:  # also when this wait is cut too (a connect cancelled twice)
@@ -1574,13 +1609,27 @@ class MCPServer(ToolSet):
         task.add_done_callback(self._on_session_task_done)
         return session
 
-    def _stop_handshake(self, task: asyncio.Task, closed: asyncio.Event) -> None:
-        """Stop a handshake no caller waits for any longer. stdio: ``closed`` cuts it (``_handshake``), and the SDK's
-        shutdown runs uncut. Cancelling the owner there landed in that shutdown when it had begun (a refused
-        handshake), and anyio's process close then waited for a server that ignores stdin closing (review on #345).
-        HTTP, whose handshake is not cut: the owner is cancelled, as before."""
-        closed.set()
-        if self.transport != "stdio":
+    def _stop_handshake(self, task: asyncio.Task, connecting: _Connecting) -> None:
+        """Stop a connect at its ``connect_timeout``. stdio: while its process starts (``_Connecting.stage``), the owner
+        is cancelled, as before: there is no shutdown to cut yet. From then on ``closed`` alone, which cuts the
+        handshake (``_handshake``) and leaves the SDK's shutdown to run uncut. Cancelling the owner there landed in
+        that shutdown when it had begun (a refused handshake, or a transport that failed before its handshake), and
+        anyio's process close then waited for a server that ignores stdin closing (review on #345). HTTP: the owner is
+        cancelled, as before, also when it is closing a transport whose handshake failed: that teardown, the server's
+        session included (``DELETE``, which has no read timeout), has no bound of its own. The cancel then cuts that
+        ``DELETE`` and leaves the server's session open, as on ``main``, where a cut connect's deadline
+        (``_stop_at_deadline``) leaves it uncut."""
+        connecting.closed.set()
+        if self.transport != "stdio" or connecting.stage == "starting":
+            task.cancel()
+
+    def _stop_at_deadline(self, task: asyncio.Task, connecting: _Connecting) -> None:
+        """The ``connect_timeout`` deadline of an HTTP connect whose caller was cut (``closed`` set): while the
+        transport starts or its handshake runs, the owner is cancelled, as the timeout does. Once the handshake has
+        ended, the owner is closing the transport, the server's session included (``DELETE``), which a cancel would
+        cut (Bugbot on #345): that teardown runs as long as it takes, as on ``main``, where a cut connect had no
+        deadline at all."""
+        if connecting.stage != "ended":
             task.cancel()
 
     def _read_after_caller_left(self, ready: asyncio.Future) -> None:
