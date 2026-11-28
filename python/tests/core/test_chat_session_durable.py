@@ -348,10 +348,9 @@ class TestRootRunId:
 
     @pytest.mark.parametrize("steps", range(16))
     async def test_the_session_id_is_one_run_at_most(self, db, steps):
-        """Swept over where an interrupt lands in the first turn. A turn cut before it started hands its message
-        back, and the turn that answers it is another run: never a second run under the session's id (the
-        session's records of the cut attempt would name the run that answers). The run that did start the thread
-        is its root."""
+        """Swept over where an interrupt lands in the first turn. A turn cut before it started is not run again,
+        and any turn after it is another run: never a second run under the session's id (the session's records of
+        the cut attempt would name the run that answers). The run that did start the thread is its root."""
         provider, _ = db
         session = ChatSession(make_agent(provider, Gate(released=True)))
         session.send("hi")
@@ -3388,10 +3387,17 @@ class TestAStopThatReachesATurnAtItsEdges:
 
     async def test_before_the_turns_task_has_run_at_all(self, db):
         """The stop lands between the turn's task being created and its first step: none of its code runs, its
-        own cleanup included. The message it had taken goes back in the queue, as for any turn that never
-        started; it used to be gone."""
+        own cleanup included. The message it had taken is not lost (it used to be gone), and not run again
+        either (it went back in the queue, and was answered after the stop): the next turn is told the user
+        stopped it, as after a restart."""
         provider, store = db
-        session = ChatSession(make_agent(provider, Gate(released=True)), session_store=store)
+        seen = []
+
+        def model(messages):
+            seen.append([m.collect_text() for m in messages if m.role == "user"])
+            return handler(messages)
+
+        session = ChatSession(gated_agent(provider, Charge(released=True), model_handler=model), session_store=store)
         real_pump, taken = session._pump, []
 
         def pump(*args, **kwargs):
@@ -3403,12 +3409,102 @@ class TestAStopThatReachesATurnAtItsEdges:
             return turn
 
         session._pump = pump
-        session.send("hello")
-        finished = await records(session, "turn_finished", 1)
-        assert taken == [True]
-        assert finished[0]["status"]["code"] == "success"
-        assert root_outputs(session)[-1].output.collect_text() == "echo: hello"
+        hello = session.send("hello")
+        await asyncio.wait_for(hello.settled(), 30)
+        await until(lambda: not session.busy)
+        assert taken == [True] and hello.state == "delivered"
+        assert session.turns == 0 and not session.pending_messages() and seen == []
+        await one_turn(session, "next")
+        assert root_outputs(session)[-1].output.collect_text() == "echo: next"
+        (asked,) = seen
+        assert asked[-1] == "next" and _stopped(asked[:-1], "hello")
         await session.close()
+
+    @pytest.mark.parametrize("how", ["interrupt()", "an interrupt message"])
+    async def test_while_its_start_is_being_stored(self, db, how):
+        """The stop lands while the session stores that the turn took its message: busy all along (a slow or
+        hung store makes that long), and the turn has not started. Its message went back in the queue and ran
+        once the store answered, after the interrupting message when there was one, read as the user's latest
+        words: the charge it asked for was asked for again. A stopped turn is not run again (as after a
+        restart): the next turn is told the user stopped it."""
+        provider, store = db
+        charge, seen = Charge(released=True), []
+
+        def model(messages):
+            seen.append([m.collect_text() for m in messages if m.role == "user"])
+            return handler(messages)
+
+        session = ChatSession(gated_agent(provider, charge, model_handler=model), session_store=store)
+        real_save, held, entered = store.save, asyncio.Event(), asyncio.Event()
+
+        async def save(snapshot, **kwargs):
+            if snapshot.in_flight is not None and not entered.is_set():
+                entered.set()
+                await held.wait()  # the turn waits for this write before it starts
+            return await real_save(snapshot, **kwargs)
+
+        store.save = save
+        pay = session.send("pay")
+        await asyncio.wait_for(entered.wait(), 30)
+        assert session.busy and session.turns == 0
+        if how == "interrupt()":
+            assert session.interrupt() is True
+        else:
+            session.send("never mind", mode="interrupt")
+        held.set()
+        await asyncio.wait_for(pay.settled(), 30)
+        assert pay.state == "delivered"
+        if how == "interrupt()":
+            await until(lambda: not session.busy)
+            assert session.turns == 0 and seen == []
+            await one_turn(session, "next")
+        else:
+            await records(session, "turn_finished", 1)
+        await until(lambda: not session.busy and not session.pending_messages())
+        assert session.turns == 1 and not session.parked
+        assert not any(isinstance(event, ApprovalEvent) for event in session.log.peek()[0])
+        assert charge.gate.calls == 0
+        (asked,) = seen
+        assert _stopped(asked[:-1], "pay") and asked[-1] != "pay"
+        await session.flush()
+        stored = await store.load(session.id)
+        assert stored.in_flight is None and stored.pending == []
+        await session.close()
+
+    async def test_a_wake_stopped_while_its_start_is_being_stored(self, db):
+        """The application's turn, stopped before it started: not put back to run again either."""
+        provider, store = db
+        seen = []
+
+        def model(messages):
+            seen.append([m.collect_text() for m in messages if m.role == "user"])
+            return handler(messages)
+
+        session = ChatSession(gated_agent(provider, Charge(released=True), model_handler=model), session_store=store)
+        real_save, held, entered = store.save, asyncio.Event(), asyncio.Event()
+
+        async def save(snapshot, **kwargs):
+            if snapshot.in_flight is not None and not entered.is_set():
+                entered.set()
+                await held.wait()
+            return await real_save(snapshot, **kwargs)
+
+        store.save = save
+        session.wake("tidy up the drafts")
+        await asyncio.wait_for(entered.wait(), 30)
+        assert session.interrupt() is True
+        held.set()
+        await until(lambda: not session.busy)
+        assert session.turns == 0 and session._wakes == [] and seen == []
+        await one_turn(session, "next")
+        (asked,) = seen
+        assert _stopped(asked[:-1], "tidy up the drafts") and asked[-1] == "next"
+        await session.close()
+
+
+def _stopped(notices: list[str], text: str) -> bool:
+    """Whether a runtime notice before a turn's prompt tells it the user stopped a turn answering ``text``."""
+    return any(f'"{text}"' in notice and "The user stopped" in notice for notice in notices)
 
 
 class TestAStopStoredWithATurnThatNeverRan:

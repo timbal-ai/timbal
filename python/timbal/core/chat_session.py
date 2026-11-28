@@ -91,6 +91,7 @@ _RESTORE_RETRY_MAX_S = 30.0
 # turn is cancelled, not cut off), and the store's clock is not this process's.
 _LEASE_MARGIN = 0.1
 _RECOVERY_HEADER = "Your previous turn was cut off by a server restart (the user did not write this)."
+_STOPPED_HEADER = "A turn of yours was stopped before it started (the user did not write this)."
 _RECOVERY_ADVICE = (
     "Continue where you left off. Do not repeat completed actions. Before redoing one that is not confirmed, "
     "check whether it already happened, or ask the user."
@@ -628,17 +629,26 @@ def _recovery_notice(
     return "\n".join(lines)
 
 
-def _stopped_notice(asked: list[str]) -> str:
-    """For a dead turn its user had stopped (see :meth:`ChatSession._recover`): what it was answering, kept in
-    the conversation, and not to be acted on."""
+def _stopped_notice(asked: list[str], *, live: bool = False) -> str:
+    """For a dead turn its user had stopped (see :meth:`ChatSession._recover`), or with ``live`` one they stopped
+    before it started (:meth:`ChatSession._drop_stopped_turn`): what it was answering, kept in the conversation,
+    and not to be acted on."""
     return "\n".join(
         [
-            _RECOVERY_HEADER,
+            _STOPPED_HEADER if live else _RECOVERY_HEADER,
             "It was answering: " + "; ".join(json.dumps(_brief(text, 500)) for text in asked) + ".",
-            "The user stopped that turn before the restart. Do not act on it: answer what they send next, and "
-            "ask before doing any of it.",
+            f"The user stopped that turn {'before it started' if live else 'before the restart'}. Do not act on "
+            "it: answer what they send next, and ask before doing any of it.",
         ]
     )
+
+
+def _stopped_before_it_started(turn: asyncio.Task | None, in_flight: dict[str, Any] | None) -> bool:
+    """A turn its user stopped (:meth:`ChatSession.interrupt` marks ``in_flight.stopped``) that ended with no
+    output: with no first event either (the caller checks that), nothing of it ran."""
+    if turn is None or in_flight is None or not in_flight.get("stopped") or not turn.done():
+        return False
+    return turn.cancelled() or turn.exception() is not None or turn.result() is None
 
 
 def _interrupts_waiting(pending: list[dict[str, Any]] | None, taken: list[dict[str, Any]]) -> bool:
@@ -2228,6 +2238,8 @@ class ChatSession:
         """Run one turn the scheduler is already busy with (``turn_started``), and settle it."""
         scheduler = self._scheduler
         turn: asyncio.Task | None = None
+        in_flight: dict[str, Any] | None = None
+        turns = self.turns  # one more once the turn has started (_pump, at its first event)
         stopping = False
         try:
             kwargs, trigger, options = self._turn_inputs(followup, resume, wake)
@@ -2326,11 +2338,16 @@ class ChatSession:
             # With how its run ended: a session left on a question is not lent to a call (only the chat
             # can answer it), and the call's turns wait for the answer.
             scheduler.turn_finished(_left_parked(turn))
+            # Its user stopped it before it started (a close cuts it too: then a restore decides, as for any turn
+            # it cuts). What it took is not handed back to run after the stop.
+            stopped = not stopping and self.turns == turns and _stopped_before_it_started(turn, in_flight)
+            if stopped:
+                self._drop_stopped_turn(followup, wake, in_flight["run_id"])
             if followup is not None:
                 # Handed back unless a run started with it (then this does nothing). Here as well as in the
                 # turn's own task: one cancelled before its first step never runs any of its code.
                 followup.release()
-        self._settle_turn(turn, context, resume, wake)
+        self._settle_turn(turn, context, resume, wake, stopped=stopped)
         if in_flight.get("stopped") and self.parked and self._last_context is not None:
             # The stop was taken while this turn ran, and the session is parked all the same: the run had
             # just ended on a question when the cut reached it, or it was a resume cut before it used its
@@ -2343,10 +2360,19 @@ class ChatSession:
             raise asyncio.CancelledError
 
     def _settle_turn(
-        self, turn: asyncio.Task, context: RunContext, resume: dict[str, Any] | None, wake: _Wake | None
+        self,
+        turn: asyncio.Task,
+        context: RunContext,
+        resume: dict[str, Any] | None,
+        wake: _Wake | None,
+        *,
+        stopped: bool = False,
     ) -> None:
         """Record how a turn ended: its status and whether it left the session parked, or, for one that
-        never started or failed before it did, its work handed back. One step, with nothing awaited."""
+        never started or failed before it did, its work handed back. One step, with nothing awaited.
+
+        ``stopped``: its user stopped it before it started (:meth:`_drop_stopped_turn`): nothing of it is handed
+        back, its answers to a parked turn included (the stop abandons that question, see :meth:`_run_turn`)."""
         scheduler = self._scheduler
         output = None
         if not turn.cancelled():
@@ -2363,7 +2389,7 @@ class ChatSession:
                     reason="not_stored",
                     attempt=self._store_failures,
                 )
-                if resume is not None and self._resume is None and not self.closed:
+                if resume is not None and self._resume is None and not self.closed and not stopped:
                     self._resume = resume
             elif error is not None:
                 logger.error("chat_session_turn_failed", session_id=self.id, run_id=context.id, error=str(error))
@@ -2375,7 +2401,7 @@ class ChatSession:
             self._turn_failures = 0
         if output is None:
             # Never started (cut before its first event): the head stays on the last run that did.
-            if wake is not None and not self.closed:
+            if wake is not None and not self.closed and not stopped:
                 self._wakes.insert(0, wake)
             if not self.closed:
                 self._in_flight = None
@@ -2398,6 +2424,27 @@ class ChatSession:
             **({"tool_search": output.metadata["tool_search"]} if output.metadata.get("tool_search") else {}),
             **({"error": {k: output.error.get(k) for k in ("type", "message")}} if output.error else {}),
         )
+
+    def _drop_stopped_turn(self, followup: Followup | None, wake: _Wake | None, run_id: str) -> None:
+        """A turn its user stopped before it started (an interrupt while its start was being stored, or before
+        its task ran): what it took is not run again, as after a restart (:meth:`_drop_stopped`). Handed back,
+        its messages ran after the stop, behind the message that interrupted when there was one and read as the
+        user's latest words (a charge asked for again), and its wake redid what its user stopped. Its events are
+        settled as delivered to it and named, with its wake, to the next turn in a silent notice. Finished
+        background tasks go back: their results are not what the user stopped, and are still to be told."""
+        asked = []
+        if followup is not None and not followup.is_started:
+            followup.is_started = True  # nothing more of it goes back (release() does nothing now)
+            if followup.completions:
+                followup.store.requeue(followup.completions, [])
+            for event in followup.events:
+                event._settle("delivered", run_id)
+                asked.append(event.text)
+        if wake is not None:
+            asked.append(wake.text)
+        asked = [text for text in asked if text]
+        if asked and not self.closed:
+            self._store.post_event(_stopped_notice(asked, live=True), announce="silent")
 
     async def _pump(
         self,
@@ -2456,7 +2503,8 @@ class ChatSession:
             if output is None:
                 raise
         finally:
-            if not started and followup is not None:
+            if not started and followup is not None and not in_flight.get("stopped"):
+                # (One its user stopped: _run_turn decides, since a close may have cut it as well.)
                 followup.release()
         return output
 
