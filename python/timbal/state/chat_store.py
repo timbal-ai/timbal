@@ -87,6 +87,12 @@ def _holder_alive(owner: str | None) -> bool:
     return _pid_alive(int(pid))
 
 
+def _lease_live(owner: str | None, until: float | None, now: float) -> bool:
+    """Whether a lease keeps the session from anyone else now: held, not run out, and not by a process of this host
+    that no longer exists (as :meth:`ChatSessionStore.acquire_lease` decides)."""
+    return owner is not None and until is not None and until > now and _holder_alive(owner)
+
+
 def _pid_alive(pid: int) -> bool:
     """Whether a process of this host exists. Errs on "alive": a wrong "dead" lets two processes serve a session.
 
@@ -404,12 +410,20 @@ class ChatSessionStore(ABC):
         request directly asks whether it was queued before. A store without it answers None."""
         return None
 
-    async def sessions_with_items(self, agent: str) -> list[str]:  # noqa: ARG002
-        """The open sessions of ``agent`` with items waiting in their inbox (no lease needed). Every running worker
-        of the agent asks, so that what a worker queued and then left (it shut down before the item was applied,
-        and its watch with it) is found by another. The base class lists none: a store written before it is not
-        swept, as before (the posting worker's watch and a server's start remain)."""
+    async def unheld_sessions_with_items(self, agent: str) -> list[str]:  # noqa: ARG002
+        """The open sessions of ``agent`` with items waiting in their inbox that no live owner holds (no lease
+        needed). Every running worker of the agent asks, so that what a worker queued and then left (it shut down
+        before the item was applied, and its watch with it) is found by another; a session a live owner holds is
+        its owner's to drain. The base class lists none: a store written before it is not swept, as before (the
+        posting worker's watch and a server's start remain)."""
         return []
+
+    async def lease_held(self, session_id: str) -> bool:  # noqa: ARG002
+        """Whether a live owner holds the session's lease now, whoever it is: another process, or another server of
+        this one (servers in one process share its owner, so taking the lease as "the same owner" would make a
+        second copy). Only reads: the server's recovery looks before it tries to take a lease, which is a write.
+        The base class answers False: the write decides, as before."""
+        return False
 
     async def inbox_waiting(self, session_id: str) -> int:
         """How many items wait in the session's inbox (no lease needed: a worker that queued for a session another
@@ -586,12 +600,17 @@ class InMemoryChatSessionStore(ChatSessionStore):
     async def inbox_waiting(self, session_id: str) -> int:
         return len(self._waiting(session_id))
 
-    async def sessions_with_items(self, agent: str) -> list[str]:
+    async def unheld_sessions_with_items(self, agent: str) -> list[str]:
+        now = time.time()
         return [
             sid
-            for sid, (snap, _, _) in self._rows.items()
-            if not snap.closed and snap.agent == agent and self._waiting(sid)
+            for sid, (snap, holder, until) in self._rows.items()
+            if not snap.closed and snap.agent == agent and self._waiting(sid) and not _lease_live(holder, until, now)
         ]
+
+    async def lease_held(self, session_id: str) -> bool:
+        row = self._rows.get(session_id)
+        return row is not None and _lease_live(row[1], row[2], time.time())
 
     def _pull(self, session_id: str, owner: str) -> list[dict[str, Any]]:
         self._holder(session_id, owner, running=True)
@@ -779,7 +798,7 @@ _WAITING_SESSIONS_SQL = "SELECT DISTINCT session_id FROM chat_inbox WHERE acked_
 # One agent's sessions with items waiting (the inbox sweep): from the index of waiting items, as above, and the
 # sessions found by their key, never by reading every row of the table.
 _AGENT_WITH_INBOX_SQL = (
-    "SELECT session_id FROM chat_sessions WHERE agent = ? "
+    "SELECT session_id, lease_owner, lease_until FROM chat_sessions WHERE agent = ? "
     "AND session_id IN (SELECT session_id FROM chat_inbox WHERE acked_at IS NULL)"
 )
 # SQLite's smallest limit on the parameters of one statement is 999.
@@ -1110,11 +1129,23 @@ class SqliteChatSessionStore(ChatSessionStore):
 
         return await self._run(query)
 
-    async def sessions_with_items(self, agent: str) -> list[str]:
+    async def unheld_sessions_with_items(self, agent: str) -> list[str]:
         def query(conn):
-            return [row[0] for row in _settled(conn).execute(_AGENT_WITH_INBOX_SQL, (agent,)).fetchall()]
+            return _settled(conn).execute(_AGENT_WITH_INBOX_SQL, (agent,)).fetchall()
 
-        return await self._run(query)
+        now = time.time()
+        return [sid for sid, owner, until in await self._run(query) if not _lease_live(owner, until, now)]
+
+    async def lease_held(self, session_id: str) -> bool:
+        def query(conn):
+            return (
+                _settled(conn)
+                .execute("SELECT lease_owner, lease_until FROM chat_sessions WHERE session_id = ?", (session_id,))
+                .fetchone()
+            )
+
+        row = await self._run(query)
+        return row is not None and _lease_live(row[0], row[1], time.time())
 
     def _sessions_with_items(self, session_ids: list[str]) -> set[str]:
         """For the watch's thread: which of ``session_ids`` have items waiting."""

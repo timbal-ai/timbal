@@ -8,6 +8,7 @@ from typing import Any
 
 import pytest
 from timbal import Agent, Tool
+from timbal.core import chat_session
 from timbal.core.chat_session import ChatSession
 from timbal.core.test_model import TestModel
 from timbal.state import RunContext, set_call_id, set_parent_call_id, set_run_context
@@ -210,6 +211,8 @@ async def crash(session):
     session._agent.tracing_provider.crashed = True
     await session.flush()
     session._lost = True  # stores nothing more
+    if session._served_key is not None:  # what this process serves dies with it
+        chat_session._forget_served(session._served_key, session)
     tasks = [task for task in (session._worker, session._turn, session._lease_task) if task is not None]
     for task in tasks:
         task.cancel()
@@ -2905,6 +2908,8 @@ class TestCreatedWithItsLease:
 async def kill(session):
     """The process dies where it stands: no last flush (unlike :func:`crash`), its tasks just stop."""
     session._lost = True  # stores nothing more
+    if session._served_key is not None:  # what this process serves dies with it
+        chat_session._forget_served(session._served_key, session)
     tasks = [t for t in (session._worker, session._turn, session._lease_task, session._saver) if t is not None]
     for task in tasks:
         task.cancel()
@@ -4457,3 +4462,51 @@ class TestStoredAnswers:
             back = _load_resume(stored, written_by)
             assert back["ask-1"] == {"$answer": "yes"}
             assert isinstance(back["ask-2"], Cancel) and back["ask-2"].reason == "stop"
+
+
+class TestOneCopyPerProcess:
+    """Servers in one process share its lease owner, so every restore asks the process's own copies first
+    (``chat_session._SERVED``). What counts there, and from when."""
+
+    def test_a_copy_left_on_a_loop_that_has_closed_does_not_block_a_restore(self, db):
+        """A script ran a durable session under one ``asyncio.run`` and did not close it, then restores it under
+        another in the same process: nothing of the first copy can run any more (its loop is gone), so it is not
+        one this process serves. It restored on ``main``, and must still."""
+        provider, store = db
+
+        async def first():
+            session = ChatSession(make_agent(provider, Gate(released=True)), session_store=store)
+            session.persist()
+            await session.flush()
+            return session
+
+        left = asyncio.run(first())  # never closed, still referenced
+
+        async def second():
+            restored = await ChatSession.from_store(make_agent(provider, Gate(released=True)), store, left.id)
+            await restored.close(keep=True)
+            return restored
+
+        assert asyncio.run(second()).id == left.id
+
+    async def test_a_session_joins_before_its_first_row_is_written(self, db, monkeypatch):
+        """Joined after its first save, a session left a window in which its row was there (with this process's
+        lease) and another server here could restore it as "the same owner": a second copy, the only one
+        registered. It joins before the row is written, where its file is there to key it by."""
+        provider, store = db
+        await store.list_ids()  # the file exists, as in a server, which lists its sessions at startup
+        joined, real_save = [], store.save
+
+        async def save(snapshot, **kwargs):
+            if kwargs.get("expect_version") is None:
+                key = chat_session._served_key(store, snapshot.session_id)
+                with chat_session._SERVED_LOCK:
+                    joined.append(chat_session._serving(chat_session._SERVED.get(key)))
+            return await real_save(snapshot, **kwargs)
+
+        monkeypatch.setattr(store, "save", save)
+        session = ChatSession(make_agent(provider, Gate(released=True)), session_store=store)
+        session.persist()
+        await session.flush()
+        assert joined == [True]
+        await session.close()

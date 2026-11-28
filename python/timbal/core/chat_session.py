@@ -10,12 +10,14 @@ import json
 import math
 import os
 import re
+import threading
 import time
 import weakref
 from collections import OrderedDict, deque
 from collections.abc import AsyncIterator, Callable, Collection
 from contextlib import aclosing
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
 import structlog
@@ -108,6 +110,89 @@ _INBOX_APPLIED, _INBOX_CLOSED, _INBOX_LATER = object(), object(), object()
 _HANDOVER_CHECK_S = 0.25
 # Ids a message from another agent also stands for (copies coalesced by their text): at most this many are kept.
 _AGENT_MESSAGE_ALIASES_KEPT = 16
+
+
+# The durable sessions this process serves, by their store and id (_served_key): servers in one process share its
+# lease owner (process_owner()), so the store's lease, which a restore takes as "the same owner", cannot keep a
+# second copy from being restored here while another server serves the session (its startup, its sweep, a request
+# to it). Every restore (from_store) asks here first, under a lock (servers may run on loops in several threads);
+# one being restored holds _RESTORING. A copy counts until it is done closing, lost or not: one still closing may
+# still run its turn and hold the session's task store, as _session() and _watch_inbox wait for within one server.
+# A session joins once its row exists (its first save, or its restore), when another server could restore it.
+_SERVED: dict[tuple[Any, str], Any] = {}
+_SERVED_LOCK = threading.Lock()
+_RESTORING = object()
+
+
+def _new_served_lock() -> None:
+    global _SERVED_LOCK
+    _SERVED.clear()  # (a forked child serves none of its parent's sessions)
+    _SERVED_LOCK = threading.Lock()
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_new_served_lock)
+
+
+def _served_key(store: ChatSessionStore, session_id: str) -> tuple[Any, str]:
+    """A file store by its file, its device and inode (each server opens its own store object on it, maybe by
+    another spelling: a case-insensitive file system, a link), any other by the object itself. Asked once the
+    session's row exists, so the file does."""
+    path = getattr(store, "path", None)
+    if path is not None:
+        try:
+            found = os.stat(path)
+            return ("file", found.st_dev, found.st_ino), session_id
+        except (OSError, TypeError, ValueError):
+            with contextlib.suppress(OSError, RuntimeError, TypeError, ValueError):
+                return ("path", str(Path(path).resolve())), session_id
+    return ("store", id(store)), session_id
+
+
+def _serving(entry: Any) -> bool:
+    if entry is _RESTORING:
+        return True
+    session = entry() if isinstance(entry, weakref.ref) else None
+    if session is None or session._close_done.is_set():
+        return False
+    # One left on a loop that has closed (a script's earlier asyncio.run, never closed) can run nothing any more.
+    loop = session._loop
+    return loop is None or not loop.is_closed()
+
+
+def _claim_restore(key: tuple[Any, str]) -> None:
+    """Hold ``key`` for a restore, or raise :class:`SessionLeased` while another copy here serves it (or is being
+    restored): what the lease says of another process."""
+    with _SERVED_LOCK:
+        if _serving(_SERVED.get(key)):
+            raise SessionLeased(f"session {key[1]} is served by another server of this process")
+        _SERVED[key] = _RESTORING
+
+
+def _note_served(key: tuple[Any, str], session: "ChatSession", *, claimed: bool = False) -> None:
+    """``session`` serves ``key`` from now on: restored (``claimed``), or created here (unless another copy does)."""
+    with _SERVED_LOCK:
+        if claimed or not _serving(_SERVED.get(key)):
+            _SERVED[key] = weakref.ref(session)
+            session._served_key = key
+
+
+def _release_claim(key: tuple[Any, str]) -> None:
+    """A restore that held ``key`` failed: let go of its hold (claims are exclusive, so a hold there is its own)."""
+    with _SERVED_LOCK:
+        if _SERVED.get(key) is _RESTORING:
+            del _SERVED[key]
+
+
+def _forget_served(key: tuple[Any, str], session: "ChatSession") -> None:
+    """``session`` no longer serves ``key`` (it is done closing). Only its own entry: a restore elsewhere may have
+    claimed the key the moment the close was done."""
+    with _SERVED_LOCK:
+        entry = _SERVED.get(key)
+        if isinstance(entry, weakref.ref) and entry() is session:
+            del _SERVED[key]
+
+
 # A restored log continues this far past the saved cursor: further than any client of the old process read.
 _LOG_RESTART_GAP = 1_000_000_000
 _PERSISTED_KINDS = frozenset(
@@ -922,6 +1007,7 @@ class ChatSession:
         self._save_cut = False
         # Durable sessions (session_store=): a snapshot written ahead of every change.
         self._session_store = session_store
+        self._served_key: tuple[Any, str] | None = None  # in _SERVED once its row exists
         self._version: int | None = None
         self._dirty = False
         self._saver: asyncio.Task | None = None
@@ -1725,6 +1811,8 @@ class ChatSession:
                     self._store_did_not_answer(store_timeout)
         finally:
             self._close_done.set()
+            if self._served_key is not None:
+                _forget_served(self._served_key, self)
 
     def _store_did_not_answer(self, waited: float) -> None:
         """The close stopped waiting for the store: nothing more is written from here."""
@@ -1764,6 +1852,10 @@ class ChatSession:
         Raises LookupError (no such session), ValueError (another agent's) or
         :class:`~timbal.state.chat_store.SessionLeased` (another live process serves it).
         """
+        # Another server of this process first: it shares the lease owner, so the lease would let this one in.
+        # Before the lease is touched: a restore refused here must not let go of the lease that server holds.
+        served = _served_key(session_store, session_id)
+        _claim_restore(served)
         # The lease first, then the row: read before it, a previous owner could still write (and let go)
         # in between, and this process would serve an older state than the store holds.
         session: ChatSession | None = None
@@ -1854,20 +1946,26 @@ class ChatSession:
         except BaseException:
             # Nothing was written: the stored state stays as it was, for the next attempt (or another process).
             # Cancelled included (a server shutting down): the lease is let go, also one still being taken.
-            if session is not None:
-                # What was taken out of the task store and not queued again yet: back where it was.
-                session._store.requeue([], list(session._kept_events.values()))
-                session._kept_events = {}
-                session._lost = True  # stores nothing while it lets go of the task store
-                with contextlib.suppress(BaseException):
-                    await session.close(keep=True)
-            with contextlib.suppress(Exception):
-                # For as long as the lease lasts, no longer: once it has run out there is nothing to let go
-                # of, and a store that does not answer would hold the caller (a cancelled restore, a server
-                # shutting down) for good.
-                left = leased_at + session_store.lease_ttl_s - time.monotonic()
-                await _answered_within(session_store.release_lease(session_id, process_owner()), left)
+            try:
+                if session is not None:
+                    # What was taken out of the task store and not queued again yet: back where it was.
+                    session._store.requeue([], list(session._kept_events.values()))
+                    session._kept_events = {}
+                    session._lost = True  # stores nothing while it lets go of the task store
+                    with contextlib.suppress(BaseException):
+                        await session.close(keep=True)
+                with contextlib.suppress(Exception):
+                    # For as long as the lease lasts, no longer: once it has run out there is nothing to let go
+                    # of, and a store that does not answer would hold the caller (a cancelled restore, a server
+                    # shutting down) for good.
+                    left = leased_at + session_store.lease_ttl_s - time.monotonic()
+                    await _answered_within(session_store.release_lease(session_id, process_owner()), left)
+            finally:
+                # Whatever cut that short (cancelled again while it let go of the lease): kept, the claim made
+                # every later restore of the session in this process a SessionLeased.
+                _release_claim(served)
             raise
+        _note_served(served, session, claimed=True)
         if session.parked:
             # Restored on a question: the session is not lent to a call while it waits (see SessionScheduler).
             session._scheduler.note_parked(session._last_context.id)
@@ -2774,6 +2872,12 @@ class ChatSession:
             self._dirty = False
             covers = self._changes
             created = self._version is None
+            if created and self._served_key is None:
+                # Joined before its row exists, where its file is there to key it by: joined after, it left a
+                # moment in which another server here could restore the row as "the same owner" (a second copy).
+                key = _served_key(store, self.id)
+                if key[0][0] != "path":
+                    _note_served(key, self)
             # The inbox items whose effect this snapshot holds, read in the same step: acked by the same write.
             acks = list(self._inbox_unacked) if self._inbox_unacked else None
             snapshot = self._snapshot()
@@ -2811,6 +2915,8 @@ class ChatSession:
                 # Inserted with this process's lease, in the same write (ChatSessionStore.save): the row never
                 # exists without an owner, and there is no second write that could fail and leave it so.
                 self._leased, self._lease_from = True, sent
+                if self._served_key is None:  # (its file did not exist yet: keyed by it now)
+                    _note_served(_served_key(store, self.id), self)
             elif not self._leased and not self.closed:
                 sent = time.monotonic()
                 try:

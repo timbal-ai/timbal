@@ -1124,7 +1124,8 @@ class TestReviewRound4On341:
                 client.portal.call(lambda s=sid: store.find_inbox_key(s, "k1"))
                 client.portal.call(lambda s=sid: store.inbox_waiting(s))
             client.portal.call(lambda: store.list_ids(with_work=True))
-            client.portal.call(lambda: store.sessions_with_items("agent"))  # the sweep's listing
+            client.portal.call(lambda: store.unheld_sessions_with_items("agent"))  # the sweep's listing
+            client.portal.call(lambda: store.lease_held("s1"))  # the watch's look
             snapshot = client.portal.call(lambda: store.load("s1"))
             closing = SessionSnapshot(session_id="s1", agent="agent", closed=True)
             client.portal.call(lambda: store.save(closing, expect_version=snapshot.version, owner=ELSEWHERE))
@@ -1246,7 +1247,7 @@ class TestReviewRound5On341:
         session_id = served_elsewhere(client)
         tries = []
 
-        async def unreadable(cls, agent, store, sid, **kwargs):
+        async def unreadable(*_args, **_kwargs):
             tries.append(time.monotonic())
             raise RuntimeError("the trace store cannot be read")
 
@@ -1288,6 +1289,137 @@ class TestReviewRound5On341:
             lambda: store._run(lambda conn: [row[3] for row in conn.execute("EXPLAIN QUERY PLAN " + cleanup)])
         )
         assert any("acked_at<?" in line for line in plan), plan
+
+
+class TestReviewRound6On341:
+    """Findings of the sixth review on timbal#341, each reproduced before its fix."""
+
+    def test_a_second_server_in_the_process_never_restores_a_session_the_first_serves(self, tmp_path, monkeypatch):
+        """Two apps in one process share its lease owner: the second's sweep restored a session the first was
+        serving (its lease taken by "the same owner"), ran the item, and the first lost the session on its next
+        save. A session a live owner holds, whoever it is, is left to it."""
+        import timbal.server.chat as chat_module
+        from timbal.core.chat_session import ChatSession
+
+        monkeypatch.setattr(chat_module, "_INBOX_SWEEP_S", 0.05)
+        monkeypatch.setattr(chat_module, "_RESTORE_RETRY_S", 0.05)
+        (tmp_path / "agent.py").write_text(AGENT)
+        monkeypatch.setenv("E2E_DIR", str(tmp_path))
+        monkeypatch.setenv("TIMBAL_RUNNABLE", f"{tmp_path / 'agent.py'}::agent")
+        monkeypatch.delenv("TIMBAL_CHAT_STORE", raising=False)
+        held, real_take = {}, ChatSession._take_items
+
+        async def drain_held(self, items):
+            if self is held.get("session"):
+                await asyncio.Event().wait()  # the first is busy with it (cancelled as it closes)
+            return await real_take(self, items)
+
+        monkeypatch.setattr(ChatSession, "_take_items", drain_held)
+        with TestClient(create_app()) as first, TestClient(create_app()) as second:
+            session_id = first.post("/chat/sessions", json={}).json()["session_id"]
+            session = held["session"] = first.app.state.chat_sessions[session_id]
+            store = first.app.state.chat_store
+            first.portal.call(lambda: store.post_inbox(session_id, "message", {"text": "x", "mode": None}))
+            before = getattr(second.app.state, "chat_inbox_sweeps", 0)
+            deadline = time.monotonic() + 10  # a hang guard: until the second has swept a few times
+            while time.monotonic() < deadline and getattr(second.app.state, "chat_inbox_sweeps", 0) < before + 4:
+                time.sleep(0.02)
+            assert getattr(second.app.state, "chat_inbox_sweeps", 0) >= before + 4
+            # A watch a sweep started gets rounds of its own (50 ms each) while the second sweeps on.
+            later = getattr(second.app.state, "chat_inbox_sweeps", 0)
+            while time.monotonic() < deadline and getattr(second.app.state, "chat_inbox_sweeps", 0) < later + 4:
+                time.sleep(0.02)
+            assert session_id not in second.app.state.chat_sessions
+            assert not session.lost and first.app.state.chat_sessions.get(session_id) is session
+
+    def test_no_worker_takes_and_lets_go_of_a_lease_a_live_owner_holds(self, client, monkeypatch):
+        """Items wait for a session another live process is draining: every observing worker took and let go of
+        its lease every round (two writes each), for as long as an item waited. It looks first, and writes only
+        to take a lease that is free."""
+        import timbal.server.chat as chat_module
+
+        monkeypatch.setattr(chat_module, "_INBOX_SWEEP_S", 0.05)
+        monkeypatch.setattr(chat_module, "_RESTORE_RETRY_S", 0.05)
+        session_id = served_elsewhere(client)
+        store = client.app.state.chat_store
+        writes, real_acquire = [], store.acquire_lease
+
+        async def acquire(sid, owner):
+            writes.append(sid)
+            return await real_acquire(sid, owner)
+
+        # Posted through the route (which tries the lease itself, to learn it is held: one write, as on main): its
+        # own watch, and (once the sweep's next round runs) the sweep's. Counted from then on.
+        assert post(client, session_id, "messages", {"text": "x"}).json()["queued"] == "inbox"
+        monkeypatch.setattr(store, "acquire_lease", acquire)
+        sweeps = getattr(client.app.state, "chat_inbox_sweeps", 0)
+        deadline = time.monotonic() + 15  # a hang guard: the sweep's first round waits out the default interval
+        while time.monotonic() < deadline and getattr(client.app.state, "chat_inbox_sweeps", 0) < sweeps + 4:
+            time.sleep(0.02)
+        time.sleep(0.3)  # the watch's rounds
+        assert session_id not in writes, len(writes)
+
+    def test_a_post_counts_for_a_watch_the_sweep_started(self, client):
+        """The sweep starts a watch with nothing counted: the first post found the counter empty and made a new
+        one (``or {}``), which the running watch never reads. A post answered during its last empty read was then
+        missed, and the item waited for the sweep's next round."""
+        import timbal.server.chat as chat_module
+
+        app, store = client.app, client.app.state.chat_store
+        agent = app.state.runnable
+
+        async def start_then_post():
+            chat_module._watch_queued(app, agent, store, "s", posted=False)  # as the sweep does
+            counted = app.state.chat_queued_posts
+            chat_module._watch_queued(app, agent, store, "s")  # a post answered meanwhile
+            return counted
+
+        counted = client.portal.call(start_then_post)
+        assert app.state.chat_queued_posts is counted and counted.get("s") == 1
+
+    @staticmethod
+    def _two_apps(tmp_path, monkeypatch):
+        (tmp_path / "agent.py").write_text(AGENT)
+        monkeypatch.setenv("E2E_DIR", str(tmp_path))
+        monkeypatch.setenv("TIMBAL_RUNNABLE", f"{tmp_path / 'agent.py'}::agent")
+        monkeypatch.delenv("TIMBAL_CHAT_STORE", raising=False)
+
+    def test_a_second_server_starting_in_the_process_does_not_restore_a_session_the_first_serves(
+        self, tmp_path, monkeypatch
+    ):
+        """Its startup restores the sessions with work, and the lease (the same owner) let it take one the first
+        server was serving: two copies, the second treating the first's running turn as dead (independent review
+        of the fix above). Every way into a restore asks the process's own copies first."""
+        self._two_apps(tmp_path, monkeypatch)
+        with TestClient(create_app()) as first:
+            session_id = first.post("/chat/sessions", json={}).json()["session_id"]
+            session = first.app.state.chat_sessions[session_id]
+            go, real_admit = asyncio.Event(), session._admit
+
+            async def admit():  # the message waits: the session has work
+                await go.wait()
+                await real_admit()
+
+            session._admit = admit
+            assert first.post(f"/chat/sessions/{session_id}/messages", json={"text": "held"}).status_code == 202
+            with TestClient(create_app()) as second:  # its lifespan restores sessions with work
+                assert session_id not in second.app.state.chat_sessions
+                response = second.get(f"/chat/sessions/{session_id}")  # nor a request to it
+                assert response.status_code == 409, response.text
+                assert session_id not in second.app.state.chat_sessions
+            first.portal.call(go.set)
+            assert not session.lost
+
+    def test_a_session_one_server_let_go_is_restored_by_another_in_the_process(self, tmp_path, monkeypatch):
+        """The check is for a copy that is live: once the first server has let the session go (idle reaping,
+        closed and kept), the second restores it as before."""
+        self._two_apps(tmp_path, monkeypatch)
+        with TestClient(create_app()) as first, TestClient(create_app()) as second:
+            session_id = first.post("/chat/sessions", json={}).json()["session_id"]
+            session = first.app.state.chat_sessions.pop(session_id)
+            first.portal.call(lambda: session.close(keep=True))
+            assert second.get(f"/chat/sessions/{session_id}").status_code == 200
+            assert session_id in second.app.state.chat_sessions
 
 
 async def _all_applied():

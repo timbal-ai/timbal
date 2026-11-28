@@ -341,33 +341,57 @@ class TestFindingSessionsWithItems:
         await store.post_inbox("a", "message", message("y"))
         assert await store.list_ids(with_work=True) == ["a", "b", "c"]
 
-    async def test_the_sessions_of_one_agent_with_items_waiting(self, store):
+    async def test_the_unheld_sessions_of_one_agent_with_items_waiting(self, store):
         """What every running worker of an agent sweeps for (a worker that queued an item and then shut down left
-        it to nobody): that agent's open sessions with items waiting, never another agent's, a session whose only
-        work is its snapshot's, or one whose items were all taken."""
-        for session_id in ("a", "b", "c", "idle"):
+        it to nobody): that agent's open sessions with items waiting that no live owner holds. Never another
+        agent's, one whose only work is its snapshot's, one whose items were all taken, or one a live owner holds
+        (it drains them: a worker that tried to take its lease each round wrote to the store for nothing)."""
+        import socket
+        import subprocess
+        import sys
+
+        for session_id in ("a", "b", "c", "expired", "dead", "idle"):
             await stored(store, session_id)
-        await store.save(SessionSnapshot(session_id="theirs", agent="other"), expect_version=None, owner=OTHER)
+        await store.save(SessionSnapshot(session_id="theirs", agent="other"), expect_version=None)
         await store.save(SessionSnapshot(session_id="work", agent="agent", wakes=[{"id": "w"}]), expect_version=None)
-        for session_id in ("a", "c", "theirs"):
+        for session_id in ("a", "c", "expired", "dead", "theirs"):
             await store.post_inbox(session_id, "message", message("x"))
         taken = await store.post_inbox("b", "message", message("y"))
         await store.ack_inbox("b", OWNER, [taken])
-        assert sorted(await store.sessions_with_items("agent")) == ["a", "c"]
-        assert await store.sessions_with_items("other") == ["theirs"]
-        assert await store.sessions_with_items("nobody") == []
+        await store.release_lease("a", OWNER)  # let go: free
+        # "c" stays held by OWNER, a live process of another host: only its expiry would free it.
+        ttl, store.lease_ttl_s = store.lease_ttl_s, -1.0
+        await store.acquire_lease("expired", OWNER)  # (taken again, already expired)
+        store.lease_ttl_s = ttl
+        dead = subprocess.Popen([sys.executable, "-c", "pass"])
+        dead.wait()
+        await store.release_lease("dead", OWNER)
+        await store.acquire_lease("dead", f"{socket.gethostname()}:{dead.pid}:old")  # a process of this host, gone
+        assert sorted(await store.unheld_sessions_with_items("agent")) == ["a", "dead", "expired"]
+        assert await store.unheld_sessions_with_items("other") == ["theirs"]
+        assert await store.unheld_sessions_with_items("nobody") == []
+        assert [await store.lease_held(s) for s in ("a", "c", "expired", "dead", "missing")] == [
+            False,
+            True,
+            False,
+            False,
+            False,
+        ]
 
-    async def test_a_store_without_the_listing_lists_none(self):
-        """A store written before it (the platform sidecar's): nothing to sweep, as before."""
+    async def test_a_store_without_the_listing_lists_none_and_knows_no_lease(self):
+        """A store written before them (the platform sidecar's): nothing to sweep, as before, and no lease known
+        to be held (the write that takes one decides, as before)."""
 
         class Older(InMemoryChatSessionStore):
             pass
 
-        Older.sessions_with_items = chat_store.ChatSessionStore.sessions_with_items
+        Older.unheld_sessions_with_items = chat_store.ChatSessionStore.unheld_sessions_with_items
+        Older.lease_held = chat_store.ChatSessionStore.lease_held
         store = Older()
         await stored(store)
         await store.post_inbox("s1", "message", message("x"))
-        assert await store.sessions_with_items("agent") == []
+        assert await store.unheld_sessions_with_items("agent") == []
+        assert await store.lease_held("s1") is False
 
 
 class TestWaitingForAnItem:

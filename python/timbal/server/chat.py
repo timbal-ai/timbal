@@ -336,11 +336,15 @@ def _watch_queued(app: Any, agent: Any, store: ChatSessionStore, session_id: str
     inbox empty meanwhile); False for the sweep, which found items waiting and has nothing to count."""
     if getattr(app.state, "chat_closing", False):
         return
-    watches: dict[str, asyncio.Task] = getattr(app.state, "chat_queued_watch", None) or {}
-    app.state.chat_queued_watch = watches
+    # Made once and kept: a running watch holds these, and one made anew when found empty (``or {}``) was another
+    # dict it never read (a post's count was lost on it).
+    watches: dict[str, asyncio.Task] | None = getattr(app.state, "chat_queued_watch", None)
+    if watches is None:
+        watches = app.state.chat_queued_watch = {}
     # Counted for the watch that lives: one reading the inbox empty as this post lands looks again before it ends.
-    posts: dict[str, int] = getattr(app.state, "chat_queued_posts", None) or {}
-    app.state.chat_queued_posts = posts
+    posts: dict[str, int] | None = getattr(app.state, "chat_queued_posts", None)
+    if posts is None:
+        posts = app.state.chat_queued_posts = {}
     if posted:
         posts[session_id] = posts.get(session_id, 0) + 1
     task = watches.get(session_id)
@@ -383,6 +387,11 @@ async def _watch_inbox(app: Any, agent: Any, store: ChatSessionStore, session_id
                 await asyncio.wait_for(current.wait_closed(), _STARTUP_DISCOVERY_S)
                 if sessions.get(session_id) is current:
                     sessions.pop(session_id)
+            if await asyncio.wait_for(store.lease_held(session_id), _STARTUP_DISCOVERY_S):
+                # A live owner serves it (another process, or another server of this one, which shares this
+                # process's lease owner): its drain takes them. Looked at, not taken and let go: a write per round.
+                backoff, said = 1, None
+                continue
             await asyncio.wait_for(_restore_once(app, agent, store, session_id), _STARTUP_DISCOVERY_S)
             backoff, said = 1, None
         except SessionLeased:
@@ -411,7 +420,7 @@ async def _sweep_inboxes(app: Any, agent: Any, store: ChatSessionStore) -> None:
         if getattr(app.state, "chat_closing", False):
             return
         try:
-            waiting = await asyncio.wait_for(store.sessions_with_items(agent.name), _STARTUP_DISCOVERY_S)
+            waiting = await asyncio.wait_for(store.unheld_sessions_with_items(agent.name), _STARTUP_DISCOVERY_S)
         except Exception as e:
             error = str(e) or type(e).__name__
             if error != said:  # once per cause, not once a round for as long as the store is away
@@ -552,8 +561,9 @@ async def _restore_once(app: Any, agent: Any, store: ChatSessionStore, session_i
         return current
     if getattr(state, "chat_closing", False):
         raise RuntimeError("The server is shutting down.")
-    restoring: dict[str, asyncio.Task] = getattr(state, "chat_restoring", None) or {}
-    state.chat_restoring = restoring
+    restoring: dict[str, asyncio.Task] | None = getattr(state, "chat_restoring", None)
+    if restoring is None:
+        restoring = state.chat_restoring = {}
     task = restoring.get(session_id)
     if task is None:
         task = restoring[session_id] = asyncio.ensure_future(_restore_into(app, agent, store, session_id))

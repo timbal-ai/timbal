@@ -38,6 +38,7 @@ import sys
 
 import pytest
 from timbal import Agent, Tool
+from timbal.core import chat_session
 from timbal.core.agent import _is_pause
 from timbal.core.chat_session import ChatSession
 from timbal.core.test_model import TestModel
@@ -177,6 +178,8 @@ class Fault:
         if session is None:
             return
         session._lost = True  # a dead process stores nothing more
+        if session._served_key is not None:  # and what it served dies with it
+            chat_session._forget_served(session._served_key, session)
         for task in (session._worker, session._turn, session._lease_task, session._saver):
             if task is not None and not task.done():
                 task.cancel()

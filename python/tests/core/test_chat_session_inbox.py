@@ -159,6 +159,8 @@ async def history(provider, session):
 async def kill(session):
     """The process dies where it stands: nothing more is stored, the session's tasks just stop."""
     session._lost = True
+    if session._served_key is not None:  # what this process serves dies with it
+        chat_session_module._forget_served(session._served_key, session)
     tasks = [t for t in (session._worker, session._turn, session._lease_task, session._saver) if t is not None]
     for task in tasks:
         task.cancel()
