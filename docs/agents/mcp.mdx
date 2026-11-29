@@ -270,7 +270,7 @@ A standalone `MCPServer`, one that holds its own connection, belongs to the even
 A `service="api"` server is the exception. It opens a connection per run, on that run's loop, so one instance can be shared by runs on several loops.
 
 <Warning>
-In a process that forks workers (a pre-forking server), open MCP connections after the fork. A child that keeps running the parent's event loop also runs the parent's tasks on it, and they can close the parent's connection: an HTTP session's `DELETE`, or a stdio server stopped. The child's `MCPServer` forgets the parent's connection and opens one of its own on first use.
+In a process that forks workers (a pre-forking server), open MCP connections after the fork. A child that keeps running the parent's event loop also runs the parent's tasks on it, and they can close the parent's connection: an HTTP session's `DELETE`, or a stdio server stopped. A `close()` the parent had started can also close the connection the child opened since. The child's `MCPServer` forgets the parent's connection and opens one of its own on first use.
 </Warning>
 
 Failure handling on top of the SDK:
