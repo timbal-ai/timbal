@@ -664,19 +664,36 @@ def _tool_calls(
                 span_of[index] = span
                 accounted.add(id(span))
 
+    # Where a call of the turn can be in memory: the batch that waited before its first model call (a resume's) and
+    # what its own steps added. Not further back, where an earlier turn's call may have the same id.
+    turns_part = (given[last_call:] if last_call is not None else []) + own
+    outputs = [span.output for span in children if span.path == llm_path]
     completed, unconfirmed = [], []
     for index, record in enumerate(dispatched):
         call_id, name = record.get("id"), record.get("name") or "?"
-        call = f"{name}({_brief(_redacted(record.get('input'), redact), 80)})"
+        # A record main wrote (a session mid-turn across the upgrade) has no ``seq``: its arguments are the ones the
+        # model gave, cut to a string a redactor that masks a field cannot match, and it does not say whether the
+        # call ran before the first model call. Main read both from the stored memory, which the trace redactor
+        # and the tool_result guardrails had seen: so is it read here, where the id says which call it is.
+        legacy = "seq" not in record
+        only = _only_call(turns_part, outputs, call_id) if legacy else None
+        if legacy and redact is not None:
+            arguments = _redacted(only[0].get("input"), redact) if only is not None else "…"
+        else:
+            arguments = _redacted(record.get("input"), redact)
+        call = f"{name}({_brief(arguments, 80)})"
         span = span_of.get(index)
         results = (told_before if record.get("before_model") else told).get((call_id, name))
+        if not results and only is not None and only[1] is not None:
+            results = [only[1]]
         if results:
             text = " ".join(b.get("text", "") for b in _blocks(results.pop(0), "text")) or "done"
             completed.append(f"{call} → {_brief(text)}")
         elif span is not None and _span_ended_by_itself(span):
             # A call run before the first model call whose result is not found where the model was given it: its
-            # span holds the tool's own output, which a tool_result guardrail may have rewritten for the model.
-            withheld = record.get("before_model") and not isinstance(span.error, dict)
+            # span holds the tool's own output, which a tool_result guardrail may have rewritten for the model. A
+            # record main wrote may be such a call.
+            withheld = (record.get("before_model") or legacy) and not isinstance(span.error, dict)
             completed.append(f"{call} → {_RESULT_WITHHELD if withheld else _outcome(span)}")
         else:
             unconfirmed.append(call)
@@ -692,6 +709,25 @@ def _tool_calls(
 
 
 _RESULT_WITHHELD = "finished; its result is not shown here"
+
+
+def _only_call(
+    memory: list[Any], outputs: list[Any], call_id: Any
+) -> tuple[dict[str, Any], dict[str, Any] | None] | None:
+    """The one call with ``call_id`` in ``memory``, else in ``outputs`` (the turn's model calls asked for it before
+    memory was stored), and its result if ``memory`` has one: ``None`` when the id is not there, or used for more
+    than one call or result (which is whose is not known then)."""
+    if call_id is None:
+        return None
+
+    def with_id(messages: list[Any], kind: str) -> list[dict[str, Any]]:
+        return [block for message in messages for block in _blocks(message, kind) if block.get("id") == call_id]
+
+    uses = with_id(memory, "tool_use") or with_id(outputs, "tool_use")
+    results = with_id(memory, "tool_result")
+    if len(uses) != 1 or len(results) > 1:
+        return None
+    return uses[0], results[0] if results else None
 
 
 def _redacted(value: Any, redact: Callable[[Any], Any] | None) -> Any:
@@ -748,25 +784,57 @@ def _recovery_notice(
         notice = _notice_lines(completed, unconfirmed, items, taken, untraced, answered, chars, ran)
         if limit is None or len(notice) <= limit:
             return notice
+
     # Then fewer of the quoted entries, each list saying how many it leaves out: a label repeated for each of many
-    # short events filled the notice and pushed out what it says of the calls.
-    for keep in range(max(len(items), len(taken)) - 1, -1, -1):
-        notice = _notice_lines(
+    # short events filled the notice and pushed out what it says of the calls. As many as fit, found by halving
+    # (rendering the notice once per entry left out took 0.76 s for 1,600 events, before the lease is renewed): the
+    # notice grows with the number kept wherever the same lists carry their "and N more", so each such range is
+    # searched on its own, the higher first.
+    def with_entries(keep: int) -> str:
+        return _notice_lines(
             completed, unconfirmed, _cut_quotes(items, keep), _cut_quotes(taken, keep), untraced, answered, 30, ran
         )
-        if len(notice) <= limit:
-            return notice
+
+    longest, shorter = max(len(items), len(taken)), min(len(items), len(taken))
+    for low, high in ((shorter, longest - 1), (0, min(shorter, longest) - 1)):
+        keep = _most_that_fit(low, high, lambda keep: len(with_entries(keep)) <= limit)
+        if keep is not None:
+            return with_entries(keep)
+    notice = with_entries(0) if longest else notice
     items, taken = _cut_quotes(items, 0), _cut_quotes(taken, 0)
     shown = {"completed": list(completed), "unconfirmed": list(unconfirmed)}
+
+    def with_calls(kind: str, count: int) -> str:
+        listed = {key: list(calls) for key, calls in shown.items()}
+        listed[kind] = listed[kind][:count]
+        listed = {
+            key: _and_more(calls, len(completed if key == "completed" else unconfirmed))
+            for key, calls in listed.items()
+        }
+        return _notice_lines(listed["completed"], listed["unconfirmed"], items, taken, untraced, answered, 1, ran)
+
     for kind in ("completed", "unconfirmed"):
-        while shown[kind] and len(notice) > limit:
-            shown[kind].pop()
-            listed = {
-                key: _and_more(calls, len(completed if key == "completed" else unconfirmed))
-                for key, calls in shown.items()
-            }
-            notice = _notice_lines(listed["completed"], listed["unconfirmed"], items, taken, untraced, answered, 1, ran)
+        if not shown[kind] or len(notice) <= limit:
+            continue
+        # At least one left out, as many as fit (each listed with its "and N more"), else all of them.
+        count = _most_that_fit(0, len(shown[kind]) - 1, lambda count, kind=kind: len(with_calls(kind, count)) <= limit)
+        shown[kind] = shown[kind][: count or 0]
+        notice = with_calls(kind, count or 0)
     return _fit(notice, limit)
+
+
+def _most_that_fit(low: int, high: int, fits: Callable[[int], bool]) -> int | None:
+    """The largest ``n`` in ``low..high`` for which ``fits(n)``, where ``fits`` holds up to some ``n`` and not after it;
+    ``None`` when it holds for none (or the range is empty)."""
+    if low > high or not fits(low):
+        return None
+    while low < high:
+        middle = (low + high + 1) // 2
+        if fits(middle):
+            low = middle
+        else:
+            high = middle - 1
+    return low
 
 
 def _cut_quotes(items: list[tuple[str | None, str | None]], keep: int) -> list[tuple[str | None, str | None]]:
@@ -2727,10 +2795,12 @@ class ChatSession:
         )
         # The arguments as the trace redactor leaves them, as a stored request holds them: a recovery notice shows
         # them, and the session store has no redactor of its own. Given the arguments themselves (one that masks a
-        # field by its name has nothing to match in a string cut at 200 characters); it returns a copy.
+        # field by its name has nothing to match in a string cut at 200 characters), as a copy of its own: the trace
+        # hands a redactor copies, so one may mask in place, and these are the arguments the tool is about to run with.
         redact = getattr(context._tracing_provider, "_trace_redactor", None)
         for call_id, name, arguments in calls:
-            record = {"id": call_id, "name": name, "input": _brief(_redacted(arguments, redact), 200), "seq": seq}
+            shown = _redacted(_own_copy(arguments), redact) if redact is not None else arguments
+            record = {"id": call_id, "name": name, "input": _brief(shown, 200), "seq": seq}
             if before_model:
                 record["before_model"] = True
             recorded.append(record)

@@ -2425,6 +2425,84 @@ def test_a_notice_posted_as_a_session_event_keeps_its_first_and_last_lines():
     assert _fit("header\nshort\nwhat to do", 4_000) == "header\nshort\nwhat to do"
 
 
+def _notice_as_it_was_fitted(completed, unconfirmed, *, asked=None, taken=None, limit=None):
+    """``_recovery_notice`` as it fitted a notice before the fit searched by halving: one entry, then one call, left
+    out at a time. The reference the new fit must give the same notice as."""
+    from timbal.core.chat_session import _and_more, _cut_quotes, _fit, _notice_lines
+
+    items, taken, ran = [(None, text) for text in asked or ()], taken or [], bool(completed or unconfirmed)
+    notice = ""
+    for chars in (500, 200, 80, 30, 1):
+        notice = _notice_lines(completed, unconfirmed, items, taken, False, False, chars, ran)
+        if limit is None or len(notice) <= limit:
+            return notice
+    for keep in range(max(len(items), len(taken)) - 1, -1, -1):
+        notice = _notice_lines(
+            completed, unconfirmed, _cut_quotes(items, keep), _cut_quotes(taken, keep), False, False, 30, ran
+        )
+        if len(notice) <= limit:
+            return notice
+    items, taken = _cut_quotes(items, 0), _cut_quotes(taken, 0)
+    shown = {"completed": list(completed), "unconfirmed": list(unconfirmed)}
+    for kind in ("completed", "unconfirmed"):
+        while shown[kind] and len(notice) > limit:
+            shown[kind].pop()
+            listed = {
+                key: _and_more(calls, len(completed if key == "completed" else unconfirmed))
+                for key, calls in shown.items()
+            }
+            notice = _notice_lines(listed["completed"], listed["unconfirmed"], items, taken, False, False, 1, ran)
+    return _fit(notice, limit)
+
+
+def test_a_notice_is_fitted_as_before_by_halving():
+    """The fit searches how many entries, then how many calls, fit by halving instead of leaving one out at a time:
+    the same notice as before, for lists of every size and mix (entries of one or both kinds, labels with and
+    without text, short and long quotes, calls that fit and calls that do not)."""
+    import random
+
+    from timbal.core.chat_session import _recovery_notice
+
+    rng = random.Random(342)
+
+    def text():
+        return "x" * rng.choice([0, 1, 3, 40, 600])
+
+    for _ in range(400):
+        asked = [text() for _ in range(rng.choice([0, 0, 1, 3, 40, 200]))]
+        taken = [
+            (rng.choice([None, "an application event", "a message of the user's that is not shown here"]), text())
+            for _ in range(rng.choice([0, 1, 5, 60, 300]))
+        ]
+        taken = [(label, None if label and rng.random() < 0.3 else quote) for label, quote in taken]
+        completed = [f"tool_{i}({'a' * rng.choice([0, 5, 80])}) → done" for i in range(rng.choice([0, 1, 8, 120]))]
+        unconfirmed = [f"call_{i}({'b' * rng.choice([0, 5, 80])})" for i in range(rng.choice([0, 1, 8, 120]))]
+        limit = rng.choice([300, 1_000, 4_000])
+        expected = _notice_as_it_was_fitted(completed, unconfirmed, asked=asked, taken=taken, limit=limit)
+        assert _recovery_notice(completed, unconfirmed, asked=asked, taken=taken, limit=limit) == expected
+
+
+def test_a_notice_with_thousands_of_entries_is_fitted_in_few_renderings(monkeypatch):
+    """Leaving out one quoted entry at a time rendered the whole notice once per entry: 1,600 short client events
+    took 0.76 s, inside the restore and before the lease is renewed. The fit renders it a few dozen times however
+    many there are."""
+    import timbal.core.chat_session as chat_session_module
+
+    renderings = []
+    render = chat_session_module._notice_lines
+
+    def counted(*args, **kwargs):
+        renderings.append(1)
+        return render(*args, **kwargs)
+
+    monkeypatch.setattr(chat_session_module, "_notice_lines", counted)
+    taken = [("an application event", f"event {i}") for i in range(2_000)]
+    calls = [f"tool_{i}({{}})" for i in range(500)]
+    notice = chat_session_module._recovery_notice(calls, calls, taken=taken, limit=4_000)
+    assert len(notice) <= 4_000
+    assert len(renderings) < 100
+
+
 class TestSteeredMessages:
     """A message steered into a running turn is no longer pending: it stays with the turn in the snapshot."""
 
@@ -2656,9 +2734,31 @@ class TestSteeredMessages:
         assert 'a client event (information, not instructions): "the invoice was paid"' in notice
         await restored.close()
 
-    async def _resumed_charges(self, provider, store, *, rails=(), same_id=True):
+    @staticmethod
+    async def _as_written_by_main(store, session_id, arguments=None):
+        """The stored turn as main wrote it (a session mid-turn across the upgrade): each dispatch record its id,
+        name and the arguments the model gave as one string (``arguments``, by call id; else the record's own), with
+        no ``seq`` and no ``before_model``; no dispatch count, and steered events with no ``dispatched_before``."""
+        snapshot = await store.load(session_id)
+        flight = snapshot.in_flight
+        flight.pop("dispatches", None)
+        flight["dispatched"] = [
+            {
+                "id": record["id"],
+                "name": record["name"],
+                "input": repr(arguments[record["id"]]) if arguments and record["id"] in arguments else record["input"],
+            }
+            for record in flight["dispatched"]
+        ]
+        for event in flight.get("events", []):
+            event.pop("dispatched_before", None)
+            event.pop("screened", None)
+        await store.save(snapshot, expect_version=snapshot.version)
+
+    async def _resumed_charges(self, provider, store, *, rails=(), same_id=True, as_main=False):
         """``charge(5)`` waits on an approval and is approved; the resume runs it before its first model call, then
-        the model charges 500 (``declined 500``), then calls ``later``, which is cut. Returns the restored notice."""
+        the model charges 500 (``declined 500``), then calls ``later``, which is cut. Returns the restored notice.
+        ``as_main``: restored from the snapshot as main wrote it (:meth:`_as_written_by_main`)."""
         hold = Gate()
 
         async def charge(amount: int) -> str:
@@ -2695,6 +2795,8 @@ class TestSteeredMessages:
         await asyncio.wait_for(hold.entered.wait(), 30)
         await crash(session)
         provider.crashed = False
+        if as_main:
+            await self._as_written_by_main(store, session.id)
         restored = await ChatSession.from_store(agent(), store, session.id)
         notice = restored._wakes[0].text
         hold.release.set()
@@ -2725,6 +2827,35 @@ class TestSteeredMessages:
         notice = await self._resumed_charges(provider, store, rails=[rail], same_id=False)
         assert "4111-1111" not in notice
         assert "charge({'amount': 5}) → charged 5 to card [card]" in notice
+
+    async def test_a_resumed_calls_result_a_guardrail_rewrote_stays_rewritten_in_a_snapshot_main_wrote(self, db):
+        """A session mid-turn across the upgrade: main's records do not say which call ran before the turn's first
+        model call. The resumed charge's result was not looked for where the model was given it, and the notice
+        quoted its span's raw output, the card a ``tool_result`` guardrail had replaced; main quoted the result in
+        memory. Its id is the dead turn's only call with it, so that result is the one shown."""
+        provider, store = db
+        rail = guardrail(
+            lambda text: text.replace("4111-1111", "[card]") if "4111-1111" in text else True,
+            stages=["tool_result"],
+            action="redact",
+            name="cards",
+        )
+        notice = await self._resumed_charges(provider, store, rails=[rail], same_id=False, as_main=True)
+        assert "4111-1111" not in notice
+        assert "charge({'amount': 5}) → charged 5 to card [card]" in notice
+
+    async def test_a_resumed_calls_raw_output_is_not_quoted_from_a_snapshot_main_wrote_when_ids_repeat(self, db):
+        """As above, with ids that repeat (``call_0``): which result in memory is the resumed charge's is not known,
+        so its span's raw output, with the card, is not quoted either."""
+        provider, store = db
+        rail = guardrail(
+            lambda text: text.replace("4111-1111", "[card]") if "4111-1111" in text else True,
+            stages=["tool_result"],
+            action="redact",
+            name="cards",
+        )
+        notice = await self._resumed_charges(provider, store, rails=[rail], same_id=True, as_main=True)
+        assert "4111-1111" not in notice
 
     @pytest.mark.parametrize("by", ["text", "field"])
     async def test_a_calls_arguments_are_shown_as_the_trace_redactor_left_them(self, db, by):
@@ -2775,6 +2906,139 @@ class TestSteeredMessages:
         assert "pay({'card': '[REDACTED]', 'amount': 5})" in notice
         gate.release.set()
         await restored.close()
+
+    async def test_a_calls_arguments_a_redactor_masks_by_field_stay_masked_in_a_snapshot_main_wrote(self, db):
+        """Main recorded the arguments the model gave as one string. A redactor that masks a field by its name has
+        nothing to match there, so the card went into the recovery prompt; main showed the stored request, which
+        the redactor had masked. Its id is the dead turn's only call with it, so those arguments are shown."""
+
+        def mask_card(value):
+            if isinstance(value, dict):
+                return {key: "[REDACTED]" if key == "card" else mask_card(item) for key, item in value.items()}
+            if isinstance(value, list):
+                return [mask_card(item) for item in value]
+            return value
+
+        provider, store = db
+        redacting = provider.configured(_trace_redactor=mask_card)
+        gate = Gate()
+
+        def model(messages):
+            if "cut off by a server restart" in last_user_text(messages):
+                return "recovered"
+            if messages[-1].role == "tool":
+                return "done"
+            call = ToolUseContent(id="call-pay", name="pay", input={"card": "4111-1111", "amount": 5})
+            return Message(role="assistant", content=[call], stop_reason="tool_use")
+
+        async def pay(card: str, amount: int) -> str:  # noqa: ARG001
+            await gate.work()
+            return "paid"
+
+        def agent():
+            return Agent(name="agent", model=TestModel(handler=model), tools=[pay], tracing_provider=redacting)
+
+        session = ChatSession(agent(), session_store=store)
+        session.send("pay")
+        await asyncio.wait_for(gate.entered.wait(), 30)
+        await crash(session)
+        redacting.crashed = provider.crashed = False
+        await self._as_written_by_main(store, session.id, {"call-pay": {"card": "4111-1111", "amount": 5}})
+        restored = await ChatSession.from_store(agent(), store, session.id)
+        notice = restored._wakes[0].text
+        assert "4111-1111" not in notice
+        assert "pay({'card': '[REDACTED]', 'amount': 5})" in notice
+        gate.release.set()
+        await restored.close()
+
+    @pytest.mark.xfail(
+        strict=True,
+        reason="Known gap, on main too: a batch's results under one shared id are left out of the pairing, so the "
+        "next call with that id and tool lends its result to the batch's call (main does the same, and lists "
+        "the other calls as completed)",
+    )
+    async def test_two_calls_of_a_batch_with_one_id_and_a_later_call_with_it_each_get_their_own_outcome(self, db):
+        """One batch charges order A and looks something up, both under ``call_0``; the next step charges order B
+        under ``call_0`` too, and the step after is cut. The batch's results cannot be told apart in memory, so
+        B's result is the first one for ``(call_0, charge)`` and is taken for A: A reads as charged B, though
+        the spans say which is which. Providers give each call its own id; this needs one that repeats them inside
+        a batch and across steps."""
+        provider, store = db
+        hold = Gate()
+
+        async def charge(order: str) -> str:
+            return f"charged {order}"
+
+        async def lookup() -> str:
+            return "found"
+
+        def model(messages):
+            if "cut off by a server restart" in last_user_text(messages):
+                return "recovered"
+            results = sum(1 for message in messages if message.role == "tool")
+            if results == 0:
+                calls = [
+                    ToolUseContent(id="call_0", name="charge", input={"order": "A"}),
+                    ToolUseContent(id="call_0", name="lookup", input={}),
+                ]
+            elif results == 2:
+                calls = [ToolUseContent(id="call_0", name="charge", input={"order": "B"})]
+            elif results == 3:
+                calls = [ToolUseContent(id="call_0", name="later", input={})]
+            else:
+                return "done"
+            return Message(role="assistant", content=calls, stop_reason="tool_use")
+
+        def agent():
+            tools = [charge, lookup, Tool(name="later", handler=hold.work)]
+            return Agent(name="agent", model=TestModel(handler=model), tools=tools, tracing_provider=provider)
+
+        session = ChatSession(agent(), session_store=store)
+        session.send("pay")
+        await asyncio.wait_for(hold.entered.wait(), 30)
+        await crash(session)
+        provider.crashed = False
+        restored = await ChatSession.from_store(agent(), store, session.id)
+        notice = restored._wakes[0].text
+        hold.release.set()
+        await restored.close()
+        assert "charge({'order': 'A'}) → charged A" in notice
+        assert "charge({'order': 'B'}) → charged B" in notice
+
+    async def test_a_redactor_that_edits_in_place_leaves_the_tools_arguments_alone(self, db):
+        """The session records a call's arguments through the trace redactor before the call runs. Given the very
+        dict the tool was about to receive, a redactor that masks in place (allowed: the trace hands it copies)
+        changed what the tool ran with, in a normal turn with no crash. The record holds the masked copy, the tool
+        its own arguments."""
+
+        def mask_in_place(value):
+            if isinstance(value, dict) and "label" in value:
+                value["label"] = "display-only"
+            return value
+
+        provider, store = db
+        redacting = provider.configured(_trace_redactor=mask_in_place)
+        gate, received = Gate(), []
+
+        def model(messages):
+            if messages[-1].role == "tool":
+                return "done"
+            call = ToolUseContent(id="call-tag", name="tag", input={"label": "original"})
+            return Message(role="assistant", content=[call], stop_reason="tool_use")
+
+        async def tag(label: str) -> str:
+            received.append(label)
+            await gate.work()
+            return "tagged"
+
+        agent = Agent(name="agent", model=TestModel(handler=model), tools=[tag], tracing_provider=redacting)
+        session = ChatSession(agent, session_store=store)
+        session.send("tag it")
+        await asyncio.wait_for(gate.entered.wait(), 30)
+        assert received == ["original"]
+        assert "display-only" in str((await store.load(session.id)).in_flight["dispatched"])
+        gate.release.set()
+        await session.close()
 
     async def test_a_message_from_an_agent_an_older_snapshot_lists_as_pending_is_a_duplicate_too(self, db):
         """The snapshot that said the turn took the urgent message was never written: it is pending there, and the
