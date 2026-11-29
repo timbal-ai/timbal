@@ -593,10 +593,9 @@ def _tool_calls(context: RunContext, dispatched: list[dict[str, Any]] | tuple = 
         return span.metadata.get("tool_call_id") if isinstance(span.metadata, dict) else None
 
     children = [span for span in context._trace.as_records() if span.parent_call_id == root.call_id]
-    spans = sorted(
-        (span for span in children if span.path != llm_path or tool_call_id(span) is not None),
-        key=lambda span: span.t0 or 0,
-    )
+    # In the order the trace holds them, which is the order they started in (a span joins the trace as it starts):
+    # not by their start times, which a clock set back reorders.
+    spans = [span for span in children if span.path != llm_path or tool_call_id(span) is not None]
     by_id: dict[Any, list[Any]] = {}
     for span in spans:
         by_id.setdefault(tool_call_id(span), []).append(span)
@@ -624,15 +623,13 @@ def _tool_calls(context: RunContext, dispatched: list[dict[str, Any]] | tuple = 
                 runs = [span for span in with_id if span.path.rsplit(".", 1)[-1] == tool]
                 if len(runs) == len(calls):
                     span_of.update(zip(calls, runs, strict=True))
+    # Spans whose id is none of the records' (none recorded: a trace from before spans did; or one a trace redactor
+    # masked): each is the next unmatched call to its tool's, once.
+    strays = [span for span in spans if tool_call_id(span) is None or tool_call_id(span) not in calls_by_id]
     for index, record in enumerate(dispatched):
         if index not in span_of:
-            # A span that recorded no id (a trace from before spans did), by its tool, once.
             span = next(
-                (
-                    s
-                    for s in by_id.get(None, [])
-                    if id(s) not in accounted and s.path.rsplit(".", 1)[-1] == record.get("name")
-                ),
+                (s for s in strays if id(s) not in accounted and s.path.rsplit(".", 1)[-1] == record.get("name")),
                 None,
             )
             if span is not None:

@@ -2905,6 +2905,41 @@ class TestWhatTheNoticeSaysOfACall:
         assert notice.count("deploy(") == 1, notice
 
 
+def test_a_span_whose_call_id_a_redactor_masked_is_still_its_calls():
+    """A trace redactor masked ``tool_call_id`` in the spans' metadata; the session's records keep the ids.
+    ``measure(1)`` finished and ``later(2)`` was cut: ``measure``'s span matched no record and was listed on its own
+    as completed, and its record as one that may have run. A span whose id no record has is matched by its tool, as
+    one with no id is."""
+    from timbal.core.chat_session import _tool_calls
+
+    context = _dead_run([{"role": "user", "content": [{"type": "text", "text": "go"}]}], [], [], [])
+    _span(context, "s-1", "measure", "[masked]", {"n": 1}, output="1 meter")
+    records = [
+        {"id": "call-m", "name": "measure", "input": "{'n': 1}", "seq": 1},
+        {"id": "call-l", "name": "later", "input": "{'n': 2}", "seq": 2},
+    ]
+    assert _tool_calls(context, records) == (["measure({'n': 1})"], ["later({'n': 2})"])
+
+
+def test_two_calls_with_one_id_keep_their_outcomes_when_the_clock_went_back():
+    """``measure(1)`` finished and ``measure(2)``, under the same id, failed; the wall clock was set back between
+    their starts, so the second span's ``t0`` is the earlier. Paired after sorting by ``t0``, the two outcomes were
+    swapped. The trace keeps its spans in the order they started."""
+    from timbal.core.chat_session import _tool_calls
+
+    context = _dead_run([{"role": "user", "content": [{"type": "text", "text": "go"}]}], [], [], [])
+    _span(context, "s-1", "measure", "call_0", {"n": 1}, output="1 meter")
+    _span(context, "s-2", "measure", "call_0", {"n": 2}, output=None, code="error")
+    second = context._trace["s-2"]
+    second.t0 = context._trace["s-1"].t0 - 2_000  # started after s-1, by a clock set back
+    second.error = {"message": "boom"}
+    records = [
+        {"id": "call_0", "name": "measure", "input": "{'n': 1}", "seq": 1},
+        {"id": "call_0", "name": "measure", "input": "{'n': 2}", "seq": 2},
+    ]
+    assert _tool_calls(context, records) == (["measure({'n': 1})", "measure({'n': 2}) → failed"], [])
+
+
 def test_a_span_whose_input_holds_a_default_takes_no_other_calls_status():
     """``charge`` has ``default_params={"currency": "EUR"}``: its span's input holds the default. Two calls under
     ``call_0``, one span stored: matched by arguments, the span with ``{currency: EUR, amount: 5}`` was taken for
