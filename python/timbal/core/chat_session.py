@@ -680,7 +680,7 @@ def _tool_calls(
         # call ran before the first model call. Main read both from the stored memory, which the trace redactor
         # and the tool_result guardrails had seen: so is it read here, where the id says which call it is.
         legacy = "seq" not in record
-        only = _only_call(turns_part, outputs, call_id) if legacy else None
+        only = _only_call(turns_part, outputs, call_id, name) if legacy else None
         if legacy and redact is not None:
             arguments = _redacted(only[0].get("input"), redact) if only is not None else "…"
         else:
@@ -720,11 +720,12 @@ _RESULT_WITHHELD = "finished; its result is not shown here"
 
 
 def _only_call(
-    memory: list[Any], outputs: list[Any], call_id: Any
+    memory: list[Any], outputs: list[Any], call_id: Any, name: str
 ) -> tuple[dict[str, Any], dict[str, Any] | None] | None:
     """The one call with ``call_id`` in ``memory``, else in ``outputs`` (the turn's model calls asked for it before
-    memory was stored), and its result if ``memory`` has one: ``None`` when the id is not there, or used for more
-    than one call or result (which is whose is not known then)."""
+    memory was stored), and its result if ``memory`` has one: ``None`` when the id is not there, used for more
+    than one call or result (which is whose is not known then), or by a call to another tool than ``name`` (a
+    waiting call a resume refused, which never ran, keeps its id in the batch that waited)."""
     if call_id is None:
         return None
 
@@ -733,7 +734,7 @@ def _only_call(
 
     uses = with_id(memory, "tool_use") or with_id(outputs, "tool_use")
     results = with_id(memory, "tool_result")
-    if len(uses) != 1 or len(results) > 1:
+    if len(uses) != 1 or len(results) > 1 or (uses[0].get("name") or "?") != name:
         return None
     return uses[0], results[0] if results else None
 

@@ -3152,6 +3152,73 @@ class TestSteeredMessages:
         await restored.close()
         assert "4111-1111" not in notice
 
+    @pytest.mark.parametrize("redacted", [False, True])
+    async def test_a_waiting_call_a_resume_refused_is_not_taken_for_a_later_one_main_recorded(self, db, redacted):
+        """The paused batch holds ``old_tool`` under ``call_0`` and a gated charge. Restored without ``old_tool``, the
+        resume refuses its call (not run, never dispatched) and runs the charge; the model then calls ``later``
+        under ``call_0``, which is cut before memory holds it. Main's record of ``later`` found the refused call with
+        its id in the batch that waited: listed as completed with its refusal ("no longer available"), so a call
+        that may have run read as not run, and with a redactor the refused call's own card was shown."""
+
+        def mask_card(value):
+            if isinstance(value, dict):
+                return {key: "[REDACTED]" if key == "card" else mask_card(item) for key, item in value.items()}
+            if isinstance(value, list):
+                return [mask_card(item) for item in value]
+            return value
+
+        provider, store = db
+        tracing = provider.configured(_trace_redactor=mask_card) if redacted else provider
+        hold = Gate()
+
+        async def charge(amount: int) -> str:
+            return f"charged {amount}"
+
+        async def old_tool(secret: str) -> str:  # noqa: ARG001
+            return "old ran"
+
+        def model(messages):
+            if "cut off by a server restart" in last_user_text(messages):
+                return "recovered"
+            results = sum(1 for message in messages if message.role == "tool")
+            if results == 0:
+                calls = [
+                    ToolUseContent(id="call_0", name="old_tool", input={"secret": "4111-1111"}),
+                    ToolUseContent(id="call_1", name="charge", input={"amount": 5}),
+                ]
+            elif results == 2:
+                calls = [ToolUseContent(id="call_0", name="later", input={})]
+            else:
+                return "done"
+            return Message(role="assistant", content=calls, stop_reason="tool_use")
+
+        def agent(with_old):
+            tools = [Tool(name="charge", handler=charge, requires_approval=True), Tool(name="later", handler=hold.work)]
+            if with_old:
+                tools.append(Tool(name="old_tool", handler=old_tool, requires_approval=True))
+            return Agent(name="agent", model=TestModel(handler=model), tools=tools, tracing_provider=tracing)
+
+        session = ChatSession(agent(True), session_store=store)
+        session.send("pay")
+        await records(session, "turn_finished", 1)
+        approvals = [event for event in session.log.peek()[0] if isinstance(event, ApprovalEvent)]
+        charge_card = next(event for event in approvals if "charge" in event.path)
+        await session.close(keep=True)
+        session = await ChatSession.from_store(agent(False), store, session.id)
+        session.resume({charge_card.approval_id: {"approved": True}})
+        await asyncio.wait_for(hold.entered.wait(), 30)
+        await crash(session)
+        tracing.crashed = provider.crashed = False
+        await self._as_written_by_main(store, session.id)
+        restored = await ChatSession.from_store(agent(False), store, session.id)
+        notice = restored._wakes[0].text
+        hold.release.set()
+        await restored.close()
+        assert "no longer available" not in notice
+        assert "later(" in notice
+        if redacted:
+            assert "4111-1111" not in notice
+
     async def test_a_redactor_that_edits_in_place_leaves_the_tools_arguments_alone(self, db):
         """The session records a call's arguments through the trace redactor before the call runs. Given the very
         dict the tool was about to receive, a redactor that masks in place changed what the tool ran with, in a
