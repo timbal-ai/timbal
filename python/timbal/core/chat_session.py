@@ -600,7 +600,10 @@ def _own_part(memory: list[Any], llm_spans: list[Any]) -> list[Any]:
 
 
 def _tool_calls(
-    context: RunContext, dispatched: list[dict[str, Any]] | tuple = (), redact: Callable[[Any], Any] | None = None
+    context: RunContext,
+    dispatched: list[dict[str, Any]] | tuple = (),
+    redact: Callable[[Any], Any] | None = None,
+    resumed: bool = False,
 ) -> tuple[list[str], list[str]]:
     """A dead turn's tool calls: completed (an outcome stored) and unconfirmed (started, no outcome).
 
@@ -664,9 +667,10 @@ def _tool_calls(
                 span_of[index] = span
                 accounted.add(id(span))
 
-    # Where a call of the turn can be in memory: the batch that waited before its first model call (a resume's) and
-    # what its own steps added. Not further back, where an earlier turn's call may have the same id.
-    turns_part = (given[last_call:] if last_call is not None else []) + own
+    # Where a call of the turn can be in memory: what its own steps added, and for a resume (``resumed``) the batch
+    # that waited before its first model call. Not further back: there, also in what a turn that is not a resume was
+    # given, an earlier turn's call may have the same id.
+    turns_part = (given[last_call:] if resumed and last_call is not None else []) + own
     outputs = [span.output for span in children if span.path == llm_path]
     completed, unconfirmed = [], []
     for index, record in enumerate(dispatched):
@@ -697,12 +701,16 @@ def _tool_calls(
             completed.append(f"{call} → {_RESULT_WITHHELD if withheld else _outcome(span)}")
         else:
             unconfirmed.append(call)
+    # Records main wrote kept one call per id: a later call with an id it had seen has its span and no record. Its
+    # raw output is not quoted, as for a call main recorded.
+    by_main = any("seq" not in record for record in dispatched)
     for span in spans:  # ran with no record that accounts for it
         if id(span) in accounted:
             continue
         call = f"{span.path.rsplit('.', 1)[-1]}({_brief(span.input, 80)})"
         if _span_ended_by_itself(span):
-            completed.append(f"{call} → {_outcome(span)}")
+            withheld = by_main and not isinstance(span.error, dict)
+            completed.append(f"{call} → {_RESULT_WITHHELD if withheld else _outcome(span)}")
         else:
             unconfirmed.append(call)
     return completed, unconfirmed
@@ -2795,8 +2803,8 @@ class ChatSession:
         )
         # The arguments as the trace redactor leaves them, as a stored request holds them: a recovery notice shows
         # them, and the session store has no redactor of its own. Given the arguments themselves (one that masks a
-        # field by its name has nothing to match in a string cut at 200 characters), as a copy of its own: the trace
-        # hands a redactor copies, so one may mask in place, and these are the arguments the tool is about to run with.
+        # field by its name has nothing to match in a string cut at 200 characters), as a copy of its own: these are
+        # the arguments the tool is about to run with, and a redactor that masks in place would change them.
         redact = getattr(context._tracing_provider, "_trace_redactor", None)
         for call_id, name, arguments in calls:
             shown = _redacted(_own_copy(arguments), redact) if redact is not None else arguments
@@ -3362,7 +3370,14 @@ class ChatSession:
             asked = [event.get("text") or "" for event in events]
             if in_flight.get("wake") is not None:
                 asked.append(in_flight["wake"].get("text") or "")
-            unconfirmed = [f"{call.get('name') or '?'}({_brief(call.get('input'), 80)})" for call in calls]
+            # A record main wrote holds the arguments as the model gave them: not shown with a redactor configured
+            # (no run is stored to read the provider from: the agent's, resolved as a run resolves it).
+            provider = RunContext(tracing_provider=self._agent.tracing_provider)._tracing_provider
+            redact = getattr(provider, "_trace_redactor", None)
+            unconfirmed = [
+                f"{call.get('name') or '?'}({_brief('…' if redact and 'seq' not in call else call.get('input'), 80)})"
+                for call in calls
+            ]
             if resumed:
                 # It was acting on the user's answers to a parked turn. Answering it again would run again
                 # whatever followed them: a claimed approval protects its own call, not the tool that
@@ -3395,7 +3410,7 @@ class ChatSession:
             self._shown_events.update(event.get("id") for event in acted_on)
             # Calls the session recorded and the trace does not show (saved before them) are unconfirmed.
             completed, unconfirmed = _tool_calls(
-                context, calls, redact=getattr(context._tracing_provider, "_trace_redactor", None)
+                context, calls, redact=getattr(context._tracing_provider, "_trace_redactor", None), resumed=resumed
             )
             notice = {"completed": completed, "unconfirmed": unconfirmed, "taken": self._named_for_recovery(acted_on)}
         if self.on_dead_turn == "drop":

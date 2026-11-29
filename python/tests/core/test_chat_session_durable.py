@@ -2736,19 +2736,23 @@ class TestSteeredMessages:
 
     @staticmethod
     async def _as_written_by_main(store, session_id, arguments=None):
-        """The stored turn as main wrote it (a session mid-turn across the upgrade): each dispatch record its id,
-        name and the arguments the model gave as one string (``arguments``, by call id; else the record's own), with
-        no ``seq`` and no ``before_model``; no dispatch count, and steered events with no ``dispatched_before``."""
+        """The stored turn as main wrote it (a session mid-turn across the upgrade): one record per call id (main
+        skipped an id it had recorded), each its id, name and the arguments the model gave as one string
+        (``arguments``, by call id; else the record's own), with no ``seq`` and no ``before_model``; no dispatch
+        count, and steered events with no ``dispatched_before``."""
         snapshot = await store.load(session_id)
         flight = snapshot.in_flight
         flight.pop("dispatches", None)
+        firsts = {}
+        for record in flight["dispatched"]:
+            firsts.setdefault(record["id"], record)
         flight["dispatched"] = [
             {
                 "id": record["id"],
                 "name": record["name"],
                 "input": repr(arguments[record["id"]]) if arguments and record["id"] in arguments else record["input"],
             }
-            for record in flight["dispatched"]
+            for record in firsts.values()
         ]
         for event in flight.get("events", []):
             event.pop("dispatched_before", None)
@@ -3005,11 +3009,153 @@ class TestSteeredMessages:
         assert "charge({'order': 'A'}) → charged A" in notice
         assert "charge({'order': 'B'}) → charged B" in notice
 
+    @pytest.mark.parametrize("redacted", [False, True])
+    async def test_an_earlier_turns_call_is_not_taken_for_one_main_recorded(self, db, redacted):
+        """Turn one pays 5 under ``call_0`` and ends; turn two pays 500 under ``call_0`` and is cut, its call not yet
+        in the stored memory. Looked for in what turn two was given, main's record of the 500 payment found turn
+        one's call: listed as ``paid 5``, with turn one's arguments, and the 500 payment, which may have run, not
+        at all. What a turn that is not a resume was given is the earlier turns."""
+
+        def mask_card(value):
+            if isinstance(value, dict):
+                return {key: "[REDACTED]" if key == "card" else mask_card(item) for key, item in value.items()}
+            if isinstance(value, list):
+                return [mask_card(item) for item in value]
+            return value
+
+        provider, store = db
+        tracing = provider.configured(_trace_redactor=mask_card) if redacted else provider
+        gate = Gate()
+
+        def model(messages):
+            text = last_user_text(messages)
+            if "cut off by a server restart" in text:
+                return "recovered"
+            if messages[-1].role == "tool":
+                return "done"
+            amount = 5 if text == "first" else 500
+            call = ToolUseContent(id="call_0", name="pay", input={"card": "4111-1111", "amount": amount})
+            return Message(role="assistant", content=[call], stop_reason="tool_use")
+
+        async def pay(card: str, amount: int) -> str:  # noqa: ARG001
+            if amount == 500:
+                await gate.work()
+            return f"paid {amount}"
+
+        def agent():
+            return Agent(name="agent", model=TestModel(handler=model), tools=[pay], tracing_provider=tracing)
+
+        session = ChatSession(agent(), session_store=store)
+        session.send("first")
+        await records(session, "turn_finished", 1)
+        session.send("second")
+        await asyncio.wait_for(gate.entered.wait(), 30)
+        await crash(session)
+        tracing.crashed = provider.crashed = False
+        await self._as_written_by_main(store, session.id, {"call_0": {"card": "4111-1111", "amount": 500}})
+        restored = await ChatSession.from_store(agent(), store, session.id)
+        notice = restored._wakes[0].text
+        gate.release.set()
+        await restored.close()
+        assert "paid 5" not in notice and "'amount': 5}" not in notice
+        assert "Started but not confirmed" in notice and "pay(" in notice.split("Started but not confirmed")[1]
+        if redacted:
+            assert "4111-1111" not in notice
+
+    async def test_a_call_main_recorded_shows_no_arguments_when_nothing_of_the_turn_is_stored(self, db):
+        """Nothing of the dead turn is stored: the notice lists the calls the session recorded. Main's record holds
+        the arguments as the model gave them, which the trace redactor never saw: with one configured, they are not
+        shown (a record written now holds them as the redactor left them)."""
+
+        def mask_text(value):
+            if isinstance(value, str):
+                return value.replace("4111-1111", "[card]")
+            if isinstance(value, dict):
+                return {key: mask_text(item) for key, item in value.items()}
+            return value
+
+        provider, store = db
+        redacting = provider.configured(_trace_redactor=mask_text)
+        gate = Gate()
+
+        def model(messages):
+            if "cut off by a server restart" in last_user_text(messages):
+                return "recovered"
+            if messages[-1].role == "tool":
+                return "done"
+            call = ToolUseContent(id="call-pay", name="pay", input={"card": "4111-1111", "amount": 5})
+            return Message(role="assistant", content=[call], stop_reason="tool_use")
+
+        async def pay(card: str, amount: int) -> str:  # noqa: ARG001
+            await gate.work()
+            return "paid"
+
+        def agent():
+            return Agent(name="agent", model=TestModel(handler=model), tools=[pay], tracing_provider=redacting)
+
+        redacting.crashed = True  # the trace store keeps nothing of this turn
+        session = ChatSession(agent(), session_store=store)
+        session.send("pay")
+        await asyncio.wait_for(gate.entered.wait(), 30)
+        await crash(session)
+        redacting.crashed = provider.crashed = False
+        await self._as_written_by_main(store, session.id, {"call-pay": {"card": "4111-1111", "amount": 5}})
+        restored = await ChatSession.from_store(agent(), store, session.id)
+        notice = restored._wakes[0].text
+        gate.release.set()
+        await restored.close()
+        assert "4111-1111" not in notice
+        assert "pay(…)" in notice
+
+    async def test_a_later_call_with_an_id_main_recorded_has_no_raw_output_quoted(self, db):
+        """Main kept one record per id: with ids that repeat across steps, the second ``lookup`` under ``call_0``
+        has its span and no record, and was listed from its span's raw output, the card a ``tool_result`` guardrail
+        had replaced for the model."""
+        provider, store = db
+        hold = Gate()
+        rail = guardrail(
+            lambda text: text.replace("4111-1111", "[card]") if "4111-1111" in text else True,
+            stages=["tool_result"],
+            action="redact",
+            name="cards",
+        )
+
+        async def lookup(n: int) -> str:
+            return f"card {n} is 4111-1111"
+
+        def model(messages):
+            if "cut off by a server restart" in last_user_text(messages):
+                return "recovered"
+            results = sum(1 for message in messages if message.role == "tool")
+            steps = [("lookup", {"n": 1}), ("lookup", {"n": 2}), ("later", {})]
+            if results < len(steps):
+                name, arguments = steps[results]
+                call = ToolUseContent(id="call_0", name=name, input=arguments)
+                return Message(role="assistant", content=[call], stop_reason="tool_use")
+            return "done"
+
+        def agent():
+            tools = [lookup, Tool(name="later", handler=hold.work)]
+            return Agent(
+                name="agent", model=TestModel(handler=model), tools=tools, tracing_provider=provider, guardrails=[rail]
+            )
+
+        session = ChatSession(agent(), session_store=store)
+        session.send("go")
+        await asyncio.wait_for(hold.entered.wait(), 30)
+        await crash(session)
+        provider.crashed = False
+        await self._as_written_by_main(store, session.id)
+        restored = await ChatSession.from_store(agent(), store, session.id)
+        notice = restored._wakes[0].text
+        hold.release.set()
+        await restored.close()
+        assert "4111-1111" not in notice
+
     async def test_a_redactor_that_edits_in_place_leaves_the_tools_arguments_alone(self, db):
         """The session records a call's arguments through the trace redactor before the call runs. Given the very
-        dict the tool was about to receive, a redactor that masks in place (allowed: the trace hands it copies)
-        changed what the tool ran with, in a normal turn with no crash. The record holds the masked copy, the tool
-        its own arguments."""
+        dict the tool was about to receive, a redactor that masks in place changed what the tool ran with, in a
+        normal turn with no crash. The record holds the masked copy, the tool its own arguments."""
 
         def mask_in_place(value):
             if isinstance(value, dict) and "label" in value:
