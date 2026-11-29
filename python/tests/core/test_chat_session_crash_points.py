@@ -53,6 +53,9 @@ pytestmark = pytest.mark.usefixtures("loop_watchdog")
 
 SIDE_EFFECTS = ("work", "ship", "charge", "doit", "dig")
 RECOVERY = "cut off by a server restart"
+# A turn its user stopped before it started: its input is named to the next turn in a silent notice, kept
+# pending until a turn takes it (it starts none).
+STOPPED = "stopped before it started"
 WAKE_TEXT = "check the inbox"
 
 
@@ -896,14 +899,18 @@ async def _check(result, label):
     for name in client.must_not_run:
         assert calls[name] == 0, f"{label}: {name} ran after a stop was acknowledged"
     memory = await history(session)
-    notices = " ".join(texts(m) for m in memory if RECOVERY in texts(m))
+    # Also a stopped turn's notice no turn has taken yet: the next one reads it.
+    waiting = [event.text for event in session.store.pending_events() if STOPPED in event.text]
+    notices = " ".join([*(texts(m) for m in memory if RECOVERY in texts(m) or STOPPED in texts(m)), *waiting])
     taken = collections.Counter(
         event_id for m in memory for event_id in (m.get("metadata") or {}).get("event_ids") or []
     )
     for event_id, text in client.acked.items():
         assert taken[event_id] or f'"{text}"' in notices, f"{label}: acknowledged message {text!r} was lost"
     for text in client.acked_wakes:
-        assert any(text in texts(m) for m in memory), f"{label}: acknowledged wake {text!r} was lost"
+        assert any(text in texts(m) for m in memory) or f'"{text}"' in notices, (
+            f"{label}: acknowledged wake {text!r} was lost"
+        )
     twice = [event_id for event_id, count in taken.items() if count > 1]
     assert not twice, f"{label}: answered twice: {[client.acked.get(e, e) for e in twice]}"
     if len(result["writes"]) == 1:
@@ -917,7 +924,9 @@ async def _check(result, label):
     assert client.at_rest() and not session.parked, f"{label}: not settled: {session.state()}"
     await session.flush()
     stored = await store.load(session.id)
-    assert stored.in_flight is None and stored.pending == [] and stored.wakes == [], f"{label}: {stored}"
+    left = [event for event in stored.pending if STOPPED not in event.get("text", "")]
+    assert stored.in_flight is None and left == [] and stored.wakes == [], f"{label}: {stored}"
+    assert len(stored.pending) == len(waiting), f"{label}: stored pending {stored.pending}, live {waiting}"
     assert stored.head == session.head and not stored.parked, f"{label}: stored head/parked differ"
     root = await thread_root(session)
     hint = session._last_context._session_id if session._last_context is not None else None
