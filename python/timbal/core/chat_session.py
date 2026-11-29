@@ -557,44 +557,12 @@ def _outcome(span: Any) -> str:
     return _brief(span.error.get("message") if isinstance(span.error, dict) else span.output)
 
 
-def _turn_parts(memory: list[Any], llm_spans: list[Any]) -> tuple[list[Any], list[Any]]:
-    """A run's stored memory as what its first model call was given and what its own steps added after it (a model
-    call is given the agent's memory as it is: the history, the prompt, and what came before that call, a resume's
-    results among them); both empty when that cannot be told (that call is not stored, or the memory no longer
-    begins with what it was given: a compaction rewrote it)."""
-    given = llm_spans[0].input.get("messages") if llm_spans and isinstance(llm_spans[0].input, dict) else None
-    if not isinstance(given, list) or len(memory) < len(given) or memory[: len(given)] != given:
-        return [], []
-    return given, memory[len(given) :]
-
-
-def _told(messages: list[Any]) -> dict[tuple[Any, str], list[Any]]:
-    """The results ``messages`` hold, by the call they answer: a result answers the earliest call before it with its
-    id that has none yet (a later step starts once the earlier steps' results have joined memory). Not for calls of
-    one batch that share an id: their results join memory as each call ends, so which answers which is not known
-    there."""
-    told: dict[tuple[Any, str], list[Any]] = {}
-    unanswered: dict[Any, list[str | None]] = {}
-    for message in messages:
-        uses = _blocks(message, "tool_use")
-        batch_ids = [block.get("id") for block in uses]
-        for block in uses:
-            shared = batch_ids.count(block.get("id")) > 1
-            unanswered.setdefault(block.get("id"), []).append(None if shared else block.get("name") or "?")
-        for block in _blocks(message, "tool_result"):
-            names = unanswered.get(block.get("id"))
-            if names:
-                name = names.pop(0)
-                if name is not None:
-                    told.setdefault((block.get("id"), name), []).append(block)
-    return told
-
-
 def _tool_calls(context: RunContext, dispatched: list[dict[str, Any]] | tuple = ()) -> tuple[list[str], list[str]]:
-    """A dead turn's tool calls: finished (its result is in the turn's own memory, or its tool span ended by itself;
-    ``→ failed`` when the span says it raised) and those that may have run. What a call returned is not said: the
-    recovery turn continues the dead run, so what of its results the run stored is in its history, and read from
-    anywhere else a result can be another call's (a later call's with the id, the raw output a guardrail rewrote).
+    """A dead turn's tool calls, by what their own spans say (:func:`_span_outcome`): finished, failed, refused, or
+    calls that may have run. What a call returned is not said: the recovery turn continues the dead run, so what of
+    its results the run stored is in its history. Nor is memory read for what became of a call: a result there is
+    text, not a status (a timeout's error, a refusal and a tool's own output can read alike), and with ids that repeat
+    it can be another call's. A call with no span of its own may have run.
 
     The calls are the ones the session recorded before the agent ran them (``dispatched``, ``in_flight.dispatched``):
     in a durable session no call runs before its record is stored (:meth:`ChatSession._note_dispatch`), and the
@@ -608,13 +576,8 @@ def _tool_calls(context: RunContext, dispatched: list[dict[str, Any]] | tuple = 
     span is missing (platform delta saves leave out the running ones) and ids repeat (``call_0``), which span is
     whose is not known: those calls take no span, unless that tool's spans with the id are as many as its calls (calls
     with the id to one tool start in order too; a dispatch runs under the tool it names, so not where one is among
-    them). A span that ended cut (a shutdown, an interrupt) or waiting (an approval, a question) is no outcome. A
-    span no recorded call accounts for is listed as it is.
-
-    Its result in memory: in what the turn's own steps added after its first model call (in what that call was given,
-    after its last call, for one run before it: a resume's, a slash command's), the k-th result for an id and a tool
-    answers the k-th such call. Not where a compaction rewrote that memory, nor for calls of one batch that share an
-    id.
+    them). A tool span is one with the tool call id it ran for, also a tool named ``llm`` (whose path is the model
+    calls'). A span no recorded call accounts for is listed as it is.
 
     Records main wrote (no ``seq``: a session mid-turn across the upgrade) are listed by main's own rules
     (:func:`_tool_calls_as_main`), so such a notice is what main's would be.
@@ -625,18 +588,18 @@ def _tool_calls(context: RunContext, dispatched: list[dict[str, Any]] | tuple = 
 
     root = context.root_span()
     llm_path = f"{root.path}.llm"
+
+    def tool_call_id(span: Any) -> Any:
+        return span.metadata.get("tool_call_id") if isinstance(span.metadata, dict) else None
+
     children = [span for span in context._trace.as_records() if span.parent_call_id == root.call_id]
-    given, own = _turn_parts(
-        root.memory if isinstance(root.memory, list) else [], [span for span in children if span.path == llm_path]
+    spans = sorted(
+        (span for span in children if span.path != llm_path or tool_call_id(span) is not None),
+        key=lambda span: span.t0 or 0,
     )
-    told = _told(own)
-    last_call = max((i for i, message in enumerate(given) if _blocks(message, "tool_use")), default=None)
-    told_before = _told(given[last_call:]) if last_call is not None else {}
-    spans = sorted((span for span in children if span.path != llm_path), key=lambda span: span.t0 or 0)
     by_id: dict[Any, list[Any]] = {}
     for span in spans:
-        span_id = span.metadata.get("tool_call_id") if isinstance(span.metadata, dict) else None
-        by_id.setdefault(span_id, []).append(span)
+        by_id.setdefault(tool_call_id(span), []).append(span)
     calls_by_id: dict[Any, list[int]] = {}
     for index, record in enumerate(dispatched):
         calls_by_id.setdefault(record.get("id"), []).append(index)
@@ -680,19 +643,9 @@ def _tool_calls(context: RunContext, dispatched: list[dict[str, Any]] | tuple = 
     acted = {span.parent_call_id for span in context._trace.as_records()}
     completed, unconfirmed = [], []
     for index, record in enumerate(dispatched):
-        call_id, name = record.get("id"), record.get("name") or "?"
-        call = f"{name}({_brief(record.get('input'), 80)})"
+        call = _recorded_call(record)
         span = span_of.get(index)
-        results = (told_before if record.get("before_model") else told).get((call_id, name))
-        result = results.pop(0) if results else None
-        if span is not None:
-            outcome = _span_outcome(span, acted=span.call_id in acted)
-        elif result is not None:
-            # No span of its own (which is whose is not known, or none was stored): its result in the turn's memory.
-            # Something ran with its id when a span has it, whatever the tool: a dispatch runs under the one it names.
-            outcome = _result_outcome(result, ran=call_id in by_id)
-        else:
-            outcome = None
+        outcome = _span_outcome(span, acted=span.call_id in acted) if span is not None else None
         if outcome is None:
             unconfirmed.append(call)
         else:
@@ -709,30 +662,42 @@ def _tool_calls(context: RunContext, dispatched: list[dict[str, Any]] | tuple = 
     return completed, unconfirmed
 
 
+def _recorded_call(record: dict[str, Any]) -> str:
+    """A recorded call as the notice names it: its tool and its arguments as the trace redactor left them."""
+    return f"{record.get('name') or '?'}({_brief(record.get('input'), 80)})"
+
+
 def _unconfirmed_after_resume(in_flight: dict[str, Any], calls: list[dict[str, Any]], listed: list[str]) -> list[str]:
     """What an untraced resume may have run: the calls it approved, then its recorded calls (``listed``, one entry
-    each). An approved call it dispatched is the record of that dispatch, run before its first model call with the
-    approval's tool call id (``approved_ids``); one it did not dispatch is listed on its own. Matched by id, not by
-    how the two read: once a redactor masked them, two calls can read the same. An approval with no id of its own (a
-    sub-agent's, a slash command's) and approvals stored without ids (main wrote them) are matched by text, as main
-    did."""
+    each). An approved call is the record of its dispatch only where that record is one it could have authorized: a
+    call of the root agent's own run before the turn's first model call (a resume runs what waited first), by the
+    approval's tool call id, or by how the two read where it has none (a slash command's). One that is not (a
+    sub-agent's gate: the root's record is the call that runs the sub-agent) is listed on its own. Approvals stored
+    without these (``approved_calls``: main wrote the snapshot) are matched by text, as main did."""
     approved = in_flight.get("approved") or []
-    ids = in_flight.get("approved_ids")
-    if not isinstance(ids, list) or len(ids) != len(approved):
+    entries = in_flight.get("approved_calls")
+    if not isinstance(entries, list) or len(entries) != len(approved):
         return [*approved, *(call for call in listed if call not in approved)]
-    waiting: dict[Any, int] = {}
-    for call in calls:
-        if call.get("before_model"):
-            waiting[call.get("id")] = waiting.get(call.get("id"), 0) + 1
+    waited = [call for call in calls if call.get("before_model")]
+    taken: set[int] = set()
     alone = []
-    for call_id, text in zip(ids, approved, strict=True):
-        if call_id is None:
-            if text not in listed:
-                alone.append(text)
-        elif waiting.get(call_id, 0) > 0:
-            waiting[call_id] -= 1  # its dispatch is listed
-        else:
+    for entry, text in zip(entries, approved, strict=True):
+        root, call_id = (
+            isinstance(entry, dict) and entry.get("root"),
+            entry.get("id") if isinstance(entry, dict) else None,
+        )
+        found = None
+        if root:
+            for index, call in enumerate(waited):
+                if index not in taken and (
+                    call.get("id") == call_id if call_id is not None else _recorded_call(call) == text
+                ):
+                    found = index
+                    break
+        if found is None:
             alone.append(text)
+        else:
+            taken.add(found)
     return [*alone, *listed]
 
 
@@ -756,21 +721,6 @@ def _span_outcome(span: Any, *, acted: bool = False) -> str | None:
     if code == "cancelled" and status.get("reason") == "approval_denied":
         return None if acted else "denied"
     return None
-
-
-# The texts the agent writes as a call's result for one it did not run to its end (agent.py).
-_NOT_RUN_RESULTS = (("[Blocked by guardrail]", "blocked"), ("[Approval denied]", "denied"), ("[Interrupted]", None))
-
-
-def _result_outcome(result: dict[str, Any], *, ran: bool) -> str | None:
-    """What a call's result in memory says became of it, for a call with no span of its own: refused or interrupted
-    by the texts the agent writes for those, else finished; ``"failed"`` when no span with its id is stored at all
-    (a call to a tool the agent does not have: the result is the agent's error, nothing ran)."""
-    text = " ".join(block.get("text", "") for block in _blocks(result, "text")).lstrip()
-    for prefix, outcome in _NOT_RUN_RESULTS:
-        if text.startswith(prefix):
-            return outcome
-    return "" if ran else "failed"
 
 
 def _tool_calls_as_main(
@@ -2659,10 +2609,10 @@ class ChatSession:
                 in_flight["resume"] = _dump_resume(resume) if self._session_store is not None else {}
                 in_flight["answer_format"] = ANSWER_FORMAT
                 approved = self._approved_calls(resume)
-                # Texts, as main stores them (a rollback reads them so), and their tool call ids: a recovery matches
-                # an approved call to the record of its dispatch by id (_unconfirmed_after_resume).
-                in_flight["approved"] = [text for _, text in approved]
-                in_flight["approved_ids"] = [call_id for call_id, _ in approved]
+                # Texts, as main stores them (a rollback reads them so), and what a recovery matches an approved call
+                # to its dispatch by (_unconfirmed_after_resume).
+                in_flight["approved"] = [text for _, _, text in approved]
+                in_flight["approved_calls"] = [{"id": call_id, "root": root} for call_id, root, _ in approved]
             # Stored from now, not from the turn's first event: what it took (messages, a wake, answers) is no
             # longer pending, and a restart before that event would lose it. A turn that never started is put
             # back by recovery (nothing of it stored), or here, below, if this process sees it end first.
@@ -3239,8 +3189,9 @@ class ChatSession:
                 # (Stored as closed, a row that could not be deleted is never restored.)
                 self.close_error = e
 
-    def _approved_calls(self, values: dict[str, Any]) -> list[tuple[Any, str]]:
-        """The gated calls a resume lets run, by tool call id, as the recovery notice names them."""
+    def _approved_calls(self, values: dict[str, Any]) -> list[tuple[Any, bool, str]]:
+        """The gated calls a resume lets run, as the recovery notice names them: each with its tool call id and whether
+        it is the root agent's own call (a sub-agent's gate carries the root's call id, not its own)."""
         if self._last_context is None:
             return []
         # As the turn's records hold a call's arguments (through the trace redactor, _note_dispatch): the notice lists
@@ -3251,10 +3202,8 @@ class ChatSession:
             if _approves(values.get(approval["approval_id"])):
                 parent, _, name = approval.get("path", "?").rpartition(".")
                 shown = _brief(_redacted(approval.get("input"), redact), 200)
-                # The root agent's own call: its record has the id. A sub-agent's gate carries the root's call id
-                # (the call that runs the sub-agent), which is not its own: none, and it is matched by text.
-                call_id = approval.get("tool_call_id") if parent == self._agent._path else None
-                calls.append((call_id, f"{name}({_brief(shown, 80)})"))
+                root = parent == self._agent._path
+                calls.append((approval.get("tool_call_id") if root else None, root, f"{name}({_brief(shown, 80)})"))
         return calls
 
     def _abandon_question(self, reason: str) -> None:

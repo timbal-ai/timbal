@@ -2799,6 +2799,80 @@ class TestWhatTheNoticeSaysOfACall:
         assert charged
         assert "→ denied" not in notice and "pipeline({})" in notice.split("Started but not confirmed")[1]
 
+    async def test_a_tool_named_llm_is_read_from_its_own_span(self, db):
+        """A tool named ``llm`` ran and finished; the next is cut. Its span's path is the model calls' (``agent.llm``),
+        so it was taken for one, and with no span the call read as failed: a retry for work that finished."""
+        provider, store = db
+        hold = Gate()
+
+        def llm(question: str) -> str:  # noqa: ARG001
+            return "42"
+
+        def agent():
+            model = TestModel(handler=_steps_model([("llm", "call-l", {"question": "why"}), ("work", "call-w", {})]))
+            tools = [Tool(name="llm", handler=llm), Tool(name="work", handler=hold.work)]
+            return Agent(name="agent", model=model, tools=tools, tracing_provider=provider)
+
+        notice = await _notice_after_a_crash(provider, store, agent, "go", hold)
+        completed, unconfirmed = notice.split("Started but not confirmed")
+        assert "llm({'question': 'why'})" in completed and "→ failed" not in notice and "work({})" in unconfirmed
+
+    async def test_a_sub_agents_approval_and_a_later_root_call_that_read_the_same_are_each_listed(self, db):
+        """``helper`` (a sub-agent) asks for the gated ``tag('green')``, approved; the root then calls ``tag('blue')``
+        under another id; nothing of the resumed run is stored. A field redactor masks both labels: matched by text,
+        the sub-agent's approval took the root's later call for its own, and one ``tag`` was listed."""
+
+        def mask_label(value):
+            if isinstance(value, dict):
+                return {key: "[masked]" if key == "label" else mask_label(item) for key, item in value.items()}
+            return value
+
+        provider, store = db
+        redacting = provider.configured(_trace_redactor=mask_label)
+        hold = Gate()
+
+        async def tag(label: str) -> str:
+            if label == "blue":
+                await hold.work()
+            return "tagged"
+
+        def sub_model(messages):
+            if sum(1 for message in messages if message.role == "tool") == 0:
+                call = ToolUseContent(id="sub-1", name="tag", input={"label": "green"})
+                return Message(role="assistant", content=[call], stop_reason="tool_use")
+            return "sub done"
+
+        def agent():
+            helper = Agent(
+                name="helper",
+                description="tags",
+                model=TestModel(handler=sub_model),
+                tools=[Tool(name="tag", handler=tag, requires_approval=True)],
+            )
+            steps = [("helper", "call-h", {"prompt": "tag the first"}), ("tag", "call-t", {"label": "blue"})]
+            return Agent(
+                name="agent",
+                model=TestModel(handler=_steps_model(steps)),
+                tools=[helper, Tool(name="tag", handler=tag)],
+                tracing_provider=redacting,
+            )
+
+        session = ChatSession(agent(), session_store=store)
+        session.send("tag")
+        await records(session, "turn_finished", 1)
+        approval = next(event for event in session.log.peek()[0] if isinstance(event, ApprovalEvent))
+        redacting.crashed = True  # nothing of the resumed run is stored
+        session.resume({approval.approval_id: True})
+        await asyncio.wait_for(hold.entered.wait(), 30)
+        await crash(session)
+        redacting.crashed = provider.crashed = False
+        restored = await ChatSession.from_store(agent(), store, session.id)
+        notice = restored._wakes[-1].text if restored._wakes else ""
+        hold.release.set()
+        await restored.close()
+        assert notice.count("tag({'label': '[masked]'})") == 2, notice
+        assert "helper(" in notice and "green" not in notice and "blue" not in notice
+
 
 def test_a_span_whose_input_holds_a_default_takes_no_other_calls_status():
     """``charge`` has ``default_params={"currency": "EUR"}``: its span's input holds the default. Two calls under
@@ -2834,9 +2908,10 @@ def test_a_call_a_now_message_cut_may_have_run():
     assert _tool_calls(context, [{"id": "c1", "name": "fetch", "input": "{}", "seq": 1}]) == ([], ["fetch({})"])
 
 
-def test_a_call_to_a_tool_the_agent_does_not_have_reads_as_failed():
+def test_a_call_to_a_tool_the_agent_does_not_have_may_have_run():
     """The model called ``ghost``, which the agent does not have: no span, and the agent's error as its result in
-    memory. It read as a call that completed."""
+    memory. Read from memory it was a call that completed; a result is text, not a status, so with no span of its
+    own the call may have run (nothing did)."""
     from timbal.core.chat_session import _tool_calls
 
     given = [{"role": "user", "content": [{"type": "text", "text": "go"}]}]
@@ -2850,10 +2925,82 @@ def test_a_call_to_a_tool_the_agent_does_not_have_reads_as_failed():
         },
     ]
     context = _dead_run(given, own, [({"role": "assistant"}, "success")], [])
-    assert _tool_calls(context, [{"id": "c1", "name": "ghost", "input": "{}", "seq": 1}]) == (
-        ["ghost({}) → failed"],
+    assert _tool_calls(context, [{"id": "c1", "name": "ghost", "input": "{}", "seq": 1}]) == ([], ["ghost({})"])
+
+
+def _with_one_id(*calls):
+    """Records of calls that share ``call_0``, in order (``(tool, arguments)``)."""
+    return [
+        {"id": "call_0", "name": name, "input": arguments, "seq": i + 1} for i, (name, arguments) in enumerate(calls)
+    ]
+
+
+def test_a_timed_out_call_whose_id_a_later_call_reuses_may_have_run():
+    """``measure`` timed out and the next step's ``measure`` reused its id; the process died in the second, its span
+    not stored. The first's error result in memory read as its having completed, though its span says it timed out."""
+    from timbal.core.chat_session import _tool_calls
+
+    given = [{"role": "user", "content": [{"type": "text", "text": "go"}]}]
+    own = [
+        {"role": "assistant", "content": [{"type": "tool_use", "id": "call_0", "name": "measure", "input": {"n": 1}}]},
+        {
+            "role": "tool",
+            "content": [{"type": "tool_result", "id": "call_0", "content": [{"type": "text", "text": "RunTimeout"}]}],
+        },
+    ]
+    context = _dead_run(given, own, [({"role": "assistant"}, "success")], [])
+    _span(context, "s-1", "measure", "call_0", {"n": 1}, output=None, code="timeout")
+    completed, unconfirmed = _tool_calls(context, _with_one_id(("measure", "{'n': 1}"), ("measure", "{'n': 2}")))
+    assert completed == [] and unconfirmed == ["measure({'n': 1})", "measure({'n': 2})"]
+
+
+def test_a_call_to_a_missing_tool_under_another_calls_id_may_have_run():
+    """``lookup`` ran under ``call_0``; the next step called ``nope`` (which the agent does not have) under ``call_0``
+    too, and its error result is in memory. That some span has the id said ``nope`` ran: both read as completed."""
+    from timbal.core.chat_session import _tool_calls
+
+    def step(name, text):
+        return [
+            {"role": "assistant", "content": [{"type": "tool_use", "id": "call_0", "name": name, "input": {}}]},
+            {
+                "role": "tool",
+                "content": [{"type": "tool_result", "id": "call_0", "content": [{"type": "text", "text": text}]}],
+            },
+        ]
+
+    given = [{"role": "user", "content": [{"type": "text", "text": "go"}]}]
+    context = _dead_run(
+        given,
+        step("lookup", "2 unread") + step("nope", "No tool named 'nope'"),
+        [({"role": "assistant"}, "success")] * 2,
         [],
     )
+    _span(context, "s-1", "lookup", "call_0", {}, output="2 unread")
+    completed, unconfirmed = _tool_calls(context, _with_one_id(("lookup", "{}"), ("nope", "{}")))
+    assert completed == ["lookup({})"] and unconfirmed == ["nope({})"]
+
+
+def test_a_tool_whose_output_reads_like_a_refusal_is_not_read_as_refused():
+    """A tool ran and returned text that starts with ``[Approval denied]``; its span was not stored. Read from memory,
+    it was a call a person denied. A result is text, not a status: with no span of its own it may have run."""
+    from timbal.core.chat_session import _tool_calls
+
+    given = [{"role": "user", "content": [{"type": "text", "text": "go"}]}]
+    own = [
+        {"role": "assistant", "content": [{"type": "tool_use", "id": "c1", "name": "audit", "input": {}}]},
+        {
+            "role": "tool",
+            "content": [
+                {
+                    "type": "tool_result",
+                    "id": "c1",
+                    "content": [{"type": "text", "text": "[Approval denied] 3 times today"}],
+                }
+            ],
+        },
+    ]
+    context = _dead_run(given, own, [({"role": "assistant"}, "success")], [])
+    assert _tool_calls(context, [{"id": "c1", "name": "audit", "input": "{}", "seq": 1}]) == ([], ["audit({})"])
 
 
 class TestSteeredMessages:
@@ -4069,10 +4216,11 @@ class TestSteeredMessages:
 
     @pytest.mark.parametrize("steered", [False, True], ids=["stored", "trace_away"])
     async def test_a_tool_call_id_used_again_for_the_same_tool_is_each_call(self, db, steered):
-        """A model that gives every call of one tool the same id (``call_0`` each step): each call is listed with
-        its own outcome. ``stored``: the trace holds the first two (each paired with its own result, not the last
-        one's), the third is cut. ``trace_away``: nothing is stored after a message steered in after the first,
-        and the second, made for it, is listed as one that may have run (it was folded into the first)."""
+        """A model that gives every call of one tool the same id (``call_0`` each step): each call is listed once.
+        ``stored``: the trace holds the first two calls' spans, the third is cut before its span is stored; which
+        span is whose is not known for three calls and two spans of one tool and one id, so all three may have run
+        (none takes another's outcome). ``trace_away``: nothing is stored after a message steered in after the
+        first, and the second, made for it, is listed as one that may have run (it was folded into the first)."""
         provider, store = db
         entered, release, amounts = {}, {}, []
         last = 2 if steered else 3
@@ -4113,9 +4261,9 @@ class TestSteeredMessages:
         if steered:
             assert "charge({'amount': 1})" in notice and '"also charge 2"' in notice
         else:
-            completed, unconfirmed = notice.split("Started but not confirmed")
-            assert "charge({'amount': 1})" in completed and "charge({'amount': 2})" in completed
-            assert "charge({'amount': 3})" in unconfirmed
+            unconfirmed = notice.split("Started but not confirmed")[1]
+            for amount in (1, 2, 3):
+                assert f"charge({{'amount': {amount}}})" in unconfirmed
         await records(restored, "turn_finished", 1, after=after_restore(restored))
         assert amounts == []
         await restored.close()
@@ -5925,8 +6073,8 @@ class TestAnswersAreStoredAsTheGateReadsThem:
         provider, store = db
         session, approval = await parked_on_a_price(provider, store, [])
         calls = session._approved_calls({approval.approval_id: answer})
-        assert [text.split("(")[0] for _, text in calls] == (["charge"] if approves else [])
-        assert all(call_id == approval.tool_call_id for call_id, _ in calls)
+        assert [text.split("(")[0] for _, _, text in calls] == (["charge"] if approves else [])
+        assert all(call_id == approval.tool_call_id and root for call_id, root, _ in calls)
         await session.close()
 
 
