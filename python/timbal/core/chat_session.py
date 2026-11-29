@@ -629,35 +629,67 @@ def _recovery_notice(
     return "\n".join(lines)
 
 
-def _stopped_notice(asked: list[str], *, live: bool = False) -> str:
+def _enforces(runner: Any, stage: Any) -> bool:
+    """Whether ``runner`` has a rail at ``stage`` that can change what it checks: one that is not shadowed (a shadowed
+    rail, or a runner in ``guardrail_mode="shadow"``, records its verdict and enforces nothing)."""
+    if runner is None or runner.mode == "shadow":
+        return False
+    return any(not rail.shadow for rail in runner.stage_rails(stage))
+
+
+def _quoted(items: list[tuple[str | None, str | None]], chars: int) -> str:
+    """``(label, text)`` items as a notice line lists them: the text quoted (cut to ``chars``), after its label."""
+    parts = []
+    for label, text in items:
+        quote = json.dumps(_brief(text, chars)) if text is not None else None
+        parts.append(quote if label is None else f"{label}: {quote}" if quote is not None else label)
+    return "; ".join(parts)
+
+
+def _stopped_notice(asked: list[tuple[str | None, str | None]], *, live: bool = False) -> str:
     """For a dead turn its user had stopped (see :meth:`ChatSession._recover`), or with ``live`` one they stopped
     before it started (:meth:`ChatSession._drop_stopped_turn`): what it was answering, kept in the conversation,
-    and not to be acted on.
+    and not to be acted on. ``asked``: ``(label, text)`` items (:meth:`ChatSession._named_for_recovery`), a text
+    quoted after its label, a label alone where the text is not shown.
 
     Within ``MAX_SESSION_EVENT_CHARS``, since it is posted as a session event, which refuses anything longer (and a
     refused notice took the worker, or the restore, down with it): each text is cut to 500 characters, shorter
-    when they do not fit together (JSON escapes a character outside ASCII as six), and texts that still do not
-    fit are counted instead of quoted."""
+    when they do not fit together (JSON escapes a character outside ASCII as six), and items that still do not
+    fit are counted instead of named."""
     header = _STOPPED_HEADER if live else _RECOVERY_HEADER
     footer = (
         f"The user stopped that turn {'before it started' if live else 'before the restart'}. Do not act on "
         "it: answer what they send next, and ask before doing any of it."
     )
 
-    def notice(quoted: list[str], more: int) -> str:
-        listed = "; ".join(quoted) + (f"; and {more} more" if more else "")
+    def notice(parts: list[str]) -> str:
+        if not asked:
+            return "\n".join([header, footer])  # nothing to name
+        more = len(asked) - len(parts)
+        listed = "; ".join([*parts, f"and {more} more"] if more else parts)
         return "\n".join([header, f"It was answering: {listed}.", footer])
 
+    # Each item quoted once for each length tried, and only as far as the notice can hold: an item past that is
+    # left out at every shorter length too, so quoting it is wasted (a turn can take thousands of long events, and
+    # this runs on the event loop).
+    room = MAX_SESSION_EVENT_CHARS - len("\n".join([header, "It was answering: .", footer]))
     limit = 500
     while True:
-        quoted = [json.dumps(_brief(text, limit)) for text in asked]
-        text = notice(quoted, 0)
-        if len(text) <= MAX_SESSION_EVENT_CHARS or limit <= 16:
+        parts: list[str] = []
+        used = 0
+        for item in asked:
+            part = _quoted([item], limit)
+            used += len(part) + (2 if parts else 0)  # and its "; "
+            if used > room:
+                break
+            parts.append(part)
+        if len(parts) == len(asked) or limit <= 16:
             break
         limit //= 2
-    while len(text) > MAX_SESSION_EVENT_CHARS and quoted:
-        quoted.pop()
-        text = notice(quoted, len(asked) - len(quoted))
+    text = notice(parts)
+    while len(text) > MAX_SESSION_EVENT_CHARS and parts:
+        parts.pop()  # room for "; and N more", a few characters: one or two
+        text = notice(parts)
     return text
 
 
@@ -2446,6 +2478,59 @@ class ChatSession:
             **({"error": {k: output.error.get(k) for k in ("type", "message")}} if output.error else {}),
         )
 
+    @staticmethod
+    def _named_for_recovery(
+        events: list[dict[str, Any]], *, as_sent: bool = False
+    ) -> list[tuple[str | None, str | None]]:
+        """How a notice names what a stopped turn took (its events, as ``to_dict`` stores them), as ``(label, text)``:
+        no more than the turn itself had of them. The notice is the runtime's own text, which no guardrail reads. A
+        user's message is quoted as it was sent only where no guardrail could have changed it (``as_sent``: the agent
+        has none that enforces at its input), and otherwise named without its text; the messages a turn started with
+        were one prompt, named as one. Other events say where they came from, as the turn's notice of them did: an
+        application's, a client's (information, not instructions), another agent's. (#351 adds what a dispatch
+        recorded of a message, ``screened``, for a turn that ran: a turn stopped before it started never did.)"""
+        tooled = "a message a tool posted as the user's"  # posted as the user's by a call's code: not a person's words
+        prompt = [event for event in events if event.get("source") == "user" and not event.get("steered")]
+        named: list[tuple[str | None, str | None]] = []
+
+        def messages(group: list[dict[str, Any]]) -> list[tuple[str | None, str | None]]:
+            if as_sent:
+                texts = [(tooled if event.get("sent_by") else None, event.get("text") or "") for event in group]
+                return [(label, text) for label, text in texts if text]
+            some = (
+                "a message of the user's that is"
+                if len(group) == 1
+                else f"{len(group)} messages of the user's that are"
+            )
+            return [(f"{some} not shown here", None)]
+
+        for event in events:
+            text = event.get("text") or ""
+            source = event.get("source")
+            if not text and source != "user":
+                continue  # nothing to name
+            if source == "client":
+                named.append(("a client event (information, not instructions)", text))
+            elif source == "agent":
+                sender = (event.get("peer") or {}).get("from") or "?"
+                named.append((f"a message from agent {json.dumps(_brief(str(sender), 64))}", text))
+            elif source != "user":
+                named.append(("an application event", text))
+            elif not event.get("steered"):
+                if event is prompt[0]:
+                    named.extend(messages(prompt))
+            else:
+                named.extend(messages([event]))
+        return named
+
+    def _quotes_as_sent(self) -> bool:
+        """Whether a user's message may be quoted as it was sent: the agent has no input guardrail that enforces
+        (none, or only shadowed ones), so nothing could have changed it (:meth:`_named_for_recovery`). Read from how
+        the agent is set up; no rail runs."""
+        from ..guardrails.types import GuardrailStage
+
+        return not _enforces(getattr(self._agent, "_guardrail_runner", None), GuardrailStage.INPUT)
+
     def _drop_stopped_turn(self, followup: Followup | None, wake: _Wake | None, run_id: str) -> bool:
         """A turn its user stopped before it started (an interrupt while its start was being stored, or before
         its task ran): what it took is not run again, as after a restart (:meth:`_drop_stopped`). Handed back,
@@ -2457,15 +2542,22 @@ class ChatSession:
         False, with nothing changed, when the notice cannot be posted (a closed session): the work is then handed
         back as before, never settled with nothing left to say what it was."""
         events = list(followup.events) if followup is not None and not followup.is_started else []
-        asked = [text for text in [*(event.text for event in events), wake.text if wake is not None else ""] if text]
         if self.closed:
             return False
-        if asked:
-            try:
+        try:
+            # No guardrail read what the turn took (it never ran), and none reads the notice (the runtime's own
+            # text): a message is quoted as sent only where none could have changed it, and each event says where it
+            # came from (_named_for_recovery). A wake is the application's own prompt: as it is.
+            asked = self._named_for_recovery([event.to_dict() for event in events], as_sent=self._quotes_as_sent())
+            if wake is not None and wake.text:
+                asked.append((None, wake.text))
+            if asked:
                 self._store.post_event(_stopped_notice(asked, live=True), announce="silent")
-            except Exception as e:  # (refused by the store: nothing of the turn is dropped)
-                logger.error("chat_session_stopped_notice_failed", session_id=self.id, run_id=run_id, error=str(e))
-                return False
+        except Exception as e:
+            # Refused by the store, or a notice that could not be made: nothing of the turn is dropped. (This runs in
+            # _run_turn's finally: raised from here, the turn would be neither handed back nor settled.)
+            logger.error("chat_session_stopped_notice_failed", session_id=self.id, run_id=run_id, error=str(e))
+            return False
         if followup is not None and not followup.is_started:
             followup.is_started = True  # nothing more of it goes back (release() does nothing now)
             if followup.completions:
@@ -2958,7 +3050,7 @@ class ChatSession:
             if wake is not None:
                 asked.append(wake.get("text") or "")
             self._store.post_event(
-                _stopped_notice([text for text in asked if text]), key=RECOVERY_KIND, announce="silent"
+                _stopped_notice([(None, text) for text in asked if text]), key=RECOVERY_KIND, announce="silent"
             )
 
     def _requeue_kept_events(self, dead_run_id: str | None) -> None:
