@@ -456,6 +456,19 @@ class Client:
                 self.session.withdraw(event.id)  # as the route does before its 503
         return False
 
+    async def post(self, text, mode=None) -> bool:
+        """A message posted as the user's through the session's task store (``store.post_event``,
+        ``post_session_event``), as an application's code posts one, then flushed. No route: one the store
+        did not take is not withdrawn, and may still be answered. True: it was stored."""
+        if not self._alive():
+            return False
+        event = self.session.store.post_event(text, source="user", mode=mode)
+        mark = self.session.mark()
+        if await self.stored() or (self._alive() and self.session.stored_since(mark)):
+            self.acked[event.id] = text
+            return True
+        return False
+
     async def agent(self, text, *, message_id, priority="normal") -> bool:
         """A message from another agent, as ``POST .../agent_messages`` takes it. True: it was acknowledged."""
         from timbal.core.peers import PeerRejected
@@ -571,6 +584,14 @@ async def steered(c):
     await c.settle()
 
 
+async def steered_through_the_store(c):
+    """As ``steered``, with the steered message posted as the user's through the task store, not ``send()``."""
+    await c.send("work")
+    if await c.until(lambda: c.calls["work"] or c.at_rest()):
+        await c.post("also", mode="steer")
+    await c.settle()
+
+
 async def approved(c):
     await c.send("pay")
     await c.settle()  # parks on the approval, answers it, runs the charge
@@ -589,6 +610,17 @@ async def woken(c):
 async def interrupted(c):
     await c.send("work")
     if await c.until(lambda: c.calls["work"] or c.at_rest()):
+        await c.send("stop", mode="interrupt")
+    await c.settle()
+
+
+async def steered_then_interrupted(c):
+    """A message steered into the running turn, then the turn stopped (whether the turn took it first is up to the
+    timing). A restart neither loses it nor answers it twice. (Where it goes when the stopped turn took it and its
+    stored run does not show it is not checked here: ``TestSteeredMessages`` pins that, a known gap.)"""
+    await c.send("work")
+    if await c.until(lambda: c.calls["work"] or c.at_rest()):
+        await c.send("also", mode="steer")
         await c.send("stop", mode="interrupt")
     await c.settle()
 
@@ -695,10 +727,12 @@ SCENARIOS = {
     "two_steps": two_steps,
     "queued": queued,
     "steered": steered,
+    "steered_through_the_store": steered_through_the_store,
     "approved": approved,
     "questioned": questioned,
     "woken": woken,
     "interrupted": interrupted,
+    "steered_then_interrupted": steered_then_interrupted,
     "interrupted_as_it_ends": interrupted_as_it_ends,
     "cut_now": cut_now,
     "batch": batch,
