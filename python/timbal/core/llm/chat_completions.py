@@ -22,8 +22,25 @@ if TYPE_CHECKING:
     from .registry import _ProviderConfig
 
 
-def _tool_media_text(call_id: str | None, tool_name: str | None, parts: list[dict[str, Any]]) -> tuple[str, str]:
-    """(label put before a tool call's parts in the user message, note for a tool message left with no text)."""
+def _call_name(call: tuple[int, int, str | None] | None, position: int, total: int) -> str:
+    """Name a tool result in a label by its tool and which of the assistant turn's calls it answers.
+
+    ``call`` is (place among the turn's calls, number of calls, tool name), from the assistant
+    message: the order the model wrote its calls in, which results do not keep (they are added as
+    they finish). A result whose call is not in the preceding assistant message (a history built by
+    hand or passed as ``messages=``) gets its place among the results instead. Never the call id: a model can read an id as content. GPT-4o mini,
+    asked for a code shown in a tool's image, answered with the first characters of the id in the
+    label before it.
+    """
+    if call is not None:
+        index, n_calls, tool_name = call
+        name = f"the {tool_name} tool" if tool_name else "the tool"
+        return name + (f" (call {index} of {n_calls})" if n_calls > 1 else "")
+    return f"tool result {position} of {total}" if total > 1 else "the tool"
+
+
+def _tool_media_text(call: str, total: int, parts: list[dict[str, Any]]) -> tuple[str, str]:
+    """(label put before a result's parts in the user message, note for a tool message left with no text)."""
     n_images = sum(1 for part in parts if part.get("type") == "image_url")
     if n_images != len(parts):
         what, where = "Output", "The output is"
@@ -31,15 +48,35 @@ def _tool_media_text(call_id: str | None, tool_name: str | None, parts: list[dic
         what, where = "Image", "The image is"
     else:
         what, where = f"{n_images} images", f"The {n_images} images are"
-    call = "tool call" + (f" {call_id}" if call_id else "") + (f" ({tool_name})" if tool_name else "")
-    return f"{what} returned by {call}:", f"{where} in the next message."
+    if total > 1:
+        # Name the label too: the notes of several media-only results are otherwise the same text.
+        note = f'{where} in the user message after the tool results, labelled "{call}".'
+    else:
+        note = f"{where} in the user message after this tool result."
+    return f"{what} returned by {call}:", note
 
 
-def _reference_interleaved_media(content: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-    """Put the same numbered reference at the original position and beside the moved attachment."""
+def _text_follows_media(content: list[dict[str, Any]]) -> bool:
+    """Whether a part with visible text comes after an attachment."""
+    seen_media = False
+    for part in content:
+        if part.get("type") != "text":
+            seen_media = True
+        elif seen_media and (part.get("text") or "").strip():
+            return True
+    return False
+
+
+def _reference_interleaved_media(
+    content: list[dict[str, Any]], number: int
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], int]:
+    """Put the same numbered reference at the original position and beside the moved attachment.
+
+    ``number`` is the last reference used for an earlier result of the turn: the references share
+    the one user message, so they continue across results instead of starting again at 1.
+    """
     tool_parts = []
     attachments = []
-    number = 0
     for part in content:
         if part.get("type") == "text":
             tool_parts.append(part)
@@ -48,32 +85,17 @@ def _reference_interleaved_media(content: list[dict[str, Any]]) -> tuple[list[di
             reference = {"type": "text", "text": f"[Attachment {number}]"}
             tool_parts.append(reference)
             attachments.extend((reference, part))
-    return tool_parts, attachments
+    return tool_parts, attachments, number
 
 
-def move_tool_result_media(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Move the parts a ``role: tool`` message cannot carry into a ``role: user`` message.
-
-    For providers that require text-only tool results, group attachments by call in one user
-    message after all tool results for the turn. Keep text in the tool message, with numbered
-    references when media and text are interleaved. Media-only results get a short note.
-    """
+def _move_run_media(run: list[dict[str, Any]], calls: dict[str, tuple[int, int, str | None]]) -> list[dict[str, Any]]:
+    """The tool messages of one run with their media moved out, then the user message holding it."""
     out: list[dict[str, Any]] = []
-    tool_names: dict[str, str | None] = {}
     moved: list[dict[str, Any]] = []
-    for message in messages:
-        role = message.get("role")
-        if role != "tool" and moved:
-            out.append({"role": "user", "content": moved})
-            moved = []
-        if role == "assistant":
-            tool_names = {
-                call["id"]: (call.get("function") or {}).get("name")
-                for call in message.get("tool_calls") or ()
-                if call.get("id")
-            }
+    number = 0
+    for position, message in enumerate(run, 1):
         content = message.get("content")
-        if role != "tool" or not isinstance(content, list):
+        if not isinstance(content, list):
             out.append(message)
             continue
         text_parts = [part for part in content if part.get("type") == "text"]
@@ -81,18 +103,51 @@ def move_tool_result_media(messages: list[dict[str, Any]]) -> list[dict[str, Any
         if not media:
             out.append(message)
             continue
-        call_id = message.get("tool_call_id")
-        label, note = _tool_media_text(call_id, tool_names.get(call_id), media)
+        call = _call_name(calls.get(message.get("tool_call_id")), position, len(run))
+        label, note = _tool_media_text(call, len(run), media)
         if not any((part.get("text") or "").strip() for part in text_parts):
             text_parts = [{"type": "text", "text": note}]
-        elif content[: len(text_parts)] != text_parts:
+        elif _text_follows_media(content):
             # A caption follows an attachment. Keep their relative positions visible.
-            text_parts, media = _reference_interleaved_media(content)
+            text_parts, media, number = _reference_interleaved_media(content, number)
         out.append({**message, "content": text_parts})
         moved.append({"type": "text", "text": label})
         moved.extend(media)
     if moved:
         out.append({"role": "user", "content": moved})
+    return out
+
+
+def move_tool_result_media(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Move the parts a ``role: tool`` message cannot carry into a ``role: user`` message.
+
+    For providers that require text-only tool results, the attachments of a run of tool messages
+    (the results answering one assistant turn) go into one user message right after the run, each
+    result's parts after a label naming its tool and, when the turn made several calls, which call
+    it answers. Text stays in the tool message, with numbered references when text follows an
+    attachment, and a tool message left without text gets a note saying where its attachments went
+    (naming their label when the run has several results). Messages with nothing to move come back
+    as the same dicts.
+    """
+    out: list[dict[str, Any]] = []
+    calls: dict[str, tuple[int, int, str | None]] = {}
+    run: list[dict[str, Any]] = []
+    for message in messages:
+        if message.get("role") == "tool":
+            run.append(message)
+            continue
+        if run:
+            out.extend(_move_run_media(run, calls))
+            run = []
+        if message.get("role") == "assistant":
+            tool_calls = [call for call in message.get("tool_calls") or () if call.get("id")]
+            calls = {
+                call["id"]: (index, len(tool_calls), (call.get("function") or {}).get("name"))
+                for index, call in enumerate(tool_calls, 1)
+            }
+        out.append(message)
+    if run:
+        out.extend(_move_run_media(run, calls))
     return out
 
 
