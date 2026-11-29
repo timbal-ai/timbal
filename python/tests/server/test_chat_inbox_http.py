@@ -1517,24 +1517,27 @@ class TestReviewRound7On341:
             assert calls["load"] >= 4 * len(ids)
             assert (calls["acquire"], calls["release"], calls["list"]) == (0, 0, 0), calls
 
-    def test_the_sweep_reads_the_file_once_a_round_not_once_a_session(self, client, monkeypatch):
+    async def test_the_sweep_reads_the_file_once_a_round_not_once_a_session(self, tmp_path, monkeypatch):
         """The sweep asked whether a copy here served each session it found, and each ask stat-ed the store's
         file on the event loop: with 40 sessions and a slow mount, the loop stood still for every one. The file is
-        found on its own thread, once a round; what the loop still reads (the lookup of that thread, which every
-        store call makes) does not grow with the sessions."""
+        found on its own thread, once a round; what the loop still reads is the lookup of that thread, which every
+        store call makes, and that does not grow with the sessions. Measured against one such call here: its cost
+        is the Python version's (3.11's ``Path.resolve`` stats the file after ``realpath``; 3.13's does not)."""
         import os
         import threading
         import types
 
         import timbal.server.chat as chat_module
+        from timbal.state.chat_store import SqliteChatSessionStore
 
-        store = client.app.state.chat_store
+        store = SqliteChatSessionStore(tmp_path / "sweep.db")  # its own file: no other server's sweep reads it
+        await store.list_ids()  # (the file exists)
         ids = [f"s{n}" for n in range(40)]
         watched, on_loop, real_stat, real_lstat = [], [], os.stat, os.lstat
-        loop_thread: dict[str, int] = {}
+        loop_thread = threading.get_ident()
 
         def seen(path):
-            if threading.get_ident() == loop_thread.get("id") and os.fspath(path).endswith("timbal.db"):
+            if threading.get_ident() == loop_thread and os.fspath(path).endswith("sweep.db"):
                 on_loop.append(os.fspath(path))
 
         def stat(path, *args, **kwargs):
@@ -1554,23 +1557,23 @@ class TestReviewRound7On341:
         monkeypatch.setattr(
             chat_module, "_watch_queued", lambda _app, _agent, _store, session_id, **_: watched.append(session_id)
         )
-
-        async def one_round():
-            loop_thread["id"] = threading.get_ident()
-            monkeypatch.setattr(os, "stat", stat)
-            monkeypatch.setattr(os, "lstat", lstat)
+        monkeypatch.setattr(os, "stat", stat)
+        monkeypatch.setattr(os, "lstat", lstat)
+        try:
+            await store.inbox_waiting("calibrate")  # one store call: what the loop reads for it
+            per_call, on_loop[:] = len(on_loop), []
             sweep = asyncio.ensure_future(chat_module._sweep_inboxes(app, types.SimpleNamespace(name="agent"), store))
             try:
                 deadline = time.monotonic() + 10  # a hang guard
                 while time.monotonic() < deadline and len(watched) < len(ids):
                     await asyncio.sleep(0.01)
             finally:
-                monkeypatch.setattr(os, "stat", real_stat)
-                monkeypatch.setattr(os, "lstat", real_lstat)
                 sweep.cancel()
                 await asyncio.wait({sweep})
-
-        client.portal.call(one_round)
+        finally:
+            monkeypatch.setattr(os, "stat", real_stat)
+            monkeypatch.setattr(os, "lstat", real_lstat)
         assert len(watched) >= len(ids)
         rounds = app.state.chat_inbox_sweeps
-        assert len(on_loop) <= rounds, (len(on_loop), rounds)  # (it was 40 a round, a stat per session)
+        # One store call a round (the patched listing makes none): it was 40 a round more, a stat per session.
+        assert len(on_loop) <= rounds * per_call, (len(on_loop), rounds, per_call)
