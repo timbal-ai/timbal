@@ -1924,6 +1924,218 @@ class TestCloseOnAnotherLoop:
             asyncio.run(asyncio.wait_for(server.close(), 10))
             assert server._tools_cache is None
 
+    @staticmethod
+    def cache_races(monkeypatch, versions):
+        """What the tool-cache tests share: a session listing ``versions`` in turn; the cache lock watched (``contended``
+        set when a thread finds it held by another); and a foreign close() on a thread in ``closer`` stopped right after
+        it cleared the tool list itself, before the rest (``halfway``, until ``resume``), holding the cache lock."""
+        import threading
+        from types import SimpleNamespace
+
+        from timbal.core import mcp as mcp_module
+
+        names = iter(versions)
+
+        class Session:
+            async def list_tools(self):
+                return mcp_types.ListToolsResult(tools=[mcp_types.Tool(name=next(names), inputSchema={})])
+
+        async def run_session(_self, ready, closed):
+            ready.set_result(Session())
+            await closed.wait()
+
+        races = SimpleNamespace(
+            contended=threading.Event(), halfway=threading.Event(), resume=threading.Event(), closer=[]
+        )
+
+        class Watched:
+            def __init__(self, lock):
+                self.lock = lock
+
+            def __enter__(self):
+                if not self.lock.acquire(blocking=False):
+                    races.contended.set()
+                    self.lock.acquire()
+                return self
+
+            def __exit__(self, *_exc):
+                self.lock.release()
+
+        setattr_ = MCPServer.__setattr__
+
+        def clearing(self, name, value):
+            setattr_(self, name, value)
+            if name == "_tools_cache" and value is None and threading.current_thread() in races.closer:
+                if not races.halfway.is_set():
+                    races.halfway.set()
+                    assert races.resume.wait(10)
+
+        monkeypatch.setattr(MCPServer, "_run_session", run_session)
+        monkeypatch.setattr(mcp_module, "_TOOL_CACHE_LOCK", Watched(threading.RLock()))
+        monkeypatch.setattr(MCPServer, "__setattr__", clearing)
+        return races
+
+    @staticmethod
+    def thread_of(loop):
+        import threading
+
+        async def this_thread():
+            return threading.current_thread()
+
+        return asyncio.run_coroutine_threadsafe(this_thread(), loop).result(10)
+
+    @staticmethod
+    async def drop_transport(server, changed):
+        """Lists, is told the list changed, then loses its transport (no session left there)."""
+        await server.resolve()
+        await server._on_message(changed)
+        server._session_task.cancel()
+        await until(lambda: server._owner_task is None, 10)
+
+    @staticmethod
+    async def resolve_in(server, run, changed=None):
+        """``resolve()`` in ``run``; then, given ``changed``, the server says the list changed."""
+        from timbal.state import set_run_context
+
+        set_run_context(run)
+        tools = await server.resolve()
+        if changed is not None:
+            await server._on_message(changed)
+        return tools
+
+    def test_a_foreign_close_halfway_through_clearing_the_tools_keeps_the_owners_new_list(self, monkeypatch):
+        """The owning loop's transport dropped, and a close() from another loop clearing the tool list stops right
+        after the list itself (a thread switch). The owning loop reconnects, lists ``v1`` and is told the list changed.
+        The clearing holds the cache lock, so the owner's resolve() waits for it: the change stays recorded, and the
+        next run lists ``v2`` (review: the clearing's last writes landed after the notification, and the next run got
+        ``v1``)."""
+        from timbal.state import RunContext
+
+        races = self.cache_races(monkeypatch, ["old", "v1", "v2"])
+        server = MCPServer(transport="stdio", command="unused")
+        changed = mcp_types.ServerNotification(root=mcp_types.ToolListChangedNotification())
+        (owner, stop_owner), (foreign, stop_foreign) = self.owner_thread(), self.owner_thread()
+        try:
+            asyncio.run_coroutine_threadsafe(self.drop_transport(server, changed), owner).result(10)
+            races.closer.append(self.thread_of(foreign))
+            closing = asyncio.run_coroutine_threadsafe(server.close(), foreign)
+            assert races.halfway.wait(10)
+            run = RunContext()
+            relisting = asyncio.run_coroutine_threadsafe(self.resolve_in(server, run, changed), owner)
+            asyncio.run(until(lambda: races.contended.is_set() or relisting.done(), 10))
+            races.resume.set()
+            tools = relisting.result(10)
+            closing.result(10)
+            assert tools[0].name == "v1"
+            assert asyncio.run_coroutine_threadsafe(self.resolve_in(server, run), owner).result(10) is tools
+            assert (
+                asyncio.run_coroutine_threadsafe(self.resolve_in(server, RunContext()), owner).result(10)[0].name
+                == "v2"
+            )
+            asyncio.run_coroutine_threadsafe(server.close(), owner).result(10)
+        finally:
+            races.resume.set()
+            stop_foreign()
+            stop_owner()
+
+    def test_a_foreign_close_halfway_through_clearing_the_tools_holds_up_a_listing_under_way(self, monkeypatch):
+        """A close() from another loop passes its refusal before the owning loop starts listing again (unused there, its
+        transport dropped). The listing finds no list to reuse and waits in its auth's ``prepare()``; the close() then
+        clears the tool list and stops halfway, and the listing connects and lists ``v1``. The listing publishes it
+        under the cache lock, after the clearing: the change the owner is told of next stays recorded, and the same run
+        keeps ``v1`` while the next lists ``v2`` (review: the clearing's last writes landed on the listing's)."""
+        import threading
+
+        from timbal.state import RunContext
+
+        races = self.cache_races(monkeypatch, ["old", "v1", "v2"])
+        gate, past, go_on = threading.Event(), threading.Event(), threading.Event()
+        gate.set()
+
+        class Auth(httpx.Auth):
+            async def prepare(self):
+                await asyncio.get_running_loop().run_in_executor(None, gate.wait, 10)
+
+        (owner, stop_owner), (foreign, stop_foreign) = self.owner_thread(), self.owner_thread()
+        close_own = MCPServer._close_own_session
+
+        async def close_own_held(self, loop):
+            if loop is foreign:
+                past.set()  # past its refusal
+                await loop.run_in_executor(None, go_on.wait, 10)
+            return await close_own(self, loop)
+
+        monkeypatch.setattr(MCPServer, "_close_own_session", close_own_held)
+        server = MCPServer(transport="http", url="http://unused.test/mcp", auth=Auth())
+        changed = mcp_types.ServerNotification(root=mcp_types.ToolListChangedNotification())
+        try:
+            asyncio.run_coroutine_threadsafe(self.drop_transport(server, changed), owner).result(10)
+            gate.clear()
+            races.closer.append(self.thread_of(foreign))
+            closing = asyncio.run_coroutine_threadsafe(server.close(), foreign)
+            assert past.wait(10)
+            run = RunContext()
+            relisting = asyncio.run_coroutine_threadsafe(self.resolve_in(server, run, changed), owner)
+            asyncio.run(until(lambda: server._preparing == 1, 10))  # no list to reuse: it waits in its auth
+            go_on.set()
+            assert races.halfway.wait(10)
+            gate.set()  # the listing connects and lists v1
+            asyncio.run(until(lambda: races.contended.is_set() or relisting.done(), 10))
+            races.resume.set()
+            tools = relisting.result(10)
+            closing.result(10)
+            assert tools[0].name == "v1"
+            assert asyncio.run_coroutine_threadsafe(self.resolve_in(server, run), owner).result(10) is tools
+            assert (
+                asyncio.run_coroutine_threadsafe(self.resolve_in(server, RunContext()), owner).result(10)[0].name
+                == "v2"
+            )
+            asyncio.run_coroutine_threadsafe(server.close(), owner).result(10)
+        finally:
+            gate.set()
+            go_on.set()
+            races.resume.set()
+            stop_foreign()
+            stop_owner()
+
+    def test_a_foreign_close_cannot_clear_the_tools_while_the_owner_reads_them(self, monkeypatch):
+        """The owning loop's list is stale (the server said it changed) and its transport dropped. A new run's resolve()
+        reads the cached list, and between that read and its read of the stale flag (a thread switch) a close() from
+        another loop comes to clear the tool list. The owner reads under the cache lock, so the clearing waits, and the
+        new run lists again (review: the clearing landed between the two reads, and the new run got the stale list)."""
+        import threading
+
+        from timbal.state import RunContext
+
+        races = self.cache_races(monkeypatch, ["old", "v1"])
+        getattr_, reading, go_on, readers = MCPServer.__getattr__, threading.Event(), threading.Event(), []
+
+        def stale_read(self, name):
+            if name == "_tools_stale" and threading.current_thread() in readers and not reading.is_set():
+                reading.set()
+                assert go_on.wait(10)  # (the foreign close() comes meanwhile)
+            return getattr_(self, name)
+
+        monkeypatch.setattr(MCPServer, "__getattr__", stale_read)
+        server = MCPServer(transport="stdio", command="unused")
+        changed = mcp_types.ServerNotification(root=mcp_types.ToolListChangedNotification())
+        (owner, stop_owner), (foreign, stop_foreign) = self.owner_thread(), self.owner_thread()
+        try:
+            asyncio.run_coroutine_threadsafe(self.drop_transport(server, changed), owner).result(10)
+            readers.append(self.thread_of(owner))
+            listing = asyncio.run_coroutine_threadsafe(self.resolve_in(server, RunContext()), owner)
+            assert reading.wait(10)  # it read the cached list, not yet the stale flag
+            closing = asyncio.run_coroutine_threadsafe(server.close(), foreign)
+            asyncio.run(until(lambda: races.contended.is_set() or closing.done(), 10))
+            go_on.set()
+            assert listing.result(10)[0].name == "v1"
+            closing.result(10)
+            asyncio.run_coroutine_threadsafe(server.close(), owner).result(10)
+        finally:
+            go_on.set()
+            stop_foreign()
+            stop_owner()
+
     def test_foreign_close_preserves_a_reconnected_sessions_tool_list(self, monkeypatch):
         import threading
 
@@ -3497,6 +3709,43 @@ class TestOneOwningLoop:
             stop()
 
     @pytest.mark.asyncio
+    async def test_close_on_a_copy_made_before_the_first_listing_waits_for_it(self, monkeypatch):
+        """A shallow copy is made once the server is in use on its loop (a tool call), before it ever listed its tools.
+        The original then lists, and the copy's close() on that loop waits for that listing: a claim makes both locks
+        at once, so the copy shares the tools lock too. On ``main`` the copy made a tools lock of its own, closed the
+        session mid-listing, and the listing reconnected."""
+        import copy
+        from types import SimpleNamespace
+
+        entered, finish, opened = asyncio.Event(), asyncio.Event(), []
+
+        class Session:
+            async def list_tools(self):
+                entered.set()
+                await finish.wait()
+                return SimpleNamespace(tools=[])
+
+        async def run_session(_self, ready, closed):
+            opened.append(Session())
+            ready.set_result(opened[-1])
+            await closed.wait()
+
+        monkeypatch.setattr(MCPServer, "_run_session", run_session)
+        server = MCPServer(transport="stdio", command="unused")
+        await server._request(self.where, what="tools/call")  # in use, never listed
+        copied = copy.copy(server)
+        listing = asyncio.create_task(server.resolve())
+        await asyncio.wait_for(entered.wait(), 10)
+        closing = asyncio.create_task(copied.close())
+        try:
+            await until(lambda: closing.done() or server._tools_lock._waiters, 10)
+            assert not closing.done() and server._session_alive()
+        finally:
+            finish.set()
+            await asyncio.wait_for(asyncio.gather(listing, closing), 10)
+            await server.close()
+        assert len(opened) == 1
+
     async def test_close_on_a_shallow_copy_waits_for_the_originals_listing(self, monkeypatch):
         import copy
         from types import SimpleNamespace
