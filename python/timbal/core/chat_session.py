@@ -661,14 +661,6 @@ def _tool_calls(context: RunContext, dispatched: list[dict[str, Any]] | tuple = 
                 runs = [span for span in with_id if span.path.rsplit(".", 1)[-1] == tool]
                 if len(runs) == len(calls):
                     span_of.update(zip(calls, runs, strict=True))
-                    continue
-                # Else a span whose arguments are one call's alone, as recorded (both through the trace redactor):
-                # a span missing (still running when a delta save left it out, or not stored yet) is no other's.
-                for index in calls:
-                    shown = dispatched[index].get("input")
-                    same = [span for span in runs if _brief(span.input, 200) == shown]
-                    if len(same) == 1 and sum(dispatched[other].get("input") == shown for other in calls) == 1:
-                        span_of[index] = same[0]
     for index, record in enumerate(dispatched):
         if index not in span_of:
             # A span that recorded no id (a trace from before spans did), by its tool, once.
@@ -684,26 +676,34 @@ def _tool_calls(context: RunContext, dispatched: list[dict[str, Any]] | tuple = 
                 span_of[index] = span
                 accounted.add(id(span))
 
+    ran_as = {(span_id, span.path.rsplit(".", 1)[-1]) for span_id, runs in by_id.items() for span in runs}
     completed, unconfirmed = [], []
     for index, record in enumerate(dispatched):
         call_id, name = record.get("id"), record.get("name") or "?"
         call = f"{name}({_brief(record.get('input'), 80)})"
         span = span_of.get(index)
         results = (told_before if record.get("before_model") else told).get((call_id, name))
-        answered = bool(results) and results.pop(0) is not None
-        if span is not None and _span_ended_by_itself(span):
-            completed.append(_finished(call, span))
-        elif answered:
-            completed.append(call)
+        result = results.pop(0) if results else None
+        if span is not None:
+            outcome = _span_outcome(span)
+        elif result is not None:
+            # No span of its own (which is whose is not known, or none was stored): its result in the turn's memory.
+            outcome = _result_outcome(result, ran=(call_id, name) in ran_as)
         else:
+            outcome = None
+        if outcome is None:
             unconfirmed.append(call)
+        else:
+            completed.append(f"{call} → {outcome}" if outcome else call)
     for span in spans:  # ran with no record that accounts for it
         if id(span) in accounted:
             continue
         call = f"{span.path.rsplit('.', 1)[-1]}({_brief(span.input, 80)})"
-        (completed if _span_ended_by_itself(span) else unconfirmed).append(
-            _finished(call, span) if _span_ended_by_itself(span) else call
-        )
+        outcome = _span_outcome(span)
+        if outcome is None:
+            unconfirmed.append(call)
+        else:
+            completed.append(f"{call} → {outcome}" if outcome else call)
     return completed, unconfirmed
 
 
@@ -711,8 +711,9 @@ def _unconfirmed_after_resume(in_flight: dict[str, Any], calls: list[dict[str, A
     """What an untraced resume may have run: the calls it approved, then its recorded calls (``listed``, one entry
     each). An approved call it dispatched is the record of that dispatch, run before its first model call with the
     approval's tool call id (``approved_ids``); one it did not dispatch is listed on its own. Matched by id, not by
-    how the two read: once a redactor masked them, two calls can read the same. Approvals stored without ids (main
-    wrote them) are matched by text, as main did."""
+    how the two read: once a redactor masked them, two calls can read the same. An approval with no id of its own (a
+    sub-agent's, a slash command's) and approvals stored without ids (main wrote them) are matched by text, as main
+    did."""
     approved = in_flight.get("approved") or []
     ids = in_flight.get("approved_ids")
     if not isinstance(ids, list) or len(ids) != len(approved):
@@ -723,16 +724,49 @@ def _unconfirmed_after_resume(in_flight: dict[str, Any], calls: list[dict[str, A
             waiting[call.get("id")] = waiting.get(call.get("id"), 0) + 1
     alone = []
     for call_id, text in zip(ids, approved, strict=True):
-        if call_id is not None and waiting.get(call_id, 0) > 0:
+        if call_id is None:
+            if text not in listed:
+                alone.append(text)
+        elif waiting.get(call_id, 0) > 0:
             waiting[call_id] -= 1  # its dispatch is listed
         else:
             alone.append(text)
     return [*alone, *listed]
 
 
-def _finished(call: str, span: Any) -> str:
-    """A finished call as the notice lists it: what it returned is not said, only that it failed when it raised."""
-    return f"{call} → failed" if isinstance(span.error, dict) else call
+def _span_outcome(span: Any) -> str | None:
+    """What a call's span says became of it, in the notice's words, and never what it returned: ``""`` when it
+    finished, ``"failed"`` when it raised, ``"blocked"`` (a guardrail) or ``"denied"`` (an approval) when it was
+    refused, ``None`` when it may have run, in part or not at all (still running, cut by a shutdown, an interrupt or a
+    'now' message, timed out mid-way, waiting on an approval or a question)."""
+    if span.t1 is None:
+        return None
+    status = _status_dict(span.status) or {}
+    code = status.get("code")
+    if code in (None, "success"):
+        return ""
+    if code == "error":
+        return "failed"
+    if code == "blocked":
+        return "blocked"
+    if code == "cancelled" and status.get("reason") == "approval_denied":
+        return "denied"
+    return None
+
+
+# The texts the agent writes as a call's result for one it did not run to its end (agent.py).
+_NOT_RUN_RESULTS = (("[Blocked by guardrail]", "blocked"), ("[Approval denied]", "denied"), ("[Interrupted]", None))
+
+
+def _result_outcome(result: dict[str, Any], *, ran: bool) -> str | None:
+    """What a call's result in memory says became of it, for a call with no span of its own: refused or interrupted
+    by the texts the agent writes for those, else finished; ``"failed"`` when no span with its id and tool is stored
+    at all (a call to a tool the agent does not have: the result is the agent's error, nothing ran)."""
+    text = " ".join(block.get("text", "") for block in _blocks(result, "text")).lstrip()
+    for prefix, outcome in _NOT_RUN_RESULTS:
+        if text.startswith(prefix):
+            return outcome
+    return "" if ran else "failed"
 
 
 def _tool_calls_as_main(
@@ -816,14 +850,6 @@ def _redacted(value: Any, redact: Callable[[Any], Any] | None) -> Any:
         return redact(_own_copy(value))
     except Exception:
         return "…"
-
-
-def _span_ended_by_itself(span: Any) -> bool:
-    """A tool's span that ended with an outcome of its own (it returned, or failed): not one cut (a shutdown, an
-    interrupt) or left waiting (an approval, a question), which may have done its work, part of it, or none."""
-    if span.t1 is None:
-        return False
-    return (_status_dict(span.status) or {}).get("code") in (None, "success", "error")
 
 
 def _quoted(items: list[tuple[str | None, str | None]], chars: int) -> str:
@@ -3219,9 +3245,12 @@ class ChatSession:
         calls = []
         for approval in self._last_context.pending_approvals():
             if _approves(values.get(approval["approval_id"])):
-                name = approval.get("path", "?").rsplit(".", 1)[-1]
+                parent, _, name = approval.get("path", "?").rpartition(".")
                 shown = _brief(_redacted(approval.get("input"), redact), 200)
-                calls.append((approval.get("tool_call_id"), f"{name}({_brief(shown, 80)})"))
+                # The root agent's own call: its record has the id. A sub-agent's gate carries the root's call id
+                # (the call that runs the sub-agent), which is not its own: none, and it is matched by text.
+                call_id = approval.get("tool_call_id") if parent == self._agent._path else None
+                calls.append((call_id, f"{name}({_brief(shown, 80)})"))
         return calls
 
     def _abandon_question(self, reason: str) -> None:

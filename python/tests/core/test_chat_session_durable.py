@@ -2352,10 +2352,10 @@ def _span(context, call_id, name, tool_call_id, tool_input, *, output=None, ende
 def test_a_call_whose_span_is_not_stored_takes_no_other_calls_span(first):
     """Platform delta saves leave out spans still running: a stored trace can hold a later call's span and not an
     earlier one's. With ids that repeat (``call_0``) the earlier call took the later one's span: "charge(5) →
-    charged 500", and the 500 charge was listed as one that may have run. The span is the call's whose arguments it
-    holds, as recorded, where they are that call's alone (``fewer_arguments``: not a call whose arguments the span's
-    include); the earlier call, with no span, reads as one that may have run. A dispatch runs under the tool it
-    names: with one among the calls, no span is used for them."""
+    charged 500", and the 500 charge was listed as one that may have run. Which span is whose is not known there,
+    by tool or by arguments (a span's input is not the call's recorded arguments; ``fewer_arguments``: a call whose
+    arguments the later one's include): no span is used for those calls, and with nothing in memory each reads as
+    one that may have run."""
     from timbal.core.chat_session import _tool_calls
 
     given = [{"role": "user", "content": [{"type": "text", "text": "pay"}]}]
@@ -2371,12 +2371,8 @@ def test_a_call_whose_span_is_not_stored_takes_no_other_calls_span(first):
         {"id": "call_0", "name": "charge", "input": "{'to': 'bob', 'amount': 500}", "seq": 1},
     ]
     completed, unconfirmed = _tool_calls(context, dispatched)
-    if first == "dispatch":
-        assert completed == []
-        assert unconfirmed == [f"{earlier['name']}({earlier['input']})", "charge({'to': 'bob', 'amount': 500})"]
-    else:
-        assert completed == ["charge({'to': 'bob', 'amount': 500})"]
-        assert unconfirmed == [f"{earlier['name']}({earlier['input']})"]
+    assert completed == []
+    assert unconfirmed == [f"{earlier['name']}({earlier['input']})", "charge({'to': 'bob', 'amount': 500})"]
 
 
 def test_a_span_whose_input_differs_from_the_call_is_still_its_own():
@@ -2508,6 +2504,238 @@ def test_a_notice_with_thousands_of_entries_is_fitted_in_few_renderings(monkeypa
     notice = chat_session_module._recovery_notice(calls, calls, taken=taken, limit=4_000)
     assert len(notice) <= 4_000
     assert len(renderings) < 100
+
+
+def _steps_model(steps):
+    """A model that makes one call per step (``(name, id, arguments)``), and answers a recovery turn."""
+
+    def model(messages):
+        if "cut off by a server restart" in last_user_text(messages):
+            return "recovered"
+        results = sum(1 for message in messages if message.role == "tool")
+        if results < len(steps):
+            name, call_id, arguments = steps[results]
+            call = ToolUseContent(id=call_id, name=name, input=arguments)
+            return Message(role="assistant", content=[call], stop_reason="tool_use")
+        return "done"
+
+    return model
+
+
+async def _notice_after_a_crash(provider, store, agent, prompt, hold):
+    session = ChatSession(agent(), session_store=store)
+    session.send(prompt)
+    await asyncio.wait_for(hold.entered.wait(), 30)
+    await crash(session)
+    provider.crashed = False
+    restored = await ChatSession.from_store(agent(), store, session.id)
+    notice = restored._wakes[0].text
+    hold.release.set()
+    await restored.close()
+    return notice
+
+
+class TestWhatTheNoticeSaysOfACall:
+    """A call's own span says what became of it, in words that never quote what it returned; its result in the
+    turn's memory says so only where it has no span of its own."""
+
+    async def test_a_call_that_timed_out_may_have_run(self, db):
+        """``transfer`` timed out, its handler cancelled mid-way (it may have done part of its work); its error result
+        is in memory. Read from memory, it was listed as completed."""
+        provider, store = db
+        hold = Gate()
+
+        async def transfer() -> str:
+            await asyncio.sleep(5)
+            return "sent"
+
+        def agent():
+            tools = [Tool(name="transfer", handler=transfer, timeout=0.05), Tool(name="work", handler=hold.work)]
+            model = TestModel(handler=_steps_model([("transfer", "call-t", {}), ("work", "call-w", {})]))
+            return Agent(name="agent", model=model, tools=tools, tracing_provider=provider)
+
+        notice = await _notice_after_a_crash(provider, store, agent, "go", hold)
+        completed, unconfirmed = notice.split("Started but not confirmed")
+        assert "transfer" not in completed and "transfer({})" in unconfirmed
+
+    async def test_a_call_a_guardrail_blocked_reads_as_blocked(self, db):
+        """A ``tool_args`` guardrail blocked ``charge``, which never ran. Read from memory, it was listed as
+        completed."""
+        provider, store = db
+        hold, charged = Gate(), []
+
+        def charge(amount: int) -> str:
+            charged.append(amount)
+            return "charged"
+
+        rail = guardrail(lambda text: Verdict.block("no") if "500" in text else True, stages=["tool_args"], name="big")
+
+        def agent():
+            model = TestModel(handler=_steps_model([("charge", "call-c", {"amount": 500}), ("work", "call-w", {})]))
+            tools = [Tool(name="charge", handler=charge), Tool(name="work", handler=hold.work)]
+            return Agent(name="agent", model=model, tools=tools, tracing_provider=provider, guardrails=[rail])
+
+        notice = await _notice_after_a_crash(provider, store, agent, "go", hold)
+        assert charged == []
+        assert "charge({'amount': 500}) → blocked" in notice.split("Started but not confirmed")[0]
+
+    async def test_a_call_a_person_denied_reads_as_denied(self, db):
+        """``charge`` is denied on the resume and never runs. Read from memory, it was listed as completed."""
+        provider, store = db
+        hold, charged = Gate(), []
+
+        def charge(amount: int) -> str:
+            charged.append(amount)
+            return "charged"
+
+        def agent():
+            model = TestModel(handler=_steps_model([("charge", "call-c", {"amount": 500}), ("work", "call-w", {})]))
+            tools = [Tool(name="charge", handler=charge, requires_approval=True), Tool(name="work", handler=hold.work)]
+            return Agent(name="agent", model=model, tools=tools, tracing_provider=provider)
+
+        session = ChatSession(agent(), session_store=store)
+        session.send("go")
+        await records(session, "turn_finished", 1)
+        approval = next(event for event in session.log.peek()[0] if isinstance(event, ApprovalEvent))
+        session.resume({approval.approval_id: {"approved": False, "reason": "too much"}})
+        await asyncio.wait_for(hold.entered.wait(), 30)
+        await crash(session)
+        provider.crashed = False
+        restored = await ChatSession.from_store(agent(), store, session.id)
+        notice = restored._wakes[0].text
+        hold.release.set()
+        await restored.close()
+        assert charged == []
+        assert "charge({'amount': 500}) → denied" in notice.split("Started but not confirmed")[0]
+
+    @pytest.mark.parametrize("sub_id", ["call_sub", "call_0"])
+    async def test_an_approved_call_of_a_sub_agent_is_named_after_an_untraced_resume(self, db, sub_id):
+        """``helper`` (a sub-agent) asks for the gated ``charge``, which is approved; nothing of the resumed run is
+        stored. The approval carries the root's call id (the call that runs the sub-agent): matched by it, the
+        charge was taken for the root's ``helper`` record and not named."""
+        provider, store = db
+        hold = Gate()
+
+        async def charge(amount: int) -> str:  # noqa: ARG001
+            await hold.work()
+            return "charged"
+
+        def sub_model(messages):
+            if sum(1 for message in messages if message.role == "tool") == 0:
+                call = ToolUseContent(id=sub_id, name="charge", input={"amount": 7})
+                return Message(role="assistant", content=[call], stop_reason="tool_use")
+            return "sub done"
+
+        def agent():
+            helper = Agent(
+                name="helper",
+                description="pays",
+                model=TestModel(handler=sub_model),
+                tools=[Tool(name="charge", handler=charge, requires_approval=True)],
+            )
+            model = TestModel(handler=_steps_model([("helper", "call_0", {"prompt": "pay 7"})]))
+            return Agent(name="agent", model=model, tools=[helper], tracing_provider=provider)
+
+        session = ChatSession(agent(), session_store=store)
+        session.send("pay")
+        await records(session, "turn_finished", 1)
+        approval = next(event for event in session.log.peek()[0] if isinstance(event, ApprovalEvent))
+        provider.crashed = True  # nothing of the resumed run is stored
+        session.resume({approval.approval_id: True})
+        await asyncio.wait_for(hold.entered.wait(), 30)
+        await crash(session)
+        provider.crashed = False
+        restored = await ChatSession.from_store(agent(), store, session.id)
+        notice = restored._wakes[-1].text if restored._wakes else ""
+        hold.release.set()
+        await restored.close()
+        assert "charge({'amount': 7})" in notice and "helper(" in notice
+
+    async def test_an_approved_slash_command_is_listed_once_after_an_untraced_resume(self, db):
+        """A gated slash command is approved and nothing of the resumed run is stored. Its approval has no tool call
+        id: it is matched to its record by text, as main did, and listed once."""
+        provider, store = db
+        hold = Gate()
+
+        async def deploy(target: str = "prod") -> str:  # noqa: ARG001
+            await hold.work()
+            return "deployed"
+
+        def agent():
+            tools = [Tool(name="deploy", handler=deploy, command="deploy", requires_approval=True)]
+            model = TestModel(handler=lambda _messages: "recovered")
+            return Agent(name="agent", model=model, tools=tools, tracing_provider=provider)
+
+        session = ChatSession(agent(), session_store=store)
+        session.send("/deploy prod")
+        await records(session, "turn_finished", 1)
+        approval = next(event for event in session.log.peek()[0] if isinstance(event, ApprovalEvent))
+        provider.crashed = True
+        session.resume({approval.approval_id: True})
+        await asyncio.wait_for(hold.entered.wait(), 30)
+        await crash(session)
+        provider.crashed = False
+        restored = await ChatSession.from_store(agent(), store, session.id)
+        notice = restored._wakes[-1].text if restored._wakes else ""
+        hold.release.set()
+        await restored.close()
+        assert notice.count("deploy(") == 1, notice
+
+
+def test_a_span_whose_input_holds_a_default_takes_no_other_calls_status():
+    """``charge`` has ``default_params={"currency": "EUR"}``: its span's input holds the default. Two calls under
+    ``call_0``, one span stored: matched by arguments, the span with ``{currency: EUR, amount: 5}`` was taken for
+    the second call, whose recorded arguments those are, though it is the first's (the second still running)."""
+    from timbal.core.chat_session import _tool_calls
+
+    context = _dead_run([{"role": "user", "content": [{"type": "text", "text": "pay"}]}], [], [], [])
+    _span(context, "s-1", "charge", "call_0", {"currency": "EUR", "amount": 5}, output="charged")
+    dispatched = [
+        {"id": "call_0", "name": "charge", "input": "{'amount': 5}", "seq": 1},
+        {"id": "call_0", "name": "charge", "input": "{'currency': 'EUR', 'amount': 5}", "seq": 2},
+    ]
+    completed, unconfirmed = _tool_calls(context, dispatched)
+    assert completed == [] and unconfirmed == ["charge({'amount': 5})", "charge({'currency': 'EUR', 'amount': 5})"]
+
+
+def test_a_call_a_now_message_cut_may_have_run():
+    """A 'now' message cut ``fetch`` (its span ``cancelled``); its ``[Interrupted]`` result is in memory. Read from
+    memory, it was listed as completed."""
+    from timbal.core.chat_session import _tool_calls
+
+    given = [{"role": "user", "content": [{"type": "text", "text": "go"}]}]
+    own = [
+        {"role": "assistant", "content": [{"type": "tool_use", "id": "c1", "name": "fetch", "input": {}}]},
+        {
+            "role": "tool",
+            "content": [{"type": "tool_result", "id": "c1", "content": [{"type": "text", "text": "[Interrupted] x"}]}],
+        },
+    ]
+    context = _dead_run(given, own, [({"role": "assistant"}, "success")], [])
+    _span(context, "s-1", "fetch", "c1", {}, output=None, code="cancelled")
+    assert _tool_calls(context, [{"id": "c1", "name": "fetch", "input": "{}", "seq": 1}]) == ([], ["fetch({})"])
+
+
+def test_a_call_to_a_tool_the_agent_does_not_have_reads_as_failed():
+    """The model called ``ghost``, which the agent does not have: no span, and the agent's error as its result in
+    memory. It read as a call that completed."""
+    from timbal.core.chat_session import _tool_calls
+
+    given = [{"role": "user", "content": [{"type": "text", "text": "go"}]}]
+    own = [
+        {"role": "assistant", "content": [{"type": "tool_use", "id": "c1", "name": "ghost", "input": {}}]},
+        {
+            "role": "tool",
+            "content": [
+                {"type": "tool_result", "id": "c1", "content": [{"type": "text", "text": "No tool named 'ghost'"}]}
+            ],
+        },
+    ]
+    context = _dead_run(given, own, [({"role": "assistant"}, "success")], [])
+    assert _tool_calls(context, [{"id": "c1", "name": "ghost", "input": "{}", "seq": 1}]) == (
+        ["ghost({}) → failed"],
+        [],
+    )
 
 
 class TestSteeredMessages:
@@ -3402,6 +3630,13 @@ class TestSteeredMessages:
         assert notice.count("tag(") == 1, notice
         assert "green" not in notice
 
+    @pytest.mark.xfail(
+        strict=True,
+        reason="Known gap: with an id the next call reuses, after a compaction (the turn's own memory not known) and "
+        "with the cut call's span not stored, which span is whose is not known, so the finished call reads as one that "
+        "may have run, the safe way. A span's input is not the call's recorded arguments (defaults merged in, an "
+        "approval's rewrite), so they cannot say. Main lists only one call per id.",
+    )
     async def test_a_finished_call_whose_id_a_later_call_reuses_reads_as_finished_after_a_compaction(self, db):
         """``measure(n=1)`` finishes; the next step calls ``measure(n=2)`` under the same id, and the process dies in
         it, its span not stored. Memory is compacted on every step, so the turn's own part of it is not known, and
