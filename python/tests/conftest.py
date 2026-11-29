@@ -154,6 +154,15 @@ def _slow_storage(delay: float) -> None:
     chat_store._StoreThread.call = call
 
 
+def slow_io_s() -> float:
+    """The longest wait ``TIMBAL_TEST_SLOW_IO`` adds to one store read or write or trace save: 0 when it is off,
+    and with jitter every wait is shorter. For a bound a test gives a store that answers (a store timeout, a
+    collect window): the harness slows that store as a loaded runner's disk would, so the bound must make room
+    for it. A store that hangs still overruns any finite bound."""
+    raw = os.environ.get("TIMBAL_TEST_SLOW_IO")
+    return float(raw) if raw else 0.0
+
+
 @pytest.fixture(scope="session")
 def _isolated_timbal_config_dir(tmp_path_factory):
     return tmp_path_factory.mktemp("timbal_isolated_config")
