@@ -13,7 +13,7 @@ import re
 import time
 import weakref
 from collections import OrderedDict
-from collections.abc import AsyncIterator, Callable, Collection
+from collections.abc import AsyncIterator, Callable, Collection, Mapping
 from contextlib import aclosing
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Literal
@@ -596,7 +596,11 @@ def _tool_calls(
 
     root = context.root_span()
     llm_path = f"{root.path}.llm"
-    children = [span for span in context._trace.as_records() if span.parent_call_id == root.call_id]
+    records = context._trace.as_records()
+    children = [span for span in records if span.parent_call_id == root.call_id]
+    inside: dict[str, list[Any]] = {}  # the trace's spans by parent call id (_span_stopped)
+    for span in records:
+        inside.setdefault(span.parent_call_id, []).append(span)
     memory = root.memory if isinstance(root.memory, list) else []
     requests: dict[str, tuple[str, Any]] = {}
     for message in [span.output for span in children if span.path == llm_path] + memory:
@@ -635,15 +639,15 @@ def _tool_calls(
         if request_id in results:
             text = " ".join(b.get("text", "") for b in _blocks(results[request_id], "text")) or "done"
             completed.append(f"{call} → {_brief(text)}")
-        elif span is not None and _span_ended_by_itself(span):
-            completed.append(f"{call} → {_span_outcome(span, withheld)}")
+        elif span is not None and (outcome := _span_outcome(span, withheld, inside=inside)):
+            completed.append(f"{call} → {outcome}")
         else:
             unconfirmed.append(call)
     for name, rest in spans.items():  # started with no request stored
         for span in rest:
             call = f"{name}({_brief(span.input, 80)})"
-            if _span_ended_by_itself(span):
-                completed.append(f"{call} → {_span_outcome(span, withheld)}")
+            if outcome := _span_outcome(span, withheld, inside=inside):
+                completed.append(f"{call} → {outcome}")
             else:
                 unconfirmed.append(call)
     return completed, unconfirmed
@@ -652,44 +656,89 @@ def _tool_calls(
 _RESULT_WITHHELD = "finished, with a result that is not shown here"
 
 
-def _span_refused(span: Any) -> str | None:
-    """How the runtime refused a call before it ran (``denied``, ``blocked by a guardrail`` at its arguments), or
-    None. A guardrail that blocks elsewhere (a sub-agent's output, a tool's result) did so after the call ran."""
+def _refused(span: Any) -> str | None:
+    """How the runtime stopped a call before its handler ran, as a notice names it, by its status alone (the caller
+    checks nothing ran inside it): denied at its approval gate, blocked at its arguments, or (a sub-agent) blocked at
+    its input, where its ``pre_hook`` ran and its model and tools did not."""
     status = _status_dict(span.status) or {}
-    if span.t1 is None:
-        return None
-    if status.get("code") == "cancelled" and status.get("reason") == "approval_denied":
-        return "denied"
-    if status.get("code") == "blocked" and str(status.get("reason") or "").endswith(":tool_args"):
-        return "blocked by a guardrail"
+    code, reason = status.get("code"), str(status.get("reason") or "")
+    if code == "cancelled" and reason == "approval_denied":
+        return "did not run (denied)"
+    if code == "blocked" and reason.endswith(":tool_args"):
+        return "did not run (blocked by a guardrail)"
+    if code == "blocked" and reason.endswith(":input"):
+        return "blocked by a guardrail at its input"
     return None
 
 
-def _span_ended_by_itself(span: Any) -> bool:
-    """A tool's span that ended with an outcome of its own: it returned, failed or exited early, or the runtime
-    refused it before it ran (:func:`_span_refused`). Not one cut (a shutdown, an interrupt, a steer, a timeout),
-    which may have done its work, part of it, or none: listed with the calls that are not confirmed, so the model
-    checks before it redoes one. Nor one left waiting (an approval, a question) or claimed by another run."""
-    if span.t1 is None:
-        return False
+def _ran_inside(span: Any, inside: Mapping[str, list[Any]]) -> bool:
+    """Whether some of a call's work certainly ran under its span (``inside``: the trace's spans by parent call id): a
+    step that ran its handler. A runnable other than a workflow with a span under it ran its own code, which started
+    that span. A workflow's steps are its spans; a step denied at its gate or blocked at its arguments, with nothing
+    under it, ran nothing (a sub-agent blocked at its input ran its ``pre_hook``). A workflow's own ``pre_hook`` runs
+    before its first step and leaves no span: see :func:`_span_stopped` for what a notice says when this is False."""
+    children = inside.get(span.call_id, [])
+    if (span.metadata or {}).get("type") != "Workflow":
+        return bool(children)
+    return any(
+        _ran_inside(child, inside) if inside.get(child.call_id) else not _before_its_handler(child)
+        for child in children
+    )
+
+
+def _before_its_handler(span: Any) -> bool:
+    """A span the runtime ended before its ``pre_hook`` and handler: denied at its approval gate, or blocked at its
+    arguments."""
     status = _status_dict(span.status) or {}
-    if status.get("code") in (None, "success", "error"):
-        return True
-    if status.get("code") == "cancelled" and status.get("reason") in ("early_exit", "early_exit_local"):
-        return True
-    return _span_refused(span) is not None
+    code, reason = status.get("code"), str(status.get("reason") or "")
+    return (code == "cancelled" and reason == "approval_denied") or (
+        code == "blocked" and reason.endswith(":tool_args")
+    )
 
 
-def _span_outcome(span: Any, withheld: Callable[[Any], str | None] | None) -> str:
-    """A finished call's outcome read from its span (:func:`_span_ended_by_itself`), for a call whose result the stored
-    memory lacks. One refused or exited early is named by how it ended. Otherwise the span holds the tool's own
+def _span_stopped(span: Any, *, inside: Mapping[str, list[Any]]) -> str | None:
+    """How a denial, a guardrail or a ``Cancel`` ended a call, as a notice names its outcome, or None. A notice says it
+    did not run only where nothing is under its span: a workflow whose step was denied ends with that step's status,
+    whether the steps before it (or its own ``pre_hook``) ran or not. With a span under it: denied after part of it
+    ran where a step of it certainly ran (:func:`_ran_inside`), denied after it started otherwise. A guardrail that
+    blocks elsewhere (a sub-agent's output) did so after the call ran. A ``Cancel`` (a person's, at a gate or a
+    question, or the session's own when a stop abandons a question) says nothing of what ran before it: named as
+    cancelled. Each is completed in a notice: it ended, and nothing of it runs on."""
+    refused = _refused(span)
+    if refused is not None and not inside.get(span.call_id):
+        return refused
+    status = _status_dict(span.status) or {}
+    code, reason = status.get("code"), status.get("reason")
+    if code == "cancelled" and reason == "approval_denied":
+        return "denied after part of it ran" if _ran_inside(span, inside) else "denied after it started"
+    if code == "blocked":
+        return "blocked by a guardrail"
+    if code == "cancelled" and reason == "cancelled":
+        return "cancelled"
+    return None
+
+
+def _span_outcome(
+    span: Any, withheld: Callable[[Any], str | None] | None, *, inside: Mapping[str, list[Any]]
+) -> str | None:
+    """A call's outcome read from its span, for a call whose result the stored memory lacks; None where it did not end
+    with an outcome: :func:`_tool_calls` then lists it with the calls that are not confirmed, which the model checks
+    before it redoes one, and nothing its span holds is quoted. It has one where it returned, failed or exited early,
+    or a denial, a guardrail or a ``Cancel`` ended it (:func:`_span_stopped`, named by how). Not where it was cut (a shutdown, an
+    interrupt, a steer, a timeout), which may have done its work, part of it, or none, nor left waiting (an approval,
+    a question) or claimed by another run, nor any status not named here. A finished span holds the tool's own
     output, which ``tool_result`` guardrails do not rewrite (they rewrite the memory's result): where one reads the
     tool's results, ``withheld`` gives what the notice says instead of quoting it."""
-    refused = _span_refused(span)
-    if refused is not None:
-        return f"did not run ({refused})"
-    if (_status_dict(span.status) or {}).get("code") == "cancelled":
+    if span.t1 is None:
+        return None
+    stopped = _span_stopped(span, inside=inside)
+    if stopped is not None:
+        return stopped
+    status = _status_dict(span.status) or {}
+    if status.get("code") == "cancelled" and status.get("reason") in ("early_exit", "early_exit_local"):
         return "exited early"
+    if status.get("code") not in (None, "success", "error"):
+        return None
     instead = withheld(span) if withheld is not None else None
     return instead if instead is not None else _outcome(span)
 
@@ -3468,7 +3517,7 @@ class ChatSession:
         or None to quote it: where an enforcing ``tool_result`` guardrail of the tool reads its results, the turn had a
         result as that guardrail left it, which the span does not hold. An error is quoted whole: those guardrails read
         results only, and the turn had it so. (A call cut, denied or left waiting never gets here: it is listed as not
-        confirmed, :func:`_span_ended_by_itself`.) Read from how the agent restoring the session is set up, not the
+        confirmed, :func:`_span_outcome`.) Read from how the agent restoring the session is set up, not the
         one the turn ran with; no rail runs."""
         from ..guardrails.types import GuardrailStage
 
@@ -3484,16 +3533,30 @@ class ChatSession:
         agent's alone (each tool it adds or resolves at run time is wired to them, also a tool set's: what rails a
         tool set's tool carries of its own is not known without resolving the set). None: nothing applies."""
         from .runnable import Runnable
+        from .skill import Skill
+        from .tool_set import ToolSet
 
         agent = self._agent
+        unknown = False  # a tool set whose tools are not known without resolving it
+        for each in agent.tools:
+            if isinstance(each, Skill):
+                offered = list(each.tools)  # what it resolves to, once in context
+            elif isinstance(each, ToolSet):
+                unknown = True
+                continue
+            else:
+                offered = [each]
+            for tool in offered:
+                if isinstance(tool, Runnable) and tool.name == tool_name:
+                    if getattr(tool, "_guardrails_exempt", False):
+                        return None
+                    return tool._resolve_guardrail_runner(agent._guardrail_runner)
+        # The agent's own read_offloaded is exempt: what it reads back was screened before it was stored. It is
+        # registered after the agent's tools and tool sets, so one of theirs with its name runs instead; with a tool
+        # set whose tools are not known here, nothing under that name is taken for the agent's own.
         read_offloaded = getattr(agent, "_read_offloaded", None)
-        if read_offloaded is not None and read_offloaded.name == tool_name:
-            return None  # exempt: what it reads back was screened before it was stored
-        for tool in agent.tools:
-            if isinstance(tool, Runnable) and tool.name == tool_name:
-                if getattr(tool, "_guardrails_exempt", False):
-                    return None
-                return tool._resolve_guardrail_runner(agent._guardrail_runner)
+        if read_offloaded is not None and read_offloaded.name == tool_name and not unknown:
+            return None
         return agent._guardrail_runner
 
     async def _recover(

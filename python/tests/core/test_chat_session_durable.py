@@ -2250,28 +2250,41 @@ def _result(call_id, text):
     }
 
 
-def _span(context, call_id, name, tool_call_id, tool_input, *, output=None, ended=True, code="success", reason=None):
+def _span(
+    context,
+    call_id,
+    name,
+    tool_call_id,
+    tool_input,
+    *,
+    output=None,
+    ended=True,
+    code="success",
+    reason=None,
+    kind="Tool",
+    parent="root",
+):
     context._trace[call_id] = {
         "path": f"agent.{name}",
         "call_id": call_id,
-        "parent_call_id": "root",
+        "parent_call_id": parent,
         "t0": 30 + len(context._trace),
         "t1": 31 + len(context._trace) if ended else None,
         "input": tool_input,
         "output": output,
         "status": {"code": code, "reason": reason},
-        "metadata": {"tool_call_id": tool_call_id},
+        "metadata": {"tool_call_id": tool_call_id, "type": kind},
     }
 
 
 def test_a_call_whose_span_did_not_end_by_itself_is_one_that_may_have_run():
     """Read from its span (the stored memory has no result of it), a call is completed only where it ended with an
-    outcome of its own: it returned, failed or exited early, or the runtime refused it before it ran (denied, or
-    blocked at its arguments: named so, nothing of its span quoted). One cut as it ran (a shutdown, an interrupt, a
+    outcome: it returned, failed or exited early, or a denial or a guardrail ended it (named so, nothing of its span
+    quoted: refused before it ran, or a sub-agent's output blocked). One cut as it ran (a shutdown, an interrupt, a
     steer, a timeout) may have done its work, part of it, or none: it is listed with the calls that are not
     confirmed, which the notice says to check before redoing, and nothing its span holds is quoted. So is one left
-    waiting (an approval, a question), one another run claimed, and one a guardrail blocked after it ran (a
-    sub-agent's output). The statuses are the ones the runtime gives (``Runnable``)."""
+    waiting (an approval, a question), one another run claimed, and one with a status not known here. The statuses
+    are the ones the runtime gives (``Runnable``)."""
     from timbal.core.chat_session import _tool_calls
 
     leak = "the card is 4111-1111"
@@ -2281,13 +2294,15 @@ def test_a_call_whose_span_did_not_end_by_itself_is_one_that_may_have_run():
         ("denied", "cancelled", "approval_denied", leak),
         ("blocked", "blocked", "guardrail:nosecret:tool_args", None),
         ("exited", "cancelled", "early_exit_local", None),
+        ("blocked_after", "blocked", "guardrail:nosecret:model_output", leak),
+        ("cancelled", "cancelled", "cancelled", leak),
         ("cut", "cancelled", "interrupted", leak),
         ("steered", "cancelled", "steered", leak),
         ("timed_out", "timeout", None, leak),
         ("claimed", "cancelled", "approval_already_claimed", leak),
         ("gated", "cancelled", "approval_required", leak),
         ("asking", "cancelled", "input_required", leak),
-        ("blocked_after", "blocked", "guardrail:nosecret:model_output", leak),
+        ("unknown", "some_new_code", None, leak),
     ]
     names = [name for name, *_ in cases] + ["running"]
     asked = {
@@ -2307,14 +2322,93 @@ def test_a_call_whose_span_did_not_end_by_itself_is_one_that_may_have_run():
         "denied({}) → did not run (denied)",
         "blocked({}) → did not run (blocked by a guardrail)",
         "exited({}) → exited early",
+        "blocked_after({}) → blocked by a guardrail",
+        "cancelled({}) → cancelled",
     ]
-    assert unconfirmed == [f"{name}({{}})" for name in names[5:]]
+    assert unconfirmed == [f"{name}({{}})" for name in names[7:]]
     # The same for a span no stored request names (started with no request stored).
     context = _dead_run([], [], [], [])
     _span(context, "s-cut", "cut", None, {}, output=leak, code="cancelled", reason="interrupted")
     _span(context, "s-denied", "denied", None, {}, output=leak, code="cancelled", reason="approval_denied")
     _span(context, "s-ok", "ok", None, {}, output="done")
     assert _tool_calls(context) == (["denied({}) → did not run (denied)", "ok({}) → done"], ["cut({})"])
+
+
+def test_a_call_reads_as_not_run_only_where_nothing_is_under_its_span():
+    """A workflow whose step was denied ends with the step's status (``cancelled`` / ``approval_denied``), whether the
+    steps before it, or its own ``pre_hook`` (it runs before its first step and leaves no span), ran or not: whether
+    it ran is read from the trace, not from its status. Only a call with nothing under its span did not run (its gate
+    stopped it). With something under it, it was denied after part of it ran where a step of it certainly ran (one
+    past its gate and arguments: a sub-agent blocked at its input ran its ``pre_hook``), and after it started
+    otherwise; so was a tool whose handler ran a gated runnable (its own code ran). A sub-agent blocked at its input
+    ran its ``pre_hook``, not its model or tools; one blocked at its output ran. A ``Cancel`` is named as such. Each
+    is completed, as ``main`` listed it: it ended, nothing of it runs on. The shapes and statuses are the runtime's
+    (a blocked workflow step does not propagate: the step ends as completed)."""
+    from timbal.core.chat_session import _tool_calls
+
+    names = [
+        "paid_then_denied",
+        "denied_first",
+        "nested",
+        "hooked_step",
+        "handler",
+        "denied",
+        "child",
+        "answered",
+        "cancelled",
+    ]
+    asked = {
+        "role": "assistant",
+        "content": [{"type": "tool_use", "id": f"call-{n}", "name": n, "input": {}} for n in names],
+    }
+    go = [{"role": "user", "content": [{"type": "text", "text": "go"}]}]
+    context = _dead_run(go, [asked], [(asked, "success")], [])
+    denied = {"code": "cancelled", "reason": "approval_denied"}
+
+    def under(call_id, parent, name, kind="Tool", **status):
+        _span(context, call_id, name, None, {}, kind=kind, parent=parent, **status)
+
+    _span(context, "s-paid", "paid_then_denied", "call-paid_then_denied", {}, kind="Workflow", **denied)
+    under("s-paid-pay", "s-paid", "pay", output="paid")
+    under("s-paid-ship", "s-paid", "ship", **denied)
+    _span(context, "s-first", "denied_first", "call-denied_first", {}, kind="Workflow", **denied)
+    under("s-first-ship", "s-first", "ship", **denied)
+    _span(context, "s-nested", "nested", "call-nested", {}, kind="Workflow", **denied)
+    under("s-nested-inner", "s-nested", "inner", kind="Workflow", **denied)
+    under("s-nested-ship", "s-nested-inner", "ship", **denied)
+    _span(context, "s-hooked", "hooked_step", "call-hooked_step", {}, kind="Workflow", **denied)
+    under("s-hooked-child", "s-hooked", "child", kind="Agent", code="blocked", reason="guardrail:no:input")
+    under("s-hooked-ship", "s-hooked", "ship", **denied)
+    _span(context, "s-handler", "handler", "call-handler", {}, **denied)
+    under("s-handler-gated", "s-handler", "gated", **denied)
+    _span(context, "s-denied", "denied", "call-denied", {}, **denied)
+    blocked = {"code": "blocked"}
+    _span(context, "s-child", "child", "call-child", {}, kind="Agent", reason="guardrail:no:input", **blocked)
+    _span(
+        context,
+        "s-answer",
+        "answered",
+        "call-answered",
+        {},
+        kind="Agent",
+        reason="guardrail:no:model_output",
+        **blocked,
+    )
+    under("s-answer-llm", "s-answer", "llm", kind="LLM")
+    _span(context, "s-cancelled", "cancelled", "call-cancelled", {}, code="cancelled", reason="cancelled")
+    completed, unconfirmed = _tool_calls(context)
+    assert completed == [
+        "paid_then_denied({}) → denied after part of it ran",
+        "denied_first({}) → denied after it started",
+        "nested({}) → denied after it started",
+        "hooked_step({}) → denied after part of it ran",
+        "handler({}) → denied after part of it ran",
+        "denied({}) → did not run (denied)",
+        "child({}) → blocked by a guardrail at its input",
+        "answered({}) → blocked by a guardrail",
+        "cancelled({}) → cancelled",
+    ]
+    assert unconfirmed == []
 
 
 def test_a_notice_with_many_short_events_keeps_the_calls_that_may_have_run():
@@ -3471,7 +3565,7 @@ class TestRecoveryNoticesQuoteWhatTheTurnHad:
         """A call cut as the session closes (a shutdown, a lost lease) leaves what it had produced on its span, which
         no ``tool_result`` guardrail read and the turn never got. None of that output is quoted, with or without such
         a guardrail, and the call is not listed as completed: it may have done its work, part of it, or none
-        (``_span_ended_by_itself``)."""
+        (``_span_outcome``)."""
         provider = CrashableSqlite.configured(_path=tmp_path / "timbal.db", crashed=False)
         store = SqliteChatSessionStore(tmp_path / "timbal.db")
         produced = asyncio.Event()
@@ -3561,6 +3655,54 @@ class TestRecoveryNoticesQuoteWhatTheTurnHad:
             "finished, with a result that is not shown here"
         )
         assert withheld(Span(path="agent.second", call_id="b", t0=1, t1=2, output="ok", status=ok)) is None
+
+    def test_only_the_agent_s_own_read_offloaded_is_exempt(self, db, tmp_path):
+        """The agent's ``read_offloaded`` reads back what was screened before it was stored: its span output is quoted.
+        An application tool of that name is registered first and runs instead, with its own guardrails (and the
+        agent's): its output is withheld like any other's. A tool set may offer one too, which is not known without
+        resolving the set (a skill's are): with such a tool set, nothing under that name is taken for the agent's own."""
+        from pydantic import PrivateAttr
+        from timbal.core import LocalOffloadStore, Spill, ToolResultLimit
+        from timbal.core.skill import Skill
+        from timbal.core.tool_set import ToolSet
+        from timbal.state.tracing.span import Span
+
+        class Catalog(ToolSet):
+            _offered: list = PrivateAttr(default_factory=list)
+
+            async def resolve(self):
+                return list(self._offered)
+
+        provider, _ = db
+        noop = Gate(released=True).work
+        limit = ToolResultLimit(threshold=10_000, action=Spill(), store=LocalOffloadStore(root=tmp_path / "offload"))
+        ok = {"code": "success", "reason": None, "message": None}
+        read = Span(path="agent.read_offloaded", call_id="r", t0=1, t1=2, output="the card is 4111-1111", status=ok)
+
+        def withheld(tools, rails):
+            agent = Agent(
+                name="agent",
+                model=TestModel(responses=["ok"]),
+                tools=tools,
+                tracing_provider=provider,
+                tool_result_limit=limit,
+                guardrails=rails,
+            )
+            assert agent._read_offloaded is not None
+            return ChatSession(agent)._outcome_withheld(read)
+
+        assert withheld([Tool(name="first", handler=noop)], card_rails("tool_result")) is None  # the built-in
+        own = Tool(name="read_offloaded", handler=noop, guardrails=card_rails("tool_result"))
+        assert withheld([own], None) == "finished, with a result that is not shown here"
+        assert withheld([Catalog()], card_rails("tool_result")) == "finished, with a result that is not shown here"
+        # A skill's tools are known without resolving it: one without that name leaves the built-in exempt, and one
+        # that has it runs instead, with its own guardrails.
+        (tmp_path / "skill").mkdir()
+        (tmp_path / "skill" / "SKILL.md").write_text("---\nname: notes\ndescription: Notes.\n---\nNotes.\n")
+        lookup = Tool(name="lookup", handler=noop)
+        assert withheld([Skill(path=tmp_path / "skill", tools=[lookup])], card_rails("tool_result")) is None
+        offloads = Skill(path=tmp_path / "skill", tools=[own])
+        assert withheld([offloads], None) == "finished, with a result that is not shown here"
 
     @pytest.mark.xfail(
         strict=True,
