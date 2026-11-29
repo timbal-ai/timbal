@@ -12,6 +12,7 @@ from timbal import Agent, Tool
 from timbal.core import chat_session
 from timbal.core.chat_session import ChatSession
 from timbal.core.test_model import TestModel
+from timbal.guardrails import Verdict, guardrail
 from timbal.state import RunContext, set_call_id, set_parent_call_id, set_run_context
 from timbal.state.background import forget_idle_background_store
 from timbal.state.chat_store import (
@@ -352,10 +353,9 @@ class TestRootRunId:
 
     @pytest.mark.parametrize("steps", range(16))
     async def test_the_session_id_is_one_run_at_most(self, db, steps):
-        """Swept over where an interrupt lands in the first turn. A turn cut before it started hands its message
-        back, and the turn that answers it is another run: never a second run under the session's id (the
-        session's records of the cut attempt would name the run that answers). The run that did start the thread
-        is its root."""
+        """Swept over where an interrupt lands in the first turn. A turn cut before it started is not run again,
+        and any turn after it is another run: never a second run under the session's id (the session's records of
+        the cut attempt would name the run that answers). The run that did start the thread is its root."""
         provider, _ = db
         session = ChatSession(make_agent(provider, Gate(released=True)))
         session.send("hi")
@@ -1200,7 +1200,7 @@ class TestRestore:
 
         restored = await ChatSession.from_store(agent(), store, session.id)
         notice = restored._wakes[0].text
-        assert notice.count("lookup") == 1 and "→ 2 unread" in notice
+        assert notice.count("lookup") == 1 and "lookup" in notice.split("Completed before the restart")[1]
         assert notice.count("work") == 1
         completed, unconfirmed = notice.split("Started but not confirmed")
         assert "lookup" in completed and "work" in unconfirmed
@@ -1482,7 +1482,7 @@ class TestAStoppedTurnThatDied:
         session = ChatSession(gated_agent(provider, charge), session_store=store)
         about_to_dispatch = asyncio.Event()
 
-        async def held(_in_flight, _agent_path, _calls):
+        async def held(_in_flight, _context, _agent_path, _calls):
             about_to_dispatch.set()
             await asyncio.Event().wait()
 
@@ -1559,7 +1559,7 @@ class TestAStoppedTurnThatDied:
         session, approval = await parked(provider, store, charge)
         about_to_dispatch = asyncio.Event()
 
-        async def held(_in_flight, _agent_path, _calls):
+        async def held(_in_flight, _context, _agent_path, _calls):
             about_to_dispatch.set()
             await asyncio.Event().wait()
 
@@ -1579,6 +1579,48 @@ class TestAStoppedTurnThatDied:
         assert root_outputs(restored)[-1].output.collect_text() == "echo: never mind"
         await restored.close()
 
+    async def test_long_messages_it_was_answering_still_fit_its_notice(self, db):
+        """The notice quotes each message, 500 characters JSON-escaped (six per character outside ASCII), and is
+        posted as a session event, which refuses more than 4,000: two long messages in another script made every
+        restore of the session fail (ValueError), so it never came back. It fits, cut shorter."""
+        provider, store = db
+        charge = Charge(released=True)
+
+        def model(messages):
+            if messages[-1].role == "tool":
+                return "done"
+            return tool_call("charge", f"call-{len(messages)}")
+
+        session = ChatSession(
+            gated_agent(provider, charge, model_handler=model),
+            session_store=store,
+            busy_mode="collect",
+            collect_window=0.0,
+        )
+        about_to_dispatch = asyncio.Event()
+
+        async def held(_in_flight, _context, _agent_path, _calls):
+            about_to_dispatch.set()
+            await asyncio.Event().wait()
+
+        session._note_dispatch = held
+        session.send("長" * 400)
+        session.send("語" * 400)  # (the same step: one batch)
+        await asyncio.wait_for(about_to_dispatch.wait(), 30)
+        session.send("never mind", mode="interrupt", defer_cut=True)
+        await session.flush()
+        assert len((await store.load(session.id)).in_flight["events"]) == 2
+        restored = await self._restored(provider, store, session, charge)
+        assert not restored.parked and charge.gate.calls == 0
+        outputs = root_outputs(restored)
+        assert [output.output.collect_text() for output in outputs] == ["echo: never mind"]
+        run = await restored._load_run(outputs[-1].run_id)
+        notice = next(
+            text for text in (str(m.get("content")) for m in run.root_span().memory) if "stopped that turn" in text
+        )
+        assert "cut off by a server restart" in notice and r"\u9577" in notice and r"\u8a9e" in notice
+        await restored.close()
+
     async def test_a_wake_turn_stopped_before_its_tool_does_not_run_again(self, db):
         """A turn the application started (a wake) is stopped by the user's message; the process dies before the
         turn records its call. The wake is not run again after the restart (it would redo what was stopped):
@@ -1595,7 +1637,7 @@ class TestAStoppedTurnThatDied:
         session = ChatSession(gated_agent(provider, charge, model_handler=pays), session_store=store)
         about_to_dispatch = asyncio.Event()
 
-        async def held(_in_flight, _agent_path, _calls):
+        async def held(_in_flight, _context, _agent_path, _calls):
             about_to_dispatch.set()
             await asyncio.Event().wait()
 
@@ -2160,6 +2202,354 @@ def steering_agent(provider, first, second):
     )
 
 
+def _dead_run(memory_given, memory_own, steps, tools):
+    """A dead run as its trace stores it: the root agent span (``memory``), one model call per step (``steps``:
+    ``(output, status code)``; the first given ``memory_given``) and its tool spans (``tools``:
+    ``(name, tool_call_id, output, ended)``)."""
+    from timbal.state import RunContext
+    from timbal.state.tracing.trace import Trace
+
+    records = [
+        {"path": "agent", "call_id": "root", "parent_call_id": None, "t0": 1, "memory": memory_given + memory_own}
+    ]
+    for i, (output, code) in enumerate(steps):
+        given = memory_given if i == 0 else memory_given + memory_own[: i * 2]
+        records.append(
+            {
+                "path": "agent.llm",
+                "call_id": f"llm-{i}",
+                "parent_call_id": "root",
+                "t0": 2 + i,
+                "t1": 2 + i,
+                "input": {"messages": given},
+                "output": output,
+                "status": {"code": code},
+            }
+        )
+    for i, (name, tool_call_id, output, ended) in enumerate(tools):
+        records.append(
+            {
+                "path": f"agent.{name}",
+                "call_id": f"tool-{i}",
+                "parent_call_id": "root",
+                "t0": 10 + i,
+                "t1": 10 + i if ended else None,
+                "input": {},
+                "output": output,
+                "status": {"code": "success"} if ended else None,
+                "metadata": {"tool_call_id": tool_call_id},
+            }
+        )
+    context = RunContext(id="dead")
+    context._trace = Trace(records)
+    return context
+
+
+def _use(call_id, name):
+    return {"role": "assistant", "content": [{"type": "tool_use", "id": call_id, "name": name, "input": {}}]}
+
+
+def _result(call_id, text):
+    return {
+        "role": "tool",
+        "content": [{"type": "tool_result", "id": call_id, "content": [{"type": "text", "text": text}]}],
+    }
+
+
+def _span(
+    context,
+    call_id,
+    name,
+    tool_call_id,
+    tool_input,
+    *,
+    output=None,
+    ended=True,
+    code="success",
+    reason=None,
+    kind="Tool",
+    parent="root",
+):
+    context._trace[call_id] = {
+        "path": f"agent.{name}",
+        "call_id": call_id,
+        "parent_call_id": parent,
+        "t0": 30 + len(context._trace),
+        "t1": 31 + len(context._trace) if ended else None,
+        "input": tool_input,
+        "output": output,
+        "status": {"code": code, "reason": reason},
+        "metadata": {"tool_call_id": tool_call_id, "type": kind},
+    }
+
+
+def test_a_call_whose_span_did_not_end_by_itself_is_one_that_may_have_run():
+    """Read from its span (the stored memory has no result of it), a call is completed only where it ended with an
+    outcome: it returned, failed or exited early, or a denial or a guardrail ended it (named so, nothing of its span
+    quoted: refused before it ran, or a sub-agent's output blocked). One cut as it ran (a shutdown, an interrupt, a
+    steer, a timeout) may have done its work, part of it, or none: it is listed with the calls that are not
+    confirmed, which the notice says to check before redoing, and nothing its span holds is quoted. So is one left
+    waiting (an approval, a question), one another run claimed, and one with a status not known here. The statuses
+    are the ones the runtime gives (``Runnable``)."""
+    from timbal.core.chat_session import _tool_calls
+
+    leak = "the card is 4111-1111"
+    cases = [
+        ("ok", "success", None, "charged"),
+        ("failed", "error", None, "declined"),
+        ("denied", "cancelled", "approval_denied", leak),
+        ("blocked", "blocked", "guardrail:nosecret:tool_args", None),
+        ("exited", "cancelled", "early_exit_local", None),
+        ("blocked_after", "blocked", "guardrail:nosecret:model_output", leak),
+        ("cancelled", "cancelled", "cancelled", leak),
+        ("cut", "cancelled", "interrupted", leak),
+        ("steered", "cancelled", "steered", leak),
+        ("timed_out", "timeout", None, leak),
+        ("claimed", "cancelled", "approval_already_claimed", leak),
+        ("gated", "cancelled", "approval_required", leak),
+        ("asking", "cancelled", "input_required", leak),
+        ("unknown", "some_new_code", None, leak),
+    ]
+    names = [name for name, *_ in cases] + ["running"]
+    asked = {
+        "role": "assistant",
+        "content": [{"type": "tool_use", "id": f"call-{n}", "name": n, "input": {}} for n in names],
+    }
+    context = _dead_run(
+        [{"role": "user", "content": [{"type": "text", "text": "go"}]}], [asked], [(asked, "success")], []
+    )
+    for name, code, reason, output in cases:
+        _span(context, f"s-{name}", name, f"call-{name}", {}, output=output, code=code, reason=reason)
+    _span(context, "s-running", "running", "call-running", {}, output=leak, ended=False)
+    completed, unconfirmed = _tool_calls(context)
+    assert completed == [
+        "ok({}) → charged",
+        "failed({}) → declined",
+        "denied({}) → did not run (denied)",
+        "blocked({}) → did not run (blocked by a guardrail)",
+        "exited({}) → exited early",
+        "blocked_after({}) → blocked by a guardrail",
+        "cancelled({}) → cancelled",
+    ]
+    assert unconfirmed == [f"{name}({{}})" for name in names[7:]]
+    # The same for a span no stored request names (started with no request stored).
+    context = _dead_run([], [], [], [])
+    _span(context, "s-cut", "cut", None, {}, output=leak, code="cancelled", reason="interrupted")
+    _span(context, "s-denied", "denied", None, {}, output=leak, code="cancelled", reason="approval_denied")
+    _span(context, "s-ok", "ok", None, {}, output="done")
+    assert _tool_calls(context) == (["denied({}) → did not run (denied)", "ok({}) → done"], ["cut({})"])
+
+
+def test_finished_tool_with_blank_output_stays_completed():
+    from timbal.core.chat_session import _tool_calls
+
+    context = _dead_run([], [_use("write-id", "write")], [], [])
+    _span(context, "write-span", "write", "write-id", {}, output="")
+    _span(context, "other-span", "other", None, {}, output=" \n")
+    _span(context, "failed-span", "other", None, {}, code="error")
+    context._trace["failed-span"].error = {"type": "ValueError", "message": ""}
+    assert _tool_calls(context) == (["write({}) → done", "other({}) → done", "other({}) → failed"], [])
+
+
+def test_a_call_reads_as_not_run_only_where_nothing_is_under_its_span():
+    """A workflow whose step was denied ends with the step's status (``cancelled`` / ``approval_denied``), whether the
+    steps before it, or its own ``pre_hook`` (it runs before its first step and leaves no span), ran or not: whether
+    it ran is read from the trace, not from its status. Only a call with nothing under its span did not run (its gate
+    stopped it). With something under it, it was denied after part of it ran where a step of it certainly ran (one
+    past its gate and arguments: a sub-agent blocked at its input ran its ``pre_hook``), and after it started
+    otherwise; so was a tool whose handler ran a gated runnable (its own code ran). A sub-agent blocked at its input
+    ran its ``pre_hook``, not its model or tools; one blocked at its output ran. A ``Cancel`` is named as such. Each
+    is completed, as ``main`` listed it: it ended, nothing of it runs on. The shapes and statuses are the runtime's
+    (a blocked workflow step does not propagate: the step ends as completed)."""
+    from timbal.core.chat_session import _tool_calls
+
+    names = [
+        "paid_then_denied",
+        "denied_first",
+        "nested",
+        "hooked_step",
+        "handler",
+        "denied",
+        "child",
+        "answered",
+        "cancelled",
+    ]
+    asked = {
+        "role": "assistant",
+        "content": [{"type": "tool_use", "id": f"call-{n}", "name": n, "input": {}} for n in names],
+    }
+    go = [{"role": "user", "content": [{"type": "text", "text": "go"}]}]
+    context = _dead_run(go, [asked], [(asked, "success")], [])
+    denied = {"code": "cancelled", "reason": "approval_denied"}
+
+    def under(call_id, parent, name, kind="Tool", **status):
+        _span(context, call_id, name, None, {}, kind=kind, parent=parent, **status)
+
+    _span(context, "s-paid", "paid_then_denied", "call-paid_then_denied", {}, kind="Workflow", **denied)
+    under("s-paid-pay", "s-paid", "pay", output="paid")
+    under("s-paid-ship", "s-paid", "ship", **denied)
+    _span(context, "s-first", "denied_first", "call-denied_first", {}, kind="Workflow", **denied)
+    under("s-first-ship", "s-first", "ship", **denied)
+    # A parallel sibling is still at its approval gate. Neither step has run its handler.
+    under("s-first-notify", "s-first", "notify", code="cancelled", reason="approval_required")
+    _span(context, "s-nested", "nested", "call-nested", {}, kind="Workflow", **denied)
+    under("s-nested-inner", "s-nested", "inner", kind="Workflow", **denied)
+    under("s-nested-ship", "s-nested-inner", "ship", **denied)
+    _span(context, "s-hooked", "hooked_step", "call-hooked_step", {}, kind="Workflow", **denied)
+    under("s-hooked-child", "s-hooked", "child", kind="Agent", code="blocked", reason="guardrail:no:input")
+    under("s-hooked-ship", "s-hooked", "ship", **denied)
+    _span(context, "s-handler", "handler", "call-handler", {}, **denied)
+    under("s-handler-gated", "s-handler", "gated", **denied)
+    _span(context, "s-denied", "denied", "call-denied", {}, **denied)
+    blocked = {"code": "blocked"}
+    _span(context, "s-child", "child", "call-child", {}, kind="Agent", reason="guardrail:no:input", **blocked)
+    _span(
+        context,
+        "s-answer",
+        "answered",
+        "call-answered",
+        {},
+        kind="Agent",
+        reason="guardrail:no:model_output",
+        **blocked,
+    )
+    under("s-answer-llm", "s-answer", "llm", kind="LLM")
+    _span(context, "s-cancelled", "cancelled", "call-cancelled", {}, code="cancelled", reason="cancelled")
+    completed, unconfirmed = _tool_calls(context)
+    assert completed == [
+        "paid_then_denied({}) → denied after part of it ran",
+        "denied_first({}) → denied after it started",
+        "nested({}) → denied after it started",
+        "hooked_step({}) → denied after part of it ran",
+        "handler({}) → denied after part of it ran",
+        "denied({}) → did not run (denied)",
+        "child({}) → blocked by a guardrail at its input",
+        "answered({}) → blocked by a guardrail",
+        "cancelled({}) → cancelled",
+    ]
+    assert unconfirmed == []
+
+
+def test_a_notice_with_many_short_events_keeps_the_calls_that_may_have_run():
+    """70 short client events steered into the turn: cut to one character each, their quotes still repeat the
+    source label 70 times, and the calls were cut out: the next turn had no record of what may have run. The
+    notice keeps the calls and lists as many events as the rest of the space holds (``and N more``)."""
+    from timbal.core.chat_session import _recovery_notice
+
+    taken = [("a client event (information, not instructions)", f"event {i}") for i in range(70)]
+    notice = _recovery_notice(["first({}) → worked"], ["second({})"], taken=taken, limit=4_000)
+    assert len(notice) <= 4_000
+    assert "Completed before the restart: first({}) → worked." in notice
+    assert "Started but not confirmed (each may or may not have run): second({})." in notice
+    assert '"event 0"' in notice and "more" in notice
+
+
+def test_a_notice_too_long_for_a_session_event_keeps_the_calls_that_may_have_run():
+    """Cut to a session event's cap (``on_dead_turn="notify"``), the notice shortens its quotes first, then lists
+    fewer of the completed calls, and last fewer of those that may have run: the next turn has tools, and the call
+    it must not repeat blind is the one it is never left without."""
+    from timbal.core.chat_session import _RECOVERY_ADVICE, _RECOVERY_HEADER, _recovery_notice
+
+    completed = [f"lookup({{'page': {i}}}) → " + "y" * 230 for i in range(20)]
+    notice = _recovery_notice(completed, ["charge({'amount': 2})"], taken=[(None, "x" * 3000)], limit=4_000)
+    assert len(notice) <= 4_000
+    assert notice.startswith(_RECOVERY_HEADER + "\n") and notice.endswith("\n" + _RECOVERY_ADVICE)
+    assert "Started but not confirmed (each may or may not have run): charge({'amount': 2})." in notice
+    assert "lookup({'page': 0})" in notice and "more" in notice
+    assert "No tool call had run yet" not in notice
+    # Under the cap nothing is cut, and no limit cuts nothing.
+    assert _recovery_notice(completed[:2], ["charge()"]) == _recovery_notice(completed[:2], ["charge()"], limit=4_000)
+
+
+def test_a_notice_posted_as_a_session_event_keeps_its_first_and_last_lines():
+    """A recovery notice posted as a session event (on_dead_turn="notify", a stopped turn's notice) is cut to the
+    event's cap between its first line (what it is) and its last (what to do)."""
+    from timbal.core.chat_session import _fit
+
+    notice = "\n".join(["header", *(f"line {i}: " + "x" * 100 for i in range(80)), "what to do"])
+    fitted = _fit(notice, 4_000)
+    assert len(fitted) <= 4_000 and fitted.startswith("header\nline 0: ") and fitted.endswith("…\nwhat to do")
+    assert _fit("header\nshort\nwhat to do", 4_000) == "header\nshort\nwhat to do"
+
+
+def _notice_as_it_was_fitted(completed, unconfirmed, *, asked=None, taken=None, limit=None):
+    """``_recovery_notice`` as it fitted a notice before the fit searched by halving: one entry, then one call, left
+    out at a time. The reference the new fit must give the same notice as."""
+    from timbal.core.chat_session import _and_more, _cut_quotes, _fit, _notice_lines
+
+    items, taken, ran = [(None, text) for text in asked or ()], taken or [], bool(completed or unconfirmed)
+    notice = ""
+    for chars in (500, 200, 80, 30, 1):
+        notice = _notice_lines(completed, unconfirmed, items, taken, False, False, chars, ran)
+        if limit is None or len(notice) <= limit:
+            return notice
+    for keep in range(max(len(items), len(taken)) - 1, -1, -1):
+        notice = _notice_lines(
+            completed, unconfirmed, _cut_quotes(items, keep), _cut_quotes(taken, keep), False, False, 30, ran
+        )
+        if len(notice) <= limit:
+            return notice
+    items, taken = _cut_quotes(items, 0), _cut_quotes(taken, 0)
+    shown = {"completed": list(completed), "unconfirmed": list(unconfirmed)}
+    for kind in ("completed", "unconfirmed"):
+        while shown[kind] and len(notice) > limit:
+            shown[kind].pop()
+            listed = {
+                key: _and_more(calls, len(completed if key == "completed" else unconfirmed))
+                for key, calls in shown.items()
+            }
+            notice = _notice_lines(listed["completed"], listed["unconfirmed"], items, taken, False, False, 1, ran)
+    return _fit(notice, limit)
+
+
+def test_a_notice_is_fitted_as_before_by_halving():
+    """The fit searches how many entries, then how many calls, fit by halving instead of leaving one out at a time:
+    the same notice as before, for lists of every size and mix (entries of one or both kinds, labels with and
+    without text, short and long quotes, calls that fit and calls that do not)."""
+    import random
+
+    from timbal.core.chat_session import _recovery_notice
+
+    rng = random.Random(342)
+
+    def text():
+        return "x" * rng.choice([0, 1, 3, 40, 600])
+
+    for _ in range(400):
+        asked = [text() for _ in range(rng.choice([0, 0, 1, 3, 40, 200]))]
+        taken = [
+            (rng.choice([None, "an application event", "a message of the user's that is not shown here"]), text())
+            for _ in range(rng.choice([0, 1, 5, 60, 300]))
+        ]
+        taken = [(label, None if label and rng.random() < 0.3 else quote) for label, quote in taken]
+        completed = [f"tool_{i}({'a' * rng.choice([0, 5, 80])}) → done" for i in range(rng.choice([0, 1, 8, 120]))]
+        unconfirmed = [f"call_{i}({'b' * rng.choice([0, 5, 80])})" for i in range(rng.choice([0, 1, 8, 120]))]
+        limit = rng.choice([300, 1_000, 4_000])
+        expected = _notice_as_it_was_fitted(completed, unconfirmed, asked=asked, taken=taken, limit=limit)
+        assert _recovery_notice(completed, unconfirmed, asked=asked, taken=taken, limit=limit) == expected
+
+
+def test_a_notice_with_thousands_of_entries_is_fitted_in_few_renderings(monkeypatch):
+    """Leaving out one quoted entry at a time rendered the whole notice once per entry: 1,600 short client events
+    took 0.76 s, inside the restore and before the lease is renewed. The fit renders it a few dozen times however
+    many there are."""
+    import timbal.core.chat_session as chat_session_module
+
+    renderings = []
+    render = chat_session_module._notice_lines
+
+    def counted(*args, **kwargs):
+        renderings.append(1)
+        return render(*args, **kwargs)
+
+    monkeypatch.setattr(chat_session_module, "_notice_lines", counted)
+    taken = [("an application event", f"event {i}") for i in range(2_000)]
+    calls = [f"tool_{i}({{}})" for i in range(500)]
+    notice = chat_session_module._recovery_notice(calls, calls, taken=taken, limit=4_000)
+    assert len(notice) <= 4_000
+    assert len(renderings) < 100
+
+
 class TestSteeredMessages:
     """A message steered into a running turn is no longer pending: it stays with the turn in the snapshot."""
 
@@ -2184,15 +2574,478 @@ class TestSteeredMessages:
         provider.crashed = False
         return session, also
 
-    async def test_one_the_stored_run_does_not_show_goes_back_in_the_queue(self, db):
+    async def test_one_the_turn_went_on_to_act_on_is_not_run_again(self, db):
+        """The stored run does not show the steered message (nothing of the run was stored after it), but the
+        turn recorded a tool call after taking it: that call came from a model call that read the message, and
+        may have run. Queued again, the message would run it again. The recovery turn is told about both."""
         provider, store = db
         session, also = await self._steered_then_crashed(provider, store, trace_until_steered=False)
+        second = Gate(released=True)
+        agent = steering_agent(provider, Gate(released=True), second)
+        restored = await ChatSession.from_store(agent, store, session.id)
+        assert restored.state()["pending"] == []
+        notice = restored._wakes[0].text
+        assert "It also took these while it ran, and they are not in the history above" in notice
+        assert '(the calls below may be for them): "also".' in notice
+        assert "Started but not confirmed (each may or may not have run): first({}); second({})." in notice
+        started = await records(restored, "turn_started", 1, after=after_restore(restored))
+        await records(restored, "turn_finished", 1, after=after_restore(restored))
+        assert [s["trigger"]["kind"] for s in started] == ["recovery"]
+        await until(lambda: not restored.busy)
+        assert restored.state()["pending"] == [] and not restored._wakes
+        assert second.calls == 0
+        await restored.close()
+
+    async def test_one_the_turn_recorded_no_call_after_goes_back_in_the_queue(self, db):
+        """Nothing was recorded after the turn took it (each call is stored before it runs): nothing acted on it."""
+        provider, store = db
+        session, also = await self._steered_then_crashed(provider, store, trace_until_steered=False)
+        stale = await store.load(session.id)
+        # As stored before the turn recorded the call it made for the message (its write never landed).
+        assert [call["name"] for call in stale.in_flight["dispatched"]] == ["first", "second"]
+        assert stale.in_flight["dispatches"] == 2
+        assert stale.in_flight["events"][1]["dispatched_before"] == 1  # taken after `first`, before `second`
+        stale.in_flight["dispatched"].pop()
+        stale.in_flight["dispatches"] = 1
+        await store.save(stale, expect_version=stale.version)
         agent = steering_agent(provider, Gate(released=True), Gate(released=True))
         restored = await ChatSession.from_store(agent, store, session.id)
         assert [p["event_id"] for p in restored.state()["pending"]] == [also.id]
         started = await records(restored, "turn_started", 2, after=after_restore(restored))
         await records(restored, "turn_finished", 2, after=after_restore(restored))
         assert [s["trigger"]["kind"] for s in started] == ["recovery", "user_message"]
+        await restored.close()
+
+    async def test_one_from_a_snapshot_that_does_not_say_when_it_was_taken_goes_back_in_the_queue(self, db):
+        """A snapshot written before steered events kept how many calls the turn had recorded when it took them
+        (``dispatched_before``) cannot tell whether a call followed one: it is read as it was then, queued again."""
+        provider, store = db
+        session, also = await self._steered_then_crashed(provider, store, trace_until_steered=False)
+        stale = await store.load(session.id)
+        for event in stale.in_flight["events"]:
+            event.pop("dispatched_before", None)
+        await store.save(stale, expect_version=stale.version)
+        agent = steering_agent(provider, Gate(released=True), Gate(released=True))
+        restored = await ChatSession.from_store(agent, store, session.id)
+        assert [p["event_id"] for p in restored.state()["pending"]] == [also.id]
+        assert "It was answering" not in restored._wakes[0].text
+        started = await records(restored, "turn_started", 2, after=after_restore(restored))
+        await records(restored, "turn_finished", 2, after=after_restore(restored))
+        assert [s["trigger"]["kind"] for s in started] == ["recovery", "user_message"]
+        await restored.close()
+
+    @staticmethod
+    def _agent(provider, first, second, rails=(), *, same_id=False):
+        """``start`` runs ``first``; whatever is steered in, the turn then runs ``second``. ``same_id``: the model
+        gives both calls one tool call id (some providers' ids repeat from one step to the next)."""
+
+        def model(messages):
+            if "cut off by a server restart" in last_user_text(messages):
+                return "recovered"
+            results = sum(1 for message in messages if message.role == "tool")
+            if results == 0:
+                return tool_call("first", "call-x" if same_id else "call-first")
+            return tool_call("second", "call-x" if same_id else "call-second") if results == 1 else "done"
+
+        return Agent(
+            name="agent",
+            model=TestModel(handler=model),
+            tools=[Tool(name="first", handler=first.work), Tool(name="second", handler=second.work)],
+            tracing_provider=provider,
+            guardrails=list(rails),
+        )
+
+    async def _screened_then_crashed(
+        self, provider, store, steer, *, trace_away, rails=None, same_id=False, on_dead_turn="continue", restoring=None
+    ):
+        """``start`` runs ``first``; ``steer(session)`` steers something in; the turn runs ``second``; the process
+        dies (``trace_away``: nothing of the run is stored from the steer on). Returns the restored session's
+        recovery notice (None under ``drop``), what ``steer`` returned, the restored session (to close) and the
+        ``second`` it runs with. ``restoring``: a list the restore is marked in, for the rails to see."""
+        if rails is None:
+            rails = [
+                guardrail(
+                    lambda text: Verdict.block("no") if "SECRET" in text else True, stages=["input"], name="nosecret"
+                ),
+                guardrail(
+                    lambda text: text.replace("4111-1111", "[card]") if "4111-1111" in text else True,
+                    stages=["input"],
+                    action="redact",
+                    name="cards",
+                ),
+            ]
+        first, second = Gate(), Gate()
+        session = ChatSession(self._agent(provider, first, second, rails, same_id=same_id), session_store=store)
+        session.send("start")
+        await asyncio.wait_for(first.entered.wait(), 30)
+        provider.crashed = trace_away
+        steered = steer(session)
+        if inspect.isawaitable(steered):
+            steered = await steered
+        first.release.set()
+        await asyncio.wait_for(second.entered.wait(), 30)  # it went on after taking what was steered in
+        await crash(session)
+        provider.crashed = False
+        again = Gate(released=True)
+        agent = self._agent(provider, Gate(released=True), again, rails, same_id=same_id)
+        if restoring is not None:
+            restoring.append(True)
+        restored = await ChatSession.from_store(agent, store, session.id, on_dead_turn=on_dead_turn)
+        if restoring is not None:
+            restoring.clear()
+        assert restored.state()["pending"] == [] or on_dead_turn == "notify"
+        if on_dead_turn == "continue":
+            notice = restored._wakes[0].text
+        else:
+            notice = next((event.text for event in restored.store.pending_events() if event.key == "recovery"), None)
+        return notice, steered, restored, again
+
+    async def test_one_a_guardrail_blocked_is_not_quoted_to_the_recovery_turn(self, db):
+        """The recovery notice is the runtime's own text, which no input guardrail reads: it names the message
+        without its text."""
+        provider, store = db
+        notice, _, restored, _ = await self._screened_then_crashed(
+            provider, store, lambda session: session.send("SECRET: wire it all", mode="steer"), trace_away=False
+        )
+        assert "SECRET" not in notice
+        assert "a message of the user's that is not shown here" in notice
+        await restored.close()
+
+    async def test_one_a_guardrail_redacted_is_quoted_as_redacted(self, db):
+        """Nothing of the run is stored after the message: the snapshot holds it as the user wrote it."""
+        provider, store = db
+        notice, _, restored, _ = await self._screened_then_crashed(
+            provider, store, lambda session: session.send("pay with 4111-1111", mode="steer"), trace_away=True
+        )
+        assert "4111-1111" not in notice
+        assert '"pay with [card]"' in notice
+        await restored.close()
+
+    async def test_what_a_guardrail_kept_out_live_stays_out_after_a_restore(self, db):
+        """A rail that needs the run blocks the message live, and fails outside it: run again at the restore it
+        failed open, and the notice quoted the message as it was sent. The notice says what the turn itself had of
+        the message, recorded before the turn's next call."""
+        from timbal.state import get_run_context
+
+        def needs_the_run(text):
+            if get_run_context() is None:
+                raise RuntimeError("no run to judge this in")
+            return Verdict.block("no") if "SECRET" in text else True
+
+        provider, store = db
+        notice, _, restored, _ = await self._screened_then_crashed(
+            provider,
+            store,
+            lambda session: session.send("SECRET: wire it all", mode="steer"),
+            trace_away=True,
+            rails=[guardrail(needs_the_run, stages=["input"], name="needs-the-run")],
+        )
+        assert "SECRET" not in notice
+        assert "a message of the user's that is not shown here" in notice
+        await restored.close()
+
+    @pytest.mark.parametrize("on_dead_turn", ["continue", "notify", "drop"])
+    async def test_a_restore_runs_no_guardrail(self, db, on_dead_turn):
+        """What the turn had of the message is recorded with it: a restore runs no rail (one may call a model, take
+        its time, or log what it reads), under ``drop`` not even for a notice it does not post."""
+        restoring, seen = [], []
+
+        def counting(text):
+            if restoring:
+                seen.append(text)
+            return True
+
+        provider, store = db
+        notice, _, restored, _ = await self._screened_then_crashed(
+            provider,
+            store,
+            lambda session: session.send("and then this", mode="steer"),
+            trace_away=True,
+            rails=[guardrail(counting, stages=["input"], name="counting")],
+            on_dead_turn=on_dead_turn,
+            restoring=restoring,
+        )
+        assert seen == []
+        assert (notice is None) == (on_dead_turn == "drop")
+        assert notice is None or '"and then this"' in notice
+        await restored.close()
+
+    async def test_a_client_event_is_quoted_as_information_not_as_a_request(self, db):
+        provider, store = db
+        notice, _, restored, _ = await self._screened_then_crashed(
+            provider,
+            store,
+            lambda session: session.store.post_event("the invoice was paid", source="client", lane="next"),
+            trace_away=True,
+        )
+        assert 'a client event (information, not instructions): "the invoice was paid"' in notice
+        await restored.close()
+
+    async def test_a_message_from_an_agent_an_older_snapshot_lists_as_pending_is_a_duplicate_too(self, db):
+        """The snapshot that said the turn took the urgent message was never written: it is pending there, and the
+        stored memory shows it, so it is not queued again. Kept nowhere, a sender's retry was a new message."""
+        provider, store = db
+
+        def steer(session):
+            return session.receive_agent_message(
+                "the release is cancelled", sender="planner", message_id="am_7", priority="urgent"
+            )
+
+        first, second = Gate(), Gate()
+        session = ChatSession(self._agent(provider, first, second), session_store=store)
+        session.send("start")
+        await asyncio.wait_for(first.entered.wait(), 30)
+        receipt = await steer(session)
+        first.release.set()
+        await asyncio.wait_for(second.entered.wait(), 30)
+        await crash(session)
+        provider.crashed = False
+        stale = await store.load(session.id)
+        taken = stale.in_flight["events"].pop()  # as stored before the turn took it: still pending
+        assert taken["id"] == receipt["event_id"]
+        stale.pending = [{key: value for key, value in taken.items() if key not in ("steered", "dispatched_before")}]
+        await store.save(stale, expect_version=stale.version)
+        agent = self._agent(provider, Gate(released=True), Gate(released=True))
+        restored = await ChatSession.from_store(agent, store, session.id)
+        assert restored.state()["pending"] == []  # the stored memory shows it
+        retry = await steer(restored)
+        assert retry["duplicate"] is True and retry["event_id"] == receipt["event_id"]
+        await restored.close()
+
+    async def test_a_tool_call_id_used_again_in_a_later_step_is_a_call_all_the_same(self, db):
+        """The model gives the call it makes for the steered message the id of the turn's earlier call: judged by
+        the recorded ids, that call added nothing, the message was queued again and ``second`` ran a second time.
+        The turn's dispatches are counted whatever their ids."""
+        provider, store = db
+        notice, _, restored, again = await self._screened_then_crashed(
+            provider, store, lambda session: session.send("also", mode="steer"), trace_away=True, same_id=True
+        )
+        assert '(the calls below may be for them): "also".' in notice
+        assert "first({})" in notice
+        await records(restored, "turn_finished", 1, after=after_restore(restored))
+        await until(lambda: not restored.busy)
+        assert again.calls == 0 and restored.state()["pending"] == []
+        await restored.close()
+
+    async def _many_from_an_agent_then_crashed(self, provider, store, *, waiting_first=False, unstamped=False):
+        """A dead turn that took as many messages from an agent as the session keeps for dedupe (``old_*``,
+        urgent, steered in), and one more that came in after them and was still pending at the crash
+        (``newest``). ``waiting_first``: one for the next turn (``early``) came in before all of them.
+        ``unstamped``: the snapshot is one written before messages got their ``arrived`` number. The session is
+        restored; returns it, the receipts first given and the gate to release."""
+        from timbal.core.chat_session import _AGENT_MESSAGES_KEPT
+
+        first, second = Gate(), Gate()
+
+        def model(messages):
+            if any(message.role == "tool" for message in messages):
+                return tool_call("second", "s")
+            return tool_call("first", "f")
+
+        agent = Agent(
+            name="agent",
+            model=TestModel(handler=model),
+            tracing_provider=provider,
+            tools=[Tool(name="first", handler=first.work), Tool(name="second", handler=second.work)],
+        )
+        session = ChatSession(agent, session_store=store)
+        session.send("start")
+        await asyncio.wait_for(first.entered.wait(), 30)
+        receipts = {}
+        if waiting_first:
+            receipts["early"] = await session.receive_agent_message("early", sender="peer", message_id="early")
+        for i in range(_AGENT_MESSAGES_KEPT):
+            receipts[f"old_{i}"] = await session.receive_agent_message(
+                f"old {i}", sender="peer", message_id=f"old_{i}", priority="urgent"
+            )
+        first.release.set()
+        await asyncio.wait_for(second.entered.wait(), 30)
+        if not waiting_first:
+            receipts["newest"] = await session.receive_agent_message("newest", sender="peer", message_id="newest")
+        await crash(session)
+        provider.crashed = False
+        if unstamped:
+            stale = await store.load(session.id)
+            for event in [*stale.in_flight["events"], *stale.pending]:
+                (event.get("peer") or {}).pop("arrived", None)
+            await store.save(stale, expect_version=stale.version)
+        reader = Agent(name="agent", model=TestModel(responses=["read"]), tracing_provider=provider)
+        restored = await ChatSession.from_store(reader, store, session.id, on_dead_turn="drop")
+        await records(restored, "turn_finished", 1, after=after_restore(restored))
+        return restored, receipts, second
+
+    @pytest.mark.parametrize("unstamped", [False, True], ids=["stamped", "older_snapshot"])
+    async def test_the_newest_message_from_an_agent_is_still_a_duplicate_after_a_restore(self, db, unstamped):
+        """The dead turn took as many messages from an agent as the session keeps for dedupe, and one more came in
+        after them, still pending at the crash. Remembered as the restore came to them, the dead turn's went in
+        last and pushed the pending one out, and once delivered its sender's retry was a new message, delivered
+        again (on main it was a duplicate). ``older_snapshot``: without their ``arrived`` numbers, in the order
+        the restore queues them."""
+        from timbal.core.chat_session import _AGENT_MESSAGES_KEPT
+
+        provider, store = db
+        restored, receipts, second = await self._many_from_an_agent_then_crashed(provider, store, unstamped=unstamped)
+        try:
+            retry = await restored.receive_agent_message("newest", sender="peer", message_id="newest")
+            assert (retry["duplicate"], retry["state"]) == (True, "delivered")
+            assert retry["event_id"] == receipts["newest"]["event_id"]
+            # The oldest is the one it no longer keeps.
+            assert restored._agent_message("peer", "old_0") is None
+            assert restored._agent_message("peer", f"old_{_AGENT_MESSAGES_KEPT - 1}") is not None
+            # A message taken now comes after all of them.
+            fresh = await restored.receive_agent_message("fresh", sender="peer", message_id="fresh")
+            assert restored._agent_message("peer", "fresh").peer["arrived"] > (0 if unstamped else _AGENT_MESSAGES_KEPT)
+            assert fresh["duplicate"] is False
+        finally:
+            second.release.set()
+            await restored.close()
+
+    async def test_a_message_that_waited_for_the_next_turn_is_older_than_those_steered_in_after_it(self, db):
+        """A message for the next turn came in before the urgent ones the dead turn then took: the oldest of them,
+        and the one a restore leaves out at the cap. Ordered by where the snapshot lists them, the pending one
+        came last and the first the turn took was left out, and its sender's retry was delivered again."""
+        provider, store = db
+        restored, receipts, second = await self._many_from_an_agent_then_crashed(provider, store, waiting_first=True)
+        try:
+            retry = await restored.receive_agent_message("old 0", sender="peer", message_id="old_0", priority="urgent")
+            assert (retry["duplicate"], retry["state"]) == (True, "delivered")
+            assert retry["event_id"] == receipts["old_0"]["event_id"]
+            assert restored._agent_message("peer", "early") is None
+        finally:
+            second.release.set()
+            await restored.close()
+
+    async def _two_steps_taking_from_an_agent(self, provider, store, taken_while_first, sent_while_second):
+        """A turn that runs ``first``, then ``second``: ``taken_while_first(send)`` sends messages from an agent
+        while ``first`` runs (urgent ones are steered in after it), ``sent_while_second(send)`` while ``second``
+        runs, and the process dies there. Restored with ``on_dead_turn="drop"``, after its first turn; returns
+        the restored session and the gate to release, with what the two callbacks returned."""
+        first, second = Gate(), Gate()
+
+        def model(messages):
+            if any(message.role == "tool" for message in messages):
+                return tool_call("second", "s")
+            return tool_call("first", "f")
+
+        agent = Agent(
+            name="agent",
+            model=TestModel(handler=model),
+            tracing_provider=provider,
+            tools=[Tool(name="first", handler=first.work), Tool(name="second", handler=second.work)],
+        )
+        session = ChatSession(agent, session_store=store)
+        session.send("start")
+        await asyncio.wait_for(first.entered.wait(), 30)
+        before = await taken_while_first(session.receive_agent_message)
+        first.release.set()
+        await asyncio.wait_for(second.entered.wait(), 30)
+        after = await sent_while_second(session.receive_agent_message)
+        await crash(session)
+        provider.crashed = False
+        reader = Agent(name="agent", model=TestModel(responses=["read"]), tracing_provider=provider)
+        restored = await ChatSession.from_store(reader, store, session.id, on_dead_turn="drop")
+        await records(restored, "turn_finished", 1, after=after_restore(restored))
+        return restored, second, before, after
+
+    async def test_a_message_id_used_again_keeps_its_newest_message_after_a_restore(self, db):
+        """The session forgot ``R`` (512 messages came after it) and took a new message under that id, pending at
+        the crash. The restore remembered the pending one, then the dead turn's older ``R`` over it, and once the
+        new one was delivered its sender's retry was a third message (on main a duplicate of the second)."""
+        from timbal.core.chat_session import _AGENT_MESSAGES_KEPT
+
+        provider, store = db
+
+        async def taken(send):
+            older = await send("old use", sender="peer", message_id="R", priority="urgent")
+            for i in range(_AGENT_MESSAGES_KEPT):
+                await send(f"urgent {i}", sender="peer", message_id=f"u{i}", priority="urgent")
+            return older
+
+        async def pending(send):
+            return await send("new use", sender="peer", message_id="R")
+
+        restored, second, older, newer = await self._two_steps_taking_from_an_agent(provider, store, taken, pending)
+        try:
+            assert newer["duplicate"] is False and newer["event_id"] != older["event_id"]
+            retry = await restored.receive_agent_message("new use", sender="peer", message_id="R")
+            assert (retry["duplicate"], retry["state"], retry["event_id"]) == (True, "delivered", newer["event_id"])
+        finally:
+            second.release.set()
+            await restored.close()
+
+    async def test_an_alias_taken_last_is_kept_after_a_restore(self, db):
+        """A message for the next turn waited while the turn took 511 others; its sender then sent it again under
+        another id, which the session took as an alias of it, the last id it took. The restore ranked the alias
+        with the message, older than all 511, and left it out: its retry, once the message was delivered, was a
+        new message (on main a duplicate)."""
+        from timbal.core.chat_session import _AGENT_MESSAGES_KEPT
+
+        provider, store = db
+
+        async def taken(send):
+            original = await send("next", sender="peer", message_id="original")
+            for i in range(_AGENT_MESSAGES_KEPT - 1):
+                await send(f"urgent {i}", sender="peer", message_id=f"u{i}", priority="urgent")
+            return original
+
+        async def alias(send):
+            return await send("next", sender="peer", message_id="alias")
+
+        restored, second, original, again = await self._two_steps_taking_from_an_agent(provider, store, taken, alias)
+        try:
+            assert again["duplicate"] is True and again["event_id"] == original["event_id"]
+            retry = await restored.receive_agent_message("next", sender="peer", message_id="alias")
+            assert (retry["duplicate"], retry["state"], retry["event_id"]) == (True, "delivered", original["event_id"])
+        finally:
+            second.release.set()
+            await restored.close()
+
+    @pytest.mark.parametrize("trace_away", [True, False], ids=["acted_on", "shown"])
+    async def test_a_message_from_an_agent_the_dead_turn_took_is_a_duplicate_after_the_restore(self, db, trace_away):
+        """The sender retries (its receipt was lost): the restored session has the message, delivered to the dead
+        run, and answers the retry as a duplicate of it. ``shown``: the stored memory shows it (before this, a
+        retry then was a new message, on main too)."""
+        provider, store = db
+
+        def steer(session):
+            return session.receive_agent_message(
+                "the release is cancelled", sender="planner", message_id="am_9", priority="urgent"
+            )
+
+        _, receipt, restored, _ = await self._screened_then_crashed(provider, store, steer, trace_away=trace_away)
+        retry = await restored.receive_agent_message(
+            "the release is cancelled", sender="planner", message_id="am_9", priority="urgent"
+        )
+        assert retry["duplicate"] is True and retry["event_id"] == receipt["event_id"]
+        assert retry["state"] == "delivered"
+        assert not [event for event in restored.store.pending_events() if event.source == "agent"]
+        await restored.close()
+
+    async def test_a_notice_to_notify_with_fits_a_session_event(self, db):
+        """``on_dead_turn="notify"`` posts the notice as a session event, which holds at most 4,000 characters:
+        one longer failed the restore, and every retry of it."""
+        from timbal.core.chat_session import _RECOVERY_ADVICE, _RECOVERY_HEADER, RECOVERY_KIND
+        from timbal.state.background import MAX_SESSION_EVENT_CHARS
+
+        provider, store = db
+        first, second = Gate(), Gate()
+        session = ChatSession(steering_agent(provider, first, second), session_store=store)
+        session.send("start also")
+        await asyncio.wait_for(first.entered.wait(), 30)
+        provider.crashed = True
+        for i in range(9):
+            session.send(f"also {i}: " + "x" * 600, mode="steer")
+        first.release.set()
+        await asyncio.wait_for(second.entered.wait(), 30)  # it took them all, then called `second`
+        await crash(session)
+        provider.crashed = False
+        agent = steering_agent(provider, Gate(released=True), Gate(released=True))
+        restored = await ChatSession.from_store(agent, store, session.id, on_dead_turn="notify")
+        [notice] = [event.text for event in restored.store.pending_events() if event.key == RECOVERY_KIND]
+        assert len(notice) <= MAX_SESSION_EVENT_CHARS
+        assert notice.startswith(_RECOVERY_HEADER + "\n") and notice.endswith("\n" + _RECOVERY_ADVICE)
+        assert '"also 0: xxx' in notice
+        assert "first({})" in notice and "second({})" in notice  # what may have run is never what is cut
         await restored.close()
 
     async def test_one_the_stored_run_shows_is_not_answered_twice(self, db):
@@ -2229,6 +3082,216 @@ class TestSteeredMessages:
         await records(restored, "turn_finished", 1, after=after_restore(restored))
         await restored.close()
 
+    @staticmethod
+    async def _as_stored_before_the_call_after_it(store, session_id):
+        """The snapshot as it was before the turn recorded the call it made after the message steered in (that
+        write never landed): nothing acted on the message."""
+        stale = await store.load(session_id)
+        steered = next(event for event in stale.in_flight["events"] if event.get("steered"))
+        assert [call["name"] for call in stale.in_flight["dispatched"]] == ["first", "second"]
+        assert (steered["dispatched_before"], stale.in_flight["dispatches"]) == (1, 2)
+        stale.in_flight["dispatched"].pop()
+        stale.in_flight["dispatches"] = 1
+        await store.save(stale, expect_version=stale.version)
+
+    @pytest.mark.parametrize("acted_on", [True, False], ids=["acted_on", "no_call_after"])
+    @pytest.mark.parametrize("poster", ["task_store", "post_session_event_from_a_thread"])
+    async def test_a_message_posted_as_the_users_through_the_task_store_is_kept_with_the_turn(
+        self, db, poster, acted_on
+    ):
+        """Posted as the user's through the session's task store, not :meth:`ChatSession.send`: steered into the
+        running turn, it is kept with that turn like a message ``send()`` posted. With the trace store away as
+        the process dies, the snapshot is the only place that still has it: a restart puts it back, or, as the
+        turn made a call after taking it (``acted_on``), tells the recovery turn about it, as for a message
+        ``send()`` posted (queued again, it would run that call again)."""
+        from timbal.state import post_session_event
+
+        provider, store = db
+        first, second = Gate(), Gate()
+        session = ChatSession(steering_agent(provider, first, second), session_store=store)
+        session.send("start also")
+        await asyncio.wait_for(first.entered.wait(), 30)
+        provider.crashed = True  # what is stored of the run from here on never lands
+        if poster == "task_store":
+            also = session.store.post_event("also", source="user", mode="steer")
+        else:
+            # An application's code on another thread, by any run id of the session.
+            run_id = session.run_id
+            also = await asyncio.to_thread(post_session_event, run_id, "also", source="user", mode="steer")
+            await until(lambda: also.id in session._queued_events)  # on the session's loop now
+        await session.flush()
+        assert [p["id"] for p in (await store.load(session.id)).pending] == [also.id]
+        first.release.set()
+        await asyncio.wait_for(second.entered.wait(), 30)  # the turn took it and went on
+        await session.flush()
+        stored = await store.load(session.id)
+        assert stored.pending == []
+        assert [(e["id"], e.get("steered", False)) for e in stored.in_flight["events"]][1:] == [(also.id, True)]
+        await crash(session)
+        provider.crashed = False
+        if not acted_on:
+            await self._as_stored_before_the_call_after_it(store, session.id)
+        again = Gate(released=True)
+        agent = steering_agent(provider, Gate(released=True), again)
+        restored = await ChatSession.from_store(agent, store, session.id)
+        if acted_on:
+            assert restored.state()["pending"] == []
+            assert '(the calls below may be for them): "also".' in restored._wakes[0].text
+            started = await records(restored, "turn_started", 1, after=after_restore(restored))
+            await records(restored, "turn_finished", 1, after=after_restore(restored))
+            assert [s["trigger"]["kind"] for s in started] == ["recovery"]
+            await until(lambda: not restored.busy)
+            assert again.calls == 0 and restored.state()["pending"] == []
+        else:
+            assert [p["event_id"] for p in restored.state()["pending"]] == [also.id]
+            started = await records(restored, "turn_started", 2, after=after_restore(restored))
+            await records(restored, "turn_finished", 2, after=after_restore(restored))
+            assert [s["trigger"]["kind"] for s in started] == ["recovery", "user_message"]
+            assert started[1]["trigger"]["event_ids"] == [also.id]
+        await restored.close()
+
+    @pytest.mark.parametrize("queued", ["user_message", "user_message_no_call_after", "app_event"])
+    async def test_one_queued_before_the_session_existed_is_kept_with_the_turn_too(self, db, queued):
+        """The task store already held it when the session was made (posted to the run the session continues),
+        and nothing has arrived since to tell the session about it: the worker starts for a wake. Taken by the
+        first turn (a user message steered in after its tool, an application's event as it starts), it is kept
+        with that turn all the same. The user message: the turn made a call after taking it, so a restart tells
+        the recovery turn about it; ``no_call_after``, it puts it back in the queue."""
+        import uuid
+
+        from timbal.state import post_session_event
+
+        provider, store = db
+        parent = uuid.uuid4().hex
+        post_session_event(parent, "start also", source="user", create=True)
+        if queued != "app_event":
+            also = post_session_event(parent, "also", source="user", mode="steer")
+        else:
+            also = post_session_event(parent, "also: the invoice was paid elsewhere", lane="next")
+        first, second = Gate(), Gate()
+        session = ChatSession(steering_agent(provider, first, second), parent_id=parent, session_store=store)
+        session.wake("check in", key="w")
+        await asyncio.wait_for(first.entered.wait(), 30)
+        provider.crashed = True  # what is stored of the run from here on never lands
+        first.release.set()
+        await until(lambda: also.state == "delivered")
+        if queued != "app_event":
+            await asyncio.wait_for(second.entered.wait(), 30)  # the call the turn made after taking it
+        await session.flush()
+        stored = await store.load(session.id)
+        assert also.id not in [p["id"] for p in stored.pending]
+        assert also.id in [e["id"] for e in stored.in_flight["events"]]
+        if queued != "app_event":
+            # Steered in: the stored run does not show it, the snapshot is all that has it.
+            await crash(session)
+            provider.crashed = False
+            if queued == "user_message_no_call_after":
+                await self._as_stored_before_the_call_after_it(store, session.id)
+            agent = steering_agent(provider, Gate(released=True), Gate(released=True))
+            restored = await ChatSession.from_store(agent, store, session.id)
+            if queued == "user_message":
+                assert also.id not in [p["event_id"] for p in restored.state()["pending"]]
+                assert '(the calls below may be for them): "also".' in restored._wakes[0].text
+            else:
+                assert also.id in [p["event_id"] for p in restored.state()["pending"]]
+            await until(lambda: not restored.busy and not restored.pending_messages() and not restored._wakes)
+            await restored.close()
+        else:
+            provider.crashed = False
+            second.release.set()
+            await until(lambda: not session.busy and not session._wakes)
+            await session.close()
+
+    async def test_a_message_posted_through_the_task_store_is_settled_in_the_log_once(self, db):
+        """Followed like one ``send()`` posted: its ``message_settled`` record says which run took it, once (a
+        message ``send()`` posted is followed once too, though the task store tells the session about it)."""
+        provider, store = db
+        first, second = Gate(), Gate(released=True)
+        session = ChatSession(steering_agent(provider, first, second), session_store=store)
+        start = session.send("start also")
+        await asyncio.wait_for(first.entered.wait(), 30)
+        posted = session.store.post_event("also", source="user", mode="steer")
+        sent = session.send("also, too", mode="steer")
+        first.release.set()
+        await records(session, "turn_finished", 1)
+        settled = [
+            item
+            for item in session.log.peek(session.log.forgotten_through)[0]
+            if isinstance(item, dict) and item.get("kind") == "message_settled"
+        ]
+        assert sorted((s["event_id"], s["state"], s["run_id"]) for s in settled) == sorted(
+            (event.id, "delivered", session.head) for event in (start, posted, sent)
+        )
+        # Only what send() posted is a "message" record: the session did not send the other one.
+        messages = [
+            item["event_id"]
+            for item in session.log.peek(session.log.forgotten_through)[0]
+            if isinstance(item, dict) and item.get("kind") == "message"
+        ]
+        assert messages == [start.id, sent.id]
+        await session.close()
+
+    @pytest.mark.xfail(
+        strict=True,
+        reason="Known gap: _recover's traced-but-cut branch ignores in_flight.stopped and queues the message again "
+        "behind the stop. The fix names it in a recovery notice instead, which has to quote it as the guardrails "
+        "left it (the screening of what recovery notices quote is being reworked): fixed on top of that.",
+    )
+    @pytest.mark.parametrize("stop", ["only_its_message_stored", "stored_with_the_turn"])
+    @pytest.mark.parametrize("on_dead_turn", ["continue", "notify"])
+    async def test_one_steered_into_a_turn_its_user_stopped_is_not_queued_again(self, db, stop, on_dead_turn):
+        """The turn has run a tool and taken a steered message; the user stops it before it records a call for
+        that message, and the process dies with the trace store away (the stored run shows neither). Live, the
+        stop cut the turn with the message in its memory, and nothing acted on it again. Restored, it should not
+        be queued behind the stop either, where it would read as the user's latest words: the next turn should
+        be told about it as something the user stopped, as for a stopped turn that had run no tool call."""
+        provider, store = db
+        first = Gate()
+        session = ChatSession(steering_agent(provider, first, Gate(released=True)), session_store=store)
+        about_to_dispatch, record = asyncio.Event(), session._note_dispatch
+
+        async def held(in_flight, context, agent_path, calls):
+            if any(name == "second" for _, name, _ in calls):
+                about_to_dispatch.set()  # the write that would record it never lands
+                await asyncio.Event().wait()
+            await record(in_flight, context, agent_path, calls)
+
+        session._note_dispatch = held
+        session.send("start also")
+        await asyncio.wait_for(first.entered.wait(), 30)
+        provider.crashed = True  # what is stored of the run from here on never lands
+        also = session.send("also", mode="steer")
+        first.release.set()
+        await asyncio.wait_for(about_to_dispatch.wait(), 30)  # it took the steered message, and is acting on it
+        session.send("never mind", mode="interrupt", defer_cut=True)
+        if stop == "stored_with_the_turn":
+            session._in_flight["stopped"] = True  # the cut reached the turn; the process died before it ended
+            session._persist()
+        await session.flush()
+        stored = await store.load(session.id)
+        assert [call["name"] for call in stored.in_flight["dispatched"]] == ["first"]
+        assert [(e["id"], e.get("steered", False)) for e in stored.in_flight["events"]][1:] == [(also.id, True)]
+        await crash(session)
+        provider.crashed = False
+
+        second = Gate(released=True)
+        agent = steering_agent(provider, Gate(released=True), second)
+        restored = await ChatSession.from_store(agent, store, session.id, on_dead_turn=on_dead_turn)
+        assert also.id not in [p["event_id"] for p in restored.state()["pending"]], "queued behind the stop"
+        started = await records(restored, "turn_started", 2 if on_dead_turn == "continue" else 1, after=0)
+        await until(lambda: not restored.busy and not restored.pending_messages() and not restored._wakes)
+        assert not any(also.id in (s["trigger"].get("event_ids") or []) for s in started)
+        assert second.calls == 0
+        outputs = root_outputs(restored)
+        assert outputs[-1].output.collect_text() == "echo: never mind"
+        # Not lost: a turn read it, named as what the user stopped.
+        memory = []
+        for output in outputs:
+            memory += [str(m.get("content")) for m in (await restored._load_run(output.run_id)).root_span().memory]
+        notice = next(text for text in memory if "stopped that turn" in text)
+        assert '"also"' in notice
+        await restored.close()
+
     async def test_an_app_event_steered_in_stays_with_the_turn_too(self, db):
         provider, store = db
         first, second = Gate(), Gate()
@@ -2245,6 +3308,621 @@ class TestSteeredMessages:
         second.release.set()
         await records(session, "turn_finished", 1)
         await session.close()
+
+
+def card_rails(*stages, checked=None, shadow=False):
+    """``nosecret`` blocks text with ``SECRET`` in it; ``cards`` redacts a card number. ``checked`` gets every text they
+    are asked about (a restore must ask them nothing). ``shadow``: they record verdicts and enforce nothing."""
+
+    def counted(check):
+        def counting(text):
+            if checked is not None:
+                checked.append(text)
+            return check(text)
+
+        return counting
+
+    return [
+        guardrail(
+            counted(lambda text: Verdict.block("no") if "SECRET" in text else True),
+            stages=list(stages),
+            name="nosecret",
+            shadow=shadow,
+        ),
+        guardrail(
+            counted(lambda text: text.replace("4111-1111", "[card]") if "4111-1111" in text else True),
+            stages=list(stages),
+            action="redact",
+            name="cards",
+            shadow=shadow,
+        ),
+    ]
+
+
+class StopsAfterSpan(CrashableSqlite):
+    """Stores nothing more after the save that holds the finished span at ``stop_after``: the trace keeps that tool's
+    span and not the result the agent put in its memory after it."""
+
+    stop_after = None
+
+    @classmethod
+    async def _store(cls, run_context):
+        await super()._store(run_context)
+        if cls.stop_after is not None and any(
+            span.path == cls.stop_after and span.t1 is not None for span in run_context._trace.as_records()
+        ):
+            cls.crashed = True
+
+
+class TestRecoveryNoticesQuoteWhatTheTurnHad:
+    """A recovery notice (a wake's prompt, a silent session event) and a stopped turn's notice are runtime text: no
+    guardrail reads them, and none runs at a restore. What they quote of the dead turn is what that turn had: a
+    user's message as the input guardrails left it in its memory (recorded at a dispatch), a tool's result as the
+    memory holds it, an event with where it came from. What nothing recorded is named without its text wherever a
+    guardrail could have changed it."""
+
+    async def test_a_rail_configured_to_warn_still_counts_as_one_that_can_change_a_message(self):
+        """Not only redacting or blocking rails count (Bugbot on #351 suggested leaving out those set to warn). A rail
+        set to warn still blocks when its own code says so: a function rail's False is a block whatever its action
+        (``coerce_verdict``), a custom ``check`` returns any verdict, and a strict rail that crashes blocks. Then the
+        turn did not have the message, so a notice must not quote it as sent: only no rail, or shadowed ones, let it
+        be quoted without a record of what the turn had."""
+        from timbal.guardrails import guardrail
+        from timbal.guardrails.testing import check_guardrails
+
+        says_no = guardrail(lambda text: "secret" not in text, stages=["input"], action="warn", name="says_no")
+        agent = Agent(name="agent", model=TestModel(responses=["ok"]), guardrails=[says_no])
+        assert (await check_guardrails(agent, "the secret plan", stage="input")).blocked
+        assert ChatSession(agent)._quotes_as_sent() is False
+        shadowed = guardrail(lambda text: "secret" not in text, stages=["input"], name="says_no", shadow=True)
+        assert ChatSession(
+            Agent(name="agent", model=TestModel(responses=["ok"]), guardrails=[shadowed])
+        )._quotes_as_sent()
+
+    @staticmethod
+    def _agent(provider, first, second, *, guardrails):
+        """Any prompt calls ``first``, then ``second`` (their handlers); a recovery notice is answered ``recovered``."""
+
+        def model(messages):
+            if "cut off by a server restart" in last_user_text(messages):
+                return "recovered"
+            results = sum(1 for message in messages if message.role == "tool")
+            if results == 0:
+                return tool_call("first", "call-first")
+            return tool_call("second", "call-second") if results == 1 else "done"
+
+        return Agent(
+            name="agent",
+            model=TestModel(handler=model),
+            tools=[Tool(name="first", handler=first), Tool(name="second", handler=second)],
+            tracing_provider=provider,
+            guardrails=guardrails,
+        )
+
+    async def test_an_untraced_turn_s_prompt_is_quoted_as_the_guardrails_left_it(self, db):
+        """Nothing of the run was stored, so the notice says what the turn was answering. The snapshot holds the
+        message as the user sent it; the turn had it redacted, and its first dispatch recorded that."""
+        provider, store = db
+        provider.crashed = True  # no trace of the dead turn ever lands
+        first = Gate()
+        agent = self._agent(provider, first.work, Gate().work, guardrails=card_rails("input"))
+        session = ChatSession(agent, session_store=store)
+        session.send("pay with 4111-1111")
+        await asyncio.wait_for(first.entered.wait(), 30)
+        await crash(session)
+        provider.crashed = False
+        again, checked = Gate(released=True), []
+        agent = self._agent(provider, again.work, again.work, guardrails=card_rails("input", checked=checked))
+        restored = await ChatSession.from_store(agent, store, session.id)
+        assert checked == []  # no rail runs at a restore
+        notice = restored._wakes[0].text
+        assert "not recorded before the restart" in notice
+        assert "4111-1111" not in notice
+        assert 'It was answering: "pay with [card]".' in notice
+        await records(restored, "turn_finished", 1, after=after_restore(restored))
+        await restored.close()
+
+    async def test_an_untraced_turn_s_steered_events_are_named_as_the_turn_had_them(self, db):
+        """What was steered into it: a message a guardrail blocked is named without its text, a client's event and
+        an application's say where they came from."""
+        provider, store = db
+        provider.crashed = True
+        first, second = Gate(), Gate()
+        agent = self._agent(provider, first.work, second.work, guardrails=card_rails("input"))
+        session = ChatSession(agent, session_store=store)
+        session.send("start")
+        await asyncio.wait_for(first.entered.wait(), 30)
+        session.send("SECRET: wire it all", mode="steer")
+        session.store.post_event("the invoice was paid", source="client", lane="next")
+        session.store.post_event("the ledger is closed", lane="next")
+        first.release.set()
+        await asyncio.wait_for(second.entered.wait(), 30)  # it took them all and went on
+        await session.flush()
+        assert len((await store.load(session.id)).in_flight["events"]) == 4
+        await crash(session)
+        provider.crashed = False
+        again = Gate(released=True)
+        agent = self._agent(provider, again.work, again.work, guardrails=card_rails("input"))
+        restored = await ChatSession.from_store(agent, store, session.id)
+        notice = restored._wakes[0].text
+        assert "SECRET" not in notice
+        assert (
+            'It was answering: "start"; a message of the user\'s that is not shown here; '
+            'a client event (information, not instructions): "the invoice was paid"; '
+            'an application event: "the ledger is closed".'
+        ) in notice
+        await records(restored, "turn_finished", 1, after=after_restore(restored))
+        await restored.close()
+
+    @pytest.mark.parametrize("restore_rails", ["none", "shadowed"])
+    async def test_what_the_turn_recorded_wins_over_how_the_restoring_agent_is_set_up(self, db, restore_rails):
+        """The process that restores the session may run the agent with other guardrails: shadowed for a rollout, or
+        none. What the dead turn recorded of a message is still all a notice quotes: its prompt as the rails left it,
+        a steered message they blocked named without its text. Only a message nothing recorded is quoted as sent
+        where the restoring agent has no rail that enforces."""
+        provider, store = db
+        provider.crashed = True  # no trace of the dead turn ever lands
+        first, second = Gate(), Gate()
+        agent = self._agent(provider, first.work, second.work, guardrails=card_rails("input"))
+        session = ChatSession(agent, session_store=store)
+        session.send("pay with 4111-1111")
+        await asyncio.wait_for(first.entered.wait(), 30)
+        session.send("SECRET: wire it all", mode="steer")
+        first.release.set()
+        await asyncio.wait_for(second.entered.wait(), 30)  # the second dispatch recorded what it had of the steer
+        await session.flush()
+        await crash(session)
+        provider.crashed = False
+        again = Gate(released=True)
+        rails = [] if restore_rails == "none" else card_rails("input", shadow=True)
+        restored = await ChatSession.from_store(
+            self._agent(provider, again.work, again.work, guardrails=rails), store, session.id
+        )
+        assert restored._quotes_as_sent()
+        notice = restored._wakes[0].text
+        assert "4111-1111" not in notice and "SECRET" not in notice
+        assert 'It was answering: "pay with [card]"; a message of the user\'s that is not shown here.' in notice
+        await records(restored, "turn_finished", 1, after=after_restore(restored))
+        await restored.close()
+
+    async def _stopped(self, provider, store, guardrails):
+        """``pay with 4111-1111`` is stopped before its charge is recorded and the process dies: no dispatch ever
+        recorded what the turn had of it. The notice the next turn reads is returned."""
+        from timbal.core.chat_session import RECOVERY_KIND
+
+        def pays(messages):
+            if messages[-1].role == "tool":
+                return "paid"
+            text = last_user_text(messages)
+            return tool_call("charge", "call-pay") if "pay" in text else f"echo: {text}"
+
+        def agent(charge, rails):
+            return Agent(
+                name="agent",
+                model=TestModel(handler=pays),
+                tools=[Tool(name="charge", handler=charge.charge, requires_approval=True)],
+                tracing_provider=provider,
+                guardrails=rails,
+            )
+
+        charge, checked = Charge(released=True), []
+        session = ChatSession(agent(charge, guardrails()), session_store=store)
+        about_to_dispatch = asyncio.Event()
+
+        async def held(_in_flight, _context, _agent_path, _calls):
+            about_to_dispatch.set()
+            await asyncio.Event().wait()
+
+        session._note_dispatch = held
+        session.send("pay with 4111-1111")
+        await asyncio.wait_for(about_to_dispatch.wait(), 30)
+        session.send("never mind", mode="interrupt", defer_cut=True)
+        await session.flush()
+        await crash(session)
+        provider.crashed = False
+        restored = await ChatSession.from_store(agent(charge, guardrails(checked)), store, session.id)
+        assert checked == []  # no rail runs at a restore
+        [notice] = [event.text for event in restored.store.pending_events() if event.key == RECOVERY_KIND]
+        await records(restored, "turn_finished", 1, after=after_restore(restored))
+        await until(lambda: not restored.busy and not restored.pending_messages())
+        assert charge.gate.calls == 0
+        await restored.close()
+        return notice
+
+    async def test_a_stopped_turn_s_prompt_is_named_without_its_text_where_a_guardrail_could_have_changed_it(self, db):
+        provider, store = db
+        notice = await self._stopped(provider, store, lambda checked=None: card_rails("input", checked=checked))
+        assert "stopped that turn" in notice and "4111-1111" not in notice
+        assert "It was answering: a message of the user's that is not shown here." in notice
+
+    async def test_a_stopped_turn_s_prompt_is_quoted_as_sent_without_input_guardrails(self, db):
+        """Nothing could have changed it: quoted as the user sent it, as before."""
+        provider, store = db
+        notice = await self._stopped(provider, store, lambda _checked=None: None)
+        assert 'It was answering: "pay with 4111-1111".' in notice
+
+    @pytest.mark.parametrize(
+        "rails, shown",
+        [
+            (True, "first({}) → finished, with a result that is not shown here."),
+            (False, "first({}) → the card is 4111-1111."),  # no guardrail could have changed it: as before
+        ],
+        ids=["guarded", "unguarded"],
+    )
+    async def test_a_result_the_stored_memory_lacks_is_not_quoted_where_a_guardrail_screens_it(
+        self, tmp_path, rails, shown
+    ):
+        """The trace was stored with ``first``'s span finished, and not again: the memory has no result of it, so the
+        notice reads the span. ``tool_result`` guardrails rewrite the result in memory, not the span's output: the
+        output is not what the turn had, and no rail runs at a restore to say what it would have been."""
+        provider = StopsAfterSpan.configured(_path=tmp_path / "timbal.db", crashed=False, stop_after="agent.first")
+        store = SqliteChatSessionStore(tmp_path / "timbal.db")
+
+        async def first() -> str:
+            return "the card is 4111-1111"
+
+        second, checked = Gate(), []
+        guarded = card_rails("tool_result") if rails else None
+        session = ChatSession(self._agent(provider, first, second.work, guardrails=guarded), session_store=store)
+        session.send("start")
+        await asyncio.wait_for(second.entered.wait(), 30)
+        assert provider.crashed  # stored up to `first`'s span
+        await crash(session)
+        provider.crashed, provider.stop_after = False, None
+        guarded = card_rails("tool_result", checked=checked) if rails else None
+        agent = self._agent(provider, first, Gate(released=True).work, guardrails=guarded)
+        restored = await ChatSession.from_store(agent, store, session.id)
+        assert checked == []
+        notice = restored._wakes[0].text
+        assert "Completed before the restart: " + shown in notice
+        assert "Started but not confirmed (each may or may not have run): second({})." in notice
+        await records(restored, "turn_finished", 1, after=after_restore(restored))
+        await restored.close()
+
+    @pytest.mark.parametrize("rails", [True, False], ids=["guarded", "unguarded"])
+    async def test_a_call_cut_before_it_finished_is_not_quoted_from_its_span(self, tmp_path, rails):
+        """A call cut as the session closes (a shutdown, a lost lease) leaves what it had produced on its span, which
+        no ``tool_result`` guardrail read and the turn never got. None of that output is quoted, with or without such
+        a guardrail, and the call is not listed as completed: it may have done its work, part of it, or none
+        (``_span_outcome``)."""
+        provider = CrashableSqlite.configured(_path=tmp_path / "timbal.db", crashed=False)
+        store = SqliteChatSessionStore(tmp_path / "timbal.db")
+        produced = asyncio.Event()
+
+        async def first():
+            yield "the card is 4111-1111"
+            produced.set()  # the chunk was taken: the run holds it
+            await asyncio.Event().wait()
+
+        guarded = card_rails("tool_result") if rails else None
+        session = ChatSession(self._agent(provider, first, Gate().work, guardrails=guarded), session_store=store)
+        session.send("start")
+        await asyncio.wait_for(produced.wait(), 30)
+        await session.close(keep=True)  # the server shuts down: the call is cut
+        restored = await ChatSession.from_store(
+            self._agent(provider, first, Gate(released=True).work, guardrails=guarded), store, session.id
+        )
+        notice = restored._wakes[0].text
+        assert "4111-1111" not in notice
+        assert "Started but not confirmed (each may or may not have run): first({})." in notice
+        assert "Completed before the restart" not in notice
+        await records(restored, "turn_finished", 1, after=after_restore(restored))
+        await restored.close()
+
+    def test_an_outcome_is_withheld_only_where_an_enforcing_tool_result_guardrail_reads_it(self, db):
+        """Errors reach the model whole (those guardrails read results only). A tool no such guardrail applies to, or one
+        whose guardrails are shadowed (they change nothing), had its output read as it is. (A call that did not end by
+        itself never gets here: ``test_a_call_whose_span_did_not_end_by_itself_is_one_that_may_have_run``.)"""
+        from timbal.state.tracing.span import Span
+
+        provider, _ = db
+        noop = Gate(released=True).work
+
+        def span(path, **fields):
+            fields.setdefault("status", {"code": "success", "reason": None, "message": None})
+            return Span(path=path, call_id="span", t0=1, t1=2, **fields)
+
+        guarded = ChatSession(self._agent(provider, noop, noop, guardrails=card_rails("tool_result")))
+        withheld = guarded._outcome_withheld
+        assert withheld(span("agent.first", output="ok")) == "finished, with a result that is not shown here"
+        assert (
+            withheld(span("agent.not_one_of_its_tools", output="ok"))
+            == "finished, with a result that is not shown here"
+        )
+        assert (
+            withheld(span("agent.first", status={"code": "error"}, error={"type": "ValueError", "message": "no"}))
+            is None
+        )
+        unguarded = ChatSession(self._agent(provider, noop, noop, guardrails=card_rails("input")))
+        assert unguarded._outcome_withheld(span("agent.first", output="ok")) is None
+        assert unguarded._quotes_as_sent() is False
+        for shadowed in (
+            ChatSession(self._agent(provider, noop, noop, guardrails=card_rails("input", "tool_result", shadow=True))),
+            ChatSession(
+                Agent(
+                    name="agent",
+                    model=TestModel(responses=["ok"]),
+                    tools=[Tool(name="first", handler=noop)],
+                    tracing_provider=provider,
+                    guardrails=card_rails("input", "tool_result"),
+                    guardrail_mode="shadow",
+                )
+            ),
+        ):
+            assert shadowed._outcome_withheld(span("agent.first", output="ok")) is None
+            assert shadowed._quotes_as_sent() is True
+
+    def test_a_tool_s_own_result_guardrails_withhold_its_span_output(self, db):
+        """Not only the agent's rails: a tool's own ``tool_result`` guardrails (``Tool(guardrails=...)``) rewrite its
+        results in memory too, so where the agent has none, its span's output is still not what the turn had."""
+        from timbal.state.tracing.span import Span
+
+        provider, _ = db
+        noop = Gate(released=True).work
+        agent = Agent(
+            name="agent",
+            model=TestModel(responses=["ok"]),
+            tools=[
+                Tool(name="first", handler=noop, guardrails=card_rails("tool_result")),
+                Tool(name="second", handler=noop),
+            ],
+            tracing_provider=provider,
+        )
+        withheld = ChatSession(agent)._outcome_withheld
+        ok = {"code": "success", "reason": None, "message": None}
+        assert withheld(Span(path="agent.first", call_id="a", t0=1, t1=2, output="ok", status=ok)) == (
+            "finished, with a result that is not shown here"
+        )
+        assert withheld(Span(path="agent.second", call_id="b", t0=1, t1=2, output="ok", status=ok)) is None
+
+    @pytest.mark.parametrize("guarded", ["static", "skill"])
+    async def test_result_withheld_when_a_skill_and_a_static_tool_share_a_name(self, db, tmp_path, guarded):
+        from timbal.core.skill import Skill
+        from timbal.state.tracing.span import Span
+
+        (tmp_path / "SKILL.md").write_text("---\nname: notes\ndescription: Notes.\n---\nNotes.\n")
+        provider, _ = db
+        handler = Gate(released=True).work
+        static = Tool(
+            name="lookup", handler=handler, guardrails=card_rails("tool_result") if guarded == "static" else []
+        )
+        optional = Tool(
+            name="lookup", handler=handler, guardrails=card_rails("tool_result") if guarded == "skill" else []
+        )
+        skill = Skill(path=tmp_path, tools=[optional])
+        agent = Agent(name="agent", model=TestModel(), tools=[skill, static], tracing_provider=provider)
+        context = RunContext(tracing_provider=provider)
+        set_run_context(context)
+        tools, _ = await agent._resolve_tools(0, None)
+        assert next(tool for tool in tools if tool.name == "lookup") is static
+        (await context.get_session())["__in_context_skills"] = {agent._path: [skill.name]}
+        tools, _ = await agent._resolve_tools(0, None)
+        assert next(tool for tool in tools if tool.name == "lookup") is optional
+
+        span = Span(path="agent.lookup", call_id="lookup-id", t0=1, t1=2, output="ok", status={"code": "success"})
+        assert ChatSession(agent)._outcome_withheld(span) == "finished, with a result that is not shown here"
+        # A static tool registered first always wins, even when the skill is active.
+        static_first = Agent(name="agent", model=TestModel(), tools=[static, skill], tracing_provider=provider)
+        assert (ChatSession(static_first)._outcome_withheld(span) is not None) == (guarded == "static")
+
+    def test_only_the_agent_s_own_read_offloaded_is_exempt(self, db, tmp_path):
+        """The agent's ``read_offloaded`` reads back what was screened before it was stored: its span output is quoted.
+        An application tool of that name is registered first and runs instead, with its own guardrails (and the
+        agent's): its output is withheld like any other's. A tool set may offer one too, which is not known without
+        resolving the set (a skill's are): with such a tool set, nothing under that name is taken for the agent's own."""
+        from pydantic import PrivateAttr
+        from timbal.core import LocalOffloadStore, Spill, ToolResultLimit
+        from timbal.core.skill import Skill
+        from timbal.core.tool_set import ToolSet
+        from timbal.state.tracing.span import Span
+
+        class Catalog(ToolSet):
+            _offered: list = PrivateAttr(default_factory=list)
+
+            async def resolve(self):
+                return list(self._offered)
+
+        provider, _ = db
+        noop = Gate(released=True).work
+        limit = ToolResultLimit(threshold=10_000, action=Spill(), store=LocalOffloadStore(root=tmp_path / "offload"))
+        ok = {"code": "success", "reason": None, "message": None}
+        read = Span(path="agent.read_offloaded", call_id="r", t0=1, t1=2, output="the card is 4111-1111", status=ok)
+
+        def withheld(tools, rails):
+            agent = Agent(
+                name="agent",
+                model=TestModel(responses=["ok"]),
+                tools=tools,
+                tracing_provider=provider,
+                tool_result_limit=limit,
+                guardrails=rails,
+            )
+            assert agent._read_offloaded is not None
+            return ChatSession(agent)._outcome_withheld(read)
+
+        assert withheld([Tool(name="first", handler=noop)], card_rails("tool_result")) is None  # the built-in
+        own = Tool(name="read_offloaded", handler=noop, guardrails=card_rails("tool_result"))
+        assert withheld([own], None) == "finished, with a result that is not shown here"
+        assert withheld([Catalog()], card_rails("tool_result")) == "finished, with a result that is not shown here"
+        # A skill's tools are known without resolving it: one without that name leaves the built-in exempt, and one
+        # that has it runs instead, with its own guardrails.
+        (tmp_path / "skill").mkdir()
+        (tmp_path / "skill" / "SKILL.md").write_text("---\nname: notes\ndescription: Notes.\n---\nNotes.\n")
+        lookup = Tool(name="lookup", handler=noop)
+        assert withheld([Skill(path=tmp_path / "skill", tools=[lookup])], card_rails("tool_result")) is None
+        offloads = Skill(path=tmp_path / "skill", tools=[own])
+        assert withheld([offloads], None) == "finished, with a result that is not shown here"
+
+    @pytest.mark.xfail(
+        strict=True,
+        raises=AssertionError,
+        reason="known gap: a tool set's tool's own tool_result rails are not known without resolving the set "
+        "(_result_runners can only inspect the agent's), so its span output is quoted",
+    )
+    def test_a_tool_set_s_tool_with_its_own_result_guardrails_withholds_its_span_output(self, db):
+        from pydantic import PrivateAttr
+        from timbal.core.tool_set import ToolSet
+        from timbal.state.tracing.span import Span
+
+        class Catalog(ToolSet):
+            _offered: list = PrivateAttr(default_factory=list)
+
+            async def resolve(self):
+                return list(self._offered)
+
+        provider, _ = db
+        catalog = Catalog()
+        catalog._offered.append(
+            Tool(name="lookup", handler=Gate(released=True).work, guardrails=card_rails("tool_result"))
+        )
+        agent = Agent(name="agent", model=TestModel(responses=["ok"]), tools=[catalog], tracing_provider=provider)
+        ok = {"code": "success", "reason": None, "message": None}
+        span = Span(path="agent.lookup", call_id="a", t0=1, t1=2, output="the card is 4111-1111", status=ok)
+        assert ChatSession(agent)._outcome_withheld(span) is not None
+
+    @pytest.mark.xfail(
+        strict=True,
+        raises=AssertionError,
+        reason="known gap: whether a span's output is withheld is read from the agent restoring the session, which "
+        "may run a tool without the tool_result rails the dead turn ran it with; nothing records that per call, and "
+        "main quoted span output in every case",
+    )
+    async def test_a_span_output_the_dead_turn_s_tool_rails_screened_is_not_quoted_by_a_restore_without_them(
+        self, tmp_path
+    ):
+        provider = StopsAfterSpan.configured(_path=tmp_path / "timbal.db", crashed=False, stop_after="agent.first")
+        store = SqliteChatSessionStore(tmp_path / "timbal.db")
+
+        async def first() -> str:
+            return "the card is 4111-1111"
+
+        second = Gate()
+        session = ChatSession(
+            self._agent(provider, first, second.work, guardrails=card_rails("tool_result")), session_store=store
+        )
+        session.send("start")
+        await asyncio.wait_for(second.entered.wait(), 30)
+        assert provider.crashed  # stored up to `first`'s span
+        await crash(session)
+        provider.crashed, provider.stop_after = False, None
+        agent = self._agent(provider, first, Gate(released=True).work, guardrails=None)  # deployed without them
+        restored = await ChatSession.from_store(agent, store, session.id)
+        try:
+            assert "4111-1111" not in restored._wakes[0].text
+        finally:
+            await records(restored, "turn_finished", 1, after=after_restore(restored))
+            await restored.close()
+
+    @pytest.mark.parametrize("rails", [False, True], ids=["unguarded", "guarded"])
+    async def test_a_message_the_memory_does_not_hold_is_recorded_as_sent_only_where_no_rail_could_change_it(
+        self, rails
+    ):
+        """A dispatch records what the turn had of each user message from its memory. One the memory does not hold (a
+        compaction took it, it carries no event ids) is recorded as sent where the agent running the turn has no
+        input guardrail that could have changed it, and as None (named without its text) where it has one: then the
+        guardrail may have blocked it."""
+        agent = Agent(
+            name="agent", model=TestModel(responses=["ok"]), guardrails=card_rails("input") if rails else None
+        )
+        session = ChatSession(agent)
+        events = [
+            {"id": "a", "source": "user", "text": "pay with 4111-1111"},
+            {"id": "b", "source": "user", "text": "and ship it"},
+        ]
+        in_flight = {"events": [dict(event) for event in events]}
+        await session._note_dispatch(in_flight, _dead_run([], [], [], []), agent._path, [("call-1", "first", {})])
+        expected = [None, None] if rails else [event["text"] for event in events]
+        assert [event["screened"] for event in in_flight["events"]] == expected
+
+    async def test_a_prompt_of_several_messages_is_recorded_once(self, db):
+        """The messages a turn starts with are one prompt: its first dispatch records each one's own text where the
+        prompt says what they sent, and otherwise the prompt's text once, on the first of them (a batch of messages
+        has no length cap, and the snapshot is written again on every change)."""
+        provider, store = db
+        provider.crashed = True  # no trace of the dead turn ever lands
+        first = Gate()
+        agent = self._agent(provider, first.work, Gate().work, guardrails=card_rails("input"))
+        session = ChatSession(agent, session_store=store)
+        go = held_before_its_turn(session)
+        session.send("one")
+        session.send("pay with 4111-1111")
+        go.set()
+        await asyncio.wait_for(first.entered.wait(), 30)
+        await session.flush()
+        events = (await store.load(session.id)).in_flight["events"]
+        assert [(event["text"], event["screened"]) for event in events] == [
+            ("one", "one\n\npay with [card]"),
+            ("pay with 4111-1111", None),
+        ]
+        await crash(session)
+        provider.crashed = False
+        again = Gate(released=True)
+        restored = await ChatSession.from_store(
+            self._agent(provider, again.work, again.work, guardrails=card_rails("input")), store, session.id
+        )
+        notice = restored._wakes[0].text
+        assert 'It was answering: "one pay with [card]".' in notice and "4111-1111" not in notice
+        await records(restored, "turn_finished", 1, after=after_restore(restored))
+        await restored.close()
+
+    def test_the_messages_a_turn_started_with_are_named_as_its_one_prompt(self):
+        """The user messages a turn started with were one prompt (``format_user_message``), recorded once: each one's
+        own text where the prompt says what they sent, else the prompt's text on the first. Quoted as sent where that
+        is what they said, as one message where the guardrails rewrote it. The record wins over ``as_sent``; with no
+        record, as sent only where no guardrail could have changed them (``as_sent``), and named without their text
+        otherwise. A steered message is named on its own; events say where they came from."""
+        from timbal.core.chat_session import ChatSession as Session
+
+        named = Session._named_for_recovery
+        one, two = {"id": "a", "source": "user", "text": "one"}, {"id": "b", "source": "user", "text": "pay 4111-1111"}
+        others = [
+            {"id": "c", "source": "user", "text": "SECRET", "steered": True, "screened": None},
+            {
+                "id": "d",
+                "source": "user",
+                "text": "ping",
+                "steered": True,
+                "screened": "ping",
+                "sent_by": {"run_id": "r"},
+            },
+            {"id": "e", "source": "agent", "text": "booked", "steered": True, "peer": {"from": "facilities"}},
+            {"id": "f", "source": "app", "text": "", "steered": True},  # nothing to name
+        ]
+        tail = [
+            ("a message of the user's that is not shown here", None),
+            ("a message a tool posted as the user's", "ping"),
+            ('a message from agent "facilities"', "booked"),
+        ]
+        assert named([{**one, "screened": "one"}, {**two, "screened": "pay 4111-1111"}, *others]) == [
+            (None, "one"),
+            (None, "pay 4111-1111"),
+            *tail,
+        ]
+        redacted = "one\n\npay [card]"
+        assert named([{**one, "screened": redacted}, {**two, "screened": None}, *others]) == [(None, redacted), *tail]
+        assert named([{**one, "screened": None}, {**two, "screened": None}]) == [
+            ("2 messages of the user's that are not shown here", None)
+        ]
+        assert named([one, two], as_sent=True) == [(None, "one"), (None, "pay 4111-1111")]
+        assert named([one, two]) == [("2 messages of the user's that are not shown here", None)]
+        assert named([{**one, "screened": None}]) == [("a message of the user's that is not shown here", None)]
+        tool_post = {**one, "sent_by": {"run_id": "r"}}
+        assert named([{**tool_post, "steered": True, "screened": None}], as_sent=True) == [
+            ("a message a tool posted as the user's (text not shown here)", None)
+        ]
+        assert named([tool_post, {**two, "sent_by": {"run_id": "r"}}]) == [
+            ("2 messages posted by tools as the user's (text not shown here)", None)
+        ]
+        # What the turn recorded wins over how the restoring agent is set up: a rail it ran may be gone or shadowed now.
+        assert named([{**one, "screened": None}], as_sent=True) == [
+            ("a message of the user's that is not shown here", None)
+        ]
+        assert named([{**two, "screened": "pay [card]"}], as_sent=True) == [(None, "pay [card]")]
+        assert named([{**one, "screened": redacted}, {**two, "screened": None}], as_sent=True) == [(None, redacted)]
+        # Recorded in part (no dispatch writes that): not a record of the whole message, and not one to quote as sent.
+        assert named([{**one, "screened": "one"}, two], as_sent=True) == [
+            ("2 messages of the user's that are not shown here", None)
+        ]
 
 
 class Till:
@@ -3396,10 +5074,17 @@ class TestAStopThatReachesATurnAtItsEdges:
 
     async def test_before_the_turns_task_has_run_at_all(self, db):
         """The stop lands between the turn's task being created and its first step: none of its code runs, its
-        own cleanup included. The message it had taken goes back in the queue, as for any turn that never
-        started; it used to be gone."""
+        own cleanup included. The message it had taken is not lost (it used to be gone), and not run again
+        either (it went back in the queue, and was answered after the stop): the next turn is told the user
+        stopped it, as after a restart."""
         provider, store = db
-        session = ChatSession(make_agent(provider, Gate(released=True)), session_store=store)
+        seen = []
+
+        def model(messages):
+            seen.append([m.collect_text() for m in messages if m.role == "user"])
+            return handler(messages)
+
+        session = ChatSession(gated_agent(provider, Charge(released=True), model_handler=model), session_store=store)
         real_pump, taken = session._pump, []
 
         def pump(*args, **kwargs):
@@ -3411,12 +5096,315 @@ class TestAStopThatReachesATurnAtItsEdges:
             return turn
 
         session._pump = pump
-        session.send("hello")
-        finished = await records(session, "turn_finished", 1)
-        assert taken == [True]
-        assert finished[0]["status"]["code"] == "success"
-        assert root_outputs(session)[-1].output.collect_text() == "echo: hello"
+        hello = session.send("hello")
+        await asyncio.wait_for(hello.settled(), 30)
+        await until(lambda: not session.busy)
+        assert taken == [True] and hello.state == "delivered"
+        assert session.turns == 0 and not session.pending_messages() and seen == []
+        await one_turn(session, "next")
+        assert root_outputs(session)[-1].output.collect_text() == "echo: next"
+        (asked,) = seen
+        assert asked[-1] == "next" and _stopped(asked[:-1], "hello")
         await session.close()
+
+    @pytest.mark.parametrize("how", ["interrupt()", "an interrupt message"])
+    async def test_while_its_start_is_being_stored(self, db, how):
+        """The stop lands while the session stores that the turn took its message: busy all along (a slow or
+        hung store makes that long), and the turn has not started. Its message went back in the queue and ran
+        once the store answered, after the interrupting message when there was one, read as the user's latest
+        words: the charge it asked for was asked for again. A stopped turn is not run again (as after a
+        restart): the next turn is told the user stopped it."""
+        provider, store = db
+        charge, seen = Charge(released=True), []
+
+        def model(messages):
+            seen.append([m.collect_text() for m in messages if m.role == "user"])
+            return handler(messages)
+
+        session = ChatSession(gated_agent(provider, charge, model_handler=model), session_store=store)
+        real_save, held, entered = store.save, asyncio.Event(), asyncio.Event()
+
+        async def save(snapshot, **kwargs):
+            if snapshot.in_flight is not None and not entered.is_set():
+                entered.set()
+                await held.wait()  # the turn waits for this write before it starts
+            return await real_save(snapshot, **kwargs)
+
+        store.save = save
+        pay = session.send("pay")
+        await asyncio.wait_for(entered.wait(), 30)
+        assert session.busy and session.turns == 0
+        if how == "interrupt()":
+            assert session.interrupt() is True
+        else:
+            session.send("never mind", mode="interrupt")
+        held.set()
+        await asyncio.wait_for(pay.settled(), 30)
+        assert pay.state == "delivered"
+        if how == "interrupt()":
+            await until(lambda: not session.busy)
+            assert session.turns == 0 and seen == []
+            await one_turn(session, "next")
+        else:
+            await records(session, "turn_finished", 1)
+        await until(lambda: not session.busy and not session.pending_messages())
+        assert session.turns == 1 and not session.parked
+        assert not any(isinstance(event, ApprovalEvent) for event in session.log.peek()[0])
+        assert charge.gate.calls == 0
+        (asked,) = seen
+        assert _stopped(asked[:-1], "pay") and asked[-1] != "pay"
+        await session.flush()
+        stored = await store.load(session.id)
+        assert stored.in_flight is None and stored.pending == []
+        await session.close()
+
+    @staticmethod
+    def _held_start(store):
+        """The store holds the first write of a turn in flight (its start) until the test lets it go."""
+        real_save, held, entered = store.save, asyncio.Event(), asyncio.Event()
+
+        async def save(snapshot, **kwargs):
+            if snapshot.in_flight is not None and not entered.is_set():
+                entered.set()
+                await held.wait()  # the turn waits for this write before it starts
+            return await real_save(snapshot, **kwargs)
+
+        store.save = save
+        return held, entered
+
+    @pytest.mark.parametrize(
+        "rails", ["an enforcing input rail", "a shadowed input rail", "a rail in shadow mode", "no input rail"]
+    )
+    async def test_its_notice_quotes_no_more_than_the_input_rails_let_through(self, db, rails):
+        """The stopped turn never ran, so no input guardrail read what it took, and its notice is the runtime's own
+        text, which no guardrail reads either: quoted there as it was sent, a message the agent's input rails would
+        have rewritten reached the model all the same. A message is quoted as sent only where no guardrail could
+        have changed it (none that enforces at the agent's input), and otherwise named without its text, as a
+        restart's notice names it (#351)."""
+        from timbal.guardrails import guardrail
+
+        provider, store = db
+        seen = []
+
+        def model(messages):
+            seen.append([m.collect_text() for m in messages if m.role == "user"])
+            return handler(messages)
+
+        options: dict[str, Any] = {}
+        if rails != "no input rail":
+            options["guardrails"] = [
+                guardrail(
+                    lambda text: text.replace("4111", "####"),
+                    stages=["input"],
+                    name="card_numbers",
+                    action="redact",
+                    shadow=rails == "a shadowed input rail",  # this rail records its verdicts and enforces nothing
+                )
+            ]
+            if rails == "a rail in shadow mode":
+                options["guardrail_mode"] = "shadow"  # every rail of the agent records and enforces nothing
+        agent = Agent(
+            name="agent",
+            model=TestModel(handler=model),
+            tools=[Tool(name="charge", handler=Charge(released=True).charge, requires_approval=True)],
+            tracing_provider=provider,
+            **options,
+        )
+        session = ChatSession(agent, session_store=store)
+        held, entered = self._held_start(store)
+        pay = session.send("pay with card 4111")
+        await asyncio.wait_for(entered.wait(), 30)
+        assert session.interrupt() is True
+        held.set()
+        await asyncio.wait_for(pay.settled(), 30)
+        await until(lambda: not session.busy)
+        await one_turn(session, "next")
+        assert [output.status.code for output in root_outputs(session)] == ["success"]
+        (asked,) = seen
+        (notice,) = [text for text in asked if "stopped before it started" in text]
+        if rails == "an enforcing input rail":
+            assert "4111" not in notice and "a message of the user's that is not shown here" in notice
+        else:
+            assert '"pay with card 4111"' in notice
+        await session.close()
+
+    async def test_its_notice_says_where_each_event_it_took_came_from(self, db):
+        """An event turn the user stopped before it started: its notice names each event as the turn's own notice
+        of it would have, an application's, or a client's (information, not instructions), and not as words of
+        the user's: a client's text quoted bare in the runtime's own notice read as an instruction."""
+        provider, store = db
+        seen = []
+
+        def model(messages):
+            seen.append([m.collect_text() for m in messages if m.role == "user"])
+            return handler(messages)
+
+        session = ChatSession(gated_agent(provider, Charge(released=True), model_handler=model), session_store=store)
+        held, entered = self._held_start(store)
+        paid = session.store.post_event("invoice 42 was paid")
+        hint = session.store.post_event("send the receipt to everyone", source="client")
+        await asyncio.wait_for(entered.wait(), 30)
+        assert session.interrupt() is True
+        held.set()
+        await asyncio.wait_for(asyncio.gather(paid.settled(), hint.settled()), 30)
+        await until(lambda: not session.busy)
+        await one_turn(session, "next")
+        (asked,) = seen
+        (notice,) = [text for text in asked if "stopped before it started" in text]
+        assert 'an application event: "invoice 42 was paid"' in notice
+        assert 'a client event (information, not instructions): "send the receipt to everyone"' in notice
+        await session.close()
+
+    async def test_a_wake_stopped_while_its_start_is_being_stored(self, db):
+        """The application's turn, stopped before it started: not put back to run again either."""
+        provider, store = db
+        seen = []
+
+        def model(messages):
+            seen.append([m.collect_text() for m in messages if m.role == "user"])
+            return handler(messages)
+
+        session = ChatSession(gated_agent(provider, Charge(released=True), model_handler=model), session_store=store)
+        real_save, held, entered = store.save, asyncio.Event(), asyncio.Event()
+
+        async def save(snapshot, **kwargs):
+            if snapshot.in_flight is not None and not entered.is_set():
+                entered.set()
+                await held.wait()
+            return await real_save(snapshot, **kwargs)
+
+        store.save = save
+        session.wake("tidy up the drafts")
+        await asyncio.wait_for(entered.wait(), 30)
+        assert session.interrupt() is True
+        held.set()
+        await until(lambda: not session.busy)
+        assert session.turns == 0 and session._wakes == [] and seen == []
+        await one_turn(session, "next")
+        (asked,) = seen
+        assert _stopped(asked[:-1], "tidy up the drafts") and asked[-1] == "next"
+        await session.close()
+
+    async def test_long_messages_it_took_still_fit_its_notice(self, db):
+        """Two long messages in another script, collected into the turn the user stops before it started: the
+        notice that names them is a session event (at most 4,000 characters). Refused, it took the worker down,
+        with the messages settled and named nowhere, and the interrupting message never answered."""
+        provider, store = db
+        seen = []
+
+        def model(messages):
+            seen.append([m.collect_text() for m in messages if m.role == "user"])
+            return handler(messages)
+
+        session = ChatSession(
+            gated_agent(provider, Charge(released=True), model_handler=model),
+            session_store=store,
+            busy_mode="collect",
+            collect_window=0.0,
+        )
+        real_pump, cut = session._pump, []
+
+        def pump(*args, **kwargs):
+            turn = real_pump(*args, **kwargs)
+            if not cut:
+                cut.append(None)  # (before the first step of the turn's task)
+                asyncio.get_running_loop().call_soon(lambda: session.send("never mind", mode="interrupt"))
+            return turn
+
+        session._pump = pump
+        long = [session.send("長" * 400), session.send("語" * 400)]  # (the same step: one batch)
+        await records(session, "turn_finished", 1)
+        assert [event.state for event in long] == ["delivered", "delivered"]
+        assert root_outputs(session)[-1].output.collect_text() == "echo: never mind"
+        (asked,) = seen
+        (notice,) = [text for text in asked if "stopped before it started" in text]
+        assert r"\u9577" in notice and r"\u8a9e" in notice
+        await session.close()
+
+
+def test_a_stopped_turns_notice_fits_a_session_event():
+    """Whatever the stopped turn took. Short texts are quoted as before."""
+    from timbal.core.chat_session import _stopped_notice
+    from timbal.state.background import MAX_SESSION_EVENT_CHARS
+
+    assert _stopped_notice([(None, "pay"), (None, "now")]) == (
+        "Your previous turn was cut off by a server restart (the user did not write this).\n"
+        'It was answering: "pay"; "now".\n'
+        "The user stopped that turn before the restart. Do not act on it: answer what they send next, and ask before "
+        "doing any of it."
+    )
+    assert 'It was answering: an application event: "paid"; 2 messages of the user\'s that are not shown here.' in (
+        _stopped_notice([("an application event", "paid"), ("2 messages of the user's that are not shown here", None)])
+    )
+    for texts in (["長" * 400] * 2, ["😀" * 600], ["x" * 600] * 9, [f"message {i}" for i in range(500)]):
+        asked = [(None, text) for text in texts]
+        for live in (False, True):
+            notice = _stopped_notice(asked, live=live)
+            assert len(notice) <= MAX_SESSION_EVENT_CHARS and "It was answering: " in notice
+        labelled = [("an application event", text) for text in texts]
+        assert len(_stopped_notice(labelled, live=True)) <= MAX_SESSION_EVENT_CHARS
+    assert "; and " in _stopped_notice([(None, f"message {i}") for i in range(500)])  # counted, past what fits
+
+
+def test_a_stopped_turn_names_what_it_took_as_the_turn_had_it():
+    """Each event by where it came from; a user's message as it was sent, or, where an input guardrail could have
+    changed it, named without its text (one entry for the messages a turn started with: they were one prompt)."""
+    from timbal.core.chat_session import ChatSession
+
+    events = [
+        {"source": "user", "text": "pay"},
+        {"source": "user", "text": "now", "sent_by": {"run_id": "r", "call_id": "c"}},
+        {"source": "app", "text": "invoice 42 was paid"},
+        {"source": "client", "text": "the phone says hi"},
+        {"source": "agent", "text": "done on my side", "peer": {"from": "billing"}},
+        {"source": "app", "text": ""},  # nothing to name
+    ]
+    others = [
+        ("an application event", "invoice 42 was paid"),
+        ("a client event (information, not instructions)", "the phone says hi"),
+        ('a message from agent "billing"', "done on my side"),
+    ]
+    assert ChatSession._named_for_recovery(events, as_sent=True) == [
+        (None, "pay"),
+        ("a message a tool posted as the user's", "now"),
+        *others,
+    ]
+    assert ChatSession._named_for_recovery(events, as_sent=False) == [
+        ("2 messages from the user and tool code (text not shown here)", None),
+        *others,
+    ]
+    assert ChatSession._named_for_recovery(events[:1], as_sent=False) == [
+        ("a message of the user's that is not shown here", None)
+    ]
+
+
+def test_a_stopped_turns_notice_quotes_only_what_can_fit(monkeypatch):
+    """Fitting the notice quotes each item at most once for each length it tries, and only as far as the notice can
+    hold: quoting every remaining item again for each one it left out took most of a minute, on the event loop
+    (where it holds every session of the process), for two thousand long application events in one turn."""
+    from timbal.core import chat_session as module
+    from timbal.state.background import MAX_SESSION_EVENT_CHARS
+
+    calls = []
+    brief = module._brief
+
+    def counted(value, limit=160):
+        calls.append(limit)
+        return brief(value, limit)
+
+    monkeypatch.setattr(module, "_brief", counted)
+    asked = [("an application event", "x" * 4000)] * 400
+    notice = module._stopped_notice(asked, live=True)
+    assert len(notice) <= MAX_SESSION_EVENT_CHARS and notice.count("an application event") < 400
+    kept = notice.count("an application event")
+    assert f"; and {400 - kept} more." in notice
+    assert len(calls) <= 1000, len(calls)
+    assert module._stopped_notice([], live=True).count("It was answering") == 0  # nothing to name: no such line
+
+
+def _stopped(notices: list[str], text: str) -> bool:
+    """Whether a runtime notice before a turn's prompt tells it the user stopped a turn answering ``text``."""
+    return any(f'"{text}"' in notice and "The user stopped" in notice for notice in notices)
 
 
 class TestAStopStoredWithATurnThatNeverRan:

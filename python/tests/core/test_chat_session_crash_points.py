@@ -59,6 +59,9 @@ pytestmark = pytest.mark.usefixtures("loop_watchdog")
 
 SIDE_EFFECTS = ("work", "ship", "charge", "doit", "dig")
 RECOVERY = "cut off by a server restart"
+# A turn its user stopped before it started: its input is named to the next turn in a silent notice, kept
+# pending until a turn takes it (it starts none).
+STOPPED = "stopped before it started"
 WAKE_TEXT = "check the inbox"
 
 
@@ -378,11 +381,14 @@ def model(messages):
     plan = next((steps for key, steps in PLANS.items() if key in text), [])
     done = sum(1 for m in messages[last_user:] if m.role == "assistant")
     if done < len(plan):
+        # "same": the model gives every call one id, from one step to the next (some providers' ids repeat).
         return Message(
             role="assistant",
             content=[
                 ToolUseContent(
-                    id=f"{name}-{len(messages)}", name=name, input={"prompt": "dig"} if name == "child" else {}
+                    id="same-id" if "same" in text else f"{name}-{len(messages)}",
+                    name=name,
+                    input={"prompt": "dig"} if name == "child" else {},
                 )
                 for name in plan[done]
             ],
@@ -501,6 +507,19 @@ class Client:
                 return True
             if self._alive():
                 self.session.withdraw(event.id)  # as the route does before its 503
+        return False
+
+    async def post(self, text, mode=None) -> bool:
+        """A message posted as the user's through the session's task store (``store.post_event``,
+        ``post_session_event``), as an application's code posts one, then flushed. No route: one the store
+        did not take is not withdrawn, and may still be answered. True: it was stored."""
+        if not self._alive():
+            return False
+        event = self.session.store.post_event(text, source="user", mode=mode)
+        mark = self.session.mark()
+        if await self.stored() or (self._alive() and self.session.stored_since(mark)):
+            self.acked[event.id] = text
+            return True
         return False
 
     async def agent(self, text, *, message_id, priority="normal") -> bool:
@@ -635,6 +654,33 @@ async def steered(c):
     await c.settle()
 
 
+async def steered_into_work(c):
+    """A message steered into a turn that only read so far, asking for a side effect: the turn's next step runs
+    it. With the trace store away, the dead run's stored memory does not show the message, and recovery must
+    not take it for one the turn never acted on."""
+    await c.send("check")
+    if await c.until(lambda: c.calls["lookup"] or c.at_rest()):
+        await c.send("work", mode="steer")
+    await c.settle()
+
+
+async def steered_into_work_same_id(c):
+    """As ``steered_into_work``, from a model that gives the call it makes for the steered message the id of the
+    turn's earlier call: a call all the same."""
+    await c.send("check same")
+    if await c.until(lambda: c.calls["lookup"] or c.at_rest()):
+        await c.send("work same", mode="steer")
+    await c.settle()
+
+
+async def steered_through_the_store(c):
+    """As ``steered``, with the steered message posted as the user's through the task store, not ``send()``."""
+    await c.send("work")
+    if await c.until(lambda: c.calls["work"] or c.at_rest()):
+        await c.post("also", mode="steer")
+    await c.settle()
+
+
 async def approved(c):
     await c.send("pay")
     await c.settle()  # parks on the approval, answers it, runs the charge
@@ -653,6 +699,17 @@ async def woken(c):
 async def interrupted(c):
     await c.send("work")
     if await c.until(lambda: c.calls["work"] or c.at_rest()):
+        await c.send("stop", mode="interrupt")
+    await c.settle()
+
+
+async def steered_then_interrupted(c):
+    """A message steered into the running turn, then the turn stopped (whether the turn took it first is up to the
+    timing). A restart neither loses it nor answers it twice. (Where it goes when the stopped turn took it and its
+    stored run does not show it is not checked here: ``TestSteeredMessages`` pins that, a known gap.)"""
+    await c.send("work")
+    if await c.until(lambda: c.calls["work"] or c.at_rest()):
+        await c.send("also", mode="steer")
         await c.send("stop", mode="interrupt")
     await c.settle()
 
@@ -776,10 +833,14 @@ SCENARIOS = {
     "two_steps": two_steps,
     "queued": queued,
     "steered": steered,
+    "steered_into_work": steered_into_work,
+    "steered_into_work_same_id": steered_into_work_same_id,
+    "steered_through_the_store": steered_through_the_store,
     "approved": approved,
     "questioned": questioned,
     "woken": woken,
     "interrupted": interrupted,
+    "steered_then_interrupted": steered_then_interrupted,
     "interrupted_as_it_ends": interrupted_as_it_ends,
     "cut_now": cut_now,
     "batch": batch,
@@ -947,14 +1008,18 @@ async def _check(result, label):
     for name in client.must_not_run:
         assert calls[name] == 0, f"{label}: {name} ran after a stop was acknowledged"
     memory = await history(session)
-    notices = " ".join(texts(m) for m in memory if RECOVERY in texts(m))
+    # Also a stopped turn's notice no turn has taken yet: the next one reads it.
+    waiting = [event.text for event in session.store.pending_events() if STOPPED in event.text]
+    notices = " ".join([*(texts(m) for m in memory if RECOVERY in texts(m) or STOPPED in texts(m)), *waiting])
     taken = collections.Counter(
         event_id for m in memory for event_id in (m.get("metadata") or {}).get("event_ids") or []
     )
     for event_id, text in client.acked.items():
         assert taken[event_id] or f'"{text}"' in notices, f"{label}: acknowledged message {text!r} was lost"
     for text in client.acked_wakes:
-        assert any(text in texts(m) for m in memory), f"{label}: acknowledged wake {text!r} was lost"
+        assert any(text in texts(m) for m in memory) or f'"{text}"' in notices, (
+            f"{label}: acknowledged wake {text!r} was lost"
+        )
     for text in set(client.acked_posts.values()):
         # Each text is posted once (or retried with its key: the same item), so it is in the conversation once.
         said = sum(texts(m).count(text) for m in memory if m.get("role") == "user" and RECOVERY not in texts(m))
@@ -978,7 +1043,9 @@ async def _check(result, label):
     assert client.at_rest() and not session.parked, f"{label}: not settled: {session.state()}"
     await session.flush()
     stored = await store.load(session.id)
-    assert stored.in_flight is None and stored.pending == [] and stored.wakes == [], f"{label}: {stored}"
+    left = [event for event in stored.pending if STOPPED not in event.get("text", "")]
+    assert stored.in_flight is None and left == [] and stored.wakes == [], f"{label}: {stored}"
+    assert len(stored.pending) == len(waiting), f"{label}: stored pending {stored.pending}, live {waiting}"
     assert stored.head == session.head and not stored.parked, f"{label}: stored head/parked differ"
     root = await thread_root(session)
     hint = session._last_context._session_id if session._last_context is not None else None
