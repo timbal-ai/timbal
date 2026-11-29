@@ -1924,6 +1924,64 @@ class TestCloseOnAnotherLoop:
             asyncio.run(asyncio.wait_for(server.close(), 10))
             assert server._tools_cache is None
 
+    def test_foreign_close_preserves_a_reconnected_sessions_tool_list(self, monkeypatch):
+        import threading
+
+        from timbal.state import RunContext, set_run_context
+
+        paused, finish = threading.Event(), threading.Event()
+        versions = iter(["old", "v1", "v2"])
+
+        class Session:
+            async def list_tools(self):
+                return mcp_types.ListToolsResult(tools=[mcp_types.Tool(name=next(versions), inputSchema={})])
+
+        async def run_session(_self, ready, closed):
+            ready.set_result(Session())
+            await closed.wait()
+
+        monkeypatch.setattr(MCPServer, "_run_session", run_session)
+        server = MCPServer(transport="stdio", command="unused")
+        notification = mcp_types.ServerNotification(root=mcp_types.ToolListChangedNotification())
+
+        async def drop_transport():
+            await server.resolve()
+            await server._on_message(notification)
+            server._session_task.cancel()
+            await until(lambda: server._owner_task is None, 10)
+
+        async def resolve_in(run):
+            set_run_context(run)
+            return await server.resolve()
+
+        foreign, stop = self.owner_thread()
+        drop = MCPServer._drop_caches
+
+        def pause_foreign_close(self):
+            if asyncio.get_running_loop() is foreign:
+                paused.set()
+                assert finish.wait(10)
+            drop(self)
+
+        monkeypatch.setattr(MCPServer, "_drop_caches", pause_foreign_close)
+        with asyncio.Runner() as owner:
+            try:
+                owner.run(drop_transport())
+                closing = asyncio.run_coroutine_threadsafe(server.close(), foreign)
+                assert paused.wait(10)
+                run = RunContext()
+                tools = owner.run(resolve_in(run))
+                assert tools[0].name == "v1"
+                owner.run(server._on_message(notification))
+                finish.set()
+                closing.result(10)
+                assert owner.run(resolve_in(run)) is tools
+                assert owner.run(resolve_in(RunContext()))[0].name == "v2"
+            finally:
+                finish.set()
+                stop()
+                owner.run(server.close())
+
     @pytest.mark.parametrize("how", ["published", "in its handshake"])
     @pytest.mark.asyncio
     async def test_a_session_whose_loop_closed_still_clears_the_caches(self, how):
@@ -2822,11 +2880,11 @@ class TestCloseOnAnotherLoop:
         watched, taking_over = Watched(), threading.Event()
         take_over = MCPServer._take_over
 
-        def take_over_slowly(self, claim, gone):
+        def take_over_slowly(self, gone):
             if not taking_over.is_set():  # close() holds the lock until the call waits for it
                 taking_over.set()
                 assert watched.waiting.wait(10)
-            return take_over(self, claim, gone)
+            return take_over(self, gone)
 
         called = threading.Event()
         close_here = MCPServer._close_session_here
@@ -3438,6 +3496,45 @@ class TestOneOwningLoop:
         finally:
             stop()
 
+    @pytest.mark.asyncio
+    async def test_close_on_a_shallow_copy_waits_for_the_originals_listing(self, monkeypatch):
+        import copy
+        from types import SimpleNamespace
+
+        entered, finish = asyncio.Event(), asyncio.Event()
+        opened = []
+
+        class Session:
+            async def list_tools(self):
+                entered.set()
+                await finish.wait()
+                return SimpleNamespace(tools=[])
+
+        async def run_session(_self, ready, closed):
+            opened.append(Session())
+            ready.set_result(opened[-1])
+            await closed.wait()
+
+        monkeypatch.setattr(MCPServer, "_run_session", run_session)
+        server = MCPServer(transport="stdio", command="unused")
+        finish.set()
+        await server.resolve()
+        copied = copy.copy(server)
+        await server._on_message(mcp_types.ServerNotification(root=mcp_types.ToolListChangedNotification()))
+        finish.clear()
+        entered.clear()
+        listing = asyncio.create_task(server.resolve())
+        await asyncio.wait_for(entered.wait(), 10)
+        closing = asyncio.create_task(copied.close())
+        try:
+            await until(lambda: closing.done() or server._tools_lock._waiters, 10)
+            assert not closing.done() and server._session_alive()
+        finally:
+            finish.set()
+            await asyncio.wait_for(asyncio.gather(listing, closing), 10)
+            await server.close()
+        assert len(opened) == 1
+
     def test_a_shallow_copy_is_free_once_its_originals_session_has_ended(self, monkeypatch):
         """A shallow copy is made while the original's session is open, then the original is closed: the copy's
         references point to an owner task that has ended, so the copy, used on another loop, is not refused for good
@@ -3662,12 +3759,8 @@ class TestOneOwningLoop:
             stop()
 
     def test_a_closed_loops_listing_collected_during_a_takeover_counts_for_nothing(self, monkeypatch):
-        """A listing is left pending in its auth's ``prepare()`` by a loop that closed, and another loop takes the server
-        over. A garbage collection during the takeover (any allocation may set one off) finalizes the listing, whose
-        ``finally`` blocks take their counts off the claim only while its loop still owns it: the owner is switched
-        before the counts are reset, so they end at 0 and the new owner's listing is counted (review: collected between
-        the reset and the switch, it took them to -1, and a close() from a third loop returned while the new owner
-        listed). Forced: the takeover's first loop reference collects."""
+        """Collect the old loop's pending listing as the new owner takes over. Its finalizers decrement the old
+        claim, and a listing on the new loop still prevents a foreign close."""
         import gc
         import sys
         import threading
@@ -3725,6 +3818,54 @@ class TestOneOwningLoop:
         finally:
             release.set()
             stop()
+
+    @pytest.mark.parametrize("counter", ["using", "preparing"])
+    def test_a_late_decrement_only_changes_the_closed_loops_counters(self, monkeypatch, counter):
+        import threading
+        import weakref
+
+        from timbal.core import mcp
+
+        paused, finish = threading.Event(), threading.Event()
+
+        class PausedClaim(mcp._Claim):
+            def __getattribute__(self, name):
+                if name == counter and threading.current_thread() is finalizer:
+                    paused.set()
+                    assert finish.wait(10)
+                return super().__getattribute__(name)
+
+        class Auth(httpx.Auth):
+            async def prepare(self):
+                await asyncio.Event().wait()
+
+        async def start(listing):
+            listing.send(None)  # suspended in prepare(), holding the tools lock
+
+        server = MCPServer(transport="http", url="http://unused.test/mcp", auth=Auth())
+        abandoned = server.resolve()
+        finalizer = threading.Thread(target=abandoned.close)
+        monkeypatch.setitem(mcp._CLAIMS, id(server), PausedClaim(weakref.ref(server)))
+        asyncio.run(start(abandoned))  # closes the loop while the listing is suspended
+
+        finalizer.start()
+        with asyncio.Runner() as owner:
+            current = server.resolve()
+            try:
+                assert paused.wait(10)
+                owner.run(start(current))
+                finish.set()
+                finalizer.join(10)
+                assert not finalizer.is_alive()
+                claim = mcp._CLAIMS[id(server)]
+                assert (claim.using, claim.preparing) == (1, 1)
+                with pytest.raises(RuntimeError, match=TestCloseOnAnotherLoop.OWNS):
+                    asyncio.run(server.close())
+            finally:
+                finish.set()
+                finalizer.join(10)
+                current.close()
+                owner.run(server.close())
 
     def test_a_close_on_another_loop_reads_the_count_after_the_session_too(self, monkeypatch):
         """A session is open on the owning loop, and a close() from another loop reads the count of tasks using the
@@ -3819,7 +3960,6 @@ class TestOneOwningLoop:
         before the closed loop's counts were reset, and the third close() was refused in between). Simulated: the
         takeover stops right after it stores the new owner."""
         import threading
-        import weakref
 
         from timbal.core import mcp as mcp_module
 
@@ -3832,21 +3972,16 @@ class TestOneOwningLoop:
                 entered.set()
                 await asyncio.Event().wait()  # a token fetch that never answers there
 
-        class StopsOnceSwitched(mcp_module._Claim):
-            @property
-            def owner_ref(self):
-                return self.__dict__.get("_owner_ref")
+        owner_property = mcp_module._Claim.owner
 
-            @owner_ref.setter
-            def owner_ref(self, value):
-                self.__dict__["_owner_ref"] = value
-                if value is not None and value() is owner_loop and not switched.is_set():
-                    switched.set()
-                    assert go_on.wait(10)  # (the third loop's close() runs meanwhile)
+        def stop_once_switched(claim, loop):
+            owner_property.fset(claim, loop)
+            if loop is owner_loop and not switched.is_set():
+                switched.set()
+                assert go_on.wait(10)  # the third loop's close() runs meanwhile
 
+        monkeypatch.setattr(mcp_module._Claim, "owner", owner_property.setter(stop_once_switched))
         server = MCPServer(transport="http", url="http://unused.test/mcp", auth=Auth())
-        claim = StopsOnceSwitched(weakref.ref(server, partial(mcp_module._unclaimed, id(server))))
-        monkeypatch.setitem(mcp_module._CLAIMS, id(server), claim)
         thread = threading.Thread(target=gone.run_forever, daemon=True)
         thread.start()
         try:
@@ -3855,7 +3990,7 @@ class TestOneOwningLoop:
             gone.call_soon_threadsafe(gone.stop)
             thread.join(10)
             gone.close()  # with the listing pending, counted
-            assert claim.using == 1
+            assert mcp_module._CLAIMS[id(server)].using == 1
             closing = asyncio.run_coroutine_threadsafe(server.close(), owner_loop)
             assert switched.wait(10)
             try:
@@ -4299,11 +4434,11 @@ class TestOneOwningLoop:
         watched, paused = Watched(), []
         take_over = MCPServer._take_over
 
-        def take_over_slowly(self, claim, gone):
+        def take_over_slowly(self, gone):
             if not paused:  # the first to take it over holds the lock until the other caller waits for it
                 paused.append(True)
                 assert watched.waiting.wait(10)
-            return take_over(self, claim, gone)
+            return take_over(self, gone)
 
         server = MCPServer(transport="stdio", command="unused")
         gone, close_gone = self.own_loop()
@@ -4436,11 +4571,14 @@ class TestOneOwningLoop:
         assert session is opened[1][0] and ran_on is opened[1][1]
 
     @pytest.mark.parametrize("first", ["a call", "close()"])
-    def test_a_forked_child_lets_go_of_the_parents_claim(self, monkeypatch, first):
+    @pytest.mark.parametrize("use_copy", [False, True], ids=["original", "unused shallow copy"])
+    def test_a_forked_child_lets_go_of_the_parents_claim(self, monkeypatch, first, use_copy):
         """In a forked child the server's copy still names the parent's loop as its owner: a copy no thread runs,
         which would refuse the child's every call. The at-fork hook lets go of the parent's claim, session and locks,
         closing nothing (the transport is the parent's), so the child's first call, or close(), claims the server and
         a call opens a session of its own. Simulated: the hook is called as the fork calls it."""
+        import copy
+
         from timbal.core import mcp as mcp_module
 
         opened = []
@@ -4448,19 +4586,20 @@ class TestOneOwningLoop:
         owner_loop, stop = TestCloseOnAnotherLoop.owner_thread()
         server = MCPServer(transport="stdio", command="unused")
 
-        async def in_the_child():
+        async def in_the_child(target):
             if first == "close()":
-                await server.close()
-            answer = await server._request(self.where, what="tools/call")
-            await server.close()
+                await target.close()
+            answer = await target._request(self.where, what="tools/call")
+            await target.close()
             return answer, asyncio.get_running_loop()
 
         try:
             asyncio.run_coroutine_threadsafe(server._request(self.where, what="tools/call"), owner_loop).result(10)
+            target = copy.copy(server) if use_copy else server
             parents = server._session_task
             monkeypatch.setattr(mcp_module, "_CLAIM_LOCK", mcp_module._CLAIM_LOCK)  # put back after the test
             mcp_module._forget_claims_in_child()  # as in a forked child
-            (ran_on, session), here = asyncio.run(asyncio.wait_for(in_the_child(), 10))
+            (ran_on, session), here = asyncio.run(asyncio.wait_for(in_the_child(target), 10))
             assert ran_on is here and session is opened[1][0] and len(opened) == 2
             assert not parents.done()  # the parent's transport left alone
         finally:
