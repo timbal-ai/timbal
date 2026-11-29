@@ -3292,6 +3292,114 @@ class TestSteeredMessages:
         gate.release.set()
         await restored.close()
 
+    async def test_a_result_a_guardrail_rewrote_stays_rewritten_after_a_compaction(self, db):
+        """A ``tool_result`` guardrail rewrote ``12 meters`` to ``1200 centimeters`` for the model, and memory is
+        compacted on every step. Compacted, the stored memory no longer begins with what the turn's first model call
+        was given, so the turn's own part of it is not known: the call's result was not looked for, and the notice
+        quoted its span's raw output. The one call in memory with its id, tool and arguments, and its one result,
+        are its own."""
+        from timbal.core.memory_compaction import keep_last_n_messages
+
+        provider, store = db
+        hold = Gate()
+        rail = guardrail(
+            lambda text: text.replace("12 meters", "1200 centimeters") if "12 meters" in text else True,
+            stages=["tool_result"],
+            action="redact",
+            name="units",
+        )
+
+        async def measure() -> str:
+            return "12 meters"
+
+        async def note() -> str:
+            return "noted"
+
+        def model(messages):
+            if "cut off by a server restart" in last_user_text(messages):
+                return "recovered"
+            results = sum(1 for message in messages if message.role == "tool")
+            steps = [("measure", "call-measure"), ("note", "call-note"), ("later", "call-later")]
+            if results < len(steps) and not any(
+                block.id == steps[results][1]
+                for message in messages
+                for block in message.content
+                if isinstance(block, ToolUseContent)
+            ):
+                name, call_id = steps[results]
+                call = ToolUseContent(id=call_id, name=name, input={})
+                return Message(role="assistant", content=[call], stop_reason="tool_use")
+            return "done"
+
+        def agent():
+            return Agent(
+                name="agent",
+                model=TestModel(handler=model),
+                tools=[measure, note, Tool(name="later", handler=hold.work)],
+                tracing_provider=provider,
+                guardrails=[rail],
+                memory_compaction=keep_last_n_messages(2),
+                memory_compaction_ratio=0.0,
+            )
+
+        session = ChatSession(agent(), session_store=store)
+        session.send("measure it")
+        await asyncio.wait_for(hold.entered.wait(), 30)
+        await crash(session)
+        provider.crashed = False
+        restored = await ChatSession.from_store(agent(), store, session.id)
+        notice = restored._wakes[0].text
+        hold.release.set()
+        await restored.close()
+        assert "12 meters" not in notice
+        assert "measure({}) → 1200 centimeters" in notice
+
+    async def test_an_approved_call_is_listed_once_when_nothing_of_its_resume_is_stored(self, db):
+        """The resume's approved ``tag`` starts and the process dies before anything of the resumed run is stored.
+        The notice lists the approved calls and the recorded ones, once each: the record holds the arguments as the
+        trace redactor left them, the approval as the model gave them, so one call read as two."""
+
+        def mask_label(value):
+            if isinstance(value, dict):
+                return {key: "[masked]" if key == "label" else mask_label(item) for key, item in value.items()}
+            return value
+
+        provider, store = db
+        redacting = provider.configured(_trace_redactor=mask_label)
+        hold = Gate()
+
+        async def tag(label: str) -> str:  # noqa: ARG001
+            await hold.work()
+            return "tagged"
+
+        def model(messages):
+            if "cut off by a server restart" in last_user_text(messages):
+                return "recovered"
+            if messages[-1].role == "tool":
+                return "done"
+            call = ToolUseContent(id="call-tag", name="tag", input={"label": "green"})
+            return Message(role="assistant", content=[call], stop_reason="tool_use")
+
+        def agent():
+            tools = [Tool(name="tag", handler=tag, requires_approval=True)]
+            return Agent(name="agent", model=TestModel(handler=model), tools=tools, tracing_provider=redacting)
+
+        session = ChatSession(agent(), session_store=store)
+        session.send("tag it")
+        await records(session, "turn_finished", 1)
+        approval = next(event for event in session.log.peek()[0] if isinstance(event, ApprovalEvent))
+        redacting.crashed = True  # nothing of the resumed run is stored
+        session.resume({approval.approval_id: {"approved": True}})
+        await asyncio.wait_for(hold.entered.wait(), 30)
+        await crash(session)
+        redacting.crashed = provider.crashed = False
+        restored = await ChatSession.from_store(agent(), store, session.id)
+        notice = restored._wakes[-1].text if restored._wakes else ""
+        hold.release.set()
+        await restored.close()
+        assert notice.count("tag(") == 1, notice
+        assert "green" not in notice
+
     async def test_a_redactor_that_edits_in_place_leaves_the_tools_arguments_alone(self, db):
         """The session records a call's arguments through the trace redactor before the call runs. Given the very
         dict the tool was about to receive, a redactor that masks in place changed what the tool ran with, in a

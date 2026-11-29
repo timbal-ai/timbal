@@ -628,9 +628,13 @@ def _tool_calls(
     root = context.root_span()
     llm_path = f"{root.path}.llm"
     children = [span for span in context._trace.as_records() if span.parent_call_id == root.call_id]
-    given, own = _turn_parts(
-        root.memory if isinstance(root.memory, list) else [], [span for span in children if span.path == llm_path]
-    )
+    memory = root.memory if isinstance(root.memory, list) else []
+    given, own = _turn_parts(memory, [span for span in children if span.path == llm_path])
+    # Where the turn's own part of memory is not known (a compaction rewrote what its first model call was given),
+    # its results are not looked for there: a result is the one memory holds for a call only where nothing else can
+    # be it (``_stored_result``), and a span's raw output is not quoted for a call memory holds any result for (a
+    # tool_result guardrail may have rewritten it for the model).
+    stored = _StoredCalls(memory, dispatched) if not given else None
     # The results of the calls the turn's steps made, and of those it ran before its first model call (a resume's,
     # a slash command's): they follow the last call before that model call, in what it was given.
     told = _told(own)
@@ -676,13 +680,18 @@ def _tool_calls(
         call = f"{name}({_brief(_redacted(record.get('input'), redact), 80)})"
         span = span_of.get(index)
         results = (told_before if record.get("before_model") else told).get((call_id, name))
+        if not results and stored is not None:
+            result = stored.result_of(record, redact)
+            results = [result] if result is not None else None
         if results:
             text = " ".join(b.get("text", "") for b in _blocks(results.pop(0), "text")) or "done"
             completed.append(f"{call} → {_brief(text)}")
         elif span is not None and _span_ended_by_itself(span):
-            # A call run before the first model call whose result is not found where the model was given it: its
-            # span holds the tool's own output, which a tool_result guardrail may have rewritten for the model.
-            withheld = record.get("before_model") and not isinstance(span.error, dict)
+            # A call run before the first model call whose result is not found where the model was given it, or one
+            # memory holds a result for that is not known to be its own: its span holds the tool's own output, which a
+            # tool_result guardrail may have rewritten for the model.
+            answered = stored is not None and call_id in stored.results
+            withheld = (record.get("before_model") or answered) and not isinstance(span.error, dict)
             completed.append(f"{call} → {_RESULT_WITHHELD if withheld else _outcome(span)}")
         else:
             unconfirmed.append(call)
@@ -767,6 +776,40 @@ def _tool_calls_as_main(
 
 
 _RESULT_WITHHELD = "finished; its result is not shown here"
+
+
+class _StoredCalls:
+    """A dead turn's stored memory and records, by call id, read once: where the turn's own part of memory is not
+    known (``_tool_calls``)."""
+
+    __slots__ = ("recorded", "results", "uses")
+
+    def __init__(self, memory: list[Any], dispatched: list[dict[str, Any]] | tuple) -> None:
+        self.uses: dict[Any, list[dict[str, Any]]] = {}
+        self.results: dict[Any, list[dict[str, Any]]] = {}
+        for message in memory:
+            for block in _blocks(message, "tool_use"):
+                self.uses.setdefault(block.get("id"), []).append(block)
+            for block in _blocks(message, "tool_result"):
+                self.results.setdefault(block.get("id"), []).append(block)
+        self.recorded: dict[Any, int] = {}
+        for record in dispatched:
+            self.recorded[record.get("id")] = self.recorded.get(record.get("id"), 0) + 1
+
+    def result_of(self, record: dict[str, Any], redact: Callable[[Any], Any] | None) -> dict[str, Any] | None:
+        """The result memory holds for ``record``'s call where nothing else can be it: the turn recorded one call
+        with its id, and memory holds one call with that id, to its tool, with its arguments as recorded, and one
+        result. None otherwise (an earlier turn's call may have the id)."""
+        call_id = record.get("id")
+        uses, results = self.uses.get(call_id, []), self.results.get(call_id, [])
+        if call_id is None or self.recorded.get(call_id) != 1 or len(uses) != 1 or len(results) != 1:
+            return None
+        use = uses[0]
+        if (use.get("name") or "?") != (record.get("name") or "?"):
+            return None
+        if _brief(_redacted(use.get("input"), redact), 200) != record.get("input"):
+            return None
+        return results[0]
 
 
 def _redacted(value: Any, redact: Callable[[Any], Any] | None) -> Any:
@@ -3174,11 +3217,15 @@ class ChatSession:
         """The gated calls a resume lets run, as the recovery notice names them."""
         if self._last_context is None:
             return []
+        # As the turn's records hold a call's arguments (through the trace redactor, _note_dispatch): the notice lists
+        # an approved call and its record once, and shows no more of it than the trace does.
+        redact = getattr(self._last_context._tracing_provider, "_trace_redactor", None)
         calls = []
         for approval in self._last_context.pending_approvals():
             if _approves(values.get(approval["approval_id"])):
                 name = approval.get("path", "?").rsplit(".", 1)[-1]
-                calls.append(f"{name}({_brief(approval.get('input'), 80)})")
+                shown = _brief(_redacted(approval.get("input"), redact), 200)
+                calls.append(f"{name}({_brief(shown, 80)})")
         return calls
 
     def _abandon_question(self, reason: str) -> None:
