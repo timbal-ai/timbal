@@ -310,6 +310,44 @@ class TestApplying:
         await session.close()
 
 
+class TestADirectWakeAfterAQueuedOne:
+    async def test_a_queued_wake_the_drain_pulled_first_does_not_supersede_a_later_direct_one(self, db, monkeypatch):
+        """A wake queued with a ``key`` (its sender had its ``202``), pulled by the drain, which has not applied it
+        yet when the serving worker takes a later direct wake with the same ``key`` (the route: ``apply_queued()``,
+        then ``wake()``). The later one stands: ``apply_queued`` applies the queued one first, and the drain, once it
+        goes on, finds it applied and leaves it (Bugbot on #341)."""
+        provider, store = db
+        real_pull, pulled, go_on = store.pull_inbox, asyncio.Event(), asyncio.Event()
+
+        async def drain_held_after_its_pull(session_id, owner, *, wait_s=0.0):
+            items = await real_pull(session_id, owner, wait_s=wait_s)
+            if wait_s and items and not go_on.is_set():  # the drain's long poll (apply_queued does not wait)
+                pulled.set()
+                await go_on.wait()
+            return items
+
+        monkeypatch.setattr(store, "pull_inbox", drain_held_after_its_pull)  # before the drain's first pull
+        session, gate = await busy_session(provider, store)  # wakes wait for this turn: both stay pending
+        try:
+            await store.post_inbox(session.id, "wake", wake_body("queued first", key="report"))
+            await asyncio.wait_for(pulled.wait(), 30)  # the drain holds it, not applied
+            await asyncio.wait_for(session.apply_queued(), 30)  # the route, then its own wake
+            queued = [wake.id for wake in session._wakes]
+            later = session.wake("direct later", key="report", tool_policy=None, silent_ok=False)
+            go_on.set()
+            await nothing_waiting(store, session.id)
+            assert [wake.text for wake in session._wakes] == ["direct later"]
+            superseded = [r["wake_id"] for r in logged(session, "wake_superseded")]
+            assert superseded == queued and later not in superseded, logged(session, "wake_superseded")
+            gate.release.set()
+            await idle(session)
+            assert await echoes(provider, session) == ["echo: direct later"]  # the queued one never ran
+        finally:
+            go_on.set()
+            gate.release.set()
+            await session.close(keep=True)
+
+
 class TestOnlyWakes:
     async def test_a_message_and_an_agent_message_are_refused_and_change_nothing(self, db, monkeypatch):
         """Queued straight to the store (the server queues only wakes): refused, acked, nothing of them in the
