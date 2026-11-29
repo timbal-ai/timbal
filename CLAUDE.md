@@ -762,6 +762,8 @@ msg.to_openai_chat_completions_input()
 
 `dump()` caches each Message's serialized form (validated against `len(content)`). Reassigning a field (`msg.content = [...]`) drops the cache; editing a content block in place (`block.text = ...`) does not — call `invalidate_message_dump_caches(msg)` before the next dump, or serializing providers store the pre-edit text. Serializing providers store a span's `_memory_dump`, not `span.memory`: rewrite memory in place → re-dump it before saving.
 
+For Chat Completions providers that require text-only tool results, `move_tool_result_media` (`core/llm/chat_completions.py`) groups attachments by tool call in one user message after the turn's tool results. Each group's label names the tool and, when the assistant turn made several calls, which one it answers by its place in that turn's `tool_calls` ("the view tool (call 2 of 3)"; results are added as they finish, so their own order can differ), never the call id: GPT-4o mini, asked for a code in a tool's image, answered with the first characters of the id in the label. A result whose call is not in the history is "tool result 2 of 3" (its place among the results) or "the tool". A tool message left without text says where its attachments went, naming their label when the run has several results. When visible text follows an attachment, matching numbered references, continued across the turn's results, preserve the position of each attachment in the tool result. BytePlus accepts media directly in tool messages (`supports_chat_tool_media`). Responses and Anthropic also keep images inside the tool result.
+
 ### File
 
 ```python
