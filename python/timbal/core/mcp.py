@@ -596,10 +596,15 @@ class _Connecting:
     ``stage``: ``"starting"`` while the transport starts (a stdio server's process), with nothing to shut down yet;
     ``"up"`` once the transport is up (for stdio, from the moment its process exists: from there on the SDK's
     shutdown may run), its handshake running or about to; ``"ended"`` once the handshake has ended (answered, refused
-    or cut): from then on the owner serves the session, or closes the transport, which a cancel could cut."""
+    or cut): from then on the owner serves the session, or closes the transport, which a cancel could cut.
+
+    ``get_session_id``: an HTTP transport's session-id getter, once its handshake is answered. It is the server's
+    only with the session (``_open_session`` publishes both under one check): a handshake that is not published
+    (a forked child took over the loop it was left on) does not replace the session id of the one that is."""
 
     closed: asyncio.Event
     stage: Literal["starting", "up", "ended"] = "starting"
+    get_session_id: Callable[[], str | None] | None = None
 
 
 def _note_up() -> None:
@@ -784,6 +789,55 @@ def _read_outcome(future: asyncio.Future) -> None:
     otherwise report as never retrieved once the future is collected."""
     if not future.cancelled():
         future.exception()
+
+
+def _hand_to(loop: asyncio.AbstractEventLoop, start: Callable[[], None]) -> None:
+    """Queue ``start`` on ``loop``, another loop than the caller's (``_run_at_home``). ``RuntimeError`` once ``loop``
+    has closed."""
+    loop.call_soon_threadsafe(start)
+
+
+class _Handoff:
+    """Work handed to another event loop (``_run_at_home``), which begins it only if its caller has not withdrawn it
+    meanwhile. Withdrawn before it began, it never runs there, also once that loop runs again, so nothing of it ran
+    and its caller may run it anew elsewhere without sending it twice (review of #346: work queued on a loop that
+    stopped before beginning it failed its caller, then began there once that loop ran again). Its coroutine is made
+    only as it starts: work a loop never starts leaves no coroutine never awaited."""
+
+    __slots__ = ("_lock", "_began", "_withdrawn", "ended", "task")
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._began = self._withdrawn = False
+        self.ended = False  # its task is done, however it ended: also cancelled before its first step
+        self.task: asyncio.Task | None = None
+
+    def start(self, loop: asyncio.AbstractEventLoop, work: Callable[[], Awaitable[None]]) -> None:
+        """On ``loop``: start the work, unless its caller withdrew it already (``begin`` checks again)."""
+        if not self._withdrawn:
+            task = loop.create_task(work())
+            self.task = task
+            task.add_done_callback(self._end)
+
+    def _end(self, _task: asyncio.Task) -> None:
+        # Seen by the caller's poll, also for a task cancelled before its first step (a loop shutting down cancels
+        # every task, then runs on): that work never sets its outcome (review of #346: its caller waited for good).
+        self.ended = True
+
+    def begin(self) -> bool:
+        """The work's first step, on its loop: False when its caller withdrew it, and then it does nothing."""
+        with self._lock:
+            self._began = not self._withdrawn
+            if self._began:
+                self.task = asyncio.current_task()  # (an eager task factory begins it before create_task returns)
+            return self._began
+
+    def withdraw(self) -> bool:
+        """From its caller's thread: True when the work has not begun, and from now on never will."""
+        with self._lock:
+            if not self._began:
+                self._withdrawn = True
+            return self._withdrawn
 
 
 def _gone(owner: asyncio.AbstractEventLoop | None, loop: asyncio.AbstractEventLoop) -> bool:
@@ -1652,9 +1706,13 @@ class MCPServer(ToolSet):
                 _fail_unanswered(get_session_id)  # before any request goes out
                 async with self._client_session(read, write) as session:
                     await self._handshake(session)  # not cut: its answer carries the session id
-                    self._get_session_id = get_session_id
+                    connecting = _CONNECTING.get()
+                    if connecting is not None:
+                        connecting.get_session_id = get_session_id  # the server's once published, with the session
+                    else:
+                        self._get_session_id = get_session_id
                     logger.info("Connected to MCP server via http", url=self.url)
-                    if self._stateless_http() and (self.elicitation or self.sampling_model):
+                    if get_session_id() is None and (self.elicitation or self.sampling_model):
                         logger.warning(
                             "MCP server is stateless (no Mcp-Session-Id): it cannot receive answers to "
                             "server-initiated requests (elicitation, sampling) on this protocol version. "
@@ -1984,10 +2042,11 @@ class MCPServer(ToolSet):
                 self._session = session
                 self._session_task = task
                 self._session_closed = closed
+                self._get_session_id = connecting.get_session_id  # (with the session: review of #346)
         if not published:
             # Taken over while it shook hands: a forked child took over the loop this handshake was left on, and has
             # (or will have) a session of its own. This one is not the server's: not published over the child's
-            # (review of #346), and not closed either, since its transport is the parent's.
+            # (review of #346), its session id neither, and not closed either, since its transport is the parent's.
             raise ConnectionError(
                 f"MCP server '{self._label}' failed to connect: its handshake was taken over (a forked process took over "
                 "the loop it was left on)"
@@ -2035,19 +2094,44 @@ class MCPServer(ToolSet):
     def _session_alive(self) -> bool:
         return self._live_session() is not None
 
-    async def _connect(self) -> ClientSession:
+    def _not_sent_from_a_fork(self, began: int, what: str) -> None:
+        """Refuse a request that began in another process: this one is a fork of it, running the tasks the parent left
+        on the loop it kept (an ``asyncio.Runner`` forked between two ``run()`` calls). The parent sends that request
+        itself: sent from here too, a tool would run twice (review of #346)."""
+        if _current_pid() != began:
+            raise ConnectionError(
+                f"MCP server '{self._label}': {what} was not sent: it began in the process this one was forked from, "
+                "which sends it itself"
+            )
+
+    async def _sent_from_here(
+        self, send: Callable[[ClientSession], Awaitable[T]], session: ClientSession, began: int, what: str
+    ) -> T:
+        """``send(session)``, as its request task's first step checked against the process the request began in
+        (``_not_sent_from_a_fork``): a fork can come between that task being made and its first step, when a
+        ``Runner.run()`` returns right after the call was started (review of #346: the child sent it, and the parent
+        too). A request the transport's own tasks already took before the fork is the parent's transport's, as its
+        teardown is (CLAUDE.md, MCPServer)."""
+        self._not_sent_from_a_fork(began, what)
+        return await send(session)
+
+    async def _connect(self, began: int | None = None, what: str = "the request") -> ClientSession:
         """Establish connection and store session for reuse.
 
         Synchronized so parallel tool calls (agent multiplexing) don't each
         open a duplicate stdio subprocess / HTTP session and orphan the first.
         A session whose owner task has already finished (transport died, done
-        callback not yet run) counts as absent and is reopened.
+        callback not yet run) counts as absent and is reopened. ``began``: the
+        process the request that connects began in; one that began in another
+        opens no session here (``_not_sent_from_a_fork``).
         """
         session = self._live_session()
         if session is not None:
             return session
 
         async with self._get_lock():
+            if began is not None:
+                self._not_sent_from_a_fork(began, what)  # (a parent's request that waited for the lock in a fork)
             session = self._live_session()
             if session is not None:
                 return session
@@ -2086,11 +2170,14 @@ class MCPServer(ToolSet):
           (``tools/list``); ``tools/call`` never does, the tool may have run.
         - The auth's ``prepare()`` runs here, on the caller's loop, once; the rest runs on the server's home loop
           (``_send``), which may be another loop than this one (#340).
+        - Sent only from the process it began in (``began``): a forked child that runs the parent's tasks left on
+          the loop it keeps does not send their requests, which the parent sends itself (review of #346).
         """
+        began = _current_pid()
         if timeout is _USE_SERVER_TIMEOUT:
             timeout = self.timeout
         await self._prepare()
-        return await self._send(send, what=what, idempotent=idempotent, call=call, timeout=timeout)
+        return await self._send(send, what=what, idempotent=idempotent, call=call, timeout=timeout, began=began)
 
     async def _send(
         self,
@@ -2100,15 +2187,19 @@ class MCPServer(ToolSet):
         idempotent: bool,
         call: "_InflightCall | None",
         timeout: float | None,
+        began: int | None = None,
     ) -> T:
         """``_request`` once prepared, on the server's home loop (``_enter_home``): here when this loop is the home or
         becomes it, handed to the home loop otherwise (``_run_at_home``). While it runs here this loop stays the home,
-        so no other loop opens, resets or uses the session meanwhile (review of #346)."""
+        so no other loop opens, resets or uses the session meanwhile (review of #346). Sent only from the process it
+        began in (``began``, ``_not_sent_from_a_fork``; by default this one)."""
+        if began is None:
+            began = _current_pid()
         home = self._enter_home()
         if home is not None:
             return await self._run_at_home(
                 home,
-                lambda: self._send(send, what=what, idempotent=idempotent, call=call, timeout=timeout),
+                lambda: self._send(send, what=what, idempotent=idempotent, call=call, timeout=timeout, began=began),
                 what=what,
                 call=call,
             )
@@ -2120,13 +2211,14 @@ class MCPServer(ToolSet):
             # the reset still has its turn then (review on #343).
             asked_again = reset = False
             while True:
-                session = await self._connect()
+                session = await self._connect(began, what)
+                self._not_sent_from_a_fork(began, what)  # (before the call is noted on the session; again as it goes)
                 owner = self._session_task
                 # The caller's abort future, raced where it was made: one of another loop is _run_at_home's to race.
                 abort = call.abort if call is not None and call.abort.get_loop() is here else None
                 if call is not None:
                     call.session = session  # before the request can reach the server
-                request: asyncio.Future = asyncio.ensure_future(send(session))
+                request: asyncio.Future = asyncio.ensure_future(self._sent_from_here(send, session, began, what))
                 try:
                     waiting: set[asyncio.Future] = {request}
                     if owner is not None:
@@ -2188,10 +2280,12 @@ class MCPServer(ToolSet):
         to the first); cutting the caller cancels the work there. Its outcome is published by the coroutine itself as
         it ends, so a result reached there is not lost to a loop that stops right after (review of #346). Work
         cancelled there (its loop shutting down), or whose loop stops or closes with it, is a lost connection, not
-        asked again from here; work its loop never started, because that loop closed first, runs here instead, the
-        home taken over. A loop that no longer holds the home when the hand-off begins (it closed, or let go of it,
-        since the call chose it) has the work run here, finding the home anew; one that holds it and is not running
-        (an ``asyncio.Runner`` between two ``run()`` calls) cannot do it until it runs again: refused at once."""
+        asked again from here. Work that has not begun there when its loop stops or closes, or when this caller stops
+        waiting, is withdrawn (``_Handoff``): it never begins there, also once that loop runs again, and is run anew
+        (a cut caller's is not), finding the home where it is now. A loop that no longer holds the home when the
+        hand-off begins (it closed, or let go of it, since the call chose it) has the work run here, finding the home
+        anew; one that holds it and is not running (an ``asyncio.Runner`` between two ``run()`` calls) cannot do it
+        until it runs again: refused at once."""
         if not self._holds_home(loop):
             # Closed, or let go of the home, since this call chose it (another thread acted meanwhile, or a token fetch
             # took its time): run() finds the home anew here, and takes a closed one over, instead of being refused, or
@@ -2207,10 +2301,11 @@ class MCPServer(ToolSet):
                 "opens its own session."
             )
         outcome: concurrent.futures.Future = concurrent.futures.Future()
-        started: list[bool] = []
+        handoff = _Handoff()
 
         async def at_home() -> None:
-            started.append(True)
+            if not handoff.begin():
+                return  # withdrawn by its caller before it began: nothing of it runs here
             try:
                 result = await run()
             except asyncio.CancelledError:
@@ -2221,11 +2316,9 @@ class MCPServer(ToolSet):
             else:
                 outcome.set_result(result)
 
-        coroutine = at_home()
         try:
-            there = asyncio.run_coroutine_threadsafe(coroutine, loop)
+            _hand_to(loop, partial(handoff.start, loop, at_home))
         except RuntimeError:  # its loop closed since the check: nothing of the work ran there (review of #346)
-            coroutine.close()
             return await run()
         handed = asyncio.wrap_future(outcome)
         # The outcome is read from ``outcome`` itself, also when its loop closed before it reached ``handed``: an
@@ -2238,27 +2331,54 @@ class MCPServer(ToolSet):
         if abort is not None:
             waiting.add(abort)
         done: set[asyncio.Future] = set()
+        pid = _current_pid()
         try:
             # A request's own timeout runs there. This only notices that its loop stopped (a Runner whose run()
-            # returned: nothing runs the work until it runs again) or closed with the work in it.
+            # returned: nothing runs the work until it runs again) or closed with the work in it, that the work's task
+            # ended there without an outcome (cancelled before its first step), or that this is a forked child: there
+            # no thread runs a loop another thread ran, though its copy says it is running (review of #346).
             while True:
                 done, _ = await asyncio.wait(waiting, timeout=_HANDOFF_POLL_S, return_when=asyncio.FIRST_COMPLETED)
-                if done or outcome.done() or there.done() or not loop.is_running():
+                forked = _current_pid() != pid  # (first: what follows takes locks the parent's threads may hold)
+                if forked or done or outcome.done() or handoff.ended or not loop.is_running():
                     break
         finally:
-            ended_there = there.done()  # (read before the cancel below marks it done)
-            if not outcome.done() and not loop.is_closed():
-                there.cancel()  # cancels the work on its loop (a closed one has nothing left to cancel)
+            forked = _current_pid() != pid
+            if forked:
+                # A forked child: the lock of the hand-off or of ``outcome`` may have been held by the thread that ran
+                # that loop, which the child has not, so neither is touched (review of #346). Nothing is withdrawn
+                # either: no thread runs that loop here.
+                done = {future for future in done if future is handed}
+            ended_there = handoff.ended  # (read before the cancel below)
+            # Work that has not begun there is withdrawn, also when this caller is cut: it never begins there, also
+            # once that loop runs again (one that stopped before beginning it); begun, it is cancelled there.
+            withdrawn = not forked and not outcome.done() and handoff.withdraw()
+            if withdrawn:
+                outcome.cancel()
+                if loop.is_closed() and handoff.task is not None:
+                    handoff.task.get_coro().close()  # its task never ran, and never will: no coroutine left unawaited
+            elif not forked and not outcome.done() and not loop.is_closed() and handoff.task is not None:
+                with contextlib.suppress(RuntimeError):  # it closed meanwhile: nothing left to cancel
+                    loop.call_soon_threadsafe(handoff.task.cancel)
+        if forked:
+            if handed in done and not handed.cancelled():
+                return handed.result()  # (its outcome had reached this loop before the fork)
+            raise ConnectionError(
+                f"MCP server '{self._label}': connection lost during {what} (this process was forked from the one "
+                "that sent it)"
+            )
         if outcome.done() and not outcome.cancelled():
             return outcome.result()  # (an answer that came back stands, also next to an abort, as in _send)
         if abort is not None and abort in done:
             raise abort.exception()  # type: ignore[misc]
-        if loop.is_closed() and not started:  # (closed first: a loop that ran it last would have said so by now)
-            coroutine.close()  # never started there: nothing of it ran, so it runs here, the home taken over
+        if withdrawn and not ended_there:
+            # It never began there (its loop stopped or closed first), and never will: nothing of it ran, so it runs
+            # anew, finding the home where it is now: here, a closed home taken over; a loop that still holds it and
+            # is not running refuses it, as when the call was made while that loop was paused (review of #346).
             return await run()
-        # Cancelled there (its loop shutting down), or its loop stopped or closed with it: the connection was lost, as
-        # a dead transport is reported, not a cut of this caller, and never asked again from here: the session it
-        # would go to is the one going away (review of the fix for #340).
+        # Cancelled there (its loop shutting down; also before it began), or its loop stopped or closed with it: the
+        # connection was lost, as a dead transport is reported, not a cut of this caller, and never asked again from
+        # here: the session it would go to is the one going away (review of the fix for #340).
         stopped = "" if outcome.done() or ended_there else " (the session's event loop stopped with the request in it)"
         raise ConnectionError(f"MCP server '{self._label}': connection lost during {what}{stopped}")
 
@@ -2701,16 +2821,23 @@ class MCPServer(ToolSet):
             return self._reuse_tools_cache(run_id)
         return await self._refresh_tools(run_id)
 
-    async def _refresh_tools(self, run_id: str | None, *, prepared: bool = False) -> list[Runnable]:
+    async def _refresh_tools(
+        self, run_id: str | None, *, prepared: bool = False, began: int | None = None
+    ) -> list[Runnable]:
         """``resolve()``'s refresh, under the tool-cache lock, on the server's home loop: handed there when it is
         another loop, the auth's ``prepare()`` run here first (review of #346: the lock taken on this loop while the
         request ran on the home one woke its waiters on the wrong thread). At home the lock is held from before
-        ``prepare()`` to the cached list, so close() from another loop is refused meanwhile (#332)."""
+        ``prepare()`` to the cached list, so close() from another loop is refused meanwhile (#332). Sent only from the
+        process it began in (``began``, as in ``_request``)."""
+        if began is None:
+            began = _current_pid()
         home = self._enter_home()
         if home is not None:
             if not prepared:
                 await self._prepare()  # (a home that closed or let go meanwhile is found anew by _run_at_home)
-            return await self._run_at_home(home, lambda: self._refresh_tools(run_id, prepared=True), what="tools/list")
+            return await self._run_at_home(
+                home, lambda: self._refresh_tools(run_id, prepared=True, began=began), what="tools/list"
+            )
         here, pid = asyncio.get_running_loop(), self._home_pid
         try:
             async with self._get_tools_lock():
@@ -2724,6 +2851,7 @@ class MCPServer(ToolSet):
                     idempotent=True,
                     call=None,
                     timeout=self.timeout,
+                    began=began,
                 )
                 mcp_tools = sorted(result.tools, key=lambda t: t.name)
                 tools: list[Runnable] = [self._make_tool(mcp_tool) for mcp_tool in mcp_tools]
