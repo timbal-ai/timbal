@@ -344,6 +344,24 @@ async def _oversized(store: ChatSessionStore, session_id: str, item: dict[str, A
     return found[0]
 
 
+async def _refuse_too_large(request: Request, session_id: str, item: dict[str, Any], key: str) -> None:
+    """The ``413`` for a keyed wake too large to queue, before the session is looked up (which, where nobody holds
+    it, restores it here). Whose session it is decides first, from its stored snapshot (a read, no lease): another
+    agent's session, a closed one or none is the ``404`` every route gives it, without its inbox being looked at for
+    the key (which would tell whether that session holds it). A key that names an item already accepted is that item,
+    which :func:`_queue` answers."""
+    try:
+        if _queued_size(item) <= MAX_INBOX_ITEM_BYTES:
+            return
+    except (TypeError, ValueError, UnicodeEncodeError):
+        return  # (refused by _queue, with its reason)
+    store = _store(request)
+    snapshot = await _bounded(store.load(session_id), session_id)
+    if snapshot is None or snapshot.closed or snapshot.agent != _agent(request).name:
+        raise HTTPException(status_code=404, detail=f"No chat session {session_id!r}.")
+    await _oversized(store, session_id, item, key)
+
+
 def _queued_size(item: dict[str, Any]) -> int:
     """How many bytes ``item`` takes as the store writes it (its own JSON encoding, UTF-8)."""
     return len(_encode_json(item).encode("utf-8"))
@@ -1200,7 +1218,7 @@ async def wake_session(request: Request, session_id: str) -> JSONResponse:
         body = await _body(request)
         text, policy, trigger = _wake_fields(body)
         item = _checked_wake_item(body, text, policy, trigger)
-        await _oversized(_store(request), session_id, item, key)  # (an accepted key's item is answered by _queue)
+        await _refuse_too_large(request, session_id, item, key)
         session, held = await _session_or_held(request, session_id)
         return await _queue(request, session_id, held, "wake", item, key=key)
     session, held = await _session_or_held(request, session_id)

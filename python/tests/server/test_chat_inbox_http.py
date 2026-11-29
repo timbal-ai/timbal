@@ -1436,6 +1436,20 @@ class TestAWakeTooLargeToQueue:
         assert not client.portal.call(lambda: store.lease_held(session_id))
         assert inbox_rows(client, session_id) == 0
 
+    def test_an_oversized_keyed_wake_for_another_agents_session_says_nothing_of_its_inbox(self, client):
+        """Another agent's session: an oversized keyed wake is its ``404``, whether or not the key names an item in that
+        session's inbox. Looked up first, a key it held turned the answer into another status (review on #341)."""
+        from timbal.state.chat_store import SessionSnapshot
+
+        store = client.app.state.chat_store
+        snapshot = SessionSnapshot(session_id="not-mine", agent="another_agent")
+        client.portal.call(lambda: store.save(snapshot, expect_version=None, owner=ELSEWHERE))
+        client.portal.call(lambda: store.post_inbox("not-mine", "wake", wake_item(), idempotency_key="theirs"))
+        big = {"text": "x" * (300 * 1024)}
+        for key in ("theirs", "new"):
+            response = post(client, "not-mine", "wake", big, **{"Idempotency-Key": key})
+            assert response.status_code == 404, (key, response.text)
+
     def test_a_keyed_wake_is_measured_as_it_would_be_queued(self, client):
         """What decides between queuing a keyed wake and a ``413`` is the item the inbox would get (``silent_ok``
         made a bool, an empty trigger as none), not the body as it came: a few bytes off, a wake at the cap was

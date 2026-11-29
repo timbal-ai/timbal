@@ -2941,12 +2941,15 @@ class ChatSession:
                     return
                 if self._lost:  # (while it waited)
                     return
-            self._dirty = False
             covers = self._changes
             created = self._version is None
             # The inbox items whose effect this snapshot holds, read in the same step: acked by the same write.
             acks = list(self._inbox_unacked) if self._inbox_unacked else None
             snapshot = self._snapshot()
+            # Clean only once there is a snapshot to write (nothing awaits in between): one that failed as it was
+            # built left the session marked stored, and the inbox's drain then acked, with a store that acks apart,
+            # a wake that was in memory only.
+            self._dirty = False
             self._saving = covers
             self._sent_once = True
             sent = time.monotonic()
@@ -3119,7 +3122,7 @@ class ChatSession:
                 error = str(e) or type(e).__name__
                 if error != said:  # once per cause, not once a round
                     said = error
-                    logger.error("chat_session_inbox_drain_failed", session_id=self.id, error=error)
+                    logger.error("chat_session_inbox_drain_failed", session_id=self.id, error=error, exc_info=e)
                 await asyncio.sleep(_INBOX_RETRY_S)
                 continue
             said = None

@@ -579,6 +579,31 @@ class TestTheDrainKeepsGoing:
         finally:
             await session.close(keep=True)
 
+    async def test_a_snapshot_that_fails_once_acks_nothing_before_the_wake_is_stored(self, db, monkeypatch):
+        """The drain goes on after a save that raised, and the item leaves the inbox only once a save holds its wake.
+        A snapshot that failed as it was built used to leave the session marked stored: the drain's next round then
+        acked, with a store that acks apart, a wake that was in memory only (review on #341)."""
+        provider, store = db
+        session, gate = await busy_session(provider, store)  # the wake waits for this turn: it stays pending
+        real, raised = ChatSession._snapshot, []
+
+        def once(self):
+            if self is session and self._wakes and not raised:
+                raised.append(True)
+                raise RuntimeError("the snapshot broke once")
+            return real(self)
+
+        monkeypatch.setattr(ChatSession, "_snapshot", once)
+        try:
+            await store.post_inbox(session.id, "wake", wake_body("held"))
+            await until(lambda: raised)
+            await nothing_waiting(store, session.id)
+            stored = await store.load(session.id)
+            assert [wake.get("text") for wake in stored.wakes] == ["held"], stored.wakes
+        finally:
+            gate.release.set()
+            await session.close(keep=True)
+
 
 class TestStoresThatDoNotTakeTheAck:
     async def test_a_save_that_takes_only_kwargs_is_acked_apart(self, tmp_path):
