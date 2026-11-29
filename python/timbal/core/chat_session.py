@@ -671,9 +671,10 @@ def _unconfirmed_after_resume(in_flight: dict[str, Any], calls: list[dict[str, A
     """What an untraced resume may have run: the calls it approved, then its recorded calls (``listed``, one entry
     each). An approved call is the record of its dispatch only where that record is one it could have authorized: a
     call of the root agent's own run before the turn's first model call (a resume runs what waited first), by the
-    approval's tool call id, or by how the two read where it has none (a slash command's). One that is not (a
-    sub-agent's gate: the root's record is the call that runs the sub-agent) is listed on its own. Approvals stored
-    without these (``approved_calls``: main wrote the snapshot) are matched by text, as main did."""
+    approval's tool call id, or by its tool where it has none (a slash command's: a command turn records that one
+    call; how the two read differs where the approval holds a default the command's arguments leave out). One that
+    is not (a sub-agent's gate: the root's record is the call that runs the sub-agent) is listed on its own.
+    Approvals stored without these (``approved_calls``: main wrote the snapshot) are matched by text, as main did."""
     approved = in_flight.get("approved") or []
     entries = in_flight.get("approved_calls")
     if not isinstance(entries, list) or len(entries) != len(approved):
@@ -690,7 +691,7 @@ def _unconfirmed_after_resume(in_flight: dict[str, Any], calls: list[dict[str, A
         if root:
             for index, call in enumerate(waited):
                 if index not in taken and (
-                    call.get("id") == call_id if call_id is not None else _recorded_call(call) == text
+                    call.get("id") == call_id if call_id is not None else call.get("name") == entry.get("tool")
                 ):
                     found = index
                     break
@@ -2611,8 +2612,10 @@ class ChatSession:
                 approved = self._approved_calls(resume)
                 # Texts, as main stores them (a rollback reads them so), and what a recovery matches an approved call
                 # to its dispatch by (_unconfirmed_after_resume).
-                in_flight["approved"] = [text for _, _, text in approved]
-                in_flight["approved_calls"] = [{"id": call_id, "root": root} for call_id, root, _ in approved]
+                in_flight["approved"] = [text for *_, text in approved]
+                in_flight["approved_calls"] = [
+                    {"id": call_id, "root": root, "tool": tool} for call_id, root, tool, _ in approved
+                ]
             # Stored from now, not from the turn's first event: what it took (messages, a wake, answers) is no
             # longer pending, and a restart before that event would lose it. A turn that never started is put
             # back by recovery (nothing of it stored), or here, below, if this process sees it end first.
@@ -3189,9 +3192,9 @@ class ChatSession:
                 # (Stored as closed, a row that could not be deleted is never restored.)
                 self.close_error = e
 
-    def _approved_calls(self, values: dict[str, Any]) -> list[tuple[Any, bool, str]]:
-        """The gated calls a resume lets run, as the recovery notice names them: each with its tool call id and whether
-        it is the root agent's own call (a sub-agent's gate carries the root's call id, not its own)."""
+    def _approved_calls(self, values: dict[str, Any]) -> list[tuple[Any, bool, str, str]]:
+        """The gated calls a resume lets run, as the recovery notice names them: each with its tool call id, whether
+        it is the root agent's own call (a sub-agent's gate carries the root's call id, not its own), and its tool."""
         if self._last_context is None:
             return []
         # As the turn's records hold a call's arguments (through the trace redactor, _note_dispatch): the notice lists
@@ -3203,7 +3206,9 @@ class ChatSession:
                 parent, _, name = approval.get("path", "?").rpartition(".")
                 shown = _brief(_redacted(approval.get("input"), redact), 200)
                 root = parent == self._agent._path
-                calls.append((approval.get("tool_call_id") if root else None, root, f"{name}({_brief(shown, 80)})"))
+                calls.append(
+                    (approval.get("tool_call_id") if root else None, root, name, f"{name}({_brief(shown, 80)})")
+                )
         return calls
 
     def _abandon_question(self, reason: str) -> None:

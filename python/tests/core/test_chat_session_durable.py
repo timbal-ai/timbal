@@ -2873,6 +2873,37 @@ class TestWhatTheNoticeSaysOfACall:
         assert notice.count("tag({'label': '[masked]'})") == 2, notice
         assert "helper(" in notice and "green" not in notice and "blue" not in notice
 
+    async def test_an_approved_slash_command_with_a_default_is_listed_once(self, db):
+        """A gated slash command whose tool has a default (``force=False``) is approved, and nothing of the resumed run
+        is stored. Its approval holds the default, the command's record the arguments it was given: matched by how the
+        two read, one deploy was listed twice. A command turn records that one call: matched by its tool."""
+        provider, store = db
+        hold = Gate()
+
+        async def deploy(target: str, force: bool = False) -> str:  # noqa: ARG001
+            await hold.work()
+            return "deployed"
+
+        def agent():
+            tools = [Tool(name="deploy", handler=deploy, command="deploy", requires_approval=True)]
+            model = TestModel(handler=lambda _messages: "recovered")
+            return Agent(name="agent", model=model, tools=tools, tracing_provider=provider)
+
+        session = ChatSession(agent(), session_store=store)
+        session.send("/deploy prod")
+        await records(session, "turn_finished", 1)
+        approval = next(event for event in session.log.peek()[0] if isinstance(event, ApprovalEvent))
+        provider.crashed = True
+        session.resume({approval.approval_id: True})
+        await asyncio.wait_for(hold.entered.wait(), 30)
+        await crash(session)
+        provider.crashed = False
+        restored = await ChatSession.from_store(agent(), store, session.id)
+        notice = restored._wakes[-1].text if restored._wakes else ""
+        hold.release.set()
+        await restored.close()
+        assert notice.count("deploy(") == 1, notice
+
 
 def test_a_span_whose_input_holds_a_default_takes_no_other_calls_status():
     """``charge`` has ``default_params={"currency": "EUR"}``: its span's input holds the default. Two calls under
@@ -6073,8 +6104,8 @@ class TestAnswersAreStoredAsTheGateReadsThem:
         provider, store = db
         session, approval = await parked_on_a_price(provider, store, [])
         calls = session._approved_calls({approval.approval_id: answer})
-        assert [text.split("(")[0] for _, _, text in calls] == (["charge"] if approves else [])
-        assert all(call_id == approval.tool_call_id and root for call_id, root, _ in calls)
+        assert [text.split("(")[0] for *_, text in calls] == (["charge"] if approves else [])
+        assert all(call_id == approval.tool_call_id and root and tool == "charge" for call_id, root, tool, _ in calls)
         await session.close()
 
 
