@@ -7,15 +7,21 @@ Runs a real FastMCP streamable-http server in a subprocess so the transport code
 
 import asyncio
 import contextlib
+import gc
+import gzip
+import json
 import socket
 import subprocess
 import sys
+import threading
 import time
+import weakref
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import httpx
 import pytest
 import structlog
-from timbal.core.mcp import MCPServer
+from timbal.core.mcp import MCPServer, _note_posts
 from timbal.core.test_model import TestModel
 
 try:
@@ -302,3 +308,533 @@ class TestStatelessHttp:
             assert "sampling" in result.error["message"] and "stateless" in result.error["message"]
         finally:
             await client.close()
+
+
+class _CutStreamHandler(BaseHTTPRequestHandler):
+    """An MCP server whose answer to a request is an event stream (#292). ``server.mode`` decides what the stream holds:
+
+    - ``eof`` / ``reset``: a comment, then the body ends cleanly / is cut short, with no answer (a gateway cutting the
+      stream of a server that died);
+    - ``event id``: an event that carries an id (and ``retry: 10``), then the end: the SDK resumes from it, and this
+      server refuses the resumption (405);
+    - ``resumed``: the same, and the resumption (GET with ``Last-Event-ID``) sends the answer;
+    - ``resume cut``: the same, and the resumption answers ``200`` and cuts its body;
+    - ``cut in an event``: the stream ends inside an event, after its ``id`` line: no event was dispatched;
+    - ``answer``, ``gzip answer``, ``bare cr answer``: the answer, as the last bytes of the stream (gzip-encoded, or
+      with bare CR line endings, which the SDK's parser dispatches only at the end of the stream);
+    - ``string id answer``: the answer, its id echoed as a string (``"1"`` for ``1``), which the SDK matches;
+    - ``json reset`` / ``json garbage``: a JSON answer cut short (fewer bytes than its ``Content-Length``) / not JSON;
+    - ``html``: a ``200`` whose body is ``text/html``, no answer the SDK can read;
+    - ``restarted``: sessions have ids (``s1``, ``s2``, …); the first ``tools/list`` is dropped before any response is
+      sent, as a server replaced mid-request does, and the old session is then unknown (404);
+    - ``restarted, 404 cut``: the same, but the first ``tools/list`` gets that 404 at once, with its body cut short;
+    - ``restarted, 200 cut``: the same, but the first ``tools/list`` gets ``200`` event-stream headers, and the server
+      goes away before its body ends.
+
+    ``POST /token`` answers ``200`` with a JSON body cut short: an identity provider an auth flow asks for a token.
+    ``/redirect`` answers every request with ``307`` to ``/mcp`` (the trailing-slash redirect of a web framework).
+
+    A ``tools/call`` of the tool ``healthy`` is answered, as an event stream, only once a cut call's response has
+    ended (``server.cut_done``). ``server.cut`` names the methods answered by ``mode`` (others get a JSON answer);
+    ``server.calls`` counts them, ``server.names`` the tools called, ``server.inits`` the sessions initialized."""
+
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, *_):
+        pass
+
+    def handle(self):
+        super().handle()
+        # Slow to close a connection it is done with, as a busy CI runner is, so a response that ends its connection
+        # without saying so (``Connection: close``) fails every time instead of now and then: the client keeps that
+        # connection for its next request (the SDK's ``tools/list`` after a ``tools/call``'s answer, a test's second
+        # call), which this close then fails ("Server disconnected without sending a response"), ending the session.
+        time.sleep(0.1)
+
+    def _empty(self, status):
+        self.send_response(status)
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
+    def _json(self, payload):
+        out = json.dumps(payload).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(out)))
+        if getattr(self, "session_header", None):
+            self.send_header("Mcp-Session-Id", self.session_header)
+        self.end_headers()
+        self.wfile.write(out)
+
+    def _chunk(self, data: bytes):
+        self.wfile.write(b"%x\r\n%s\r\n" % (len(data), data))
+        self.wfile.flush()
+
+    def _stream(self, gzip_body=False):
+        """Event-stream headers for a response that ends the connection (``Connection: close``, which also sets
+        ``close_connection``): every stream here is the last response on its connection."""
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        if gzip_body:
+            self.send_header("Content-Encoding", "gzip")
+        self.send_header("Transfer-Encoding", "chunked")
+        self.send_header("Connection", "close")
+        self.end_headers()
+
+    @staticmethod
+    def _answer(request_id, eol=b"\n"):
+        result = {"content": [{"type": "text", "text": "answered"}], "isError": False}
+        data = json.dumps({"jsonrpc": "2.0", "id": request_id, "result": result}).encode()
+        return b"event: message" + eol + b"data: " + data + eol + eol
+
+    def _redirected(self):
+        if not self.path.startswith("/redirect"):
+            return False
+        self.rfile.read(int(self.headers.get("Content-Length") or 0))
+        self.send_response(307)
+        self.send_header("Location", "/mcp")
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+        return True
+
+    def do_GET(self):
+        if self._redirected():
+            return
+        if self.server.mode == "resumed" and self.headers.get("Last-Event-ID") == "1":
+            self.server.calls.append("resume")
+            self._stream()
+            self._chunk(self._answer(self.server.request_id))
+            self._chunk(b"")
+            self.close_connection = True
+            return
+        if self.server.mode == "resume cut" and self.headers.get("Last-Event-ID") == "1":
+            self._stream()  # the resumption's 200, its body cut short
+            self._chunk(b": working\n\n")
+            return
+        self._empty(405)  # no standalone stream, and no resumption
+
+    def do_DELETE(self):
+        if self._redirected():
+            return
+        self._empty(204)
+
+    def do_POST(self):
+        if self._redirected():
+            return
+        if self.path == "/token":  # an identity provider whose answer is cut short
+            self.rfile.read(int(self.headers.get("Content-Length") or 0))
+            self.server.calls.append("token")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", "64")
+            self.send_header("Connection", "close")
+            self.end_headers()
+            self.wfile.write(b'{"access_token": "')
+            self.wfile.flush()
+            self.close_connection = True
+            return
+        body = json.loads(self.rfile.read(int(self.headers.get("Content-Length") or 0)) or b"{}")
+        method, server = body.get("method"), self.server
+        if method == "initialize":
+            server.inits += 1
+            self.session_header = f"s{server.inits}" if server.mode.startswith("restarted") else None
+            return self._json(
+                {
+                    "jsonrpc": "2.0",
+                    "id": body["id"],
+                    "result": {
+                        "protocolVersion": body["params"]["protocolVersion"],
+                        "capabilities": {"tools": {}},
+                        "serverInfo": {"name": "cut", "version": "0"},
+                    },
+                }
+            )
+        if method not in ("tools/call", "tools/list"):  # notifications, our answers to the server
+            return self._empty(202)
+        server.calls.append(method)
+        if server.mode.startswith("restarted"):
+            session = self.headers.get("Mcp-Session-Id")
+            if session == "s1" and server.mode == "restarted, 200 cut" and not server.cut_done.is_set():
+                server.cut_done.set()
+                self._stream()
+                self._chunk(b": working\n\n")
+                self.close_connection = True
+                return  # replaced after its headers: the body never ends
+            if session == "s1" and server.mode == "restarted, 404 cut":
+                self.send_response(404)  # the old session, unknown: its body cut short
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", "64")
+                self.send_header("Connection", "close")
+                self.end_headers()
+                self.wfile.write(b'{"error": "unknown ')
+                self.wfile.flush()
+                self.close_connection = True
+                return
+            if session == "s1" and not server.cut_done.is_set():
+                server.cut_done.set()
+                self.close_connection = True
+                return  # replaced before it answered: no response at all
+            if session == "s1":
+                return self._empty(404)  # the new server does not know the old session
+            return self._json({"jsonrpc": "2.0", "id": body["id"], "result": {"tools": []}})
+        name = (body.get("params") or {}).get("name")
+        server.names.append(name)
+        if name == "healthy":  # answered once the cut call's response has ended
+            server.cut_done.wait(10)
+            time.sleep(0.3)
+            self._stream()
+            self._chunk(self._answer(body["id"]))
+            self._chunk(b"")
+            self.close_connection = True
+            return
+        if method not in server.cut or (method == "tools/list" and server.calls.count("tools/list") > 1):
+            return self._json({"jsonrpc": "2.0", "id": body["id"], "result": {"tools": []}})
+        server.request_id, mode = body["id"], server.mode
+        if mode == "html":
+            page = b"<html>gateway error</html>"
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html")
+            self.send_header("Content-Length", str(len(page)))
+            self.end_headers()
+            self.wfile.write(page)
+            server.cut_done.set()
+            return
+        if mode in ("json reset", "json garbage"):
+            data = json.dumps({"jsonrpc": "2.0", "id": body["id"], "result": {"content": []}}).encode()
+            data = data[: len(data) // 2] if mode == "json reset" else b"{not json"
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(data) + (40 if mode == "json reset" else 0)))
+            self.send_header("Connection", "close")
+            self.end_headers()
+            self.wfile.write(data)
+            self.wfile.flush()
+            self.close_connection = True
+            server.cut_done.set()
+            return
+        if mode in ("answer", "gzip answer", "bare cr answer", "string id answer"):
+            answer_id = str(body["id"]) if mode == "string id answer" else body["id"]
+            payload = self._answer(answer_id, b"\r" if mode == "bare cr answer" else b"\n")
+            self._stream(gzip_body=mode == "gzip answer")
+            self._chunk(gzip.compress(payload) if mode == "gzip answer" else payload)
+            self._chunk(b"")
+            self.close_connection = True
+            return
+        self._stream()
+        if mode in ("event id", "resumed", "resume cut"):
+            note = {"jsonrpc": "2.0", "method": "notifications/message", "params": {"level": "info", "data": "x"}}
+            self._chunk(b"id: 1\nretry: 10\ndata: %s\n\n" % json.dumps(note).encode())
+        elif mode == "cut in an event":  # the body ends right after: the event never completes
+            self._chunk(b'id: 7\ndata: {"jsonrpc": "2.0", ')
+            self._chunk(b"")
+            self.close_connection = True
+            return
+        self._chunk(b": working\n\n")
+        time.sleep(0.2)
+        if mode != "reset":
+            self._chunk(b"")  # the chunked body's end: a clean end of the stream
+        self.close_connection = True
+        server.cut_done.set()
+
+
+@contextlib.contextmanager
+def _cut_stream_server(mode, cut=("tools/call",)):
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _CutStreamHandler)
+    server.mode, server.cut, server.calls, server.request_id = mode, cut, [], None
+    server.names, server.inits, server.cut_done = [], 0, threading.Event()
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        yield server, f"http://127.0.0.1:{server.server_address[1]}/mcp"
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(10)
+
+
+class _ReadsBodies(httpx.Auth):
+    """An auth whose flow reads every response body before the client sees it (httpx's ``requires_response_body``,
+    as a refresh-token flow does)."""
+
+    requires_response_body = True
+
+    def auth_flow(self, request):
+        yield request
+
+
+async def until(condition, timeout):
+    """Wait for ``condition()``, failing after ``timeout`` seconds."""
+
+    async def poll():
+        while not condition():
+            await asyncio.sleep(0.01)
+
+    await asyncio.wait_for(poll(), timeout)
+
+
+async def _call(client):
+    return await asyncio.wait_for(client._request(lambda s: s.call_tool("anything", {}), what="tools/call"), 10)
+
+
+class TestResponseStreamEnds:
+    """A request whose response stream ends before its answer arrives fails at once as a lost connection, instead
+    of waiting its whole ``timeout`` (600 s by default) for an answer nothing will send (#292). The SDK's own client
+    waits too: it reads the stream, finds no answer, and returns without failing the request. Decided once the SDK
+    is done with the stream (and with resuming it), so a request whose answer did come is never failed."""
+
+    @pytest.mark.parametrize(
+        "mode", ["eof", "reset", "cut in an event", "event id", "resume cut", "json reset", "json garbage", "html"]
+    )
+    @pytest.mark.parametrize("auth", [None, "reads bodies"])
+    async def test_a_tool_call_whose_stream_ends_unanswered_fails_at_once(self, mode, auth):
+        """Also when the stream is cut inside an event after its ``id`` (no event was dispatched, so the SDK has
+        nothing to resume from), when the SDK resumes and the resumption fails (it gives up after two tries), and when
+        a JSON answer is cut short or is not JSON (the SDK passes the session the error instead of an answer). Also when
+        the resumption's own body is cut while an auth flow reads it: the SDK catches that error itself, so the session
+        stays up (Bugbot on 5e22dc69). The
+        session stays up: nothing reconnects (review on #343), also with an auth flow that reads every body before
+        the SDK does, whose read error the SDK did not catch."""
+        with _cut_stream_server(mode) as (server, url):
+            client = MCPServer(name="cut", transport="http", url=url, timeout=60, auth=_ReadsBodies() if auth else None)
+            try:
+                t0 = time.monotonic()
+                with pytest.raises(ConnectionError, match="connection lost during tools/call"):
+                    await _call(client)
+                assert time.monotonic() - t0 < 5
+                assert server.calls == ["tools/call"]  # not sent again: the tool may have run
+                with pytest.raises(ConnectionError):  # the session is still up: the next call is its own
+                    await _call(client)
+                assert server.calls == ["tools/call", "tools/call"]
+                assert server.inits == 1
+            finally:
+                await client.close()
+
+    @pytest.mark.parametrize("redirected", [False, True])
+    @pytest.mark.parametrize("auth", [None, "reads bodies"])
+    async def test_a_cut_stream_fails_its_own_call_alone(self, auth, redirected):
+        """Another call in flight on the session gets its answer, on the same session. With an auth flow that reads
+        every body, the cut one's read error came out of the SDK's request task and tore the session down, failing
+        both calls (review on #343). Also when every request is redirected (307): the redirected request carries the
+        same body, which httpx does not read again, so it is known by that body's stream (review of the fix)."""
+        with _cut_stream_server("reset") as (server, url):
+            if redirected:
+                url = url.rsplit("/", 1)[0] + "/redirect"
+            client = MCPServer(name="cut", transport="http", url=url, timeout=60, auth=_ReadsBodies() if auth else None)
+            try:
+                healthy = asyncio.ensure_future(
+                    asyncio.wait_for(client._request(lambda s: s.call_tool("healthy", {}), what="tools/call"), 20)
+                )
+                await until(lambda: "healthy" in server.names, 10)
+                with pytest.raises(ConnectionError, match="connection lost during tools/call"):
+                    await _call(client)
+                result = await healthy
+                assert result.content[0].text == "answered" and not result.isError
+                assert server.inits == 1
+            finally:
+                await client.close()
+
+    @pytest.mark.parametrize("mode", ["answer", "gzip answer", "bare cr answer", "string id answer", "resumed"])
+    @pytest.mark.parametrize("auth", [None, "reads bodies"])
+    async def test_a_tool_call_whose_answer_comes_gets_it(self, mode, auth):
+        """An answer that comes is never taken for a missing one: as the stream's last bytes, compressed, with bare
+        CR line endings (dispatched only at the stream's end), read first by an auth flow, or on a resumed stream
+        (review of the fix for #292: deciding from the stream's bytes failed each of these)."""
+        with _cut_stream_server(mode) as (server, url):
+            client = MCPServer(name="cut", transport="http", url=url, timeout=60, auth=_ReadsBodies() if auth else None)
+            try:
+                result = await _call(client)
+                assert result.content[0].text == "answered" and not result.isError
+                assert server.calls.count("tools/call") == 1
+                assert ("resume" in server.calls) == (mode == "resumed")
+            finally:
+                await client.close()
+
+    @pytest.mark.parametrize("mode", ["restarted", "restarted, 404 cut", "restarted, 200 cut"])
+    @pytest.mark.parametrize("auth", [None, "reads bodies"])
+    async def test_a_server_replaced_before_it_answers_still_ends_the_session(self, auth, mode):
+        """A server that closes the connection before any response (replaced mid-request), or whose error response
+        (the old session's 404) is cut short while an auth flow reads it, did not answer with a response that then
+        ended: the session ends as before, and ``tools/list``, asked again, reconnects and gets its answer. Kept as a
+        failure of the request alone, the retry went out on the old session, unknown to the new server, and failed
+        (``Session terminated``; reviews of the fix for #343's review). A server replaced after it sent ``200``
+        headers: the request fails alone, its retry finds the old session gone (404), and the session is reset once
+        more for it, as for a first attempt: it reconnects and gets its answer (review on 265cab73)."""
+        with _cut_stream_server(mode, cut=("tools/list",)) as (server, url):
+            client = MCPServer(name="cut", transport="http", url=url, timeout=60, auth=_ReadsBodies() if auth else None)
+            try:
+                assert await asyncio.wait_for(client.resolve(), 10) == []
+                assert server.inits == 2
+            finally:
+                await client.close()
+
+    @pytest.mark.parametrize("token_request", ["form", "json-rpc login", "after the answer"])
+    async def test_a_token_request_cut_short_keeps_its_cause(self, token_request):
+        """An auth flow that asks an identity provider for a token before the request, which answers ``200`` and cuts
+        its body: that response is not the MCP request's, so its read error is not taken for an answer that ended. The
+        connection fails with the error itself, as on ``main`` (review on 265cab73: it read "the response ended
+        without an answer" though the MCP server received nothing). Also when the token request is a JSON-RPC request
+        whose id is the pending ``initialize``'s (0): known by its body, it was taken for the MCP request (review on
+        dca23cb1). And when the flow asks for its token after the MCP request's own ``200``: the headers that response
+        got were still counted for the token request's cut body (review of the fix)."""
+
+        class TokenFirst(httpx.Auth):
+            requires_response_body = True
+
+            def __init__(self, token_url):
+                self.token_url = token_url
+
+            def auth_flow(self, request):
+                if token_request == "after the answer":
+                    yield request
+                    yield httpx.Request("POST", self.token_url, data={"grant_type": "client_credentials"})
+                    return
+                if token_request == "form":
+                    yield httpx.Request("POST", self.token_url, data={"grant_type": "client_credentials"})
+                else:
+                    yield httpx.Request("POST", self.token_url, json={"jsonrpc": "2.0", "method": "login", "id": 0})
+                yield request
+
+        with _cut_stream_server("eof") as (server, url):
+            token_url = url.rsplit("/", 1)[0] + "/token"
+            client = MCPServer(name="cut", transport="http", url=url, timeout=60, auth=TokenFirst(token_url))
+            try:
+                with pytest.raises(ConnectionError) as failed:
+                    await asyncio.wait_for(client.resolve(), 10)
+                assert "RemoteProtocolError" in str(failed.value), failed.value
+                assert "ended without an answer" not in str(failed.value)
+                assert server.inits == (token_request == "after the answer") and server.calls[0] == "token"
+            finally:
+                await client.close()
+
+    async def test_auth_using_a_separate_client_preserves_its_read_error(self):
+        with _cut_stream_server("eof") as (server, url), _cut_stream_server("eof") as (identity_server, identity_url):
+            async with httpx.AsyncClient() as verifier:
+
+                class VerifyResponse(httpx.Auth):
+                    async def async_auth_flow(self, request):
+                        response = yield request
+                        response.raise_for_status()
+                        await verifier.post(identity_url.rsplit("/", 1)[0] + "/token")
+
+                client = MCPServer(transport="http", url=url, auth=VerifyResponse())
+                try:
+                    with pytest.raises(ConnectionError, match="RemoteProtocolError"):
+                        await asyncio.wait_for(client.resolve(), 10)
+                    assert server.inits == 1
+                    assert identity_server.calls == ["token"]
+                finally:
+                    await client.close()
+
+    async def test_a_requests_body_is_not_decoded_again(self, monkeypatch):
+        """The session knows the POST's own request by the stream its client built it with, not by decoding its body:
+        a ``tools/call``'s arguments are not parsed a second time on the event loop, on every request, auth or not
+        (review on dca23cb1: 42.7 MiB of extra allocations for a 3.9 MiB call)."""
+        marker = "rows-" + "x" * 64
+
+        class Decodes:
+            """``json`` as ``timbal.core.mcp`` sees it, noting what it decodes."""
+
+            def __init__(self):
+                self.texts = []
+
+            def loads(self, text, *args, **kwargs):
+                self.texts.append(text if isinstance(text, str) else bytes(text).decode(errors="replace"))
+                return json.loads(text, *args, **kwargs)
+
+            def __getattr__(self, name):
+                return getattr(json, name)
+
+        decodes = Decodes()
+        monkeypatch.setattr(sys.modules[MCPServer.__module__], "json", decodes)
+        with _cut_stream_server("answer") as (_server, url):
+            client = MCPServer(name="cut", transport="http", url=url, timeout=60)
+            try:
+                result = await asyncio.wait_for(
+                    client._request(lambda s: s.call_tool("anything", {"rows": marker}), what="tools/call"), 10
+                )
+                assert result.content[0].text == "answered"
+                assert not [text for text in decodes.texts if marker in text]
+            finally:
+                await client.close()
+
+    def test_noting_posts_leaves_the_client_to_its_reference_count(self):
+        """The client that notes its POSTs holds no reference to itself: a session's client, with its auth and its
+        headers, is freed when the session lets go of it, not at the next cyclic collection (review of the fix)."""
+        client = httpx.AsyncClient(headers={"Authorization": "Bearer secret"})
+        _note_posts(client)
+        assert client.build_request("POST", "http://127.0.0.1/mcp", json={}).method == "POST"
+        freed = weakref.ref(client)
+        collecting = gc.isenabled()
+        gc.disable()
+        try:
+            del client
+            assert freed() is None
+        finally:
+            if collecting:
+                gc.enable()
+
+    def test_a_client_whose_build_request_is_not_a_method_is_left_as_it_is(self):
+        """A client class whose ``build_request`` is no plain method (a ``classmethod``, a ``staticmethod``: what
+        ``httpx.AsyncClient`` may be patched to) is not wrapped, and builds its requests as before: called with the
+        client as an extra argument it raised ``TypeError`` (review of the fix)."""
+
+        class Built(httpx.AsyncClient):
+            @classmethod
+            def build_request(cls, method, url, **kwargs):
+                return httpx.Request(method, url, **kwargs)
+
+        client = Built()
+        _note_posts(client)
+        assert client.build_request("POST", "http://127.0.0.1/mcp", json={}).method == "POST"
+
+    async def test_a_tools_list_whose_stream_ends_is_asked_again(self):
+        """``tools/list`` changes nothing, so a lost answer is asked for again, as after a lost connection."""
+        with _cut_stream_server("eof", cut=("tools/list",)) as (server, url):
+            client = MCPServer(name="cut", transport="http", url=url, timeout=60)
+            try:
+                assert await asyncio.wait_for(client.resolve(), 10) == []
+                assert server.calls == ["tools/list", "tools/list"]
+            finally:
+                await client.close()
+
+    async def test_a_call_that_stopped_waiting_leaves_no_warning(self, monkeypatch):
+        """A request that timed out before its stream ended gets the error all the same, from the SDK's task: the
+        session finds no request waiting for it and passes it on as an error, which is not worth a warning."""
+        seen, on_message = [], MCPServer._on_message
+
+        async def recording(self, message):
+            seen.append(message)
+            return await on_message(self, message)
+
+        monkeypatch.setattr(MCPServer, "_on_message", recording)
+        with _cut_stream_server("eof") as (_server, url), structlog.testing.capture_logs() as logs:
+            client = MCPServer(name="cut", transport="http", url=url, timeout=0.05)
+            try:
+                with pytest.raises(TimeoutError):
+                    await _call(client)
+                await until(lambda: any("timbal: the response stream ended" in str(m) for m in seen), 10)
+                assert not [entry for entry in logs if entry.get("event") == "MCP session error"], logs
+            finally:
+                await client.close()
+
+
+class TestAnsweredWriter:
+    """What ``_fail_unanswered`` takes for a request's answer, without a server."""
+
+    async def test_an_answer_whose_id_is_a_string_is_its_answer(self):
+        """The SDK matches a response to its request after turning a string id into an int (``"1"`` for ``1``):
+        so does the check. Compared as they came, the answer was taken for none, and a connection-closed error
+        followed the caller's result into the session (review on #343)."""
+        from mcp.shared.message import SessionMessage
+        from timbal.core.mcp import _Answered
+
+        sent = []
+
+        class Writer:
+            async def send(self, item):
+                sent.append(item)
+
+        answered = _Answered(Writer(), 1)
+        answer = mcp_types.JSONRPCResponse(jsonrpc="2.0", id="1", result={})
+        await answered.send(SessionMessage(mcp_types.JSONRPCMessage(answer)))
+        assert answered.answered and len(sent) == 1
