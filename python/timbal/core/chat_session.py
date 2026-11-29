@@ -916,6 +916,9 @@ class ChatSession:
         # received, by sender and id, for dedupe and for the hops of a reply.
         self._peer: PeerMembership | None = None
         self._agent_messages: OrderedDict[tuple[str, str], SessionEvent] = OrderedDict()
+        # How many of them are kept (the oldest go first); None while a restore puts them back, in its own order
+        # (_keep_agent_messages_in).
+        self._agent_messages_cap: int | None = _AGENT_MESSAGES_KEPT
         # The loop that serves the session (its worker's): a message from another agent is taken there, whichever
         # thread or loop sends it (receive_agent_message). Known once the session runs on one; set here, before
         # anything below can start the worker.
@@ -1402,8 +1405,21 @@ class ChatSession:
                 if isinstance(alias, str):
                     self._agent_messages[(event.peer["from"], alias)] = event
         self._agent_messages[key] = event
-        while len(self._agent_messages) > _AGENT_MESSAGES_KEPT:
+        while self._agent_messages_cap is not None and len(self._agent_messages) > self._agent_messages_cap:
             self._agent_messages.popitem(last=False)
+
+    def _keep_agent_messages_in(self, order: list[str]) -> None:
+        """At the end of a restore: the messages from other agents kept for dedupe, in the order the restore takes
+        them to have come (``order``, by event id: those the dead turn took, then those still pending, then those
+        posted after the snapshot, as :meth:`from_store` queues them), the oldest left out past the cap. Remembered
+        as each step of the restore came to them, the dead turn's older ones went in after newer pending ones and
+        pushed those out, and a sender's retry of one of those, once delivered, was a new message."""
+        rank: dict[str, int] = {}
+        for event_id in order:
+            rank.setdefault(event_id, len(rank))
+        ordered = sorted(self._agent_messages.items(), key=lambda item: rank.get(item[1].id, len(rank)))
+        self._agent_messages = OrderedDict(ordered[-_AGENT_MESSAGES_KEPT:])
+        self._agent_messages_cap = _AGENT_MESSAGES_KEPT
 
     async def _screen_agent_message(self, text: str, sender: str, peer: dict[str, Any]) -> tuple[str, list[Any]]:
         """The agent's input guardrails on a message from another agent (as on a user's prompt): the text they
@@ -1856,6 +1872,14 @@ class ChatSession:
             session._only_keep = frozenset(
                 event.id for event in session._kept_events.values() if event.kept_for == session_id
             )
+            # The messages from other agents it keeps for dedupe are put back in the order they arrived, once
+            # every step below has named them (_keep_agent_messages_in): none is left out before then.
+            arrived = [
+                *(data.get("id") for data in (snapshot.in_flight or {}).get("events") or ()),
+                *(data.get("id") for data in snapshot.pending),
+                *session._kept_events,
+            ]
+            session._agent_messages_cap = None
             session._version, session._leased, session._lease_from = snapshot.version, True, leased_at
             session.root_run_id = snapshot.root_run_id
             session.turns, session.last_status, session._parked = snapshot.turns, snapshot.last_status, snapshot.parked
@@ -1877,6 +1901,7 @@ class ChatSession:
                 shown = [event for event in snapshot.pending if event["id"] in session._shown_events]
                 events = [*(snapshot.in_flight.get("events") or ()), *shown]
                 session._remember_taken({**snapshot.in_flight, "events": events})
+            session._keep_agent_messages_in(arrived)
             if session._parked and session._last_context is None:
                 session._last_context = await session._load_run(session.head)
                 if session._last_context is None:

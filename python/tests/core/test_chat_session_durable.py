@@ -2620,6 +2620,52 @@ class TestSteeredMessages:
         assert again.calls == 0 and restored.state()["pending"] == []
         await restored.close()
 
+    async def test_the_newest_message_from_an_agent_is_still_a_duplicate_after_a_restore(self, db):
+        """The dead turn took as many messages from an agent as the session keeps for dedupe, and one more came in
+        after them, still pending at the crash. The restore rebuilds what it keeps in the order they arrived: the
+        dead turn's last, ahead of the pending one, pushed that one out, and once delivered its sender's retry was
+        a new message, delivered again (on main it was a duplicate)."""
+        from timbal.core.chat_session import _AGENT_MESSAGES_KEPT
+
+        provider, store = db
+        first, second = Gate(), Gate()
+
+        def model(messages):
+            if any(message.role == "tool" for message in messages):
+                return tool_call("second", "s")
+            return tool_call("first", "f")
+
+        agent = Agent(
+            name="agent",
+            model=TestModel(handler=model),
+            tracing_provider=provider,
+            tools=[Tool(name="first", handler=first.work), Tool(name="second", handler=second.work)],
+        )
+        session = ChatSession(agent, session_store=store)
+        session.send("start")
+        await asyncio.wait_for(first.entered.wait(), 30)
+        for i in range(_AGENT_MESSAGES_KEPT):
+            await session.receive_agent_message(f"old {i}", sender="peer", message_id=f"old_{i}", priority="urgent")
+        first.release.set()
+        await asyncio.wait_for(second.entered.wait(), 30)
+        newest = {"text": "newest", "sender": "peer", "message_id": "newest"}
+        original = await session.receive_agent_message(**newest)
+        await crash(session)
+        provider.crashed = False
+
+        reader = Agent(name="agent", model=TestModel(responses=["read"]), tracing_provider=provider)
+        restored = await ChatSession.from_store(reader, store, session.id, on_dead_turn="drop")
+        try:
+            await records(restored, "turn_finished", 1, after=after_restore(restored))
+            retry = await restored.receive_agent_message(**newest)
+            assert (retry["duplicate"], retry["state"], retry["event_id"]) == (True, "delivered", original["event_id"])
+            # The oldest are the ones it no longer keeps.
+            assert restored._agent_message("peer", "old_0") is None
+            assert restored._agent_message("peer", f"old_{_AGENT_MESSAGES_KEPT - 1}") is not None
+        finally:
+            second.release.set()
+            await restored.close()
+
     @pytest.mark.parametrize("trace_away", [True, False], ids=["acted_on", "shown"])
     async def test_a_message_from_an_agent_the_dead_turn_took_is_a_duplicate_after_the_restore(self, db, trace_away):
         """The sender retries (its receipt was lost): the restored session has the message, delivered to the dead
