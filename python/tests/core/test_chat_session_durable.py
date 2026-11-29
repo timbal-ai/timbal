@@ -2708,6 +2708,91 @@ class TestSteeredMessages:
             second.release.set()
             await restored.close()
 
+    async def _two_steps_taking_from_an_agent(self, provider, store, taken_while_first, sent_while_second):
+        """A turn that runs ``first``, then ``second``: ``taken_while_first(send)`` sends messages from an agent
+        while ``first`` runs (urgent ones are steered in after it), ``sent_while_second(send)`` while ``second``
+        runs, and the process dies there. Restored with ``on_dead_turn="drop"``, after its first turn; returns
+        the restored session and the gate to release, with what the two callbacks returned."""
+        first, second = Gate(), Gate()
+
+        def model(messages):
+            if any(message.role == "tool" for message in messages):
+                return tool_call("second", "s")
+            return tool_call("first", "f")
+
+        agent = Agent(
+            name="agent",
+            model=TestModel(handler=model),
+            tracing_provider=provider,
+            tools=[Tool(name="first", handler=first.work), Tool(name="second", handler=second.work)],
+        )
+        session = ChatSession(agent, session_store=store)
+        session.send("start")
+        await asyncio.wait_for(first.entered.wait(), 30)
+        before = await taken_while_first(session.receive_agent_message)
+        first.release.set()
+        await asyncio.wait_for(second.entered.wait(), 30)
+        after = await sent_while_second(session.receive_agent_message)
+        await crash(session)
+        provider.crashed = False
+        reader = Agent(name="agent", model=TestModel(responses=["read"]), tracing_provider=provider)
+        restored = await ChatSession.from_store(reader, store, session.id, on_dead_turn="drop")
+        await records(restored, "turn_finished", 1, after=after_restore(restored))
+        return restored, second, before, after
+
+    async def test_a_message_id_used_again_keeps_its_newest_message_after_a_restore(self, db):
+        """The session forgot ``R`` (512 messages came after it) and took a new message under that id, pending at
+        the crash. The restore remembered the pending one, then the dead turn's older ``R`` over it, and once the
+        new one was delivered its sender's retry was a third message (on main a duplicate of the second)."""
+        from timbal.core.chat_session import _AGENT_MESSAGES_KEPT
+
+        provider, store = db
+
+        async def taken(send):
+            older = await send("old use", sender="peer", message_id="R", priority="urgent")
+            for i in range(_AGENT_MESSAGES_KEPT):
+                await send(f"urgent {i}", sender="peer", message_id=f"u{i}", priority="urgent")
+            return older
+
+        async def pending(send):
+            return await send("new use", sender="peer", message_id="R")
+
+        restored, second, older, newer = await self._two_steps_taking_from_an_agent(provider, store, taken, pending)
+        try:
+            assert newer["duplicate"] is False and newer["event_id"] != older["event_id"]
+            retry = await restored.receive_agent_message("new use", sender="peer", message_id="R")
+            assert (retry["duplicate"], retry["state"], retry["event_id"]) == (True, "delivered", newer["event_id"])
+        finally:
+            second.release.set()
+            await restored.close()
+
+    async def test_an_alias_taken_last_is_kept_after_a_restore(self, db):
+        """A message for the next turn waited while the turn took 511 others; its sender then sent it again under
+        another id, which the session took as an alias of it, the last id it took. The restore ranked the alias
+        with the message, older than all 511, and left it out: its retry, once the message was delivered, was a
+        new message (on main a duplicate)."""
+        from timbal.core.chat_session import _AGENT_MESSAGES_KEPT
+
+        provider, store = db
+
+        async def taken(send):
+            original = await send("next", sender="peer", message_id="original")
+            for i in range(_AGENT_MESSAGES_KEPT - 1):
+                await send(f"urgent {i}", sender="peer", message_id=f"u{i}", priority="urgent")
+            return original
+
+        async def alias(send):
+            return await send("next", sender="peer", message_id="alias")
+
+        restored, second, original, again = await self._two_steps_taking_from_an_agent(provider, store, taken, alias)
+        try:
+            assert again["duplicate"] is True and again["event_id"] == original["event_id"]
+            retry = await restored.receive_agent_message("next", sender="peer", message_id="alias")
+            assert (retry["duplicate"], retry["state"], retry["event_id"]) == (True, "delivered", original["event_id"])
+        finally:
+            second.release.set()
+            await restored.close()
+
     @pytest.mark.parametrize("trace_away", [True, False], ids=["acted_on", "shown"])
     async def test_a_message_from_an_agent_the_dead_turn_took_is_a_duplicate_after_the_restore(self, db, trace_away):
         """The sender retries (its receipt was lost): the restored session has the message, delivered to the dead
@@ -2790,11 +2875,28 @@ class TestSteeredMessages:
         await records(restored, "turn_finished", 1, after=after_restore(restored))
         await restored.close()
 
+    @staticmethod
+    async def _as_stored_before_the_call_after_it(store, session_id):
+        """The snapshot as it was before the turn recorded the call it made after the message steered in (that
+        write never landed): nothing acted on the message."""
+        stale = await store.load(session_id)
+        steered = next(event for event in stale.in_flight["events"] if event.get("steered"))
+        assert [call["name"] for call in stale.in_flight["dispatched"]] == ["first", "second"]
+        assert (steered["dispatched_before"], stale.in_flight["dispatches"]) == (1, 2)
+        stale.in_flight["dispatched"].pop()
+        stale.in_flight["dispatches"] = 1
+        await store.save(stale, expect_version=stale.version)
+
+    @pytest.mark.parametrize("acted_on", [True, False], ids=["acted_on", "no_call_after"])
     @pytest.mark.parametrize("poster", ["task_store", "post_session_event_from_a_thread"])
-    async def test_a_message_posted_as_the_users_through_the_task_store_is_kept_with_the_turn(self, db, poster):
+    async def test_a_message_posted_as_the_users_through_the_task_store_is_kept_with_the_turn(
+        self, db, poster, acted_on
+    ):
         """Posted as the user's through the session's task store, not :meth:`ChatSession.send`: steered into the
         running turn, it is kept with that turn like a message ``send()`` posted. With the trace store away as
-        the process dies, the snapshot is the only place that still has it: a restart puts it back."""
+        the process dies, the snapshot is the only place that still has it: a restart puts it back, or, as the
+        turn made a call after taking it (``acted_on``), tells the recovery turn about it, as for a message
+        ``send()`` posted (queued again, it would run that call again)."""
         from timbal.state import post_session_event
 
         provider, store = db
@@ -2820,21 +2922,34 @@ class TestSteeredMessages:
         assert [(e["id"], e.get("steered", False)) for e in stored.in_flight["events"]][1:] == [(also.id, True)]
         await crash(session)
         provider.crashed = False
-        agent = steering_agent(provider, Gate(released=True), Gate(released=True))
+        if not acted_on:
+            await self._as_stored_before_the_call_after_it(store, session.id)
+        again = Gate(released=True)
+        agent = steering_agent(provider, Gate(released=True), again)
         restored = await ChatSession.from_store(agent, store, session.id)
-        assert [p["event_id"] for p in restored.state()["pending"]] == [also.id]
-        started = await records(restored, "turn_started", 2, after=after_restore(restored))
-        await records(restored, "turn_finished", 2, after=after_restore(restored))
-        assert [s["trigger"]["kind"] for s in started] == ["recovery", "user_message"]
-        assert started[1]["trigger"]["event_ids"] == [also.id]
+        if acted_on:
+            assert restored.state()["pending"] == []
+            assert '(the calls below may be for them): "also".' in restored._wakes[0].text
+            started = await records(restored, "turn_started", 1, after=after_restore(restored))
+            await records(restored, "turn_finished", 1, after=after_restore(restored))
+            assert [s["trigger"]["kind"] for s in started] == ["recovery"]
+            await until(lambda: not restored.busy)
+            assert again.calls == 0 and restored.state()["pending"] == []
+        else:
+            assert [p["event_id"] for p in restored.state()["pending"]] == [also.id]
+            started = await records(restored, "turn_started", 2, after=after_restore(restored))
+            await records(restored, "turn_finished", 2, after=after_restore(restored))
+            assert [s["trigger"]["kind"] for s in started] == ["recovery", "user_message"]
+            assert started[1]["trigger"]["event_ids"] == [also.id]
         await restored.close()
 
-    @pytest.mark.parametrize("queued", ["user_message", "app_event"])
+    @pytest.mark.parametrize("queued", ["user_message", "user_message_no_call_after", "app_event"])
     async def test_one_queued_before_the_session_existed_is_kept_with_the_turn_too(self, db, queued):
         """The task store already held it when the session was made (posted to the run the session continues),
         and nothing has arrived since to tell the session about it: the worker starts for a wake. Taken by the
         first turn (a user message steered in after its tool, an application's event as it starts), it is kept
-        with that turn all the same."""
+        with that turn all the same. The user message: the turn made a call after taking it, so a restart tells
+        the recovery turn about it; ``no_call_after``, it puts it back in the queue."""
         import uuid
 
         from timbal.state import post_session_event
@@ -2842,7 +2957,7 @@ class TestSteeredMessages:
         provider, store = db
         parent = uuid.uuid4().hex
         post_session_event(parent, "start also", source="user", create=True)
-        if queued == "user_message":
+        if queued != "app_event":
             also = post_session_event(parent, "also", source="user", mode="steer")
         else:
             also = post_session_event(parent, "also: the invoice was paid elsewhere", lane="next")
@@ -2853,17 +2968,25 @@ class TestSteeredMessages:
         provider.crashed = True  # what is stored of the run from here on never lands
         first.release.set()
         await until(lambda: also.state == "delivered")
+        if queued != "app_event":
+            await asyncio.wait_for(second.entered.wait(), 30)  # the call the turn made after taking it
         await session.flush()
         stored = await store.load(session.id)
         assert also.id not in [p["id"] for p in stored.pending]
         assert also.id in [e["id"] for e in stored.in_flight["events"]]
-        if queued == "user_message":
+        if queued != "app_event":
             # Steered in: the stored run does not show it, the snapshot is all that has it.
             await crash(session)
             provider.crashed = False
+            if queued == "user_message_no_call_after":
+                await self._as_stored_before_the_call_after_it(store, session.id)
             agent = steering_agent(provider, Gate(released=True), Gate(released=True))
             restored = await ChatSession.from_store(agent, store, session.id)
-            assert also.id in [p["event_id"] for p in restored.state()["pending"]]
+            if queued == "user_message":
+                assert also.id not in [p["event_id"] for p in restored.state()["pending"]]
+                assert '(the calls below may be for them): "also".' in restored._wakes[0].text
+            else:
+                assert also.id in [p["event_id"] for p in restored.state()["pending"]]
             await until(lambda: not restored.busy and not restored.pending_messages() and not restored._wakes)
             await restored.close()
         else:

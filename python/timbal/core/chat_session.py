@@ -916,11 +916,12 @@ class ChatSession:
         # received, by sender and id, for dedupe and for the hops of a reply.
         self._peer: PeerMembership | None = None
         self._agent_messages: OrderedDict[tuple[str, str], SessionEvent] = OrderedDict()
-        # How many of them are kept (the oldest go first); None while a restore puts them back, in its own order
-        # (_keep_agent_messages_in).
-        self._agent_messages_cap: int | None = _AGENT_MESSAGES_KEPT
-        # The number the last message from an agent got as it was taken (its envelope's ``arrived``): the order
-        # they came in, which a restore puts its receipts back in. Clocks can tie and step back; this cannot.
+        # The messages a restore names, while it runs: put in the cache once it has named them all, in the order
+        # the session took their ids (_keep_agent_messages_in).
+        self._agent_messages_restoring: list[SessionEvent] | None = None
+        # The number the last id of a message from an agent got as the session took it (its envelope's
+        # ``arrived``, an alias's in ``aliases_arrived``): the order the cache keeps them in, the oldest dropped
+        # first, which a restore puts them back in. Clocks can tie and step back; this cannot.
         self._agent_messages_arrived = 0
         # The loop that serves the session (its worker's): a message from another agent is taken there, whichever
         # thread or loop sends it (receive_agent_message). Known once the session runs on one; set here, before
@@ -1366,10 +1367,23 @@ class ChatSession:
                 # also once the first is taken. Forgotten with it if it is withdrawn (withdraw). Kept with the
                 # event's envelope too, which its snapshot holds: a restore remembers it.
                 self._remember_agent_message(earlier, (sender, given_id))
-                aliases = list(earlier.peer.get("aliases") or ())
-                if given_id not in aliases and given_id != earlier.peer.get("message_id"):
-                    earlier.peer = {**earlier.peer, "aliases": [*aliases, given_id][-_AGENT_MESSAGE_ALIASES_KEPT:]}
-                    self._persist()
+                # When the cache took this id, which is where it keeps it, the newest last: stored with the
+                # envelope, so a restore keeps the same ids (_keep_agent_messages_in). The message's own id, taken
+                # again (the cache had let it go), moves up with it.
+                self._agent_messages_arrived += 1
+                if given_id == earlier.peer.get("message_id"):
+                    earlier.peer = {**earlier.peer, "arrived": self._agent_messages_arrived}
+                else:
+                    aliases = [alias for alias in earlier.peer.get("aliases") or () if alias != given_id]
+                    aliases = [*aliases, given_id][-_AGENT_MESSAGE_ALIASES_KEPT:]
+                    taken = earlier.peer.get("aliases_arrived")
+                    taken = {alias: taken[alias] for alias in aliases if isinstance(taken, dict) and alias in taken}
+                    earlier.peer = {
+                        **earlier.peer,
+                        "aliases": aliases,
+                        "aliases_arrived": {**taken, given_id: self._agent_messages_arrived},
+                    }
+                self._persist()
             return {**earlier.receipt(), "duplicate": True}
         # Its place among the messages from agents this session took, stored with it: a restore keeps the newest
         # receipts by it (_keep_agent_messages_in). Added after the screening, which sees the envelope as sent.
@@ -1406,6 +1420,9 @@ class ChatSession:
     def _remember_agent_message(self, event: SessionEvent, key: tuple[str, str] | None = None) -> None:
         """Keep a message from an agent by its sender and id (``key``: another id it stands for): for dedupe, and
         for the hops of a reply to it."""
+        if key is None and self._agent_messages_restoring is not None:
+            self._agent_messages_restoring.append(event)  # a restore: cached once it has named them all
+            return
         if key is None:
             if event.peer is None or not event.peer.get("message_id"):
                 return
@@ -1414,35 +1431,49 @@ class ChatSession:
                 if isinstance(alias, str):
                     self._agent_messages[(event.peer["from"], alias)] = event
         self._agent_messages[key] = event
-        while self._agent_messages_cap is not None and len(self._agent_messages) > self._agent_messages_cap:
+        while len(self._agent_messages) > _AGENT_MESSAGES_KEPT:
             self._agent_messages.popitem(last=False)
 
     def _keep_agent_messages_in(self, order: list[str]) -> None:
-        """At the end of a restore: the messages from other agents kept for dedupe, in the order they came in, the
-        oldest left out past the cap. Remembered as each step of the restore came to them, the dead turn's older
-        ones went in after newer pending ones and pushed those out, and a sender's retry of one of those, once
-        delivered, was a new message. The order is the number each got as the session took it (its envelope's
-        ``arrived``), not where the snapshot lists it: a message for the next turn that came in before the urgent
-        ones the turn then took is older than they are. Messages from a snapshot written before that number first,
-        in the order :meth:`from_store` queues them (``order``, by event id: those the dead turn took, those still
-        pending, those posted after the snapshot): they came in before any that has one."""
+        """At the end of a restore: the cache of messages from other agents (for dedupe), as the live session kept
+        it. Each id, the message's own and its aliases, stands for the newest message the session took under it,
+        and the cache keeps the ids it took last, in the order it took them. That is the number each id got then
+        (``arrived``, an alias's in ``aliases_arrived``), not where the snapshot lists its message: a message for
+        the next turn that came in before the urgent ones the turn then took is older than they are, an alias
+        taken last is newer than its message, and an id the cache had let go and took again for another message
+        stands for that one. Remembered as each step of the restore came to them, the dead turn's older messages
+        went in last: they pushed newer ones out, and wrote an older message over a newer one under its id; a
+        sender's retry of those, once delivered, was a new message. An id from a snapshot written before those
+        numbers came in before any that has one, in the order :meth:`from_store` queues its message (``order``,
+        by event id: those the dead turn took, those still pending, those posted after the snapshot)."""
         rank: dict[str, int] = {}
         for event_id in order:
             rank.setdefault(event_id, len(rank))
+        events, self._agent_messages_restoring = self._agent_messages_restoring or [], None
 
-        def arrived(event: SessionEvent) -> int | None:
-            number = (event.peer or {}).get("arrived")
-            return number if isinstance(number, int) and not isinstance(number, bool) else None
+        def number(value: Any) -> int | None:
+            return value if isinstance(value, int) and not isinstance(value, bool) else None
 
-        def came_in(item: tuple[tuple[str, str], SessionEvent]) -> tuple[int, int]:
-            number = arrived(item[1])
-            return (0, rank.get(item[1].id, len(rank))) if number is None else (1, number)
-
-        ordered = sorted(self._agent_messages.items(), key=came_in)
-        numbers = [number for _, event in ordered if (number := arrived(event)) is not None]
-        self._agent_messages_arrived = max([self._agent_messages_arrived, *numbers])
-        self._agent_messages = OrderedDict(ordered[-_AGENT_MESSAGES_KEPT:])
-        self._agent_messages_cap = _AGENT_MESSAGES_KEPT
+        newest: dict[tuple[str, str], tuple[tuple[int, int], SessionEvent]] = {}
+        for event in events:
+            peer = event.peer
+            if peer is None or not isinstance(peer.get("from"), str) or not peer.get("message_id"):
+                continue
+            arrived = number(peer.get("arrived"))
+            own = (0, rank.get(event.id, len(rank))) if arrived is None else (1, arrived)
+            taken = peer.get("aliases_arrived") if isinstance(peer.get("aliases_arrived"), dict) else {}
+            ids = [(peer["message_id"], own)]
+            for alias in peer.get("aliases") or ():
+                if isinstance(alias, str):
+                    ids.append((alias, own if number(taken.get(alias)) is None else (1, taken[alias])))
+            for message_id, when in ids:
+                if when[0] == 1:
+                    self._agent_messages_arrived = max(self._agent_messages_arrived, when[1])
+                key = (peer["from"], message_id)
+                if key not in newest or when > newest[key][0]:
+                    newest[key] = (when, event)
+        ordered = sorted(newest.items(), key=lambda item: item[1][0])[-_AGENT_MESSAGES_KEPT:]
+        self._agent_messages = OrderedDict((key, event) for key, (_, event) in ordered)
 
     async def _screen_agent_message(self, text: str, sender: str, peer: dict[str, Any]) -> tuple[str, list[Any]]:
         """The agent's input guardrails on a message from another agent (as on a user's prompt): the text they
@@ -1895,14 +1926,14 @@ class ChatSession:
             session._only_keep = frozenset(
                 event.id for event in session._kept_events.values() if event.kept_for == session_id
             )
-            # The messages from other agents it keeps for dedupe are put back in the order they arrived, once
+            # The messages from other agents it keeps for dedupe are put back as the live session kept them, once
             # every step below has named them (_keep_agent_messages_in): none is left out before then.
             arrived = [
                 *(data.get("id") for data in (snapshot.in_flight or {}).get("events") or ()),
                 *(data.get("id") for data in snapshot.pending),
                 *session._kept_events,
             ]
-            session._agent_messages_cap = None
+            session._agent_messages_restoring = []
             session._version, session._leased, session._lease_from = snapshot.version, True, leased_at
             session.root_run_id = snapshot.root_run_id
             session.turns, session.last_status, session._parked = snapshot.turns, snapshot.last_status, snapshot.parked
