@@ -558,8 +558,10 @@ def _outcome(span: Any) -> str:
 
 
 def _turn_parts(memory: list[Any], llm_spans: list[Any]) -> tuple[list[Any], list[Any]]:
-    """A run's stored memory as what its first model call was given and what its own steps added after it
-    (:func:`_own_part`); both empty when that cannot be told."""
+    """A run's stored memory as what its first model call was given and what its own steps added after it (a model
+    call is given the agent's memory as it is: the history, the prompt, and what came before that call, a resume's
+    results among them); both empty when that cannot be told (that call is not stored, or the memory no longer
+    begins with what it was given: a compaction rewrote it)."""
     given = llm_spans[0].input.get("messages") if llm_spans and isinstance(llm_spans[0].input, dict) else None
     if not isinstance(given, list) or len(memory) < len(given) or memory[: len(given)] != given:
         return [], []
@@ -568,8 +570,9 @@ def _turn_parts(memory: list[Any], llm_spans: list[Any]) -> tuple[list[Any], lis
 
 def _told(messages: list[Any]) -> dict[tuple[Any, str], list[Any]]:
     """The results ``messages`` hold, by the call they answer: a result answers the earliest call before it with its
-    id that has none yet. Not for calls of one batch that share an id: their results join memory as each call ends,
-    so which answers which is not known there."""
+    id that has none yet (a later step starts once the earlier steps' results have joined memory). Not for calls of
+    one batch that share an id: their results join memory as each call ends, so which answers which is not known
+    there."""
     told: dict[tuple[Any, str], list[Any]] = {}
     unanswered: dict[Any, list[str | None]] = {}
     for message in messages:
@@ -587,56 +590,45 @@ def _told(messages: list[Any]) -> dict[tuple[Any, str], list[Any]]:
     return told
 
 
-def _own_part(memory: list[Any], llm_spans: list[Any]) -> list[Any]:
-    """What a run's own steps added to its stored memory: what follows the messages its first model call was given
-    (a model call is given the agent's memory as it is, `Agent.handler`: the history, the prompt, and what came
-    before that call, a resume's results among them).
-
-    The memory holds the earlier turns too. Their calls are not this run's, and with a provider whose ids start
-    again each turn (``call_0``) their results were taken for this run's own calls. Empty when that first call is
-    not stored, or the memory no longer begins with what it was given (a compaction rewrote it, a redactor that
-    differs between the two): the calls' spans and the session's record of them say what is known then."""
-    return _turn_parts(memory, llm_spans)[1]
-
-
-def _tool_calls(
-    context: RunContext, dispatched: list[dict[str, Any]] | tuple = (), redact: Callable[[Any], Any] | None = None
-) -> tuple[list[str], list[str]]:
-    """A dead turn's tool calls: completed (an outcome stored) and unconfirmed (started, no outcome).
+def _tool_calls(context: RunContext, dispatched: list[dict[str, Any]] | tuple = ()) -> tuple[list[str], list[str]]:
+    """A dead turn's tool calls: finished (its result is in the turn's own memory, or its tool span ended by itself;
+    ``→ failed`` when the span says it raised) and those that may have run. What a call returned is not said: the
+    recovery turn continues the dead run, so what of its results the run stored is in its history, and read from
+    anywhere else a result can be another call's (a later call's with the id, the raw output a guardrail rewrote).
 
     The calls are the ones the session recorded before the agent ran them (``dispatched``, ``in_flight.dispatched``):
     in a durable session no call runs before its record is stored (:meth:`ChatSession._note_dispatch`), and the
-    record holds the turn's calls only, in the order they ran. What the model asked for and did not run (an answer
-    a 'now' message cut, a batch that never got its record) is not one of them, nor is an earlier turn's call.
+    record holds the turn's calls only, in the order they ran, each with its arguments as the trace redactor left
+    them. What the model asked for and did not run (an answer a 'now' message cut, a batch that never got its record)
+    is not one of them, nor is an earlier turn's call.
 
-    What became of each is read where it cannot be another call's. First its result as the model was told it, in
-    the turn's own memory (:func:`_own_part`), where a result follows its call: the k-th result for an id and a
-    tool answers the k-th such call (not for calls of one batch that share an id: their results join memory as
-    each call ends). Else its tool span (``metadata.tool_call_id``, set as the tool starts), ended by itself, not
-    cut: only where each recorded call with that id has its span, the k-th by start (calls start in the order they
-    are recorded, also a dispatch, under the tool it names, and a resumed call). Where a span is missing (platform
-    delta saves leave out the running ones) and ids repeat (``call_0``), which span is whose is not known: those
-    calls take no span, and read as unconfirmed unless memory says. A span no recorded call accounts for is listed
-    as it is.
+    A call's span is the one its tool ran under (``metadata.tool_call_id``, set as the tool starts): the k-th by
+    start for the k-th recorded call with that id (calls start in the order they are recorded, also a dispatch,
+    under the tool it names, and a resumed call), only where each recorded call with that id has its span. Where a
+    span is missing (platform delta saves leave out the running ones) and ids repeat (``call_0``), which span is
+    whose is not known: those calls take no span, unless that tool's spans with the id are as many as its calls (calls
+    with the id to one tool start in order too; a dispatch runs under the tool it names, so not where one is among
+    them). A span that ended cut (a shutdown, an interrupt) or waiting (an approval, a question) is no outcome. A
+    span no recorded call accounts for is listed as it is.
 
-    Records main wrote (no ``seq``: a session mid-turn across the upgrade) do not say what this reading needs (whether
-    a call ran before the first model call, every call of an id, its arguments as the redactor left them): they are
-    listed by main's own rules (:func:`_tool_calls_as_main`), so such a notice is what main's would be.
+    Its result in memory: in what the turn's own steps added after its first model call (in what that call was given,
+    after its last call, for one run before it: a resume's, a slash command's), the k-th result for an id and a tool
+    answers the k-th such call. Not where a compaction rewrote that memory, nor for calls of one batch that share an
+    id.
+
+    Records main wrote (no ``seq``: a session mid-turn across the upgrade) are listed by main's own rules
+    (:func:`_tool_calls_as_main`), so such a notice is what main's would be.
     """
     if any("seq" not in record for record in dispatched):
         return _tool_calls_as_main(context, dispatched)
+    from .agent import is_call_tool_name
+
     root = context.root_span()
     llm_path = f"{root.path}.llm"
     children = [span for span in context._trace.as_records() if span.parent_call_id == root.call_id]
-    memory = root.memory if isinstance(root.memory, list) else []
-    given, own = _turn_parts(memory, [span for span in children if span.path == llm_path])
-    # Where the turn's own part of memory is not known (a compaction rewrote what its first model call was given),
-    # its results are not looked for there: a result is the one memory holds for a call only where nothing else can
-    # be it (``_stored_result``), and a span's raw output is not quoted for a call memory holds any result for (a
-    # tool_result guardrail may have rewritten it for the model).
-    stored = _StoredCalls(memory, dispatched) if not given else None
-    # The results of the calls the turn's steps made, and of those it ran before its first model call (a resume's,
-    # a slash command's): they follow the last call before that model call, in what it was given.
+    given, own = _turn_parts(
+        root.memory if isinstance(root.memory, list) else [], [span for span in children if span.path == llm_path]
+    )
     told = _told(own)
     last_call = max((i for i, message in enumerate(given) if _blocks(message, "tool_use")), default=None)
     told_before = _told(given[last_call:]) if last_call is not None else {}
@@ -653,12 +645,30 @@ def _tool_calls(
     for call_id, indexes in calls_by_id.items():
         with_id = by_id.get(call_id, []) if call_id is not None else []
         if len(with_id) >= len(indexes):
-            # Each call has its span (more: records written by main, one per id: the first ones are theirs).
             for index, span in zip(indexes, with_id, strict=False):
                 span_of[index] = span
         accounted.update(id(span) for span in with_id[: len(indexes)])
         if len(with_id) < len(indexes):
-            accounted.update(id(span) for span in with_id)  # theirs, but whose is not known: none is used
+            accounted.update(id(span) for span in with_id)  # theirs, but not each one's: by tool, below
+            # Calls with the id to one tool start in the order recorded too: where that tool's spans with the id
+            # are as many as its calls, the k-th is the k-th call's (the missing span is another tool's call, the
+            # cut one, as a rule). Where they are not, none is (a dispatch runs under the tool it names: its
+            # record's tool is the dispatcher's, so it takes no span here).
+            if any(is_call_tool_name(dispatched[index].get("name") or "") for index in indexes):
+                continue
+            for tool in {dispatched[index].get("name") for index in indexes}:
+                calls = [index for index in indexes if dispatched[index].get("name") == tool]
+                runs = [span for span in with_id if span.path.rsplit(".", 1)[-1] == tool]
+                if len(runs) == len(calls):
+                    span_of.update(zip(calls, runs, strict=True))
+                    continue
+                # Else a span whose arguments are one call's alone, as recorded (both through the trace redactor):
+                # a span missing (still running when a delta save left it out, or not stored yet) is no other's.
+                for index in calls:
+                    shown = dispatched[index].get("input")
+                    same = [span for span in runs if _brief(span.input, 200) == shown]
+                    if len(same) == 1 and sum(dispatched[other].get("input") == shown for other in calls) == 1:
+                        span_of[index] = same[0]
     for index, record in enumerate(dispatched):
         if index not in span_of:
             # A span that recorded no id (a trace from before spans did), by its tool, once.
@@ -677,33 +687,52 @@ def _tool_calls(
     completed, unconfirmed = [], []
     for index, record in enumerate(dispatched):
         call_id, name = record.get("id"), record.get("name") or "?"
-        call = f"{name}({_brief(_redacted(record.get('input'), redact), 80)})"
+        call = f"{name}({_brief(record.get('input'), 80)})"
         span = span_of.get(index)
         results = (told_before if record.get("before_model") else told).get((call_id, name))
-        if not results and stored is not None:
-            result = stored.result_of(record, redact)
-            results = [result] if result is not None else None
-        if results:
-            text = " ".join(b.get("text", "") for b in _blocks(results.pop(0), "text")) or "done"
-            completed.append(f"{call} → {_brief(text)}")
-        elif span is not None and _span_ended_by_itself(span):
-            # A call run before the first model call whose result is not found where the model was given it, or one
-            # memory holds a result for that is not known to be its own: its span holds the tool's own output, which a
-            # tool_result guardrail may have rewritten for the model.
-            answered = stored is not None and call_id in stored.results
-            withheld = (record.get("before_model") or answered) and not isinstance(span.error, dict)
-            completed.append(f"{call} → {_RESULT_WITHHELD if withheld else _outcome(span)}")
+        answered = bool(results) and results.pop(0) is not None
+        if span is not None and _span_ended_by_itself(span):
+            completed.append(_finished(call, span))
+        elif answered:
+            completed.append(call)
         else:
             unconfirmed.append(call)
     for span in spans:  # ran with no record that accounts for it
         if id(span) in accounted:
             continue
         call = f"{span.path.rsplit('.', 1)[-1]}({_brief(span.input, 80)})"
-        if _span_ended_by_itself(span):
-            completed.append(f"{call} → {_outcome(span)}")
-        else:
-            unconfirmed.append(call)
+        (completed if _span_ended_by_itself(span) else unconfirmed).append(
+            _finished(call, span) if _span_ended_by_itself(span) else call
+        )
     return completed, unconfirmed
+
+
+def _unconfirmed_after_resume(in_flight: dict[str, Any], calls: list[dict[str, Any]], listed: list[str]) -> list[str]:
+    """What an untraced resume may have run: the calls it approved, then its recorded calls (``listed``, one entry
+    each). An approved call it dispatched is the record of that dispatch, run before its first model call with the
+    approval's tool call id (``approved_ids``); one it did not dispatch is listed on its own. Matched by id, not by
+    how the two read: once a redactor masked them, two calls can read the same. Approvals stored without ids (main
+    wrote them) are matched by text, as main did."""
+    approved = in_flight.get("approved") or []
+    ids = in_flight.get("approved_ids")
+    if not isinstance(ids, list) or len(ids) != len(approved):
+        return [*approved, *(call for call in listed if call not in approved)]
+    waiting: dict[Any, int] = {}
+    for call in calls:
+        if call.get("before_model"):
+            waiting[call.get("id")] = waiting.get(call.get("id"), 0) + 1
+    alone = []
+    for call_id, text in zip(ids, approved, strict=True):
+        if call_id is not None and waiting.get(call_id, 0) > 0:
+            waiting[call_id] -= 1  # its dispatch is listed
+        else:
+            alone.append(text)
+    return [*alone, *listed]
+
+
+def _finished(call: str, span: Any) -> str:
+    """A finished call as the notice lists it: what it returned is not said, only that it failed when it raised."""
+    return f"{call} → failed" if isinstance(span.error, dict) else call
 
 
 def _tool_calls_as_main(
@@ -773,43 +802,6 @@ def _tool_calls_as_main(
                 f"{call} → {_outcome(span)}" if span.t1 is not None else call
             )
     return completed, unconfirmed
-
-
-_RESULT_WITHHELD = "finished; its result is not shown here"
-
-
-class _StoredCalls:
-    """A dead turn's stored memory and records, by call id, read once: where the turn's own part of memory is not
-    known (``_tool_calls``)."""
-
-    __slots__ = ("recorded", "results", "uses")
-
-    def __init__(self, memory: list[Any], dispatched: list[dict[str, Any]] | tuple) -> None:
-        self.uses: dict[Any, list[dict[str, Any]]] = {}
-        self.results: dict[Any, list[dict[str, Any]]] = {}
-        for message in memory:
-            for block in _blocks(message, "tool_use"):
-                self.uses.setdefault(block.get("id"), []).append(block)
-            for block in _blocks(message, "tool_result"):
-                self.results.setdefault(block.get("id"), []).append(block)
-        self.recorded: dict[Any, int] = {}
-        for record in dispatched:
-            self.recorded[record.get("id")] = self.recorded.get(record.get("id"), 0) + 1
-
-    def result_of(self, record: dict[str, Any], redact: Callable[[Any], Any] | None) -> dict[str, Any] | None:
-        """The result memory holds for ``record``'s call where nothing else can be it: the turn recorded one call
-        with its id, and memory holds one call with that id, to its tool, with its arguments as recorded, and one
-        result. None otherwise (an earlier turn's call may have the id)."""
-        call_id = record.get("id")
-        uses, results = self.uses.get(call_id, []), self.results.get(call_id, [])
-        if call_id is None or self.recorded.get(call_id) != 1 or len(uses) != 1 or len(results) != 1:
-            return None
-        use = uses[0]
-        if (use.get("name") or "?") != (record.get("name") or "?"):
-            return None
-        if _brief(_redacted(use.get("input"), redact), 200) != record.get("input"):
-            return None
-        return results[0]
 
 
 def _redacted(value: Any, redact: Callable[[Any], Any] | None) -> Any:
@@ -2636,7 +2628,11 @@ class ChatSession:
                 # value its tools understand, storable or not.
                 in_flight["resume"] = _dump_resume(resume) if self._session_store is not None else {}
                 in_flight["answer_format"] = ANSWER_FORMAT
-                in_flight["approved"] = self._approved_calls(resume)
+                approved = self._approved_calls(resume)
+                # Texts, as main stores them (a rollback reads them so), and their tool call ids: a recovery matches
+                # an approved call to the record of its dispatch by id (_unconfirmed_after_resume).
+                in_flight["approved"] = [text for _, text in approved]
+                in_flight["approved_ids"] = [call_id for call_id, _ in approved]
             # Stored from now, not from the turn's first event: what it took (messages, a wake, answers) is no
             # longer pending, and a restart before that event would lose it. A turn that never started is put
             # back by recovery (nothing of it stored), or here, below, if this process sees it end first.
@@ -3213,8 +3209,8 @@ class ChatSession:
                 # (Stored as closed, a row that could not be deleted is never restored.)
                 self.close_error = e
 
-    def _approved_calls(self, values: dict[str, Any]) -> list[str]:
-        """The gated calls a resume lets run, as the recovery notice names them."""
+    def _approved_calls(self, values: dict[str, Any]) -> list[tuple[Any, str]]:
+        """The gated calls a resume lets run, by tool call id, as the recovery notice names them."""
         if self._last_context is None:
             return []
         # As the turn's records hold a call's arguments (through the trace redactor, _note_dispatch): the notice lists
@@ -3225,7 +3221,7 @@ class ChatSession:
             if _approves(values.get(approval["approval_id"])):
                 name = approval.get("path", "?").rsplit(".", 1)[-1]
                 shown = _brief(_redacted(approval.get("input"), redact), 200)
-                calls.append(f"{name}({_brief(shown, 80)})")
+                calls.append((approval.get("tool_call_id"), f"{name}({_brief(shown, 80)})"))
         return calls
 
     def _abandon_question(self, reason: str) -> None:
@@ -3457,8 +3453,7 @@ class ChatSession:
                 # asked the question, nor the ones the model called next. The question is abandoned instead.
                 self._parked = True
                 self._abandon_parked = "The server restarted while the answer to this was being acted on."
-                approved = in_flight.get("approved") or []
-                unconfirmed = [*approved, *(call for call in unconfirmed if call not in approved)]
+                unconfirmed = _unconfirmed_after_resume(in_flight, calls, unconfirmed)
             notice = {
                 "completed": [],
                 "unconfirmed": unconfirmed,
@@ -3482,9 +3477,7 @@ class ChatSession:
             self._restore_events([event for event in unshown if event not in acted_on])
             self._shown_events.update(event.get("id") for event in acted_on)
             # Calls the session recorded and the trace does not show (saved before them) are unconfirmed.
-            completed, unconfirmed = _tool_calls(
-                context, calls, redact=getattr(context._tracing_provider, "_trace_redactor", None)
-            )
+            completed, unconfirmed = _tool_calls(context, calls)
             notice = {"completed": completed, "unconfirmed": unconfirmed, "taken": self._named_for_recovery(acted_on)}
         if self.on_dead_turn == "drop":
             return "dropped"

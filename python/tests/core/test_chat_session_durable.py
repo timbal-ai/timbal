@@ -1105,7 +1105,7 @@ class TestRestore:
 
         restored = await ChatSession.from_store(agent(), store, session.id)
         notice = restored._wakes[0].text
-        assert "Completed before the restart: lookup({}) → 2 unread." in notice
+        assert "Completed before the restart: lookup({})." in notice and "2 unread" not in notice
         assert "Started but not confirmed (each may or may not have run): work({})." in notice
         await restored.close()
 
@@ -1151,8 +1151,10 @@ class TestRestore:
         asked = {name: f"call_tool({{'name': '{name}'" for name in steps}  # each request, as the notice labels it
         # Each call once, with its own outcome (before: the lookup got the failed dispatch's span, and its own
         # span was then listed again as a call nobody had asked for).
-        assert notice.count("lookup") == 1 and f"{asked['lookup']}, 'arguments': {{}}}}) → 2 unread" in completed
-        assert notice.count(asked["send_rocket"]) == 1 and "No tool named 'send_rocket'" in completed  # ran, failed
+        assert notice.count("lookup") == 1 and f"{asked['lookup']}, 'arguments': {{}}}})" in completed
+        assert (
+            notice.count(asked["send_rocket"]) == 1 and "send_rocket', 'arguments': {}}) → failed" in completed
+        )  # ran, failed
         assert notice.count("work") == 1 and asked["work"] in unconfirmed
         await restored.close()
 
@@ -1195,7 +1197,7 @@ class TestRestore:
 
         restored = await ChatSession.from_store(agent(), store, session.id)
         notice = restored._wakes[0].text
-        assert notice.count("lookup") == 1 and "→ 2 unread" in notice
+        assert notice.count("lookup") == 1 and "lookup" in notice.split("Completed before the restart")[1]
         assert notice.count("work") == 1
         completed, unconfirmed = notice.split("Started but not confirmed")
         assert "lookup" in completed and "work" in unconfirmed
@@ -2242,7 +2244,7 @@ def test_a_call_a_cut_answer_asked_for_and_never_ran_takes_no_other_calls_outcom
         {"id": "call_1", "name": "later", "input": "{}", "seq": 3},
     ]
     completed, unconfirmed = _tool_calls(_dead_run(given, own, steps, tools), dispatched)
-    assert completed == ["earlier({}) → earlier done", "work({}) → work done"]
+    assert completed == ["earlier({})", "work({})"]
     assert unconfirmed == ["later({})"]
 
 
@@ -2257,7 +2259,7 @@ def test_a_call_under_an_older_name_is_listed_once():
     tools = [("read_offloaded", "call-y", "page 1", True)]
     dispatched = [{"id": "call-y", "name": "read_tool_result", "input": "{}", "seq": 1}]
     completed, unconfirmed = _tool_calls(_dead_run(given, own, steps, tools), dispatched)
-    assert completed == ["read_tool_result({}) → page 1"] and unconfirmed == []
+    assert completed == ["read_tool_result({})"] and unconfirmed == []
 
 
 def test_two_calls_of_one_batch_with_one_id_take_no_result_of_the_other():
@@ -2281,7 +2283,7 @@ def test_two_calls_of_one_batch_with_one_id_take_no_result_of_the_other():
         {"id": "call_0", "name": "lookup", "input": "{}", "seq": 1},
     ]
     completed, unconfirmed = _tool_calls(_dead_run(given, own, [(batch, "success")], tools), dispatched)
-    assert completed == ["lookup({}) → looked up"] and unconfirmed == ["charge({})"]
+    assert completed == ["lookup({})"] and unconfirmed == ["charge({})"]
 
 
 def test_a_direct_call_takes_no_span_of_an_earlier_dispatch_with_its_id():
@@ -2323,12 +2325,12 @@ def test_a_direct_call_takes_no_span_of_an_earlier_dispatch_with_its_id():
         {"id": "call_0", "name": "charge", "input": "{'amount': 500}", "seq": 2},
     ]
     completed, unconfirmed = _tool_calls(context, dispatched)
-    assert completed == [f"call_tool({repr(dispatch_input)}) → charged 5"]
+    assert completed == [f"call_tool({repr(dispatch_input)})"]
     assert unconfirmed == ["charge({'amount': 500})"]
     # Without the memory (a compaction): the same, from the spans alone.
     context.root_span().memory = given + [{"role": "user", "content": [{"type": "text", "text": "compacted"}]}]
     completed, unconfirmed = _tool_calls(context, dispatched)
-    assert completed == [f"call_tool({repr(dispatch_input)}) → charged 5"]
+    assert completed == [f"call_tool({repr(dispatch_input)})"]
     assert unconfirmed == ["charge({'amount': 500})"]
 
 
@@ -2350,9 +2352,10 @@ def _span(context, call_id, name, tool_call_id, tool_input, *, output=None, ende
 def test_a_call_whose_span_is_not_stored_takes_no_other_calls_span(first):
     """Platform delta saves leave out spans still running: a stored trace can hold a later call's span and not an
     earlier one's. With ids that repeat (``call_0``) the earlier call took the later one's span: "charge(5) →
-    charged 500", and the 500 charge was listed as one that may have run. Which span is whose is not known there,
-    by tool or by arguments (``fewer_arguments``: a call whose arguments the later one's include): no span is used
-    for those calls, and with nothing in memory each reads as one that may have run."""
+    charged 500", and the 500 charge was listed as one that may have run. The span is the call's whose arguments it
+    holds, as recorded, where they are that call's alone (``fewer_arguments``: not a call whose arguments the span's
+    include); the earlier call, with no span, reads as one that may have run. A dispatch runs under the tool it
+    names: with one among the calls, no span is used for them."""
     from timbal.core.chat_session import _tool_calls
 
     given = [{"role": "user", "content": [{"type": "text", "text": "pay"}]}]
@@ -2368,8 +2371,12 @@ def test_a_call_whose_span_is_not_stored_takes_no_other_calls_span(first):
         {"id": "call_0", "name": "charge", "input": "{'to': 'bob', 'amount': 500}", "seq": 1},
     ]
     completed, unconfirmed = _tool_calls(context, dispatched)
-    assert completed == []
-    assert unconfirmed == [f"{earlier['name']}({earlier['input']})", "charge({'to': 'bob', 'amount': 500})"]
+    if first == "dispatch":
+        assert completed == []
+        assert unconfirmed == [f"{earlier['name']}({earlier['input']})", "charge({'to': 'bob', 'amount': 500})"]
+    else:
+        assert completed == ["charge({'to': 'bob', 'amount': 500})"]
+        assert unconfirmed == [f"{earlier['name']}({earlier['input']})"]
 
 
 def test_a_span_whose_input_differs_from_the_call_is_still_its_own():
@@ -2380,7 +2387,7 @@ def test_a_span_whose_input_differs_from_the_call_is_still_its_own():
     context = _dead_run([{"role": "user", "content": [{"type": "text", "text": "pay"}]}], [], [], [])
     _span(context, "s-1", "charge", "call_1", {"amount": 0.3333333333, "currency": "EUR"}, output="charged")
     record = {"id": "call_1", "name": "charge", "input": "{'amount': 0.3333333333333333}", "seq": 1}
-    assert _tool_calls(context, [record]) == (["charge({'amount': 0.3333333333333333}) → charged"], [])
+    assert _tool_calls(context, [record]) == (["charge({'amount': 0.3333333333333333})"], [])
 
 
 def test_a_notice_with_many_short_events_keeps_the_calls_that_may_have_run():
@@ -2814,13 +2821,14 @@ class TestSteeredMessages:
         provider, store = db
         notice = await self._resumed_charges(provider, store)
         completed, unconfirmed = notice.split("Started but not confirmed")
-        assert "charge({'amount': 5}) → charged 5" in completed
-        assert "charge({'amount': 500}) → declined 500" in completed
+        assert "charge({'amount': 5})" in completed and "charge({'amount': 500})" in completed
+        assert "charged" not in notice and "declined" not in notice  # what a call returned is not said
         assert "later({})" in unconfirmed and "charge" not in unconfirmed
 
-    async def test_a_resumed_calls_result_is_quoted_as_its_guardrail_left_it(self, db):
+    async def test_a_resumed_calls_raw_output_is_not_quoted(self, db):
         """A ``tool_result`` guardrail rewrote the resumed charge's result in memory; its span holds what the tool
-        returned. Read from the span (the result was not in the turn's own memory), the notice quoted the card."""
+        returned. Read from the span (the result was not in the turn's own memory), the notice quoted the card. It
+        says the charge finished, not what it returned."""
         provider, store = db
         rail = guardrail(
             lambda text: text.replace("4111-1111", "[card]") if "4111-1111" in text else True,
@@ -2830,7 +2838,7 @@ class TestSteeredMessages:
         )
         notice = await self._resumed_charges(provider, store, rails=[rail], same_id=False)
         assert "4111-1111" not in notice
-        assert "charge({'amount': 5}) → charged 5 to card [card]" in notice
+        assert "charge({'amount': 5})" in notice.split("Started but not confirmed")[0]
 
     async def test_a_resumed_calls_result_a_guardrail_rewrote_stays_rewritten_in_a_snapshot_main_wrote(self, db):
         """A session mid-turn across the upgrade: main's records do not say which call ran before the turn's first
@@ -2955,18 +2963,11 @@ class TestSteeredMessages:
         gate.release.set()
         await restored.close()
 
-    @pytest.mark.xfail(
-        strict=True,
-        reason="Known gap, on main too: a batch's results under one shared id are left out of the pairing, so the "
-        "next call with that id and tool lends its result to the batch's call (main does the same, and lists "
-        "the other calls as completed)",
-    )
     async def test_two_calls_of_a_batch_with_one_id_and_a_later_call_with_it_each_get_their_own_outcome(self, db):
         """One batch charges order A and looks something up, both under ``call_0``; the next step charges order B
-        under ``call_0`` too, and the step after is cut. The batch's results cannot be told apart in memory, so
-        B's result is the first one for ``(call_0, charge)`` and is taken for A: A reads as charged B, though
-        the spans say which is which. Providers give each call its own id; this needs one that repeats them inside
-        a batch and across steps."""
+        under ``call_0`` too, and the step after is cut. Their results cannot be told apart in memory (B's was taken
+        for A when the notice quoted results): each call's own span, the k-th by start with its id, says whether it
+        finished."""
         provider, store = db
         hold = Gate()
 
@@ -3006,8 +3007,10 @@ class TestSteeredMessages:
         notice = restored._wakes[0].text
         hold.release.set()
         await restored.close()
-        assert "charge({'order': 'A'}) → charged A" in notice
-        assert "charge({'order': 'B'}) → charged B" in notice
+        completed, unconfirmed = notice.split("Started but not confirmed")
+        for call in ("charge({'order': 'A'})", "lookup({})", "charge({'order': 'B'})"):
+            assert call in completed
+        assert "later({})" in unconfirmed and "charged" not in notice
 
     @pytest.mark.xfail(
         strict=True,
@@ -3292,12 +3295,11 @@ class TestSteeredMessages:
         gate.release.set()
         await restored.close()
 
-    async def test_a_result_a_guardrail_rewrote_stays_rewritten_after_a_compaction(self, db):
+    async def test_a_result_a_guardrail_rewrote_is_not_quoted_raw_after_a_compaction(self, db):
         """A ``tool_result`` guardrail rewrote ``12 meters`` to ``1200 centimeters`` for the model, and memory is
         compacted on every step. Compacted, the stored memory no longer begins with what the turn's first model call
-        was given, so the turn's own part of it is not known: the call's result was not looked for, and the notice
-        quoted its span's raw output. The one call in memory with its id, tool and arguments, and its one result,
-        are its own."""
+        was given, so the turn's own part of it was not known, and the notice quoted the call's span's raw output.
+        The notice says the call finished, not what it returned."""
         from timbal.core.memory_compaction import keep_last_n_messages
 
         provider, store = db
@@ -3352,7 +3354,7 @@ class TestSteeredMessages:
         hold.release.set()
         await restored.close()
         assert "12 meters" not in notice
-        assert "measure({}) → 1200 centimeters" in notice
+        assert "measure({})" in notice.split("Started but not confirmed")[0]
 
     async def test_an_approved_call_is_listed_once_when_nothing_of_its_resume_is_stored(self, db):
         """The resume's approved ``tag`` starts and the process dies before anything of the resumed run is stored.
@@ -3399,6 +3401,110 @@ class TestSteeredMessages:
         await restored.close()
         assert notice.count("tag(") == 1, notice
         assert "green" not in notice
+
+    async def test_a_finished_call_whose_id_a_later_call_reuses_reads_as_finished_after_a_compaction(self, db):
+        """``measure(n=1)`` finishes; the next step calls ``measure(n=2)`` under the same id, and the process dies in
+        it, its span not stored. Memory is compacted on every step, so the turn's own part of it is not known, and
+        two calls with the id share one span: both read as ones that may have run, and the finished one could be
+        done again. The span's arguments are one call's alone: it is that call's."""
+        from timbal.core.memory_compaction import keep_last_n_messages
+
+        provider, store = db
+        hold = Gate()
+
+        async def measure(n: int) -> str:
+            if n == 2:
+                await hold.work()
+            return f"{n} meters"
+
+        async def note() -> str:
+            return "noted"
+
+        def model(messages):
+            if "cut off by a server restart" in last_user_text(messages):
+                return "recovered"
+            results = sum(1 for message in messages if message.role == "tool")
+            steps = [("note", "call-note", {}), ("measure", "call_0", {"n": 1}), ("measure", "call_0", {"n": 2})]
+            if results < len(steps):
+                name, call_id, arguments = steps[results]
+                call = ToolUseContent(id=call_id, name=name, input=arguments)
+                return Message(role="assistant", content=[call], stop_reason="tool_use")
+            return "done"
+
+        def agent():
+            return Agent(
+                name="agent",
+                model=TestModel(handler=model),
+                tools=[measure, note],
+                tracing_provider=provider,
+                memory_compaction=keep_last_n_messages(2),
+                memory_compaction_ratio=0.0,
+            )
+
+        session = ChatSession(agent(), session_store=store)
+        session.send("measure twice")
+        await asyncio.wait_for(hold.entered.wait(), 30)
+        await crash(session)
+        provider.crashed = False
+        restored = await ChatSession.from_store(agent(), store, session.id)
+        notice = restored._wakes[0].text
+        hold.release.set()
+        await restored.close()
+        completed, unconfirmed = notice.split("Started but not confirmed")
+        assert "measure({'n': 1})" in completed and "measure({'n': 1})" not in unconfirmed
+        assert "measure({'n': 2})" in unconfirmed and "meters" not in notice
+
+    async def test_two_approved_and_later_calls_that_read_the_same_once_masked_are_each_listed(self, db):
+        """``tag('green')`` is approved and runs; the next step runs ``tag('blue')`` under another id; nothing of the
+        resumed run is stored. A field redactor masks both labels, so the two read the same: matched by how they
+        read, the approved call stood for both, and the second, which ran, was not listed. Matched by id, each is
+        listed once."""
+
+        def mask_label(value):
+            if isinstance(value, dict):
+                return {key: "[masked]" if key == "label" else mask_label(item) for key, item in value.items()}
+            return value
+
+        provider, store = db
+        redacting = provider.configured(_trace_redactor=mask_label)
+        hold = Gate()
+
+        async def tag(label: str) -> str:
+            if label == "blue":
+                await hold.work()
+            return "tagged"
+
+        def model(messages):
+            if "cut off by a server restart" in last_user_text(messages):
+                return "recovered"
+            results = sum(1 for message in messages if message.role == "tool")
+            if results == 0:
+                call = ToolUseContent(id="call-green", name="tag", input={"label": "green"})
+            elif results == 1:
+                call = ToolUseContent(id="call-blue", name="tag", input={"label": "blue"})
+            else:
+                return "done"
+            return Message(role="assistant", content=[call], stop_reason="tool_use")
+
+        def agent():
+            tools = [Tool(name="tag", handler=tag, requires_approval=True)]
+            return Agent(name="agent", model=TestModel(handler=model), tools=tools, tracing_provider=redacting)
+
+        session = ChatSession(agent(), session_store=store)
+        session.send("tag it twice")
+        await records(session, "turn_finished", 1)
+        approval = next(event for event in session.log.peek()[0] if isinstance(event, ApprovalEvent))
+        redacting.crashed = True  # nothing of the resumed run is stored
+        session.resume({approval.approval_id: {"approved": True, "scope": "session"}})
+        await asyncio.wait_for(hold.entered.wait(), 30)
+        await crash(session)
+        redacting.crashed = provider.crashed = False
+        restored = await ChatSession.from_store(agent(), store, session.id)
+        notice = restored._wakes[-1].text if restored._wakes else ""
+        hold.release.set()
+        await restored.close()
+        assert notice.count("tag({'label': '[masked]'})") == 2, notice
+        assert "green" not in notice and "blue" not in notice
 
     async def test_a_redactor_that_edits_in_place_leaves_the_tools_arguments_alone(self, db):
         """The session records a call's arguments through the trace redactor before the call runs. Given the very
@@ -3501,7 +3607,7 @@ class TestSteeredMessages:
         provider.crashed = False
         restored = await ChatSession.from_store(agent(), store, session.id)
         completed, unconfirmed = restored._wakes[0].text.split("Started but not confirmed")
-        assert "charge({}) → worked" in completed and "later" not in completed  # "later({}) → worked" before
+        assert "charge({})" in completed and "later" not in completed  # "later({}) → worked" before
         assert "later({})" in unconfirmed and "charge" not in unconfirmed
         await records(restored, "turn_finished", 1, after=after_restore(restored))
         hold.release.set()
@@ -3655,8 +3761,7 @@ class TestSteeredMessages:
             assert "charge({'amount': 1})" in notice and '"also charge 2"' in notice
         else:
             completed, unconfirmed = notice.split("Started but not confirmed")
-            assert "charge({'amount': 1}) → charged 1" in completed
-            assert "charge({'amount': 2}) → charged 2" in completed
+            assert "charge({'amount': 1})" in completed and "charge({'amount': 2})" in completed
             assert "charge({'amount': 3})" in unconfirmed
         await records(restored, "turn_finished", 1, after=after_restore(restored))
         assert amounts == []
@@ -5467,7 +5572,8 @@ class TestAnswersAreStoredAsTheGateReadsThem:
         provider, store = db
         session, approval = await parked_on_a_price(provider, store, [])
         calls = session._approved_calls({approval.approval_id: answer})
-        assert [call.split("(")[0] for call in calls] == (["charge"] if approves else [])
+        assert [text.split("(")[0] for _, text in calls] == (["charge"] if approves else [])
+        assert all(call_id == approval.tool_call_id for call_id, _ in calls)
         await session.close()
 
 
