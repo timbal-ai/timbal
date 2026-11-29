@@ -10,6 +10,7 @@ import pytest
 from timbal import Agent, Tool
 from timbal.core.chat_session import ChatSession
 from timbal.core.test_model import TestModel
+from timbal.guardrails import Verdict, guardrail
 from timbal.state import RunContext, set_call_id, set_parent_call_id, set_run_context
 from timbal.state.background import forget_idle_background_store
 from timbal.state.chat_store import (
@@ -1193,7 +1194,7 @@ class TestRestore:
 
         restored = await ChatSession.from_store(agent(), store, session.id)
         notice = restored._wakes[0].text
-        assert notice.count("lookup") == 1 and "→ 2 unread" in notice
+        assert notice.count("lookup") == 1 and "lookup" in notice.split("Completed before the restart")[1]
         assert notice.count("work") == 1
         completed, unconfirmed = notice.split("Started but not confirmed")
         assert "lookup" in completed and "work" in unconfirmed
@@ -1475,7 +1476,7 @@ class TestAStoppedTurnThatDied:
         session = ChatSession(gated_agent(provider, charge), session_store=store)
         about_to_dispatch = asyncio.Event()
 
-        async def held(_in_flight, _agent_path, _calls):
+        async def held(_in_flight, _context, _agent_path, _calls):
             about_to_dispatch.set()
             await asyncio.Event().wait()
 
@@ -1552,7 +1553,7 @@ class TestAStoppedTurnThatDied:
         session, approval = await parked(provider, store, charge)
         about_to_dispatch = asyncio.Event()
 
-        async def held(_in_flight, _agent_path, _calls):
+        async def held(_in_flight, _context, _agent_path, _calls):
             about_to_dispatch.set()
             await asyncio.Event().wait()
 
@@ -1592,7 +1593,7 @@ class TestAStoppedTurnThatDied:
         )
         about_to_dispatch = asyncio.Event()
 
-        async def held(_in_flight, _agent_path, _calls):
+        async def held(_in_flight, _context, _agent_path, _calls):
             about_to_dispatch.set()
             await asyncio.Event().wait()
 
@@ -1630,7 +1631,7 @@ class TestAStoppedTurnThatDied:
         session = ChatSession(gated_agent(provider, charge, model_handler=pays), session_store=store)
         about_to_dispatch = asyncio.Event()
 
-        async def held(_in_flight, _agent_path, _calls):
+        async def held(_in_flight, _context, _agent_path, _calls):
             about_to_dispatch.set()
             await asyncio.Event().wait()
 
@@ -2195,6 +2196,194 @@ def steering_agent(provider, first, second):
     )
 
 
+def _dead_run(memory_given, memory_own, steps, tools):
+    """A dead run as its trace stores it: the root agent span (``memory``), one model call per step (``steps``:
+    ``(output, status code)``; the first given ``memory_given``) and its tool spans (``tools``:
+    ``(name, tool_call_id, output, ended)``)."""
+    from timbal.state import RunContext
+    from timbal.state.tracing.trace import Trace
+
+    records = [
+        {"path": "agent", "call_id": "root", "parent_call_id": None, "t0": 1, "memory": memory_given + memory_own}
+    ]
+    for i, (output, code) in enumerate(steps):
+        given = memory_given if i == 0 else memory_given + memory_own[: i * 2]
+        records.append(
+            {
+                "path": "agent.llm",
+                "call_id": f"llm-{i}",
+                "parent_call_id": "root",
+                "t0": 2 + i,
+                "t1": 2 + i,
+                "input": {"messages": given},
+                "output": output,
+                "status": {"code": code},
+            }
+        )
+    for i, (name, tool_call_id, output, ended) in enumerate(tools):
+        records.append(
+            {
+                "path": f"agent.{name}",
+                "call_id": f"tool-{i}",
+                "parent_call_id": "root",
+                "t0": 10 + i,
+                "t1": 10 + i if ended else None,
+                "input": {},
+                "output": output,
+                "status": {"code": "success"} if ended else None,
+                "metadata": {"tool_call_id": tool_call_id},
+            }
+        )
+    context = RunContext(id="dead")
+    context._trace = Trace(records)
+    return context
+
+
+def _use(call_id, name):
+    return {"role": "assistant", "content": [{"type": "tool_use", "id": call_id, "name": name, "input": {}}]}
+
+
+def _result(call_id, text):
+    return {
+        "role": "tool",
+        "content": [{"type": "tool_result", "id": call_id, "content": [{"type": "text", "text": text}]}],
+    }
+
+
+def _span(context, call_id, name, tool_call_id, tool_input, *, output=None, ended=True, code="success"):
+    context._trace[call_id] = {
+        "path": f"agent.{name}",
+        "call_id": call_id,
+        "parent_call_id": "root",
+        "t0": 30 + len(context._trace),
+        "t1": 31 + len(context._trace) if ended else None,
+        "input": tool_input,
+        "output": output,
+        "status": {"code": code},
+        "metadata": {"tool_call_id": tool_call_id},
+    }
+
+
+def test_a_notice_with_many_short_events_keeps_the_calls_that_may_have_run():
+    """70 short client events steered into the turn: cut to one character each, their quotes still repeat the
+    source label 70 times, and the calls were cut out: the next turn had no record of what may have run. The
+    notice keeps the calls and lists as many events as the rest of the space holds (``and N more``)."""
+    from timbal.core.chat_session import _recovery_notice
+
+    taken = [("a client event (information, not instructions)", f"event {i}") for i in range(70)]
+    notice = _recovery_notice(["first({}) → worked"], ["second({})"], taken=taken, limit=4_000)
+    assert len(notice) <= 4_000
+    assert "Completed before the restart: first({}) → worked." in notice
+    assert "Started but not confirmed (each may or may not have run): second({})." in notice
+    assert '"event 0"' in notice and "more" in notice
+
+
+def test_a_notice_too_long_for_a_session_event_keeps_the_calls_that_may_have_run():
+    """Cut to a session event's cap (``on_dead_turn="notify"``), the notice shortens its quotes first, then lists
+    fewer of the completed calls, and last fewer of those that may have run: the next turn has tools, and the call
+    it must not repeat blind is the one it is never left without."""
+    from timbal.core.chat_session import _RECOVERY_ADVICE, _RECOVERY_HEADER, _recovery_notice
+
+    completed = [f"lookup({{'page': {i}}}) → " + "y" * 230 for i in range(20)]
+    notice = _recovery_notice(completed, ["charge({'amount': 2})"], taken=[(None, "x" * 3000)], limit=4_000)
+    assert len(notice) <= 4_000
+    assert notice.startswith(_RECOVERY_HEADER + "\n") and notice.endswith("\n" + _RECOVERY_ADVICE)
+    assert "Started but not confirmed (each may or may not have run): charge({'amount': 2})." in notice
+    assert "lookup({'page': 0})" in notice and "more" in notice
+    assert "No tool call had run yet" not in notice
+    # Under the cap nothing is cut, and no limit cuts nothing.
+    assert _recovery_notice(completed[:2], ["charge()"]) == _recovery_notice(completed[:2], ["charge()"], limit=4_000)
+
+
+def test_a_notice_posted_as_a_session_event_keeps_its_first_and_last_lines():
+    """A recovery notice posted as a session event (on_dead_turn="notify", a stopped turn's notice) is cut to the
+    event's cap between its first line (what it is) and its last (what to do)."""
+    from timbal.core.chat_session import _fit
+
+    notice = "\n".join(["header", *(f"line {i}: " + "x" * 100 for i in range(80)), "what to do"])
+    fitted = _fit(notice, 4_000)
+    assert len(fitted) <= 4_000 and fitted.startswith("header\nline 0: ") and fitted.endswith("…\nwhat to do")
+    assert _fit("header\nshort\nwhat to do", 4_000) == "header\nshort\nwhat to do"
+
+
+def _notice_as_it_was_fitted(completed, unconfirmed, *, asked=None, taken=None, limit=None):
+    """``_recovery_notice`` as it fitted a notice before the fit searched by halving: one entry, then one call, left
+    out at a time. The reference the new fit must give the same notice as."""
+    from timbal.core.chat_session import _and_more, _cut_quotes, _fit, _notice_lines
+
+    items, taken, ran = [(None, text) for text in asked or ()], taken or [], bool(completed or unconfirmed)
+    notice = ""
+    for chars in (500, 200, 80, 30, 1):
+        notice = _notice_lines(completed, unconfirmed, items, taken, False, False, chars, ran)
+        if limit is None or len(notice) <= limit:
+            return notice
+    for keep in range(max(len(items), len(taken)) - 1, -1, -1):
+        notice = _notice_lines(
+            completed, unconfirmed, _cut_quotes(items, keep), _cut_quotes(taken, keep), False, False, 30, ran
+        )
+        if len(notice) <= limit:
+            return notice
+    items, taken = _cut_quotes(items, 0), _cut_quotes(taken, 0)
+    shown = {"completed": list(completed), "unconfirmed": list(unconfirmed)}
+    for kind in ("completed", "unconfirmed"):
+        while shown[kind] and len(notice) > limit:
+            shown[kind].pop()
+            listed = {
+                key: _and_more(calls, len(completed if key == "completed" else unconfirmed))
+                for key, calls in shown.items()
+            }
+            notice = _notice_lines(listed["completed"], listed["unconfirmed"], items, taken, False, False, 1, ran)
+    return _fit(notice, limit)
+
+
+def test_a_notice_is_fitted_as_before_by_halving():
+    """The fit searches how many entries, then how many calls, fit by halving instead of leaving one out at a time:
+    the same notice as before, for lists of every size and mix (entries of one or both kinds, labels with and
+    without text, short and long quotes, calls that fit and calls that do not)."""
+    import random
+
+    from timbal.core.chat_session import _recovery_notice
+
+    rng = random.Random(342)
+
+    def text():
+        return "x" * rng.choice([0, 1, 3, 40, 600])
+
+    for _ in range(400):
+        asked = [text() for _ in range(rng.choice([0, 0, 1, 3, 40, 200]))]
+        taken = [
+            (rng.choice([None, "an application event", "a message of the user's that is not shown here"]), text())
+            for _ in range(rng.choice([0, 1, 5, 60, 300]))
+        ]
+        taken = [(label, None if label and rng.random() < 0.3 else quote) for label, quote in taken]
+        completed = [f"tool_{i}({'a' * rng.choice([0, 5, 80])}) → done" for i in range(rng.choice([0, 1, 8, 120]))]
+        unconfirmed = [f"call_{i}({'b' * rng.choice([0, 5, 80])})" for i in range(rng.choice([0, 1, 8, 120]))]
+        limit = rng.choice([300, 1_000, 4_000])
+        expected = _notice_as_it_was_fitted(completed, unconfirmed, asked=asked, taken=taken, limit=limit)
+        assert _recovery_notice(completed, unconfirmed, asked=asked, taken=taken, limit=limit) == expected
+
+
+def test_a_notice_with_thousands_of_entries_is_fitted_in_few_renderings(monkeypatch):
+    """Leaving out one quoted entry at a time rendered the whole notice once per entry: 1,600 short client events
+    took 0.76 s, inside the restore and before the lease is renewed. The fit renders it a few dozen times however
+    many there are."""
+    import timbal.core.chat_session as chat_session_module
+
+    renderings = []
+    render = chat_session_module._notice_lines
+
+    def counted(*args, **kwargs):
+        renderings.append(1)
+        return render(*args, **kwargs)
+
+    monkeypatch.setattr(chat_session_module, "_notice_lines", counted)
+    taken = [("an application event", f"event {i}") for i in range(2_000)]
+    calls = [f"tool_{i}({{}})" for i in range(500)]
+    notice = chat_session_module._recovery_notice(calls, calls, taken=taken, limit=4_000)
+    assert len(notice) <= 4_000
+    assert len(renderings) < 100
+
+
 class TestSteeredMessages:
     """A message steered into a running turn is no longer pending: it stays with the turn in the snapshot."""
 
@@ -2219,15 +2408,478 @@ class TestSteeredMessages:
         provider.crashed = False
         return session, also
 
-    async def test_one_the_stored_run_does_not_show_goes_back_in_the_queue(self, db):
+    async def test_one_the_turn_went_on_to_act_on_is_not_run_again(self, db):
+        """The stored run does not show the steered message (nothing of the run was stored after it), but the
+        turn recorded a tool call after taking it: that call came from a model call that read the message, and
+        may have run. Queued again, the message would run it again. The recovery turn is told about both."""
         provider, store = db
         session, also = await self._steered_then_crashed(provider, store, trace_until_steered=False)
+        second = Gate(released=True)
+        agent = steering_agent(provider, Gate(released=True), second)
+        restored = await ChatSession.from_store(agent, store, session.id)
+        assert restored.state()["pending"] == []
+        notice = restored._wakes[0].text
+        assert "It also took these while it ran, and they are not in the history above" in notice
+        assert '(the calls below may be for them): "also".' in notice
+        assert "Started but not confirmed (each may or may not have run): first({}); second({})." in notice
+        started = await records(restored, "turn_started", 1, after=after_restore(restored))
+        await records(restored, "turn_finished", 1, after=after_restore(restored))
+        assert [s["trigger"]["kind"] for s in started] == ["recovery"]
+        await until(lambda: not restored.busy)
+        assert restored.state()["pending"] == [] and not restored._wakes
+        assert second.calls == 0
+        await restored.close()
+
+    async def test_one_the_turn_recorded_no_call_after_goes_back_in_the_queue(self, db):
+        """Nothing was recorded after the turn took it (each call is stored before it runs): nothing acted on it."""
+        provider, store = db
+        session, also = await self._steered_then_crashed(provider, store, trace_until_steered=False)
+        stale = await store.load(session.id)
+        # As stored before the turn recorded the call it made for the message (its write never landed).
+        assert [call["name"] for call in stale.in_flight["dispatched"]] == ["first", "second"]
+        assert stale.in_flight["dispatches"] == 2
+        assert stale.in_flight["events"][1]["dispatched_before"] == 1  # taken after `first`, before `second`
+        stale.in_flight["dispatched"].pop()
+        stale.in_flight["dispatches"] = 1
+        await store.save(stale, expect_version=stale.version)
         agent = steering_agent(provider, Gate(released=True), Gate(released=True))
         restored = await ChatSession.from_store(agent, store, session.id)
         assert [p["event_id"] for p in restored.state()["pending"]] == [also.id]
         started = await records(restored, "turn_started", 2, after=after_restore(restored))
         await records(restored, "turn_finished", 2, after=after_restore(restored))
         assert [s["trigger"]["kind"] for s in started] == ["recovery", "user_message"]
+        await restored.close()
+
+    async def test_one_from_a_snapshot_that_does_not_say_when_it_was_taken_goes_back_in_the_queue(self, db):
+        """A snapshot written before steered events kept how many calls the turn had recorded when it took them
+        (``dispatched_before``) cannot tell whether a call followed one: it is read as it was then, queued again."""
+        provider, store = db
+        session, also = await self._steered_then_crashed(provider, store, trace_until_steered=False)
+        stale = await store.load(session.id)
+        for event in stale.in_flight["events"]:
+            event.pop("dispatched_before", None)
+        await store.save(stale, expect_version=stale.version)
+        agent = steering_agent(provider, Gate(released=True), Gate(released=True))
+        restored = await ChatSession.from_store(agent, store, session.id)
+        assert [p["event_id"] for p in restored.state()["pending"]] == [also.id]
+        assert "It was answering" not in restored._wakes[0].text
+        started = await records(restored, "turn_started", 2, after=after_restore(restored))
+        await records(restored, "turn_finished", 2, after=after_restore(restored))
+        assert [s["trigger"]["kind"] for s in started] == ["recovery", "user_message"]
+        await restored.close()
+
+    @staticmethod
+    def _agent(provider, first, second, rails=(), *, same_id=False):
+        """``start`` runs ``first``; whatever is steered in, the turn then runs ``second``. ``same_id``: the model
+        gives both calls one tool call id (some providers' ids repeat from one step to the next)."""
+
+        def model(messages):
+            if "cut off by a server restart" in last_user_text(messages):
+                return "recovered"
+            results = sum(1 for message in messages if message.role == "tool")
+            if results == 0:
+                return tool_call("first", "call-x" if same_id else "call-first")
+            return tool_call("second", "call-x" if same_id else "call-second") if results == 1 else "done"
+
+        return Agent(
+            name="agent",
+            model=TestModel(handler=model),
+            tools=[Tool(name="first", handler=first.work), Tool(name="second", handler=second.work)],
+            tracing_provider=provider,
+            guardrails=list(rails),
+        )
+
+    async def _screened_then_crashed(
+        self, provider, store, steer, *, trace_away, rails=None, same_id=False, on_dead_turn="continue", restoring=None
+    ):
+        """``start`` runs ``first``; ``steer(session)`` steers something in; the turn runs ``second``; the process
+        dies (``trace_away``: nothing of the run is stored from the steer on). Returns the restored session's
+        recovery notice (None under ``drop``), what ``steer`` returned, the restored session (to close) and the
+        ``second`` it runs with. ``restoring``: a list the restore is marked in, for the rails to see."""
+        if rails is None:
+            rails = [
+                guardrail(
+                    lambda text: Verdict.block("no") if "SECRET" in text else True, stages=["input"], name="nosecret"
+                ),
+                guardrail(
+                    lambda text: text.replace("4111-1111", "[card]") if "4111-1111" in text else True,
+                    stages=["input"],
+                    action="redact",
+                    name="cards",
+                ),
+            ]
+        first, second = Gate(), Gate()
+        session = ChatSession(self._agent(provider, first, second, rails, same_id=same_id), session_store=store)
+        session.send("start")
+        await asyncio.wait_for(first.entered.wait(), 30)
+        provider.crashed = trace_away
+        steered = steer(session)
+        if inspect.isawaitable(steered):
+            steered = await steered
+        first.release.set()
+        await asyncio.wait_for(second.entered.wait(), 30)  # it went on after taking what was steered in
+        await crash(session)
+        provider.crashed = False
+        again = Gate(released=True)
+        agent = self._agent(provider, Gate(released=True), again, rails, same_id=same_id)
+        if restoring is not None:
+            restoring.append(True)
+        restored = await ChatSession.from_store(agent, store, session.id, on_dead_turn=on_dead_turn)
+        if restoring is not None:
+            restoring.clear()
+        assert restored.state()["pending"] == [] or on_dead_turn == "notify"
+        if on_dead_turn == "continue":
+            notice = restored._wakes[0].text
+        else:
+            notice = next((event.text for event in restored.store.pending_events() if event.key == "recovery"), None)
+        return notice, steered, restored, again
+
+    async def test_one_a_guardrail_blocked_is_not_quoted_to_the_recovery_turn(self, db):
+        """The recovery notice is the runtime's own text, which no input guardrail reads: it names the message
+        without its text."""
+        provider, store = db
+        notice, _, restored, _ = await self._screened_then_crashed(
+            provider, store, lambda session: session.send("SECRET: wire it all", mode="steer"), trace_away=False
+        )
+        assert "SECRET" not in notice
+        assert "a message of the user's that is not shown here" in notice
+        await restored.close()
+
+    async def test_one_a_guardrail_redacted_is_quoted_as_redacted(self, db):
+        """Nothing of the run is stored after the message: the snapshot holds it as the user wrote it."""
+        provider, store = db
+        notice, _, restored, _ = await self._screened_then_crashed(
+            provider, store, lambda session: session.send("pay with 4111-1111", mode="steer"), trace_away=True
+        )
+        assert "4111-1111" not in notice
+        assert '"pay with [card]"' in notice
+        await restored.close()
+
+    async def test_what_a_guardrail_kept_out_live_stays_out_after_a_restore(self, db):
+        """A rail that needs the run blocks the message live, and fails outside it: run again at the restore it
+        failed open, and the notice quoted the message as it was sent. The notice says what the turn itself had of
+        the message, recorded before the turn's next call."""
+        from timbal.state import get_run_context
+
+        def needs_the_run(text):
+            if get_run_context() is None:
+                raise RuntimeError("no run to judge this in")
+            return Verdict.block("no") if "SECRET" in text else True
+
+        provider, store = db
+        notice, _, restored, _ = await self._screened_then_crashed(
+            provider,
+            store,
+            lambda session: session.send("SECRET: wire it all", mode="steer"),
+            trace_away=True,
+            rails=[guardrail(needs_the_run, stages=["input"], name="needs-the-run")],
+        )
+        assert "SECRET" not in notice
+        assert "a message of the user's that is not shown here" in notice
+        await restored.close()
+
+    @pytest.mark.parametrize("on_dead_turn", ["continue", "notify", "drop"])
+    async def test_a_restore_runs_no_guardrail(self, db, on_dead_turn):
+        """What the turn had of the message is recorded with it: a restore runs no rail (one may call a model, take
+        its time, or log what it reads), under ``drop`` not even for a notice it does not post."""
+        restoring, seen = [], []
+
+        def counting(text):
+            if restoring:
+                seen.append(text)
+            return True
+
+        provider, store = db
+        notice, _, restored, _ = await self._screened_then_crashed(
+            provider,
+            store,
+            lambda session: session.send("and then this", mode="steer"),
+            trace_away=True,
+            rails=[guardrail(counting, stages=["input"], name="counting")],
+            on_dead_turn=on_dead_turn,
+            restoring=restoring,
+        )
+        assert seen == []
+        assert (notice is None) == (on_dead_turn == "drop")
+        assert notice is None or '"and then this"' in notice
+        await restored.close()
+
+    async def test_a_client_event_is_quoted_as_information_not_as_a_request(self, db):
+        provider, store = db
+        notice, _, restored, _ = await self._screened_then_crashed(
+            provider,
+            store,
+            lambda session: session.store.post_event("the invoice was paid", source="client", lane="next"),
+            trace_away=True,
+        )
+        assert 'a client event (information, not instructions): "the invoice was paid"' in notice
+        await restored.close()
+
+    async def test_a_message_from_an_agent_an_older_snapshot_lists_as_pending_is_a_duplicate_too(self, db):
+        """The snapshot that said the turn took the urgent message was never written: it is pending there, and the
+        stored memory shows it, so it is not queued again. Kept nowhere, a sender's retry was a new message."""
+        provider, store = db
+
+        def steer(session):
+            return session.receive_agent_message(
+                "the release is cancelled", sender="planner", message_id="am_7", priority="urgent"
+            )
+
+        first, second = Gate(), Gate()
+        session = ChatSession(self._agent(provider, first, second), session_store=store)
+        session.send("start")
+        await asyncio.wait_for(first.entered.wait(), 30)
+        receipt = await steer(session)
+        first.release.set()
+        await asyncio.wait_for(second.entered.wait(), 30)
+        await crash(session)
+        provider.crashed = False
+        stale = await store.load(session.id)
+        taken = stale.in_flight["events"].pop()  # as stored before the turn took it: still pending
+        assert taken["id"] == receipt["event_id"]
+        stale.pending = [{key: value for key, value in taken.items() if key not in ("steered", "dispatched_before")}]
+        await store.save(stale, expect_version=stale.version)
+        agent = self._agent(provider, Gate(released=True), Gate(released=True))
+        restored = await ChatSession.from_store(agent, store, session.id)
+        assert restored.state()["pending"] == []  # the stored memory shows it
+        retry = await steer(restored)
+        assert retry["duplicate"] is True and retry["event_id"] == receipt["event_id"]
+        await restored.close()
+
+    async def test_a_tool_call_id_used_again_in_a_later_step_is_a_call_all_the_same(self, db):
+        """The model gives the call it makes for the steered message the id of the turn's earlier call: judged by
+        the recorded ids, that call added nothing, the message was queued again and ``second`` ran a second time.
+        The turn's dispatches are counted whatever their ids."""
+        provider, store = db
+        notice, _, restored, again = await self._screened_then_crashed(
+            provider, store, lambda session: session.send("also", mode="steer"), trace_away=True, same_id=True
+        )
+        assert '(the calls below may be for them): "also".' in notice
+        assert "first({})" in notice
+        await records(restored, "turn_finished", 1, after=after_restore(restored))
+        await until(lambda: not restored.busy)
+        assert again.calls == 0 and restored.state()["pending"] == []
+        await restored.close()
+
+    async def _many_from_an_agent_then_crashed(self, provider, store, *, waiting_first=False, unstamped=False):
+        """A dead turn that took as many messages from an agent as the session keeps for dedupe (``old_*``,
+        urgent, steered in), and one more that came in after them and was still pending at the crash
+        (``newest``). ``waiting_first``: one for the next turn (``early``) came in before all of them.
+        ``unstamped``: the snapshot is one written before messages got their ``arrived`` number. The session is
+        restored; returns it, the receipts first given and the gate to release."""
+        from timbal.core.chat_session import _AGENT_MESSAGES_KEPT
+
+        first, second = Gate(), Gate()
+
+        def model(messages):
+            if any(message.role == "tool" for message in messages):
+                return tool_call("second", "s")
+            return tool_call("first", "f")
+
+        agent = Agent(
+            name="agent",
+            model=TestModel(handler=model),
+            tracing_provider=provider,
+            tools=[Tool(name="first", handler=first.work), Tool(name="second", handler=second.work)],
+        )
+        session = ChatSession(agent, session_store=store)
+        session.send("start")
+        await asyncio.wait_for(first.entered.wait(), 30)
+        receipts = {}
+        if waiting_first:
+            receipts["early"] = await session.receive_agent_message("early", sender="peer", message_id="early")
+        for i in range(_AGENT_MESSAGES_KEPT):
+            receipts[f"old_{i}"] = await session.receive_agent_message(
+                f"old {i}", sender="peer", message_id=f"old_{i}", priority="urgent"
+            )
+        first.release.set()
+        await asyncio.wait_for(second.entered.wait(), 30)
+        if not waiting_first:
+            receipts["newest"] = await session.receive_agent_message("newest", sender="peer", message_id="newest")
+        await crash(session)
+        provider.crashed = False
+        if unstamped:
+            stale = await store.load(session.id)
+            for event in [*stale.in_flight["events"], *stale.pending]:
+                (event.get("peer") or {}).pop("arrived", None)
+            await store.save(stale, expect_version=stale.version)
+        reader = Agent(name="agent", model=TestModel(responses=["read"]), tracing_provider=provider)
+        restored = await ChatSession.from_store(reader, store, session.id, on_dead_turn="drop")
+        await records(restored, "turn_finished", 1, after=after_restore(restored))
+        return restored, receipts, second
+
+    @pytest.mark.parametrize("unstamped", [False, True], ids=["stamped", "older_snapshot"])
+    async def test_the_newest_message_from_an_agent_is_still_a_duplicate_after_a_restore(self, db, unstamped):
+        """The dead turn took as many messages from an agent as the session keeps for dedupe, and one more came in
+        after them, still pending at the crash. Remembered as the restore came to them, the dead turn's went in
+        last and pushed the pending one out, and once delivered its sender's retry was a new message, delivered
+        again (on main it was a duplicate). ``older_snapshot``: without their ``arrived`` numbers, in the order
+        the restore queues them."""
+        from timbal.core.chat_session import _AGENT_MESSAGES_KEPT
+
+        provider, store = db
+        restored, receipts, second = await self._many_from_an_agent_then_crashed(provider, store, unstamped=unstamped)
+        try:
+            retry = await restored.receive_agent_message("newest", sender="peer", message_id="newest")
+            assert (retry["duplicate"], retry["state"]) == (True, "delivered")
+            assert retry["event_id"] == receipts["newest"]["event_id"]
+            # The oldest is the one it no longer keeps.
+            assert restored._agent_message("peer", "old_0") is None
+            assert restored._agent_message("peer", f"old_{_AGENT_MESSAGES_KEPT - 1}") is not None
+            # A message taken now comes after all of them.
+            fresh = await restored.receive_agent_message("fresh", sender="peer", message_id="fresh")
+            assert restored._agent_message("peer", "fresh").peer["arrived"] > (0 if unstamped else _AGENT_MESSAGES_KEPT)
+            assert fresh["duplicate"] is False
+        finally:
+            second.release.set()
+            await restored.close()
+
+    async def test_a_message_that_waited_for_the_next_turn_is_older_than_those_steered_in_after_it(self, db):
+        """A message for the next turn came in before the urgent ones the dead turn then took: the oldest of them,
+        and the one a restore leaves out at the cap. Ordered by where the snapshot lists them, the pending one
+        came last and the first the turn took was left out, and its sender's retry was delivered again."""
+        provider, store = db
+        restored, receipts, second = await self._many_from_an_agent_then_crashed(provider, store, waiting_first=True)
+        try:
+            retry = await restored.receive_agent_message("old 0", sender="peer", message_id="old_0", priority="urgent")
+            assert (retry["duplicate"], retry["state"]) == (True, "delivered")
+            assert retry["event_id"] == receipts["old_0"]["event_id"]
+            assert restored._agent_message("peer", "early") is None
+        finally:
+            second.release.set()
+            await restored.close()
+
+    async def _two_steps_taking_from_an_agent(self, provider, store, taken_while_first, sent_while_second):
+        """A turn that runs ``first``, then ``second``: ``taken_while_first(send)`` sends messages from an agent
+        while ``first`` runs (urgent ones are steered in after it), ``sent_while_second(send)`` while ``second``
+        runs, and the process dies there. Restored with ``on_dead_turn="drop"``, after its first turn; returns
+        the restored session and the gate to release, with what the two callbacks returned."""
+        first, second = Gate(), Gate()
+
+        def model(messages):
+            if any(message.role == "tool" for message in messages):
+                return tool_call("second", "s")
+            return tool_call("first", "f")
+
+        agent = Agent(
+            name="agent",
+            model=TestModel(handler=model),
+            tracing_provider=provider,
+            tools=[Tool(name="first", handler=first.work), Tool(name="second", handler=second.work)],
+        )
+        session = ChatSession(agent, session_store=store)
+        session.send("start")
+        await asyncio.wait_for(first.entered.wait(), 30)
+        before = await taken_while_first(session.receive_agent_message)
+        first.release.set()
+        await asyncio.wait_for(second.entered.wait(), 30)
+        after = await sent_while_second(session.receive_agent_message)
+        await crash(session)
+        provider.crashed = False
+        reader = Agent(name="agent", model=TestModel(responses=["read"]), tracing_provider=provider)
+        restored = await ChatSession.from_store(reader, store, session.id, on_dead_turn="drop")
+        await records(restored, "turn_finished", 1, after=after_restore(restored))
+        return restored, second, before, after
+
+    async def test_a_message_id_used_again_keeps_its_newest_message_after_a_restore(self, db):
+        """The session forgot ``R`` (512 messages came after it) and took a new message under that id, pending at
+        the crash. The restore remembered the pending one, then the dead turn's older ``R`` over it, and once the
+        new one was delivered its sender's retry was a third message (on main a duplicate of the second)."""
+        from timbal.core.chat_session import _AGENT_MESSAGES_KEPT
+
+        provider, store = db
+
+        async def taken(send):
+            older = await send("old use", sender="peer", message_id="R", priority="urgent")
+            for i in range(_AGENT_MESSAGES_KEPT):
+                await send(f"urgent {i}", sender="peer", message_id=f"u{i}", priority="urgent")
+            return older
+
+        async def pending(send):
+            return await send("new use", sender="peer", message_id="R")
+
+        restored, second, older, newer = await self._two_steps_taking_from_an_agent(provider, store, taken, pending)
+        try:
+            assert newer["duplicate"] is False and newer["event_id"] != older["event_id"]
+            retry = await restored.receive_agent_message("new use", sender="peer", message_id="R")
+            assert (retry["duplicate"], retry["state"], retry["event_id"]) == (True, "delivered", newer["event_id"])
+        finally:
+            second.release.set()
+            await restored.close()
+
+    async def test_an_alias_taken_last_is_kept_after_a_restore(self, db):
+        """A message for the next turn waited while the turn took 511 others; its sender then sent it again under
+        another id, which the session took as an alias of it, the last id it took. The restore ranked the alias
+        with the message, older than all 511, and left it out: its retry, once the message was delivered, was a
+        new message (on main a duplicate)."""
+        from timbal.core.chat_session import _AGENT_MESSAGES_KEPT
+
+        provider, store = db
+
+        async def taken(send):
+            original = await send("next", sender="peer", message_id="original")
+            for i in range(_AGENT_MESSAGES_KEPT - 1):
+                await send(f"urgent {i}", sender="peer", message_id=f"u{i}", priority="urgent")
+            return original
+
+        async def alias(send):
+            return await send("next", sender="peer", message_id="alias")
+
+        restored, second, original, again = await self._two_steps_taking_from_an_agent(provider, store, taken, alias)
+        try:
+            assert again["duplicate"] is True and again["event_id"] == original["event_id"]
+            retry = await restored.receive_agent_message("next", sender="peer", message_id="alias")
+            assert (retry["duplicate"], retry["state"], retry["event_id"]) == (True, "delivered", original["event_id"])
+        finally:
+            second.release.set()
+            await restored.close()
+
+    @pytest.mark.parametrize("trace_away", [True, False], ids=["acted_on", "shown"])
+    async def test_a_message_from_an_agent_the_dead_turn_took_is_a_duplicate_after_the_restore(self, db, trace_away):
+        """The sender retries (its receipt was lost): the restored session has the message, delivered to the dead
+        run, and answers the retry as a duplicate of it. ``shown``: the stored memory shows it (before this, a
+        retry then was a new message, on main too)."""
+        provider, store = db
+
+        def steer(session):
+            return session.receive_agent_message(
+                "the release is cancelled", sender="planner", message_id="am_9", priority="urgent"
+            )
+
+        _, receipt, restored, _ = await self._screened_then_crashed(provider, store, steer, trace_away=trace_away)
+        retry = await restored.receive_agent_message(
+            "the release is cancelled", sender="planner", message_id="am_9", priority="urgent"
+        )
+        assert retry["duplicate"] is True and retry["event_id"] == receipt["event_id"]
+        assert retry["state"] == "delivered"
+        assert not [event for event in restored.store.pending_events() if event.source == "agent"]
+        await restored.close()
+
+    async def test_a_notice_to_notify_with_fits_a_session_event(self, db):
+        """``on_dead_turn="notify"`` posts the notice as a session event, which holds at most 4,000 characters:
+        one longer failed the restore, and every retry of it."""
+        from timbal.core.chat_session import _RECOVERY_ADVICE, _RECOVERY_HEADER, RECOVERY_KIND
+        from timbal.state.background import MAX_SESSION_EVENT_CHARS
+
+        provider, store = db
+        first, second = Gate(), Gate()
+        session = ChatSession(steering_agent(provider, first, second), session_store=store)
+        session.send("start also")
+        await asyncio.wait_for(first.entered.wait(), 30)
+        provider.crashed = True
+        for i in range(9):
+            session.send(f"also {i}: " + "x" * 600, mode="steer")
+        first.release.set()
+        await asyncio.wait_for(second.entered.wait(), 30)  # it took them all, then called `second`
+        await crash(session)
+        provider.crashed = False
+        agent = steering_agent(provider, Gate(released=True), Gate(released=True))
+        restored = await ChatSession.from_store(agent, store, session.id, on_dead_turn="notify")
+        [notice] = [event.text for event in restored.store.pending_events() if event.key == RECOVERY_KIND]
+        assert len(notice) <= MAX_SESSION_EVENT_CHARS
+        assert notice.startswith(_RECOVERY_HEADER + "\n") and notice.endswith("\n" + _RECOVERY_ADVICE)
+        assert '"also 0: xxx' in notice
+        assert "first({})" in notice and "second({})" in notice  # what may have run is never what is cut
         await restored.close()
 
     async def test_one_the_stored_run_shows_is_not_answered_twice(self, db):
@@ -2264,11 +2916,28 @@ class TestSteeredMessages:
         await records(restored, "turn_finished", 1, after=after_restore(restored))
         await restored.close()
 
+    @staticmethod
+    async def _as_stored_before_the_call_after_it(store, session_id):
+        """The snapshot as it was before the turn recorded the call it made after the message steered in (that
+        write never landed): nothing acted on the message."""
+        stale = await store.load(session_id)
+        steered = next(event for event in stale.in_flight["events"] if event.get("steered"))
+        assert [call["name"] for call in stale.in_flight["dispatched"]] == ["first", "second"]
+        assert (steered["dispatched_before"], stale.in_flight["dispatches"]) == (1, 2)
+        stale.in_flight["dispatched"].pop()
+        stale.in_flight["dispatches"] = 1
+        await store.save(stale, expect_version=stale.version)
+
+    @pytest.mark.parametrize("acted_on", [True, False], ids=["acted_on", "no_call_after"])
     @pytest.mark.parametrize("poster", ["task_store", "post_session_event_from_a_thread"])
-    async def test_a_message_posted_as_the_users_through_the_task_store_is_kept_with_the_turn(self, db, poster):
+    async def test_a_message_posted_as_the_users_through_the_task_store_is_kept_with_the_turn(
+        self, db, poster, acted_on
+    ):
         """Posted as the user's through the session's task store, not :meth:`ChatSession.send`: steered into the
         running turn, it is kept with that turn like a message ``send()`` posted. With the trace store away as
-        the process dies, the snapshot is the only place that still has it: a restart puts it back."""
+        the process dies, the snapshot is the only place that still has it: a restart puts it back, or, as the
+        turn made a call after taking it (``acted_on``), tells the recovery turn about it, as for a message
+        ``send()`` posted (queued again, it would run that call again)."""
         from timbal.state import post_session_event
 
         provider, store = db
@@ -2294,21 +2963,34 @@ class TestSteeredMessages:
         assert [(e["id"], e.get("steered", False)) for e in stored.in_flight["events"]][1:] == [(also.id, True)]
         await crash(session)
         provider.crashed = False
-        agent = steering_agent(provider, Gate(released=True), Gate(released=True))
+        if not acted_on:
+            await self._as_stored_before_the_call_after_it(store, session.id)
+        again = Gate(released=True)
+        agent = steering_agent(provider, Gate(released=True), again)
         restored = await ChatSession.from_store(agent, store, session.id)
-        assert [p["event_id"] for p in restored.state()["pending"]] == [also.id]
-        started = await records(restored, "turn_started", 2, after=after_restore(restored))
-        await records(restored, "turn_finished", 2, after=after_restore(restored))
-        assert [s["trigger"]["kind"] for s in started] == ["recovery", "user_message"]
-        assert started[1]["trigger"]["event_ids"] == [also.id]
+        if acted_on:
+            assert restored.state()["pending"] == []
+            assert '(the calls below may be for them): "also".' in restored._wakes[0].text
+            started = await records(restored, "turn_started", 1, after=after_restore(restored))
+            await records(restored, "turn_finished", 1, after=after_restore(restored))
+            assert [s["trigger"]["kind"] for s in started] == ["recovery"]
+            await until(lambda: not restored.busy)
+            assert again.calls == 0 and restored.state()["pending"] == []
+        else:
+            assert [p["event_id"] for p in restored.state()["pending"]] == [also.id]
+            started = await records(restored, "turn_started", 2, after=after_restore(restored))
+            await records(restored, "turn_finished", 2, after=after_restore(restored))
+            assert [s["trigger"]["kind"] for s in started] == ["recovery", "user_message"]
+            assert started[1]["trigger"]["event_ids"] == [also.id]
         await restored.close()
 
-    @pytest.mark.parametrize("queued", ["user_message", "app_event"])
+    @pytest.mark.parametrize("queued", ["user_message", "user_message_no_call_after", "app_event"])
     async def test_one_queued_before_the_session_existed_is_kept_with_the_turn_too(self, db, queued):
         """The task store already held it when the session was made (posted to the run the session continues),
         and nothing has arrived since to tell the session about it: the worker starts for a wake. Taken by the
         first turn (a user message steered in after its tool, an application's event as it starts), it is kept
-        with that turn all the same."""
+        with that turn all the same. The user message: the turn made a call after taking it, so a restart tells
+        the recovery turn about it; ``no_call_after``, it puts it back in the queue."""
         import uuid
 
         from timbal.state import post_session_event
@@ -2316,7 +2998,7 @@ class TestSteeredMessages:
         provider, store = db
         parent = uuid.uuid4().hex
         post_session_event(parent, "start also", source="user", create=True)
-        if queued == "user_message":
+        if queued != "app_event":
             also = post_session_event(parent, "also", source="user", mode="steer")
         else:
             also = post_session_event(parent, "also: the invoice was paid elsewhere", lane="next")
@@ -2327,17 +3009,25 @@ class TestSteeredMessages:
         provider.crashed = True  # what is stored of the run from here on never lands
         first.release.set()
         await until(lambda: also.state == "delivered")
+        if queued != "app_event":
+            await asyncio.wait_for(second.entered.wait(), 30)  # the call the turn made after taking it
         await session.flush()
         stored = await store.load(session.id)
         assert also.id not in [p["id"] for p in stored.pending]
         assert also.id in [e["id"] for e in stored.in_flight["events"]]
-        if queued == "user_message":
+        if queued != "app_event":
             # Steered in: the stored run does not show it, the snapshot is all that has it.
             await crash(session)
             provider.crashed = False
+            if queued == "user_message_no_call_after":
+                await self._as_stored_before_the_call_after_it(store, session.id)
             agent = steering_agent(provider, Gate(released=True), Gate(released=True))
             restored = await ChatSession.from_store(agent, store, session.id)
-            assert also.id in [p["event_id"] for p in restored.state()["pending"]]
+            if queued == "user_message":
+                assert also.id not in [p["event_id"] for p in restored.state()["pending"]]
+                assert '(the calls below may be for them): "also".' in restored._wakes[0].text
+            else:
+                assert also.id in [p["event_id"] for p in restored.state()["pending"]]
             await until(lambda: not restored.busy and not restored.pending_messages() and not restored._wakes)
             await restored.close()
         else:
@@ -2394,11 +3084,11 @@ class TestSteeredMessages:
         session = ChatSession(steering_agent(provider, first, Gate(released=True)), session_store=store)
         about_to_dispatch, record = asyncio.Event(), session._note_dispatch
 
-        async def held(in_flight, agent_path, calls):
+        async def held(in_flight, context, agent_path, calls):
             if any(name == "second" for _, name, _ in calls):
                 about_to_dispatch.set()  # the write that would record it never lands
                 await asyncio.Event().wait()
-            await record(in_flight, agent_path, calls)
+            await record(in_flight, context, agent_path, calls)
 
         session._note_dispatch = held
         session.send("start also")

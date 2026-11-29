@@ -336,11 +336,14 @@ def model(messages):
     plan = next((steps for key, steps in PLANS.items() if key in text), [])
     done = sum(1 for m in messages[last_user:] if m.role == "assistant")
     if done < len(plan):
+        # "same": the model gives every call one id, from one step to the next (some providers' ids repeat).
         return Message(
             role="assistant",
             content=[
                 ToolUseContent(
-                    id=f"{name}-{len(messages)}", name=name, input={"prompt": "dig"} if name == "child" else {}
+                    id="same-id" if "same" in text else f"{name}-{len(messages)}",
+                    name=name,
+                    input={"prompt": "dig"} if name == "child" else {},
                 )
                 for name in plan[done]
             ],
@@ -587,6 +590,25 @@ async def steered(c):
     await c.settle()
 
 
+async def steered_into_work(c):
+    """A message steered into a turn that only read so far, asking for a side effect: the turn's next step runs
+    it. With the trace store away, the dead run's stored memory does not show the message, and recovery must
+    not take it for one the turn never acted on."""
+    await c.send("check")
+    if await c.until(lambda: c.calls["lookup"] or c.at_rest()):
+        await c.send("work", mode="steer")
+    await c.settle()
+
+
+async def steered_into_work_same_id(c):
+    """As ``steered_into_work``, from a model that gives the call it makes for the steered message the id of the
+    turn's earlier call: a call all the same."""
+    await c.send("check same")
+    if await c.until(lambda: c.calls["lookup"] or c.at_rest()):
+        await c.send("work same", mode="steer")
+    await c.settle()
+
+
 async def steered_through_the_store(c):
     """As ``steered``, with the steered message posted as the user's through the task store, not ``send()``."""
     await c.send("work")
@@ -730,6 +752,8 @@ SCENARIOS = {
     "two_steps": two_steps,
     "queued": queued,
     "steered": steered,
+    "steered_into_work": steered_into_work,
+    "steered_into_work_same_id": steered_into_work_same_id,
     "steered_through_the_store": steered_through_the_store,
     "approved": approved,
     "questioned": questioned,

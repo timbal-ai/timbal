@@ -361,6 +361,7 @@ class TestDurableAndRemote:
                 "reply_to": "am_0",
                 "priority": "normal",
                 "hops": 0,
+                "arrived": 1,  # the first message from an agent the session took (a restore orders receipts by it)
             }
         finally:
             gate.set()
