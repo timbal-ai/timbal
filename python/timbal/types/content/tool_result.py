@@ -43,9 +43,8 @@ class ToolResultContent(BaseContent):
     def to_openai_chat_completions_input(self, **kwargs: Any) -> dict[str, Any]:
         """See base class.
 
-        Parts that are not text (images, PDF pages) stay in ``content`` here. A tool message
-        takes text only: the request builder (``core/llm/chat_completions.py``) moves them into
-        a user message after the turn's tool messages.
+        Keep the parts in their original order. The Chat Completions request builder moves
+        media into a user message for providers that require text-only tool results.
         """
         content: list[dict[str, Any]] = []
         for item in self.content:

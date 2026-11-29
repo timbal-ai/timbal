@@ -35,16 +35,28 @@ def _tool_media_text(call_id: str | None, tool_name: str | None, parts: list[dic
     return f"{what} returned by {call}:", f"{where} in the next message."
 
 
+def _reference_interleaved_media(content: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Put the same numbered reference at the original position and beside the moved attachment."""
+    tool_parts = []
+    attachments = []
+    number = 0
+    for part in content:
+        if part.get("type") == "text":
+            tool_parts.append(part)
+        else:
+            number += 1
+            reference = {"type": "text", "text": f"[Attachment {number}]"}
+            tool_parts.append(reference)
+            attachments.extend((reference, part))
+    return tool_parts, attachments
+
+
 def move_tool_result_media(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Move the parts a ``role: tool`` message cannot carry into a ``role: user`` message.
 
-    Chat Completions takes text only in a tool message (OpenAI's spec). Gemini answers 400 to
-    an image there, for that request and every later one, since the tool message stays in the
-    history. So each tool message keeps its text parts, and its other parts (images, a
-    PDF's pages, audio) go into one user message right after the run of tool messages that
-    answers an assistant turn, each tool call's parts after a text label naming the call. A tool
-    message left without text gets a note pointing at the next message: some providers refuse a
-    tool message with no content. Messages with nothing to move come back as the same dicts.
+    For providers that require text-only tool results, group attachments by call in one user
+    message after all tool results for the turn. Keep text in the tool message, with numbered
+    references when media and text are interleaved. Media-only results get a short note.
     """
     out: list[dict[str, Any]] = []
     tool_names: dict[str, str | None] = {}
@@ -73,6 +85,9 @@ def move_tool_result_media(messages: list[dict[str, Any]]) -> list[dict[str, Any
         label, note = _tool_media_text(call_id, tool_names.get(call_id), media)
         if not any((part.get("text") or "").strip() for part in text_parts):
             text_parts = [{"type": "text", "text": note}]
+        elif content[: len(text_parts)] != text_parts:
+            # A caption follows an attachment. Keep their relative positions visible.
+            text_parts, media = _reference_interleaved_media(content)
         out.append({**message, "content": text_parts})
         moved.append({"type": "text", "text": label})
         moved.extend(media)
@@ -108,7 +123,8 @@ def prepare_chat_completions_request(
         # blocks after a cross-provider switch) — skip it.
         if chat_completions_message is not None:
             chat_completions_messages.append(chat_completions_message)
-    chat_completions_messages = move_tool_result_media(chat_completions_messages)
+    if not config.supports_chat_tool_media:
+        chat_completions_messages = move_tool_result_media(chat_completions_messages)
 
     # Some providers have incomplete OpenAI chat completions support.
     # Flatten text-only content arrays to plain strings for compatibility.

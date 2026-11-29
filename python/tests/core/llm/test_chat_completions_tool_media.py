@@ -1,9 +1,7 @@
 """Images (and PDF pages) in tool results on the Chat Completions path.
 
-A ``role: tool`` message takes text only, and Gemini answers 400 to an image there for every
-later request of the conversation. The builder keeps the text in the tool message and moves
-the rest into one user message after the turn's tool messages. Responses and Anthropic carry
-images inside the tool result and must not change.
+Gemini requires text-only tool results, so the builder moves attachments to one user message
+after all tool results for that turn. BytePlus, Responses and Anthropic carry images in tool results.
 """
 
 from pathlib import Path
@@ -86,6 +84,19 @@ async def _chat_messages(messages: list[Message], provider: str = "google") -> l
 
 
 class TestChatCompletionsToolResultMedia:
+    async def test_byteplus_keeps_images_in_their_tool_results(self):
+        shot = _png()
+        history = _turn(
+            ("c1", "view", [TextContent(text="Before"), shot, TextContent(text="After")]),
+            ("c2", "snapshot", [shot]),
+        )
+        sent = await _chat_messages(history, provider="byteplus")
+        assert [m["role"] for m in sent] == ["assistant", "tool", "tool"]
+        assert sent[1:] == [
+            {"role": "tool", "tool_call_id": "c1", "content": [_text("Before"), _image_part(shot), _text("After")]},
+            {"role": "tool", "tool_call_id": "c2", "content": [_image_part(shot)]},
+        ]
+
     async def test_text_and_image(self):
         shot = _png()
         history = [
@@ -204,6 +215,27 @@ class TestChatCompletionsToolResultMedia:
 
 
 class TestMoveToolResultMedia:
+    @pytest.mark.parametrize("contract_pages", [1, 2])
+    def test_interleaved_images_keep_their_document(self, contract_pages):
+        images = [{"type": "image_url", "image_url": {"url": f"https://example.com/page-{i}.png"}} for i in (1, 2, 3)]
+        refs = [_text(f"[Attachment {i}]") for i in (1, 2, 3)]
+        contract, addendum = _text("Contract"), _text("Addendum")
+        content = [contract, *images[:contract_pages], addendum, *images[contract_pages:]]
+        tool = {"role": "tool", "tool_call_id": "c1", "content": content}
+
+        result, attachments = move_tool_result_media([tool])
+
+        assert result == {**tool, "content": [contract, *refs[:contract_pages], addendum, *refs[contract_pages:]]}
+        assert attachments == {
+            "role": "user",
+            "content": [
+                _text("3 images returned by tool call c1:"),
+                refs[0], images[0],
+                refs[1], images[1],
+                refs[2], images[2],
+            ],
+        }
+
     def test_nothing_to_move_returns_the_same_dicts(self):
         messages = [
             {"role": "system", "content": "Be brief."},
