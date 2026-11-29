@@ -2790,6 +2790,178 @@ class TestSteeredMessages:
         await records(restored, "turn_finished", 1, after=after_restore(restored))
         await restored.close()
 
+    @pytest.mark.parametrize("poster", ["task_store", "post_session_event_from_a_thread"])
+    async def test_a_message_posted_as_the_users_through_the_task_store_is_kept_with_the_turn(self, db, poster):
+        """Posted as the user's through the session's task store, not :meth:`ChatSession.send`: steered into the
+        running turn, it is kept with that turn like a message ``send()`` posted. With the trace store away as
+        the process dies, the snapshot is the only place that still has it: a restart puts it back."""
+        from timbal.state import post_session_event
+
+        provider, store = db
+        first, second = Gate(), Gate()
+        session = ChatSession(steering_agent(provider, first, second), session_store=store)
+        session.send("start also")
+        await asyncio.wait_for(first.entered.wait(), 30)
+        provider.crashed = True  # what is stored of the run from here on never lands
+        if poster == "task_store":
+            also = session.store.post_event("also", source="user", mode="steer")
+        else:
+            # An application's code on another thread, by any run id of the session.
+            run_id = session.run_id
+            also = await asyncio.to_thread(post_session_event, run_id, "also", source="user", mode="steer")
+            await until(lambda: also.id in session._queued_events)  # on the session's loop now
+        await session.flush()
+        assert [p["id"] for p in (await store.load(session.id)).pending] == [also.id]
+        first.release.set()
+        await asyncio.wait_for(second.entered.wait(), 30)  # the turn took it and went on
+        await session.flush()
+        stored = await store.load(session.id)
+        assert stored.pending == []
+        assert [(e["id"], e.get("steered", False)) for e in stored.in_flight["events"]][1:] == [(also.id, True)]
+        await crash(session)
+        provider.crashed = False
+        agent = steering_agent(provider, Gate(released=True), Gate(released=True))
+        restored = await ChatSession.from_store(agent, store, session.id)
+        assert [p["event_id"] for p in restored.state()["pending"]] == [also.id]
+        started = await records(restored, "turn_started", 2, after=after_restore(restored))
+        await records(restored, "turn_finished", 2, after=after_restore(restored))
+        assert [s["trigger"]["kind"] for s in started] == ["recovery", "user_message"]
+        assert started[1]["trigger"]["event_ids"] == [also.id]
+        await restored.close()
+
+    @pytest.mark.parametrize("queued", ["user_message", "app_event"])
+    async def test_one_queued_before_the_session_existed_is_kept_with_the_turn_too(self, db, queued):
+        """The task store already held it when the session was made (posted to the run the session continues),
+        and nothing has arrived since to tell the session about it: the worker starts for a wake. Taken by the
+        first turn (a user message steered in after its tool, an application's event as it starts), it is kept
+        with that turn all the same."""
+        import uuid
+
+        from timbal.state import post_session_event
+
+        provider, store = db
+        parent = uuid.uuid4().hex
+        post_session_event(parent, "start also", source="user", create=True)
+        if queued == "user_message":
+            also = post_session_event(parent, "also", source="user", mode="steer")
+        else:
+            also = post_session_event(parent, "also: the invoice was paid elsewhere", lane="next")
+        first, second = Gate(), Gate()
+        session = ChatSession(steering_agent(provider, first, second), parent_id=parent, session_store=store)
+        session.wake("check in", key="w")
+        await asyncio.wait_for(first.entered.wait(), 30)
+        provider.crashed = True  # what is stored of the run from here on never lands
+        first.release.set()
+        await until(lambda: also.state == "delivered")
+        await session.flush()
+        stored = await store.load(session.id)
+        assert also.id not in [p["id"] for p in stored.pending]
+        assert also.id in [e["id"] for e in stored.in_flight["events"]]
+        if queued == "user_message":
+            # Steered in: the stored run does not show it, the snapshot is all that has it.
+            await crash(session)
+            provider.crashed = False
+            agent = steering_agent(provider, Gate(released=True), Gate(released=True))
+            restored = await ChatSession.from_store(agent, store, session.id)
+            assert also.id in [p["event_id"] for p in restored.state()["pending"]]
+            await until(lambda: not restored.busy and not restored.pending_messages() and not restored._wakes)
+            await restored.close()
+        else:
+            provider.crashed = False
+            second.release.set()
+            await until(lambda: not session.busy and not session._wakes)
+            await session.close()
+
+    async def test_a_message_posted_through_the_task_store_is_settled_in_the_log_once(self, db):
+        """Followed like one ``send()`` posted: its ``message_settled`` record says which run took it, once (a
+        message ``send()`` posted is followed once too, though the task store tells the session about it)."""
+        provider, store = db
+        first, second = Gate(), Gate(released=True)
+        session = ChatSession(steering_agent(provider, first, second), session_store=store)
+        start = session.send("start also")
+        await asyncio.wait_for(first.entered.wait(), 30)
+        posted = session.store.post_event("also", source="user", mode="steer")
+        sent = session.send("also, too", mode="steer")
+        first.release.set()
+        await records(session, "turn_finished", 1)
+        settled = [
+            item
+            for item in session.log.peek(session.log.forgotten_through)[0]
+            if isinstance(item, dict) and item.get("kind") == "message_settled"
+        ]
+        assert sorted((s["event_id"], s["state"], s["run_id"]) for s in settled) == sorted(
+            (event.id, "delivered", session.head) for event in (start, posted, sent)
+        )
+        # Only what send() posted is a "message" record: the session did not send the other one.
+        messages = [
+            item["event_id"]
+            for item in session.log.peek(session.log.forgotten_through)[0]
+            if isinstance(item, dict) and item.get("kind") == "message"
+        ]
+        assert messages == [start.id, sent.id]
+        await session.close()
+
+    @pytest.mark.xfail(
+        strict=True,
+        reason="Known gap: _recover's traced-but-cut branch ignores in_flight.stopped and queues the message again "
+        "behind the stop. The fix names it in a recovery notice instead, which has to quote it as the guardrails "
+        "left it (the screening of what recovery notices quote is being reworked): fixed on top of that.",
+    )
+    @pytest.mark.parametrize("stop", ["only_its_message_stored", "stored_with_the_turn"])
+    @pytest.mark.parametrize("on_dead_turn", ["continue", "notify"])
+    async def test_one_steered_into_a_turn_its_user_stopped_is_not_queued_again(self, db, stop, on_dead_turn):
+        """The turn has run a tool and taken a steered message; the user stops it before it records a call for
+        that message, and the process dies with the trace store away (the stored run shows neither). Live, the
+        stop cut the turn with the message in its memory, and nothing acted on it again. Restored, it should not
+        be queued behind the stop either, where it would read as the user's latest words: the next turn should
+        be told about it as something the user stopped, as for a stopped turn that had run no tool call."""
+        provider, store = db
+        first = Gate()
+        session = ChatSession(steering_agent(provider, first, Gate(released=True)), session_store=store)
+        about_to_dispatch, record = asyncio.Event(), session._note_dispatch
+
+        async def held(in_flight, agent_path, calls):
+            if any(name == "second" for _, name, _ in calls):
+                about_to_dispatch.set()  # the write that would record it never lands
+                await asyncio.Event().wait()
+            await record(in_flight, agent_path, calls)
+
+        session._note_dispatch = held
+        session.send("start also")
+        await asyncio.wait_for(first.entered.wait(), 30)
+        provider.crashed = True  # what is stored of the run from here on never lands
+        also = session.send("also", mode="steer")
+        first.release.set()
+        await asyncio.wait_for(about_to_dispatch.wait(), 30)  # it took the steered message, and is acting on it
+        session.send("never mind", mode="interrupt", defer_cut=True)
+        if stop == "stored_with_the_turn":
+            session._in_flight["stopped"] = True  # the cut reached the turn; the process died before it ended
+            session._persist()
+        await session.flush()
+        stored = await store.load(session.id)
+        assert [call["name"] for call in stored.in_flight["dispatched"]] == ["first"]
+        assert [(e["id"], e.get("steered", False)) for e in stored.in_flight["events"]][1:] == [(also.id, True)]
+        await crash(session)
+        provider.crashed = False
+
+        second = Gate(released=True)
+        agent = steering_agent(provider, Gate(released=True), second)
+        restored = await ChatSession.from_store(agent, store, session.id, on_dead_turn=on_dead_turn)
+        assert also.id not in [p["event_id"] for p in restored.state()["pending"]], "queued behind the stop"
+        started = await records(restored, "turn_started", 2 if on_dead_turn == "continue" else 1, after=0)
+        await until(lambda: not restored.busy and not restored.pending_messages() and not restored._wakes)
+        assert not any(also.id in (s["trigger"].get("event_ids") or []) for s in started)
+        assert second.calls == 0
+        outputs = root_outputs(restored)
+        assert outputs[-1].output.collect_text() == "echo: never mind"
+        # Not lost: a turn read it, named as what the user stopped.
+        memory = []
+        for output in outputs:
+            memory += [str(m.get("content")) for m in (await restored._load_run(output.run_id)).root_span().memory]
+        notice = next(text for text in memory if "stopped that turn" in text)
+        assert '"also"' in notice
+        await restored.close()
+
     async def test_an_app_event_steered_in_stays_with_the_turn_too(self, db):
         provider, store = db
         first, second = Gate(), Gate()

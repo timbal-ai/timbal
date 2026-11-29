@@ -1,7 +1,7 @@
 import asyncio
-import concurrent.futures
 import contextlib
 import contextvars
+import dataclasses
 import functools
 import hashlib
 import hmac
@@ -12,7 +12,6 @@ import os
 import re
 import secrets
 import string
-import threading
 import types
 import unicodedata
 import weakref
@@ -29,6 +28,7 @@ try:
 except ImportError:
     from typing_extensions import override
 
+import anyio
 import httpx
 import structlog
 from mcp import ClientSession, StdioServerParameters
@@ -36,14 +36,12 @@ from mcp import types as mcp_types
 from mcp.client.stdio import stdio_client
 from mcp.client.streamable_http import streamable_http_client
 from mcp.shared.exceptions import McpError
+from mcp.shared.message import SessionMessage
 from pydantic import BaseModel, Field, PrivateAttr, computed_field, model_validator
 
 from ..errors import RunCancelled
 from ..state import _suspension_id_for, get_call_id, get_run_context, suspend
 from ..state.background import current_background_task_id
-from ..state.loops import hand_to as _hand_to
-from ..state.loops import succeeded as _succeeded
-from ..state.loops import wait_on_owner as _wait_on_owner
 from ..types.approval import Cancel
 from ..types.content import FileContent, TextContent
 from ..types.file import File
@@ -274,6 +272,213 @@ def _is_session_terminated(error: BaseException) -> bool:
     )
 
 
+_STREAM_ENDED = "timbal: the response stream ended without an answer"
+
+
+def _stream_ended(error: BaseException) -> bool:
+    """The error ``_fail_unanswered`` sends for a request whose response ended unanswered."""
+    return (
+        isinstance(error, McpError)
+        and error.error is not None
+        and error.error.code == mcp_types.CONNECTION_CLOSED
+        and error.error.message == _STREAM_ENDED
+    )
+
+
+def _normalized_id(request_id: Any) -> Any:
+    """A JSON-RPC id as the SDK matches a response to its request (``BaseSession._normalize_request_id``): a string
+    that is an integer is that integer (the client sends integer ids)."""
+    if isinstance(request_id, str):
+        with contextlib.suppress(ValueError):
+            return int(request_id)
+    return request_id
+
+
+class _Answered:
+    """A request's read-stream writer, as the SDK's handling of its POST sends through it: notes whether the request's
+    answer (a response or an error with its id, matched as the SDK matches it) went through, whether a response body
+    was read for it at all (``read``: a JSON answer, an event stream or a body of another type was handled, or failed
+    while being read), and which HTTP request received successful response headers for this POST."""
+
+    def __init__(self, writer: Any, request_id: Any) -> None:
+        self._writer = writer
+        self._request_id = _normalized_id(request_id)
+        self.answered = False
+        self.read = False
+        self.successful_request: httpx.Request | None = None
+        self.stream: Any = None  # the body stream of the request built for the POST (``_note_posts``)
+
+    def answers(self, request_id: Any) -> bool:
+        """Whether ``request_id`` is this request's, matched as the SDK matches it."""
+        return _normalized_id(request_id) == self._request_id
+
+    def owns_read_error(self, error: httpx.RequestError) -> bool:
+        """Whether ``error`` was raised for the POST's own request that got a successful response: httpx attaches the
+        request to every read error, so one from an identity provider (through the session's client or a separate one
+        an auth flow keeps) is that provider's request, and keeps its cause (review on 5e22dc69)."""
+        try:
+            return error.request is self.successful_request
+        except RuntimeError:  # Custom auth may raise a RequestError without an attached request.
+            return False
+
+    async def send(self, item: Any) -> None:
+        root = getattr(getattr(item, "message", None), "root", None)
+        if isinstance(root, mcp_types.JSONRPCResponse | mcp_types.JSONRPCError) and self.answers(root.id):
+            self.answered = True
+        await self._writer.send(item)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._writer, name)
+
+
+_RESPONSE_READ_ERRORS = (httpx.ReadError, httpx.RemoteProtocolError)
+"""The errors of a response that fails as it is read (the connection reset, the body cut short): the SDK catches them
+while it reads a body itself, but an auth flow with ``requires_response_body`` reads the body first, inside the POST,
+and one raised there ended the SDK's request task and with it the transport, failing every call on the session. Only
+an error raised for the POST's own request that got a successful response's headers (``_Answered.owns_read_error``:
+httpx attaches the request to a read error): the same errors before any response (a server replaced mid-request,
+``Server disconnected without sending a response``), on an error response's body, or on a response the POST's request
+did not get (an identity provider's, through the session's client or one of the auth flow's own), end the session as
+they always did, with their cause, so the next request reconnects instead of going out on a session the new server
+does not know."""
+
+_POSTING: contextvars.ContextVar["_Answered | None"] = contextvars.ContextVar("timbal_mcp_posting", default=None)
+"""The request the SDK is POSTing in this task (its ``_Answered``), for the session's httpx client and hooks: the SDK
+handles each request in a task of its own, and httpx builds the request and runs its hooks in the task that sends."""
+
+
+def _note_posts(client: httpx.AsyncClient) -> None:
+    """The HTTP session's client notes the request it builds for the POST the SDK is handling in this task
+    (``_POSTING``): the first POST built there. The SDK builds its POST with ``client.stream`` / ``build_request``
+    before sending it, and an auth flow's own requests are made while it is being sent, as ``httpx.Request``. The
+    request is then known by its body's stream (``_posted``), never by its body: decoding that on every request held
+    the event loop and allocated ~11× a large ``tools/call``'s arguments, and an identity provider's JSON-RPC request
+    with the same id passed for the MCP request (review on dca23cb1). Wrapped on the instance, so the client is still
+    whatever ``httpx.AsyncClient`` is when the session connects, and through a weak reference to it: the client, its
+    auth and its headers are freed when the session lets go of it, not at a cyclic collection (review of the fix).
+    Only a plain method is wrapped: a client with a ``build_request`` of its own on the instance, or whose class has
+    one that is no plain function (a ``classmethod``, a ``staticmethod``), is left as it is (nothing noted: as on
+    ``main``)."""
+    build = inspect.getattr_static(type(client), "build_request", None)
+    if not isinstance(build, types.FunctionType) or "build_request" in getattr(client, "__dict__", {}):
+        return
+    owner = weakref.ref(client)
+
+    def build_request(*args: Any, **kwargs: Any) -> Any:
+        request = build(owner(), *args, **kwargs)
+        answered = _POSTING.get()
+        if answered is not None and answered.stream is None and getattr(request, "method", None) == "POST":
+            answered.stream = request.stream
+        return request
+
+    client.build_request = build_request  # type: ignore[method-assign]
+
+
+def _posted(request: httpx.Request) -> "_Answered | None":
+    """The ``_Answered`` of the POST this task handles, when ``request`` is the request the session's client built for
+    it (``_note_posts``): known by its body's stream, which httpx sends again after a 307/308 redirect (``content`` is
+    not read again), as an auth flow's retry sends the request object itself. Not a request an auth flow makes of its
+    own (an identity provider's token endpoint): a failure there is the auth's, and keeps its cause (review on #343).
+    Nor a redirect httpx turns into a ``GET``, whose stream is a new one (not the POST any more: as the SDK has it).
+    Nor a request an auth flow builds anew in the POST's place instead of sending the one it was given (no flow of the
+    SDK, of httpx or of timbal does): a read error on its response ends the session, as on ``main``."""
+    answered = _POSTING.get()
+    if answered is None or answered.stream is None or request.stream is not answered.stream:
+        return None
+    return answered
+
+
+async def _note_request_sent(_request: httpx.Request) -> None:
+    """httpx request hook: a request goes out while the SDK handles a POST in this task, with no response yet: the
+    POST's (again, after a redirect or an auth challenge) or one an auth flow makes of its own. Whatever it was, the
+    POST has no successful response now (``successful_request``) until ``_note_response_headers`` says so for one of
+    its own. The SDK's resumption GETs clear it too, after the POST's response was read: the SDK catches their errors
+    (``_handle_reconnection``), so none of them reaches the wrapper."""
+    answered = _POSTING.get()
+    if answered is not None:
+        answered.successful_request = None
+
+
+async def _note_response_headers(response: httpx.Response) -> None:
+    """httpx response hook: the headers of the POST's response arrived, before an auth flow reads its body. Only a
+    success can carry the request's answer, so only a success's request is noted (``successful_request``): an error
+    status (the old session's 404 from a server replaced meanwhile, a gateway's 5xx) is not a response that ended
+    unanswered, and a read error on its body ends the session as before, so the next request reconnects."""
+    answered = _posted(response.request)
+    if answered is not None and response.is_success:
+        answered.successful_request = response.request
+
+
+def _fail_unanswered(get_session_id: Any) -> None:
+    """A request whose response ends before its answer arrives fails at once, and alone (#292). The SDK's transport (of
+    which ``get_session_id`` is a method) handles each POST in ``_handle_post_request``: it reads a JSON answer
+    (``_handle_json_response``) or an event stream, which it resumes from an event's id (``_handle_sse_response``).
+    When a response was read for the request and the SDK is done with the POST without its answer having gone through
+    (the stream ended, the body was cut short or was not JSON), nothing will answer it, and the SDK left it pending:
+    ``_request`` waited its whole ``timeout``. So does a body of a type the SDK cannot read an answer from
+    (``_handle_unexpected_content_type``). A successful response whose body failed as an auth flow read it, before the
+    SDK read it, counts as read (``_RESPONSE_READ_ERRORS``, an error raised for that response's request): the SDK's
+    request task ended on it, and the transport and every call with it. Wrapped for this session's transport alone: the request then gets a connection-closed
+    error through the SDK's own writer, in the SDK's task, after all the response did send, which ``_request`` raises
+    as ``ConnectionError``. Decided once the SDK is done with the POST, not from its bytes, which an auth flow may read
+    first, which may be compressed, and whose last event the SDK may dispatch only at their end. A POST with no body
+    read (``202 Accepted``), and every other error (a status the SDK raises for, a connection refused, a server that
+    closes before any response), stay as the SDK has them. Needs the session's httpx client to note its POSTs
+    (``_note_posts``) and carry the hooks ``_note_request_sent`` / ``_note_response_headers``. An SDK without these
+    pieces is left as it is."""
+    transport = getattr(get_session_id, "__self__", None)
+    post = getattr(transport, "_handle_post_request", None)
+    read_json = getattr(transport, "_handle_json_response", None)
+    read_sse = getattr(transport, "_handle_sse_response", None)
+    read_other = getattr(transport, "_handle_unexpected_content_type", None)
+    if post is None or read_json is None or read_sse is None:
+        return
+
+    async def handle_post_request(ctx: Any, *args: Any, **kwargs: Any) -> None:
+        root = getattr(getattr(getattr(ctx, "session_message", None), "message", None), "root", None)
+        fields = {field.name for field in dataclasses.fields(ctx)} if dataclasses.is_dataclass(ctx) else set()
+        if not isinstance(root, mcp_types.JSONRPCRequest) or "read_stream_writer" not in fields:
+            return await post(ctx, *args, **kwargs)  # not one it knows: as the SDK does
+        answered = _Answered(ctx.read_stream_writer, root.id)
+        posting = _POSTING.set(answered)
+        try:
+            await post(dataclasses.replace(ctx, read_stream_writer=answered), *args, **kwargs)
+        except _RESPONSE_READ_ERRORS as error:
+            if not answered.owns_read_error(error):
+                raise
+            logger.debug("MCP response failed as it was read", error=_describe_error(error))
+            answered.read = True
+        finally:
+            _POSTING.reset(posting)
+        if not answered.read or answered.answered:
+            return
+        failure = mcp_types.ErrorData(code=mcp_types.CONNECTION_CLOSED, message=_STREAM_ENDED)
+        message = mcp_types.JSONRPCMessage(mcp_types.JSONRPCError(jsonrpc="2.0", id=root.id, error=failure))
+        with contextlib.suppress(anyio.ClosedResourceError, anyio.BrokenResourceError):  # the session has ended
+            await ctx.read_stream_writer.send(SessionMessage(message))
+
+    async def handle_json_response(response: Any, read_stream_writer: Any, *args: Any, **kwargs: Any) -> None:
+        if isinstance(read_stream_writer, _Answered):
+            read_stream_writer.read = True
+        return await read_json(response, read_stream_writer, *args, **kwargs)
+
+    async def handle_sse_response(response: Any, ctx: Any, *args: Any, **kwargs: Any) -> None:
+        if isinstance(getattr(ctx, "read_stream_writer", None), _Answered):
+            ctx.read_stream_writer.read = True
+        return await read_sse(response, ctx, *args, **kwargs)
+
+    async def handle_unexpected_content_type(content_type: Any, read_stream_writer: Any, *args: Any, **kwargs: Any):
+        if isinstance(read_stream_writer, _Answered):
+            read_stream_writer.read = True  # a body no answer can be read from
+        return await read_other(content_type, read_stream_writer, *args, **kwargs)
+
+    transport._handle_post_request = handle_post_request
+    transport._handle_json_response = handle_json_response
+    transport._handle_sse_response = handle_sse_response
+    if read_other is not None:
+        transport._handle_unexpected_content_type = handle_unexpected_content_type
+
+
 def _approval_policy_arity(policy: Callable[..., Any]) -> int:
     """How many positional arguments an ``approval=`` callable takes: 1 (``tool``) or 2 (``tool, arguments``).
 
@@ -373,6 +578,58 @@ def _coerce_elicit_resume(
     return mcp_types.ElicitResult(action="accept", content=content), None
 
 
+def _fail_future(future: asyncio.Future, error: BaseException) -> None:
+    """Fail ``future`` unless it is done already; run on the future's own loop."""
+    if not future.done():
+        future.set_exception(error)
+
+
+@dataclass(eq=False)
+class _Connecting:
+    """A connect as its owner task goes, in that task's context (``_CONNECTING``, set by ``_open_session``): the event
+    the opener sets to close the session, which a stdio handshake watches (``_handshake``), and how far the connect
+    got (``stage``), which says how one nobody waits for is stopped without cutting a shutdown (``_stop_handshake``,
+    ``_stop_at_deadline``).
+
+    ``stage``: ``"starting"`` while the transport starts (a stdio server's process), with nothing to shut down yet;
+    ``"up"`` once the transport is up (for stdio, from the moment its process exists: from there on the SDK's
+    shutdown may run), its handshake running or about to; ``"ended"`` once the handshake has ended (answered, refused
+    or cut): from then on the owner serves the session, or closes the transport, which a cancel could cut."""
+
+    closed: asyncio.Event
+    stage: Literal["starting", "up", "ended"] = "starting"
+
+
+def _note_up() -> None:
+    """Note that the connect in this owner task has its transport up (``_Connecting.stage``); nothing outside one."""
+    connecting = _CONNECTING.get()
+    if connecting is not None:
+        connecting.stage = "up"
+
+
+_CONNECTING: contextvars.ContextVar[_Connecting | None] = contextvars.ContextVar("timbal_mcp_connecting", default=None)
+
+
+class _HandshakeCut(Exception):
+    """The opener let go of the connect during its handshake (``_handshake``): nothing to report."""
+
+
+def _only_cut(error: BaseException) -> bool:
+    """Whether ``error`` is ``_HandshakeCut`` and nothing else: the transport's anyio task groups wrap it in exception
+    groups on its way out."""
+    if isinstance(error, _HandshakeCut):
+        return True
+    if isinstance(error, BaseExceptionGroup):
+        cut, rest = error.split(_HandshakeCut)
+        return cut is not None and rest is None
+    return False
+
+
+_CALL_KEYS = itertools.count(1)
+"""Keys of in-flight call records, unique in the process and never reused: ``next()`` of a count is one step, so
+calls begun on two threads at once never share a key (an attribute's ``+= 1`` could hand both the same one)."""
+
+
 @dataclass
 class _InflightCall:
     """Per ``tools/call`` state shared between the handler task and the SDK receive loop.
@@ -399,6 +656,10 @@ class _InflightCall:
     cancel: Cancel | None = None
     invalid_resume: str | None = None
     ambiguous_with: int = 0
+    session: Any = None
+    """The session its ``tools/call`` was sent on (``_request``, set before the request goes out, and again on a
+    retry): a server request arriving on a session can only be about a call whose request is outstanding there. A call
+    still waiting to send (in ``auth.prepare()``, or to connect) is on none."""
 
 
 PROVENANCE_SECRET_ENV = "TIMBAL_PROVENANCE_SECRET"
@@ -469,28 +730,18 @@ def _trace_claims(context: Mapping[str, Any]) -> dict[str, str]:
     return claims
 
 
-# Taken around every write to a server's run-connection pool and close records (an insert, a remove-if-still-this-
-# one, a run's drop, a close's record): close() on two threads, or a run's end beside a close(), may both find one
-# to remove, and neither may remove a replacement put in meanwhile. One for the module, not one per server: a lock in
-# a server's state would stop an unopened server from being copied or pickled (a field default, model_copy(deep=True)).
-# The writes it guards are a few dict operations.
-_RUN_STATE_LOCK = threading.Lock()
-
-
-def _fresh_run_state_lock() -> None:
-    """A forked child's own lock: one another thread of the parent held at the fork would never be released there."""
-    global _RUN_STATE_LOCK
-    _RUN_STATE_LOCK = threading.Lock()
-
-
-if hasattr(os, "register_at_fork"):
-    os.register_at_fork(after_in_child=_fresh_run_state_lock)
-
 # A run's platform connection outlives its last call this long (background children after the run's end).
 _RUN_CONNECTION_IDLE_S = 60.0
 # The run's end waits this long at most for its connections to close (a session's teardown has no bound of its own:
 # a platform that never answers it would hold the run past its ``timeout``); the closes go on past it.
 _RUN_END_CLOSE_S = 10.0
+
+# What close() and a run's end say when what they would close belongs to another event loop: how to close it there.
+_CLOSE_ON_OWNER = (
+    "Call close() on the loop that owns the connection: runner.run(server.close()) for an asyncio.Runner, or "
+    "asyncio.run_coroutine_threadsafe(server.close(), loop).result() for a loop running in another thread "
+    "(await asyncio.wrap_future(...) of it from async code)."
+)
 
 
 class _RunConnection:
@@ -501,7 +752,7 @@ class _RunConnection:
     def __init__(self, server: "MCPServer", fingerprint: str, loop: asyncio.AbstractEventLoop | None = None) -> None:
         self.server = server
         self.fingerprint = fingerprint
-        # The run's loop, which owns the session: it is closed there (MCPServer.close() may run on another).
+        # The run's loop, which owns the session: only a close() or the run's end on it closes it.
         self.loop = loop
         self.users = 0
         # The run ended (or ``MCPServer.close()`` let go of it): its last user closes it.
@@ -520,56 +771,32 @@ def _log_close_failure(task: asyncio.Task) -> None:
         logger.warning("MCP run connection close failed", error=str(task.exception()))
 
 
-_PAUSED_LOOP_WARNING = (
-    "MCP platform connection left on an event loop that is not running: call close() on that loop "
-    "(for example runner.run(server.close()) for an asyncio.Runner) to close it"
-)
-_HANDOFF_FAILED_WARNING = (
-    "MCP platform connection not closed on its event loop: the close there was cancelled or failed; "
-    "call close() to close it"
-)
+def _elsewhere(owner: asyncio.AbstractEventLoop | None, loop: asyncio.AbstractEventLoop) -> bool:
+    """Whether ``owner`` is another event loop than ``loop`` that has not closed: what it holds, only it can close
+    (a loop that has closed took its sessions with it)."""
+    return owner is not None and owner is not loop and not owner.is_closed()
+
+
+def _gone(owner: asyncio.AbstractEventLoop | None, loop: asyncio.AbstractEventLoop) -> bool:
+    """Whether ``owner`` is another event loop than ``loop`` that has closed: what it held went with it."""
+    return owner is not None and owner is not loop and owner.is_closed()
 
 
 @dataclass
 class _Left:
-    """What ``MCPServer.close()`` could not close: on a loop that is not running (``paused``), cut before the
-    session closed (``cut``), session owners still shutting down on a loop that is not running (``owners``)."""
+    """What ``MCPServer.close()`` could not close: cut (or failed) before the session closed (``cut``), sessions of
+    the server still open or shutting down (``sessions``), closes it waited for still going (``closing``)."""
 
-    paused: int = 0
     cut: int = 0
-    owners: int = 0
     sessions: int = 0
     closing: int = 0
 
-    def __add__(self, other: "_Left") -> "_Left":
-        return _Left(
-            self.paused + other.paused,
-            self.cut + other.cut,
-            self.owners + other.owners,
-            self.sessions + other.sessions,
-            self.closing + other.closing,
-        )
-
     def raise_if_owed(self, label: str, failed: list[BaseException]) -> None:
         problems = []
-        if self.paused:
-            problems.append(
-                f"{self.paused} platform connection(s), open or closing, belong to an event loop that is not running, "
-                "so they cannot be closed from this one. Call close() on that loop (for example "
-                "runner.run(server.close()) for an asyncio.Runner) to close them."
-            )
-        if self.owners:
-            problems.append(
-                f"{self.owners} session(s) of this server are still shutting down on an event loop that is not "
-                "running. Call close() on that loop to wait for them."
-            )
-        cause = next((getattr(f, "cause", f) for f in failed), None)
+        cause = failed[0] if failed else None
         why = f" ({cause!r})" if cause is not None else ""
-        # A connection handoff that failed is judged by the state close() ends in (its closes settled, or counted
-        # above); a failure closing the server's own session, or any other, no count covers: said as it is.
-        uncounted = [f for f in failed if not isinstance(f, _HandoffFailed) or isinstance(f, _SessionCloseFailed)]
-        if uncounted and not (self.owners or self.sessions or self.closing):
-            cause = getattr(uncounted[0], "cause", uncounted[0])
+        # A failure closing the server's own session, which no count covers: said as it is.
+        if failed and not (self.sessions or self.closing):
             problems.append(
                 f"Closing the server's session on the event loop that owns it failed ({cause!r}). Call close() again."
             )
@@ -589,36 +816,11 @@ class _Left:
                 f"cancelled or failed{why}. Call close() again."
             )
         if problems:
-            raise RuntimeError(f"MCP server {label!r}: " + " ".join(problems)) from next(
-                (getattr(f, "cause", f) for f in failed), None
-            )
-
-
-def _reachable(owner: asyncio.AbstractEventLoop | None, loop: asyncio.AbstractEventLoop) -> bool:
-    """Whether ``close()`` on ``loop`` can close what ``owner`` holds: its own loop, or another that runs."""
-    owner = owner or loop
-    return owner is loop or (not owner.is_closed() and owner.is_running())
+            raise RuntimeError(f"MCP server {label!r}: " + " ".join(problems)) from cause
 
 
 # How many times close() comes back to wait for closes still running before it counts what is owed.
 _SETTLE_ROUNDS = 3
-
-
-async def _wait_for_task(task: asyncio.Task) -> None:
-    await asyncio.wait({task})
-
-
-class _HandoffFailed(Exception):
-    """Work ``close()`` handed to another loop ended there without doing its part (cancelled, or it raised)."""
-
-    def __init__(self, count: int, cause: BaseException) -> None:
-        super().__init__(f"{count} connection(s): {cause!r}")
-        self.count = count
-        self.cause = cause
-
-
-class _SessionCloseFailed(_HandoffFailed):
-    """The server's own session's close, handed to the loop that owns it, ended there cancelled or failed."""
 
 
 async def _wait_all_closed(tasks: set[asyncio.Task], label: str, timeout: float | None = None) -> None:
@@ -915,9 +1117,9 @@ class MCPServer(ToolSet):
     timeout: float | None = DEFAULT_TIMEOUT_SECONDS
     """Seconds to wait for the server to answer a request on an established session
     (``tools/list``, ``tools/call``). Defaults to ``DEFAULT_TIMEOUT_SECONDS`` (10 minutes);
-    ``None`` waits forever. Per-tool overrides go in ``tool_timeouts``. A dead transport is
-    detected independently of this and fails the call immediately. Does not cover
-    connecting — see ``connect_timeout``."""
+    ``None`` waits forever. Per-tool overrides go in ``tool_timeouts``. A dead transport, and
+    an HTTP response stream that ends before its answer arrives, are detected independently
+    of this and fail the call immediately. Does not cover connecting — see ``connect_timeout``."""
 
     tool_timeouts: dict[str, float | None] = Field(default_factory=dict)
     """Per-tool override of ``timeout`` for ``tools/call``, keyed by the server's bare tool
@@ -993,9 +1195,9 @@ class MCPServer(ToolSet):
     _first_party: bool = PrivateAttr(default=False)
     _session_task: asyncio.Task | None = PrivateAttr(default=None)
     # The session's owner task, from the start of its handshake until the session is forgotten (a failed handshake,
-    # close(), a reset, its owner ending): the one reference close() reads for it, closing it on its loop or saying
-    # so when that loop is not running. Not one field for the handshake and another once published: a close() on
-    # another thread could read the first before the publish and the second after the other was cleared.
+    # close(), a reset, its owner ending): the one reference close() reads for it, closing it on its loop or refusing
+    # when it is another's. Not one field for the handshake and another once published: a close() on another thread
+    # could read the first before the publish and the second after the other was cleared, and close nothing.
     _owner_task: asyncio.Task | None = PrivateAttr(default=None)
     # Owner tasks a close() signalled to shut down and has not seen end (it was cut while waiting): the next close()
     # waits for them, its session refs being gone by then.
@@ -1008,24 +1210,27 @@ class MCPServer(ToolSet):
     _lock: asyncio.Lock | None = PrivateAttr(default=None)
     _tools_lock: asyncio.Lock | None = PrivateAttr(default=None)
     _inflight: dict[int, _InflightCall] = PrivateAttr(default_factory=dict)
-    _inflight_seq: int = PrivateAttr(default=0)
     # service="api": a run's root call id -> that run's platform connection (see _project_connection).
     _run_connections: dict[str, "_RunConnection"] = PrivateAttr(default_factory=dict)
     # Closes of run connections still going (``close()`` waits for them), and those of each run's (its end waits).
     _close_tasks: set[asyncio.Task] = PrivateAttr(default_factory=set)
     _run_closes: dict[str, set[asyncio.Task]] = PrivateAttr(default_factory=dict)
-    # Run connections whose close was cut before the session had closed: out of the pool (no call reuses them),
-    # closed again by the next close() or the end of their run.
-    # By id(entry): taken with an atomic pop, so the run's end and a close() on another loop never both take one,
-    # nor fail on one the other took.
+    # Run connections whose close was cut or failed before the session had closed: out of the pool (no call reuses
+    # them), closed again by the next close() on their loop, the end of their run, or once idle (_retry_unclosed).
+    # By id(entry), taken with an atomic pop: close() on two threads may both forget those of a loop that closed.
     _unclosed: dict[int, tuple[str, "_RunConnection"]] = PrivateAttr(default_factory=dict)
-    # close()'s handoffs to other loops still going, by id: a close() running beside it waits for them too.
-    _handoffs: dict[int, tuple["concurrent.futures.Future[Any]", asyncio.AbstractEventLoop]] = PrivateAttr(
-        default_factory=dict
-    )
     # Runs whose end hook is registered, with the run's loop: one hook per run, which finds the run's connection
-    # when the run ends (a connection let go of earlier is not kept alive by it), on that loop.
+    # when the run ends (a connection let go of earlier is not kept alive by it). The hook carries the loop itself.
     _run_hooked: dict[str, asyncio.AbstractEventLoop] = PrivateAttr(default_factory=dict)
+    # Per run, its loop and its connections opened and not yet closed successfully: one more as a connection is pooled
+    # (``_project_connection``), one less as its close returns (``_close_run_connection``), the key gone at none, and at
+    # the run's own end, after which nothing reads it (``_end_run_here``). With the loop, a close() on any loop forgets
+    # the count of a loop that has closed (``_take_run_connections``), as it does the rest of what that loop held: a
+    # connection still in use when its loop closed is in no other record (review on #334). Written by the
+    # run's loop alone (a closed loop's is forgotten from anywhere, ``_drop_run``). A run's end on another loop reads
+    # it in one step (``_run_holds``): read collection by collection (the pool, the cut list, the close records), a
+    # connection moving between two of them during the reads was found in neither (review on #334).
+    _run_open: dict[str, tuple[asyncio.AbstractEventLoop, int]] = PrivateAttr(default_factory=dict)
 
     def _provider_identity(self) -> tuple:
         # Its name, where it is reached and who it is reached as (headers, env, auth: two tenants of one endpoint are
@@ -1124,11 +1329,16 @@ class MCPServer(ToolSet):
             entry = None
         if entry is None:
             entry = _RunConnection(self._new_project_server(url, headers), fingerprint, asyncio.get_running_loop())
-            with _RUN_STATE_LOCK:
-                self._run_connections[key] = entry
-            # Refused once the run's root has ended (a background child's call): the idle close closes it then.
-            if key not in self._run_hooked and run_context.on_end(functools.partial(self._run_ended, key)):
+            _, opened = self._run_open.get(key, (None, 0))
+            self._run_open[key] = (entry.loop, opened + 1)  # before it is pooled, and before the hook
+            self._run_connections[key] = entry
+            if key not in self._run_hooked:
+                # The hook carries the run's loop: another loop may end the run as soon as on_end has accepted it, so
+                # nothing it needs may be written after. The record is made first for the same reason, and taken back
+                # if on_end refuses (the run's root has ended, a background child's call: the idle close closes it).
                 self._run_hooked[key] = entry.loop
+                if not run_context.on_end(functools.partial(self._run_ended, key, entry.loop)):
+                    self._run_hooked.pop(key, None)
         entry.users += 1
         entry.cancel_idle()
         try:
@@ -1146,134 +1356,53 @@ class MCPServer(ToolSet):
                         _RUN_CONNECTION_IDLE_S, self._retire_run_connection, key, entry
                     )
 
-    def _hand_close(
-        self,
-        entries: list[tuple[str, "_RunConnection"]],
-        owner: asyncio.AbstractEventLoop,
-        ledger: set[asyncio.Task] | None = None,
-    ) -> "concurrent.futures.Future[Any] | None":
-        """``close()``'s part on another, running loop, handed to it and registered (``_handoffs``) at once, so a
-        close() running beside this one waits for it too."""
-        handed = _hand_to(owner, self._close_run_connections(entries, ledger))
-        if handed is not None:
-            self._handoffs[id(handed)] = (handed, owner)
-        return handed
-
-    async def _finish_handoff(
-        self,
-        handed: "concurrent.futures.Future[Any] | None",
-        owner: asyncio.AbstractEventLoop,
-        entries: list[tuple[str, "_RunConnection"]],
-    ) -> "_Left":
-        """Wait for a ``_hand_close`` handoff while its loop runs. What is left: those cut there, or all of them
-        when the loop stops before finishing (they are closed once it runs again)."""
-        try:
-            finished = handed is not None and await _wait_on_owner(handed, owner)
-        finally:
-            if handed is not None:
-                self._handoffs.pop(id(handed), None)
-        if finished and _succeeded(handed):
-            return handed.result()
-        if owner.is_closed():  # closed meanwhile, before or after the handoff: its sessions went with it
-            for key, entry in entries:
-                self._unpool(key, entry)
-            for ident, (_, entry) in list(self._unclosed.items()):  # its cut ones too, credential headers included
-                if entry.loop is owner:
-                    self._unclosed.pop(ident, None)
-            for task in [task for task in list(self._close_tasks) if task.get_loop() is owner]:
-                self._forget_close(task)
-            return _Left()
-        self._keep_unclosed(entries)  # what was not closed there waits for a later close()
-        if finished:  # cancelled or failed there (the loop cancelled its tasks): the sessions are still open
-            raise _HandoffFailed(
-                max(len(entries), 1), asyncio.CancelledError() if handed.cancelled() else handed.exception()
-            )
-        return _Left(paused=max(len(entries), 1))
-
-    async def _wait_handoff(
-        self, handed: "concurrent.futures.Future[Any]", owner: asyncio.AbstractEventLoop
-    ) -> "_Left":
-        """Another close()'s handoff still going: waited for too, and how it ended is this close()'s as well."""
-        if await _wait_on_owner(handed, owner):
-            if _succeeded(handed):
-                return handed.result()
-            raise _HandoffFailed(1, asyncio.CancelledError() if handed.cancelled() else handed.exception())
-        return _Left() if owner.is_closed() else _Left(paused=1)
-
-    async def _close_run_connections(
-        self, entries: list[tuple[str, "_RunConnection"]], ledger: set[asyncio.Task] | None = None
-    ) -> "_Left":
-        """On the loop that owns ``entries``: let go of them (``_retire_run_connection``) and wait for every close
-        of this loop still going, theirs and earlier ones. The closes it starts go in ``ledger`` (close()'s)."""
-        self._retire_all(entries, ledger)
-        return await self._wait_loop_closes()
-
-    async def _wait_loop_closes(self) -> "_Left":
-        """Wait for every close of this loop still going; how many were cut before their session closed (each kept
-        for a later close(), ``_close_done``). Shielded: a cut of this wait (the owner cancelling the handed work)
-        must not cut the closes, which would leave sessions open with nothing left to close them."""
+    async def _wait_loop_closes(self) -> None:
+        """Wait for every close of this loop still going. Shielded: a cut of this wait must not cut the closes, which
+        would leave sessions open with nothing left to close them (one cut anyway is kept, ``_close_done``)."""
         loop = asyncio.get_running_loop()
-        # A copy first: another loop's thread adds and drops closes (iterating the set itself can raise).
+        # A copy first: another loop's thread adds and drops its own closes (iterating the set itself can raise).
         closing = [task for task in list(self._close_tasks) if task.get_loop() is loop]
-        if not closing:
-            return _Left()
-        results = await asyncio.shield(asyncio.gather(*closing, return_exceptions=True))
-        return _Left(cut=sum(1 for result in results if isinstance(result, BaseException)))
+        if closing:
+            await asyncio.shield(asyncio.gather(*closing, return_exceptions=True))
 
-    def _run_ended(self, key: str) -> Awaitable[None] | None:
+    def _run_ended(self, key: str, owner: asyncio.AbstractEventLoop) -> Awaitable[None] | None:
         """The run's end hook (one per run): its connection is let go of, and the run waits for every close of its
         connections still going, earlier ones included, so they are closed before the run returns (a loop that
         ends with the run, as under ``asyncio.run``, would cancel a close left to the background). One still in
         use is closed by its last user.
 
-        On the run's loop, which owns the sessions: a stream closed from another loop ends the run there, and
-        the work is handed to the run's loop. A run's loop that has closed took its sessions with it; one that is
-        not running (an ``asyncio.Runner`` between two ``run()`` calls) keeps the connection for a ``close()``
-        on it, said in a warning."""
-        owner = self._run_hooked.pop(key, None)
+        Only on the run's loop, which owns the sessions. A run's loop that has closed took them with it: they are
+        forgotten. Another loop (a stream closed from there) closes nothing: ``RuntimeError``, which the run logs
+        (``run_end_hook_failed``); its connections are closed by their idle close (a cut one's too, ``_retry_unclosed``)
+        or a ``close()`` on their loop. With nothing of the run's left to close (a ``close()`` on its loop closed it
+        all), there is nothing to refuse: it returns (review on #334). ``owner``: the run's loop, bound when the hook
+        was registered."""
+        self._run_hooked.pop(key, None)  # the hook runs once, whatever it finds
         loop = asyncio.get_running_loop()
-        if owner is None or owner is loop:
+        if owner is loop:
             return self._end_run_here(key)
         if owner.is_closed():
             self._drop_run(key)
             return None
-        if not owner.is_running():
-            entry = self._run_connections.get(key)
-            if entry is not None:
-                entry.ended = True
-            logger.warning(_PAUSED_LOOP_WARNING, server=self._label)
+        if not self._run_holds(key):
             return None
-        return self._end_run_elsewhere(key, owner)
+        raise RuntimeError(
+            f"MCP server {self._label!r}: the platform connection of a run that ended belongs to another event loop "
+            "than the one ending the run, so it was not closed here. It closes on its own loop once idle "
+            f"({_RUN_CONNECTION_IDLE_S:g} s after its last call or a close that failed). {_CLOSE_ON_OWNER}"
+        )
 
-    async def _end_run_elsewhere(self, key: str, owner: asyncio.AbstractEventLoop) -> None:
-        handed = _hand_to(owner, self._end_run_on_owner(key))
-        # Bounded here, on the calling loop: a busy owner loop (a callback that does not yield) has not started the
-        # work, nor the bound the work keeps there. Past it the work stays queued for the owner, which still does it.
-        finished = handed is not None and await _wait_on_owner(handed, owner, _RUN_END_CLOSE_S)
-        if finished and _succeeded(handed):
-            return
-        if owner.is_closed():  # closed meanwhile, before or after the handoff: it took the run's sessions with it
-            self._drop_run(key)
-            return
-        entry = self._run_connections.get(key)
-        if entry is not None:
-            entry.ended = True  # for a close() later
-        if finished:  # cancelled or failed there: the close never happened
-            cause = "cancelled" if handed.cancelled() else repr(handed.exception())
-            logger.warning(_HANDOFF_FAILED_WARNING, server=self._label, error=cause)
-        elif owner.is_running():  # the time is up, the owner busy: the close is queued there
-            logger.warning(
-                "MCP run connection close still running at the run's end", server=self._label, seconds=_RUN_END_CLOSE_S
-            )
-        else:
-            logger.warning(_PAUSED_LOOP_WARNING, server=self._label)
-
-    async def _end_run_on_owner(self, key: str) -> None:
-        waiting = self._end_run_here(key)
-        if waiting is not None:
-            await waiting
+    def _run_holds(self, key: str) -> bool:
+        """Whether the run ``key`` has a connection still open: one opened and not closed successfully (``_run_open``),
+        pooled, in use, cut, or with a close going or ended cut or failed before ``_close_done`` recorded it (its
+        loop may be paused there). One read, from another loop's thread: nothing a step of the run's loop does can
+        make it miss one. What that loop opens after the read (a background child calling once the run has ended)
+        is closed by its idle close."""
+        counted = self._run_open.get(key)
+        return counted is not None and counted[1] > 0
 
     def _end_run_here(self, key: str) -> Awaitable[None] | None:
+        self._run_open.pop(key, None)  # read only by the run's end, which runs once: none left behind
         entry = self._run_connections.get(key)
         if entry is not None:
             entry.ended = True
@@ -1281,8 +1410,7 @@ class MCPServer(ToolSet):
         for ident, (kept_key, _) in list(self._unclosed.items()):
             if kept_key == key and (pair := self._unclosed.pop(ident, None)) is not None:
                 self._retire_run_connection(*pair)
-        with _RUN_STATE_LOCK:
-            closes = self._run_closes.pop(key, None)
+        closes = self._run_closes.pop(key, None)
         return _wait_all_closed(closes, self._label, _RUN_END_CLOSE_S) if closes else None
 
     def _retire_run_connection(self, key: str, entry: "_RunConnection | None" = None) -> asyncio.Task | None:
@@ -1298,43 +1426,31 @@ class MCPServer(ToolSet):
             entry.ended = True
             return None
         if entry.close_task is None:
-            entry.close_task = task = asyncio.get_running_loop().create_task(entry.server.close())
+            entry.close_task = task = asyncio.get_running_loop().create_task(self._close_run_connection(key, entry))
             self._close_tasks.add(task)
-            with _RUN_STATE_LOCK:
-                self._run_closes.setdefault(key, set()).add(task)
+            self._run_closes.setdefault(key, set()).add(task)
             task.add_done_callback(functools.partial(self._close_done, key, entry))
             task.add_done_callback(_log_close_failure)
         return entry.close_task
 
-    def _unpool(self, key: str, entry: "_RunConnection") -> bool:
-        """Take ``entry`` out of the pool if it is still the one under ``key``. Atomic: close() on another thread
-        doing the same cannot pass the check too and then fail on the delete, and a replacement put in meanwhile
-        (a pool insert takes the same lock) is never the one removed."""
-        with _RUN_STATE_LOCK:
-            if self._run_connections.get(key) is not entry:
-                return False
-            del self._run_connections[key]
-            return True
+    # A run's connections and close records are written by the run's loop alone (a run is keyed to its loop,
+    # ``_run_connection_key``), except those of a loop that has closed, which close() on any thread forgets: the
+    # writes below are single dict operations that tolerate a second taker, no check-then-delete.
+
+    def _unpool(self, key: str, entry: "_RunConnection") -> None:
+        """Take ``entry`` out of the pool if it is still the one under ``key`` (a replacement is never removed)."""
+        if self._run_connections.get(key) is entry:
+            self._run_connections.pop(key, None)
 
     def _drop_run(self, key: str) -> None:
         """Forget everything of the run ``key`` (its loop closed, taking its sessions): its connection, its closes,
         and its cut connections, which hold their credential headers."""
-        with _RUN_STATE_LOCK:  # as every write to the pool: an _unpool on another thread checks, then deletes
-            self._run_connections.pop(key, None)
-            self._run_closes.pop(key, None)
+        self._run_connections.pop(key, None)
+        self._run_closes.pop(key, None)
+        self._run_open.pop(key, None)
         for ident, (kept_key, _) in list(self._unclosed.items()):
             if kept_key == key:
                 self._unclosed.pop(ident, None)
-
-    def _keep_unclosed(self, entries: list[tuple[str, "_RunConnection"]]) -> None:
-        """Keep, for a later close(), the cut ones among ``entries``: not pooled (the pool keeps its own), not closing,
-        and not closed (a close that succeeded there before the handoff ended)."""
-        for key, entry in entries:
-            if self._run_connections.get(key) is entry or (
-                entry.close_task is not None and (not entry.close_task.done() or _succeeded(entry.close_task))
-            ):
-                continue
-            self._unclosed.setdefault(id(entry), (key, entry))
 
     def _forget_close(self, task: asyncio.Task) -> None:
         """Drop a close (its loop closed) from both collections, ``_close_done``'s callback never having run."""
@@ -1343,16 +1459,13 @@ class MCPServer(ToolSet):
             self._discard_close(key, task)
 
     def _discard_close(self, key: str, task: asyncio.Task) -> None:
-        """Take ``task`` off the run ``key``'s close records, and the record once empty. Under the lock: close() on
-        another thread may be doing the same, and find the record gone (it took it), and a run's loop may be adding
-        a close to it."""
-        with _RUN_STATE_LOCK:
-            closes = self._run_closes.get(key)
-            if closes is None:
-                return
-            closes.discard(task)
-            if not closes:
-                del self._run_closes[key]
+        """Take ``task`` off the run ``key``'s close records, and the record once empty."""
+        closes = self._run_closes.get(key)
+        if closes is None:
+            return
+        closes.discard(task)
+        if not closes and self._run_closes.get(key) is closes:
+            self._run_closes.pop(key, None)
 
     def _close_done(self, key: str, entry: "_RunConnection", task: asyncio.Task) -> None:
         self._close_tasks.discard(task)
@@ -1360,10 +1473,39 @@ class MCPServer(ToolSet):
         if (task.cancelled() or task.exception() is not None) and not task.get_loop().is_closed():
             # Cut, or failed (the server's close() raised: what it could not close is still open), before the session
             # had closed: it may still be open. Kept out of the pool (a later call of the run must not reuse it and
-            # open a second session on its server) for the next close() or end of the run.
+            # open a second session on its server) for the next close() or end of the run, and closed again once
+            # idle, as a pooled one is: a run's end on another loop is refused and closes nothing of it.
             entry.close_task = None
             entry.ended = True
             self._unclosed[id(entry)] = (key, entry)
+            entry.cancel_idle()
+            entry.idle = task.get_loop().call_later(_RUN_CONNECTION_IDLE_S, self._retry_unclosed, key, entry)
+
+    async def _close_run_connection(self, key: str, entry: "_RunConnection") -> None:
+        """A run connection's close: counted closed (``_run_open``) in the step its close returns, before the task
+        ends. Counted in ``_close_done`` instead, a run's end read on another loop while the run's loop paused before
+        that callback took a closed connection for an open one (review on #334). A cut or failed close is not
+        counted: the session may still be open."""
+        await entry.server.close()
+        self._closed_one(key)
+
+    def _closed_one(self, key: str) -> None:
+        """One of the run ``key``'s connections closed (``_run_open``)."""
+        counted = self._run_open.get(key)
+        if counted is None:
+            return  # dropped at the run's end, or with its loop
+        loop, opened = counted
+        if opened > 1:
+            self._run_open[key] = (loop, opened - 1)
+        else:
+            self._run_open.pop(key, None)
+
+    def _retry_unclosed(self, key: str, entry: "_RunConnection") -> None:
+        """A cut connection's idle close, on its loop: closed again unless a close() or its run's end took it first
+        (they cancel this when they do)."""
+        entry.idle = None
+        if self._unclosed.pop(id(entry), None) is not None:
+            self._retire_run_connection(key, entry)
 
     # ------------------------------------------------------------------ session
 
@@ -1377,6 +1519,46 @@ class MCPServer(ToolSet):
             message_handler=self._on_message,
         )
 
+    async def _handshake(self, session: ClientSession) -> None:
+        """The server's ``initialize``, its end noted on the connect (``_Connecting.stage``: the owner then closes the
+        transport, or is about to, which the deadline of a cut HTTP connect leaves uncut; ``_stop_at_deadline``).
+
+        stdio: cut when the opener lets go of the connect (its caller cut: ``closed`` set). A handshake looked at
+        nothing else, and the opener only sets ``closed``, so a connect cut in its handshake waited for the server's
+        answer, and one cut twice left the owner and its subprocess running for close() to wait on (#331). Cut here,
+        the request alone is cancelled (in a task of its own) and ``_HandshakeCut`` leaves the transport's ``async
+        with`` the usual way: its shutdown runs uncut (stdin closed, the process given 2 s, then terminated). A cancel
+        of the owner task would not leave it uncut once its teardown has begun (a failed handshake, a
+        ``connect_timeout``): anyio's process close then waits for the server to exit, which one that ignores stdin
+        closing never does (review of the fix for #331).
+
+        HTTP: not cut. The answer carries the session id, which the transport needs to close the server's session on
+        its way out (``DELETE``); cut before it came, that session stayed open on the server (review on #345). A cut
+        HTTP connect waits for the answer for what is left of ``connect_timeout`` (``_open_session``), and without one
+        for as long as it takes, as before."""
+        connecting = _CONNECTING.get()
+        if connecting is None:
+            await session.initialize()
+            return
+        try:
+            if self.transport != "stdio":
+                await session.initialize()
+                return
+            initializing = asyncio.ensure_future(session.initialize())
+            closed = asyncio.ensure_future(connecting.closed.wait())
+            try:
+                await asyncio.wait({initializing, closed}, return_when=asyncio.FIRST_COMPLETED)
+            finally:
+                closed.cancel()
+                if not initializing.done():
+                    initializing.cancel()
+                    await asyncio.wait({initializing})
+            if initializing.cancelled():
+                raise _HandshakeCut
+            initializing.result()  # the handshake's own error, if any
+        finally:
+            connecting.stage = "ended"
+
     @asynccontextmanager
     async def _connect_stdio(self):
         assert self.command is not None
@@ -1386,8 +1568,11 @@ class MCPServer(ToolSet):
             env=self.env if self.env else None,
         )
         async with stdio_client(server_params) as (read, write):
+            # Before any await: in the SDK's stdio_client nothing awaits between the process start and here, so a
+            # connect still noted "starting" is in that start, with no shutdown of the process to cut.
+            _note_up()
             async with self._client_session(read, write) as session:
-                await session.initialize()
+                await self._handshake(session)
                 logger.info("Connected to MCP server via stdio", command=self.command)
                 yield session
 
@@ -1416,10 +1601,14 @@ class MCPServer(ToolSet):
             auth=self.auth,
             timeout=self._http_timeout(),
             follow_redirects=True,
+            event_hooks={"request": [_note_request_sent], "response": [_note_response_headers]},  # _fail_unanswered
         ) as http_client:
+            _note_posts(http_client)  # _fail_unanswered
             async with streamable_http_client(self.url, http_client=http_client) as (read, write, get_session_id):
+                _note_up()
+                _fail_unanswered(get_session_id)  # before any request goes out
                 async with self._client_session(read, write) as session:
-                    await session.initialize()
+                    await self._handshake(session)  # not cut: its answer carries the session id
                     self._get_session_id = get_session_id
                     logger.info("Connected to MCP server via http", url=self.url)
                     if self._stateless_http() and (self.elicitation or self.sampling_model):
@@ -1439,18 +1628,35 @@ class MCPServer(ToolSet):
         who asked. The server's ``elicit()`` / ``create_message()`` then waits forever."""
         return self.transport == "http" and self._get_session_id is not None and self._get_session_id() is None
 
+    def _calls_on(self, session: Any) -> list["_InflightCall"]:
+        """The calls a server request arriving on ``session`` can be about: those whose request went out there and
+        that have not ended (``_InflightCall.session``; one whose answer came back counts until ``_end_call``, as on
+        ``main``). Not a call still waiting to send, which may have outlived a ``close()``
+        (``_drop_caches`` keeps its record), nor one on another session; counted, either would make the call that
+        asked look ambiguous, its question answered ``cancel`` (review on #334). A call on any loop counts, as long
+        as its request went out on this session."""
+        return [call for call in list(self._inflight.values()) if call.session is session]
+
     def _abort_inflight_for_stateless(self, calls: list["_InflightCall"], kind: str) -> None:
-        """Fail every in-flight call fast: the server is blocked on an answer it can never get."""
+        """Fail every in-flight call fast: the server is blocked on an answer it can never get. Each call's ``abort``
+        future is completed on the call's own loop: this runs on the session's receive loop, a call sent on the
+        session may be on another one, and a future is not thread-safe (completed from here, asyncio's debug check
+        refused it, and a loop not in debug could miss the wake-up, the call waiting for its timeout; Bugbot on #334).
+        A call whose loop has closed died with it."""
+        here = asyncio.get_running_loop()
         for call in calls:
-            if not call.abort.done():
-                call.abort.set_exception(
-                    RuntimeError(
-                        f"MCP server '{self._label}' asked the client for {kind} during '{call.tool_name}', "
-                        "but the server is stateless (no Mcp-Session-Id) so the answer cannot be delivered "
-                        "and the call would never complete. Use approval= for confirmations, or a "
-                        "sessionful server."
-                    )
-                )
+            error = RuntimeError(
+                f"MCP server '{self._label}' asked the client for {kind} during '{call.tool_name}', "
+                "but the server is stateless (no Mcp-Session-Id) so the answer cannot be delivered "
+                "and the call would never complete. Use approval= for confirmations, or a "
+                "sessionful server."
+            )
+            owner = call.abort.get_loop()
+            if owner is here:
+                _fail_future(call.abort, error)
+            elif not owner.is_closed():
+                with contextlib.suppress(RuntimeError):  # it closed meanwhile: the call went with it
+                    owner.call_soon_threadsafe(_fail_future, call.abort, error)
 
     async def _run_session(self, ready: asyncio.Future, closed: asyncio.Event) -> None:
         """Own the transport for its whole life.
@@ -1469,6 +1675,10 @@ class MCPServer(ToolSet):
                     ready.set_result(session)
                 await closed.wait()
         except BaseException as e:
+            if _only_cut(e):  # the opener let go of it: its transport is closed, nothing to report
+                if not ready.done():
+                    ready.cancel()
+                return
             if not ready.done():
                 # Connect failed: hand the error to the opener and end quietly.
                 if isinstance(e, asyncio.CancelledError):
@@ -1479,6 +1689,13 @@ class MCPServer(ToolSet):
                     wrapped = ConnectionError(f"MCP server '{self._label}' failed to connect: {_describe_error(e)}")
                     wrapped.__cause__ = e
                     ready.set_exception(wrapped)
+                return
+            if ready.cancelled() and isinstance(e, Exception):
+                # The connect failed after its opener let go of it (a refused handshake, then a cut): nobody waits for
+                # this error, which asyncio would otherwise log as never retrieved.
+                logger.debug(
+                    "MCP connect failed after its caller let go of it", server=self.name, error=_describe_error(e)
+                )
                 return
             raise
 
@@ -1519,6 +1736,11 @@ class MCPServer(ToolSet):
         # wait() rather than await: the owner task's own cancellation must not
         # surface here as if the caller itself had been cancelled.
         await asyncio.wait({task})
+        self._read_owner_error(task)
+
+    def _read_owner_error(self, task: asyncio.Task) -> None:
+        """Read a finished owner task's error, which close() reports (and asyncio would otherwise log as never
+        retrieved)."""
         error = None if task.cancelled() else task.exception()
         if error is not None:
             logger.error("Error closing MCP connection", server=self.name, error=_describe_error(error))
@@ -1546,27 +1768,44 @@ class MCPServer(ToolSet):
         closed = asyncio.Event()
         # A fresh context: the owner task (and the SDK receive loop inside it) must not
         # pin the opener's RunContext for the life of the connection. Callbacks find
-        # the current run through ``_inflight``, not contextvars.
+        # the current run through ``_inflight``, not contextvars. It carries the connect
+        # alone (``_Connecting``: ``closed``, which a stdio handshake watches, and how far
+        # the connect got).
+        connecting = _Connecting(closed)
+        context = contextvars.Context()
+        context.run(_CONNECTING.set, connecting)
         task = loop.create_task(
             self._run_session(ready, closed),
             name=f"mcp-session:{self.name or self.transport}",
-            context=contextvars.Context(),
+            context=context,
         )
         self._owner_task = task
+        deadline = None if self.connect_timeout is None else loop.time() + self.connect_timeout
         try:
             if self.connect_timeout is not None:
                 done, _ = await asyncio.wait({ready}, timeout=self.connect_timeout)
                 if not done:
-                    # The owner is still inside the transport / initialize(); only cancelling
-                    # it can unwind that. _run_session() turns the cancel into ready.cancel().
-                    task.cancel()
+                    # The owner is still starting the transport, in its handshake, or closing a transport whose
+                    # handshake failed; only stopping it ends that (_stop_handshake).
+                    self._stop_handshake(task, connecting)
                     await asyncio.wait({task})
                     raise ConnectionError(
                         f"MCP server '{self._label}' failed to connect: timed out after {self.connect_timeout}s"
                     )
             session = await ready
-        except BaseException:
+        except BaseException as raised:
             closed.set()
+            if not (ready.done() and not ready.cancelled() and ready.exception() is raised):
+                # Unless it is the error this opener raised: read what the owner sets on ready, now or later (a cut of
+                # the connect_timeout wait leaves ready to the owner), also when the wait below is cut too (review on
+                # #345).
+                ready.add_done_callback(self._read_after_caller_left)
+            if deadline is not None and self.transport != "stdio" and not task.done():
+                # HTTP's handshake is not cut (_handshake): the caller let go of it, but the owner waits for the
+                # answer no longer than connect_timeout would have (_stop_at_deadline). Armed on the loop, so a second
+                # cut of the wait below cannot skip it, and disarmed when the owner ends (review on #345).
+                stop = loop.call_at(deadline, self._stop_at_deadline, task, connecting)
+                task.add_done_callback(lambda _task: stop.cancel())
             try:
                 await asyncio.wait({task})
             finally:  # also when this wait is cut too (a connect cancelled twice)
@@ -1582,6 +1821,35 @@ class MCPServer(ToolSet):
         self._session_closed = closed
         task.add_done_callback(self._on_session_task_done)
         return session
+
+    def _stop_handshake(self, task: asyncio.Task, connecting: _Connecting) -> None:
+        """Stop a connect at its ``connect_timeout``. stdio: while its process starts (``_Connecting.stage``), the owner
+        is cancelled, as before: there is no shutdown to cut yet. From then on ``closed`` alone, which cuts the
+        handshake (``_handshake``) and leaves the SDK's shutdown to run uncut. Cancelling the owner there landed in
+        that shutdown when it had begun (a refused handshake, or a transport that failed before its handshake), and
+        anyio's process close then waited for a server that ignores stdin closing (review on #345). HTTP: the owner is
+        cancelled, as before, also when it is closing a transport whose handshake failed: that teardown, the server's
+        session included (``DELETE``, which has no read timeout), has no bound of its own. The cancel then cuts that
+        ``DELETE`` and leaves the server's session open, as on ``main``, where a cut connect's deadline
+        (``_stop_at_deadline``) leaves it uncut."""
+        connecting.closed.set()
+        if self.transport != "stdio" or connecting.stage == "starting":
+            task.cancel()
+
+    def _stop_at_deadline(self, task: asyncio.Task, connecting: _Connecting) -> None:
+        """The ``connect_timeout`` deadline of an HTTP connect whose caller was cut (``closed`` set): while the
+        transport starts or its handshake runs, the owner is cancelled, as the timeout does. Once the handshake has
+        ended, the owner is closing the transport, the server's session included (``DELETE``), which a cancel would
+        cut (Bugbot on #345): that teardown runs as long as it takes, as on ``main``, where a cut connect had no
+        deadline at all."""
+        if connecting.stage != "ended":
+            task.cancel()
+
+    def _read_after_caller_left(self, ready: asyncio.Future) -> None:
+        """``ready``'s outcome once its opener has left: a connect error nobody waits for, which asyncio would log as
+        never retrieved."""
+        if not ready.cancelled() and (error := ready.exception()) is not None:
+            logger.debug("MCP connect failed after its caller let go of it", server=self.name, error=str(error))
 
     def _session_alive(self) -> bool:
         return self._session is not None and self._session_task is not None and not self._session_task.done()
@@ -1610,7 +1878,7 @@ class MCPServer(ToolSet):
         *,
         what: str,
         idempotent: bool = False,
-        abort: asyncio.Future | None = None,
+        call: "_InflightCall | None" = None,
         timeout: float | None = _USE_SERVER_TIMEOUT,
     ) -> T:
         """Run one request against the live session, with the failure modes the SDK leaves to us.
@@ -1624,8 +1892,10 @@ class MCPServer(ToolSet):
         - **No answer within** ``timeout`` (server alive, never replies): ``TimeoutError``.
           The session stays up; the server may still be running the tool. Defaults to
           ``self.timeout``; ``tools/call`` passes the tool's ``tool_timeouts`` entry.
-        - ``abort``: a future a callback may fail when it learns the call can never complete
-          (stateless server asked us something); raised here instead of waiting.
+        - ``call``: the ``tools/call``'s in-flight record. The session the request goes out on is noted on it, so
+          the server's requests on that session find it (``_calls_on``); its ``abort`` future, which a callback may
+          fail when it learns the call can never complete (stateless server asked us something), is raised here
+          instead of waiting.
         - ``idempotent=True`` also retries once after a mid-request connection loss
           (``tools/list``); ``tools/call`` never does, the tool may have run.
         """
@@ -1634,9 +1904,17 @@ class MCPServer(ToolSet):
         prepare = getattr(self.auth, "prepare", None)
         if prepare is not None:
             await prepare()
-        for attempt in (1, 2):
+        # Two retries, each at most once: one after a lost answer (an idempotent request only: a tools/call may have
+        # run), and one reset for a session the server no longer knows (it never saw that request). A retry after a
+        # lost answer can be what finds the session gone (a server replaced after it sent a response's headers), so
+        # the reset still has its turn then (review on #343).
+        asked_again = reset = False
+        while True:
             session = await self._connect()
             owner = self._session_task
+            abort = call.abort if call is not None else None
+            if call is not None:
+                call.session = session  # before the request can reach the server
             request: asyncio.Future = asyncio.ensure_future(send(session))
             try:
                 waiting: set[asyncio.Future] = {request}
@@ -1653,14 +1931,27 @@ class MCPServer(ToolSet):
                     raise abort.exception()  # type: ignore[misc]
                 if not done:
                     raise TimeoutError(f"MCP server '{self._label}': {what} timed out after {timeout}s")
-                if idempotent and attempt == 1:
+                if idempotent and not asked_again:
+                    asked_again = True
                     logger.warning("MCP connection lost; retrying", server=self.name, what=what)
                     continue
                 raise ConnectionError(f"MCP server '{self._label}': connection lost during {what}")
             try:
                 return request.result()
             except McpError as e:
-                if attempt == 1 and _is_session_terminated(e):
+                if _stream_ended(e):  # its response ended unanswered (#292): as a lost connection
+                    if idempotent and not asked_again:
+                        asked_again = True
+                        logger.warning(
+                            "MCP response stream ended without an answer; retrying", server=self.name, what=what
+                        )
+                        continue
+                    raise ConnectionError(
+                        f"MCP server '{self._label}': connection lost during {what} (its response ended without an "
+                        "answer)"
+                    ) from None
+                if not reset and _is_session_terminated(e):
+                    reset = True
                     logger.warning(
                         "MCP server no longer knows our session; reconnecting",
                         server=self.name,
@@ -1669,7 +1960,6 @@ class MCPServer(ToolSet):
                     await self._reset_session(owner)
                     continue
                 raise
-        raise AssertionError("unreachable")  # pragma: no cover
 
     # ---------------------------------------------------------- server callbacks
 
@@ -1678,6 +1968,8 @@ class MCPServer(ToolSet):
         message: Any,
     ) -> None:
         if isinstance(message, Exception):
+            if isinstance(message, RuntimeError) and _STREAM_ENDED in str(message):
+                return  # the error _fail_unanswered sent for a request no longer waiting (cancelled, timed out)
             logger.warning("MCP session error", server=self.name, error=str(message))
             return
         if isinstance(message, mcp_types.ServerNotification) and isinstance(
@@ -1719,7 +2011,7 @@ class MCPServer(ToolSet):
 
     async def _on_elicitation(
         self,
-        _context: Any,
+        context: Any,
         params: mcp_types.ElicitRequestParams,
     ) -> mcp_types.ElicitResult | mcp_types.ErrorData:
         """Answer a server ``elicitation/create`` from resume values, or arrange a suspend.
@@ -1728,7 +2020,7 @@ class MCPServer(ToolSet):
         it records the request on the in-flight call and returns ``cancel`` so the
         server unwinds; the handler then raises ``Suspend`` once ``call_tool`` returns.
         """
-        calls = list(self._inflight.values())
+        calls = self._calls_on(context.session)
         if self._stateless_http():
             # Whatever we answer cannot reach the handler that asked; don't let it hang.
             self._abort_inflight_for_stateless(calls, "elicitation")
@@ -1775,7 +2067,7 @@ class MCPServer(ToolSet):
 
     async def _on_sampling(
         self,
-        _context: Any,
+        context: Any,
         params: mcp_types.CreateMessageRequestParams,
     ) -> mcp_types.CreateMessageResult | mcp_types.ErrorData:
         """Serve ``sampling/createMessage`` with ``sampling_model`` via the LLM router.
@@ -1785,7 +2077,7 @@ class MCPServer(ToolSet):
         """
         if not self.sampling_model:
             return mcp_types.ErrorData(code=mcp_types.INVALID_REQUEST, message="Sampling not supported")
-        calls = list(self._inflight.values())
+        calls = self._calls_on(context.session)
         if self._stateless_http():
             self._abort_inflight_for_stateless(calls, "sampling")
             return mcp_types.ErrorData(
@@ -1858,9 +2150,8 @@ class MCPServer(ToolSet):
                 tool_call_id = (span.metadata or {}).get("tool_call_id")
             except RuntimeError:
                 pass
-        self._inflight_seq += 1
         call = _InflightCall(
-            key=self._inflight_seq,
+            key=next(_CALL_KEYS),
             tool_name=tool_name,
             path=path,
             tool_call_id=tool_call_id,
@@ -2003,7 +2294,7 @@ class MCPServer(ToolSet):
                 result = await self._request(
                     lambda session: session.call_tool(bare_name, arguments=kwargs, meta=meta),
                     what=f"tools/call {bare_name}",
-                    abort=call.abort,
+                    call=call,
                     timeout=self._tool_timeout(bare_name),
                 )
             finally:
@@ -2122,61 +2413,66 @@ class MCPServer(ToolSet):
             return tools
 
     async def close(self) -> None:
-        """Close the MCP server connection. Safe from any task, in any order.
+        """Close the MCP server connection. Safe from any task of the loop that owns it, in any order.
 
-        Run connections: closed now when idle; one a call still uses is closed by that call's end, as a call's own
-        connection was (a call in flight is not cut). Each on the loop that owns its session: this loop's are let go
-        of before any wait, so a close() running beside this one waits for their closes too; another running loop's
-        are handed to it, and stay visible to such a close() until done (``_handoffs``). Then every close still
-        going, earlier ones included, and the owner tasks an earlier close() signalled and was cut waiting for.
+        Acts only on what this event loop owns. The server's own session (a standalone server's) can only be closed
+        on its loop: from another loop that has not closed, ``RuntimeError`` is raised before anything is touched
+        (call close() on the loop that owns the connection). A ``service="api"`` server's run connections belong to
+        their runs: this loop's are closed now when idle, one a call still uses is closed by that call's end (a call
+        in flight is not cut), and another loop's are left to their run's end or idle close there. What a loop that
+        has closed held went with it, and is forgotten. Then close() waits for every close still going on this loop,
+        earlier ones included, and for the owner tasks an earlier close() signalled and was cut waiting for.
 
-        Raises RuntimeError once it has done what it can, when something is still open: on a loop that is not
-        running (an ``asyncio.Runner`` between two ``run()`` calls: call close() on that loop), or because a close
-        was cancelled or failed (call close() again). One whose loop has closed went with it."""
+        Raises RuntimeError once it has done what it can when something it set out to close is still open: a close
+        was cancelled or failed (call close() again)."""
         loop = asyncio.get_running_loop()
+        self._refuse_other_loops(loop)
         # The server's session's owner task, at whichever stage it is (handshake or published): one read.
         session = self._owner_task
         failed: list[BaseException] = []
-        # The closes this close() waits for: those going when it began, and those it starts (here or handed over).
-        # One still going after its waits is owed; one a call starts later is that call's.
-        ledger = {task for task in list(self._close_tasks) if not task.done()}
-        by_loop = self._take_run_connections(loop, _Left())
+        # The closes this close() waits for: those of this loop going when it began, and those it starts. One still
+        # going after its waits is owed; one a call starts later is that call's.
+        ledger = {task for task in list(self._close_tasks) if not task.done() and task.get_loop() is loop}
         # The entries themselves, not only their ids: one freed meanwhile could leave its id to a new connection.
-        taken = {id(entry): entry for entries in by_loop.values() for _, entry in entries}
-        # Before any wait, so a close() running beside this one sees all of it: this loop's connections let go
-        # of, the other loops' handed over and registered (_handoffs).
-        self._retire_all(by_loop.pop(loop, []), ledger)
-        earlier = list(self._handoffs.values())
-        mine = [(self._hand_close(entries, owner, ledger), owner, entries) for owner, entries in by_loop.items()]
-        waits = [self._wait_loop_closes()]
-        waits += [self._finish_handoff(handed, owner, entries) for handed, owner, entries in mine]
-        waits += [self._wait_handoff(handed, owner) for handed, owner in earlier]
-        waits.append(self._close_own_session(loop))
+        entries = self._take_run_connections(loop)
+        taken = {id(entry): entry for _, entry in entries}
+        # Let go of before any wait, so a close() running beside this one waits for their closes too.
+        for key, entry in entries:
+            task = self._retire_run_connection(key, entry)
+            if task is not None:
+                ledger.add(task)
         # Shielded: a close() that is cancelled stops waiting, the closes go on (gather would cancel them).
-        for result in await asyncio.shield(asyncio.gather(*waits, return_exceptions=True)):
+        waits = asyncio.gather(self._wait_loop_closes(), self._close_own_session(loop), return_exceptions=True)
+        for result in await asyncio.shield(waits):
             if isinstance(result, BaseException):
                 failed.append(result)  # its cause is said; what it left is counted below, once
-        # Closes a cut handoff started there (it let go of the connections, then was cancelled) go on: waited for
-        # here too, as the ones this close() started, so it never returns while they are open.
         await self._settle_closes(loop)
         await self._wait_owners_closing(loop)
         self._owed(loop, taken, session, ledger).raise_if_owed(self._label, failed)
 
+    def _refuse_other_loops(self, loop: asyncio.AbstractEventLoop) -> None:
+        """Raise, before close() touches anything, when the server's own session belongs to another event loop that
+        has not closed (open, in its handshake, or still shutting down after a close() that was cut): its owner task,
+        locks and transport are bound to that loop. The owner reference is read first: a close there moves the owner
+        to ``_owners_closing`` before it lets go of the reference, so one of the two reads finds it. An owner task
+        that has ended is not refused: nothing of its session is live. Its loop may not have run the task's done
+        callback yet (paused, or busy in a callback); that callback forgets it (``_close_own_session``)."""
+        owner = self._owner_task
+        owners = [owner] if owner is not None and not owner.done() else []
+        owners += [task for task in list(self._owners_closing) if not task.done()]
+        if any(_elsewhere(task.get_loop(), loop) for task in owners):
+            raise RuntimeError(
+                f"MCP server {self._label!r}: close() was called on another event loop than the one that owns its "
+                f"session, which alone can close it. {_CLOSE_ON_OWNER}"
+            )
+
     async def _settle_closes(self, loop: asyncio.AbstractEventLoop) -> None:
-        """Wait for every close still going on a loop this close() can reach: this one's directly, another running
-        loop's handed to it (and waited for while it runs). Shielded where they are waited for."""
-        for _ in range(_SETTLE_ROUNDS):  # again while closes are running: one may have started during a wait
-            live = {task.get_loop() for task in list(self._close_tasks) if not task.done()}
-            live = {owner for owner in live if _reachable(owner, loop)}
-            if not live:
+        """Wait for every close still going on this loop (shielded, ``_wait_loop_closes``), again while some run: one
+        may have started during a wait."""
+        for _ in range(_SETTLE_ROUNDS):
+            if not any(task.get_loop() is loop and not task.done() for task in list(self._close_tasks)):
                 return
-            for owner in live:
-                if owner is loop:
-                    await self._wait_loop_closes()
-                    continue
-                handed = _hand_to(owner, self._wait_loop_closes())
-                if handed is not None:
-                    await _wait_on_owner(handed, owner)
+            await self._wait_loop_closes()
 
     def _owed(
         self,
@@ -2187,83 +2483,63 @@ class MCPServer(ToolSet):
     ) -> "_Left":
         """What is still owed once close() has done what it could, from the state it ends in: each connection,
         close or session once, whichever step left it. ``taken``: the connections this close() set out to close;
-        ``session``: the server's own session when it began (not one a call opened since)."""
+        ``session``: the server's own session when it began (not one a call opened since). Only this loop's."""
         left = _Left()
-
-        def paused(owner: asyncio.AbstractEventLoop | None) -> bool:
-            owner = owner or loop
-            return not owner.is_closed() and owner is not loop and not owner.is_running()
-
         for entry in list(self._run_connections.values()):
-            if paused(entry.loop):
-                left.paused += 1
-            elif taken.get(id(entry)) is entry and not (entry.loop or loop).is_closed():
-                left.cut += 1  # set out to close it, and it is still there (its handoff ended without doing it)
+            if taken.get(id(entry)) is entry:
+                left.cut += 1  # set out to close it, and it is still there
         for _, entry in list(self._unclosed.values()):
-            if paused(entry.loop):
-                left.paused += 1
-            elif not (entry.loop or loop).is_closed():
+            if (entry.loop or loop) is loop:
                 left.cut += 1
-        for task in set(self._close_tasks) | ledger:
-            if task.done() or task.get_loop().is_closed():
-                continue
-            if paused(task.get_loop()):
-                left.paused += 1
-            elif task in ledger:
-                left.closing += 1  # one this close() waited for, still going: its waits were cut
-        # Any other close still running on a reachable loop is not owed: one a call started since (a connection in
-        # use is left to its call) or another close()'s.
+        # Any other close still running is not owed: one a call started since (a connection in use is left to its
+        # call) or another close()'s.
+        left.closing = sum(1 for task in ledger if not task.done())
         # The session close() began with, while it is still the server's (its close, or handshake, did not happen),
         # and the owners a close() signalled that are still shutting down (the wait for them was cut). The owner
-        # reference is read first: a close moves the owner to _owners_closing before it lets go of the reference,
-        # so one of the two reads finds it; each counted once. A handshake started since is a new connection (a call
-        # reconnecting after this close() let go of the old one), not this close()'s to report.
+        # reference is read first, as in _refuse_other_loops; each counted once. A handshake started since is a new
+        # connection (a call reconnecting after this close() let go of the old one), not this close()'s to report.
         still = {session} if session is not None and session is self._owner_task else set()
         still.update(list(self._owners_closing))
-        for owner in still:
-            if owner.done() or owner.get_loop().is_closed():
-                continue
-            if paused(owner.get_loop()):
-                left.owners += 1  # its close (or handshake) waits for that loop: close() has to happen there
-            else:
-                left.sessions += 1
+        left.sessions = sum(1 for owner in still if not owner.done() and owner.get_loop() is loop)
         return left
 
-    async def _close_own_session(self, loop: asyncio.AbstractEventLoop) -> "_Left":
-        """The server's own session (a standalone server's), closed on the loop that owns it: its locks and owner
-        task belong there (a retry from another loop hit them). Handed over while that loop runs; counted when it
-        does not. One whose loop has closed went with it: only the references are dropped."""
+    async def _close_own_session(self, loop: asyncio.AbstractEventLoop) -> None:
+        """The server's own session (a standalone server's), closed on this loop, which owns it and its locks. One of
+        a loop that has closed went with it: only the references are dropped, its error read, and the tool list and
+        the records of the calls that died with it cleared (``_drop_caches``: a call on a loop that has not closed
+        keeps its record).
+        One of another loop that still runs, its owner task ended (refused otherwise, ``_refuse_other_loops``), is
+        left to that loop: its done callback forgets it and reads its error. Nothing of a running loop's is written
+        here: it may publish a new session at any moment, with calls of its own in ``_inflight``, and no check made
+        here can stay true until a write after it. Known gap: letting go of a closed loop's reference is such a check
+        and write, so a handshake another thread starts between the two loses its owner reference (a strict xfail in
+        ``test_mcp.py``)."""
         task = self._owner_task  # (a handshake under way, or the published session: one read)
         if task is None:
             # Its refs gone (an earlier close() forgot them and is still shutting it down, holding the locks): the
-            # loop of the owner it signalled.
+            # owner it signalled.
             closing = [owner for owner in list(self._owners_closing) if not owner.done()]
             task = closing[0] if closing else None
-        # Nothing open nor opening: closed where close() runs, which clears the caches, as before this was per loop.
-        owner = task.get_loop() if task is not None else loop
-        if owner is loop:
-            await self._close_session_here()
-            return _Left()
-        if owner.is_closed():  # its calls in flight died with it: the caches go too, as in _close_session_here
-            self._forget_session(task)
-            self._drop_caches()
-            return _Left()
-        handed = _hand_to(owner, self._close_session_here()) if owner.is_running() else None
-        if handed is not None and await _wait_on_owner(handed, owner):
-            if _succeeded(handed):
-                return _Left()
-            raise _SessionCloseFailed(1, asyncio.CancelledError() if handed.cancelled() else handed.exception())
-        if owner.is_closed():
-            self._forget_session(task)
-            self._drop_caches()
-        return _Left()  # what is left is counted by _owed, once
+        if task is not None and task.get_loop() is not loop:
+            if task.get_loop().is_closed():
+                # Its done callback will never run: forgotten here, its error read as a close on its loop reads it.
+                if self._session_task is task:
+                    self._forget_session(task)
+                elif self._owner_task is task:
+                    self._owner_task = None
+                if task.done():
+                    self._read_owner_error(task)
+                self._drop_caches()
+            return  # a running loop's (ended, or opened since close() began): that loop's to forget
+        # Nothing open nor opening is closed here too, which clears the caches.
+        await self._close_session_here()
 
     async def _close_session_here(self) -> None:
         async with self._get_tools_lock(), self._get_lock():
             task, closed = self._session_task, self._session_closed
             if task is not None:
                 # Recorded before the refs go: a close() on another thread sees the session or its owner, never
-                # neither (it would take the locks on its own loop).
+                # neither (it would take the locks on its own loop instead of refusing).
                 self._owners_closing.add(task)
                 task.add_done_callback(self._owners_closing.discard)
             self._forget_session()
@@ -2272,80 +2548,59 @@ class MCPServer(ToolSet):
             self._drop_caches()
 
     def _drop_caches(self) -> None:
-        """What every close() clears with the session: the tool list and the calls in flight on it."""
+        """What every close() clears with the session: the tool list, and the records of the calls whose loop has
+        closed (they can never end). A record lives as long as its call, which removes it as it ends (``_end_call``,
+        cancelled too), so a call on a loop that has not closed keeps it, this loop's included: cleared, an
+        elicitation during it (a call waiting to connect while close() shut the session down, which then reconnects;
+        a call on another thread's loop) found no call to ask for, and the tool completed without the question
+        (Bugbot on #334). A stopped loop never closed keeps its calls' records for good, holding memory (and the
+        session each was sent on); the callbacks count only the calls whose request went out on their session
+        (``_calls_on``). One by one, never ``clear()``: another loop may begin a call meanwhile (keys are never
+        reused, ``_CALL_KEYS``)."""
         self._tools_cache = None
         self._tools_cache_run_id = None
         self._tools_stale = False
-        self._inflight.clear()
+        for key, call in list(self._inflight.items()):
+            if call.abort.get_loop().is_closed():
+                self._inflight.pop(key, None)
 
-    def _take_run_connections(
-        self, loop: asyncio.AbstractEventLoop, left: "_Left"
-    ) -> dict[asyncio.AbstractEventLoop, list[tuple[str, "_RunConnection"]]]:
-        """Every run connection, pooled or cut, by the loop that owns it; ``left`` counts those that cannot be
-        closed from here (their loop is not running), which stay. Those of a closed loop went with it."""
-        by_loop: dict[asyncio.AbstractEventLoop, list[tuple[str, _RunConnection]]] = {}
+    def _take_run_connections(self, loop: asyncio.AbstractEventLoop) -> list[tuple[str, "_RunConnection"]]:
+        """This loop's run connections, pooled or cut (those cut are taken out at once). What a loop that has closed
+        held went with it and is forgotten (its cut connections hold their credential headers); another loop's is
+        left to that loop."""
+        taken: list[tuple[str, _RunConnection]] = []
         for key, entry in list(self._run_connections.items()):
             owner = entry.loop or loop
-            if owner.is_closed():
-                self._unpool(key, entry)  # (another close() on another thread may be taking it too)
-                continue
-            if owner is not loop and not owner.is_running():
-                left.paused += 1
-                continue
-            by_loop.setdefault(owner, []).append((key, entry))
-        # Cut ones: this loop's taken now (let go of at once by close()); another loop's left in _unclosed until
-        # that loop takes them (_retire_all there), so its run's end hook can still find and wait for them.
+            if owner is loop:
+                taken.append((key, entry))
+            elif owner.is_closed():
+                self._unpool(key, entry)  # (another close() on another thread may be forgetting it too)
         for ident, (key, entry) in list(self._unclosed.items()):
             owner = entry.loop or loop
-            if owner.is_closed():
-                self._unclosed.pop(ident, None)
-            elif owner is loop:
+            if owner is loop:
                 if self._unclosed.pop(ident, None) is not None:
-                    by_loop.setdefault(loop, []).append((key, entry))
-            elif owner.is_running():
-                by_loop.setdefault(owner, []).append((key, entry))
-            else:
-                left.paused += 1
+                    taken.append((key, entry))
+            elif owner.is_closed():
+                self._unclosed.pop(ident, None)
+        for key, counted in list(self._run_open.items()):
+            if counted[0] is not None and counted[0].is_closed() and self._run_open.get(key) is counted:
+                self._run_open.pop(key, None)  # its connections went with its loop
         for task in list(self._close_tasks):
-            owner = task.get_loop()
-            if owner.is_closed():
+            if _gone(task.get_loop(), loop):
                 self._forget_close(task)
-            elif owner is loop or owner.is_running():
-                by_loop.setdefault(owner, [])
-            elif not task.done():
-                left.paused += 1  # a close already started there (an idle close, a credential change)
-        return by_loop
+        return taken
 
-    def _retire_all(self, entries: list[tuple[str, "_RunConnection"]], ledger: set[asyncio.Task] | None = None) -> None:
-        for key, entry in entries:
-            if self._run_connections.get(key) is not entry and entry.close_task is None:
-                # A cut one left in _unclosed for this loop: taken here, unless another taker (the run's end) did.
-                if id(entry) in self._unclosed and self._unclosed.pop(id(entry), None) is None:
-                    continue
-            task = self._retire_run_connection(key, entry)
-            if task is not None and ledger is not None:
-                ledger.add(task)
-
-    async def _wait_owners_closing(self, loop: asyncio.AbstractEventLoop) -> "_Left":
-        """Wait for the session owner tasks an earlier close() signalled and was cut waiting for (their refs are
-        gone): on their own loop while it runs. Those on a loop that is not running are left, and counted."""
-        left, here = _Left(), []
+    async def _wait_owners_closing(self, loop: asyncio.AbstractEventLoop) -> None:
+        """Wait for the session owner tasks an earlier close() on this loop signalled and was cut waiting for (their
+        refs are gone). Those of a loop that has closed went with it."""
+        here = []
         for owner in [owner for owner in list(self._owners_closing) if not owner.done()]:
-            owner_loop = owner.get_loop()
-            if owner_loop is loop:
+            if owner.get_loop() is loop:
                 here.append(owner)
-                continue
-            if not owner_loop.is_closed() and owner_loop.is_running():
-                handed = _hand_to(owner_loop, _wait_for_task(owner))
-                if handed is not None and await _wait_on_owner(handed, owner_loop) and owner.done():
-                    continue  # (a wait cut there finishes the handoff with the owner still running: owed)
-            if owner_loop.is_closed():
+            elif owner.get_loop().is_closed():
                 self._owners_closing.discard(owner)
-            else:
-                left.owners += 1
         if here:
             await asyncio.wait(here)
-        return left
 
     def __del__(self):
         session = getattr(self, "_session", None)
