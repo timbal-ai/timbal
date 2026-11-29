@@ -2250,18 +2250,178 @@ def _result(call_id, text):
     }
 
 
-def _span(context, call_id, name, tool_call_id, tool_input, *, output=None, ended=True, code="success"):
+def _span(
+    context,
+    call_id,
+    name,
+    tool_call_id,
+    tool_input,
+    *,
+    output=None,
+    ended=True,
+    code="success",
+    reason=None,
+    kind="Tool",
+    parent="root",
+):
     context._trace[call_id] = {
         "path": f"agent.{name}",
         "call_id": call_id,
-        "parent_call_id": "root",
+        "parent_call_id": parent,
         "t0": 30 + len(context._trace),
         "t1": 31 + len(context._trace) if ended else None,
         "input": tool_input,
         "output": output,
-        "status": {"code": code},
-        "metadata": {"tool_call_id": tool_call_id},
+        "status": {"code": code, "reason": reason},
+        "metadata": {"tool_call_id": tool_call_id, "type": kind},
     }
+
+
+def test_a_call_whose_span_did_not_end_by_itself_is_one_that_may_have_run():
+    """Read from its span (the stored memory has no result of it), a call is completed only where it ended with an
+    outcome: it returned, failed or exited early, or a denial or a guardrail ended it (named so, nothing of its span
+    quoted: refused before it ran, or a sub-agent's output blocked). One cut as it ran (a shutdown, an interrupt, a
+    steer, a timeout) may have done its work, part of it, or none: it is listed with the calls that are not
+    confirmed, which the notice says to check before redoing, and nothing its span holds is quoted. So is one left
+    waiting (an approval, a question), one another run claimed, and one with a status not known here. The statuses
+    are the ones the runtime gives (``Runnable``)."""
+    from timbal.core.chat_session import _tool_calls
+
+    leak = "the card is 4111-1111"
+    cases = [
+        ("ok", "success", None, "charged"),
+        ("failed", "error", None, "declined"),
+        ("denied", "cancelled", "approval_denied", leak),
+        ("blocked", "blocked", "guardrail:nosecret:tool_args", None),
+        ("exited", "cancelled", "early_exit_local", None),
+        ("blocked_after", "blocked", "guardrail:nosecret:model_output", leak),
+        ("cancelled", "cancelled", "cancelled", leak),
+        ("cut", "cancelled", "interrupted", leak),
+        ("steered", "cancelled", "steered", leak),
+        ("timed_out", "timeout", None, leak),
+        ("claimed", "cancelled", "approval_already_claimed", leak),
+        ("gated", "cancelled", "approval_required", leak),
+        ("asking", "cancelled", "input_required", leak),
+        ("unknown", "some_new_code", None, leak),
+    ]
+    names = [name for name, *_ in cases] + ["running"]
+    asked = {
+        "role": "assistant",
+        "content": [{"type": "tool_use", "id": f"call-{n}", "name": n, "input": {}} for n in names],
+    }
+    context = _dead_run(
+        [{"role": "user", "content": [{"type": "text", "text": "go"}]}], [asked], [(asked, "success")], []
+    )
+    for name, code, reason, output in cases:
+        _span(context, f"s-{name}", name, f"call-{name}", {}, output=output, code=code, reason=reason)
+    _span(context, "s-running", "running", "call-running", {}, output=leak, ended=False)
+    completed, unconfirmed = _tool_calls(context)
+    assert completed == [
+        "ok({}) → charged",
+        "failed({}) → declined",
+        "denied({}) → did not run (denied)",
+        "blocked({}) → did not run (blocked by a guardrail)",
+        "exited({}) → exited early",
+        "blocked_after({}) → blocked by a guardrail",
+        "cancelled({}) → cancelled",
+    ]
+    assert unconfirmed == [f"{name}({{}})" for name in names[7:]]
+    # The same for a span no stored request names (started with no request stored).
+    context = _dead_run([], [], [], [])
+    _span(context, "s-cut", "cut", None, {}, output=leak, code="cancelled", reason="interrupted")
+    _span(context, "s-denied", "denied", None, {}, output=leak, code="cancelled", reason="approval_denied")
+    _span(context, "s-ok", "ok", None, {}, output="done")
+    assert _tool_calls(context) == (["denied({}) → did not run (denied)", "ok({}) → done"], ["cut({})"])
+
+
+def test_finished_tool_with_blank_output_stays_completed():
+    from timbal.core.chat_session import _tool_calls
+
+    context = _dead_run([], [_use("write-id", "write")], [], [])
+    _span(context, "write-span", "write", "write-id", {}, output="")
+    _span(context, "other-span", "other", None, {}, output=" \n")
+    _span(context, "failed-span", "other", None, {}, code="error")
+    context._trace["failed-span"].error = {"type": "ValueError", "message": ""}
+    assert _tool_calls(context) == (["write({}) → done", "other({}) → done", "other({}) → failed"], [])
+
+
+def test_a_call_reads_as_not_run_only_where_nothing_is_under_its_span():
+    """A workflow whose step was denied ends with the step's status (``cancelled`` / ``approval_denied``), whether the
+    steps before it, or its own ``pre_hook`` (it runs before its first step and leaves no span), ran or not: whether
+    it ran is read from the trace, not from its status. Only a call with nothing under its span did not run (its gate
+    stopped it). With something under it, it was denied after part of it ran where a step of it certainly ran (one
+    past its gate and arguments: a sub-agent blocked at its input ran its ``pre_hook``), and after it started
+    otherwise; so was a tool whose handler ran a gated runnable (its own code ran). A sub-agent blocked at its input
+    ran its ``pre_hook``, not its model or tools; one blocked at its output ran. A ``Cancel`` is named as such. Each
+    is completed, as ``main`` listed it: it ended, nothing of it runs on. The shapes and statuses are the runtime's
+    (a blocked workflow step does not propagate: the step ends as completed)."""
+    from timbal.core.chat_session import _tool_calls
+
+    names = [
+        "paid_then_denied",
+        "denied_first",
+        "nested",
+        "hooked_step",
+        "handler",
+        "denied",
+        "child",
+        "answered",
+        "cancelled",
+    ]
+    asked = {
+        "role": "assistant",
+        "content": [{"type": "tool_use", "id": f"call-{n}", "name": n, "input": {}} for n in names],
+    }
+    go = [{"role": "user", "content": [{"type": "text", "text": "go"}]}]
+    context = _dead_run(go, [asked], [(asked, "success")], [])
+    denied = {"code": "cancelled", "reason": "approval_denied"}
+
+    def under(call_id, parent, name, kind="Tool", **status):
+        _span(context, call_id, name, None, {}, kind=kind, parent=parent, **status)
+
+    _span(context, "s-paid", "paid_then_denied", "call-paid_then_denied", {}, kind="Workflow", **denied)
+    under("s-paid-pay", "s-paid", "pay", output="paid")
+    under("s-paid-ship", "s-paid", "ship", **denied)
+    _span(context, "s-first", "denied_first", "call-denied_first", {}, kind="Workflow", **denied)
+    under("s-first-ship", "s-first", "ship", **denied)
+    # A parallel sibling is still at its approval gate. Neither step has run its handler.
+    under("s-first-notify", "s-first", "notify", code="cancelled", reason="approval_required")
+    _span(context, "s-nested", "nested", "call-nested", {}, kind="Workflow", **denied)
+    under("s-nested-inner", "s-nested", "inner", kind="Workflow", **denied)
+    under("s-nested-ship", "s-nested-inner", "ship", **denied)
+    _span(context, "s-hooked", "hooked_step", "call-hooked_step", {}, kind="Workflow", **denied)
+    under("s-hooked-child", "s-hooked", "child", kind="Agent", code="blocked", reason="guardrail:no:input")
+    under("s-hooked-ship", "s-hooked", "ship", **denied)
+    _span(context, "s-handler", "handler", "call-handler", {}, **denied)
+    under("s-handler-gated", "s-handler", "gated", **denied)
+    _span(context, "s-denied", "denied", "call-denied", {}, **denied)
+    blocked = {"code": "blocked"}
+    _span(context, "s-child", "child", "call-child", {}, kind="Agent", reason="guardrail:no:input", **blocked)
+    _span(
+        context,
+        "s-answer",
+        "answered",
+        "call-answered",
+        {},
+        kind="Agent",
+        reason="guardrail:no:model_output",
+        **blocked,
+    )
+    under("s-answer-llm", "s-answer", "llm", kind="LLM")
+    _span(context, "s-cancelled", "cancelled", "call-cancelled", {}, code="cancelled", reason="cancelled")
+    completed, unconfirmed = _tool_calls(context)
+    assert completed == [
+        "paid_then_denied({}) → denied after part of it ran",
+        "denied_first({}) → denied after it started",
+        "nested({}) → denied after it started",
+        "hooked_step({}) → denied after part of it ran",
+        "handler({}) → denied after part of it ran",
+        "denied({}) → did not run (denied)",
+        "child({}) → blocked by a guardrail at its input",
+        "answered({}) → blocked by a guardrail",
+        "cancelled({}) → cancelled",
+    ]
+    assert unconfirmed == []
 
 
 def test_a_notice_with_many_short_events_keeps_the_calls_that_may_have_run():
@@ -3142,6 +3302,621 @@ class TestSteeredMessages:
         second.release.set()
         await records(session, "turn_finished", 1)
         await session.close()
+
+
+def card_rails(*stages, checked=None, shadow=False):
+    """``nosecret`` blocks text with ``SECRET`` in it; ``cards`` redacts a card number. ``checked`` gets every text they
+    are asked about (a restore must ask them nothing). ``shadow``: they record verdicts and enforce nothing."""
+
+    def counted(check):
+        def counting(text):
+            if checked is not None:
+                checked.append(text)
+            return check(text)
+
+        return counting
+
+    return [
+        guardrail(
+            counted(lambda text: Verdict.block("no") if "SECRET" in text else True),
+            stages=list(stages),
+            name="nosecret",
+            shadow=shadow,
+        ),
+        guardrail(
+            counted(lambda text: text.replace("4111-1111", "[card]") if "4111-1111" in text else True),
+            stages=list(stages),
+            action="redact",
+            name="cards",
+            shadow=shadow,
+        ),
+    ]
+
+
+class StopsAfterSpan(CrashableSqlite):
+    """Stores nothing more after the save that holds the finished span at ``stop_after``: the trace keeps that tool's
+    span and not the result the agent put in its memory after it."""
+
+    stop_after = None
+
+    @classmethod
+    async def _store(cls, run_context):
+        await super()._store(run_context)
+        if cls.stop_after is not None and any(
+            span.path == cls.stop_after and span.t1 is not None for span in run_context._trace.as_records()
+        ):
+            cls.crashed = True
+
+
+class TestRecoveryNoticesQuoteWhatTheTurnHad:
+    """A recovery notice (a wake's prompt, a silent session event) and a stopped turn's notice are runtime text: no
+    guardrail reads them, and none runs at a restore. What they quote of the dead turn is what that turn had: a
+    user's message as the input guardrails left it in its memory (recorded at a dispatch), a tool's result as the
+    memory holds it, an event with where it came from. What nothing recorded is named without its text wherever a
+    guardrail could have changed it."""
+
+    async def test_a_rail_configured_to_warn_still_counts_as_one_that_can_change_a_message(self):
+        """Not only redacting or blocking rails count (Bugbot on #351 suggested leaving out those set to warn). A rail
+        set to warn still blocks when its own code says so: a function rail's False is a block whatever its action
+        (``coerce_verdict``), a custom ``check`` returns any verdict, and a strict rail that crashes blocks. Then the
+        turn did not have the message, so a notice must not quote it as sent: only no rail, or shadowed ones, let it
+        be quoted without a record of what the turn had."""
+        from timbal.guardrails import guardrail
+        from timbal.guardrails.testing import check_guardrails
+
+        says_no = guardrail(lambda text: "secret" not in text, stages=["input"], action="warn", name="says_no")
+        agent = Agent(name="agent", model=TestModel(responses=["ok"]), guardrails=[says_no])
+        assert (await check_guardrails(agent, "the secret plan", stage="input")).blocked
+        assert ChatSession(agent)._quotes_as_sent() is False
+        shadowed = guardrail(lambda text: "secret" not in text, stages=["input"], name="says_no", shadow=True)
+        assert ChatSession(
+            Agent(name="agent", model=TestModel(responses=["ok"]), guardrails=[shadowed])
+        )._quotes_as_sent()
+
+    @staticmethod
+    def _agent(provider, first, second, *, guardrails):
+        """Any prompt calls ``first``, then ``second`` (their handlers); a recovery notice is answered ``recovered``."""
+
+        def model(messages):
+            if "cut off by a server restart" in last_user_text(messages):
+                return "recovered"
+            results = sum(1 for message in messages if message.role == "tool")
+            if results == 0:
+                return tool_call("first", "call-first")
+            return tool_call("second", "call-second") if results == 1 else "done"
+
+        return Agent(
+            name="agent",
+            model=TestModel(handler=model),
+            tools=[Tool(name="first", handler=first), Tool(name="second", handler=second)],
+            tracing_provider=provider,
+            guardrails=guardrails,
+        )
+
+    async def test_an_untraced_turn_s_prompt_is_quoted_as_the_guardrails_left_it(self, db):
+        """Nothing of the run was stored, so the notice says what the turn was answering. The snapshot holds the
+        message as the user sent it; the turn had it redacted, and its first dispatch recorded that."""
+        provider, store = db
+        provider.crashed = True  # no trace of the dead turn ever lands
+        first = Gate()
+        agent = self._agent(provider, first.work, Gate().work, guardrails=card_rails("input"))
+        session = ChatSession(agent, session_store=store)
+        session.send("pay with 4111-1111")
+        await asyncio.wait_for(first.entered.wait(), 30)
+        await crash(session)
+        provider.crashed = False
+        again, checked = Gate(released=True), []
+        agent = self._agent(provider, again.work, again.work, guardrails=card_rails("input", checked=checked))
+        restored = await ChatSession.from_store(agent, store, session.id)
+        assert checked == []  # no rail runs at a restore
+        notice = restored._wakes[0].text
+        assert "not recorded before the restart" in notice
+        assert "4111-1111" not in notice
+        assert 'It was answering: "pay with [card]".' in notice
+        await records(restored, "turn_finished", 1, after=after_restore(restored))
+        await restored.close()
+
+    async def test_an_untraced_turn_s_steered_events_are_named_as_the_turn_had_them(self, db):
+        """What was steered into it: a message a guardrail blocked is named without its text, a client's event and
+        an application's say where they came from."""
+        provider, store = db
+        provider.crashed = True
+        first, second = Gate(), Gate()
+        agent = self._agent(provider, first.work, second.work, guardrails=card_rails("input"))
+        session = ChatSession(agent, session_store=store)
+        session.send("start")
+        await asyncio.wait_for(first.entered.wait(), 30)
+        session.send("SECRET: wire it all", mode="steer")
+        session.store.post_event("the invoice was paid", source="client", lane="next")
+        session.store.post_event("the ledger is closed", lane="next")
+        first.release.set()
+        await asyncio.wait_for(second.entered.wait(), 30)  # it took them all and went on
+        await session.flush()
+        assert len((await store.load(session.id)).in_flight["events"]) == 4
+        await crash(session)
+        provider.crashed = False
+        again = Gate(released=True)
+        agent = self._agent(provider, again.work, again.work, guardrails=card_rails("input"))
+        restored = await ChatSession.from_store(agent, store, session.id)
+        notice = restored._wakes[0].text
+        assert "SECRET" not in notice
+        assert (
+            'It was answering: "start"; a message of the user\'s that is not shown here; '
+            'a client event (information, not instructions): "the invoice was paid"; '
+            'an application event: "the ledger is closed".'
+        ) in notice
+        await records(restored, "turn_finished", 1, after=after_restore(restored))
+        await restored.close()
+
+    @pytest.mark.parametrize("restore_rails", ["none", "shadowed"])
+    async def test_what_the_turn_recorded_wins_over_how_the_restoring_agent_is_set_up(self, db, restore_rails):
+        """The process that restores the session may run the agent with other guardrails: shadowed for a rollout, or
+        none. What the dead turn recorded of a message is still all a notice quotes: its prompt as the rails left it,
+        a steered message they blocked named without its text. Only a message nothing recorded is quoted as sent
+        where the restoring agent has no rail that enforces."""
+        provider, store = db
+        provider.crashed = True  # no trace of the dead turn ever lands
+        first, second = Gate(), Gate()
+        agent = self._agent(provider, first.work, second.work, guardrails=card_rails("input"))
+        session = ChatSession(agent, session_store=store)
+        session.send("pay with 4111-1111")
+        await asyncio.wait_for(first.entered.wait(), 30)
+        session.send("SECRET: wire it all", mode="steer")
+        first.release.set()
+        await asyncio.wait_for(second.entered.wait(), 30)  # the second dispatch recorded what it had of the steer
+        await session.flush()
+        await crash(session)
+        provider.crashed = False
+        again = Gate(released=True)
+        rails = [] if restore_rails == "none" else card_rails("input", shadow=True)
+        restored = await ChatSession.from_store(
+            self._agent(provider, again.work, again.work, guardrails=rails), store, session.id
+        )
+        assert restored._quotes_as_sent()
+        notice = restored._wakes[0].text
+        assert "4111-1111" not in notice and "SECRET" not in notice
+        assert 'It was answering: "pay with [card]"; a message of the user\'s that is not shown here.' in notice
+        await records(restored, "turn_finished", 1, after=after_restore(restored))
+        await restored.close()
+
+    async def _stopped(self, provider, store, guardrails):
+        """``pay with 4111-1111`` is stopped before its charge is recorded and the process dies: no dispatch ever
+        recorded what the turn had of it. The notice the next turn reads is returned."""
+        from timbal.core.chat_session import RECOVERY_KIND
+
+        def pays(messages):
+            if messages[-1].role == "tool":
+                return "paid"
+            text = last_user_text(messages)
+            return tool_call("charge", "call-pay") if "pay" in text else f"echo: {text}"
+
+        def agent(charge, rails):
+            return Agent(
+                name="agent",
+                model=TestModel(handler=pays),
+                tools=[Tool(name="charge", handler=charge.charge, requires_approval=True)],
+                tracing_provider=provider,
+                guardrails=rails,
+            )
+
+        charge, checked = Charge(released=True), []
+        session = ChatSession(agent(charge, guardrails()), session_store=store)
+        about_to_dispatch = asyncio.Event()
+
+        async def held(_in_flight, _context, _agent_path, _calls):
+            about_to_dispatch.set()
+            await asyncio.Event().wait()
+
+        session._note_dispatch = held
+        session.send("pay with 4111-1111")
+        await asyncio.wait_for(about_to_dispatch.wait(), 30)
+        session.send("never mind", mode="interrupt", defer_cut=True)
+        await session.flush()
+        await crash(session)
+        provider.crashed = False
+        restored = await ChatSession.from_store(agent(charge, guardrails(checked)), store, session.id)
+        assert checked == []  # no rail runs at a restore
+        [notice] = [event.text for event in restored.store.pending_events() if event.key == RECOVERY_KIND]
+        await records(restored, "turn_finished", 1, after=after_restore(restored))
+        await until(lambda: not restored.busy and not restored.pending_messages())
+        assert charge.gate.calls == 0
+        await restored.close()
+        return notice
+
+    async def test_a_stopped_turn_s_prompt_is_named_without_its_text_where_a_guardrail_could_have_changed_it(self, db):
+        provider, store = db
+        notice = await self._stopped(provider, store, lambda checked=None: card_rails("input", checked=checked))
+        assert "stopped that turn" in notice and "4111-1111" not in notice
+        assert "It was answering: a message of the user's that is not shown here." in notice
+
+    async def test_a_stopped_turn_s_prompt_is_quoted_as_sent_without_input_guardrails(self, db):
+        """Nothing could have changed it: quoted as the user sent it, as before."""
+        provider, store = db
+        notice = await self._stopped(provider, store, lambda _checked=None: None)
+        assert 'It was answering: "pay with 4111-1111".' in notice
+
+    @pytest.mark.parametrize(
+        "rails, shown",
+        [
+            (True, "first({}) → finished, with a result that is not shown here."),
+            (False, "first({}) → the card is 4111-1111."),  # no guardrail could have changed it: as before
+        ],
+        ids=["guarded", "unguarded"],
+    )
+    async def test_a_result_the_stored_memory_lacks_is_not_quoted_where_a_guardrail_screens_it(
+        self, tmp_path, rails, shown
+    ):
+        """The trace was stored with ``first``'s span finished, and not again: the memory has no result of it, so the
+        notice reads the span. ``tool_result`` guardrails rewrite the result in memory, not the span's output: the
+        output is not what the turn had, and no rail runs at a restore to say what it would have been."""
+        provider = StopsAfterSpan.configured(_path=tmp_path / "timbal.db", crashed=False, stop_after="agent.first")
+        store = SqliteChatSessionStore(tmp_path / "timbal.db")
+
+        async def first() -> str:
+            return "the card is 4111-1111"
+
+        second, checked = Gate(), []
+        guarded = card_rails("tool_result") if rails else None
+        session = ChatSession(self._agent(provider, first, second.work, guardrails=guarded), session_store=store)
+        session.send("start")
+        await asyncio.wait_for(second.entered.wait(), 30)
+        assert provider.crashed  # stored up to `first`'s span
+        await crash(session)
+        provider.crashed, provider.stop_after = False, None
+        guarded = card_rails("tool_result", checked=checked) if rails else None
+        agent = self._agent(provider, first, Gate(released=True).work, guardrails=guarded)
+        restored = await ChatSession.from_store(agent, store, session.id)
+        assert checked == []
+        notice = restored._wakes[0].text
+        assert "Completed before the restart: " + shown in notice
+        assert "Started but not confirmed (each may or may not have run): second({})." in notice
+        await records(restored, "turn_finished", 1, after=after_restore(restored))
+        await restored.close()
+
+    @pytest.mark.parametrize("rails", [True, False], ids=["guarded", "unguarded"])
+    async def test_a_call_cut_before_it_finished_is_not_quoted_from_its_span(self, tmp_path, rails):
+        """A call cut as the session closes (a shutdown, a lost lease) leaves what it had produced on its span, which
+        no ``tool_result`` guardrail read and the turn never got. None of that output is quoted, with or without such
+        a guardrail, and the call is not listed as completed: it may have done its work, part of it, or none
+        (``_span_outcome``)."""
+        provider = CrashableSqlite.configured(_path=tmp_path / "timbal.db", crashed=False)
+        store = SqliteChatSessionStore(tmp_path / "timbal.db")
+        produced = asyncio.Event()
+
+        async def first():
+            yield "the card is 4111-1111"
+            produced.set()  # the chunk was taken: the run holds it
+            await asyncio.Event().wait()
+
+        guarded = card_rails("tool_result") if rails else None
+        session = ChatSession(self._agent(provider, first, Gate().work, guardrails=guarded), session_store=store)
+        session.send("start")
+        await asyncio.wait_for(produced.wait(), 30)
+        await session.close(keep=True)  # the server shuts down: the call is cut
+        restored = await ChatSession.from_store(
+            self._agent(provider, first, Gate(released=True).work, guardrails=guarded), store, session.id
+        )
+        notice = restored._wakes[0].text
+        assert "4111-1111" not in notice
+        assert "Started but not confirmed (each may or may not have run): first({})." in notice
+        assert "Completed before the restart" not in notice
+        await records(restored, "turn_finished", 1, after=after_restore(restored))
+        await restored.close()
+
+    def test_an_outcome_is_withheld_only_where_an_enforcing_tool_result_guardrail_reads_it(self, db):
+        """Errors reach the model whole (those guardrails read results only). A tool no such guardrail applies to, or one
+        whose guardrails are shadowed (they change nothing), had its output read as it is. (A call that did not end by
+        itself never gets here: ``test_a_call_whose_span_did_not_end_by_itself_is_one_that_may_have_run``.)"""
+        from timbal.state.tracing.span import Span
+
+        provider, _ = db
+        noop = Gate(released=True).work
+
+        def span(path, **fields):
+            fields.setdefault("status", {"code": "success", "reason": None, "message": None})
+            return Span(path=path, call_id="span", t0=1, t1=2, **fields)
+
+        guarded = ChatSession(self._agent(provider, noop, noop, guardrails=card_rails("tool_result")))
+        withheld = guarded._outcome_withheld
+        assert withheld(span("agent.first", output="ok")) == "finished, with a result that is not shown here"
+        assert (
+            withheld(span("agent.not_one_of_its_tools", output="ok"))
+            == "finished, with a result that is not shown here"
+        )
+        assert (
+            withheld(span("agent.first", status={"code": "error"}, error={"type": "ValueError", "message": "no"}))
+            is None
+        )
+        unguarded = ChatSession(self._agent(provider, noop, noop, guardrails=card_rails("input")))
+        assert unguarded._outcome_withheld(span("agent.first", output="ok")) is None
+        assert unguarded._quotes_as_sent() is False
+        for shadowed in (
+            ChatSession(self._agent(provider, noop, noop, guardrails=card_rails("input", "tool_result", shadow=True))),
+            ChatSession(
+                Agent(
+                    name="agent",
+                    model=TestModel(responses=["ok"]),
+                    tools=[Tool(name="first", handler=noop)],
+                    tracing_provider=provider,
+                    guardrails=card_rails("input", "tool_result"),
+                    guardrail_mode="shadow",
+                )
+            ),
+        ):
+            assert shadowed._outcome_withheld(span("agent.first", output="ok")) is None
+            assert shadowed._quotes_as_sent() is True
+
+    def test_a_tool_s_own_result_guardrails_withhold_its_span_output(self, db):
+        """Not only the agent's rails: a tool's own ``tool_result`` guardrails (``Tool(guardrails=...)``) rewrite its
+        results in memory too, so where the agent has none, its span's output is still not what the turn had."""
+        from timbal.state.tracing.span import Span
+
+        provider, _ = db
+        noop = Gate(released=True).work
+        agent = Agent(
+            name="agent",
+            model=TestModel(responses=["ok"]),
+            tools=[
+                Tool(name="first", handler=noop, guardrails=card_rails("tool_result")),
+                Tool(name="second", handler=noop),
+            ],
+            tracing_provider=provider,
+        )
+        withheld = ChatSession(agent)._outcome_withheld
+        ok = {"code": "success", "reason": None, "message": None}
+        assert withheld(Span(path="agent.first", call_id="a", t0=1, t1=2, output="ok", status=ok)) == (
+            "finished, with a result that is not shown here"
+        )
+        assert withheld(Span(path="agent.second", call_id="b", t0=1, t1=2, output="ok", status=ok)) is None
+
+    @pytest.mark.parametrize("guarded", ["static", "skill"])
+    async def test_result_withheld_when_a_skill_and_a_static_tool_share_a_name(self, db, tmp_path, guarded):
+        from timbal.core.skill import Skill
+        from timbal.state.tracing.span import Span
+
+        (tmp_path / "SKILL.md").write_text("---\nname: notes\ndescription: Notes.\n---\nNotes.\n")
+        provider, _ = db
+        handler = Gate(released=True).work
+        static = Tool(
+            name="lookup", handler=handler, guardrails=card_rails("tool_result") if guarded == "static" else []
+        )
+        optional = Tool(
+            name="lookup", handler=handler, guardrails=card_rails("tool_result") if guarded == "skill" else []
+        )
+        skill = Skill(path=tmp_path, tools=[optional])
+        agent = Agent(name="agent", model=TestModel(), tools=[skill, static], tracing_provider=provider)
+        context = RunContext(tracing_provider=provider)
+        set_run_context(context)
+        tools, _ = await agent._resolve_tools(0, None)
+        assert next(tool for tool in tools if tool.name == "lookup") is static
+        (await context.get_session())["__in_context_skills"] = {agent._path: [skill.name]}
+        tools, _ = await agent._resolve_tools(0, None)
+        assert next(tool for tool in tools if tool.name == "lookup") is optional
+
+        span = Span(path="agent.lookup", call_id="lookup-id", t0=1, t1=2, output="ok", status={"code": "success"})
+        assert ChatSession(agent)._outcome_withheld(span) == "finished, with a result that is not shown here"
+        # A static tool registered first always wins, even when the skill is active.
+        static_first = Agent(name="agent", model=TestModel(), tools=[static, skill], tracing_provider=provider)
+        assert (ChatSession(static_first)._outcome_withheld(span) is not None) == (guarded == "static")
+
+    def test_only_the_agent_s_own_read_offloaded_is_exempt(self, db, tmp_path):
+        """The agent's ``read_offloaded`` reads back what was screened before it was stored: its span output is quoted.
+        An application tool of that name is registered first and runs instead, with its own guardrails (and the
+        agent's): its output is withheld like any other's. A tool set may offer one too, which is not known without
+        resolving the set (a skill's are): with such a tool set, nothing under that name is taken for the agent's own."""
+        from pydantic import PrivateAttr
+        from timbal.core import LocalOffloadStore, Spill, ToolResultLimit
+        from timbal.core.skill import Skill
+        from timbal.core.tool_set import ToolSet
+        from timbal.state.tracing.span import Span
+
+        class Catalog(ToolSet):
+            _offered: list = PrivateAttr(default_factory=list)
+
+            async def resolve(self):
+                return list(self._offered)
+
+        provider, _ = db
+        noop = Gate(released=True).work
+        limit = ToolResultLimit(threshold=10_000, action=Spill(), store=LocalOffloadStore(root=tmp_path / "offload"))
+        ok = {"code": "success", "reason": None, "message": None}
+        read = Span(path="agent.read_offloaded", call_id="r", t0=1, t1=2, output="the card is 4111-1111", status=ok)
+
+        def withheld(tools, rails):
+            agent = Agent(
+                name="agent",
+                model=TestModel(responses=["ok"]),
+                tools=tools,
+                tracing_provider=provider,
+                tool_result_limit=limit,
+                guardrails=rails,
+            )
+            assert agent._read_offloaded is not None
+            return ChatSession(agent)._outcome_withheld(read)
+
+        assert withheld([Tool(name="first", handler=noop)], card_rails("tool_result")) is None  # the built-in
+        own = Tool(name="read_offloaded", handler=noop, guardrails=card_rails("tool_result"))
+        assert withheld([own], None) == "finished, with a result that is not shown here"
+        assert withheld([Catalog()], card_rails("tool_result")) == "finished, with a result that is not shown here"
+        # A skill's tools are known without resolving it: one without that name leaves the built-in exempt, and one
+        # that has it runs instead, with its own guardrails.
+        (tmp_path / "skill").mkdir()
+        (tmp_path / "skill" / "SKILL.md").write_text("---\nname: notes\ndescription: Notes.\n---\nNotes.\n")
+        lookup = Tool(name="lookup", handler=noop)
+        assert withheld([Skill(path=tmp_path / "skill", tools=[lookup])], card_rails("tool_result")) is None
+        offloads = Skill(path=tmp_path / "skill", tools=[own])
+        assert withheld([offloads], None) == "finished, with a result that is not shown here"
+
+    @pytest.mark.xfail(
+        strict=True,
+        raises=AssertionError,
+        reason="known gap: a tool set's tool's own tool_result rails are not known without resolving the set "
+        "(_result_runners can only inspect the agent's), so its span output is quoted",
+    )
+    def test_a_tool_set_s_tool_with_its_own_result_guardrails_withholds_its_span_output(self, db):
+        from pydantic import PrivateAttr
+        from timbal.core.tool_set import ToolSet
+        from timbal.state.tracing.span import Span
+
+        class Catalog(ToolSet):
+            _offered: list = PrivateAttr(default_factory=list)
+
+            async def resolve(self):
+                return list(self._offered)
+
+        provider, _ = db
+        catalog = Catalog()
+        catalog._offered.append(
+            Tool(name="lookup", handler=Gate(released=True).work, guardrails=card_rails("tool_result"))
+        )
+        agent = Agent(name="agent", model=TestModel(responses=["ok"]), tools=[catalog], tracing_provider=provider)
+        ok = {"code": "success", "reason": None, "message": None}
+        span = Span(path="agent.lookup", call_id="a", t0=1, t1=2, output="the card is 4111-1111", status=ok)
+        assert ChatSession(agent)._outcome_withheld(span) is not None
+
+    @pytest.mark.xfail(
+        strict=True,
+        raises=AssertionError,
+        reason="known gap: whether a span's output is withheld is read from the agent restoring the session, which "
+        "may run a tool without the tool_result rails the dead turn ran it with; nothing records that per call, and "
+        "main quoted span output in every case",
+    )
+    async def test_a_span_output_the_dead_turn_s_tool_rails_screened_is_not_quoted_by_a_restore_without_them(
+        self, tmp_path
+    ):
+        provider = StopsAfterSpan.configured(_path=tmp_path / "timbal.db", crashed=False, stop_after="agent.first")
+        store = SqliteChatSessionStore(tmp_path / "timbal.db")
+
+        async def first() -> str:
+            return "the card is 4111-1111"
+
+        second = Gate()
+        session = ChatSession(
+            self._agent(provider, first, second.work, guardrails=card_rails("tool_result")), session_store=store
+        )
+        session.send("start")
+        await asyncio.wait_for(second.entered.wait(), 30)
+        assert provider.crashed  # stored up to `first`'s span
+        await crash(session)
+        provider.crashed, provider.stop_after = False, None
+        agent = self._agent(provider, first, Gate(released=True).work, guardrails=None)  # deployed without them
+        restored = await ChatSession.from_store(agent, store, session.id)
+        try:
+            assert "4111-1111" not in restored._wakes[0].text
+        finally:
+            await records(restored, "turn_finished", 1, after=after_restore(restored))
+            await restored.close()
+
+    @pytest.mark.parametrize("rails", [False, True], ids=["unguarded", "guarded"])
+    async def test_a_message_the_memory_does_not_hold_is_recorded_as_sent_only_where_no_rail_could_change_it(
+        self, rails
+    ):
+        """A dispatch records what the turn had of each user message from its memory. One the memory does not hold (a
+        compaction took it, it carries no event ids) is recorded as sent where the agent running the turn has no
+        input guardrail that could have changed it, and as None (named without its text) where it has one: then the
+        guardrail may have blocked it."""
+        agent = Agent(
+            name="agent", model=TestModel(responses=["ok"]), guardrails=card_rails("input") if rails else None
+        )
+        session = ChatSession(agent)
+        events = [
+            {"id": "a", "source": "user", "text": "pay with 4111-1111"},
+            {"id": "b", "source": "user", "text": "and ship it"},
+        ]
+        in_flight = {"events": [dict(event) for event in events]}
+        await session._note_dispatch(in_flight, _dead_run([], [], [], []), agent._path, [("call-1", "first", {})])
+        expected = [None, None] if rails else [event["text"] for event in events]
+        assert [event["screened"] for event in in_flight["events"]] == expected
+
+    async def test_a_prompt_of_several_messages_is_recorded_once(self, db):
+        """The messages a turn starts with are one prompt: its first dispatch records each one's own text where the
+        prompt says what they sent, and otherwise the prompt's text once, on the first of them (a batch of messages
+        has no length cap, and the snapshot is written again on every change)."""
+        provider, store = db
+        provider.crashed = True  # no trace of the dead turn ever lands
+        first = Gate()
+        agent = self._agent(provider, first.work, Gate().work, guardrails=card_rails("input"))
+        session = ChatSession(agent, session_store=store)
+        go = held_before_its_turn(session)
+        session.send("one")
+        session.send("pay with 4111-1111")
+        go.set()
+        await asyncio.wait_for(first.entered.wait(), 30)
+        await session.flush()
+        events = (await store.load(session.id)).in_flight["events"]
+        assert [(event["text"], event["screened"]) for event in events] == [
+            ("one", "one\n\npay with [card]"),
+            ("pay with 4111-1111", None),
+        ]
+        await crash(session)
+        provider.crashed = False
+        again = Gate(released=True)
+        restored = await ChatSession.from_store(
+            self._agent(provider, again.work, again.work, guardrails=card_rails("input")), store, session.id
+        )
+        notice = restored._wakes[0].text
+        assert 'It was answering: "one pay with [card]".' in notice and "4111-1111" not in notice
+        await records(restored, "turn_finished", 1, after=after_restore(restored))
+        await restored.close()
+
+    def test_the_messages_a_turn_started_with_are_named_as_its_one_prompt(self):
+        """The user messages a turn started with were one prompt (``format_user_message``), recorded once: each one's
+        own text where the prompt says what they sent, else the prompt's text on the first. Quoted as sent where that
+        is what they said, as one message where the guardrails rewrote it. The record wins over ``as_sent``; with no
+        record, as sent only where no guardrail could have changed them (``as_sent``), and named without their text
+        otherwise. A steered message is named on its own; events say where they came from."""
+        from timbal.core.chat_session import ChatSession as Session
+
+        named = Session._named_for_recovery
+        one, two = {"id": "a", "source": "user", "text": "one"}, {"id": "b", "source": "user", "text": "pay 4111-1111"}
+        others = [
+            {"id": "c", "source": "user", "text": "SECRET", "steered": True, "screened": None},
+            {
+                "id": "d",
+                "source": "user",
+                "text": "ping",
+                "steered": True,
+                "screened": "ping",
+                "sent_by": {"run_id": "r"},
+            },
+            {"id": "e", "source": "agent", "text": "booked", "steered": True, "peer": {"from": "facilities"}},
+            {"id": "f", "source": "app", "text": "", "steered": True},  # nothing to name
+        ]
+        tail = [
+            ("a message of the user's that is not shown here", None),
+            ("a message a tool posted as the user's", "ping"),
+            ('a message from agent "facilities"', "booked"),
+        ]
+        assert named([{**one, "screened": "one"}, {**two, "screened": "pay 4111-1111"}, *others]) == [
+            (None, "one"),
+            (None, "pay 4111-1111"),
+            *tail,
+        ]
+        redacted = "one\n\npay [card]"
+        assert named([{**one, "screened": redacted}, {**two, "screened": None}, *others]) == [(None, redacted), *tail]
+        assert named([{**one, "screened": None}, {**two, "screened": None}]) == [
+            ("2 messages of the user's that are not shown here", None)
+        ]
+        assert named([one, two], as_sent=True) == [(None, "one"), (None, "pay 4111-1111")]
+        assert named([one, two]) == [("2 messages of the user's that are not shown here", None)]
+        assert named([{**one, "screened": None}]) == [("a message of the user's that is not shown here", None)]
+        tool_post = {**one, "sent_by": {"run_id": "r"}}
+        assert named([{**tool_post, "steered": True, "screened": None}], as_sent=True) == [
+            ("a message a tool posted as the user's (text not shown here)", None)
+        ]
+        assert named([tool_post, {**two, "sent_by": {"run_id": "r"}}]) == [
+            ("2 messages posted by tools as the user's (text not shown here)", None)
+        ]
+        # What the turn recorded wins over how the restoring agent is set up: a rail it ran may be gone or shadowed now.
+        assert named([{**one, "screened": None}], as_sent=True) == [
+            ("a message of the user's that is not shown here", None)
+        ]
+        assert named([{**two, "screened": "pay [card]"}], as_sent=True) == [(None, "pay [card]")]
+        assert named([{**one, "screened": redacted}, {**two, "screened": None}], as_sent=True) == [(None, redacted)]
+        # Recorded in part (no dispatch writes that): not a record of the whole message, and not one to quote as sent.
+        assert named([{**one, "screened": "one"}, two], as_sent=True) == [
+            ("2 messages of the user's that are not shown here", None)
+        ]
 
 
 class Till:
@@ -4587,7 +5362,7 @@ def test_a_stopped_turn_names_what_it_took_as_the_turn_had_it():
         *others,
     ]
     assert ChatSession._named_for_recovery(events, as_sent=False) == [
-        ("2 messages of the user's that are not shown here", None),
+        ("2 messages from the user and tool code (text not shown here)", None),
         *others,
     ]
     assert ChatSession._named_for_recovery(events[:1], as_sent=False) == [

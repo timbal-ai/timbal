@@ -13,7 +13,7 @@ import re
 import time
 import weakref
 from collections import OrderedDict
-from collections.abc import AsyncIterator, Callable, Collection
+from collections.abc import AsyncIterator, Callable, Collection, Iterator, Mapping
 from contextlib import aclosing
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Literal
@@ -440,18 +440,37 @@ def _acted_on(steered: dict[str, Any], in_flight: dict[str, Any]) -> bool:
     return total > before
 
 
-def _shown_texts(context: RunContext | None) -> dict[str, str | None]:
-    """The text of each user message the live run's memory holds, by event id: what the turn had of it, after its
-    input guardrails (a redaction rewrote it; a message they blocked, or left nothing of, is not there)."""
+def _screened_records(context: RunContext | None, events: list[dict[str, Any]]) -> dict[str, str | None]:
+    """What the turn had of the user messages it took, by event id (``in_flight.events``' ``screened``, recorded by
+    ``ChatSession._note_dispatch``): from each user message the live run's memory holds, which its input guardrails
+    screened (a redaction rewrote it; a message they blocked, or left nothing of, is not there: no record of it here,
+    and the caller records None). A message is made of one event or, for the turn's prompt, of several
+    (``format_user_message``): each event gets its own text where the message says what they sent, and otherwise
+    the message's text goes on the first and None on the rest, so the text is stored once (a batch of messages has
+    no length cap, and the snapshot is written again on every change). Only the user messages not recorded yet are
+    looked for, from the newest message back (the turn's own are last), until each is found."""
     root = context.root_span() if context is not None else None
     memory = root.memory if root is not None and isinstance(root.memory, list) else []
-    texts: dict[str, str | None] = {}
-    for message in memory:
+    sent = {event.get("id"): event.get("text") for event in events}
+    wanted = {event.get("id") for event in events if event.get("source") == "user" and "screened" not in event}
+    records: dict[str, str | None] = {}
+    for message in reversed(memory):
+        if wanted <= records.keys():
+            break
         if not isinstance(message, Message) or message.role != "user" or message.is_runtime():
             continue
-        for event_id in (message.metadata or {}).get("event_ids") or ():
-            texts[event_id] = message.collect_text()
-    return texts
+        ids = list((message.metadata or {}).get("event_ids") or ())
+        if wanted.isdisjoint(ids):
+            continue
+        text = message.collect_text()
+        texts = [sent.get(event_id) for event_id in ids]
+        if all(isinstance(each, str) for each in texts) and text.strip() == "\n\n".join(texts).strip():
+            found = zip(ids, texts, strict=True)
+        else:
+            found = ((event_id, text if index == 0 else None) for index, event_id in enumerate(ids))
+        for event_id, record in found:
+            records.setdefault(event_id, record)  # the newest message that holds it, as the turn last had it
+    return records
 
 
 def _was_cut(status: Any) -> bool:
@@ -558,7 +577,11 @@ def _outcome(span: Any) -> str:
     return _brief(span.error.get("message") if isinstance(span.error, dict) else span.output)
 
 
-def _tool_calls(context: RunContext, dispatched: list[dict[str, Any]] | tuple = ()) -> tuple[list[str], list[str]]:
+def _tool_calls(
+    context: RunContext,
+    dispatched: list[dict[str, Any]] | tuple = (),
+    withheld: Callable[[Any], str | None] | None = None,
+) -> tuple[list[str], list[str]]:
     """A dead turn's tool calls: completed (an outcome stored) and unconfirmed (asked for or started, no outcome).
 
     The model's requests come from its stored calls' outputs as well as the agent's memory: a save can land
@@ -566,12 +589,18 @@ def _tool_calls(context: RunContext, dispatched: list[dict[str, Any]] | tuple = 
     session recorded before the agent ran them (``in_flight.dispatched``). One the trace does not show at all
     (saved before that step, or not since) is unconfirmed too: it may have run. A ``call_tool`` request
     (``tool_search="dispatch"``) ran as the tool it names, under that tool's span: the two are one call.
+    An outcome read from a span (the memory lacks the call's result) is the tool's own output, which a
+    ``tool_result`` guardrail may have rewritten for the model: ``withheld`` says where one does (:func:`_span_outcome`).
     """
     from .agent import is_call_tool_name
 
     root = context.root_span()
     llm_path = f"{root.path}.llm"
-    children = [span for span in context._trace.as_records() if span.parent_call_id == root.call_id]
+    records = context._trace.as_records()
+    children = [span for span in records if span.parent_call_id == root.call_id]
+    inside: dict[str, list[Any]] = {}  # the trace's spans by parent call id (_span_stopped)
+    for span in records:
+        inside.setdefault(span.parent_call_id, []).append(span)
     memory = root.memory if isinstance(root.memory, list) else []
     requests: dict[str, tuple[str, Any]] = {}
     for message in [span.output for span in children if span.path == llm_path] + memory:
@@ -610,17 +639,109 @@ def _tool_calls(context: RunContext, dispatched: list[dict[str, Any]] | tuple = 
         if request_id in results:
             text = " ".join(b.get("text", "") for b in _blocks(results[request_id], "text")) or "done"
             completed.append(f"{call} → {_brief(text)}")
-        elif span is not None and span.t1 is not None:
-            completed.append(f"{call} → {_outcome(span)}")
+        elif span is not None and (outcome := _span_outcome(span, withheld, inside=inside)) is not None:
+            completed.append(f"{call} → {outcome}")
         else:
             unconfirmed.append(call)
     for name, rest in spans.items():  # started with no request stored
         for span in rest:
             call = f"{name}({_brief(span.input, 80)})"
-            (completed if span.t1 is not None else unconfirmed).append(
-                f"{call} → {_outcome(span)}" if span.t1 is not None else call
-            )
+            if (outcome := _span_outcome(span, withheld, inside=inside)) is not None:
+                completed.append(f"{call} → {outcome}")
+            else:
+                unconfirmed.append(call)
     return completed, unconfirmed
+
+
+_RESULT_WITHHELD = "finished, with a result that is not shown here"
+
+
+def _refused(span: Any) -> str | None:
+    """How the runtime stopped a call before its handler ran, as a notice names it, by its status alone (the caller
+    checks nothing ran inside it): denied at its approval gate, blocked at its arguments, or (a sub-agent) blocked at
+    its input, where its ``pre_hook`` ran and its model and tools did not."""
+    status = _status_dict(span.status) or {}
+    code, reason = status.get("code"), str(status.get("reason") or "")
+    if code == "cancelled" and reason == "approval_denied":
+        return "did not run (denied)"
+    if code == "blocked" and reason.endswith(":tool_args"):
+        return "did not run (blocked by a guardrail)"
+    if code == "blocked" and reason.endswith(":input"):
+        return "blocked by a guardrail at its input"
+    return None
+
+
+def _ran_inside(span: Any, inside: Mapping[str, list[Any]]) -> bool:
+    """Whether some of a call's work certainly ran under its span (``inside``: the trace's spans by parent call id): a
+    step that ran its handler. A runnable other than a workflow with a span under it ran its own code, which started
+    that span. A workflow's steps are its spans; a step held at its gate or blocked at its arguments, with nothing
+    under it, ran nothing (a sub-agent blocked at its input ran its ``pre_hook``). A workflow's own ``pre_hook`` runs
+    before its first step and leaves no span: see :func:`_span_stopped` for what a notice says when this is False."""
+    children = inside.get(span.call_id, [])
+    if (span.metadata or {}).get("type") != "Workflow":
+        return bool(children)
+    return any(
+        _ran_inside(child, inside) if inside.get(child.call_id) else not _before_its_handler(child)
+        for child in children
+    )
+
+
+def _before_its_handler(span: Any) -> bool:
+    """Whether the span stopped at its approval gate or argument guardrails before entering its handler."""
+    status = _status_dict(span.status) or {}
+    code, reason = status.get("code"), str(status.get("reason") or "")
+    if code == "cancelled":
+        return reason in ("approval_required", "approval_denied", "approval_already_claimed")
+    return code == "blocked" and reason.endswith(":tool_args")
+
+
+def _span_stopped(span: Any, *, inside: Mapping[str, list[Any]]) -> str | None:
+    """How a denial, a guardrail or a ``Cancel`` ended a call, as a notice names its outcome, or None. A notice says it
+    did not run only where nothing is under its span: a workflow whose step was denied ends with that step's status,
+    whether the steps before it (or its own ``pre_hook``) ran or not. With a span under it: denied after part of it
+    ran where a step of it certainly ran (:func:`_ran_inside`), denied after it started otherwise. A guardrail that
+    blocks elsewhere (a sub-agent's output) did so after the call ran. A ``Cancel`` (a person's, at a gate or a
+    question, or the session's own when a stop abandons a question) says nothing of what ran before it: named as
+    cancelled. Each is completed in a notice: it ended, and nothing of it runs on."""
+    refused = _refused(span)
+    if refused is not None and not inside.get(span.call_id):
+        return refused
+    status = _status_dict(span.status) or {}
+    code, reason = status.get("code"), status.get("reason")
+    if code == "cancelled" and reason == "approval_denied":
+        return "denied after part of it ran" if _ran_inside(span, inside) else "denied after it started"
+    if code == "blocked":
+        return "blocked by a guardrail"
+    if code == "cancelled" and reason == "cancelled":
+        return "cancelled"
+    return None
+
+
+def _span_outcome(
+    span: Any, withheld: Callable[[Any], str | None] | None, *, inside: Mapping[str, list[Any]]
+) -> str | None:
+    """A call's outcome read from its span, for a call whose result the stored memory lacks; None where it did not end
+    with an outcome: :func:`_tool_calls` then lists it with the calls that are not confirmed, which the model checks
+    before it redoes one, and nothing its span holds is quoted. It has one where it returned, failed or exited early,
+    or a denial, a guardrail or a ``Cancel`` ended it (:func:`_span_stopped`, named by how). Not where it was cut (a shutdown, an
+    interrupt, a steer, a timeout), which may have done its work, part of it, or none, nor left waiting (an approval,
+    a question) or claimed by another run, nor any status not named here. A finished span holds the tool's own
+    output, which ``tool_result`` guardrails do not rewrite (they rewrite the memory's result): where one reads the
+    tool's results, ``withheld`` gives what the notice says instead of quoting it."""
+    if span.t1 is None:
+        return None
+    stopped = _span_stopped(span, inside=inside)
+    if stopped is not None:
+        return stopped
+    status = _status_dict(span.status) or {}
+    if status.get("code") == "cancelled" and status.get("reason") in ("early_exit", "early_exit_local"):
+        return "exited early"
+    if status.get("code") not in (None, "success", "error"):
+        return None
+    instead = withheld(span) if withheld is not None else None
+    if instead is not None:
+        return instead
+    return _outcome(span) or ("failed" if status.get("code") == "error" else "done")
 
 
 def _quoted(items: list[tuple[str | None, str | None]], chars: int) -> str:
@@ -636,20 +757,20 @@ def _recovery_notice(
     completed: list[str],
     unconfirmed: list[str],
     *,
-    asked: list[str] | None = None,
+    asked: list[str | tuple[str | None, str | None]] | None = None,
     taken: list[tuple[str | None, str | None]] | None = None,
     untraced: bool = False,
     answered: bool = False,
     limit: int | None = None,
 ) -> str:
     """``asked``: what the dead turn was answering, when no stored run holds it (the model cannot read it in
-    the history). ``taken``: what it took while it ran and acted on, which no stored run shows, as
-    ``(label, text)`` (:meth:`ChatSession._named_for_recovery`). ``untraced``: nothing of the turn itself was stored,
-    only what the session recorded. ``answered``: it was acting on the user's answer to a parked question, which
-    is closed now. ``limit``: at most that many characters (a notice posted as a session event): the quotes are
-    cut short first, then fewer of the completed calls are listed, and fewer of those that may have run last
-    (the next turn may have tools: those are the calls it must not repeat blind)."""
-    items = [(None, text) for text in asked or ()]
+    the history), each a text or a ``(label, text)``. ``taken``: what it took while it ran and acted on, which no
+    stored run shows, as ``(label, text)``. Both as :meth:`ChatSession._named_for_recovery` names them. ``untraced``:
+    nothing of the turn itself was stored, only what the session recorded. ``answered``: it was acting on the user's
+    answer to a parked question, which is closed now. ``limit``: at most that many characters (a notice posted as a
+    session event): the quotes are cut short first, then fewer of the completed calls are listed, and fewer of those
+    that may have run last (the next turn may have tools: those are the calls it must not repeat blind)."""
+    items = [(None, item) if isinstance(item, str) else item for item in asked or ()]
     taken = taken or []
     ran = bool(completed or unconfirmed)
     notice = ""
@@ -725,7 +846,7 @@ def _and_more(calls: list[str], total: int) -> list[str]:
 def _notice_lines(
     completed: list[str],
     unconfirmed: list[str],
-    asked: list[tuple[None, str]],
+    asked: list[tuple[str | None, str | None]],
     taken: list[tuple[str | None, str | None]],
     untraced: bool,
     answered: bool,
@@ -821,6 +942,44 @@ def _stopped_notice(asked: list[tuple[str | None, str | None]], *, live: bool = 
         parts.pop()  # room for "; and N more", a few characters: one or two
         text = notice(parts)
     return text
+
+
+def _named_messages(messages: list[dict[str, Any]], as_sent: bool) -> list[tuple[str | None, str | None]]:
+    """User messages a dead turn took as one message (its prompt, or one steered in), as
+    :meth:`ChatSession._named_for_recovery` names them. What the turn recorded of that message (``screened``, see
+    :func:`_screened_records`) wins: each quoted as it was sent where that is what it says, the message's text as one
+    where the guardrails rewrote it, named without its text where they let nothing of it through. It wins over
+    ``as_sent`` too, which says how the agent restoring the session is set up, not the one the turn ran with (a rail
+    it ran may be shadowed or gone now). With no record, they are quoted as sent only where ``as_sent`` (no guardrail
+    could change them), and named without their text otherwise."""
+    texts = [event.get("text") or "" for event in messages]
+    records = [event.get("screened") for event in messages if "screened" in event]
+    # The sender of a tool-posted message is recorded even when its text is withheld.
+    tooled = "a message a tool posted as the user's"
+    whole = len(records) == len(messages)  # recorded in part (no dispatch writes that): no record of the whole
+    if (records == texts) if whole else (as_sent and not records):
+        return [
+            (tooled if event.get("sent_by") is not None else None, text)
+            for event, text in zip(messages, texts, strict=True)
+            if text
+        ]
+    screened = records[0] if whole else None
+    tool_posts = sum(event.get("sent_by") is not None for event in messages)
+    label = None
+    if tool_posts == len(messages):
+        label = tooled if len(messages) == 1 else f"{tool_posts} messages posted by tools as the user's"
+    elif tool_posts:
+        label = f"{len(messages)} messages from the user and tool code"
+    if not isinstance(screened, str) or not screened.strip():
+        if label is not None:
+            return [(f"{label} (text not shown here)", None)]
+        some = (
+            "a message of the user's that is"
+            if len(messages) == 1
+            else f"{len(messages)} messages of the user's that are"
+        )
+        return [(f"{some} not shown here", None)]
+    return [(label, screened)]
 
 
 def _stopped_before_it_started(turn: asyncio.Task | None, in_flight: dict[str, Any] | None) -> bool:
@@ -2705,69 +2864,6 @@ class ChatSession:
             **({"error": {k: output.error.get(k) for k in ("type", "message")}} if output.error else {}),
         )
 
-    @staticmethod
-    def _named_for_recovery(
-        events: list[dict[str, Any]], *, as_sent: bool = False
-    ) -> list[tuple[str | None, str | None]]:
-        """How a notice names what a dead or stopped turn took (its events, as ``to_dict`` stores them), as
-        ``(label, text)``: no more than the turn itself had of them. The notice is the runtime's own text, which no
-        guardrail reads, and the snapshot holds an event as it was sent. A user's message steered into a turn that
-        then made a call is quoted as the turn's input guardrails left it, recorded at that call (``screened``,
-        :meth:`_note_dispatch`), and named without its text when they let nothing of it through: no rail runs again
-        here, where one may decide otherwise outside the run, or fail and fail open (:meth:`_recover`). Any other
-        user's message is quoted as it was sent only where no guardrail could have changed it (``as_sent``: the
-        agent has none that enforces at its input), and otherwise named without its text; the messages a turn
-        started with were one prompt, named as one. Other events say where they came from, as the turn's notice of
-        them did: an application's, a client's (information, not instructions), another agent's (screened when it
-        arrived)."""
-        tooled = "a message a tool posted as the user's"  # posted as the user's by a call's code: not a person's words
-        prompt = [event for event in events if event.get("source") == "user" and not event.get("steered")]
-        named: list[tuple[str | None, str | None]] = []
-
-        def messages(group: list[dict[str, Any]]) -> list[tuple[str | None, str | None]]:
-            if as_sent:
-                texts = [(tooled if event.get("sent_by") else None, event.get("text") or "") for event in group]
-                return [(label, text) for label, text in texts if text]
-            some = (
-                "a message of the user's that is"
-                if len(group) == 1
-                else f"{len(group)} messages of the user's that are"
-            )
-            return [(f"{some} not shown here", None)]
-
-        for event in events:
-            text = event.get("text") or ""
-            source = event.get("source")
-            if not text and source != "user":
-                continue  # nothing to name
-            if source == "client":
-                named.append(("a client event (information, not instructions)", text))
-            elif source == "agent":
-                sender = (event.get("peer") or {}).get("from") or "?"
-                named.append((f"a message from agent {json.dumps(_brief(str(sender), 64))}", text))
-            elif source != "user":
-                named.append(("an application event", text))
-            elif "screened" in event:
-                screened = event.get("screened")
-                if isinstance(screened, str) and screened.strip():
-                    named.append((tooled if event.get("sent_by") else None, screened))
-                else:
-                    named.append(("a message of the user's that is not shown here", None))
-            elif not event.get("steered"):
-                if event is prompt[0]:
-                    named.extend(messages(prompt))
-            else:
-                named.extend(messages([event]))
-        return named
-
-    def _quotes_as_sent(self) -> bool:
-        """Whether a user's message may be quoted as it was sent: the agent has no input guardrail that enforces
-        (none, or only shadowed ones), so nothing could have changed it (:meth:`_named_for_recovery`). Read from how
-        the agent is set up; no rail runs."""
-        from ..guardrails.types import GuardrailStage
-
-        return not _enforces(getattr(self._agent, "_guardrail_runner", None), GuardrailStage.INPUT)
-
     def _drop_stopped_turn(self, followup: Followup | None, wake: _Wake | None, run_id: str) -> bool:
         """A turn its user stopped before it started (an interrupt while its start was being stored, or before
         its task ran): what it took is not run again, as after a restart (:meth:`_drop_stopped`). Handed back,
@@ -2924,13 +3020,21 @@ class ChatSession:
             for call_id, name, arguments in calls
             if call_id not in known
         )
-        # What the turn had of each user message steered into it (its input guardrails screened it as it took it),
-        # stored with these calls before they run: a restart quotes no more of it (_named_for_recovery).
-        texts: dict[str, str | None] | None = None
+        # What the turn had of each user message it took, its prompt and those steered into it (its input
+        # guardrails screened them), stored with these calls before they run: a restart quotes no more of them
+        # (_named_for_recovery).
+        # One the memory does not hold (a compaction took it, it carries no event ids) is recorded as sent where the
+        # agent running the turn has no input guardrail that could have changed it, and as None (not shown) otherwise.
+        records: dict[str, str | None] | None = None
+        as_sent = None
         for event in in_flight["events"]:
-            if event.get("steered") and event.get("source") == "user" and "screened" not in event:
-                texts = _shown_texts(context) if texts is None else texts
-                event["screened"] = texts.get(event.get("id"))
+            if event.get("source") == "user" and "screened" not in event:
+                records = _screened_records(context, in_flight["events"]) if records is None else records
+                if event.get("id") in records:
+                    event["screened"] = records[event.get("id")]
+                else:
+                    as_sent = self._quotes_as_sent() if as_sent is None else as_sent
+                    event["screened"] = event.get("text") if as_sent else None
         self._persist()
         await self._write_ahead(self.mark(), wait=True)
 
@@ -3291,12 +3395,12 @@ class ChatSession:
             if held is not None:
                 held._settle("delivered", dead_run_id)
         if self.on_dead_turn != "drop":
-            asked = [event.get("text") or "" for event in events]
-            if wake is not None:
-                asked.append(wake.get("text") or "")
-            self._store.post_event(
-                _stopped_notice([(None, text) for text in asked if text]), key=RECOVERY_KIND, announce="silent"
-            )
+            # As the turn had them (no dispatch recorded it: only as sent where no guardrail could have changed
+            # them). A wake is the application's own prompt, which the turn had as it is.
+            asked = self._named_for_recovery(events, as_sent=self._quotes_as_sent())
+            if wake is not None and wake.get("text"):
+                asked.append((None, wake["text"]))
+            self._store.post_event(_stopped_notice(asked), key=RECOVERY_KIND, announce="silent")
 
     def _requeue_kept_events(self, dead_run_id: str | None) -> None:
         """The events the task store held that the snapshot did not queue again: posted after its last
@@ -3370,6 +3474,93 @@ class ChatSession:
             self.root_run_id = head
         elif head is None and self.root_run_id == in_flight["run_id"]:
             self.root_run_id = None  # it did not: the turn that runs its input again does
+
+    @staticmethod
+    def _named_for_recovery(
+        events: list[dict[str, Any]], *, as_sent: bool = False
+    ) -> list[tuple[str | None, str | None]]:
+        """How a recovery notice names what a dead turn took (``in_flight.events``: the input it started with, and
+        what was steered into it, ``steered``), as ``(label, text)``: no more than the turn itself had of them. The
+        notice is the runtime's own text, which no guardrail reads, and the snapshot holds an event as it was sent:
+        a user's message is quoted as the turn's input guardrails left it, recorded before the turn's next call
+        (``screened``, :meth:`_note_dispatch`), and named without its text when they let nothing of it through. The
+        messages a turn started with were one prompt (``format_user_message``), recorded as one text: each is quoted
+        as it was sent where that text is what they say, the text the guardrails left as one message where they
+        rewrote it. What the turn recorded wins over how the agent restoring the session is set up. With nothing
+        recorded (no dispatch came after it), quoted as sent only where no guardrail could have changed it
+        (``as_sent``: the agent has none that enforces at its input), and named without its text otherwise. No rail
+        runs again here: one may decide otherwise outside the run, or fail there and fail open. Other events say where they came
+        from, as the turn's notice of them did: an application's, a client's (information, not instructions), another
+        agent's (screened when it arrived)."""
+        prompt = [event for event in events if event.get("source") == "user" and not event.get("steered")]
+        named: list[tuple[str | None, str | None]] = []
+        for event in events:
+            text = event.get("text") or ""
+            source = event.get("source")
+            if not text and source != "user":
+                continue  # nothing to name
+            if source == "client":
+                named.append(("a client event (information, not instructions)", text))
+            elif source == "agent":
+                sender = (event.get("peer") or {}).get("from") or "?"
+                named.append((f"a message from agent {json.dumps(_brief(str(sender), 64))}", text))
+            elif source != "user":
+                named.append(("an application event", text))
+            elif not event.get("steered"):
+                if event is prompt[0]:
+                    named.extend(_named_messages(prompt, as_sent))
+            else:
+                named.extend(_named_messages([event], as_sent))
+        return named
+
+    def _quotes_as_sent(self) -> bool:
+        """Whether a user's message nothing recorded may be quoted as it was sent: the agent has no input guardrail
+        that enforces (none, or only shadowed ones), so nothing could have changed it (:meth:`_named_for_recovery`;
+        a record of what the turn had wins). Read from how the agent is set up; no rail runs."""
+        from ..guardrails.types import GuardrailStage
+
+        return not _enforces(getattr(self._agent, "_guardrail_runner", None), GuardrailStage.INPUT)
+
+    def _outcome_withheld(self, span: Any) -> str | None:
+        """What a recovery notice says of a finished tool span instead of quoting its output (:func:`_span_outcome`),
+        or None to quote it: where an enforcing ``tool_result`` guardrail of the tool reads its results, the turn had a
+        result as that guardrail left it, which the span does not hold. An error is quoted whole: those guardrails read
+        results only, and the turn had it so. (A call cut, denied or left waiting never gets here: it is listed as not
+        confirmed, :func:`_span_outcome`.) Read from how the agent restoring the session is set up, not the
+        one the turn ran with; no rail runs."""
+        from ..guardrails.types import GuardrailStage
+
+        if isinstance(span.error, dict) or (_status_dict(span.status) or {}).get("code") not in (None, "success"):
+            return None
+        runners = self._result_runners(span.path.rsplit(".", 1)[-1])
+        return _RESULT_WITHHELD if any(_enforces(runner, GuardrailStage.TOOL_RESULT) for runner in runners) else None
+
+    def _result_runners(self, tool_name: str) -> Iterator[Any]:
+        """Yield the guardrail runners that could have applied, in the agent's tool registration order.
+
+        A skill offers its tools only while active. Recovery cannot infer from the span's name whether it
+        ran the skill's tool or a later binding. The first matching static tool rules out all later bindings.
+        For a dynamic tool set, only the agent's guardrails are known without resolving it.
+        """
+        from .runnable import Runnable
+        from .skill import Skill
+        from .tool_set import ToolSet
+
+        agent = self._agent
+        for each in agent.tools:
+            if isinstance(each, Skill):
+                match = next((tool for tool in each.tools if tool.name == tool_name), None)
+                if match is not None:
+                    yield match._resolve_guardrail_runner(agent._guardrail_runner)
+            elif isinstance(each, ToolSet):
+                yield agent._guardrail_runner
+            elif isinstance(each, Runnable) and each.name == tool_name:
+                yield each._resolve_guardrail_runner(agent._guardrail_runner)
+                return
+        # The built-in reader is registered last and reads back an already screened result.
+        read_offloaded = getattr(agent, "_read_offloaded", None)
+        if read_offloaded is None or read_offloaded.name != tool_name:
+            yield agent._guardrail_runner
 
     async def _recover(
         self,
@@ -3445,9 +3636,11 @@ class ChatSession:
             # stored run holds that) and which calls it had started.
             self._scheduler.head = in_flight.get("parent_id")
             self._root_at(None, in_flight)
-            asked = [event.get("text") or "" for event in events]
-            if in_flight.get("wake") is not None:
-                asked.append(in_flight["wake"].get("text") or "")
+            # As the turn had them (_named_for_recovery). A wake is the application's own prompt: as it is.
+            asked = self._named_for_recovery(events, as_sent=self._quotes_as_sent())
+            wake_text = (in_flight.get("wake") or {}).get("text")
+            if wake_text:
+                asked.append((None, wake_text))
             unconfirmed = [f"{call.get('name') or '?'}({_brief(call.get('input'), 80)})" for call in calls]
             if resumed:
                 # It was acting on the user's answers to a parked turn. Answering it again would run again
@@ -3460,7 +3653,7 @@ class ChatSession:
             notice = {
                 "completed": [],
                 "unconfirmed": unconfirmed,
-                "asked": [text for text in asked if text],
+                "asked": asked,
                 "untraced": True,
                 "answered": resumed,
             }
@@ -3480,8 +3673,12 @@ class ChatSession:
             self._restore_events([event for event in unshown if event not in acted_on])
             self._shown_events.update(event.get("id") for event in acted_on)
             # Calls the session recorded and the trace does not show (saved before them) are unconfirmed.
-            completed, unconfirmed = _tool_calls(context, calls)
-            notice = {"completed": completed, "unconfirmed": unconfirmed, "taken": self._named_for_recovery(acted_on)}
+            completed, unconfirmed = _tool_calls(context, calls, withheld=self._outcome_withheld)
+            notice = {
+                "completed": completed,
+                "unconfirmed": unconfirmed,
+                "taken": self._named_for_recovery(acted_on, as_sent=self._quotes_as_sent()),
+            }
         if self.on_dead_turn == "drop":
             return "dropped"
         if self.on_dead_turn == "notify":
