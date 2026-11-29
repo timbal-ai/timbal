@@ -26,17 +26,21 @@ from typing import Any
 import structlog
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
+from uuid_extensions import uuid7
 
 from ..core.chat_session import (
     SEND_MODES,
     ChatSession,
     check_agent_message,
     check_wake,
+    screen_agent_message,
+    screened_marker,
     served_here,
     served_here_among,
 )
-from ..state.background import BACKGROUND_LOG_GAPPED
+from ..state.background import BACKGROUND_LOG_GAPPED, MAX_SESSION_EVENT_CHARS
 from ..state.chat_store import (
+    MAX_INBOX_ITEM_BYTES,
     MAX_INBOX_KEY_CHARS,
     ChatSessionStore,
     InboxFull,
@@ -45,6 +49,7 @@ from ..state.chat_store import (
     SqliteChatSessionStore,
     process_owner,
 )
+from ..state.chat_store import _encode as _encode_json
 from ..utils import json_response_carries
 
 logger = structlog.get_logger("timbal.server.chat")
@@ -297,6 +302,16 @@ async def _queue(
     if store is None or not store.supports_inbox:
         assert held is not None  # (a request this process serves comes here only with a store that has an inbox)
         raise held
+    try:
+        size = _queued_size(item)
+    except (TypeError, ValueError, UnicodeEncodeError) as e:  # (_answerable refused what JSON cannot carry)
+        raise HTTPException(status_code=400, detail=f"The request cannot be queued: {e}") from e
+    if size > MAX_INBOX_ITEM_BYTES:
+        # Read back whole by the session's owner, up to the inbox's cap of items: bounded as the platform's routes are.
+        raise HTTPException(
+            status_code=413,
+            detail=f"The request is {size} bytes as queued; a queued request holds at most {MAX_INBOX_ITEM_BYTES}.",
+        )
     timeout = _store_timeout()
     agent = _agent(request)
     try:
@@ -324,6 +339,23 @@ async def _queue(
         raise HTTPException(status_code=503, detail=f"{why}. It may have been queued: {then}.") from e
     _watch_queued(request.app, agent, store, session_id)
     return _json({"queued": "inbox", "inbox_id": inbox_id, "session_id": session_id}, status_code=202)
+
+
+def _queued_size(item: dict[str, Any]) -> int:
+    """How many bytes ``item`` takes as the store writes it (its own JSON encoding, UTF-8)."""
+    return len(_encode_json(item).encode("utf-8"))
+
+
+def _taken_here_whole(session: ChatSession | None, key: str | None, item: dict[str, Any]) -> str | None:
+    """The key a request served here goes through the inbox with, or None when it is taken directly: one larger
+    than a queued item may be (MAX_INBOX_ITEM_BYTES) is taken as main took every request here, its key aside (a retry
+    of it is not deduplicated), not refused with the ``413`` an item queued for another worker gets."""
+    if session is None or key is None:
+        return key
+    with contextlib.suppress(TypeError, ValueError, UnicodeEncodeError):
+        if _queued_size(item) <= MAX_INBOX_ITEM_BYTES:
+            return key
+    return None
 
 
 def _posts_take_agent(store: ChatSessionStore) -> bool:
@@ -1086,6 +1118,7 @@ async def send_message(request: Request, session_id: str) -> JSONResponse:
     the same message whichever worker it reaches."""
     session, held, key = await _session_or_held(request, session_id)
     text, mode = _message_fields(await _body(request))
+    key = _taken_here_whole(session, key, {"text": text, "mode": mode})
     if session is not None and key is None and not await _apply_queued(session):
         # What other workers queued comes first (queued behind it when it could not be taken yet); and a copy that
         # finds its lease gone has let the session go: the request is queued for the process that holds it now.
@@ -1170,10 +1203,13 @@ async def agent_message(request: Request, session_id: str) -> JSONResponse:
     guardrails block the text (``blocked``), 409 ``closed``, 422 ``invalid``.
     The 202 means it survives a restart (a durable session stored it).
 
-    For a session another worker serves: checked as here (the recipient's
-    ``accepts`` and guardrails are that worker's, and what they refuse there is
-    dropped with a log line), then queued for it: ``202 {"queued": "inbox",
-    "inbox_id"}``. A repeat of the same ``message_id`` from the same sender is
+    For a session another worker serves: checked as here, and screened here,
+    once, by the agent's input guardrails (a block is the same ``403 blocked``;
+    what is queued is what they leave, so what a rail keeps out is never stored,
+    and the item carries the rails that fired, which the run that takes it
+    records), then queued for it: ``202 {"queued": "inbox", "inbox_id"}``. Who
+    the recipient ``accepts`` is that worker's: what it refuses there is dropped
+    with a log line. A repeat of the same ``message_id`` from the same sender is
     the same queued item. With an ``Idempotency-Key`` (which wins) it goes
     through the store's inbox here too.
     """
@@ -1191,24 +1227,83 @@ async def agent_message(request: Request, session_id: str) -> JSONResponse:
             return await _receive_here(request, session, session_id, body, sender, text, hops)
         except _LetGo:
             held = _HeldElsewhere(session_id)  # let go meanwhile: queued for whoever serves it now
+    priority = body.get("priority") or "normal"
     try:
-        _, sender, message_id, _ = check_agent_message(
+        text, sender, message_id, reply_to = check_agent_message(
             text,
             sender=sender,
             message_id=body.get("message_id"),
             reply_to=body.get("reply_to"),
-            priority=body.get("priority") or "normal",
+            priority=priority,
             hops=hops,
         )
     except PeerRejected as e:
-        return JSONResponse(
-            status_code=_REJECTED_STATUS.get(e.reason, 422), content={"detail": str(e), "reason": e.reason}
-        )
+        return _refused(e)
     if key is None and message_id is not None:
         key = _agent_message_key(sender, message_id)
-    item = {name: body.get(name) for name in ("from", "text", "message_id", "reply_to")}
-    item.update(priority=body.get("priority") or "normal", hops=hops)
+    store = _store(request)
+    if key is not None and store is not None and store.supports_inbox:
+        # A retry of a message queued before is that item, before anything screens it again: screened again, a rail
+        # that decides otherwise this time (a model's second opinion, a sampled rail) refused the retry while the
+        # message stood, and the sender was told it was not sent. Not one the session here refused (its key is
+        # being forgotten): that one is screened again.
+        found = await _bounded(store.find_inbox_key(session_id, key), session_id)
+        if found is not None and session is not None and session.refused_from_inbox(found[0]):
+            # The item under this key is one the session here refused, its key still being forgotten: queued now,
+            # the retry would be that item (post_inbox answers a key with its item) and be dropped with it. Taken
+            # directly instead, its key aside, as main took every request here.
+            if await _apply_queued(session):
+                try:
+                    return await _receive_here(request, session, session_id, body, sender, text, hops)
+                except _LetGo:
+                    pass
+            held = _HeldElsewhere(session_id)  # let go meanwhile (or a queued item must go first): queued
+        elif found is not None:
+            answer = {"queued": "inbox", "inbox_id": found[0], "session_id": session_id, "duplicate": True}
+            return _json(answer, status_code=202)
+    # The id the owner would give it (a message sent without one), given here and carried in the marker: the rails
+    # see the envelope it is stored with, as on the direct path. Not the body's ``message_id``, which stays the
+    # sender's: an id the sender gave deduplicates and stands as an alias, and this one must do neither. Its key,
+    # likewise, is the sender's own id's (none: a retry is a new message).
+    envelope_id = None if message_id is not None else f"am_{uuid7(as_type='hex')}"
+    try:
+        # Screened here, once, with the agent's own rails, before anything is written: on main a message from an
+        # agent is screened before anything stores it, and what a rail keeps out (a secret) must not sit in the
+        # store, or a backup of it, until the owner takes it. The item carries what they decided (``screened``: the
+        # rails that fired, recorded on the run that takes it), and the owner does not screen it again (every rail
+        # would run twice, a model's call too). Who it ``accepts`` is the owner's to say.
+        peer = {
+            "from": sender,
+            "message_id": message_id or envelope_id,
+            "reply_to": reply_to,
+            "priority": priority,
+            "hops": max(0, hops),  # (as the session gives its rails)
+        }
+        agent = _agent(request)
+        screened, triggered = await screen_agent_message(agent, text, sender=sender, peer=peer)
+        screened = screened.strip()
+        if not screened:
+            logger.warning("agent_message_blocked", rail="redaction", sender=sender, chars=len(text), emptied=True)
+            raise PeerRejected("blocked", "Blocked by the recipient's guardrails: nothing of the message was left.")
+        if len(screened) > MAX_SESSION_EVENT_CHARS:
+            # A redaction that lengthened it past what an event holds: refused as the direct path refuses it (the
+            # owner would refuse the item, and its sender would have been told it was queued).
+            raise PeerRejected("invalid", f"A session event is limited to {MAX_SESSION_EVENT_CHARS} characters.")
+    except PeerRejected as e:
+        return _refused(e)
+    # What the checks took (the trimmed text and sender), not the body as it came: that passed the length checks
+    # padded with whitespace, and the store would keep it at any size. ``screened`` (beyond the platform's fields):
+    # a store that keeps only those drops it, and the owner then screens the item itself.
+    item = {"from": sender, "text": screened, "message_id": message_id, "reply_to": reply_to}
+    item.update(priority=priority, hops=hops, screened=screened_marker(agent, triggered, envelope_id))
     return await _queue(request, session_id, held, "agent_message", item, key=key)
+
+
+def _refused(error: Any) -> JSONResponse:
+    """A refusal of a message from another agent, as the route answers it: ``{"detail", "reason"}``."""
+    return JSONResponse(
+        status_code=_REJECTED_STATUS.get(error.reason, 422), content={"detail": str(error), "reason": error.reason}
+    )
 
 
 async def _receive_here(
@@ -1317,6 +1412,12 @@ async def wake_session(request: Request, session_id: str) -> JSONResponse:
     session, held, key = await _session_or_held(request, session_id)
     body = await _body(request)
     text, policy, trigger = _wake_fields(body)
+    try:
+        whole = _wake_item(body, text, policy, trigger)  # (the item the inbox would get, to measure)
+    except (ValueError, TypeError):
+        whole = None  # refused below, either way it goes
+    if whole is not None:
+        key = _taken_here_whole(session, key, whole)
     if session is not None and key is None and not await _apply_queued(session):
         # What other workers queued comes first (queued behind it when it could not be taken yet); and a copy that
         # finds its lease gone has let the session go: the request is queued for the process that holds it now.
@@ -1327,17 +1428,23 @@ async def wake_session(request: Request, session_id: str) -> JSONResponse:
         except _LetGo:
             held = _HeldElsewhere(session_id)  # let go meanwhile: queued for whoever serves it now
     try:
-        check_wake(text, key=body.get("key"), tool_policy=policy, trigger=trigger)
+        item = _wake_item(body, text, policy, trigger)
     except (ValueError, TypeError) as e:
         raise HTTPException(status_code=400, detail=str(e)) from e
-    item = {
+    return await _queue(request, session_id, held, "wake", item, key=key)
+
+
+def _wake_item(body: dict[str, Any], text: Any, policy: Any, trigger: Any) -> dict[str, Any]:
+    """The wake as the inbox holds it: what :func:`check_wake` took (trimmed text and key, the trigger as JSON gives
+    it back), not the body as it came. Raises what it raises."""
+    text, wake_key, _, trigger = check_wake(text, key=body.get("key"), tool_policy=policy, trigger=trigger)
+    return {
         "text": text,
-        "key": body.get("key"),
+        "key": wake_key,
         "tool_policy": policy,
         "silent_ok": bool(body.get("silent_ok", True)),
         "trigger": trigger,
     }
-    return await _queue(request, session_id, held, "wake", item, key=key)
 
 
 async def _wake_here(

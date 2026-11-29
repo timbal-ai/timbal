@@ -156,7 +156,9 @@ class InboxFull(RuntimeError):
 INBOX_KINDS = ("message", "wake", "agent_message")
 """What another process can queue for a session's owner (:meth:`ChatSessionStore.post_inbox`), as the platform's
 session store names them: a user message ``{text, mode}``, a wake ``{text, key, tool_policy, silent_ok, trigger}``,
-a message from another agent ``{from, text, message_id, reply_to, priority, hops}``."""
+a message from another agent ``{from, text, message_id, reply_to, priority, hops}`` (a server also gives it
+``screened``: which input rails screened it, those that fired, the envelope id; an owner with the same rails takes it
+as screened, so whoever can post to the inbox is trusted with them)."""
 
 MAX_INBOX_ITEMS = 256
 """How many items may wait (posted, not acked) in one session's inbox: a post past it raises :class:`InboxFull`
@@ -170,6 +172,11 @@ platform): the sender may not have had the answer, and a repeat within that time
 
 MAX_INBOX_KEY_CHARS = 255
 """The longest ``idempotency_key`` (the platform's ``MAX_ID_CHARS``)."""
+
+MAX_INBOX_ITEM_BYTES = 256 * 1024
+"""The most an item a server queues may hold, encoded as JSON (UTF-8): what the platform's routes take (256
+KiB). A server answers ``413`` past it: the inbox's owner reads every item back whole, up to
+:data:`MAX_INBOX_ITEMS` of them."""
 
 
 def _inbox_body(kind: str, body: Any, idempotency_key: str | None) -> str:

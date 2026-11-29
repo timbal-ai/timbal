@@ -647,3 +647,77 @@ class TestTakenByATurnBeforeItsSnapshotLanded:
         said = [t for t in await history(provider, restored) if t == "also"]
         assert said == ["also"]  # once, by the turn that died
         await restored.close()
+
+
+class TestReviewRound8On341:
+    """Findings of the eighth review on timbal#341, each reproduced before its fix."""
+
+    async def test_requests_waiting_for_the_inbox_lock_hold_no_copy_of_the_backlog(self, db, monkeypatch):
+        """``apply_queued`` read the whole backlog and then waited for the lock the drain holds while it applies a
+        batch (a slow guardrail): every request waiting there held its own copy of the same backlog. It reads under
+        the lock, so a request waiting for it holds nothing."""
+        provider, store = db
+        session = await stored_session(provider, store)
+        await session._inbox_lock.acquire()  # the drain is busy with a batch (a slow guardrail)
+        try:
+            for n in range(3):
+                await store.post_inbox(session.id, "message", {"text": f"queued {n}", "mode": None})
+            quick, real_pull = [], store.pull_inbox
+
+            async def pull(session_id, owner, *, wait_s=0.0):
+                if not wait_s:  # (the drain's own pull is a long poll)
+                    quick.append(session_id)
+                return await real_pull(session_id, owner, wait_s=wait_s)
+
+            monkeypatch.setattr(store, "pull_inbox", pull)
+            requests = [asyncio.ensure_future(session.apply_queued()) for _ in range(5)]
+            # Until every request has either read the backlog or is waiting for the lock (the drain may wait too).
+            await until(lambda: len(quick) >= 5 or len(session._inbox_lock._waiters or ()) >= 5)
+            assert quick == []
+        finally:
+            session._inbox_lock.release()
+        assert all(await asyncio.wait_for(asyncio.gather(*requests), 30))
+        await until(lambda: session.turns >= 1)
+        await idle(session)
+        await acked(store, session.id)
+        await session.close()
+
+    def test_the_rails_digest_is_the_same_in_every_process(self, tmp_path):
+        """Third independent review of the round: an unnamed lambda rail is named after ``repr(fn)``, which holds its
+        address, so the digest of the rails that screened a queued message differed in every worker process and no
+        owner took one as screened (each rail ran twice again). Function rails are known by their code, which also
+        tells apart a rail whose logic a deploy changed."""
+        import subprocess
+        import sys
+        import textwrap
+
+        def digest(source: str, where: str) -> str:
+            folder = tmp_path / where  # (its own folder, and no bytecode cache: a rewrite of the same size within the
+            folder.mkdir(exist_ok=True)  # same second would be read from a stale one)
+            (folder / "rails_agent.py").write_text(textwrap.dedent(source))
+            probe = (
+                f"import sys; sys.path.insert(0, {str(folder)!r}); import rails_agent; "
+                "from timbal.core.chat_session import input_rails_digest; print(input_rails_digest(rails_agent.agent))"
+            )
+            run = subprocess.run([sys.executable, "-I", "-B", "-c", probe], capture_output=True, text=True, timeout=120)
+            assert run.returncode == 0, run.stderr[-2000:]
+            return run.stdout.strip().splitlines()[-1]
+
+        agent = """
+            from timbal import Agent
+            from timbal.core.test_model import TestModel
+            from timbal.guardrails import guardrail
+
+            def named(text):
+                return True
+
+            agent = Agent(
+                name="agent",
+                model=TestModel(responses=["ok"]),
+                guardrails=[guardrail(lambda text: "x" not in text, stages=["input"]), lambda text: True, named],
+            )
+        """
+        first, second = digest(agent, "one"), digest(agent, "one")
+        assert first == second
+        changed = digest(agent.replace('"x" not in text', '"y" not in text'), "changed")
+        assert changed != first  # (a rail whose logic changed is another rail)

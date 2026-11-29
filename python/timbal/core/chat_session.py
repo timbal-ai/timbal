@@ -5,6 +5,7 @@ import concurrent.futures
 import contextlib
 import copy
 import functools
+import hashlib
 import inspect
 import json
 import math
@@ -30,6 +31,7 @@ from ..state.background import (
     BackgroundEventLog,
     BackgroundTaskStore,
     SessionEvent,
+    _restored_records,
     adopt_background_store,
     forget_idle_background_store,
     session_continues_from,
@@ -447,6 +449,127 @@ def _check_agent_text(text: Any) -> str:
     if len(text) > MAX_SESSION_EVENT_CHARS:
         raise PeerRejected("invalid", f"A message from an agent is limited to {MAX_SESSION_EVENT_CHARS} characters.")
     return text
+
+
+async def screen_agent_message(agent: Any, text: str, *, sender: str, peer: dict[str, Any]) -> tuple[str, list[Any]]:
+    """``agent``'s input guardrails on a message from another agent (as on a user's prompt): the text they leave,
+    and the rails that fired, for the guardrail report of the run that takes it. A rail gets the message as
+    ``ctx.payload``, as for a prompt: a ``user`` message from ``source="agent"`` with the envelope
+    (``metadata.peer``). A block raises :class:`~timbal.core.peers.PeerRejected` (``blocked``). What the session
+    applies to a message it receives, and what a server applies before it queues one for the worker that serves
+    the session: nothing a rail of the recipient keeps out is written to the store."""
+    from ..guardrails.types import GuardrailContext, GuardrailStage
+    from ..types.message import SESSION_EVENT_KIND
+    from .peers import PeerRejected
+
+    runner = getattr(agent, "_guardrail_runner", None)
+    if runner is None or not runner.has_stage(GuardrailStage.INPUT):
+        return text, []
+    # Not marked as the runtime's own text (``is_runtime()``): a rail that lets the runtime's notices through
+    # must still screen another agent's words.
+    payload = Message(
+        role="user",
+        content=[TextContent(text=text)],
+        metadata={"source": "agent", "kind": SESSION_EVENT_KIND, "peer": dict(peer)},
+    )
+    ctx = GuardrailContext(stage=GuardrailStage.INPUT, agent_path=agent._path, payload=payload)
+    outcome = await runner.run_stage(GuardrailStage.INPUT, text, ctx)
+    if outcome.verdict is not None:
+        # No run exists yet to carry a guardrail report, so the log is the record. Not of the text: it is what
+        # the rail kept out (a card number, a secret).
+        logger.warning("agent_message_blocked", rail=outcome.rail.name, sender=sender, chars=len(text))
+        raise PeerRejected("blocked", f"Blocked by the recipient's {outcome.rail.name!r} guardrail.")
+    return outcome.text, list(outcome.triggered)
+
+
+def input_rails_digest(agent: Any) -> str:
+    """Which input rails ``agent`` screens with: a digest of each one's name, type, stages, actions and flags, in
+    order (:meth:`~timbal.guardrails.runner.GuardrailRunner.describe`), a function rail by its code
+    (:func:`_code_identity`). The same in every process of one deployment. A message a server screened as it queued
+    it is taken as screened only by an owner whose rails this names (a rolling deploy that added a rail, or changed
+    one's code, screens it again). Not told apart: a built-in rail configured otherwise (``DetectPII(types=...)``)."""
+    from ..guardrails.types import GuardrailStage
+
+    runner = getattr(agent, "_guardrail_runner", None)
+    rows = []
+    if runner is not None:
+        for rail, row in zip(runner.rails, runner.describe(), strict=True):
+            if GuardrailStage.INPUT.value not in row["stages"]:
+                continue
+            fn = getattr(rail, "fn", None)
+            if callable(fn):
+                # A function rail by its code, not its name: an unnamed lambda's is made of ``repr(fn)``, an address
+                # that differs in every process, and the workers' digests never matched. Its code also tells apart a
+                # rail whose logic a deploy changed, under the same name.
+                row = {**row, "fn": _code_identity(fn)}
+                if getattr(fn, "__name__", "") == "<lambda>":
+                    row["name"] = "<lambda>"
+            rows.append(row)
+    encoded = json.dumps(rows, sort_keys=True, separators=(",", ":"), default=str)
+    return hashlib.sha256(encoded.encode("utf-8")).hexdigest()[:32]
+
+
+def _code_identity(fn: Any) -> str:
+    """A callable as every process of one deployment knows it: its module, qualified name and compiled code (the
+    bytecode, names and constants, nested code too), never an address or a file path."""
+    import types
+
+    target = getattr(fn, "func", fn)  # (a functools.partial: its function)
+    module = getattr(target, "__module__", None) or type(target).__module__
+    qualname = getattr(target, "__qualname__", None) or type(target).__qualname__
+    code = getattr(target, "__code__", None)
+    if code is None:  # (an object with a __call__ of its own)
+        code = getattr(inspect.getattr_static(type(target), "__call__", None), "__code__", None)
+    if not isinstance(code, types.CodeType):
+        return f"{module}:{qualname}"
+    digest = hashlib.sha256()
+
+    def constant(value: Any) -> str:
+        if isinstance(value, types.CodeType):
+            feed(value)
+            return "<code>"
+        if isinstance(value, frozenset):  # (its order is the hash seed's, which differs per process)
+            return "frozenset(" + ",".join(sorted(constant(item) for item in value)) + ")"
+        if isinstance(value, tuple):
+            return "(" + ",".join(constant(item) for item in value) + ")"
+        return repr(value)
+
+    def feed(unit: types.CodeType) -> None:
+        digest.update(unit.co_code)
+        digest.update(repr((unit.co_names, unit.co_varnames, unit.co_freevars)).encode("utf-8"))
+        digest.update(",".join(constant(value) for value in unit.co_consts).encode("utf-8"))
+
+    feed(code)
+    return f"{module}:{qualname}:{digest.hexdigest()[:16]}"
+
+
+def screened_marker(agent: Any, triggered: list[Any], message_id: str | None) -> dict[str, Any]:
+    """What a server's queued message from another agent carries of its screening (``screened``): the rails that
+    screened it (:func:`input_rails_digest`), the records of those that fired, and the id it gave the message when
+    the sender gave none (the envelope those rails saw, not an id the sender gave)."""
+    from ..state.background import _storable_records
+
+    return {"rails": input_rails_digest(agent), "records": _storable_records(triggered), "message_id": message_id}
+
+
+def _taken_as_screened(agent: Any, marker: Any) -> dict[str, Any] | None:
+    """``marker`` (an item's ``screened``) as the owner takes it: the records and the envelope id, when it says this
+    agent's own rails screened the message; else None, and the message is screened here. Whoever can post to the
+    inbox is trusted with that, as with the store itself: a store whose routes take bodies from anyone else must drop
+    the field. Anything it cannot read (another shape, an earlier one, records that are not records) counts as none."""
+    from .peers import _check_message_id
+
+    if not isinstance(marker, dict) or marker.get("rails") != input_rails_digest(agent):
+        return None
+    records = marker.get("records")
+    if not isinstance(records, list) or not all(isinstance(record, dict) for record in records):
+        return None
+    message_id = marker.get("message_id")
+    try:
+        message_id = _check_message_id(message_id, "message_id") if message_id is not None else None
+    except Exception:
+        return None
+    return {"records": records, "message_id": message_id}
 
 
 def _inbox_event_id(item_id: str) -> str:
@@ -1353,11 +1476,13 @@ class ChatSession:
         reply_to: str | None = None,
         priority: "PeerPriority" = "normal",
         hops: int = 0,
+        _screened: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Take a message another agent sent (:class:`~timbal.core.peers.AgentDirectory`); returns its receipt.
 
         Taken on the loop that serves the session, whichever thread or loop calls it: its guardrails run there,
-        and its worker is started there. Raises :class:`~timbal.core.peers.PeerRejected`.
+        and its worker is started there. Raises :class:`~timbal.core.peers.PeerRejected`. (``_screened``: the
+        session's own inbox, for an item a server screened as it queued it.)
         """
         from .peers import PeerRejected
 
@@ -1370,7 +1495,14 @@ class ChatSession:
             # that step and closes never runs, and the sender would be told "closed" for a message in the inbox.
             outcome: concurrent.futures.Future = concurrent.futures.Future()
             receive = self._receive_and_report(
-                outcome, text, sender=sender, message_id=message_id, reply_to=reply_to, priority=priority, hops=hops
+                outcome,
+                text,
+                sender=sender,
+                message_id=message_id,
+                reply_to=reply_to,
+                priority=priority,
+                hops=hops,
+                screened=_screened,
             )
             try:
                 handed = asyncio.run_coroutine_threadsafe(receive, loop)
@@ -1403,7 +1535,13 @@ class ChatSession:
                     raise  # the caller's own cancellation
                 raise PeerRejected("closed", "The agent's session stopped while it took the message.") from None
         return await self._receive_agent_message(
-            text, sender=sender, message_id=message_id, reply_to=reply_to, priority=priority, hops=hops
+            text,
+            sender=sender,
+            message_id=message_id,
+            reply_to=reply_to,
+            priority=priority,
+            hops=hops,
+            screened=_screened,
         )
 
     async def _receive_and_report(self, outcome: concurrent.futures.Future, text: str, **kwargs: Any) -> None:
@@ -1433,8 +1571,15 @@ class ChatSession:
         priority: "PeerPriority" = "normal",
         hops: int = 0,
         event_id: str | None = None,
+        screened: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """:meth:`receive_agent_message`, on the session's own loop.
+
+        ``screened``: a message the agent's input rails already screened where it was queued (a server, with this
+        same agent's rails, :func:`screen_agent_message`; :func:`_taken_as_screened`): ``{records, message_id}``, the
+        records of the rails that fired there and the envelope id they saw. Taken as it is and those recorded, not
+        screened a second time (every rail would run twice, a model's call too). That id is the envelope's, not one
+        the sender gave: it neither deduplicates nor stands as an alias.
 
         It reaches the agent as a ``source="agent"`` event: the next turn takes it (one starts if the session
         is idle), or with ``priority="urgent"`` the running turn does after its tool batch (``lane="next"``; it
@@ -1454,7 +1599,8 @@ class ChatSession:
         earlier = self._agent_messages.get((sender, message_id)) if message_id else None
         if earlier is not None:
             return {**earlier.receipt(), "duplicate": True}
-        given_id, message_id = message_id, message_id or f"am_{uuid7(as_type='hex')}"
+        envelope_id = screened.get("message_id") if screened is not None else None
+        given_id, message_id = message_id, message_id or envelope_id or f"am_{uuid7(as_type='hex')}"
         peer = {
             "from": sender,
             "message_id": message_id,
@@ -1462,7 +1608,10 @@ class ChatSession:
             "priority": priority,
             "hops": max(0, hops),
         }
-        screened, triggered = await self._screen_agent_message(text, sender, peer)
+        if screened is None:
+            screened, triggered = await self._screen_agent_message(text, sender, peer)
+        else:
+            screened, triggered = text, _restored_records(screened["records"])
         # The screening may have taken a while: the session may be gone, and a copy of the message may have
         # arrived meanwhile (a sender's retry). From here to the post nothing awaits.
         if self.closed:
@@ -1537,32 +1686,7 @@ class ChatSession:
             self._agent_messages.popitem(last=False)
 
     async def _screen_agent_message(self, text: str, sender: str, peer: dict[str, Any]) -> tuple[str, list[Any]]:
-        """The agent's input guardrails on a message from another agent (as on a user's prompt): the text they
-        leave, and the rails that fired, for the guardrail report of the run that takes it. A rail gets the message
-        as ``ctx.payload``, as for a prompt: a ``user`` message from ``source="agent"`` with the envelope
-        (``metadata.peer``)."""
-        from ..guardrails.types import GuardrailContext, GuardrailStage
-        from ..types.message import SESSION_EVENT_KIND
-        from .peers import PeerRejected
-
-        runner = getattr(self._agent, "_guardrail_runner", None)
-        if runner is None or not runner.has_stage(GuardrailStage.INPUT):
-            return text, []
-        # Not marked as the runtime's own text (``is_runtime()``): a rail that lets the runtime's notices through
-        # must still screen another agent's words.
-        payload = Message(
-            role="user",
-            content=[TextContent(text=text)],
-            metadata={"source": "agent", "kind": SESSION_EVENT_KIND, "peer": dict(peer)},
-        )
-        ctx = GuardrailContext(stage=GuardrailStage.INPUT, agent_path=self._agent._path, payload=payload)
-        outcome = await runner.run_stage(GuardrailStage.INPUT, text, ctx)
-        if outcome.verdict is not None:
-            # No run exists yet to carry a guardrail report, so the log is the record. Not of the text: it is what
-            # the rail kept out (a card number, a secret).
-            logger.warning("agent_message_blocked", rail=outcome.rail.name, sender=sender, chars=len(text))
-            raise PeerRejected("blocked", f"Blocked by the recipient's {outcome.rail.name!r} guardrail.")
-        return outcome.text, list(outcome.triggered)
+        return await screen_agent_message(self._agent, text, sender=sender, peer=peer)
 
     def interrupt(self) -> bool:
         """Cut what the session is doing; queued messages then start the next turn.
@@ -3117,16 +3241,21 @@ class ChatSession:
         store = self._session_store
         if store is None or not store.supports_inbox or not self._leased or self.closed or self._lost:
             return True
-        try:
-            items = await store.pull_inbox(self.id, process_owner())
-        except SessionLeased as e:
-            # Another process took the session: let go of it now (as the drain does), not at the drain's next
-            # pull, which may be a long poll away; requests meanwhile would find this copy and be refused.
-            self._lose(str(e))
-            raise
-        if not items:
-            return True
+        # Read under the lock the drain applies its batches with: a request waiting for it (a slow guardrail on an
+        # item the drain applies) holds no copy of the backlog, one read at a time per session. Read before it,
+        # every request waiting there kept its own.
         async with self._inbox_lock:
+            if self.closed or self._lost:
+                return True
+            try:
+                items = await store.pull_inbox(self.id, process_owner())
+            except SessionLeased as e:
+                # Another process took the session: let go of it now (as the drain does), not at the drain's next
+                # pull, which may be a long poll away; requests meanwhile would find this copy and be refused.
+                self._lose(str(e))
+                raise
+            if not items:
+                return True
             _, fresh, outcome = await self._take_items(items)
         if fresh:
             self._persist()  # stored with the caller's own change (and acked with it, by a store that acks so)
@@ -3285,10 +3414,16 @@ class ChatSession:
                     "priority": body.get("priority") or "normal",
                     "hops": 0 if hops is None else hops,
                 }
+                # Screened where it was queued (the server's route, with this agent's rails): its result is in the item,
+                # and the rails do not run again. An item without it (queued by an earlier version, posted to the store
+                # directly, or by a store that keeps only the platform's fields) is screened here, as any message is.
+                screened = _taken_as_screened(self._agent, body.get("screened"))
                 if self._loop is None or self._loop is _running_loop():
-                    receipt = await self._receive_agent_message(body["text"], **fields, event_id=event_id)
+                    receipt = await self._receive_agent_message(
+                        body["text"], **fields, event_id=event_id, screened=screened
+                    )
                 else:  # (the session is served on another loop: handed over there, with an id of its own)
-                    receipt = await self.receive_agent_message(body["text"], **fields)
+                    receipt = await self.receive_agent_message(body["text"], **fields, _screened=screened)
                 self._mark_applied(item_id)  # (from its post to here nothing awaits)
                 done = {"event_id": receipt["event_id"], "duplicate": receipt["duplicate"]}
             else:

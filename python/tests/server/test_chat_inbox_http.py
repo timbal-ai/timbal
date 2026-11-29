@@ -3,6 +3,7 @@
 ``409`` a store without an inbox still answers."""
 
 import asyncio
+import json
 import textwrap
 import time
 
@@ -13,6 +14,7 @@ from timbal.state.chat_store import process_owner
 
 AGENT = textwrap.dedent(
     """
+    import json
     import os
     from pathlib import Path
     from timbal import Agent
@@ -33,10 +35,28 @@ AGENT = textwrap.dedent(
         stages=["input"],
     )
 
+    # Redacts a marker: what it takes out must never reach the session store.
+    secrets = guardrail(
+        lambda text: text.replace("SECRET", "[redacted]") if "SECRET" in text else True,
+        name="secrets",
+        stages=["input"],
+        action="redact",
+    )
+
+    # Writes down every message from an agent it screens, with the envelope it saw, while the file `counting` exists.
+    def seen(text, ctx):
+        peer = (getattr(ctx.payload, "metadata", None) or {}).get("peer")
+        if peer and (DIR / "counting").exists():
+            with open(DIR / "screens", "a") as screens:
+                screens.write(json.dumps({"message_id": peer.get("message_id"), "hops": peer.get("hops")}) + "\\n")
+        return True
+
+    counted = guardrail(seen, name="counted", stages=["input"])
+
     agent = Agent(
         name="agent",
         model=TestModel(handler=handler),
-        guardrails=[rail],
+        guardrails=[rail, secrets, counted],
         tracing_provider=SqliteTracingProvider.configured(_path=DIR / "timbal.db"),
     )
     """
@@ -103,7 +123,11 @@ class TestQueued:
         assert response.status_code == 202 and response.json()["queued"] == "inbox", response.text
         (item,) = waiting(client, session_id)
         assert item["kind"] == "agent_message"
+        # (``screened``: what the recipient's rails decided where it was queued: which rails, none of them fired, and
+        # no id of its own, since the sender gave one)
+        screened = item["body"].pop("screened")
         assert item["body"] == {**body, "reply_to": None}
+        assert screened["records"] == [] and screened["message_id"] is None and screened["rails"]
 
     def test_what_was_queued_is_applied_once_the_session_is_served_here(self, client):
         session_id = served_elsewhere(client)
@@ -513,11 +537,18 @@ class TestReviewRound2On341:
 
     def test_a_queued_agent_message_the_owner_refused_is_screened_again_when_retried(self, client, tmp_path):
         """Refused where it was applied (its guardrail), then retried directly: screened again (the rail may have
-        failed for a moment), not answered as a duplicate that was delivered."""
-        (tmp_path / "blocking").touch()
+        failed for a moment), not answered as a duplicate that was delivered. Queued as an earlier version queued
+        it, unscreened (today's route screens it as it queues it, and the owner then takes it as screened): the
+        owner screens such an item itself."""
+        from timbal.server.chat import _agent_message_key
+
         session_id = served_elsewhere(client)
         body = {"from": "bob", "text": "a forbidden request", "message_id": "am_r1"}
-        assert post(client, session_id, "agent_messages", body).json()["queued"] == "inbox"
+        store = client.app.state.chat_store
+        item = {**body, "reply_to": None, "priority": "normal", "hops": 0}
+        key = _agent_message_key("bob", "am_r1")
+        client.portal.call(lambda: store.post_inbox(session_id, "agent_message", item, idempotency_key=key))
+        (tmp_path / "blocking").touch()  # the owner's screening, as it applies it, refuses it
         client.portal.call(client.app.state.chat_store.release_lease, session_id, ELSEWHERE)
         assert client.get(f"/chat/sessions/{session_id}").status_code == 200  # restored here: refused, logged
         settled(client, session_id, lambda _st, rs: any(r["kind"] == "inbox_refused" for r in rs))
@@ -1577,3 +1608,246 @@ class TestReviewRound7On341:
         rounds = app.state.chat_inbox_sweeps
         # One store call a round (the patched listing makes none): it was 40 a round more, a stat per session.
         assert len(on_loop) <= rounds * per_call, (len(on_loop), rounds, per_call)
+
+
+class TestReviewRound8On341:
+    """Findings of the eighth review on timbal#341, each reproduced before its fix."""
+
+    @staticmethod
+    def _stored_bytes(tmp_path) -> bytes:
+        return b"".join(path.read_bytes() for path in tmp_path.glob("timbal.db*"))
+
+    def test_an_agent_message_is_screened_before_it_is_queued(self, client, tmp_path):
+        """A message from another agent queued for a session another worker serves was written to the store as it
+        came, before any guardrail of the recipient read it: what a rail redacts (a secret) sat in the file, and in
+        its backups, until the owner took it. On ``main`` such a message is screened before anything stores it. The
+        worker that queues it screens it with the same agent's rails, and queues what they leave."""
+        session_id = served_elsewhere(client)
+        response = post(client, session_id, "agent_messages", {"from": "bob", "text": "the code is SECRET"})
+        assert response.status_code == 202, response.text
+        (item,) = waiting(client, session_id)
+        assert item["body"]["text"] == "the code is [redacted]"
+        client.portal.call(client.app.state.chat_store.list_ids)  # (a store call: every write before it has landed)
+        assert b"SECRET" not in self._stored_bytes(tmp_path)
+
+    def test_an_agent_message_the_rails_block_is_refused_before_it_is_queued(self, client, tmp_path):
+        """Blocked by the recipient's rails, it was queued all the same and dropped by the owner with a log line, the
+        sender told it was sent. Refused as the direct path refuses it: ``403 blocked``, nothing queued."""
+        session_id = served_elsewhere(client)
+        (tmp_path / "blocking").touch()
+        response = post(client, session_id, "agent_messages", {"from": "bob", "text": "forbidden plans"})
+        assert response.status_code == 403 and response.json()["reason"] == "blocked", response.text
+        assert waiting(client, session_id) == []
+
+    def test_a_queued_item_holds_what_the_checks_took(self, client):
+        """The routes checked the trimmed text (and sender, key, trigger) but queued the body as it came: an agent
+        message padded with whitespace passed the 4,000-character check and was stored at any size, and a wake kept
+        what its checks had trimmed. The item is what the checks returned."""
+        session_id = served_elsewhere(client)
+        padded = "  hi there" + " " * 50_000
+        response = post(client, session_id, "agent_messages", {"from": " bob ", "text": padded, "message_id": "m1"})
+        assert response.status_code == 202, response.text
+        response = post(
+            client, session_id, "wake", {"text": "  check in  ", "key": " k1 ", "trigger": {"kind": "cron"}}
+        )
+        assert response.status_code == 202, response.text
+        message, wake = waiting(client, session_id)
+        assert message["body"]["text"] == "hi there" and message["body"]["from"] == "bob"
+        assert wake["body"]["text"] == "check in" and wake["body"]["key"] == "k1"
+
+    def test_a_queued_item_is_capped_at_the_platforms_size(self, client):
+        """Nothing bounded a queued item (a user's message has no length limit), so the store took what the
+        platform's routes refuse (256 KiB) and the owner read it back whole. Past it the route answers ``413`` and
+        queues nothing; a message to the worker that serves the session is taken as before."""
+        session_id = served_elsewhere(client)
+        response = post(client, session_id, "messages", {"text": "x" * (300 * 1024)})
+        assert response.status_code == 413, response.text
+        assert waiting(client, session_id) == []
+
+    def test_a_retry_of_a_queued_agent_message_is_that_item_whatever_the_rails_say_now(self, client, tmp_path):
+        """Independent review of the round: the retry was screened again before its key was looked up, and a rail
+        that decided otherwise the second time refused it (``403``) while the message stood queued, so the sender
+        was told it was not sent. A retry of a queued message is that item."""
+        session_id = served_elsewhere(client)
+        body = {"from": "bob", "text": "forbidden plans", "message_id": "am_q1"}
+        first = post(client, session_id, "agent_messages", body)
+        assert first.status_code == 202, first.text
+        (tmp_path / "blocking").touch()  # the rail decides otherwise now
+        again = post(client, session_id, "agent_messages", body)
+        assert again.status_code == 202, again.text
+        assert again.json()["inbox_id"] == first.json()["inbox_id"] and again.json()["duplicate"] is True
+        assert len(waiting(client, session_id)) == 1
+
+    def test_an_oversized_keyed_request_to_the_serving_worker_is_taken_as_main_took_it(self, client):
+        """Independent review of the round: with an ``Idempotency-Key`` the serving worker queues a request too,
+        so the size cap refused (``413``) what main took there (it ignored the header). Too large to queue, it is
+        taken directly, as on main."""
+        session_id = client.post("/chat/sessions", json={}).json()["session_id"]
+        response = post(client, session_id, "messages", {"text": "x" * (300 * 1024)}, **{"Idempotency-Key": "big-1"})
+        assert response.status_code == 202 and "message" in response.json(), response.text
+        trigger = {"kind": "cron", "blob": "y" * (300 * 1024)}
+        response = post(client, session_id, "wake", {"text": "go", "trigger": trigger}, **{"Idempotency-Key": "big-2"})
+        assert response.status_code == 202 and "wake_id" in response.json(), response.text
+
+    def test_a_queued_item_is_measured_as_the_store_writes_it(self, client):
+        """Independent review of the round: the size was measured with Python's default separators, a byte more
+        per key and list element than the store's compact encoding, so a wake the store would hold in 200 KB was
+        refused as 300 KB."""
+        session_id = served_elsewhere(client)
+        response = post(client, session_id, "wake", {"text": "go", "trigger": {"kind": "cron", "xs": [0] * 100_000}})
+        assert response.status_code == 202 and response.json()["queued"] == "inbox", response.text
+
+    def test_a_redaction_that_lengthens_the_text_past_the_cap_is_refused_as_directly(self, client):
+        """Independent review of the round: a rail's redaction can make the text longer than an event holds
+        (4,000 characters). The direct path refuses that (``422 invalid``); queued, the owner refused it with a log
+        line, its sender told it was queued."""
+        session_id = served_elsewhere(client)
+        response = post(client, session_id, "agent_messages", {"from": "bob", "text": "SECRET " * 570})
+        assert response.status_code == 422 and response.json()["reason"] == "invalid", response.text
+        assert waiting(client, session_id) == []
+
+
+class TestScreenedOnceWhereQueued:
+    """A message from another agent queued for the worker that serves the session is screened once, where it is
+    queued, and the item carries what the rails decided (independent review of the eighth round on timbal#341)."""
+
+    @staticmethod
+    def _applied_here(client, session_id):
+        """The worker that held the session lets it go; this one restores it and applies what was queued."""
+        client.portal.call(client.app.state.chat_store.release_lease, session_id, ELSEWHERE)
+        assert client.get(f"/chat/sessions/{session_id}").status_code == 200
+        settled(client, session_id, lambda st, rs: any(r["kind"] == "inbox_item" for r in rs) and st["turns"] >= 1)
+
+    @staticmethod
+    def _screens(tmp_path):
+        path = tmp_path / "screens"
+        return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
+
+    def test_the_rails_run_once_for_a_queued_message(self, client, tmp_path):
+        """Screened where it was queued and again where it was applied: every rail ran twice, a model's call too,
+        and a rail that alerts alerted twice. The owner takes the item as screened."""
+        session_id = served_elsewhere(client)
+        (tmp_path / "counting").touch()
+        response = post(client, session_id, "agent_messages", {"from": "bob", "text": "status?", "message_id": "am_o1"})
+        assert response.status_code == 202, response.text
+        self._applied_here(client, session_id)
+        assert [screen["message_id"] for screen in self._screens(tmp_path)] == ["am_o1"]
+
+    def test_the_run_that_takes_it_records_the_rails_that_fired_where_it_was_queued(self, client):
+        """The owner screened the text the queueing worker had redacted already, so a redaction rail did not fire
+        again and the run's guardrail report left it out (the direct path reports it). The item carries the rails
+        that fired, and the run that takes the message records them."""
+        import json as json_module
+
+        from timbal.state import RunContext
+
+        session_id = served_elsewhere(client)
+        response = post(client, session_id, "agent_messages", {"from": "bob", "text": "the code is SECRET"})
+        assert response.status_code == 202, response.text
+        self._applied_here(client, session_id)
+        provider = client.app.state.runnable.tracing_provider
+        session = client.app.state.chat_sessions[session_id]
+        trace = client.portal.call(lambda: provider.get(RunContext(parent_id=session.head, tracing_provider=provider)))
+        report = trace.get_path("agent")[0].metadata.get("guardrails")
+        assert "secrets" in json_module.dumps(report), report
+
+    def test_the_rails_see_the_envelope_the_message_is_stored_with(self, client, tmp_path):
+        """A message sent without an id was screened with none (the owner then gave it one), and with hops as sent
+        (the owner clamps them): a rail that reads the envelope saw other values than the stored event has."""
+        session_id = served_elsewhere(client)
+        (tmp_path / "counting").touch()
+        response = post(client, session_id, "agent_messages", {"from": "bob", "text": "ping", "hops": -2})
+        assert response.status_code == 202, response.text
+        (item,) = waiting(client, session_id)
+        (screen,) = self._screens(tmp_path)
+        assert item["body"]["message_id"] is None  # (the sender's: it gave none)
+        assert screen["message_id"] == item["body"]["screened"]["message_id"] and screen["message_id"].startswith("am_")
+        assert screen["hops"] == 0
+        self._applied_here(client, session_id)
+        (event,) = [r for r in turns_and_applied(client, session_id)[1] if r["kind"] == "agent_message"]
+        assert event["message_id"] == screen["message_id"]  # stored with the envelope the rails saw
+
+
+class TestTheScreeningMarker:
+    """Second independent review of the eighth round: what an item's ``screened`` may vouch for, and what else the
+    screened path changed."""
+
+    @pytest.mark.parametrize("which", ["a list", "other rails", "records that are not"])
+    def test_a_marker_that_does_not_name_the_owners_rails_is_screened(self, client, tmp_path, which):
+        """Any list was taken as "screened", whoever wrote the item (an application's own post, an earlier shape),
+        and so was an item screened by a worker whose rails differ (a rolling deploy). The owner takes an item as
+        screened only when the marker names its own input rails; anything else it screens."""
+        from timbal.core.chat_session import input_rails_digest
+
+        session_id = served_elsewhere(client)
+        mine = input_rails_digest(client.app.state.runnable)
+        marker = {
+            "a list": [],
+            "other rails": {"rails": "0" * 32, "records": [], "message_id": None},
+            "records that are not": {"rails": mine, "records": [1], "message_id": None},
+        }[which]
+        body = {"from": "bob", "text": "forbidden plans", "message_id": "am_m1", "reply_to": None}
+        body.update(priority="normal", hops=0, screened=marker)
+        store = client.app.state.chat_store
+        client.portal.call(lambda: store.post_inbox(session_id, "agent_message", body))
+        (tmp_path / "blocking").touch()  # the owner's rail refuses it, if the owner screens it
+        client.portal.call(store.release_lease, session_id, ELSEWHERE)
+        assert client.get(f"/chat/sessions/{session_id}").status_code == 200
+        settled(client, session_id, lambda _st, rs: any(r["kind"] in ("inbox_refused", "inbox_item") for r in rs))
+        kinds = [r["kind"] for r in turns_and_applied(client, session_id)[1]]
+        assert "inbox_refused" in kinds and "agent_message" not in kinds, kinds
+
+    def test_copies_without_an_id_add_no_aliases(self, client):
+        """The id a server gave a message sent without one was the item's ``message_id``, so the owner took it as
+        the sender's: a copy coalesced by its text stood as an alias, a write each, and copies pushed real ids out
+        of the event's aliases and the session's map. It is the envelope's, carried in the marker."""
+        session_id = served_elsewhere(client)
+        assert post(
+            client, session_id, "agent_messages", {"from": "bob", "text": "ping", "message_id": "am_m1"}
+        ).is_success
+        for _ in range(3):
+            assert post(client, session_id, "agent_messages", {"from": "bob", "text": "ping"}).is_success
+        TestScreenedOnceWhereQueued._applied_here(client, session_id)
+        session = client.app.state.chat_sessions[session_id]
+        assert [key for key in session._agent_messages if key[0] == "bob"] == [("bob", "am_m1")]
+
+    def test_a_retry_while_its_refused_item_is_being_forgotten_is_taken(self, client, tmp_path, monkeypatch):
+        """The session here refused the item under a key and had not forgotten it yet: a retry with that key was
+        queued, ``post_inbox`` answered it with the refused item, and it was dropped with it. Taken directly."""
+        session_id = client.post("/chat/sessions", json={}).json()["session_id"]
+        session = client.app.state.chat_sessions[session_id]
+        store = client.app.state.chat_store
+        real_ack, forgetting = store.ack_inbox, asyncio.Event()
+
+        async def slow_forget(sid, owner, ids, forget=False):
+            if forget:
+                await forgetting.wait()
+            return await real_ack(sid, owner, ids, forget=forget)
+
+        monkeypatch.setattr(store, "ack_inbox", slow_forget)
+        (tmp_path / "blocking").touch()
+        old = {"from": "bob", "text": "forbidden plans", "message_id": None, "reply_to": None}
+        old.update(priority="normal", hops=0)  # (queued unscreened, by an earlier version: the owner's rail refuses it)
+        refused = client.portal.call(lambda: store.post_inbox(session_id, "agent_message", old, idempotency_key="K1"))
+        deadline = time.monotonic() + 10  # a hang guard
+        while time.monotonic() < deadline and not session.refused_from_inbox(refused):
+            time.sleep(0.01)
+        assert session.refused_from_inbox(refused)
+        retry = post(
+            client, session_id, "agent_messages", {"from": "bob", "text": "fine now"}, **{"Idempotency-Key": "K1"}
+        )
+        client.portal.call(forgetting.set)
+        assert retry.status_code == 202, retry.text
+        settled(client, session_id, lambda _st, rs: any(r.get("text") == "fine now" for r in rs))
+
+    def test_a_keyed_wake_is_measured_as_it_would_be_queued(self, client):
+        """The estimate that decides whether a keyed request to the serving worker is queued or taken directly
+        read the body as it came, ``silent_ok`` true and the trigger as sent: a few bytes under the item the inbox
+        would get, so a wake at the cap was queued and refused with ``413``. It measures that item."""
+        from timbal.server.chat import MAX_INBOX_ITEM_BYTES, _queued_size
+
+        session_id = client.post("/chat/sessions", json={}).json()["session_id"]
+        base = {"text": "", "key": None, "tool_policy": "read_only", "silent_ok": True, "trigger": {}}
+        body = {"text": "x" * (MAX_INBOX_ITEM_BYTES - _queued_size(base)), "silent_ok": False, "trigger": {}}
+        keyed = post(client, session_id, "wake", body, **{"Idempotency-Key": "edge"})
+        assert keyed.status_code == 202, keyed.text
