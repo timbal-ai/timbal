@@ -22,6 +22,65 @@ if TYPE_CHECKING:
     from .registry import _ProviderConfig
 
 
+def _tool_media_text(call_id: str | None, tool_name: str | None, parts: list[dict[str, Any]]) -> tuple[str, str]:
+    """(label put before a tool call's parts in the user message, note for a tool message left with no text)."""
+    n_images = sum(1 for part in parts if part.get("type") == "image_url")
+    if n_images != len(parts):
+        what, where = "Output", "The output is"
+    elif n_images == 1:
+        what, where = "Image", "The image is"
+    else:
+        what, where = f"{n_images} images", f"The {n_images} images are"
+    call = "tool call" + (f" {call_id}" if call_id else "") + (f" ({tool_name})" if tool_name else "")
+    return f"{what} returned by {call}:", f"{where} in the next message."
+
+
+def move_tool_result_media(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Move the parts a ``role: tool`` message cannot carry into a ``role: user`` message.
+
+    Chat Completions takes text only in a tool message (OpenAI's spec). Gemini answers 400 to
+    an image there, for that request and every later one, since the tool message stays in the
+    history. So each tool message keeps its text parts, and its other parts (images, a
+    PDF's pages, audio) go into one user message right after the run of tool messages that
+    answers an assistant turn, each tool call's parts after a text label naming the call. A tool
+    message left without text gets a note pointing at the next message: some providers refuse a
+    tool message with no content. Messages with nothing to move come back as the same dicts.
+    """
+    out: list[dict[str, Any]] = []
+    tool_names: dict[str, str | None] = {}
+    moved: list[dict[str, Any]] = []
+    for message in messages:
+        role = message.get("role")
+        if role != "tool" and moved:
+            out.append({"role": "user", "content": moved})
+            moved = []
+        if role == "assistant":
+            tool_names = {
+                call["id"]: (call.get("function") or {}).get("name")
+                for call in message.get("tool_calls") or ()
+                if call.get("id")
+            }
+        content = message.get("content")
+        if role != "tool" or not isinstance(content, list):
+            out.append(message)
+            continue
+        text_parts = [part for part in content if part.get("type") == "text"]
+        media = [part for part in content if part.get("type") != "text"]
+        if not media:
+            out.append(message)
+            continue
+        call_id = message.get("tool_call_id")
+        label, note = _tool_media_text(call_id, tool_names.get(call_id), media)
+        if not any((part.get("text") or "").strip() for part in text_parts):
+            text_parts = [{"type": "text", "text": note}]
+        out.append({**message, "content": text_parts})
+        moved.append({"type": "text", "text": label})
+        moved.extend(media)
+    if moved:
+        out.append({"role": "user", "content": moved})
+    return out
+
+
 def prepare_chat_completions_request(
     *,
     provider: str,
@@ -49,6 +108,7 @@ def prepare_chat_completions_request(
         # blocks after a cross-provider switch) — skip it.
         if chat_completions_message is not None:
             chat_completions_messages.append(chat_completions_message)
+    chat_completions_messages = move_tool_result_media(chat_completions_messages)
 
     # Some providers have incomplete OpenAI chat completions support.
     # Flatten text-only content arrays to plain strings for compatibility.

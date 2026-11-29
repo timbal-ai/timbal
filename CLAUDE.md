@@ -762,6 +762,8 @@ msg.to_openai_chat_completions_input()
 
 `dump()` caches each Message's serialized form (validated against `len(content)`). Reassigning a field (`msg.content = [...]`) drops the cache; editing a content block in place (`block.text = ...`) does not — call `invalidate_message_dump_caches(msg)` before the next dump, or serializing providers store the pre-edit text. Serializing providers store a span's `_memory_dump`, not `span.memory`: rewrite memory in place → re-dump it before saving.
 
+A Chat Completions `role: tool` message takes text only (Gemini answers 400 to an image there, for every later request of the conversation). `move_tool_result_media` (`core/llm/chat_completions.py`) therefore moves a tool result's other parts (images, a PDF's pages) into one user message after the turn's tool messages, each call's parts after a label naming the call, and leaves a note in a tool message that had no text. Responses and Anthropic keep images inside the tool result.
+
 ### File
 
 ```python
