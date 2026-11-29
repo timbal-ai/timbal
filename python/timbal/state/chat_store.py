@@ -470,14 +470,19 @@ class InMemoryChatSessionStore(ChatSessionStore):
     acks_with_save = True
 
     def __init__(self) -> None:
+        # Held for each call's whole read and write (nothing awaits under it): two servers of one process, on event
+        # loops of their own threads, may share the store, and a post that interleaved with another (its key looked
+        # up, or its session's items taken, before the other's write) made two items of one key, or lost its own.
+        self._lock = threading.RLock()
         self._rows: dict[str, tuple[SessionSnapshot, str | None, float]] = {}
         # Per session, oldest first: the waiting items and the keys kept after an ack.
         self._inbox: dict[str, list[_MemoryItem]] = {}
         self._inbox_waiters = _InboxWaiters()
 
     async def load(self, session_id: str) -> SessionSnapshot | None:
-        row = self._rows.get(session_id)
-        return SessionSnapshot.from_json(row[0].to_json()) if row is not None else None
+        with self._lock:
+            row = self._rows.get(session_id)
+            return SessionSnapshot.from_json(row[0].to_json()) if row is not None else None
 
     async def save(
         self,
@@ -487,47 +492,52 @@ class InMemoryChatSessionStore(ChatSessionStore):
         owner: str | None = None,
         inbox_acked: Collection[str] = (),
     ) -> int:
-        if inbox_acked and owner is None:
-            raise ValueError("A save that acks inbox items names its owner.")
-        row = self._rows.get(snapshot.session_id)
-        current = row[0].version if row is not None else None
-        if current != expect_version:
-            raise SnapshotConflict(
-                f"session {snapshot.session_id}: stored version {current}, expected {expect_version}"
-            )
-        if owner is not None and row is not None and row[1] not in (None, owner):
-            raise SnapshotConflict(f"session {snapshot.session_id}: leased by {row[1]}")
-        stored = SessionSnapshot.from_json(snapshot.to_json())
-        stored.version = (current or 0) + 1
-        if row is not None:
-            holder, until = row[1], row[2]
-        else:
-            holder, until = (owner, time.time() + self.lease_ttl_s) if owner is not None else (None, 0.0)
-        self._rows[snapshot.session_id] = (stored, holder, until)
-        # In the same step as the snapshot (nothing awaits in between): neither is ever stored without the other.
-        if stored.closed:
-            self._inbox.pop(snapshot.session_id, None)  # nothing restores a closed session: what waited is dropped
-        elif inbox_acked:
-            self._ack(snapshot.session_id, inbox_acked)
-        return stored.version
+        with self._lock:
+            if inbox_acked and owner is None:
+                raise ValueError("A save that acks inbox items names its owner.")
+            row = self._rows.get(snapshot.session_id)
+            current = row[0].version if row is not None else None
+            if current != expect_version:
+                raise SnapshotConflict(
+                    f"session {snapshot.session_id}: stored version {current}, expected {expect_version}"
+                )
+            if owner is not None and row is not None and row[1] not in (None, owner):
+                raise SnapshotConflict(f"session {snapshot.session_id}: leased by {row[1]}")
+            stored = SessionSnapshot.from_json(snapshot.to_json())
+            stored.version = (current or 0) + 1
+            if row is not None:
+                holder, until = row[1], row[2]
+            else:
+                holder, until = (owner, time.time() + self.lease_ttl_s) if owner is not None else (None, 0.0)
+            self._rows[snapshot.session_id] = (stored, holder, until)
+            # In the same step as the snapshot (nothing awaits in between): neither is ever stored without the other.
+            if stored.closed:
+                self._inbox.pop(snapshot.session_id, None)  # nothing restores a closed session: what waited is dropped
+            elif inbox_acked:
+                self._ack(snapshot.session_id, inbox_acked)
+            return stored.version
 
     async def delete(self, session_id: str, *, expect_version: int | None = None, owner: str | None = None) -> None:
-        row = self._rows.get(session_id)
-        if row is None:
-            return
-        if expect_version is not None and row[0].version != expect_version:
-            raise SnapshotConflict(f"session {session_id}: stored version {row[0].version}, expected {expect_version}")
-        if owner is not None and row[1] not in (None, owner):
-            raise SnapshotConflict(f"session {session_id}: leased by {row[1]}")
-        del self._rows[session_id]
-        self._inbox.pop(session_id, None)
+        with self._lock:
+            row = self._rows.get(session_id)
+            if row is None:
+                return
+            if expect_version is not None and row[0].version != expect_version:
+                raise SnapshotConflict(
+                    f"session {session_id}: stored version {row[0].version}, expected {expect_version}"
+                )
+            if owner is not None and row[1] not in (None, owner):
+                raise SnapshotConflict(f"session {session_id}: leased by {row[1]}")
+            del self._rows[session_id]
+            self._inbox.pop(session_id, None)
 
     async def list_ids(self, *, with_work: bool = False) -> list[str]:
-        return [
-            sid
-            for sid, (snap, _, _) in self._rows.items()
-            if not snap.closed and (not with_work or snap.has_work() or self._waiting(sid))
-        ]
+        with self._lock:
+            return [
+                sid
+                for sid, (snap, _, _) in self._rows.items()
+                if not snap.closed and (not with_work or snap.has_work() or self._waiting(sid))
+            ]
 
     def _waiting(self, session_id: str) -> list[_MemoryItem]:
         return [item for item in self._inbox.get(session_id, ()) if item.acked_at is None]
@@ -546,7 +556,7 @@ class InMemoryChatSessionStore(ChatSessionStore):
                 continue
             kept.append(item)
         if session_id in self._inbox:
-            self._inbox[session_id] = kept
+            self._inbox[session_id][:] = kept  # (in place: a caller under the same lock may hold the list)
 
     def _holder(self, session_id: str, owner: str, *, running: bool) -> None:
         row = self._rows.get(session_id)
@@ -564,30 +574,35 @@ class InMemoryChatSessionStore(ChatSessionStore):
         idempotency_key: str | None = None,
         agent: str | None = None,
     ) -> str:
-        raw = _inbox_body(kind, body, idempotency_key)
-        row = self._rows.get(session_id)
-        if row is None or row[0].closed or (agent is not None and row[0].agent != agent):
-            raise LookupError(f"No stored chat session {session_id!r}" + (f" of agent {agent!r}." if agent else "."))
-        items = self._inbox.setdefault(session_id, [])
-        now = time.time()
-        if idempotency_key is not None:
-            # A key kept past its time is forgotten here, by the post that names it: the post is a new item.
-            items[:] = [
-                item
-                for item in items
-                if not (
-                    item.key == idempotency_key and item.acked_at is not None and item.acked_at < now - INBOX_KEY_KEPT_S
+        with self._lock:
+            raw = _inbox_body(kind, body, idempotency_key)
+            row = self._rows.get(session_id)
+            if row is None or row[0].closed or (agent is not None and row[0].agent != agent):
+                raise LookupError(
+                    f"No stored chat session {session_id!r}" + (f" of agent {agent!r}." if agent else ".")
                 )
-            ]
-            for item in items:
-                if item.key == idempotency_key:
-                    return item.id
-        if sum(1 for item in items if item.acked_at is None) >= self.max_inbox_items:
-            raise InboxFull(f"Chat session {session_id!r} already has {self.max_inbox_items} inbox items waiting.")
-        item = _MemoryItem(_new_inbox_id(), kind, raw, idempotency_key, now)
-        items.append(item)
-        self._inbox_waiters.wake(session_id)
-        return item.id
+            items = self._inbox.setdefault(session_id, [])
+            now = time.time()
+            if idempotency_key is not None:
+                # A key kept past its time is forgotten here, by the post that names it: the post is a new item.
+                items[:] = [
+                    item
+                    for item in items
+                    if not (
+                        item.key == idempotency_key
+                        and item.acked_at is not None
+                        and item.acked_at < now - INBOX_KEY_KEPT_S
+                    )
+                ]
+                for item in items:
+                    if item.key == idempotency_key:
+                        return item.id
+            if sum(1 for item in items if item.acked_at is None) >= self.max_inbox_items:
+                raise InboxFull(f"Chat session {session_id!r} already has {self.max_inbox_items} inbox items waiting.")
+            item = _MemoryItem(_new_inbox_id(), kind, raw, idempotency_key, now)
+            items.append(item)
+            self._inbox_waiters.wake(session_id)
+            return item.id
 
     async def pull_inbox(self, session_id: str, owner: str, *, wait_s: float = 0.0) -> list[dict[str, Any]]:
         with self._inbox_waiters.watching(session_id) as posted:
@@ -604,48 +619,56 @@ class InMemoryChatSessionStore(ChatSessionStore):
         return None
 
     async def find_inbox_key(self, session_id: str, key: str) -> tuple[str, bool] | None:
-        item = self._keyed(session_id, key, time.time())
-        return (item.id, item.acked_at is not None) if item is not None else None
+        with self._lock:
+            item = self._keyed(session_id, key, time.time())
+            return (item.id, item.acked_at is not None) if item is not None else None
 
     async def inbox_waiting(self, session_id: str) -> int:
-        return len(self._waiting(session_id))
+        with self._lock:
+            return len(self._waiting(session_id))
 
     async def unheld_sessions_with_items(self, agent: str, *, ignoring: str | None = None) -> list[str]:
-        now = time.time()
-        return [
-            sid
-            for sid, (snap, holder, until) in self._rows.items()
-            if not snap.closed
-            and snap.agent == agent
-            and self._waiting(sid)
-            and not _lease_live(holder, until, now, ignoring)
-        ]
+        with self._lock:
+            now = time.time()
+            return [
+                sid
+                for sid, (snap, holder, until) in self._rows.items()
+                if not snap.closed
+                and snap.agent == agent
+                and self._waiting(sid)
+                and not _lease_live(holder, until, now, ignoring)
+            ]
 
     async def lease_held(self, session_id: str, *, ignoring: str | None = None) -> bool:
-        row = self._rows.get(session_id)
-        return row is not None and _lease_live(row[1], row[2], time.time(), ignoring)
+        with self._lock:
+            row = self._rows.get(session_id)
+            return row is not None and _lease_live(row[1], row[2], time.time(), ignoring)
 
     def _pull(self, session_id: str, owner: str) -> list[dict[str, Any]]:
-        self._holder(session_id, owner, running=True)
-        return [_inbox_item(item.id, item.kind, item.raw, item.posted_at) for item in self._waiting(session_id)]
+        with self._lock:
+            self._holder(session_id, owner, running=True)
+            return [_inbox_item(item.id, item.kind, item.raw, item.posted_at) for item in self._waiting(session_id)]
 
     async def ack_inbox(self, session_id: str, owner: str, ids: Collection[str], *, forget: bool = False) -> None:
-        self._holder(session_id, owner, running=False)
-        self._ack(session_id, ids, forget=forget)
+        with self._lock:
+            self._holder(session_id, owner, running=False)
+            self._ack(session_id, ids, forget=forget)
 
     async def acquire_lease(self, session_id: str, owner: str) -> None:
-        row = self._rows.get(session_id)
-        if row is None:
-            return
-        snap, holder, until = row
-        if holder not in (None, owner) and until > time.time() and _holder_alive(holder):
-            raise SessionLeased(f"session {session_id} is held by {holder}")
-        self._rows[session_id] = (snap, owner, time.time() + self.lease_ttl_s)
+        with self._lock:
+            row = self._rows.get(session_id)
+            if row is None:
+                return
+            snap, holder, until = row
+            if holder not in (None, owner) and until > time.time() and _holder_alive(holder):
+                raise SessionLeased(f"session {session_id} is held by {holder}")
+            self._rows[session_id] = (snap, owner, time.time() + self.lease_ttl_s)
 
     async def release_lease(self, session_id: str, owner: str) -> None:
-        row = self._rows.get(session_id)
-        if row is not None and row[1] == owner:
-            self._rows[session_id] = (row[0], None, 0.0)
+        with self._lock:
+            row = self._rows.get(session_id)
+            if row is not None and row[1] == owner:
+                self._rows[session_id] = (row[0], None, 0.0)
 
 
 class _StoreThread:

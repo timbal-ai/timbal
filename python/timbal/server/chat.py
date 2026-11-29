@@ -233,18 +233,8 @@ async def _restore(request: Request, session_id: str) -> ChatSession | None:
     except ValueError as e:
         raise HTTPException(status_code=404, detail=str(e)) from e
     except SessionLeased as e:
-        # Met before the snapshot is read (from_store takes the lease first): whose session it is decides between
-        # another worker of this agent (409, or queued for it) and a session this agent has none of (404).
-        try:
-            snapshot = await asyncio.wait_for(store.load(session_id), timeout)
-        except Exception as error:
-            why = str(error) or type(error).__name__  # (a timeout says nothing of itself)
-            logger.error("chat_session_restore_failed", session_id=session_id, error=why)
-            raise HTTPException(
-                status_code=503, detail=f"Chat session {session_id!r} could not be read: {why}", headers=_RETRY
-            ) from error
-        if snapshot is None or snapshot.closed or snapshot.agent != agent.name:
-            raise HTTPException(status_code=404, detail=f"No chat session {session_id!r}.") from e
+        # Another live process (or another server of this one) holds the lease: the 409, at once, as on main.
+        # Only the wake route, which may queue for the session, reads whose it is (_of_this_agent).
         raise _HeldElsewhere(session_id) from e
     except Exception as e:
         # The store or the run's trace could not be read: nothing was taken over, the stored state stays.
@@ -344,22 +334,14 @@ async def _oversized(store: ChatSessionStore, session_id: str, item: dict[str, A
     return found[0]
 
 
-async def _refuse_too_large(request: Request, session_id: str, item: dict[str, Any], key: str) -> None:
-    """The ``413`` for a keyed wake too large to queue, before the session is looked up (which, where nobody holds
-    it, restores it here). Whose session it is decides first, from its stored snapshot (a read, no lease): another
-    agent's session, a closed one or none is the ``404`` every route gives it, without its inbox being looked at for
-    the key (which would tell whether that session holds it). A key that names an item already accepted is that item,
-    which :func:`_queue` answers."""
-    try:
-        if _queued_size(item) <= MAX_INBOX_ITEM_BYTES:
-            return
-    except (TypeError, ValueError, UnicodeEncodeError):
-        return  # (refused by _queue, with its reason)
-    store = _store(request)
-    snapshot = await _bounded(store.load(session_id), session_id)
+async def _of_this_agent(request: Request, session_id: str) -> None:
+    """The wake route's check before it queues for a session another worker holds, or answers a key: the stored
+    session is open and this agent's, from its snapshot (a read, no lease), else the ``404``. Several agents can share
+    a store, and the lease is met before whose session it is; a wake queued for another agent's session would be run
+    by that agent. A read that fails or does not answer in the routes' bound is a ``503`` with ``Retry-After``."""
+    snapshot = await _bounded(_store(request).load(session_id), session_id)
     if snapshot is None or snapshot.closed or snapshot.agent != _agent(request).name:
         raise HTTPException(status_code=404, detail=f"No chat session {session_id!r}.")
-    await _oversized(store, session_id, item, key)
 
 
 def _queued_size(item: dict[str, Any]) -> int:
@@ -1190,7 +1172,7 @@ async def _bounded(call: Any, session_id: str) -> Any:
     except Exception as e:
         hung = isinstance(e, TimeoutError)
         why = f"The session store did not answer {_within(timeout)}" if hung else f"The session store failed: {e}"
-        logger.error("chat_session_inbox_key_failed", session_id=session_id, error=why)
+        logger.error("chat_session_inbox_read_failed", session_id=session_id, error=why)
         raise HTTPException(status_code=503, detail=f"{why}. Nothing was accepted: retry.", headers=_RETRY) from e
 
 
@@ -1208,17 +1190,27 @@ async def wake_session(request: Request, session_id: str) -> JSONResponse:
     "inbox_id", "session_id"}``, :func:`_queue`). With an ``Idempotency-Key`` it
     goes through the inbox on every worker, the one serving the session too: a
     retry with the key is the same item (the same ``inbox_id``) whichever worker
-    it reaches, for a day after it was applied. A keyed wake is checked whole
-    before anything is done for it (a new one larger than an item may be is a
-    ``413``), not after the session was looked up: where nobody holds it, that
-    restores it here.
+    it reaches, for a day after it was applied, answered from the store before
+    the session is looked up (a retry needs nothing of it). A new keyed wake is
+    checked whole first (a bad key or body is a ``400``, one larger than an item
+    may be a ``413``): the lookup, where nobody holds the session, restores it.
     """
     key = _idempotency_key(request) if _has_inbox(request) else None
     if key is not None:
         body = await _body(request)
         text, policy, trigger = _wake_fields(body)
         item = _checked_wake_item(body, text, policy, trigger)
-        await _refuse_too_large(request, session_id, item, key)
+        await _of_this_agent(request, session_id)
+        store = _store(request)
+        found = await _bounded(store.find_inbox_key(session_id, key), session_id)
+        if found is not None:
+            # A retry: the item it was given, whatever this body holds and whoever serves the session now. Looked
+            # up after the session, restoring it was in the way (a worker that cannot restore it answered 404).
+            inbox_id, acked = found
+            if not acked:
+                _watch_queued(request.app, _agent(request), store, session_id)  # still waiting: watched, as its post
+            return _json({"queued": "inbox", "inbox_id": inbox_id, "session_id": session_id}, status_code=202)
+        await _oversized(store, session_id, item, None)  # a new key: refused before anything is done for it
         session, held = await _session_or_held(request, session_id)
         return await _queue(request, session_id, held, "wake", item, key=key)
     session, held = await _session_or_held(request, session_id)
@@ -1233,6 +1225,8 @@ async def wake_session(request: Request, session_id: str) -> JSONResponse:
             except _LetGo:
                 pass  # let go meanwhile: queued for whoever serves it now
         held = _HeldElsewhere(session_id)
+    else:
+        await _of_this_agent(request, session_id)  # another worker's: whose it is, before anything is queued for it
     return await _queue(request, session_id, held, "wake", _checked_wake_item(body, text, policy, trigger))
 
 

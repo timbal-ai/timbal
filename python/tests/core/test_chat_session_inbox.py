@@ -348,6 +348,50 @@ class TestADirectWakeAfterAQueuedOne:
             await session.close(keep=True)
 
 
+    async def test_a_pull_held_past_the_window_does_not_apply_its_items_again(self, db, monkeypatch):
+        """The drain's long poll returns, and the drain is held before it takes the lock. Meanwhile the route applies
+        and acks that item, then more wakes than the session remembers of what it applied (its window). The drain's
+        items are stale by then: applied once more, the acked item became a second wake (review on #341). The drain
+        reads what waits again under the lock, so it applies nothing old."""
+        provider, store = db
+        monkeypatch.setattr(chat_session_module, "MAX_INBOX_ITEMS", 3)  # the window, small for the test
+        store.max_inbox_items = 3
+        real_pull, pulled, go_on, polls = store.pull_inbox, asyncio.Event(), asyncio.Event(), [0]
+
+        async def drain_held_after_its_pull(session_id, owner, *, wait_s=0.0):
+            if wait_s:
+                polls[0] += 1  # the drain's long poll (apply_queued does not wait): one per round
+            items = await real_pull(session_id, owner, wait_s=wait_s)
+            if wait_s and items and not go_on.is_set():
+                pulled.set()
+                await go_on.wait()
+            return items
+
+        monkeypatch.setattr(store, "pull_inbox", drain_held_after_its_pull)  # before the drain's first pull
+        session, gate = await busy_session(provider, store)  # wakes wait for this turn: they stay pending
+        try:
+            first = await store.post_inbox(session.id, "wake", wake_body("first", key="report"))
+            await asyncio.wait_for(pulled.wait(), 30)  # the drain holds it, not applied
+            await asyncio.wait_for(session.apply_queued(), 30)
+            for n in range(3):  # 6 more than the window holds, 2 at a time (the cap is 3)
+                for m in range(2):
+                    await store.post_inbox(session.id, "wake", wake_body(f"later {n}.{m}", key="report"))
+                await asyncio.wait_for(session.apply_queued(), 30)
+                await session.flush()  # stored, and so acked (by the save itself, or below)
+                if not session._acks_with_save:  # what the held drain would do once the save landed
+                    await store.ack_inbox(session.id, process_owner(), list(session._inbox_seen))
+            await nothing_waiting(store, session.id)
+            held_round = polls[0]
+            go_on.set()
+            await until(lambda: polls[0] > held_round)  # the drain is done with the round it was held in
+            assert [r["inbox_id"] for r in logged(session, "inbox_item")].count(first) == 1
+            assert [wake.text for wake in session._wakes] == ["later 2.1"]
+        finally:
+            go_on.set()
+            gate.release.set()
+            await session.close(keep=True)
+
+
 class TestOnlyWakes:
     async def test_a_message_and_an_agent_message_are_refused_and_change_nothing(self, db, monkeypatch):
         """Queued straight to the store (the server queues only wakes): refused, acked, nothing of them in the
@@ -380,9 +424,11 @@ class TestOnlyWakes:
         (applied,) = await records(restored, "inbox_item")
         assert applied["inbox_id"] == wake and applied["item_kind"] == "wake"
         await nothing_waiting(store, restored.id)
-        assert batches == [[message, agent_message, wake]]  # one batch, the refusals did not stop it: none pulled again
+        # One batch, the refusals did not stop it (the drain's long poll and its read under the lock both see it all)
+        assert batches and all(batch == [message, agent_message, wake] for batch in batches), batches
         await until(lambda: restored.turns == 1)
         await idle(restored)
+        assert len(logged(restored, "inbox_refused")) == 2 and len(logged(restored, "inbox_item")) == 1  # once each
         assert await history(provider, restored) == [woken("check in"), "echo: check in"]  # the wake's turn alone
         assert logged(restored, "message") == [] and logged(restored, "agent_message") == []
         assert not restored._store.pending_events()

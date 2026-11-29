@@ -298,12 +298,14 @@ def unacked_inbox_items(workdir: Path, session_id: str) -> int:
         return conn.execute(query, (session_id,)).fetchone()[0]
 
 
-def test_a_keyed_wake_retried_through_another_worker_after_its_owner_died_is_applied_once(workdir):
+@pytest.mark.parametrize("first_to", ["the other worker", "the owner"])
+def test_a_keyed_wake_retried_through_another_worker_after_its_owner_died_is_applied_once(workdir, first_to):
     """The first slice of the session inbox, end to end with two servers on one file. A routine posts a keyed
-    wake to the worker that does not serve the session, which queues it for the one that does, and loses the
-    answer. The owner takes the wake and dies (SIGKILL) while its turn runs the tool. The routine retries with
-    the same key through the worker still up: that is the original inbox item; the session, recovered there,
-    does not apply the wake again (its tool ran once), and nothing is left waiting in the inbox."""
+    wake, and loses the answer: to the worker that does not serve the session, which queues it for the one that
+    does, or to the owner itself, which queues it in its own inbox. The owner takes the wake and dies (SIGKILL)
+    while its turn runs the tool. The routine retries with the same key through the worker still up: that is the
+    original inbox item, answered from the store; the session, recovered there once something asks for it, does
+    not apply the wake again (its tool ran once), and nothing is left waiting in the inbox."""
     (workdir / "wake_agent.py").write_text(WAKE_AGENT)
     owner = Server(workdir, agent_file="wake_agent.py").start()
     other = Server(workdir, agent_file="wake_agent.py").start()
@@ -312,7 +314,8 @@ def test_a_keyed_wake_retried_through_another_worker_after_its_owner_died_is_app
         (workdir / "hang").touch()
         wake = {"text": "pay (routine)", "tool_policy": None}
         key = {"Idempotency-Key": "routine:fire-1"}
-        first = httpx.post(f"{other.url}/chat/sessions/{session_id}/wake", json=wake, headers=key)
+        to = other if first_to == "the other worker" else owner
+        first = httpx.post(f"{to.url}/chat/sessions/{session_id}/wake", json=wake, headers=key)
         assert first.status_code == 202 and first.json()["queued"] == "inbox", first.text
         inbox_id = first.json()["inbox_id"]  # (what the routine never read)
         until(lambda: (workdir / "charges.log").exists(), what="the owner to take the wake and run its tool")
@@ -323,6 +326,8 @@ def test_a_keyed_wake_retried_through_another_worker_after_its_owner_died_is_app
         assert again.status_code == 202 and again.json()["inbox_id"] == inbox_id, again.text
 
         base = f"{other.url}/chat/sessions/{session_id}"
+        # The retry needed nothing of the session; asked for, it is restored there and its dead turn recovered.
+        assert httpx.get(base).status_code == 200
         until(lambda: (workdir / "notice.txt").exists(), timeout=60, what="the dead wake turn to be recovered")
         until(lambda: not httpx.get(base).json()["busy"], what="the session to go idle")
         assert (workdir / "charges.log").read_text().count("charged") == 1  # applied once: its tool ran once

@@ -458,20 +458,22 @@ class TestReviewOn341:
     """Findings of the review on timbal#341, each reproduced before its fix."""
 
     def test_a_session_of_another_agent_is_not_queued_for(self, client):
-        """Two agents on one store: the lease is met before the snapshot's agent is read, and the request was
-        queued for a session that is not this agent's (its own worker would then run it)."""
+        """Two agents on one store: the lease is met before the snapshot's agent is read. A wake is not queued for a
+        session that is not this agent's (its own worker would then run it): the wake route reads whose it is, and
+        it is a ``404``. The other routes queue nothing and answer as on main, the ``409``."""
         from timbal.state.chat_store import SessionSnapshot
 
         store = client.app.state.chat_store
         snapshot = SessionSnapshot(session_id="not-mine", agent="another_agent")
         client.portal.call(lambda: store.save(snapshot, expect_version=None, owner=ELSEWHERE))
-        for route, body in (
-            ("messages", {"text": "hi"}),
-            ("wake", {"text": "check"}),
-            ("agent_messages", {"from": "bob", "text": "x", "message_id": "am_1"}),
+        for route, body, headers, status in (
+            ("wake", {"text": "check"}, {}, 404),
+            ("wake", {"text": "check"}, {"Idempotency-Key": "k1"}, 404),
+            ("messages", {"text": "hi"}, {}, 409),
+            ("agent_messages", {"from": "bob", "text": "x", "message_id": "am_1"}, {}, 409),
         ):
-            response = post(client, "not-mine", route, body)
-            assert response.status_code == 404, (route, response.text)
+            response = post(client, "not-mine", route, body, **headers)
+            assert response.status_code == status, (route, headers, response.text)
         assert waiting(client, "not-mine") == []
 
     def test_work_queued_for_a_session_its_owner_then_lets_go_is_applied(self, client, monkeypatch):
@@ -562,15 +564,57 @@ class TestReviewRound2On341:
         client.portal.call(lambda: store.save(snapshot, expect_version=None, owner=ELSEWHERE))
         assert post(client, "not-mine", "wake", {"text": "check in"}).status_code == 404
 
-    def test_another_agents_session_held_elsewhere_is_a_404_on_every_route(self, client):
+    def test_routes_that_queue_nothing_answer_a_session_held_elsewhere_as_main_did(self, client, monkeypatch):
+        """Another live process holds the lease: every route but the wake answers ``409`` at once, as on main,
+        whoever's session it is, and reads no snapshot for it (one that is slow or fails added a store bound and
+        made it a ``503``). Telling another agent's session from this agent's there is a change of its own (review
+        on #341)."""
         from timbal.state.chat_store import SessionSnapshot
 
         store = client.app.state.chat_store
-        snapshot = SessionSnapshot(session_id="not-mine", agent="another_agent")
+        for session_id, agent in (("not-mine", "another_agent"), ("mine", "agent")):
+            snapshot = SessionSnapshot(session_id=session_id, agent=agent)
+            client.portal.call(lambda s=snapshot: store.save(s, expect_version=None, owner=ELSEWHERE))
+
+        async def unreadable(session_id):
+            raise OSError("the snapshot cannot be read")
+
+        monkeypatch.setattr(store, "load", unreadable)
+        for session_id in ("not-mine", "mine"):
+            base = f"/chat/sessions/{session_id}"
+            assert client.get(base).status_code == 409
+            assert client.post(f"{base}/interrupt").status_code == 409
+            assert client.post(f"{base}/resume", json={"resume": {"a": True}}).status_code == 409
+            assert client.post(f"{base}/messages", json={"text": "hi"}).status_code == 409
+            agent_message = {"from": "bob", "text": "x", "message_id": "am_1"}
+            assert client.post(f"{base}/agent_messages", json=agent_message).status_code == 409
+
+    def test_a_keyed_retry_is_its_item_even_where_the_session_cannot_be_restored(self, client):
+        """The key is answered before the session is looked up: a retry, after the worker that held the session let it
+        go, reached a worker that cannot restore it (a runtime argument the session was opened with, which no store
+        keeps), and that restore was its ``404``, though the store held the item (review on #341)."""
+        from timbal.state.chat_store import SessionSnapshot
+
+        store = client.app.state.chat_store
+        snapshot = SessionSnapshot(session_id="opened-elsewhere", agent="agent", config={"kwargs_unstored": ["tools"]})
         client.portal.call(lambda: store.save(snapshot, expect_version=None, owner=ELSEWHERE))
-        assert client.get("/chat/sessions/not-mine").status_code == 404
-        assert client.post("/chat/sessions/not-mine/interrupt").status_code == 404
-        assert client.post("/chat/sessions/not-mine/resume", json={"resume": {"a": True}}).status_code == 404
+        key = {"Idempotency-Key": "fire-7"}
+        first = post(client, "opened-elsewhere", "wake", {"text": "check in"}, **key)
+        assert first.status_code == 202 and first.json()["queued"] == "inbox", first.text
+        client.portal.call(store.release_lease, "opened-elsewhere", ELSEWHERE)  # its owner let it go
+        again = post(client, "opened-elsewhere", "wake", {"text": "check in"}, **key)
+        assert again.status_code == 202, again.text
+        assert again.json() == {
+            "queued": "inbox",
+            "inbox_id": first.json()["inbox_id"],
+            "session_id": "opened-elsewhere",
+        }
+        assert "opened-elsewhere" not in client.app.state.chat_sessions  # nothing of it needed the session here
+        # A new key still needs the session: this worker cannot restore it, as on main.
+        assert (
+            post(client, "opened-elsewhere", "wake", {"text": "new"}, **{"Idempotency-Key": "fire-8"}).status_code
+            == 404
+        )
 
     def test_a_keyed_post_to_a_session_this_worker_then_lets_go_is_applied(self, client, monkeypatch):
         """Keyed, the serving worker queues the wake in its own inbox; if it lets the session go before its drain

@@ -554,3 +554,76 @@ class TestTheAgentAndTheKeysAWorkerAsksAbout:
         await store.ack_inbox("s1", OWNER, [first])
         assert await store.inbox_waiting("s1") == 1  # the key kept after the ack does not count
         assert await store.inbox_waiting("nobody") == 0
+
+
+def a_wake(text):
+    return {"text": text, "key": None, "tool_policy": "read_only", "silent_ok": True, "trigger": None}
+
+
+class TestTheMemoryStoreAcrossThreads:
+    """Two servers of one process, each on the event loop of its own thread, can share one in-memory store: a post,
+    an ack and a save each run whole, never interleaved with another thread's (review on #341)."""
+
+    @staticmethod
+    def held_post(monkeypatch):
+        """The post on the thread named ``first`` waits inside the store (as it names its new item) until released."""
+        import threading
+
+        real, inside, release = chat_store._new_inbox_id, threading.Event(), threading.Event()
+
+        def held():
+            if threading.current_thread().name == "first":
+                inside.set()
+                release.wait(10)
+            return real()
+
+        monkeypatch.setattr(chat_store, "_new_inbox_id", held)
+        return inside, release
+
+    @staticmethod
+    def on_a_thread(name, call):
+        """``call()`` run to its end on an event loop of a new thread named ``name``; its outcome in the dict."""
+        import threading
+
+        outcome = {}
+
+        def run():
+            try:
+                outcome["value"] = asyncio.run(call())
+            except BaseException as error:  # (reported by the test)
+                outcome["error"] = error
+
+        thread = threading.Thread(target=run, name=name, daemon=True)
+        thread.start()
+        return thread, outcome
+
+    async def test_two_posts_of_one_key_on_two_threads_are_one_item(self, monkeypatch):
+        store = InMemoryChatSessionStore()
+        await stored(store)
+        inside, release = self.held_post(monkeypatch)
+        post = lambda: store.post_inbox("s1", "wake", a_wake("w"), idempotency_key="k")  # noqa: E731
+        first_thread, first = self.on_a_thread("first", post)
+        assert await asyncio.to_thread(inside.wait, 10)
+        second_thread, second = self.on_a_thread("second", post)
+        await asyncio.to_thread(second_thread.join, 1)  # time to run whole, as it did with nothing to keep them apart
+        release.set()
+        for thread in (first_thread, second_thread):
+            await asyncio.to_thread(thread.join, 10)
+        assert "error" not in first and "error" not in second, (first, second)
+        assert first["value"] == second["value"]
+        assert await store.inbox_waiting("s1") == 1
+
+    async def test_an_ack_on_another_thread_does_not_lose_a_post_under_way(self, monkeypatch):
+        store = InMemoryChatSessionStore()
+        await stored(store)
+        earlier = await store.post_inbox("s1", "wake", a_wake("earlier"))
+        inside, release = self.held_post(monkeypatch)
+        post_thread, posted = self.on_a_thread("first", lambda: store.post_inbox("s1", "wake", a_wake("new")))
+        assert await asyncio.to_thread(inside.wait, 10)
+        ack_thread, acked = self.on_a_thread("second", lambda: store.ack_inbox("s1", OWNER, [earlier]))
+        await asyncio.to_thread(ack_thread.join, 1)  # time to run whole, as it did with nothing to keep them apart
+        release.set()
+        for thread in (post_thread, ack_thread):
+            await asyncio.to_thread(thread.join, 10)
+        assert "error" not in posted and "error" not in acked, (posted, acked)
+        assert [item["id"] for item in await store.pull_inbox("s1", OWNER)] == [posted["value"]]
