@@ -519,7 +519,7 @@ class Client:
                 self.session.withdraw(receipt["event_id"])  # as the route does before its 503
         return False
 
-    async def post(self, text, *, key=None) -> bool:
+    async def post_to_inbox(self, text, *, key=None) -> bool:
         """A message another worker queued for the session (``POST .../messages`` reaching a worker that does not
         serve it). True: the post returned, so its sender was told it is queued."""
         if not self._alive():
@@ -757,10 +757,10 @@ async def from_the_inbox(c):
     that is so for a message sent to the session as well, and is not the inbox's (see CLAUDE.md, Known gaps)."""
     await c.send("check")  # stored, and leased here: a worker that does not serve it queues for it
     await c.settle()
-    await c.post("work (queued)", key="q1")
-    await c.post("work (queued)", key="q1")
-    await c.post("later (queued)")
-    await c.post("last (queued)")
+    await c.post_to_inbox("work (queued)", key="q1")
+    await c.post_to_inbox("work (queued)", key="q1")
+    await c.post_to_inbox("later (queued)")
+    await c.post_to_inbox("last (queued)")
     await c.settle()
 
 
