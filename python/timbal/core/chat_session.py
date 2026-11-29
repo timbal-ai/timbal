@@ -676,7 +676,8 @@ def _tool_calls(context: RunContext, dispatched: list[dict[str, Any]] | tuple = 
                 span_of[index] = span
                 accounted.add(id(span))
 
-    ran_as = {(span_id, span.path.rsplit(".", 1)[-1]) for span_id, runs in by_id.items() for span in runs}
+    # Spans with work of their own under them (an agent's or a workflow's: its steps, its calls), whatever its status.
+    acted = {span.parent_call_id for span in context._trace.as_records()}
     completed, unconfirmed = [], []
     for index, record in enumerate(dispatched):
         call_id, name = record.get("id"), record.get("name") or "?"
@@ -685,10 +686,11 @@ def _tool_calls(context: RunContext, dispatched: list[dict[str, Any]] | tuple = 
         results = (told_before if record.get("before_model") else told).get((call_id, name))
         result = results.pop(0) if results else None
         if span is not None:
-            outcome = _span_outcome(span)
+            outcome = _span_outcome(span, acted=span.call_id in acted)
         elif result is not None:
             # No span of its own (which is whose is not known, or none was stored): its result in the turn's memory.
-            outcome = _result_outcome(result, ran=(call_id, name) in ran_as)
+            # Something ran with its id when a span has it, whatever the tool: a dispatch runs under the one it names.
+            outcome = _result_outcome(result, ran=call_id in by_id)
         else:
             outcome = None
         if outcome is None:
@@ -699,7 +701,7 @@ def _tool_calls(context: RunContext, dispatched: list[dict[str, Any]] | tuple = 
         if id(span) in accounted:
             continue
         call = f"{span.path.rsplit('.', 1)[-1]}({_brief(span.input, 80)})"
-        outcome = _span_outcome(span)
+        outcome = _span_outcome(span, acted=span.call_id in acted)
         if outcome is None:
             unconfirmed.append(call)
         else:
@@ -734,11 +736,13 @@ def _unconfirmed_after_resume(in_flight: dict[str, Any], calls: list[dict[str, A
     return [*alone, *listed]
 
 
-def _span_outcome(span: Any) -> str | None:
+def _span_outcome(span: Any, *, acted: bool = False) -> str | None:
     """What a call's span says became of it, in the notice's words, and never what it returned: ``""`` when it
     finished, ``"failed"`` when it raised, ``"blocked"`` (a guardrail) or ``"denied"`` (an approval) when it was
     refused, ``None`` when it may have run, in part or not at all (still running, cut by a shutdown, an interrupt or a
-    'now' message, timed out mid-way, waiting on an approval or a question)."""
+    'now' message, timed out mid-way, waiting on an approval or a question). Refused says that nothing ran only for a
+    call with no work under it (``acted``): an agent or a workflow blocked or denied after some of its steps ran may
+    have run."""
     if span.t1 is None:
         return None
     status = _status_dict(span.status) or {}
@@ -748,9 +752,9 @@ def _span_outcome(span: Any) -> str | None:
     if code == "error":
         return "failed"
     if code == "blocked":
-        return "blocked"
+        return None if acted else "blocked"
     if code == "cancelled" and status.get("reason") == "approval_denied":
-        return "denied"
+        return None if acted else "denied"
     return None
 
 
@@ -760,8 +764,8 @@ _NOT_RUN_RESULTS = (("[Blocked by guardrail]", "blocked"), ("[Approval denied]",
 
 def _result_outcome(result: dict[str, Any], *, ran: bool) -> str | None:
     """What a call's result in memory says became of it, for a call with no span of its own: refused or interrupted
-    by the texts the agent writes for those, else finished; ``"failed"`` when no span with its id and tool is stored
-    at all (a call to a tool the agent does not have: the result is the agent's error, nothing ran)."""
+    by the texts the agent writes for those, else finished; ``"failed"`` when no span with its id is stored at all
+    (a call to a tool the agent does not have: the result is the agent's error, nothing ran)."""
     text = " ".join(block.get("text", "") for block in _blocks(result, "text")).lstrip()
     for prefix, outcome in _NOT_RUN_RESULTS:
         if text.startswith(prefix):

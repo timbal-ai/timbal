@@ -2681,6 +2681,124 @@ class TestWhatTheNoticeSaysOfACall:
         await restored.close()
         assert notice.count("deploy(") == 1, notice
 
+    async def test_a_dispatched_call_that_ran_is_not_read_as_failed(self, db):
+        """Dispatch mode, ids that repeat: ``call_tool(lookup)`` finishes under ``call_0``, then ``call_tool(work)``
+        under ``call_0`` is cut before its span is stored. The two take no span (a dispatch among them), lookup's
+        result in memory says it finished, and with no span under the record's own name (``call_tool``: it ran
+        under ``lookup``) it read as failed: a retry for a call that ran."""
+        provider, store = db
+        hold, lookups = Gate(), []
+
+        def lookup() -> str:
+            lookups.append(1)
+            return "2 unread"
+
+        def agent():
+            steps = [
+                ("call_tool", "call_0", {"name": "lookup", "arguments": {}}),
+                ("call_tool", "call_0", {"name": "work", "arguments": {}}),
+            ]
+            tools = [
+                Tool(name="lookup", handler=lookup, defer_loading=True),
+                Tool(name="work", handler=hold.work, defer_loading=True),
+            ]
+            return Agent(
+                name="agent",
+                model=TestModel(handler=_steps_model(steps)),
+                tools=tools,
+                tool_search="dispatch",
+                tracing_provider=provider,
+            )
+
+        notice = await _notice_after_a_crash(provider, store, agent, "go", hold)
+        assert lookups == [1]
+        assert "→ failed" not in notice
+
+    async def test_a_sub_agent_blocked_after_it_acted_may_have_run(self, db):
+        """``helper`` charges, then its own ``model_output`` rail blocks its answer: its span is ``blocked``, though
+        its charge ran. Read as blocked, the call said nothing of what it had done."""
+        provider, store = db
+        hold, charged = Gate(), []
+
+        def charge() -> str:
+            charged.append(1)
+            return "charged"
+
+        def sub_model(messages):
+            if sum(1 for message in messages if message.role == "tool") == 0:
+                call = ToolUseContent(id="sub-1", name="charge", input={})
+                return Message(role="assistant", content=[call], stop_reason="tool_use")
+            return "I paid it with card 4111"
+
+        rail = guardrail(
+            lambda text: Verdict.block("card") if "4111" in text else True, stages=["model_output"], name="nocard"
+        )
+
+        def agent():
+            helper = Agent(
+                name="helper",
+                description="pays",
+                model=TestModel(handler=sub_model),
+                tools=[Tool(name="charge", handler=charge)],
+                guardrails=[rail],
+            )
+            model = TestModel(handler=_steps_model([("helper", "call-h", {"prompt": "pay"}), ("work", "call-w", {})]))
+            return Agent(
+                name="agent",
+                model=model,
+                tools=[helper, Tool(name="work", handler=hold.work)],
+                tracing_provider=provider,
+            )
+
+        notice = await _notice_after_a_crash(provider, store, agent, "go", hold)
+        assert charged == [1]
+        completed, unconfirmed = notice.split("Started but not confirmed")
+        assert "→ blocked" not in notice and "helper({'prompt': 'pay'})" in unconfirmed
+
+    async def test_a_workflow_denied_after_a_step_ran_may_have_run(self, db):
+        """A workflow used as a tool: its first step charges, its second, gated, is denied on the resume, and the
+        workflow takes the denied step's status. Read as denied, the call said nothing of the charge."""
+        from timbal import Workflow
+
+        provider, store = db
+        hold, charged = Gate(), []
+
+        def charge_step() -> str:
+            charged.append(1)
+            return "charged"
+
+        def notify_step() -> str:
+            return "notified"
+
+        def agent():
+            pipeline = (
+                Workflow(name="pipeline", description="charge then notify")
+                .step(Tool(name="charge_step", handler=charge_step))
+                .step(Tool(name="notify_step", handler=notify_step, requires_approval=True), depends_on=["charge_step"])
+            )
+            model = TestModel(handler=_steps_model([("pipeline", "call-p", {}), ("work", "call-w", {})]))
+            return Agent(
+                name="agent",
+                model=model,
+                tools=[pipeline, Tool(name="work", handler=hold.work)],
+                tracing_provider=provider,
+            )
+
+        session = ChatSession(agent(), session_store=store)
+        session.send("go")
+        await records(session, "turn_finished", 1)
+        approval = next(event for event in session.log.peek()[0] if isinstance(event, ApprovalEvent))
+        session.resume({approval.approval_id: {"approved": False, "reason": "no"}})
+        await asyncio.wait_for(hold.entered.wait(), 30)
+        await crash(session)
+        provider.crashed = False
+        restored = await ChatSession.from_store(agent(), store, session.id)
+        notice = restored._wakes[0].text
+        hold.release.set()
+        await restored.close()
+        assert charged
+        assert "→ denied" not in notice and "pipeline({})" in notice.split("Started but not confirmed")[1]
+
 
 def test_a_span_whose_input_holds_a_default_takes_no_other_calls_status():
     """``charge`` has ``default_params={"currency": "EUR"}``: its span's input holds the default. Two calls under
