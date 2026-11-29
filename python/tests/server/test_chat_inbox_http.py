@@ -338,6 +338,42 @@ class TestAKeyedRequestToTheServingWorker:
         assert [a["inbox_id"] for a in applied(records)] == [first.json()["inbox_id"]]
         assert len(wake_turns(records)) == 1 and state["turns"] == 1
 
+    def test_a_keyed_retry_to_a_session_being_deleted_is_a_404(self, client, monkeypatch):
+        """A DELETE keeps the session in the map, closed and not kept, until its close is done: every route answers it
+        ``404`` from the moment the close starts (``_session``). A keyed retry took it for one served here, answered
+        its key from the store before the close's save dropped it, and gave a ``202`` for a session being deleted
+        (Bugbot on #341)."""
+        store = client.app.state.chat_store
+        session_id = client.post("/chat/sessions", json={}).json()["session_id"]
+        key = {"Idempotency-Key": "fire-9"}
+        first = post(client, session_id, "wake", {"text": "check in"}, **key)
+        assert first.status_code == 202 and first.json()["queued"] == "inbox", first.text
+        settled(client, session_id, lambda _st, rs: wake_turns(rs))  # applied: the key names an item acked
+        session = client.app.state.chat_sessions[session_id]
+        real_save, closing_saved, release = store.save, None, None
+
+        async def held_save(snapshot, *args, **kwargs):
+            if snapshot.closed:  # the close's own save: it drops what the inbox holds, keys included
+                closing_saved.set()
+                await release.wait()
+            return await real_save(snapshot, *args, **kwargs)
+
+        async def events():
+            nonlocal closing_saved, release
+            closing_saved, release = asyncio.Event(), asyncio.Event()
+
+        client.portal.call(events)
+        monkeypatch.setattr(store, "save", held_save)
+        closing = client.portal.start_task_soon(session.close)
+        client.portal.call(lambda: asyncio.wait_for(closing_saved.wait(), 10))
+        assert session.closed and not session.handed_off and client.app.state.chat_sessions.get(session_id) is session
+        try:
+            again = post(client, session_id, "wake", {"text": "check in"}, **key)
+            assert again.status_code == 404, again.text
+        finally:
+            client.portal.call(release.set)
+            closing.result(timeout=10)
+
     def test_a_keyed_wake_to_the_serving_worker_is_queued_and_applied(self, client):
         session_id = client.post("/chat/sessions", json={"busy_mode": "followup"}).json()["session_id"]
         response = post(client, session_id, "wake", {"text": "check in"}, **{"Idempotency-Key": "k"})

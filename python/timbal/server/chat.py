@@ -1228,6 +1228,10 @@ async def wake_session(request: Request, session_id: str) -> JSONResponse:
         text, policy, trigger = _wake_fields(body)
         item = _checked_wake_item(body, text, policy, trigger)
         here = _sessions(request).get(session_id)
+        if here is not None and here.closed and not here.handed_off:
+            # Being closed and not kept (a DELETE): gone from the moment its close started, as _session answers it,
+            # though the item its key names may still be stored until the close's save drops it.
+            raise HTTPException(status_code=404, detail=f"No chat session {session_id!r}.")
         elsewhere = here is None or here.handed_off
         if elsewhere:
             await _of_this_agent(request, session_id)  # (a session served here is this agent's)
