@@ -262,9 +262,12 @@ A connection whose event loop has closed went with it, and `close()` from any lo
 
 ### One event loop per server
 
-An `MCPServer` belongs to the event loop that first uses it, until `close()` finishes on that loop or the loop closes. Calling one of its tools, or `resolve()`, from another event loop in the meantime raises `RuntimeError`. A session and its locks can only be driven from their own loop.
+A standalone `MCPServer`, one that holds its own connection, belongs to the event loop that first uses it, until `close()` finishes on that loop or the loop closes. Calling one of its tools, or `resolve()`, from another event loop in the meantime raises `RuntimeError`. A session and its locks can only be driven from their own loop.
+
 - **Several loops at once** (threads that each run their own loop): give each loop its own `MCPServer`.
 - **One loop after another** works as usual: a script that calls `asyncio.run()` several times, or a test suite with a loop per test. Each loop has closed by the time the next one uses the server, which then opens a fresh connection. To hand a server to another loop while the first is still open, `close()` it on the first loop.
+
+A `service="api"` server is the exception. It opens a connection per run, on that run's loop, so one instance can be shared by runs on several loops.
 
 <Warning>
 In a process that forks workers (a pre-forking server), open MCP connections after the fork. A child that keeps running the parent's event loop also runs the parent's tasks on it, and they can close the parent's connection: an HTTP session's `DELETE`, or a stdio server stopped. The child's `MCPServer` forgets the parent's connection and opens one of its own on first use.
