@@ -52,7 +52,8 @@ def _slow_storage(delay: float) -> None:
     it after the calls made on that queue before it on the same event loop, however long each waits. What the
     call takes before that (a save's snapshot, timestamps and lease) it takes when it is made, as the store does.
     The harness never picks a queue: a store that picks the wrong one fails here as it does without the harness.
-    Not held to that: calls on other files, trace saves, calls made on another event loop (ordered by their waits
+    Slowed: saves, loads and the inbox's posts, pulls and acks (a waiting pull's first read only: its wait for an
+    item, and the read after it, are the store's own). Not held to that: calls on other files, trace saves, calls made on another event loop (ordered by their waits
     alone, as before: holding one loop's call for another's would let a loop that stalls hold up the calls of
     every other, which the store never does), and the store calls this does not slow (leases, deletes,
     listings), which join at once, as before, also ahead of a slowed one made earlier. Nor the file a call opens:
@@ -139,8 +140,8 @@ def _slow_storage(delay: float) -> None:
 
         setattr(SqliteChatSessionStore, name, wrapped)
 
-    slowed_in_line("save")
-    slowed_in_line("load")
+    for name in ("save", "load", "post_inbox", "pull_inbox", "ack_inbox"):  # (wraps: save keeps `inbox_acked`)
+        slowed_in_line(name)
     join = chat_store._StoreThread.call
 
     @functools.wraps(join)

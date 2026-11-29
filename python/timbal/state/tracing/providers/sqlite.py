@@ -291,6 +291,37 @@ def _ensure_schema(conn: sqlite3.Connection) -> None:
     conn.execute(
         "CREATE INDEX IF NOT EXISTS idx_chat_sessions_work ON chat_sessions (session_id) WHERE has_work IS NOT 0"
     )
+    # A chat session's inbox (SqliteChatSessionStore.post_inbox): work another process took for a session this
+    # file's lease owner serves. An item waits until acked (acked_at NULL); one posted with an idempotency key
+    # then stays as its key alone, body emptied, for a day. Read in rowid order, oldest first.
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS chat_inbox (
+            id              TEXT    PRIMARY KEY,
+            session_id      TEXT    NOT NULL,
+            kind            TEXT    NOT NULL,
+            body            TEXT    NOT NULL,
+            idempotency_key TEXT,
+            posted_at       REAL    NOT NULL,
+            acked_at        REAL
+        )
+    """)
+    # The waiting items, by session: what pulls, counts and the startup listing read (the keys kept after an ack
+    # are not in it).
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_chat_inbox_waiting ON chat_inbox (session_id) WHERE acked_at IS NULL")
+    # A session's rows, acked or not: its old keys go on each ack (in the write's transaction), and all of them with
+    # its close or delete. Without it those scanned every session's rows. The session alone: with acked_at in it the
+    # planner took it for the sessions with items waiting (the inbox watch's poll, every quarter of a second) and
+    # walked every row, a day of acked keys included, instead of the partial index of waiting ones.
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_chat_inbox_by_session ON chat_inbox (session_id)")
+    # A session's acked keys by their age: the cleanup on each ack seeks the expired ones instead of visiting every
+    # key the session keeps (a day of them, on a busy one). Partial, so the queries for waiting items cannot take it.
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_chat_inbox_acked ON chat_inbox (session_id, acked_at) WHERE acked_at IS NOT NULL"
+    )
+    conn.execute(
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_chat_inbox_key ON chat_inbox (session_id, idempotency_key) "
+        "WHERE idempotency_key IS NOT NULL"
+    )
     conn.commit()
 
 

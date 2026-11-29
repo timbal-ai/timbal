@@ -10,9 +10,10 @@ import json
 import math
 import os
 import re
+import threading
 import time
 import weakref
-from collections import OrderedDict
+from collections import OrderedDict, deque
 from collections.abc import AsyncIterator, Callable, Collection, Iterator, Mapping
 from contextlib import aclosing
 from dataclasses import dataclass, field
@@ -35,6 +36,7 @@ from ..state.background import (
     store_for_run,
 )
 from ..state.chat_store import (
+    MAX_INBOX_ITEMS,
     ChatSessionStore,
     SessionLeased,
     SessionNotStored,
@@ -97,11 +99,193 @@ _RECOVERY_ADVICE = (
     "check whether it already happened, or ask the user."
 )
 _AGENT_MESSAGES_KEPT = 512
+# A pull of the store's inbox (work other processes queued for the session) waits this long for an item (a long
+# poll), and this long before trying again after a pull, a save or an ack that failed.
+_INBOX_WAIT_S = 20.0
+_INBOX_RETRY_S = 1.0
+# What applying an inbox item came to (ChatSession._apply_inbox).
+_INBOX_APPLIED, _INBOX_CLOSED = object(), object()
 # How often a message handed to a session on another loop checks that loop is still there (a loop closed after it
 # took the receive and before it ran it settles nothing by itself).
 _HANDOVER_CHECK_S = 0.25
 # Ids a message from another agent also stands for (copies coalesced by their text): at most this many are kept.
 _AGENT_MESSAGE_ALIASES_KEPT = 16
+
+
+# The durable sessions this process serves, by their store and id (_served_key): servers in one process share its
+# lease owner (process_owner()), so the store's lease, which a restore takes as "the same owner", cannot keep a
+# second copy from being restored here while another server serves the session (its startup, its sweep, a request
+# to it). Every restore (from_store) claims the key here first, and so does a session's first save, under a lock
+# (servers may run on loops in several threads): one claim at a time. A restore holds _Restoring until it is done;
+# a session created here waits for that before it writes its row (the restore finds none and lets go; or it finds
+# another's row, and the creator, whose id is then in use, is lost without writing). A copy counts until it is done
+# closing, lost or not: one still closing may still run its turn and hold the session's task store, as _session()
+# and _watch_inbox wait for within one server; and while the loop that runs it has not closed.
+# The lock is re-entrant: the garbage collector can finalize an abandoned close() (its loop closed under it) on any
+# thread that allocates, one holding the lock included, and that close's finally takes it (_forget_served).
+_SERVED: dict[tuple[Any, str], Any] = {}
+_SERVED_LOCK = threading.RLock()
+# How often a session waiting to claim its id looks at a restore's claim again (one whose loop closed under it).
+_CLAIM_RECHECK_S = 1.0
+
+
+class _Restoring:
+    """A restore's claim, on the loop it runs on. ``done`` is resolved when the restore has registered its copy or
+    let go (a creator waiting for the key may be on another loop and thread). A claim whose loop has closed before
+    either (its task destroyed pending, its ``finally`` never run) holds nothing."""
+
+    __slots__ = ("done", "loop")
+
+    def __init__(self, loop: asyncio.AbstractEventLoop) -> None:
+        self.done: concurrent.futures.Future = concurrent.futures.Future()
+        self.loop = weakref.ref(loop)  # (not kept alive by a claim left behind)
+
+    def settle(self) -> None:
+        with contextlib.suppress(concurrent.futures.InvalidStateError):
+            self.done.set_result(None)
+
+
+class _Served:
+    """A copy serving the key, and the loop it was registered on (where its first save or its restore ran)."""
+
+    __slots__ = ("loop", "ref")
+
+    def __init__(self, session: "ChatSession", loop: asyncio.AbstractEventLoop) -> None:
+        self.ref = weakref.ref(session)
+        self.loop = weakref.ref(loop)  # (not kept alive by the entry of a session never closed)
+
+
+def _closed(loop: asyncio.AbstractEventLoop | None) -> bool:
+    return loop is None or loop.is_closed()
+
+
+def _new_served_lock() -> None:
+    global _SERVED_LOCK
+    _SERVED.clear()  # (a forked child serves none of its parent's sessions)
+    _SERVED_LOCK = threading.RLock()
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_new_served_lock)
+
+
+async def store_identity(store: ChatSessionStore) -> Any:
+    """What the registry keys a store by: what its ``_served_identity()`` says, else the object itself. For a
+    SQLite store the file SQLite opened (every spelling of one path, a ``file:`` URI too, and both a NORMAL and a
+    FULL store on it, are one; the file is made if absent), opened and stat-ed on the file's own thread, once per
+    lookup (the lookup of that thread, which every store call makes, still resolves the path on the loop). A store
+    whose objects share their data (one per server over one backend) says so with a ``_served_identity()`` of its
+    own: two objects are two stores otherwise."""
+    identity = getattr(store, "_served_identity", None)
+    if identity is None:
+        return ("store", id(store))
+    return await identity()
+
+
+async def _served_key(store: ChatSessionStore, session_id: str) -> tuple[Any, str]:
+    return await store_identity(store), session_id
+
+
+def _serving(entry: Any) -> bool:
+    if isinstance(entry, _Restoring):
+        return not _closed(entry.loop())
+    session = entry.ref() if isinstance(entry, _Served) else None
+    if session is None or session._close_done.is_set():
+        return False
+    # Judged by the loop that runs it: its lease task's, its worker's, its saver's (one made on a loop that has
+    # closed since may run on another), else the one it was registered on. One whose loops have all closed (a
+    # script's earlier asyncio.run, never closed) can run nothing any more.
+    loops = [
+        task.get_loop()
+        for task in (session._lease_task, session._worker, session._saver)
+        if task is not None and not task.done()
+    ]
+    return any(not _closed(loop) for loop in loops or [entry.loop()])
+
+
+def _claim_restore(key: tuple[Any, str]) -> _Restoring:
+    """Hold ``key`` for a restore, or raise :class:`SessionLeased` while another copy here serves it (or is being
+    restored): what the lease says of another process."""
+    with _SERVED_LOCK:
+        if _serving(_SERVED.get(key)):
+            raise SessionLeased(f"session {key[1]} is served by another server of this process")
+        claim = _SERVED[key] = _Restoring(asyncio.get_running_loop())
+        return claim
+
+
+async def _claim_new(key: tuple[Any, str], session: "ChatSession") -> bool:
+    """Hold ``key`` for ``session``, made here, before its first row is written: after a restore that holds it is
+    done (which waits for nothing of this session), or False while another copy here serves it (the id is in use:
+    the session writes nothing)."""
+    loop = asyncio.get_running_loop()
+    hooked: concurrent.futures.Future | None = None
+    woken = asyncio.Event()
+
+    def wake(_done: concurrent.futures.Future) -> None:
+        with contextlib.suppress(RuntimeError):  # (this loop closed meanwhile: nobody to wake)
+            loop.call_soon_threadsafe(woken.set)
+
+    while True:
+        # A wake means "look again", whichever claim it came from: cleared before every look, so one that comes late
+        # (a claim let go of after another took the key) is never left set, which made each wait return at once.
+        woken.clear()
+        with _SERVED_LOCK:
+            entry = _SERVED.get(key)
+            if isinstance(entry, _Restoring) and _serving(entry):
+                restoring = entry.done
+            elif _serving(entry) and entry.ref() is not session:
+                return False
+            else:
+                _SERVED[key] = _Served(session, loop)
+                session._served_key = key
+                return True
+        # Woken on this loop when the restore is done (it may be on another loop and thread), and looked at again
+        # now and then: a restore whose loop closes under it resolves nothing. One wake per claim waited for.
+        if restoring is not hooked:
+            hooked = restoring
+            restoring.add_done_callback(wake)
+        with contextlib.suppress(TimeoutError):
+            await asyncio.wait_for(woken.wait(), _CLAIM_RECHECK_S)
+
+
+def _note_served(key: tuple[Any, str], session: "ChatSession", claim: _Restoring) -> None:
+    """The restore that holds ``key`` with ``claim`` serves it from now on, as ``session``."""
+    with _SERVED_LOCK:
+        if _SERVED.get(key) is claim:  # (claims are exclusive: always)
+            _SERVED[key] = _Served(session, asyncio.get_running_loop())
+            session._served_key = key
+    claim.settle()
+
+
+async def served_here(store: ChatSessionStore, session_id: str) -> bool:
+    """Whether a copy of the session is served in this process (by any server of it), or being restored here."""
+    return bool(await served_here_among(store, [session_id]))
+
+
+async def served_here_among(store: ChatSessionStore, session_ids: Collection[str]) -> set[str]:
+    """Those of ``session_ids`` a copy in this process serves, or is restoring: the store found once for all."""
+    identity = await store_identity(store)
+    with _SERVED_LOCK:
+        return {session_id for session_id in session_ids if _serving(_SERVED.get((identity, session_id)))}
+
+
+def _release_claim(key: tuple[Any, str], claim: _Restoring) -> None:
+    """A restore that held ``key`` with ``claim`` failed: let go of it."""
+    with _SERVED_LOCK:
+        if _SERVED.get(key) is claim:
+            del _SERVED[key]
+    claim.settle()
+
+
+def _forget_served(key: tuple[Any, str], session: "ChatSession") -> None:
+    """``session`` no longer serves ``key`` (it is done closing). Only its own entry: a restore elsewhere may have
+    claimed the key the moment the close was done."""
+    with _SERVED_LOCK:
+        entry = _SERVED.get(key)
+        if isinstance(entry, _Served) and entry.ref() is session:
+            del _SERVED[key]
+
+
 # A restored log continues this far past the saved cursor: further than any client of the old process read.
 _LOG_RESTART_GAP = 1_000_000_000
 _PERSISTED_KINDS = frozenset(
@@ -183,6 +367,64 @@ def _check_tool_policy(policy: Any) -> Any:
     if not all(isinstance(name, str) for name in names):
         raise ValueError("tool_policy names must be strings.")
     return names
+
+
+def check_wake(
+    text: Any, *, key: Any = None, tool_policy: Any = "read_only", trigger: Any = None, stored: bool = True
+) -> tuple[str, str | None, Any, dict[str, Any] | None]:
+    """:meth:`ChatSession.wake`'s checks, without a session: the text, key and policy as the wake keeps them, and,
+    with ``stored`` (a durable session), the trigger as JSON gives it back. Raises what ``wake()`` raises
+    (``ValueError``, ``TypeError``). A server checks a wake with it before queuing it for the worker that serves
+    the session, so that what that worker refuses is refused to the sender instead."""
+    text = text.strip() if isinstance(text, str) else ""
+    if not text:
+        raise ValueError("A wake needs non-empty text.")
+    if key is not None and not isinstance(key, str):
+        raise TypeError("key must be a string or None")
+    policy = _check_tool_policy(tool_policy)
+    key = (key or "").strip() or None
+    if trigger is not None and not isinstance(trigger, dict):
+        raise TypeError("trigger must be a dict")
+    if trigger:
+        reserved = [name for name in _RESERVED_TRIGGER_KEYS if name in trigger]
+        if reserved:
+            raise ValueError(f"A wake's trigger cannot set what the runtime says of the turn: {', '.join(reserved)}.")
+        kind = trigger.get("kind", WAKE_KIND)
+        if not isinstance(kind, str) or not _TRIGGER_KIND.fullmatch(kind) or kind in ATTENDED_TRIGGER_KINDS:
+            # An approval reviewer reads it (Runnable._review_gate), and shows it to a model reviewer: a short
+            # identifier of what started the turn, never a person's turn.
+            raise ValueError(
+                "A wake's trigger kind is a short lowercase identifier of what started the turn, not a user's turn "
+                f"({_TRIGGER_KIND.pattern}): {repr(kind)[:80]}."
+            )
+    owned = None
+    if trigger and stored:
+        # Stored with the wake: one a snapshot cannot hold would fail every save from now on. Refused here,
+        # to its caller, with nothing queued (as for resume()). Kept as JSON gave it back: the caller's dict
+        # (and what is nested in it) may change after this returns, and the queued wake must not.
+        try:
+            owned = _unchanged_by_json(trigger)
+            json.dumps(owned, ensure_ascii=False).encode("utf-8")  # a lone surrogate is no UTF-8
+        except (TypeError, UnicodeEncodeError) as error:
+            raise TypeError(
+                f"The wake's trigger cannot be stored ({error}): a durable session takes what JSON can carry."
+            ) from None
+    return text, key, policy, owned
+
+
+def _acks_in_its_saves(store: ChatSessionStore | None) -> bool:
+    """Whether a session acks its inbox items in the saves that store them (``save(..., inbox_acked=)``): the store
+    says it does, and its ``save`` takes the argument. A subclass written before it, whose ``save`` does not,
+    is acked apart instead (:meth:`ChatSessionStore.ack_inbox`), and never handed an argument it would refuse."""
+    if store is None or not store.supports_inbox or not store.acks_with_save:
+        return False
+    try:
+        parameters = inspect.signature(store.save).parameters
+    except (TypeError, ValueError):
+        return False
+    # By name only: a save that takes ``**kwargs`` may not hand them on, and an ack it drops would leave the items
+    # in the inbox, to be pulled again.
+    return "inbox_acked" in parameters
 
 
 def _with_note(prompt: Message, note: str) -> Message:
@@ -1169,11 +1411,31 @@ class ChatSession:
         self._save_cut = False
         # Durable sessions (session_store=): a snapshot written ahead of every change.
         self._session_store = session_store
+        self._served_key: tuple[Any, str] | None = None  # in _SERVED from its first save's claim, or its restore
+        self._sent_once = False  # a write of its row has been sent (it may exist)
         self._version: int | None = None
         self._dirty = False
         self._saver: asyncio.Task | None = None
         self._leased = False
         self._lease_task: asyncio.Task | None = None
+        # Wakes other processes queued for the session in its store (_drain_inbox, run by the lease task while
+        # this process holds the lease). What was applied, so that an item pulled again is not applied twice:
+        # with a store that acks in the save itself, the ids whose ack has not landed yet (the next save carries
+        # them); with one that acks apart, the last ids applied, stored in the snapshot (inbox_seen), at least
+        # as many as the store lets wait.
+        self._inbox_task: asyncio.Task | None = None
+        self._acks_with_save = _acks_in_its_saves(session_store)
+        self._inbox_unacked: dict[str, None] = {}
+        window = max(MAX_INBOX_ITEMS, getattr(session_store, "max_inbox_items", 0) or 0)
+        self._inbox_seen: deque[str] = deque(maxlen=window)
+        # With a store that acks in its saves: the last ids applied here, also once acked (in memory only), so that
+        # one a pull hands out again is not applied again (see _inbox_applied).
+        self._inbox_recent: deque[str] = deque(maxlen=window)
+        # Items the session refused (a body it cannot take, a kind it does not apply): acked with their keys
+        # forgotten (ack_inbox(forget=True)), so that a retry is checked again; until then, not refused twice.
+        self._inbox_refused: dict[str, None] = {}
+        # The drain and apply_queued() apply one item at a time, in the order the store holds them.
+        self._inbox_lock = asyncio.Lock()
         # When the request that last confirmed the lease was sent (monotonic): the store counted the lease
         # from no earlier than that, so it holds at least until this plus `lease_ttl_s`.
         self._lease_from: float | None = None
@@ -1316,41 +1578,9 @@ class ChatSession:
         """
         if self.closed:
             raise RuntimeError("The chat session is closed.")
-        text = text.strip() if isinstance(text, str) else ""
-        if not text:
-            raise ValueError("A wake needs non-empty text.")
-        if key is not None and not isinstance(key, str):
-            raise TypeError("key must be a string or None")
-        policy = _check_tool_policy(tool_policy)
-        key = (key or "").strip() or None
-        if trigger is not None and not isinstance(trigger, dict):
-            raise TypeError("trigger must be a dict")
-        if trigger:
-            reserved = [name for name in _RESERVED_TRIGGER_KEYS if name in trigger]
-            if reserved:
-                raise ValueError(
-                    f"A wake's trigger cannot set what the runtime says of the turn: {', '.join(reserved)}."
-                )
-            kind = trigger.get("kind", WAKE_KIND)
-            if not isinstance(kind, str) or not _TRIGGER_KIND.fullmatch(kind) or kind in ATTENDED_TRIGGER_KINDS:
-                # An approval reviewer reads it (Runnable._review_gate), and shows it to a model reviewer: a short
-                # identifier of what started the turn, never a person's turn.
-                raise ValueError(
-                    "A wake's trigger kind is a short lowercase identifier of what started the turn, not a user's turn "
-                    f"({_TRIGGER_KIND.pattern}): {repr(kind)[:80]}."
-                )
-        owned = None
-        if trigger and self._session_store is not None:
-            # Stored with the wake: one a snapshot cannot hold would fail every save from now on. Refused here,
-            # to its caller, with nothing queued (as for resume()). Kept as JSON gave it back: the caller's dict
-            # (and what is nested in it) may change after this returns, and the queued wake must not.
-            try:
-                owned = _unchanged_by_json(trigger)
-                json.dumps(owned, ensure_ascii=False).encode("utf-8")  # a lone surrogate is no UTF-8
-            except (TypeError, UnicodeEncodeError) as error:
-                raise TypeError(
-                    f"The wake's trigger cannot be stored ({error}): a durable session takes what JSON can carry."
-                ) from None
+        text, key, policy, owned = check_wake(
+            text, key=key, tool_policy=tool_policy, trigger=trigger, stored=self._session_store is not None
+        )
         replaced = [wake for wake in self._wakes if wake.key == key] if key is not None else []
         for old in replaced:
             self._wakes.remove(old)
@@ -1755,6 +1985,10 @@ class ChatSession:
                 withdrawn = self._drop_replaced(self._wakes, work_id)
         if withdrawn:
             self._persist()
+            if self.closed:
+                # Handed back after the close (a turn that never started) and taken back by its route: nothing
+                # may be left in the task store, which the close kept registered for a restore here to adopt.
+                forget_idle_background_store(self._store)
         return withdrawn
 
     def _drop_replaced(self, holders: list[_Wake], wake_id: str) -> bool:
@@ -2049,6 +2283,8 @@ class ChatSession:
                     self._store_did_not_answer(store_timeout)
         finally:
             self._close_done.set()
+            if self._served_key is not None:
+                _forget_served(self._served_key, self)
 
     def _store_did_not_answer(self, waited: float) -> None:
         """The close stopped waiting for the store: nothing more is written from here."""
@@ -2058,8 +2294,9 @@ class ChatSession:
         if saver is not None and not saver.done():
             # This object is done: a write that came back later would only be followed by more of them.
             saver.cancel()
-        if not self._keep:
-            # The row may still say the session is open (a restore would bring it back): its caller is told.
+        if not self._keep and (self._version is not None or self._sent_once):
+            # The row may still say the session is open (a restore would bring it back): its caller is told. Not
+            # for a session that never sent a write (one waiting to claim its id): there is no row to speak of.
             self.close_error = TimeoutError(f"the session store did not answer within {waited:g} s")
 
     async def wait_closed(self) -> None:
@@ -2088,6 +2325,11 @@ class ChatSession:
         Raises LookupError (no such session), ValueError (another agent's) or
         :class:`~timbal.state.chat_store.SessionLeased` (another live process serves it).
         """
+        # Another server of this process first: it shares the lease owner, so the lease would let this one in.
+        # Before the lease is touched: a restore refused here must not let go of the lease that server holds.
+        # The store's file is found off the loop (store_identity), as every key into the registry is.
+        served = await _served_key(session_store, session_id)
+        claim = _claim_restore(served)
         # The lease first, then the row: read before it, a previous owner could still write (and let go)
         # in between, and this process would serve an older state than the store holds.
         session: ChatSession | None = None
@@ -2145,6 +2387,7 @@ class ChatSession:
             ]
             session._agent_messages_restoring = []
             session._version, session._leased, session._lease_from = snapshot.version, True, leased_at
+            session._load_inbox_seen(snapshot.inbox_seen)
             session.root_run_id = snapshot.root_run_id
             session.turns, session.last_status, session._parked = snapshot.turns, snapshot.last_status, snapshot.parked
             session._last_prompt = _load_prompt(snapshot.last_prompt)
@@ -2191,20 +2434,26 @@ class ChatSession:
         except BaseException:
             # Nothing was written: the stored state stays as it was, for the next attempt (or another process).
             # Cancelled included (a server shutting down): the lease is let go, also one still being taken.
-            if session is not None:
-                # What was taken out of the task store and not queued again yet: back where it was.
-                session._store.requeue([], list(session._kept_events.values()))
-                session._kept_events = {}
-                session._lost = True  # stores nothing while it lets go of the task store
-                with contextlib.suppress(BaseException):
-                    await session.close(keep=True)
-            with contextlib.suppress(Exception):
-                # For as long as the lease lasts, no longer: once it has run out there is nothing to let go
-                # of, and a store that does not answer would hold the caller (a cancelled restore, a server
-                # shutting down) for good.
-                left = leased_at + session_store.lease_ttl_s - time.monotonic()
-                await _answered_within(session_store.release_lease(session_id, process_owner()), left)
+            try:
+                if session is not None:
+                    # What was taken out of the task store and not queued again yet: back where it was.
+                    session._store.requeue([], list(session._kept_events.values()))
+                    session._kept_events = {}
+                    session._lost = True  # stores nothing while it lets go of the task store
+                    with contextlib.suppress(BaseException):
+                        await session.close(keep=True)
+                with contextlib.suppress(Exception):
+                    # For as long as the lease lasts, no longer: once it has run out there is nothing to let go
+                    # of, and a store that does not answer would hold the caller (a cancelled restore, a server
+                    # shutting down) for good.
+                    left = leased_at + session_store.lease_ttl_s - time.monotonic()
+                    await _answered_within(session_store.release_lease(session_id, process_owner()), left)
+            finally:
+                # Whatever cut that short (cancelled again while it let go of the lease): kept, the claim made
+                # every later restore of the session in this process a SessionLeased.
+                _release_claim(served, claim)
             raise
+        _note_served(served, session, claim)
         if session.parked:
             # Restored on a question: the session is not lent to a call while it waits (see SessionScheduler).
             session._scheduler.note_parked(session._last_context.id)
@@ -3163,6 +3412,7 @@ class ChatSession:
             answer_format=ANSWER_FORMAT,
             log_cursor=self.log.cursor_end,
             closed=self.closed and not self._keep,
+            inbox_seen=list(self._inbox_seen),
         )
 
     def persist(self) -> None:
@@ -3191,14 +3441,42 @@ class ChatSession:
         store = self._session_store
         assert store is not None
         while self._dirty and not self._lost:
-            self._dirty = False
+            if self._version is None:
+                # Claimed before its row exists: joined after, it left a moment in which another server here could
+                # restore the row as "the same owner" (a second copy); and a restore that claimed the id first is
+                # waited for (it would read the row written meanwhile, a second copy too). Before every attempt
+                # until the row is there, not once: after a first save that failed, the claim may have gone (its
+                # loop closed, and a restore that found no row let go of the key).
+                try:
+                    claimed = await _claim_new(await _served_key(store, self.id), self)
+                except Exception as e:  # the store's file could not be found: as a save that failed (kept dirty)
+                    self._save_error = e
+                    logger.error("chat_session_save_failed", session_id=self.id, error=str(e))
+                    return
+                if not claimed:
+                    self._lose(f"session {self.id} is served by another server of this process")
+                    return
+                if self._lost:  # (while it waited)
+                    return
             covers = self._changes
             created = self._version is None
+            # The inbox items whose effect this snapshot holds, read in the same step: acked by the same write.
+            acks = list(self._inbox_unacked) if self._inbox_unacked else None
             snapshot = self._snapshot()
+            # Clean only once there is a snapshot to write (nothing awaits in between): one that failed as it was
+            # built left the session marked stored, and the inbox's drain then acked, with a store that acks apart,
+            # a wake that was in memory only.
+            self._dirty = False
             self._saving = covers
+            self._sent_once = True
             sent = time.monotonic()
             try:
-                self._version = await store.save(snapshot, expect_version=self._version, owner=process_owner())
+                if acks:
+                    self._version = await store.save(
+                        snapshot, expect_version=self._version, owner=process_owner(), inbox_acked=acks
+                    )
+                else:
+                    self._version = await store.save(snapshot, expect_version=self._version, owner=process_owner())
             except SnapshotConflict as e:
                 self._saving = None
                 self._lose(str(e))
@@ -3214,6 +3492,8 @@ class ChatSession:
                 # lands is not known, and this session is not there to see it.
                 self._saving = None
                 raise
+            for item_id in acks or ():
+                self._inbox_unacked.pop(item_id, None)  # acked, with the effect it had
             if created:
                 # Inserted with this process's lease, in the same write (ChatSessionStore.save): the row never
                 # exists without an owner, and there is no second write that could fail and leave it so.
@@ -3240,6 +3520,237 @@ class ChatSession:
                     wake.replaced = []  # stored: withdrawing a later replacement puts this one back
 
     async def _renew_lease(self) -> None:
+        """While this process holds the lease: keep it (:meth:`_keep_lease`), and take what other processes queue
+        for the session in its store (:meth:`_drain_inbox`, a task of this one: it stops with the lease)."""
+        drain = self._start_inbox()
+        try:
+            await self._keep_lease()
+        finally:
+            if drain is not None and not drain.done():
+                drain.cancel()
+                await asyncio.wait({drain})  # (its own cancellation raises nothing here)
+
+    def _start_inbox(self) -> asyncio.Task | None:
+        store = self._session_store
+        if store is None or not store.supports_inbox or self.closed or self._lost:
+            return None
+        if self._inbox_task is not None and not self._inbox_task.done():
+            return None  # another lease task's
+        self._inbox_task = asyncio.get_running_loop().create_task(self._drain_inbox())
+        return self._inbox_task
+
+    def _load_inbox_seen(self, ids: list[str]) -> None:
+        """What a stored snapshot says the session applied from its inbox. With a store that acks in its saves,
+        acked by the next save (which no longer names them): a session stored by one that acks apart may have
+        crashed before acking them."""
+        for item_id in ids if isinstance(ids, list) else ():
+            if not isinstance(item_id, str):
+                continue
+            if self._acks_with_save:
+                self._inbox_unacked[item_id] = None
+            else:
+                self._inbox_seen.append(item_id)
+
+    def _inbox_applied(self, item_id: str) -> bool:
+        if item_id in self._inbox_unacked or item_id in self._inbox_seen or item_id in self._inbox_refused:
+            return True
+        if item_id in self._inbox_recent:
+            # Applied here, and acked by the save that stored it, yet pulled again: a pull that read the inbox
+            # before that save committed, or a store that did not take the ack. Not applied again: the next save
+            # acks it again (nothing, for one already gone).
+            self._inbox_unacked[item_id] = None
+            return True
+        return False
+
+    def _mark_applied(self, item_id: str) -> None:
+        """Called in the same step as the item's effect (nothing awaits in between): no snapshot holds one without
+        the other."""
+        if self._acks_with_save:
+            self._inbox_unacked[item_id] = None
+            self._inbox_recent.append(item_id)
+        else:
+            self._inbox_seen.append(item_id)
+
+    async def apply_queued(self) -> None:
+        """Apply the wakes other processes queued for the session and the drain has not taken yet, without waiting
+        for more. The wake route calls it before it takes a wake itself: one queued before it (its sender had its
+        ``202``) comes first, also when the drain has not seen it yet (another process's post reaches a waiting pull
+        at the watch's next look), so that of two wakes with the same ``key`` the later one stands. Nothing to do
+        without a store that has an inbox, or the lease. A pull that fails raises: the route then answers ``503`` and
+        takes nothing. Its caller bounds the wait (``server/chat.py``). One that finds the lease gone
+        (:class:`~timbal.state.chat_store.SessionLeased`) lets the session go first."""
+        store = self._session_store
+        if store is None or not store.supports_inbox or not self._leased or self.closed or self._lost:
+            return
+        # Read under the lock the drain applies its batches with: one read at a time per session.
+        async with self._inbox_lock:
+            if self.closed or self._lost:
+                return
+            try:
+                items = await store.pull_inbox(self.id, process_owner())
+            except SessionLeased as e:
+                # Another process took the session: let go of it now (as the drain does), not at the drain's next
+                # pull, which may be a long poll away; requests meanwhile would find this copy and be refused.
+                self._lose(str(e))
+                raise
+            if not items:
+                return
+            _, fresh, _ = await self._take_items(items)
+        if fresh:
+            self._persist()  # stored with the caller's own change (and acked with it, by a store that acks so)
+
+    async def _drain_inbox(self) -> None:
+        """Apply the wakes other processes queued for the session (a wake sent to a worker that does not serve it, or
+        with an ``Idempotency-Key``), store them, and have them acked.
+
+        At least once: an item stays in the store until acked, and is pulled again after a crash. Applied once:
+        with a store that ``acks_with_save`` the save that stores an item's effect acks it in the same write; with
+        one that acks apart, the snapshot names what was applied (``inbox_seen``), and an item pulled again after
+        a crash between that save and its ack is skipped.
+        """
+        store = self._session_store
+        assert store is not None
+        owner = process_owner()
+        stale, said = 0, None
+        while not self.closed and not self._lost:
+            try:
+                items = await store.pull_inbox(self.id, owner, wait_s=_INBOX_WAIT_S)
+            except SessionLeased as e:
+                self._lose(str(e))
+                return
+            except LookupError:
+                return  # the stored session is gone: nothing more is queued for it
+            except Exception as e:
+                logger.warning("chat_session_inbox_pull_failed", session_id=self.id, error=str(e))
+                await asyncio.sleep(_INBOX_RETRY_S)
+                continue
+            if not items:
+                continue
+            try:
+                async with self._inbox_lock:
+                    # Read again, under the lock: the long poll only says that work waits. What it returned may be
+                    # old by the time the lock is free (the route's apply_queued() held it, or a slow batch): applied
+                    # and acked meanwhile, maybe past what the session remembers of what it applied (its window),
+                    # and applied once more as a second wake.
+                    try:
+                        items = await store.pull_inbox(self.id, owner)
+                    except SessionLeased as e:
+                        self._lose(str(e))
+                        return
+                    except LookupError:
+                        return  # the stored session is gone (the store's own answer, not a KeyError further on)
+                    taken, fresh, outcome = await self._take_items(items) if items else ([], False, _INBOX_APPLIED)
+                if outcome is _INBOX_CLOSED:
+                    return  # the session closed: the rest is left for its next owner
+                stored = await self._inbox_stored(store, owner, taken, fresh=fresh) if items else True
+            except Exception as e:
+                # What the drain does not expect (a save or a snapshot that raised something else, a store's own
+                # bug): tried again a round later, what it applied not applied twice. Ended here, the session kept
+                # its lease while nothing drained its inbox until it was let go.
+                error = str(e) or type(e).__name__
+                if error != said:  # once per cause, not once a round
+                    said = error
+                    logger.error("chat_session_inbox_drain_failed", session_id=self.id, error=error, exc_info=e)
+                await asyncio.sleep(_INBOX_RETRY_S)
+                continue
+            said = None
+            stale = 0 if fresh else stale + 1
+            if not stored or stale > 1:
+                # Pulled again then: what it applied is not applied twice. Nothing new twice in a row: the items
+                # wait for an ack that has not landed, and a pull at once would hand the same ones out again.
+                await asyncio.sleep(_INBOX_RETRY_S)
+
+    async def _take_items(self, items: list[dict[str, Any]]) -> tuple[list[str], bool, object]:
+        """Apply, in order, the pulled items not applied yet (under ``_inbox_lock``: the drain and
+        :meth:`apply_queued` take turns). The ids taken (applied now or before), whether any was new, and
+        ``_INBOX_CLOSED`` if it stopped early because the session closed (the rest is left for its next owner)."""
+        taken, fresh = [], False
+        for item in items:
+            item_id = str(item.get("id"))
+            if not self._inbox_applied(item_id):
+                if self.closed or self._lost:
+                    return taken, fresh, _INBOX_CLOSED
+                outcome = await self._apply_inbox(item_id, item)
+                if outcome is not _INBOX_APPLIED:
+                    return taken, fresh, outcome
+                fresh = True
+            taken.append(item_id)
+        return taken, fresh, _INBOX_APPLIED
+
+    async def _inbox_stored(self, store: ChatSessionStore, owner: str, ids: list[str], *, fresh: bool) -> bool:
+        """Store what the items did and have them acked. False: they stay queued (stored or acked not yet)."""
+        if fresh or self._inbox_unacked:
+            self._persist()  # (with a store that acks in its saves, the save carries the acks)
+        try:
+            await self.flush()
+        except (SessionNotStored, SessionLeased):
+            return False
+        if self.closed or self._lost:
+            return True
+        refused = [item_id for item_id in ids if item_id in self._inbox_refused]
+        if refused:
+            # Nothing of them is in the session, so nothing ties this to a save.
+            try:
+                await store.ack_inbox(self.id, owner, refused, forget=True)
+            except SessionLeased as e:
+                self._lose(str(e))
+                return False
+            except LookupError:
+                return True
+            except Exception as e:
+                logger.warning("chat_session_inbox_ack_failed", session_id=self.id, error=str(e))
+                return False
+            for item_id in refused:
+                self._inbox_refused.pop(item_id, None)
+        ids = [item_id for item_id in ids if item_id not in refused]
+        if self._acks_with_save or not ids:
+            return True
+        try:
+            await store.ack_inbox(self.id, owner, ids)
+        except SessionLeased as e:
+            self._lose(str(e))
+            return False
+        except LookupError:
+            return True
+        except Exception as e:
+            logger.warning("chat_session_inbox_ack_failed", session_id=self.id, error=str(e))
+            return False
+        return True
+
+    async def _apply_inbox(self, item_id: str, item: dict[str, Any]) -> object:
+        """One queued wake, as the wake route would have taken it here. ``_INBOX_APPLIED`` once it is marked applied
+        (with its effect, or refused: logged, and acked with its key forgotten so that it never comes back; its sender
+        was told only that it was queued); ``_INBOX_CLOSED`` when the session closed first, which leaves it for the
+        next owner.
+
+        Only wakes, the application's own trusted turns: the server queues nothing else (a message, or one from
+        another agent, sent to a worker that does not serve the session is its ``409``), and an item of another kind
+        (posted to the store by something else) is refused here, not taken on that worker's word."""
+        kind, body = item.get("kind"), item.get("body")
+        try:
+            if kind != "wake":
+                raise ValueError(f"only wakes are taken from the inbox, not {kind!r}")
+            if not isinstance(body, dict):
+                raise ValueError("an inbox item's body must be an object")
+            wake_id = self.wake(
+                body.get("text"),
+                key=body.get("key"),
+                tool_policy=body.get("tool_policy", "read_only"),
+                silent_ok=bool(body.get("silent_ok", True)),
+                trigger=body.get("trigger"),
+            )
+            self._mark_applied(item_id)  # (in the step the wake was queued: no snapshot holds one without the other)
+        except Exception as e:
+            if self.closed:
+                return _INBOX_CLOSED
+            self._inbox_refused[item_id] = None  # (acked with its key forgotten: _inbox_stored)
+            logger.warning("chat_session_inbox_item_refused", session_id=self.id, inbox_id=item_id, error=str(e))
+            self._record("inbox_refused", inbox_id=item_id, item_kind=kind, error=str(e))
+            return _INBOX_APPLIED
+        self._record("inbox_item", inbox_id=item_id, item_kind=kind, wake_id=wake_id)
+        return _INBOX_APPLIED
+
+    async def _keep_lease(self) -> None:
         """Renew the lease every third of it, and stop the session when it runs out unrenewed.
 
         The lease is counted from when the request that last confirmed it was *sent* (`_lease_from`): the
