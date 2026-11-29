@@ -10,7 +10,7 @@ from typing import Any
 import pytest
 from timbal import Agent, Tool
 from timbal.core import chat_session
-from timbal.core.chat_session import ChatSession
+from timbal.core.chat_session import ChatSession, _brief
 from timbal.core.test_model import TestModel
 from timbal.guardrails import Verdict, guardrail
 from timbal.state import RunContext, set_call_id, set_parent_call_id, set_run_context
@@ -2428,6 +2428,523 @@ def test_a_call_reads_as_not_run_only_where_nothing_is_under_its_span():
         "cancelled({}) → cancelled",
     ]
     assert unconfirmed == []
+
+
+def _said(role, text):
+    return {"role": role, "content": [{"type": "text", "text": text}]}
+
+
+def _model_call(context, call_id, given, output):
+    """A model call of the dead run's root agent, stored after the spans already in ``context``: the trace holds its
+    spans in the order they started, and a step's tool spans start between its model call and the next."""
+    context._trace[call_id] = {
+        "path": "agent.llm",
+        "call_id": call_id,
+        "parent_call_id": "root",
+        "t0": 30 + len(context._trace),
+        "t1": 30 + len(context._trace),
+        "input": {"messages": given},
+        "output": output,
+        "status": {"code": "success"},
+    }
+
+
+class TestOnlyTheDeadTurnsOwnCalls:
+    """The dead run's stored memory holds the whole conversation: the turns before it too. Their calls are not the
+    dead turn's, and an id a provider gives again (``call_0`` on every turn) names another call, whose result says
+    nothing of this one. The turn's own part of the memory is what follows the messages one of its model calls was
+    given, where the stored memory still begins with them (issue #358)."""
+
+    # A finished turn, then the dead turn's prompt: what the dead run's first model call was given.
+    EARLIER = [
+        _said("user", "first"),
+        _use("call-0", "previous"),
+        _result("call-0", "previous done"),
+        _said("assistant", "ok"),
+        _said("user", "second"),
+    ]
+
+    def test_an_earlier_turns_call_is_not_listed(self):
+        from timbal.core.chat_session import _tool_calls
+
+        earlier = [_said("user", "first"), _use("call-a", "previous"), _result("call-a", "previous done")]
+        earlier += [_said("assistant", "ok"), _said("user", "second")]
+        current = _use("call-b", "current")
+        context = _dead_run(earlier, [current], [(current, "success")], [("current", "call-b", None, False)])
+        assert _tool_calls(context) == ([], ["current({})"])
+
+    def test_an_id_an_earlier_turn_used_does_not_give_an_open_call_that_turn_s_result(self):
+        """The issue's case: ``previous`` finished, then ``current`` started under the same id, its span still open."""
+        from timbal.core.chat_session import _tool_calls
+
+        current = _use("call-0", "current")
+        context = _dead_run(self.EARLIER, [current], [(current, "success")], [("current", "call-0", None, False)])
+        assert _tool_calls(context) == ([], ["current({})"])
+
+    def test_nor_before_the_turn_s_call_joined_its_memory(self):
+        """Stored after the model call that asked for it, before its output joined the memory."""
+        from timbal.core.chat_session import _tool_calls
+
+        current = _use("call-0", "current")
+        context = _dead_run(self.EARLIER, [], [(current, "success")], [])
+        assert _tool_calls(context) == ([], ["current({})"])
+
+    def test_nor_for_a_call_only_the_session_recorded(self):
+        """No step of the dead turn is stored: its call is the session's record (``in_flight.dispatched``) alone. The
+        earlier turn's call was listed in its place, and the record skipped as one already listed."""
+        from timbal.core.chat_session import _tool_calls
+
+        context = _dead_run(self.EARLIER, [], [], [])
+        assert _tool_calls(context, [{"id": "call-0", "name": "current", "input": "{}"}]) == ([], ["current({})"])
+
+    def test_a_finished_call_whose_result_the_memory_lacks_is_read_from_its_own_span(self):
+        from timbal.core.chat_session import _tool_calls
+
+        current = _use("call-0", "current")
+        context = _dead_run(
+            self.EARLIER, [current], [(current, "success")], [("current", "call-0", "current done", True)]
+        )
+        assert _tool_calls(context) == (["current({}) → current done"], [])
+
+    def test_the_turn_s_own_result_is_read_from_its_own_part_of_the_memory(self):
+        """Read from the memory where it holds the call's result (what its ``tool_result`` guardrails left), as before."""
+        from timbal.core.chat_session import _tool_calls
+
+        current = _use("call-0", "current")
+        own = [current, _result("call-0", "current, as the turn had it")]
+        context = _dead_run(self.EARLIER, own, [(current, "success")], [("current", "call-0", "raw", True)])
+        assert _tool_calls(context) == (["current({}) → current, as the turn had it"], [])
+
+    def test_a_memory_that_no_longer_begins_with_what_the_model_was_given_is_not_read(self):
+        """A compaction after the turn's model call rewrote the history: where the turn's own part begins is not known
+        there, and nothing of the memory is read for its calls."""
+        from timbal.core.chat_session import _tool_calls
+
+        current = _use("call-0", "current")
+        context = _dead_run(self.EARLIER, [current], [(current, "success")], [("current", "call-0", None, False)])
+        context._trace["root"].memory = [_said("user", "summary"), *self.EARLIER[1:], current]
+        assert _tool_calls(context) == ([], ["current({})"])
+
+    def test_a_later_model_call_tells_where_the_turn_s_part_begins_after_a_compaction(self):
+        """The history was compacted between the turn's two model calls, and stored after the second: the second call's
+        batch is read from what follows the messages it was given. The first's is read from its span."""
+        from timbal.core.chat_session import _tool_calls
+
+        lookup, ship = _use("call-0", "lookup"), _use("call-1", "ship")
+        compacted = [_said("user", "summary"), _said("user", "second"), lookup, _result("call-0", "found")]
+        context = _dead_run([], [], [], [])
+        context._trace["root"].memory = [*compacted, ship, _result("call-1", "shipped")]
+        _model_call(context, "llm-0", self.EARLIER, lookup)  # the turn's first call, before the compaction
+        _span(context, "s-lookup", "lookup", "call-0", {}, output="found")
+        _model_call(context, "llm-1", compacted, ship)
+        assert _tool_calls(context) == (["lookup({}) → found", "ship({}) → shipped"], [])
+
+    def test_after_a_compaction_a_batch_s_result_is_not_given_to_an_earlier_batch_s_call_of_its_id(self):
+        """As above, with one id for both calls: the first call's batch is not in what the memory shows of the turn, and
+        the second batch's result was given to it (``lookup({}) → shipped``)."""
+        from timbal.core.chat_session import _tool_calls
+
+        lookup, ship = _use("call-0", "lookup"), _use("call-0", "ship")
+        compacted = [_said("user", "summary"), _said("user", "second"), lookup, _result("call-0", "found")]
+        context = _dead_run([], [], [], [])
+        context._trace["root"].memory = [*compacted, ship, _result("call-0", "shipped")]
+        _model_call(context, "llm-0", self.EARLIER, lookup)
+        _span(context, "s-lookup", "lookup", "call-0", {}, output="found")
+        _model_call(context, "llm-1", compacted, ship)
+        assert _tool_calls(context) == (["lookup({}) → found", "ship({}) → shipped"], [])
+
+    def test_within_the_turn_each_call_keeps_its_own_result(self):
+        """A model whose ids repeat from one step to the next: a result answers a call of the batch it follows. The last
+        result with the id was given to the first call."""
+        from timbal.core.chat_session import _tool_calls
+
+        lookup, ship = _use("call-0", "lookup"), _use("call-0", "ship")
+        go = [_said("user", "go")]
+        context = _dead_run([], [], [], [])
+        context._trace["root"].memory = [*go, lookup, _result("call-0", "found"), ship, _result("call-0", "shipped")]
+        _model_call(context, "llm-0", go, lookup)
+        _span(context, "s-lookup", "lookup", "call-0", {}, output="raw found")
+        _model_call(context, "llm-1", [*go, lookup, _result("call-0", "found")], ship)
+        _span(context, "s-ship", "ship", "call-0", {}, output="raw shipped")
+        assert _tool_calls(context) == (["lookup({}) → found", "ship({}) → shipped"], [])
+
+    @pytest.mark.parametrize("stored", ["memory", "span", "nothing"])
+    def test_within_the_turn_a_call_given_an_earlier_call_s_id_is_listed_on_its_own(self, stored):
+        """``ship`` has ``lookup``'s id, and is running at the crash. It was listed nowhere (its span is not stored before
+        it ends, and the session kept one record per id), or given ``lookup``'s span."""
+        from timbal.core.chat_session import _tool_calls
+
+        lookup, ship = _use("call-0", "lookup"), _use("call-0", "ship")
+        go = [_said("user", "go")]
+        given = [*go, lookup, _result("call-0", "found")]
+        context = _dead_run([], [], [], [])
+        context._trace["root"].memory = [*given, ship] if stored == "memory" else given
+        _model_call(context, "llm-0", go, lookup)
+        if stored != "nothing":
+            _span(context, "s-lookup", "lookup", "call-0", {}, output="found")
+        _model_call(context, "llm-1", given, ship)
+        if stored == "span":
+            _span(context, "s-ship", "ship", "call-0", {}, ended=False)
+        recorded = [
+            {"id": "call-0", "name": "lookup", "input": "{}", "asked_by": "llm-0"},
+            {"id": "call-0", "name": "ship", "input": "{}", "asked_by": "llm-1"},
+        ]
+        assert _tool_calls(context, recorded) == (["lookup({}) → found"], ["ship({})"])
+
+    def test_an_earlier_call_with_no_span_does_not_take_a_later_call_s(self):
+        """A call to a tool the agent does not have ends with no span of its own (its result is the agent's). The open
+        call's span, under the same id, went to it, and the open call was listed nowhere."""
+        from timbal.core.chat_session import _tool_calls
+
+        lokup, ship = _use("call-0", "lokup"), _use("call-0", "ship")
+        go = [_said("user", "go")]
+        given = [*go, lokup, _result("call-0", "Tool 'lokup' not found")]
+        context = _dead_run([], [], [], [])
+        context._trace["root"].memory = [*given, ship]
+        _model_call(context, "llm-0", go, lokup)
+        _model_call(context, "llm-1", given, ship)
+        _span(context, "s-ship", "ship", "call-0", {}, ended=False)
+        assert _tool_calls(context) == (["lokup({}) → Tool 'lokup' not found"], ["ship({})"])
+
+    @pytest.mark.parametrize("records", ["new", "legacy"])
+    @pytest.mark.parametrize("tool", ["ship", "charge"])
+    def test_a_resumed_call_and_a_later_call_given_its_id_each_keep_their_own_outcome(self, records, tool):
+        """A resume runs the waiting ``charge`` before its first model call; the model's next call gets the same id (ids
+        that start again each response) and is running at the crash. It was listed as completed with charge's outcome,
+        and charge not at all. ``legacy``: records written before they said which model call asked for each."""
+        from timbal.core.chat_session import _tool_calls
+
+        waiting, later = _use("call-0", "charge"), {**_use("call-0", tool)}
+        later["content"] = [{**later["content"][0], "input": {"amount": 500}}]
+        given = [_said("user", "pay"), waiting, _result("call-0", "charged 5")]  # the paused turn, the resumed result
+        context = _dead_run([], [], [], [])
+        context._trace["root"].memory = [*given, later]
+        _span(context, "s-charge", "charge", "call-0", {"amount": 5}, output="raw")  # before the first model call
+        _model_call(context, "llm-0", given, later)
+        recorded = [
+            {"id": "call-0", "name": "charge", "input": "{'amount': 5}", "asked_by": None},
+            {"id": "call-0", "name": tool, "input": "{'amount': 500}", "asked_by": "llm-0"},
+        ]
+        if records == "legacy":
+            recorded = [{key: value for key, value in recorded[0].items() if key != "asked_by"}]  # one per id
+        completed, unconfirmed = _tool_calls(context, recorded)
+        assert unconfirmed == [f"{tool}({{'amount': 500}})"]
+        # From the memory where the record says it ran before the first model call; from its span otherwise.
+        assert completed == ["charge({'amount': 5}) → " + ("charged 5" if records == "new" else "raw")]
+
+    def test_a_record_whose_model_call_is_not_stored_takes_no_earlier_batch_s_span(self):
+        """The trace was stored before the second model call: its call (``lookup``'s id) is the session's record alone."""
+        from timbal.core.chat_session import _tool_calls
+
+        lookup = _use("call-0", "lookup")
+        go = [_said("user", "go")]
+        context = _dead_run([], [], [], [])
+        context._trace["root"].memory = [*go, lookup, _result("call-0", "found")]
+        _model_call(context, "llm-0", go, lookup)
+        _span(context, "s-lookup", "lookup", "call-0", {}, output="found")
+        recorded = [
+            {"id": "call-0", "name": "lookup", "input": "{}", "asked_by": "llm-0"},
+            {"id": "call-0", "name": "ship", "input": "{}", "asked_by": "llm-1"},
+        ]
+        assert _tool_calls(context, recorded) == (["lookup({}) → found"], ["ship({})"])
+
+    def test_a_span_before_the_model_call_that_asked_for_it_is_not_that_call_s(self):
+        """A trace holds its spans in the order they started, and a call's span starts after the model call that asked
+        for it: one stored before it is not its (with ids that repeat, it is an earlier call's). Listed on its own, and
+        the call as one that may have run."""
+        from timbal.core.chat_session import _tool_calls
+
+        lookup = _use("call-a", "lookup")
+        context = _dead_run([], [], [], [])
+        context._trace["root"].memory = [_said("user", "go"), lookup]
+        _span(context, "s-lookup", "lookup", "call-a", {}, output="found")
+        _model_call(context, "llm-0", [_said("user", "go")], lookup)
+        assert _tool_calls(context) == (["lookup({}) → found"], ["lookup({})"])
+
+    def test_a_batch_s_results_are_read_from_what_the_next_model_call_was_given(self):
+        """A compaction that drops tool calls and their results (``compact_tool_results``) took the first batch out of
+        the history before the third model call. The first call's messages still begin the stored memory, and what
+        followed them there was the second batch: ``lookup({}) → shipped``. The next call's input holds the first batch
+        as it was; the second batch's, rewritten since, is read from its span."""
+        from timbal.core.chat_session import _tool_calls
+
+        lookup, ship = _use("call-0", "lookup"), _use("call-0", "ship")
+        go = [_said("user", "go")]
+        first = [*go, lookup, _result("call-0", "found")]
+        compacted = [*go, ship, _result("call-0", "shipped")]
+        context = _dead_run([], [], [], [])
+        context._trace["root"].memory = [*compacted, _said("assistant", "done")]
+        _model_call(context, "llm-0", go, lookup)
+        _span(context, "s-lookup", "lookup", "call-0", {}, output="raw found")
+        _model_call(context, "llm-1", first, ship)
+        _span(context, "s-ship", "ship", "call-0", {}, output="raw shipped")
+        _model_call(context, "llm-2", compacted, _said("assistant", "done"))
+        assert _tool_calls(context) == (["lookup({}) → found", "ship({}) → raw shipped"], [])
+
+    def test_a_slash_command_named_like_the_model_s_calls_is_a_call(self):
+        """A slash command's tool runs with no tool call id of its own, and one named ``llm`` has the model calls' path:
+        it was taken for one, and its call, finished, read as one that may have run."""
+        from timbal.core.chat_session import _tool_calls
+
+        command = _use("cmd-1", "llm")
+        context = _dead_run([], [], [], [])
+        context._trace["root"].memory = [_said("user", "/doit"), command, _result("cmd-1", "worked")]
+        context._trace["s-cmd"] = {
+            "path": "agent.llm",
+            "call_id": "s-cmd",
+            "parent_call_id": "root",
+            "t0": 40,
+            "t1": 41,
+            "input": {},
+            "output": "raw",
+            "status": {"code": "success"},
+        }
+        recorded = [{"id": "cmd-1", "name": "llm", "input": "{}", "asked_by": None}]
+        assert _tool_calls(context, recorded) == (["llm({}) → worked"], [])
+
+    @pytest.mark.parametrize("arguments", [{}, {"model": "gpt", "messages": ["hi"]}], ids=["none", "a model's"])
+    def test_a_tool_named_llm_is_told_from_a_model_call_by_its_type(self, arguments):
+        """A slash command's tool runs with no tool call id of its own, and one named ``llm`` has the model calls' path.
+        Its span's type says it is a tool's, whatever its parameters: a ``model`` and ``messages`` ones made it read as a
+        model call, and the finished command as one that may have run."""
+        from timbal.core.chat_session import _tool_calls
+
+        command = {
+            "role": "assistant",
+            "content": [{"type": "tool_use", "id": "cmd-1", "name": "llm", "input": arguments}],
+        }
+        context = _dead_run([], [], [], [])
+        context._trace["root"].memory = [_said("user", "/llm"), command, _result("cmd-1", "worked")]
+        context._trace["s-cmd"] = {
+            "path": "agent.llm",
+            "call_id": "s-cmd",
+            "parent_call_id": "root",
+            "t0": 40,
+            "t1": 41,
+            "input": arguments,
+            "output": "raw",
+            "status": {"code": "success"},
+            "metadata": {"type": "Tool"},
+        }
+        recorded = [{"id": "cmd-1", "name": "llm", "input": _brief(arguments, 200), "asked_by": None}]
+        assert _tool_calls(context, recorded) == ([f"llm({_brief(arguments, 80)}) → worked"], [])
+
+    def test_a_tool_named_llm_stored_before_it_recorded_its_call_is_no_model_call(self):
+        """The model called a tool named ``llm`` with ``ship``, and the trace was stored as the tool started, before it
+        recorded the tool call it ran for (its input not resolved yet). Read as a model call, it made ``ship``'s span a
+        batch of its own: ship listed as completed and as unconfirmed."""
+        from timbal.core.chat_session import _tool_calls
+
+        both = {"role": "assistant", "content": [*_use("call-a", "llm")["content"], *_use("call-b", "ship")["content"]]}
+        go = [_said("user", "go")]
+        context = _dead_run([], [], [], [])
+        context._trace["root"].memory = [*go, both]
+        _model_call(context, "llm-0", go, both)
+        context._trace["s-llm"] = {
+            "path": "agent.llm",
+            "call_id": "s-llm",
+            "parent_call_id": "root",
+            "t0": 40,
+            "input": None,
+            "metadata": {"type": "Tool"},
+        }
+        _span(context, "s-ship", "ship", "call-b", {}, output="ship done")
+        assert _tool_calls(context) == (["ship({}) → ship done"], ["llm({})"])  # its span, running, paired by name
+
+    def test_a_record_whose_model_call_is_not_a_call_id_does_not_fail_the_restore(self):
+        """A snapshot edited by hand (or broken) names no call id as the model call that asked: read as a call whose
+        batch is not known, not as an error that fails every restore."""
+        from timbal.core.chat_session import _tool_calls
+
+        context = _dead_run([], [], [], [])
+        _span(context, "s-ship", "ship", "call-0", {}, output="ship done")
+        recorded = [{"id": "call-0", "name": "ship", "input": "{}", "asked_by": ["not", "an", "id"]}]
+        assert _tool_calls(context, recorded) == (["ship({}) → ship done"], [])
+
+    def test_two_calls_of_one_answer_under_one_id_take_the_span_of_their_tool(self):
+        """A provider gave two calls of one answer one id. ``lokup`` is no tool of the agent's (no span); ``ship`` was
+        running. The span went to the first call with the id: ``lokup({}) → ship done``, ship as unconfirmed."""
+        from timbal.core.chat_session import _tool_calls
+
+        both = {
+            "role": "assistant",
+            "content": [*_use("call-0", "lokup")["content"], *_use("call-0", "ship")["content"]],
+        }
+        go = [_said("user", "go")]
+        context = _dead_run([], [], [], [])
+        context._trace["root"].memory = [*go, both]
+        _model_call(context, "llm-0", go, both)
+        _span(context, "s-ship", "ship", "call-0", {}, output="ship done")
+        assert _tool_calls(context) == (["ship({}) → ship done"], ["lokup({})"])
+
+    def test_batches_follow_the_memory_s_order(self):
+        """A batch's results are read from what joined the memory after its own model call's messages, whichever model
+        call the trace holds first (spans still need the order they started in: a tool span is read as a call of the
+        model call before it)."""
+        from timbal.core.chat_session import _tool_calls
+
+        lookup, ship = _use("call-0", "lookup"), _use("call-0", "ship")
+        go = [_said("user", "go")]
+        given = [*go, lookup, _result("call-0", "found")]
+        context = _dead_run([], [], [], [])
+        context._trace["root"].memory = [*given, ship, _result("call-0", "shipped")]
+        _model_call(context, "llm-1", given, ship)
+        _model_call(context, "llm-0", go, lookup)
+        assert _tool_calls(context) == (["ship({}) → shipped", "lookup({}) → found"], [])
+
+    def test_an_approved_call_stands_for_one_record(self):
+        """Untraced, a resume lists the calls it approved, then its records: one that reads like an approved call is a
+        call of its own when the turn made it again."""
+        from timbal.core.chat_session import _after_approved
+
+        assert _after_approved(["charge({})"], ["charge({})", "charge({})", "ship({})"]) == [
+            "charge({})",
+            "charge({})",
+            "ship({})",
+        ]
+        assert _after_approved(["charge({})"], ["ship({})"]) == ["charge({})", "ship({})"]
+
+    @staticmethod
+    def _agent(provider, work, call_ids):
+        """Each prompt has the model call ``work``, once, under the next id of ``call_ids``."""
+        ids = iter(call_ids)
+
+        def model(messages):
+            if "cut off by a server restart" in last_user_text(messages):
+                return "recovered"
+            if messages[-1].role == "tool":
+                return "done"
+            return tool_call("work", next(ids))
+
+        return Agent(
+            name="agent",
+            model=TestModel(handler=model),
+            tools=[Tool(name="work", handler=work.work)],
+            tracing_provider=provider,
+        )
+
+    @pytest.mark.parametrize("call_ids", [("call-0", "call-0"), ("call-1", "call-2")], ids=["same id", "new id"])
+    async def test_a_turn_cut_after_an_earlier_one_lists_only_its_own_call(self, db, call_ids):
+        """The first turn's ``work`` finished; the second turn's is running when the process dies. The notice listed the
+        first turn's as completed before the restart (with the same id, in the second call's place): the recovery turn
+        would take an operation that may not have happened for one that did."""
+        provider, store = db
+        work = Gate()
+        session = ChatSession(self._agent(provider, work, call_ids), session_store=store)
+        work.release.set()
+        await one_turn(session, "first")
+        work.entered.clear()
+        work.release.clear()
+        session.send("second")
+        await asyncio.wait_for(work.entered.wait(), 30)
+        await crash(session)
+        provider.crashed = False
+
+        restored = await ChatSession.from_store(
+            self._agent(provider, Gate(released=True), ["call-9"]), store, session.id
+        )
+        notice = restored._wakes[0].text
+        assert "Completed before the restart" not in notice
+        assert "Started but not confirmed (each may or may not have run): work({})." in notice
+        await records(restored, "turn_finished", 1, after=after_restore(restored))
+        await restored.close()
+
+    @staticmethod
+    def _two_steps(provider, first, second, *, gated=False):
+        """``first`` then ``second``, both under ``call-0`` (ids that start again each response). ``gated``: ``first``
+        asks for approval."""
+
+        def model(messages):
+            if "cut off by a server restart" in last_user_text(messages):
+                return "recovered"
+            results = sum(1 for message in messages if message.role == "tool")
+            if results < 2:
+                return tool_call("first" if results == 0 else "second", "call-0")
+            return "done"
+
+        return Agent(
+            name="agent",
+            model=TestModel(handler=model),
+            tools=[Tool(name="first", handler=first, requires_approval=gated), Tool(name="second", handler=second)],
+            tracing_provider=provider,
+        )
+
+    async def test_a_resume_whose_next_call_reuses_the_waiting_call_s_id(self, db):
+        """The approved ``first`` ran, then the model's next call got its id and was running at the crash. It was listed as
+        completed with ``first``'s result, and ``first`` not at all."""
+        provider, store = db
+        second = Gate()
+        session = ChatSession(self._two_steps(provider, lambda: "paid", second.work, gated=True), session_store=store)
+        session.send("go")
+        await records(session, "turn_finished", 1)
+        approval = next(e for e in session.log.peek()[0] if isinstance(e, ApprovalEvent))
+        session.resume({approval.approval_id: True})
+        await asyncio.wait_for(second.entered.wait(), 30)
+        await crash(session)
+        provider.crashed = False
+
+        agent = self._two_steps(provider, lambda: "paid", Gate(released=True).work, gated=True)
+        restored = await ChatSession.from_store(agent, store, session.id)
+        notice = restored._wakes[0].text
+        assert "Completed before the restart: first({}) → paid." in notice
+        assert "Started but not confirmed (each may or may not have run): second({})." in notice
+        await records(restored, "turn_finished", 1, after=after_restore(restored))
+        await restored.close()
+
+    @pytest.mark.parametrize("traced", [True, False], ids=["traced", "untraced"])
+    async def test_a_turn_whose_steps_share_an_id_lists_the_one_running(self, db, traced):
+        """``second`` has ``first``'s id and is running at the crash. The session kept one record per id, so with nothing
+        of the run stored it was not named (``untraced``), and with its span not stored yet (a running tool's span is
+        stored when it ends) its model call's request was taken for ``first``'s."""
+        provider, store = db
+        second = Gate()
+        provider.crashed = not traced
+        session = ChatSession(self._two_steps(provider, lambda: "found", second.work), session_store=store)
+        session.send("go")
+        await asyncio.wait_for(second.entered.wait(), 30)
+        dispatched = (await store.load(session.id)).in_flight["dispatched"]
+        assert [(call["id"], call["name"]) for call in dispatched] == [("call-0", "first"), ("call-0", "second")]
+        assert all(call["asked_by"] for call in dispatched) and dispatched[0]["asked_by"] != dispatched[1]["asked_by"]
+        await crash(session)
+        provider.crashed = False
+
+        agent = self._two_steps(provider, lambda: "found", Gate(released=True).work)
+        restored = await ChatSession.from_store(agent, store, session.id)
+        notice = restored._wakes[0].text
+        if traced:
+            assert "Completed before the restart: first({}) → found." in notice
+            assert "Started but not confirmed (each may or may not have run): second({})." in notice
+        else:
+            assert "Started but not confirmed (each may or may not have run): first({}); second({})." in notice
+        await records(restored, "turn_finished", 1, after=after_restore(restored))
+        await restored.close()
+
+    async def test_a_result_the_turn_s_memory_holds_is_quoted_as_the_guardrails_left_it(self, db):
+        """In a real run: the turn's own part of the stored memory is found (it begins with what the first model call was
+        given), and ``first``'s result is quoted from it, as its ``tool_result`` guardrail left it."""
+        provider, store = db
+
+        async def first() -> str:
+            return "the card is 4111-1111"
+
+        second = Gate()
+        agent = TestRecoveryNoticesQuoteWhatTheTurnHad._agent(
+            provider, first, second.work, guardrails=card_rails("tool_result")
+        )
+        session = ChatSession(agent, session_store=store)
+        session.send("start")
+        await asyncio.wait_for(second.entered.wait(), 30)
+        await crash(session)
+        provider.crashed = False
+        agent = TestRecoveryNoticesQuoteWhatTheTurnHad._agent(
+            provider, first, Gate(released=True).work, guardrails=card_rails("tool_result")
+        )
+        restored = await ChatSession.from_store(agent, store, session.id)
+        notice = restored._wakes[0].text
+        assert "Completed before the restart: first({}) → the card is [card]." in notice
+        assert "Started but not confirmed (each may or may not have run): second({})." in notice
+        await records(restored, "turn_finished", 1, after=after_restore(restored))
+        await restored.close()
 
 
 def test_a_notice_with_many_short_events_keeps_the_calls_that_may_have_run():

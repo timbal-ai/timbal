@@ -22,7 +22,11 @@ process would restore it, driven until it is idle, and checked:
   not serving the session took, ``from_the_inbox``) whose post returned is in the conversation exactly once and
   its tool ran at most once, also when the store acks it apart from the save that stored it and the process dies
   in between (``from_the_inbox_acked_apart``); a retry of its key through another worker, after the recovery, is
-  the same item; and nothing is left waiting in the inbox.
+  the same item; and nothing is left waiting in the inbox;
+- **a notice speaks of its own turn**: the calls a recovery notice lists as completed are, tool by tool, no more
+  than its dead run's ended tool spans, each with the result its own tool gave, never an earlier turn's; and every
+  call its dead run's model calls asked for is named (``two_turns``, ``two_turns_same_id``, ``two_turns_same_tool``,
+  ``two_steps_same_id``, ``resumed_then_same_id``: issue #358).
 
 Further sweeps: the process dies a second time, during the recovery; it shuts down in order at that write
 instead of dying; it lives on while the session store, or the trace store, is away for a stretch of writes; it
@@ -365,6 +369,7 @@ PLANS = {
     "two": [("lookup",), ("ship",)],
     "batch": [("ship", "lookup")],
     "delegate": [("child",)],
+    "payship": [("charge",), ("ship",)],  # before "pay": the first key in the text picks the plan
     "pay": [("charge",)],
     "ask": [("ask",), ("ship",)],
     "work": [("work",)],
@@ -794,6 +799,47 @@ async def rooted(c):
     await c.settle()
 
 
+async def two_turns(c):
+    """A turn runs ``work`` and finishes; the next runs ``lookup``. Recovering the second, the notice listed the first
+    turn's call as one of its own: the dead run's memory holds the whole conversation."""
+    await c.send("work")
+    await c.settle()
+    await c.send("check")
+    await c.settle()
+
+
+async def two_turns_same_id(c):
+    """As ``two_turns``, from a model whose ids start again each turn: the second turn's call has the first's id, and
+    cut while it ran it was listed as completed, with the first call's result."""
+    await c.send("work same")
+    await c.settle()
+    await c.send("check same")
+    await c.settle()
+
+
+async def two_turns_same_tool(c):
+    """As ``two_turns_same_id``, both turns calling one tool: the second turn's call, cut, read as completed with the
+    first's result, which its tool's name could not tell apart."""
+    await c.send("check same")
+    await c.settle()
+    await c.send("check same, again")
+    await c.settle()
+
+
+async def two_steps_same_id(c):
+    """As ``two_steps``, from a model whose ids start again each response: ``ship`` has ``lookup``'s id. Running at the
+    crash, it was named nowhere (one record per id, and its model call's request taken for ``lookup``'s)."""
+    await c.send("two same")
+    await c.settle()
+
+
+async def resumed_then_same_id(c):
+    """An approved ``charge``, then the model's next call, ``ship``, under its id: cut while it ran, it was listed as
+    completed with charge's outcome, and charge not at all."""
+    await c.send("payship same")
+    await c.settle()
+
+
 async def from_an_agent(c):
     """Another agent's message starts a turn of its own (core/peers.py), which runs a tool."""
     await c.agent("work on the release", message_id="am_1")
@@ -853,6 +899,11 @@ SCENARIOS = {
     "wake_replaced": wake_replaced,
     "rooted": rooted,
     "rooted_legacy": rooted,
+    "two_turns": two_turns,
+    "two_turns_same_id": two_turns_same_id,
+    "two_turns_same_tool": two_turns_same_tool,
+    "two_steps_same_id": two_steps_same_id,
+    "resumed_then_same_id": resumed_then_same_id,
     "from_an_agent": from_an_agent,
     "from_an_agent_urgently": from_an_agent_urgently,
     "from_the_inbox": from_the_inbox,
@@ -902,6 +953,66 @@ async def thread_root(session):
 
 def texts(message):
     return " ".join(b.get("text") or "" for b in message.get("content") or [] if isinstance(b, dict))
+
+
+COMPLETED = "Completed before the restart: "
+UNCONFIRMED = "Started but not confirmed (each may or may not have run): "
+
+
+async def notices_speak_of_their_own_turn(session, label):
+    """Each recovery turn of the thread (``trigger.kind == "recovery"``) was told of its dead run's calls. Those listed
+    as completed are no more, tool by tool, than the dead run's tool spans that ended (each tool here has a span, which
+    ends before its result joins the memory: a call listed as completed from anything else was another's), and a
+    counted tool's result in one is that tool's own ("<name> done"): never an earlier turn's call, nor its result
+    given to an open call of the same id, also of the same tool (issue #358). And each call its model calls asked for
+    is named, completed or not: under an id another of its calls had, one was named nowhere."""
+    run_id = session.head
+    while run_id is not None:
+        context = await session._load_run(run_id)
+        root = context.root_span() if context is not None else None
+        if root is None:
+            return
+        trigger = (root.metadata or {}).get("trigger") or {}
+        prompt = root.input.get("prompt") if isinstance(root.input, dict) else None
+        if trigger.get("kind") == "recovery" and isinstance(prompt, dict):
+            lines = texts(prompt).splitlines()
+            line = next((line for line in lines if line.startswith(COMPLETED)), None)
+            maybe = next((line for line in lines if line.startswith(UNCONFIRMED)), None)
+            dead = await session._load_run(trigger.get("dead_run_id"))
+            dead_root = dead.root_span() if dead is not None else None
+            ended: collections.Counter = collections.Counter()
+            asked: collections.Counter = collections.Counter()
+            for span in dead._trace.as_records() if dead_root is not None else ():
+                if span.parent_call_id != dead_root.call_id:
+                    continue
+                if span.path == f"{dead_root.path}.llm":
+                    blocks = (span.output or {}).get("content") if isinstance(span.output, dict) else None
+                    asked.update(
+                        b.get("name") for b in blocks or [] if isinstance(b, dict) and b.get("type") == "tool_use"
+                    )
+                elif span.t1 is not None:
+                    ended[span.path.rsplit(".", 1)[-1]] += 1
+            named = collections.Counter(
+                entry.split("(", 1)[0]
+                for part in (line[len(COMPLETED) :] if line else "", maybe[len(UNCONFIRMED) :] if maybe else "")
+                for entry in part.rstrip(".").split("; ")
+                if entry
+            )
+            for name, count in asked.items():
+                assert named[name] >= count, (
+                    f"{label}: {count} {name} call(s) asked for, the notice names {named[name]}"
+                )
+            completed = [entry for entry in line[len(COMPLETED) :].rstrip(".").split("; ")] if line else []
+            for name, count in collections.Counter(entry.split("(", 1)[0] for entry in completed).items():
+                assert count <= ended[name], (
+                    f"{label}: the notice lists {count} {name} call(s) as completed, its dead run ended {ended[name]}"
+                )
+            for entry in completed:
+                name = entry.split("(", 1)[0]
+                result = entry.rsplit(" → ", 1)[-1]
+                if result.endswith(" done") and result[: -len(" done")].isidentifier():
+                    assert result == f"{name} done", f"{label}: the notice gives {entry!r} another call's result"
+        run_id = context.parent_id
 
 
 async def stalled(fault, session) -> None:
@@ -1032,6 +1143,7 @@ async def _check(result, label):
     assert not await inbox_waiting(result["path"], session.id), f"{label}: items left waiting in the inbox"
     twice = [event_id for event_id, count in taken.items() if count > 1]
     assert not twice, f"{label}: answered twice: {[client.acked.get(e, e) for e in twice]}"
+    await notices_speak_of_their_own_turn(session, label)
     if len(result["writes"]) == 1:
         # One process, start to end: what it told the user it answered is what the next turn will read.
         said = [texts(m) for m in memory if m.get("role") == "assistant"]

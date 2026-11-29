@@ -287,6 +287,11 @@ class TracingProvider(ABC):
         memory continues from the turn before that one. Without it, that agent
         starts over from the previous turn's prompt alone.
 
+        Return the spans in the order they started (the order the run's trace
+        holds them): a durable chat session's recovery reads a tool span as the
+        call of the model call before it, which tells apart calls that share an
+        id (``ChatSession``, ``_tool_calls``).
+
         Args:
             run_context: The current run context. Use ``run_context.parent_id``
                          to look up the parent run.
