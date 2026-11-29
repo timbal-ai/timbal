@@ -3219,6 +3219,63 @@ class TestSteeredMessages:
         if redacted:
             assert "4111-1111" not in notice
 
+    async def test_a_redactor_that_edits_in_place_leaves_the_loaded_run_alone(self, db, monkeypatch):
+        """For a record main wrote, the notice shows the stored request's arguments through the trace redactor.
+        Given the loaded run's own dict, a redactor that edits in place changed the run the restore read (its
+        memory, its model calls' outputs) as it built the notice: the redactor is given a copy, as it is for a
+        tool's arguments."""
+
+        def tag(value):
+            if isinstance(value, dict) and "card" in value:
+                value["card"] = "[REDACTED]"
+                value["seen"] = value.get("seen", 0) + 1
+            return value
+
+        provider, store = db
+        redacting = provider.configured(_trace_redactor=tag)
+        gate = Gate()
+
+        def model(messages):
+            if "cut off by a server restart" in last_user_text(messages):
+                return "recovered"
+            if messages[-1].role == "tool":
+                return "done"
+            call = ToolUseContent(id="call-pay", name="pay", input={"card": "4111-1111", "amount": 5})
+            return Message(role="assistant", content=[call], stop_reason="tool_use")
+
+        async def pay(card: str, amount: int) -> str:  # noqa: ARG001
+            await gate.work()
+            return "paid"
+
+        def agent():
+            return Agent(name="agent", model=TestModel(handler=model), tools=[pay], tracing_provider=redacting)
+
+        session = ChatSession(agent(), session_store=store)
+        session.send("pay")
+        await asyncio.wait_for(gate.entered.wait(), 30)
+        await crash(session)
+        redacting.crashed = provider.crashed = False
+        await self._as_written_by_main(store, session.id, {"call-pay": {"card": "4111-1111", "amount": 5}})
+        dead = (await store.load(session.id)).in_flight["run_id"]
+        loaded, load = {}, ChatSession._load_run
+
+        async def keep(self, run_id):
+            context = await load(self, run_id)
+            loaded.setdefault(run_id, context)
+            return context
+
+        monkeypatch.setattr(ChatSession, "_load_run", keep)
+        restored = await ChatSession.from_store(agent(), store, session.id)
+        assert "pay({'card': '[REDACTED]'" in restored._wakes[0].text
+
+        def view(context):
+            spans = [(span.path, repr(span.input), repr(span.output)) for span in context._trace.as_records()]
+            return spans, repr(context.root_span().memory)
+
+        assert view(loaded[dead]) == view(await load(restored, dead))
+        gate.release.set()
+        await restored.close()
+
     async def test_a_redactor_that_edits_in_place_leaves_the_tools_arguments_alone(self, db):
         """The session records a call's arguments through the trace redactor before the call runs. Given the very
         dict the tool was about to receive, a redactor that masks in place changed what the tool ran with, in a

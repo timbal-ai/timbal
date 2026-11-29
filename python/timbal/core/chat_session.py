@@ -742,11 +742,13 @@ def _only_call(
 def _redacted(value: Any, redact: Callable[[Any], Any] | None) -> Any:
     """``value`` as the agent's trace redactor leaves it (the stored trace holds that copy, the session its own):
     a call's arguments as ``_note_dispatch`` records them, and again as the notice shows a record (one written before
-    records were redacted holds them as a string)."""
+    records were redacted holds them as a string, and its stored request is read from the loaded run). The redactor
+    is given a copy of its own: one that masks in place would change what ``value`` is, the arguments a tool is about
+    to run with or the run a restore read."""
     if redact is None:
         return value
     try:
-        return redact(value)
+        return redact(_own_copy(value))
     except Exception:
         return "…"
 
@@ -2808,7 +2810,7 @@ class ChatSession:
         # the arguments the tool is about to run with, and a redactor that masks in place would change them.
         redact = getattr(context._tracing_provider, "_trace_redactor", None)
         for call_id, name, arguments in calls:
-            shown = _redacted(_own_copy(arguments), redact) if redact is not None else arguments
+            shown = _redacted(arguments, redact)
             record = {"id": call_id, "name": name, "input": _brief(shown, 200), "seq": seq}
             if before_model:
                 record["before_model"] = True
