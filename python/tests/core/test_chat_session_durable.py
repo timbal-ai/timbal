@@ -2334,6 +2334,17 @@ def test_a_call_whose_span_did_not_end_by_itself_is_one_that_may_have_run():
     assert _tool_calls(context) == (["denied({}) → did not run (denied)", "ok({}) → done"], ["cut({})"])
 
 
+def test_finished_tool_with_blank_output_stays_completed():
+    from timbal.core.chat_session import _tool_calls
+
+    context = _dead_run([], [_use("write-id", "write")], [], [])
+    _span(context, "write-span", "write", "write-id", {}, output="")
+    _span(context, "other-span", "other", None, {}, output=" \n")
+    _span(context, "failed-span", "other", None, {}, code="error")
+    context._trace["failed-span"].error = {"type": "ValueError", "message": ""}
+    assert _tool_calls(context) == (["write({}) → done", "other({}) → done", "other({}) → failed"], [])
+
+
 def test_a_call_reads_as_not_run_only_where_nothing_is_under_its_span():
     """A workflow whose step was denied ends with the step's status (``cancelled`` / ``approval_denied``), whether the
     steps before it, or its own ``pre_hook`` (it runs before its first step and leaves no span), ran or not: whether
@@ -2373,6 +2384,8 @@ def test_a_call_reads_as_not_run_only_where_nothing_is_under_its_span():
     under("s-paid-ship", "s-paid", "ship", **denied)
     _span(context, "s-first", "denied_first", "call-denied_first", {}, kind="Workflow", **denied)
     under("s-first-ship", "s-first", "ship", **denied)
+    # A parallel sibling is still at its approval gate. Neither step has run its handler.
+    under("s-first-notify", "s-first", "notify", code="cancelled", reason="approval_required")
     _span(context, "s-nested", "nested", "call-nested", {}, kind="Workflow", **denied)
     under("s-nested-inner", "s-nested", "inner", kind="Workflow", **denied)
     under("s-nested-ship", "s-nested-inner", "ship", **denied)
@@ -3656,6 +3669,36 @@ class TestRecoveryNoticesQuoteWhatTheTurnHad:
         )
         assert withheld(Span(path="agent.second", call_id="b", t0=1, t1=2, output="ok", status=ok)) is None
 
+    @pytest.mark.parametrize("guarded", ["static", "skill"])
+    async def test_result_withheld_when_a_skill_and_a_static_tool_share_a_name(self, db, tmp_path, guarded):
+        from timbal.core.skill import Skill
+        from timbal.state.tracing.span import Span
+
+        (tmp_path / "SKILL.md").write_text("---\nname: notes\ndescription: Notes.\n---\nNotes.\n")
+        provider, _ = db
+        handler = Gate(released=True).work
+        static = Tool(
+            name="lookup", handler=handler, guardrails=card_rails("tool_result") if guarded == "static" else []
+        )
+        optional = Tool(
+            name="lookup", handler=handler, guardrails=card_rails("tool_result") if guarded == "skill" else []
+        )
+        skill = Skill(path=tmp_path, tools=[optional])
+        agent = Agent(name="agent", model=TestModel(), tools=[skill, static], tracing_provider=provider)
+        context = RunContext(tracing_provider=provider)
+        set_run_context(context)
+        tools, _ = await agent._resolve_tools(0, None)
+        assert next(tool for tool in tools if tool.name == "lookup") is static
+        (await context.get_session())["__in_context_skills"] = {agent._path: [skill.name]}
+        tools, _ = await agent._resolve_tools(0, None)
+        assert next(tool for tool in tools if tool.name == "lookup") is optional
+
+        span = Span(path="agent.lookup", call_id="lookup-id", t0=1, t1=2, output="ok", status={"code": "success"})
+        assert ChatSession(agent)._outcome_withheld(span) == "finished, with a result that is not shown here"
+        # A static tool registered first always wins, even when the skill is active.
+        static_first = Agent(name="agent", model=TestModel(), tools=[static, skill], tracing_provider=provider)
+        assert (ChatSession(static_first)._outcome_withheld(span) is not None) == (guarded == "static")
+
     def test_only_the_agent_s_own_read_offloaded_is_exempt(self, db, tmp_path):
         """The agent's ``read_offloaded`` reads back what was screened before it was stored: its span output is quoted.
         An application tool of that name is registered first and runs instead, with its own guardrails (and the
@@ -3708,7 +3751,7 @@ class TestRecoveryNoticesQuoteWhatTheTurnHad:
         strict=True,
         raises=AssertionError,
         reason="known gap: a tool set's tool's own tool_result rails are not known without resolving the set "
-        "(_result_runner falls back to the agent's), so its span output is quoted",
+        "(_result_runners can only inspect the agent's), so its span output is quoted",
     )
     def test_a_tool_set_s_tool_with_its_own_result_guardrails_withholds_its_span_output(self, db):
         from pydantic import PrivateAttr
@@ -3857,6 +3900,13 @@ class TestRecoveryNoticesQuoteWhatTheTurnHad:
         assert named([one, two], as_sent=True) == [(None, "one"), (None, "pay 4111-1111")]
         assert named([one, two]) == [("2 messages of the user's that are not shown here", None)]
         assert named([{**one, "screened": None}]) == [("a message of the user's that is not shown here", None)]
+        tool_post = {**one, "sent_by": {"run_id": "r"}}
+        assert named([{**tool_post, "steered": True, "screened": None}], as_sent=True) == [
+            ("a message a tool posted as the user's (text not shown here)", None)
+        ]
+        assert named([tool_post, {**two, "sent_by": {"run_id": "r"}}]) == [
+            ("2 messages posted by tools as the user's (text not shown here)", None)
+        ]
         # What the turn recorded wins over how the restoring agent is set up: a rail it ran may be gone or shadowed now.
         assert named([{**one, "screened": None}], as_sent=True) == [
             ("a message of the user's that is not shown here", None)
@@ -5312,7 +5362,7 @@ def test_a_stopped_turn_names_what_it_took_as_the_turn_had_it():
         *others,
     ]
     assert ChatSession._named_for_recovery(events, as_sent=False) == [
-        ("2 messages of the user's that are not shown here", None),
+        ("2 messages from the user and tool code (text not shown here)", None),
         *others,
     ]
     assert ChatSession._named_for_recovery(events[:1], as_sent=False) == [

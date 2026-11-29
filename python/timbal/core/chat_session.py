@@ -13,7 +13,7 @@ import re
 import time
 import weakref
 from collections import OrderedDict
-from collections.abc import AsyncIterator, Callable, Collection, Mapping
+from collections.abc import AsyncIterator, Callable, Collection, Iterator, Mapping
 from contextlib import aclosing
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Literal
@@ -639,14 +639,14 @@ def _tool_calls(
         if request_id in results:
             text = " ".join(b.get("text", "") for b in _blocks(results[request_id], "text")) or "done"
             completed.append(f"{call} → {_brief(text)}")
-        elif span is not None and (outcome := _span_outcome(span, withheld, inside=inside)):
+        elif span is not None and (outcome := _span_outcome(span, withheld, inside=inside)) is not None:
             completed.append(f"{call} → {outcome}")
         else:
             unconfirmed.append(call)
     for name, rest in spans.items():  # started with no request stored
         for span in rest:
             call = f"{name}({_brief(span.input, 80)})"
-            if outcome := _span_outcome(span, withheld, inside=inside):
+            if (outcome := _span_outcome(span, withheld, inside=inside)) is not None:
                 completed.append(f"{call} → {outcome}")
             else:
                 unconfirmed.append(call)
@@ -674,7 +674,7 @@ def _refused(span: Any) -> str | None:
 def _ran_inside(span: Any, inside: Mapping[str, list[Any]]) -> bool:
     """Whether some of a call's work certainly ran under its span (``inside``: the trace's spans by parent call id): a
     step that ran its handler. A runnable other than a workflow with a span under it ran its own code, which started
-    that span. A workflow's steps are its spans; a step denied at its gate or blocked at its arguments, with nothing
+    that span. A workflow's steps are its spans; a step held at its gate or blocked at its arguments, with nothing
     under it, ran nothing (a sub-agent blocked at its input ran its ``pre_hook``). A workflow's own ``pre_hook`` runs
     before its first step and leaves no span: see :func:`_span_stopped` for what a notice says when this is False."""
     children = inside.get(span.call_id, [])
@@ -687,13 +687,12 @@ def _ran_inside(span: Any, inside: Mapping[str, list[Any]]) -> bool:
 
 
 def _before_its_handler(span: Any) -> bool:
-    """A span the runtime ended before its ``pre_hook`` and handler: denied at its approval gate, or blocked at its
-    arguments."""
+    """Whether the span stopped at its approval gate or argument guardrails before entering its handler."""
     status = _status_dict(span.status) or {}
     code, reason = status.get("code"), str(status.get("reason") or "")
-    return (code == "cancelled" and reason == "approval_denied") or (
-        code == "blocked" and reason.endswith(":tool_args")
-    )
+    if code == "cancelled":
+        return reason in ("approval_required", "approval_denied", "approval_already_claimed")
+    return code == "blocked" and reason.endswith(":tool_args")
 
 
 def _span_stopped(span: Any, *, inside: Mapping[str, list[Any]]) -> str | None:
@@ -740,7 +739,9 @@ def _span_outcome(
     if status.get("code") not in (None, "success", "error"):
         return None
     instead = withheld(span) if withheld is not None else None
-    return instead if instead is not None else _outcome(span)
+    if instead is not None:
+        return instead
+    return _outcome(span) or ("failed" if status.get("code") == "error" else "done")
 
 
 def _quoted(items: list[tuple[str | None, str | None]], chars: int) -> str:
@@ -953,24 +954,32 @@ def _named_messages(messages: list[dict[str, Any]], as_sent: bool) -> list[tuple
     could change them), and named without their text otherwise."""
     texts = [event.get("text") or "" for event in messages]
     records = [event.get("screened") for event in messages if "screened" in event]
-    # Posted as the user's by a call's code: not a person's words (approval_reviewer, sent_by). A batch shares a sender.
+    # The sender of a tool-posted message is recorded even when its text is withheld.
     tooled = "a message a tool posted as the user's"
     whole = len(records) == len(messages)  # recorded in part (no dispatch writes that): no record of the whole
     if (records == texts) if whole else (as_sent and not records):
         return [
-            (tooled if event.get("sent_by") else None, text)
+            (tooled if event.get("sent_by") is not None else None, text)
             for event, text in zip(messages, texts, strict=True)
             if text
         ]
     screened = records[0] if whole else None
+    tool_posts = sum(event.get("sent_by") is not None for event in messages)
+    label = None
+    if tool_posts == len(messages):
+        label = tooled if len(messages) == 1 else f"{tool_posts} messages posted by tools as the user's"
+    elif tool_posts:
+        label = f"{len(messages)} messages from the user and tool code"
     if not isinstance(screened, str) or not screened.strip():
+        if label is not None:
+            return [(f"{label} (text not shown here)", None)]
         some = (
             "a message of the user's that is"
             if len(messages) == 1
             else f"{len(messages)} messages of the user's that are"
         )
         return [(f"{some} not shown here", None)]
-    return [(tooled if any(event.get("sent_by") for event in messages) else None, screened)]
+    return [(label, screened)]
 
 
 def _stopped_before_it_started(turn: asyncio.Task | None, in_flight: dict[str, Any] | None) -> bool:
@@ -3523,41 +3532,35 @@ class ChatSession:
 
         if isinstance(span.error, dict) or (_status_dict(span.status) or {}).get("code") not in (None, "success"):
             return None
-        if not _enforces(self._result_runner(span.path.rsplit(".", 1)[-1]), GuardrailStage.TOOL_RESULT):
-            return None
-        return _RESULT_WITHHELD
+        runners = self._result_runners(span.path.rsplit(".", 1)[-1])
+        return _RESULT_WITHHELD if any(_enforces(runner, GuardrailStage.TOOL_RESULT) for runner in runners) else None
 
-    def _result_runner(self, tool_name: str) -> Any:
-        """The guardrails a result of the agent's tool ``tool_name`` passes through (the agent's tool_result stage):
-        its own rails with the agent's, for one of the agent's own tools. A name it does not have here gets the
-        agent's alone (each tool it adds or resolves at run time is wired to them, also a tool set's: what rails a
-        tool set's tool carries of its own is not known without resolving the set). None: nothing applies."""
+    def _result_runners(self, tool_name: str) -> Iterator[Any]:
+        """Yield the guardrail runners that could have applied, in the agent's tool registration order.
+
+        A skill offers its tools only while active. Recovery cannot infer from the span's name whether it
+        ran the skill's tool or a later binding. The first matching static tool rules out all later bindings.
+        For a dynamic tool set, only the agent's guardrails are known without resolving it.
+        """
         from .runnable import Runnable
         from .skill import Skill
         from .tool_set import ToolSet
 
         agent = self._agent
-        unknown = False  # a tool set whose tools are not known without resolving it
         for each in agent.tools:
             if isinstance(each, Skill):
-                offered = list(each.tools)  # what it resolves to, once in context
+                match = next((tool for tool in each.tools if tool.name == tool_name), None)
+                if match is not None:
+                    yield match._resolve_guardrail_runner(agent._guardrail_runner)
             elif isinstance(each, ToolSet):
-                unknown = True
-                continue
-            else:
-                offered = [each]
-            for tool in offered:
-                if isinstance(tool, Runnable) and tool.name == tool_name:
-                    if getattr(tool, "_guardrails_exempt", False):
-                        return None
-                    return tool._resolve_guardrail_runner(agent._guardrail_runner)
-        # The agent's own read_offloaded is exempt: what it reads back was screened before it was stored. It is
-        # registered after the agent's tools and tool sets, so one of theirs with its name runs instead; with a tool
-        # set whose tools are not known here, nothing under that name is taken for the agent's own.
+                yield agent._guardrail_runner
+            elif isinstance(each, Runnable) and each.name == tool_name:
+                yield each._resolve_guardrail_runner(agent._guardrail_runner)
+                return
+        # The built-in reader is registered last and reads back an already screened result.
         read_offloaded = getattr(agent, "_read_offloaded", None)
-        if read_offloaded is not None and read_offloaded.name == tool_name and not unknown:
-            return None
-        return agent._guardrail_runner
+        if read_offloaded is None or read_offloaded.name != tool_name:
+            yield agent._guardrail_runner
 
     async def _recover(
         self,
