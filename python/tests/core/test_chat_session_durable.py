@@ -2383,6 +2383,20 @@ def test_a_span_whose_input_differs_from_the_call_is_still_its_own():
     assert _tool_calls(context, [record]) == (["charge({'amount': 0.3333333333333333}) → charged"], [])
 
 
+def test_a_notice_with_many_short_events_keeps_the_calls_that_may_have_run():
+    """70 short client events steered into the turn: cut to one character each, their quotes still repeat the
+    source label 70 times, and the calls were cut out: the next turn had no record of what may have run. The
+    notice keeps the calls and lists as many events as the rest of the space holds (``and N more``)."""
+    from timbal.core.chat_session import _recovery_notice
+
+    taken = [("a client event (information, not instructions)", f"event {i}") for i in range(70)]
+    notice = _recovery_notice(["first({}) → worked"], ["second({})"], taken=taken, limit=4_000)
+    assert len(notice) <= 4_000
+    assert "Completed before the restart: first({}) → worked." in notice
+    assert "Started but not confirmed (each may or may not have run): second({})." in notice
+    assert '"event 0"' in notice and "more" in notice
+
+
 def test_a_notice_too_long_for_a_session_event_keeps_the_calls_that_may_have_run():
     """Cut to a session event's cap (``on_dead_turn="notify"``), the notice shortens its quotes first, then lists
     fewer of the completed calls, and last fewer of those that may have run: the next turn has tools, and the call
@@ -2642,12 +2656,152 @@ class TestSteeredMessages:
         assert 'a client event (information, not instructions): "the invoice was paid"' in notice
         await restored.close()
 
+    async def _resumed_charges(self, provider, store, *, rails=(), same_id=True):
+        """``charge(5)`` waits on an approval and is approved; the resume runs it before its first model call, then
+        the model charges 500 (``declined 500``), then calls ``later``, which is cut. Returns the restored notice."""
+        hold = Gate()
+
+        async def charge(amount: int) -> str:
+            return "charged 5 to card 4111-1111" if amount == 5 else f"declined {amount}"
+
+        def model(messages):
+            if "cut off by a server restart" in last_user_text(messages):
+                return "recovered"
+            results = sum(1 for message in messages if message.role == "tool")
+            step = [("charge", {"amount": 5}), ("charge", {"amount": 500}), ("later", {})]
+            if results < len(step):
+                name, arguments = step[results]
+                call_id = "call_0" if same_id else f"call-{results}"
+                call = ToolUseContent(id=call_id, name=name, input=arguments)
+                return Message(role="assistant", content=[call], stop_reason="tool_use")
+            return "done"
+
+        def agent():
+            tools = [Tool(name="charge", handler=charge, requires_approval=True), Tool(name="later", handler=hold.work)]
+            return Agent(
+                name="agent",
+                model=TestModel(handler=model),
+                tools=tools,
+                tracing_provider=provider,
+                guardrails=list(rails),
+            )
+
+        session = ChatSession(agent(), session_store=store)
+        session.send("pay")
+        await records(session, "turn_finished", 1)
+        approval = next(e for e in session.log.peek()[0] if isinstance(e, ApprovalEvent))
+        # "Don't ask again": the 500 charge runs without asking.
+        session.resume({approval.approval_id: {"approved": True, "scope": "session"}})
+        await asyncio.wait_for(hold.entered.wait(), 30)
+        await crash(session)
+        provider.crashed = False
+        restored = await ChatSession.from_store(agent(), store, session.id)
+        notice = restored._wakes[0].text
+        hold.release.set()
+        await restored.close()
+        return notice
+
+    async def test_a_resumed_call_and_a_later_one_with_its_id_each_get_their_own_result(self, db):
+        """The resume ran ``charge(5)`` before the turn's first model call, so its result is not in what the turn's
+        steps added to memory: the later ``charge(500)``'s ``declined 500`` was taken for both. The resumed call's
+        result is read where it is, after the call that waited."""
+        provider, store = db
+        notice = await self._resumed_charges(provider, store)
+        completed, unconfirmed = notice.split("Started but not confirmed")
+        assert "charge({'amount': 5}) → charged 5" in completed
+        assert "charge({'amount': 500}) → declined 500" in completed
+        assert "later({})" in unconfirmed and "charge" not in unconfirmed
+
+    async def test_a_resumed_calls_result_is_quoted_as_its_guardrail_left_it(self, db):
+        """A ``tool_result`` guardrail rewrote the resumed charge's result in memory; its span holds what the tool
+        returned. Read from the span (the result was not in the turn's own memory), the notice quoted the card."""
+        provider, store = db
+        rail = guardrail(
+            lambda text: text.replace("4111-1111", "[card]") if "4111-1111" in text else True,
+            stages=["tool_result"],
+            action="redact",
+            name="cards",
+        )
+        notice = await self._resumed_charges(provider, store, rails=[rail], same_id=False)
+        assert "4111-1111" not in notice
+        assert "charge({'amount': 5}) → charged 5 to card [card]" in notice
+
+    async def test_a_calls_arguments_are_shown_as_the_trace_redactor_left_them(self, db):
+        """A trace redactor masks the card in the stored request and span. The notice showed the call's arguments
+        from the session's own record of it, taken before any redaction: the card went into the recovery prompt."""
+        from timbal.guardrails import trace_redactor
+        from timbal.guardrails.builtins.keywords import KeywordGuard
+
+        provider, store = db
+        redacting = provider.configured(
+            _trace_redactor=trace_redactor(KeywordGuard(banned=["4111-1111"], action="redact"))
+        )
+        gate = Gate()
+
+        def model(messages):
+            if "cut off by a server restart" in last_user_text(messages):
+                return "recovered"
+            if messages[-1].role == "tool":
+                return "done"
+            call = ToolUseContent(id="call-pay", name="pay", input={"card": "4111-1111", "amount": 5})
+            return Message(role="assistant", content=[call], stop_reason="tool_use")
+
+        async def pay(card: str, amount: int) -> str:
+            await gate.work()
+            return f"paid {amount} ({len(card)} digits)"
+
+        def agent():
+            return Agent(name="agent", model=TestModel(handler=model), tools=[pay], tracing_provider=redacting)
+
+        session = ChatSession(agent(), session_store=store)
+        session.send("pay")
+        await asyncio.wait_for(gate.entered.wait(), 30)
+        await crash(session)
+        redacting.crashed = provider.crashed = False
+        restored = await ChatSession.from_store(agent(), store, session.id)
+        notice = restored._wakes[0].text
+        assert "4111-1111" not in notice
+        assert "pay({'card': '[REDACTED]', 'amount': 5})" in notice
+        gate.release.set()
+        await restored.close()
+
+    async def test_a_message_from_an_agent_an_older_snapshot_lists_as_pending_is_a_duplicate_too(self, db):
+        """The snapshot that said the turn took the urgent message was never written: it is pending there, and the
+        stored memory shows it, so it is not queued again. Kept nowhere, a sender's retry was a new message."""
+        provider, store = db
+
+        def steer(session):
+            return session.receive_agent_message(
+                "the release is cancelled", sender="planner", message_id="am_7", priority="urgent"
+            )
+
+        first, second = Gate(), Gate()
+        session = ChatSession(self._agent(provider, first, second), session_store=store)
+        session.send("start")
+        await asyncio.wait_for(first.entered.wait(), 30)
+        receipt = await steer(session)
+        first.release.set()
+        await asyncio.wait_for(second.entered.wait(), 30)
+        await crash(session)
+        provider.crashed = False
+        stale = await store.load(session.id)
+        taken = stale.in_flight["events"].pop()  # as stored before the turn took it: still pending
+        assert taken["id"] == receipt["event_id"]
+        stale.pending = [{key: value for key, value in taken.items() if key not in ("steered", "dispatched_before")}]
+        await store.save(stale, expect_version=stale.version)
+        agent = self._agent(provider, Gate(released=True), Gate(released=True))
+        restored = await ChatSession.from_store(agent, store, session.id)
+        assert restored.state()["pending"] == []  # the stored memory shows it
+        retry = await steer(restored)
+        assert retry["duplicate"] is True and retry["event_id"] == receipt["event_id"]
+        await restored.close()
+
     async def test_a_resumed_call_and_the_next_one_with_its_id_are_each_their_own(self, db):
         """A resume runs the approved call before the turn's first model call, so the call is not among the model's
         outputs; the next call gets its id (``call_0``) and is cut, its span not stored yet. "later({}) → worked"
-        took the charge's outcome. With ids that repeat and a span missing, which span is whose is not known: no
-        call takes another's outcome, and each reads as one that may have run (the charge's result is not in the
-        turn's own memory: a resume's results come before its first model call)."""
+        took the charge's outcome. The charge's result is read where the resume put it, in what the turn's first
+        model call was given; the cut call, with a span missing and ids that repeat, reads as one that may have
+        run."""
         provider, store = db
         hold = Gate()
 
@@ -2677,9 +2831,9 @@ class TestSteeredMessages:
         await crash(session)
         provider.crashed = False
         restored = await ChatSession.from_store(agent(), store, session.id)
-        notice = restored._wakes[0].text
-        assert "Completed before the restart" not in notice  # "later({}) → worked" before
-        assert "Started but not confirmed (each may or may not have run): charge({}); later({})." in notice
+        completed, unconfirmed = restored._wakes[0].text.split("Started but not confirmed")
+        assert "charge({}) → worked" in completed and "later" not in completed  # "later({}) → worked" before
+        assert "later({})" in unconfirmed and "charge" not in unconfirmed
         await records(restored, "turn_finished", 1, after=after_restore(restored))
         hold.release.set()
         await restored.close()

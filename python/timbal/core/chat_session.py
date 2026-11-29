@@ -557,6 +557,36 @@ def _outcome(span: Any) -> str:
     return _brief(span.error.get("message") if isinstance(span.error, dict) else span.output)
 
 
+def _turn_parts(memory: list[Any], llm_spans: list[Any]) -> tuple[list[Any], list[Any]]:
+    """A run's stored memory as what its first model call was given and what its own steps added after it
+    (:func:`_own_part`); both empty when that cannot be told."""
+    given = llm_spans[0].input.get("messages") if llm_spans and isinstance(llm_spans[0].input, dict) else None
+    if not isinstance(given, list) or len(memory) < len(given) or memory[: len(given)] != given:
+        return [], []
+    return given, memory[len(given) :]
+
+
+def _told(messages: list[Any]) -> dict[tuple[Any, str], list[Any]]:
+    """The results ``messages`` hold, by the call they answer: a result answers the earliest call before it with its
+    id that has none yet. Not for calls of one batch that share an id: their results join memory as each call ends,
+    so which answers which is not known there."""
+    told: dict[tuple[Any, str], list[Any]] = {}
+    unanswered: dict[Any, list[str | None]] = {}
+    for message in messages:
+        uses = _blocks(message, "tool_use")
+        batch_ids = [block.get("id") for block in uses]
+        for block in uses:
+            shared = batch_ids.count(block.get("id")) > 1
+            unanswered.setdefault(block.get("id"), []).append(None if shared else block.get("name") or "?")
+        for block in _blocks(message, "tool_result"):
+            names = unanswered.get(block.get("id"))
+            if names:
+                name = names.pop(0)
+                if name is not None:
+                    told.setdefault((block.get("id"), name), []).append(block)
+    return told
+
+
 def _own_part(memory: list[Any], llm_spans: list[Any]) -> list[Any]:
     """What a run's own steps added to its stored memory: what follows the messages its first model call was given
     (a model call is given the agent's memory as it is, `Agent.handler`: the history, the prompt, and what came
@@ -566,15 +596,12 @@ def _own_part(memory: list[Any], llm_spans: list[Any]) -> list[Any]:
     again each turn (``call_0``) their results were taken for this run's own calls. Empty when that first call is
     not stored, or the memory no longer begins with what it was given (a compaction rewrote it, a redactor that
     differs between the two): the calls' spans and the session's record of them say what is known then."""
-    if not llm_spans or not isinstance(llm_spans[0].input, dict):
-        return []
-    given = llm_spans[0].input.get("messages")
-    if not isinstance(given, list) or len(memory) < len(given) or memory[: len(given)] != given:
-        return []
-    return memory[len(given) :]
+    return _turn_parts(memory, llm_spans)[1]
 
 
-def _tool_calls(context: RunContext, dispatched: list[dict[str, Any]] | tuple = ()) -> tuple[list[str], list[str]]:
+def _tool_calls(
+    context: RunContext, dispatched: list[dict[str, Any]] | tuple = (), redact: Callable[[Any], Any] | None = None
+) -> tuple[list[str], list[str]]:
     """A dead turn's tool calls: completed (an outcome stored) and unconfirmed (started, no outcome).
 
     The calls are the ones the session recorded before the agent ran them (``dispatched``, ``in_flight.dispatched``):
@@ -595,23 +622,14 @@ def _tool_calls(context: RunContext, dispatched: list[dict[str, Any]] | tuple = 
     root = context.root_span()
     llm_path = f"{root.path}.llm"
     children = [span for span in context._trace.as_records() if span.parent_call_id == root.call_id]
-    memory = _own_part(
+    given, own = _turn_parts(
         root.memory if isinstance(root.memory, list) else [], [span for span in children if span.path == llm_path]
     )
-    told: dict[tuple[Any, str], list[Any]] = {}
-    unanswered: dict[Any, list[str | None]] = {}
-    for message in memory:
-        uses = _blocks(message, "tool_use")
-        batch_ids = [block.get("id") for block in uses]
-        for block in uses:
-            shared = batch_ids.count(block.get("id")) > 1
-            unanswered.setdefault(block.get("id"), []).append(None if shared else block.get("name") or "?")
-        for block in _blocks(message, "tool_result"):
-            names = unanswered.get(block.get("id"))
-            if names:
-                name = names.pop(0)
-                if name is not None:
-                    told.setdefault((block.get("id"), name), []).append(block)
+    # The results of the calls the turn's steps made, and of those it ran before its first model call (a resume's,
+    # a slash command's): they follow the last call before that model call, in what it was given.
+    told = _told(own)
+    last_call = max((i for i, message in enumerate(given) if _blocks(message, "tool_use")), default=None)
+    told_before = _told(given[last_call:]) if last_call is not None else {}
     spans = sorted((span for span in children if span.path != llm_path), key=lambda span: span.t0 or 0)
     by_id: dict[Any, list[Any]] = {}
     for span in spans:
@@ -649,14 +667,17 @@ def _tool_calls(context: RunContext, dispatched: list[dict[str, Any]] | tuple = 
     completed, unconfirmed = [], []
     for index, record in enumerate(dispatched):
         call_id, name = record.get("id"), record.get("name") or "?"
-        call = f"{name}({_brief(record.get('input'), 80)})"
+        call = f"{name}({_brief(_redacted(record.get('input'), redact), 80)})"
         span = span_of.get(index)
-        results = told.get((call_id, name))
+        results = (told_before if record.get("before_model") else told).get((call_id, name))
         if results:
             text = " ".join(b.get("text", "") for b in _blocks(results.pop(0), "text")) or "done"
             completed.append(f"{call} → {_brief(text)}")
         elif span is not None and _span_ended_by_itself(span):
-            completed.append(f"{call} → {_outcome(span)}")
+            # A call run before the first model call whose result is not found where the model was given it: its
+            # span holds the tool's own output, which a tool_result guardrail may have rewritten for the model.
+            withheld = record.get("before_model") and not isinstance(span.error, dict)
+            completed.append(f"{call} → {_RESULT_WITHHELD if withheld else _outcome(span)}")
         else:
             unconfirmed.append(call)
     for span in spans:  # ran with no record that accounts for it
@@ -668,6 +689,19 @@ def _tool_calls(context: RunContext, dispatched: list[dict[str, Any]] | tuple = 
         else:
             unconfirmed.append(call)
     return completed, unconfirmed
+
+
+_RESULT_WITHHELD = "finished; its result is not shown here"
+
+
+def _redacted(value: Any, redact: Callable[[Any], Any] | None) -> Any:
+    """``value`` as the agent's trace redactor leaves it (the stored trace holds that copy, the session its own)."""
+    if redact is None:
+        return value
+    try:
+        return redact(value)
+    except Exception:
+        return "…"
 
 
 def _span_ended_by_itself(span: Any) -> bool:
@@ -705,12 +739,22 @@ def _recovery_notice(
     cut short first, then fewer of the completed calls are listed, and fewer of those that may have run last
     (the next turn may have tools: those are the calls it must not repeat blind)."""
     items = [(None, text) for text in asked or ()]
+    taken = taken or []
     ran = bool(completed or unconfirmed)
     notice = ""
     for chars in (500, 200, 80, 30, 1):
-        notice = _notice_lines(completed, unconfirmed, items, taken or [], untraced, answered, chars, ran)
+        notice = _notice_lines(completed, unconfirmed, items, taken, untraced, answered, chars, ran)
         if limit is None or len(notice) <= limit:
             return notice
+    # Then fewer of the quoted entries, each list saying how many it leaves out: a label repeated for each of many
+    # short events filled the notice and pushed out what it says of the calls.
+    for keep in range(max(len(items), len(taken)) - 1, -1, -1):
+        notice = _notice_lines(
+            completed, unconfirmed, _cut_quotes(items, keep), _cut_quotes(taken, keep), untraced, answered, 30, ran
+        )
+        if len(notice) <= limit:
+            return notice
+    items, taken = _cut_quotes(items, 0), _cut_quotes(taken, 0)
     shown = {"completed": list(completed), "unconfirmed": list(unconfirmed)}
     for kind in ("completed", "unconfirmed"):
         while shown[kind] and len(notice) > limit:
@@ -719,10 +763,15 @@ def _recovery_notice(
                 key: _and_more(calls, len(completed if key == "completed" else unconfirmed))
                 for key, calls in shown.items()
             }
-            notice = _notice_lines(
-                listed["completed"], listed["unconfirmed"], items, taken or [], untraced, answered, 1, ran
-            )
+            notice = _notice_lines(listed["completed"], listed["unconfirmed"], items, taken, untraced, answered, 1, ran)
     return _fit(notice, limit)
+
+
+def _cut_quotes(items: list[tuple[str | None, str | None]], keep: int) -> list[tuple[str | None, str | None]]:
+    """The first ``keep`` of ``items``, with a last one that says how many are left out."""
+    if len(items) <= keep:
+        return items
+    return [*items[:keep], (f"and {len(items) - keep} more (left out for length)", None)]
 
 
 def _and_more(calls: list[str], total: int) -> list[str]:
@@ -1882,7 +1931,10 @@ class ChatSession:
             session._restore_events([event for event in snapshot.pending if event["id"] not in session._shown_events])
             session._requeue_kept_events(snapshot.in_flight["run_id"] if snapshot.in_flight is not None else None)
             if snapshot.in_flight is not None:
-                session._remember_taken(snapshot.in_flight)
+                # Also those an older snapshot lists as pending and the dead run's memory shows it took.
+                shown = [event for event in snapshot.pending if event["id"] in session._shown_events]
+                events = [*(snapshot.in_flight.get("events") or ()), *shown]
+                session._remember_taken({**snapshot.in_flight, "events": events})
             if session._parked and session._last_context is None:
                 session._last_context = await session._load_run(session.head)
                 if session._last_context is None:
@@ -2664,10 +2716,18 @@ class ChatSession:
         # recorded, the same id, tool and arguments as an earlier one included: a provider whose ids repeat
         # (``call_0``) gives a retry of a failed call exactly that, and the retry may have run (_tool_calls).
         in_flight["dispatches"] = seq = in_flight.get("dispatches", 0) + 1
-        recorded.extend(
-            {"id": call_id, "name": name, "input": _brief(arguments, 200), "seq": seq}
-            for call_id, name, arguments in calls
+        # Calls run before the turn's first model call (those a resume left pending, a slash command): their results
+        # are in what that call is given, not in what the turn's steps add after it (_tool_calls).
+        root = context.root_span()
+        llm_path = f"{root.path}.llm" if root is not None else None
+        before_model = root is not None and not any(
+            span.path == llm_path and span.parent_call_id == root.call_id for span in context._trace.as_records()
         )
+        for call_id, name, arguments in calls:
+            record = {"id": call_id, "name": name, "input": _brief(arguments, 200), "seq": seq}
+            if before_model:
+                record["before_model"] = True
+            recorded.append(record)
         # What the turn had of each user message steered into it (its input guardrails screened it as it took it),
         # stored with these calls before they run: a restart quotes no more of it (_named_for_recovery).
         texts: dict[str, str | None] | None = None
@@ -3258,7 +3318,9 @@ class ChatSession:
             self._restore_events([event for event in unshown if event not in acted_on])
             self._shown_events.update(event.get("id") for event in acted_on)
             # Calls the session recorded and the trace does not show (saved before them) are unconfirmed.
-            completed, unconfirmed = _tool_calls(context, calls)
+            completed, unconfirmed = _tool_calls(
+                context, calls, redact=getattr(context._tracing_provider, "_trace_redactor", None)
+            )
             notice = {"completed": completed, "unconfirmed": unconfirmed, "taken": self._named_for_recovery(acted_on)}
         if self.on_dead_turn == "drop":
             return "dropped"
