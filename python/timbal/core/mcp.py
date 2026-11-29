@@ -12,14 +12,15 @@ import os
 import re
 import secrets
 import string
+import threading
 import types
 import unicodedata
 import weakref
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Awaitable, Callable, Iterator, Mapping
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from functools import cached_property, partial
-from typing import Any, Literal, TypeVar
+from typing import Any, Literal, Self, TypeVar
 from urllib.parse import urlsplit
 
 # `override` was introduced in Python 3.12; use `typing_extensions` for compatibility with older versions
@@ -743,6 +744,108 @@ _CLOSE_ON_OWNER = (
     "(await asyncio.wrap_future(...) of it from async code)."
 )
 
+_IN_USE_ELSEWHERE = (
+    "MCP server {label!r} is in use on another event loop, which owns its session and locks until close() finishes "
+    "there or that loop closes: {what} cannot run on this one. Make the call on that loop, give this loop an MCPServer "
+    "of its own, or close() it on its loop first."
+)
+
+# Serializes claims, releases and shallow copies. Calls on the owning loop and abandoned coroutines' finalizers
+# leave this lock free. A forked child replaces it along with the claims (``_forget_claims_in_child``).
+_CLAIM_LOCK = threading.RLock()
+# A foreign close can invalidate a dropped connection's tool list while its owner is resolving again.
+# Cache reads, publication and invalidation hold this lock only for the in-memory state change.
+_TOOL_CACHE_LOCK = threading.RLock()
+
+
+@dataclass(eq=False)
+class _Claim:
+    """A server's claim (``MCPServer._claim``), kept by the server's id with a weak reference (a pydantic model is not
+    hashable), outside its model state: it is runtime state of that one object, so neither its copies nor its pickles
+    carry it (a copy is unclaimed), and a pickle made before claims existed needs nothing restored (review: a server
+    pickled on main failed on first use, and one claimed for a loop that closed no longer pickled). Dropped as the
+    server is collected. A forked child lets go of every one (``_forget_claims_in_child``).
+
+    ``owner``: the loop its session, locks and tool cache belong to. ``locks``: the loop its two locks were made for
+    (an asyncio lock contended once is bound to its loop for good, #349). Both are held weakly (``_loop_ref``): the
+    registry is global, and a loop that refers to its server (an application's exception handler holding it) was kept
+    alive with the server and the application for good (review). A loop collected has closed, and counts as none.
+    ``preparing``: its calls of the owning loop in
+    their auth's ``prepare()``, claimed and holding nothing else yet, which keep it there (``_release``). ``using``: its
+    tasks of the owning loop holding or waiting for one of its locks, close() aside (a connect, a tools listing, a
+    session reset, ``MCPServer._using``), for which a close() from another loop is refused (``_refuse_other_loops``,
+    #332), and a close() of the owning loop is not: one int, read from another thread in one step (review: read from
+    the locks and a count of the closes, a close() taking or just woken for the locks was taken for a task using the
+    server). Each owner gets its own claim, so a closed loop's coroutines finish counting on their original claim
+    even if another thread finalizes them during takeover.
+
+    Each reference is read once (review: read twice, a release between the two reads raised ``TypeError``)."""
+
+    ref: "weakref.ref[MCPServer]"
+    owner_ref: "Callable[[], asyncio.AbstractEventLoop | None] | None" = None
+    locks_ref: "Callable[[], asyncio.AbstractEventLoop | None] | None" = None
+    preparing: int = 0
+    using: int = 0
+
+    @property
+    def owner(self) -> asyncio.AbstractEventLoop | None:
+        ref = self.owner_ref
+        return None if ref is None else ref()
+
+    @owner.setter
+    def owner(self, loop: asyncio.AbstractEventLoop | None) -> None:
+        self.owner_ref = _loop_ref(loop)
+
+    @property
+    def locks(self) -> asyncio.AbstractEventLoop | None:
+        ref = self.locks_ref
+        return None if ref is None else ref()
+
+    @locks.setter
+    def locks(self, loop: asyncio.AbstractEventLoop | None) -> None:
+        self.locks_ref = _loop_ref(loop)
+
+
+def _loop_ref(loop: asyncio.AbstractEventLoop | None) -> "Callable[[], asyncio.AbstractEventLoop | None] | None":
+    """A weak reference to ``loop`` (``_Claim``), or a strong one for a loop that takes none."""
+    if loop is None:
+        return None
+    try:
+        return weakref.ref(loop)
+    except TypeError:
+        return lambda: loop
+
+
+_CLAIMS: "dict[int, _Claim]" = {}
+
+
+def _register_claim(server: "MCPServer") -> _Claim:
+    key = id(server)
+    claim = _Claim(weakref.ref(server, partial(_unclaimed, key)))
+    _CLAIMS[key] = claim
+    return claim
+
+
+def _forget_claims_in_child() -> None:
+    """In a forked child: every server lets go of the parent's claim, session and locks, closing nothing (the
+    transport is the parent's), so the child's first use opens a session of its own. Nothing protects the parent's
+    transport from tasks the child goes on running on an inherited loop: open MCP connections after forking."""
+    global _CLAIM_LOCK, _TOOL_CACHE_LOCK
+    _CLAIM_LOCK = threading.RLock()
+    _TOOL_CACHE_LOCK = threading.RLock()
+    for claim in list(_CLAIMS.values()):
+        server = claim.ref()
+        if server is not None:
+            server._forget_claim()
+
+
+def _unclaimed(key: int, _ref: "weakref.ref[MCPServer]") -> None:
+    _CLAIMS.pop(key, None)  # (the server is collected before its id can be another's)
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_forget_claims_in_child)
+
 
 class _RunConnection:
     """One run's ``service="api"`` connection (``MCPServer._project_connection``)."""
@@ -775,6 +878,11 @@ def _elsewhere(owner: asyncio.AbstractEventLoop | None, loop: asyncio.AbstractEv
     """Whether ``owner`` is another event loop than ``loop`` that has not closed: what it holds, only it can close
     (a loop that has closed took its sessions with it)."""
     return owner is not None and owner is not loop and not owner.is_closed()
+
+
+def _in_use(lock: asyncio.Lock | None) -> bool:
+    """Whether an asyncio lock is held or waited for: read from another thread, as close() refusing it reads it."""
+    return lock is not None and (lock.locked() or bool(getattr(lock, "_waiters", None)))
 
 
 def _gone(owner: asyncio.AbstractEventLoop | None, loop: asyncio.AbstractEventLoop) -> bool:
@@ -1253,6 +1361,31 @@ class MCPServer(ToolSet):
             _seen_auth_identity(self.auth),
         )
 
+    def __copy__(self) -> Self:
+        with _CLAIM_LOCK:
+            claim = _CLAIMS.get(id(self))
+            copied = super().__copy__()
+            if claim is not None:
+                # Still unowned, but discoverable by the fork hook before its first use.
+                _register_claim(copied).locks_ref = claim.locks_ref
+            return copied
+
+    @contextlib.contextmanager
+    def _using(self) -> Iterator[None]:
+        """Count a task of the owning loop that takes one of the server's locks, from before it waits for the lock to
+        after it lets go of it (``_Claim.using``): a connect, a tools listing, a session reset; close() is not counted.
+        Always finish on the original claim, including when another thread collects an abandoned coroutine."""
+        loop = asyncio.get_running_loop()
+        claim = _CLAIMS.get(id(self))
+        counted = claim is not None and claim.owner is loop
+        if counted:
+            claim.using += 1
+        try:
+            yield
+        finally:
+            if counted:
+                claim.using -= 1
+
     def _get_lock(self) -> asyncio.Lock:
         """Session lock: guards open/reset/close of the transport."""
         # Lazily create so model construction doesn't require a running loop.
@@ -1265,6 +1398,108 @@ class MCPServer(ToolSet):
         if self._tools_lock is None:
             self._tools_lock = asyncio.Lock()
         return self._tools_lock
+
+    @property
+    def _owner_loop(self) -> asyncio.AbstractEventLoop | None:
+        """The event loop the server's own session, locks and tool cache belong to (``_Claim.owner``), if any."""
+        claim = _CLAIMS.get(id(self))
+        return None if claim is None else claim.owner
+
+    @property
+    def _locks_loop(self) -> asyncio.AbstractEventLoop | None:
+        claim = _CLAIMS.get(id(self))
+        return None if claim is None else claim.locks
+
+    @property
+    def _preparing(self) -> int:
+        claim = _CLAIMS.get(id(self))
+        return 0 if claim is None else claim.preparing
+
+    def _claim(self, what: str) -> None:
+        """Claim the server's own session, locks and tool cache for the running event loop, before anything of them
+        can suspend: they belong to one loop at a time, from its first use there until close() finishes there or that
+        loop closes. On that loop this is one identity check. Another loop's use meanwhile is refused at once (#340):
+        the session's owner task, its anyio streams and its locks are bound to its loop, and a call from another
+        loop's thread worked only by luck. A loop that has closed is taken over, its session forgotten; the locks are
+        made anew for a loop they were not made for (#349: an asyncio lock contended once is bound to its loop)."""
+        loop = asyncio.get_running_loop()
+        claim = _CLAIMS.get(id(self))  # (a dict read: a pydantic private attribute costs about 0.8 us, every call)
+        if claim is not None and (owner := claim.owner_ref) is not None and owner() is loop:
+            return
+        ended = self._claim_here(loop, what)
+        if ended is not None:
+            self._read_owner_error(ended)  # (logged, so once no lock is held)
+
+    def _claim_here(self, loop: asyncio.AbstractEventLoop, what: str) -> asyncio.Task | None:
+        """``_claim``'s step under ``_CLAIM_LOCK``. Returns the owner of a loop that closed, when it has ended, for its
+        error to be read once the lock is let go of."""
+        ended = None
+        with _CLAIM_LOCK:
+            claim = _CLAIMS.get(id(self))
+            if claim is None:  # (registered before it is set: a fork between the two finds it, to let go of it)
+                claim = _register_claim(self)
+            owner = claim.owner
+            if owner is not loop:
+                if owner is None and (stray := self._owner_task) is not None and stray.get_loop() is not loop:
+                    # A session it holds unclaimed: a copy's, or one set by hand. Still running, it is that loop's; ended,
+                    # nothing of it is live, and it is forgotten (review: a copy of a closed server stayed refused).
+                    if stray.done() and not stray.get_loop().is_closed():
+                        self._forget_session(stray)  # (its own loop reads its error, in its done callback)
+                    else:
+                        owner = stray.get_loop()  # (taken over when that loop has closed, its error read)
+                if owner is not None and not owner.is_closed():
+                    raise RuntimeError(_IN_USE_ELSEWHERE.format(label=self._label, what=what))
+                if owner is not None:
+                    ended = self._take_over(owner)
+                if claim.owner_ref is not None:
+                    # Includes an owner whose weak reference expired. Late finalizers keep the old counters.
+                    claim = _CLAIMS[id(self)] = _Claim(claim.ref)
+                claim.owner = loop
+                if claim.locks is not loop:
+                    # A shallow copy on this loop shares both locks, even before the first tool listing.
+                    self._lock, self._tools_lock = asyncio.Lock(), asyncio.Lock()
+                    claim.locks = loop
+        return ended
+
+    def _take_over(self, gone: asyncio.AbstractEventLoop) -> asyncio.Task | None:
+        """What a loop that has closed held went with it (under ``_CLAIM_LOCK``): its session's references and its
+        owners still shutting down are forgotten. Returns its owner when it has ended, for its error to be read."""
+        task = self._owner_task
+        ended = None
+        if task is not None and task.get_loop() is gone:
+            self._forget_session(task)
+            ended = task if task.done() else None
+        for closing in list(self._owners_closing):
+            if closing.get_loop() is gone:
+                self._owners_closing.discard(closing)
+        return ended
+
+    def _release(self, loop: asyncio.AbstractEventLoop) -> None:
+        """At the end of a close() on the owning loop: another loop may claim the server once nothing of it is left
+        here, no session nor owner shutting down (a call that reconnected during the close keeps it here), and no lock
+        held or waited for (a call there would go on with the lock it waits for while the new owner made fresh ones,
+        opening a session beside the other's: review). The loop and the locks are let go of with it: kept, a closed
+        server no longer copied or pickled (review)."""
+        claim = _CLAIMS.get(id(self))
+        if claim is None or claim.owner is not loop:
+            return
+        closing = any(not task.done() and task.get_loop() is loop for task in list(self._owners_closing))
+        in_use = claim.preparing > 0 or _in_use(self._lock) or _in_use(self._tools_lock)
+        if self._owner_task is not None or closing or in_use:
+            return
+        with _CLAIM_LOCK:
+            if claim.owner is loop:
+                claim.owner = claim.locks = None
+                self._lock = self._tools_lock = None
+
+    def _forget_claim(self) -> None:
+        """A forked child's copy lets go of the parent's claim, session and locks (``_forget_claims_in_child``)."""
+        self._forget_session()
+        self._owner_task = None
+        self._owners_closing = set()
+        self._lock = self._tools_lock = None
+        claim = _CLAIMS[id(self)]
+        _CLAIMS[id(self)] = _Claim(claim.ref)
 
     @property
     def _label(self) -> str:
@@ -1751,15 +1986,16 @@ class MCPServer(ToolSet):
         Used when the server tells us it no longer knows our session: the owner task is
         alive and healthy, the transport is fine, but every request would 404 forever.
         """
-        async with self._get_lock():
-            if task is None or self._session_task is not task:
-                return  # somebody else already replaced or dropped it
-            closed = self._session_closed
-            self._owners_closing.add(task)  # before the refs go, as in close()
-            task.add_done_callback(self._owners_closing.discard)
-            self._forget_session()
-            if closed is not None:
-                await self._shutdown_owner(task, closed)
+        with self._using():
+            async with self._get_lock():
+                if task is None or self._session_task is not task:
+                    return  # somebody else already replaced or dropped it
+                closed = self._session_closed
+                self._owners_closing.add(task)  # before the refs go, as in close()
+                task.add_done_callback(self._owners_closing.discard)
+                self._forget_session()
+                if closed is not None:
+                    await self._shutdown_owner(task, closed)
 
     async def _open_session(self) -> ClientSession:
         """Open the transport in its own owner task. Caller must hold ``_get_lock()`` and check ``_session`` first."""
@@ -1854,23 +2090,28 @@ class MCPServer(ToolSet):
     def _session_alive(self) -> bool:
         return self._session is not None and self._session_task is not None and not self._session_task.done()
 
-    async def _connect(self) -> ClientSession:
+    async def _connect(self, what: str = "connect") -> ClientSession:
         """Establish connection and store session for reuse.
 
         Synchronized so parallel tool calls (agent multiplexing) don't each
         open a duplicate stdio subprocess / HTTP session and orphan the first.
         A session whose owner task has already finished (transport died, done
-        callback not yet run) counts as absent and is reopened.
+        callback not yet run) counts as absent and is reopened. On the loop that owns the server only (``_claim``),
+        checked as every connect begins, the fast path included: a call that paused before it (in its auth's
+        ``prepare()``) may find the server let go of and claimed by another loop since (review). No other loop can claim
+        it while a connect waits for the lock (``_release``).
         """
+        self._claim(what)
         if self._session_alive():
             return self._session  # type: ignore[return-value]
 
-        async with self._get_lock():
-            if self._session_alive():
-                return self._session  # type: ignore[return-value]
-            if self._session_task is not None and self._session_task.done():
-                self._forget_session()
-            return await self._open_session()
+        with self._using():
+            async with self._get_lock():
+                if self._session_alive():
+                    return self._session  # type: ignore[return-value]
+                if self._session_task is not None and self._session_task.done():
+                    self._forget_session()
+                return await self._open_session()
 
     async def _request(
         self,
@@ -1898,19 +2139,27 @@ class MCPServer(ToolSet):
           instead of waiting.
         - ``idempotent=True`` also retries once after a mid-request connection loss
           (``tools/list``); ``tools/call`` never does, the tool may have run.
+        - Only on the loop that owns the server (``_claim``), checked by each connect, and before the auth's
+          ``prepare()`` when there is one: from another loop the call is refused at once, nothing of it run.
         """
         if timeout is _USE_SERVER_TIMEOUT:
             timeout = self.timeout
         prepare = getattr(self.auth, "prepare", None)
         if prepare is not None:
-            await prepare()
+            self._claim(what)
+            claim = _CLAIMS[id(self)]
+            claim.preparing += 1  # (a call under way here, holding nothing yet: the server stays this loop's)
+            try:
+                await prepare()
+            finally:
+                claim.preparing -= 1
         # Two retries, each at most once: one after a lost answer (an idempotent request only: a tools/call may have
         # run), and one reset for a session the server no longer knows (it never saw that request). A retry after a
         # lost answer can be what finds the session gone (a server replaced after it sent a response's headers), so
         # the reset still has its turn then (review on #343).
         asked_again = reset = False
         while True:
-            session = await self._connect()
+            session = await self._connect(what)
             owner = self._session_task
             abort = call.abort if call is not None else None
             if call is not None:
@@ -1976,7 +2225,8 @@ class MCPServer(ToolSet):
             message.root, mcp_types.ToolListChangedNotification
         ):
             # Never swap tools mid-run: resolve() only refetches once the run id changes.
-            self._tools_stale = True
+            with _TOOL_CACHE_LOCK:
+                self._tools_stale = True
             logger.info(
                 "MCP server reported tools/list_changed; tool list refreshes on the next run",
                 server=self.name,
@@ -2358,26 +2608,15 @@ class MCPServer(ToolSet):
             ),
         )
 
-    def _tools_refresh_due(self, run_id: str | None) -> bool:
-        """A stale list is only refetched at a run boundary, so a run never sees the tool set change."""
-        if self._tools_cache is None:
-            return True
-        if not self._tools_stale:
-            return False
-        return run_id is None or run_id != self._tools_cache_run_id
-
-    def _reuse_tools_cache(self, run_id: str | None) -> list[Runnable]:
-        """Hand out the cached list and stamp it with the run that is now using it.
-
-        The stamp is what ``_tools_refresh_due`` compares against, so it must follow the
-        *latest* run that saw the list, not the one that fetched it. A long-lived server
-        reused across runs would otherwise treat a ``tools/list_changed`` arriving mid-run
-        B as a boundary (``B != A``) and swap the tool set under the LLM's feet.
-        """
-        assert self._tools_cache is not None
-        if run_id is not None:
-            self._tools_cache_run_id = run_id
-        return self._tools_cache
+    def _cached_tools(self, run_id: str | None) -> list[Runnable] | None:
+        """Reuse the list within a run, even after tools/list_changed. A foreign close may clear it concurrently."""
+        with _TOOL_CACHE_LOCK:
+            tools = self._tools_cache
+            if tools is None or (self._tools_stale and (run_id is None or run_id != self._tools_cache_run_id)):
+                return None
+            if run_id is not None:
+                self._tools_cache_run_id = run_id
+            return tools
 
     async def resolve(self) -> list[Runnable]:
         """See base class.
@@ -2394,23 +2633,26 @@ class MCPServer(ToolSet):
                 result = await server._request(lambda session: session.list_tools(), what="tools/list", idempotent=True)
             return [self._make_tool(tool) for tool in sorted(result.tools, key=lambda tool: tool.name)]
 
+        self._claim("resolve()")  # (before the cache: another loop's resolve() is refused, as its calls would be)
         run_context = get_run_context()
         run_id = run_context.id if run_context is not None else None
-        if not self._tools_refresh_due(run_id):
-            return self._reuse_tools_cache(run_id)
+        if (cached := self._cached_tools(run_id)) is not None:
+            return cached
 
-        async with self._get_tools_lock():
-            if not self._tools_refresh_due(run_id):
-                return self._reuse_tools_cache(run_id)
+        with self._using():
+            async with self._get_tools_lock():
+                if (cached := self._cached_tools(run_id)) is not None:
+                    return cached
 
-            result = await self._request(lambda session: session.list_tools(), what="tools/list", idempotent=True)
-            mcp_tools = sorted(result.tools, key=lambda t: t.name)
-            tools: list[Runnable] = [self._make_tool(mcp_tool) for mcp_tool in mcp_tools]
-            logger.info("Resolved MCP tools", server=self.name, tools=[t.name for t in tools])
-            self._tools_cache = tools
-            self._tools_cache_run_id = run_id
-            self._tools_stale = False
-            return tools
+                result = await self._request(lambda session: session.list_tools(), what="tools/list", idempotent=True)
+                mcp_tools = sorted(result.tools, key=lambda t: t.name)
+                tools: list[Runnable] = [self._make_tool(mcp_tool) for mcp_tool in mcp_tools]
+                logger.info("Resolved MCP tools", server=self.name, tools=[t.name for t in tools])
+                with _TOOL_CACHE_LOCK:
+                    self._tools_cache = tools
+                    self._tools_cache_run_id = run_id
+                    self._tools_stale = False
+                return tools
 
     async def close(self) -> None:
         """Close the MCP server connection. Safe from any task of the loop that owns it, in any order.
@@ -2448,19 +2690,38 @@ class MCPServer(ToolSet):
                 failed.append(result)  # its cause is said; what it left is counted below, once
         await self._settle_closes(loop)
         await self._wait_owners_closing(loop)
+        # Let go of last, once everything here is waited for, by a close() that got this far: a cut one has not done
+        # what it set out to (as on main, call close() again, which waits for what it left and then lets go). Let go
+        # of later, from a callback, it took the server from under a loop using it again (review).
+        self._release(loop)
         self._owed(loop, taken, session, ledger).raise_if_owed(self._label, failed)
 
     def _refuse_other_loops(self, loop: asyncio.AbstractEventLoop) -> None:
         """Raise, before close() touches anything, when the server's own session belongs to another event loop that
         has not closed (open, in its handshake, or still shutting down after a close() that was cut): its owner task,
-        locks and transport are bound to that loop. The owner reference is read first: a close there moves the owner
-        to ``_owners_closing`` before it lets go of the reference, so one of the two reads finds it. An owner task
+        locks and transport are bound to that loop. The count of tasks using it there is read first, then the owner
+        reference, then the owners shutting down, then the count again: a connect counts from before it publishes its
+        owner task until after, and a close there moves the owner to ``_owners_closing`` before it lets go of the
+        reference, so a server in use there all along is found by one of the reads when it changed hands once in
+        between (review: the count read last, a listing that connected and ended in between went unseen; read only
+        first, a call that began waiting to reconnect while the session shut down went unseen once that ended). Known
+        gap: a close() that stalls across two such changes can miss both (a version the owning loop bumps would be
+        needed), and then returns, leaving the server to that loop. An owner task
         that has ended is not refused: nothing of its session is live. Its loop may not have run the task's done
-        callback yet (paused, or busy in a callback); that callback forgets it (``_close_own_session``)."""
+        callback yet (paused, or busy in a callback); that callback forgets it (``_close_own_session``). A task holding
+        or waiting for a lock on the loop that owns the server is refused too (``_Claim.using``): it is using the server
+        there, with no session yet (a tools listing in its auth's ``prepare()``, a session being reset), and close()
+        would wait for that lock from this loop's thread for good (#332). That loop's own close()s are not counted:
+        they are left to close it."""
+        claim = _CLAIMS.get(id(self))
+        # A task there holding or waiting for a lock, its own close()s aside: those are left to close it (#348, review).
+        held = claim is not None and claim.using > 0 and _elsewhere(claim.owner, loop)
         owner = self._owner_task
         owners = [owner] if owner is not None and not owner.done() else []
         owners += [task for task in list(self._owners_closing) if not task.done()]
-        if any(_elsewhere(task.get_loop(), loop) for task in owners):
+        claim = _CLAIMS.get(id(self))  # takeover may have installed a new owner's counters
+        held = held or (claim is not None and claim.using > 0 and _elsewhere(claim.owner, loop))
+        if held or any(_elsewhere(task.get_loop(), loop) for task in owners):
             raise RuntimeError(
                 f"MCP server {self._label!r}: close() was called on another event loop than the one that owns its "
                 f"session, which alone can close it. {_CLOSE_ON_OWNER}"
@@ -2504,35 +2765,45 @@ class MCPServer(ToolSet):
         return left
 
     async def _close_own_session(self, loop: asyncio.AbstractEventLoop) -> None:
-        """The server's own session (a standalone server's), closed on this loop, which owns it and its locks. One of
-        a loop that has closed went with it: only the references are dropped, its error read, and the tool list and
-        the records of the calls that died with it cleared (``_drop_caches``: a call on a loop that has not closed
-        keeps its record).
+        """The server's own session (a standalone server's), closed on this loop, which owns it and its locks, or
+        claims them (``_claim``); close() lets another loop claim them once it is done (``_release``). One of a loop that
+        has closed went with it: only the references are dropped, its error read, and the tool list and the records
+        of the calls that died with it cleared (``_drop_caches``: a call on a loop that has not closed keeps its
+        record).
         One of another loop that still runs, its owner task ended (refused otherwise, ``_refuse_other_loops``), is
-        left to that loop: its done callback forgets it and reads its error. Nothing of a running loop's is written
-        here: it may publish a new session at any moment, with calls of its own in ``_inflight``, and no check made
-        here can stay true until a write after it. Known gap: letting go of a closed loop's reference is such a check
-        and write, so a handshake another thread starts between the two loses its owner reference (a strict xfail in
-        ``test_mcp.py``)."""
+        left to that loop: its done callback forgets it and reads its error, and the server stays that loop's. Nothing
+        of a running loop's is written here: it may publish a new session at any moment, with calls of its own in
+        ``_inflight``, and no check made here can stay true until a write after it. Two loops closing it at once (a
+        ``service="api"`` server shared by both, #348, where one waited for a lock the other held from its own thread):
+        the second finds the first closing it and leaves it to that one (``_refuse_other_loops``, ``_Claim.using``)."""
+        if _elsewhere(self._owner_loop, loop):
+            if self._owner_task is None:  # its transport dropped there, nothing of its session left: the caches
+                self._drop_caches()
+            return
         task = self._owner_task  # (a handshake under way, or the published session: one read)
         if task is None:
             # Its refs gone (an earlier close() forgot them and is still shutting it down, holding the locks): the
             # owner it signalled.
             closing = [owner for owner in list(self._owners_closing) if not owner.done()]
             task = closing[0] if closing else None
-        if task is not None and task.get_loop() is not loop:
-            if task.get_loop().is_closed():
-                # Its done callback will never run: forgotten here, its error read as a close on its loop reads it.
-                if self._session_task is task:
-                    self._forget_session(task)
-                elif self._owner_task is task:
-                    self._owner_task = None
-                if task.done():
-                    self._read_owner_error(task)
-                self._drop_caches()
+        if task is not None and _elsewhere(task.get_loop(), loop):
             return  # a running loop's (ended, or opened since close() began): that loop's to forget
-        # Nothing open nor opening is closed here too, which clears the caches.
-        await self._close_session_here()
+        # This loop's, or a closed loop's taken over (``_take_over``: its references forgotten, its error read) under
+        # the claim lock, which a handshake on another thread is claimed under first: a check and a write here could
+        # forget the owner reference of a handshake started in between (#340). Nothing open nor opening is closed
+        # here too, which clears the caches.
+        ended = None
+        with _CLAIM_LOCK:  # (the check and the claim in one step: another loop's close() may be claiming it now)
+            claimed = not _elsewhere(self._owner_loop, loop)
+            if claimed:
+                ended = self._claim_here(loop, "close()")  # (re-entrant, and not refused: no live loop owns it)
+        if ended is not None:
+            self._read_owner_error(ended)
+        if not claimed:  # another loop claimed it since the checks above, and closes it there (review)
+            if self._owner_task is None:
+                self._drop_caches()
+            return
+        await self._close_session_here()  # (close() lets go of the server once it has waited for everything here)
 
     async def _close_session_here(self) -> None:
         async with self._get_tools_lock(), self._get_lock():
@@ -2557,9 +2828,12 @@ class MCPServer(ToolSet):
         session each was sent on); the callbacks count only the calls whose request went out on their session
         (``_calls_on``). One by one, never ``clear()``: another loop may begin a call meanwhile (keys are never
         reused, ``_CALL_KEYS``)."""
-        self._tools_cache = None
-        self._tools_cache_run_id = None
-        self._tools_stale = False
+        with _TOOL_CACHE_LOCK:
+            # A foreign close may have observed a dropped transport before the owner reconnected.
+            if self._owner_task is None:
+                self._tools_cache = None
+                self._tools_cache_run_id = None
+                self._tools_stale = False
         for key, call in list(self._inflight.items()):
             if call.abort.get_loop().is_closed():
                 self._inflight.pop(key, None)
