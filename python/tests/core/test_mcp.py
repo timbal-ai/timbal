@@ -3,6 +3,7 @@ import contextlib
 import os
 import sys
 from contextlib import asynccontextmanager
+from functools import partial
 from unittest.mock import AsyncMock
 
 import httpx
@@ -3495,10 +3496,11 @@ class TestOneOwningLoop:
             stop()
 
     def test_a_close_its_loop_closed_under_leaves_no_count_behind(self, monkeypatch):
-        """The owning loop's close() waits for the tools lock behind a listing in its auth's ``prepare()``, and that loop
-        closes with both pending. Another loop takes the server over and lists in ``prepare()``, holding its tools lock:
-        a close() from a third loop is refused, as for any loop using the server (#332), the closed loop's close()
-        counting for nothing (review: its count stayed, and that close() returned while the server was in use)."""
+        """The owning loop's close() holds both locks, shutting a session down that never ends, and that loop closes
+        with it pending. Another loop takes the server over and lists in its auth's ``prepare()``, holding its tools
+        lock: a close() from a third loop is refused, as for any loop using the server (#332), the closed loop's
+        close() counting for nothing (review: its count stayed, and that close() returned while the server was in
+        use)."""
         import threading
         import time
         from types import SimpleNamespace
@@ -3510,9 +3512,7 @@ class TestOneOwningLoop:
 
         class Auth(httpx.Auth):
             async def prepare(self):
-                if asyncio.get_running_loop() is gone:
-                    await asyncio.Event().wait()  # a token fetch that never answers there
-                else:
+                if asyncio.get_running_loop() is not gone:
                     await asyncio.get_running_loop().run_in_executor(None, release_b.wait, 10)
 
         class Session:
@@ -3522,6 +3522,9 @@ class TestOneOwningLoop:
         async def run_session(_self, ready, closed):
             ready.set_result(Session())
             await closed.wait()
+            if asyncio.get_running_loop() is gone:
+                held.append(asyncio.Event())
+                await held[-1].wait()  # its shutdown never ends there
 
         def wait_for(condition):
             deadline = time.monotonic() + 10
@@ -3533,13 +3536,12 @@ class TestOneOwningLoop:
         server = MCPServer(transport="http", url="http://unused.test/mcp", auth=Auth())
         thread = threading.Thread(target=gone.run_forever, daemon=True)
         thread.start()
-        gone.call_soon_threadsafe(lambda: held.append(asyncio.ensure_future(server.resolve())))
-        wait_for(lambda: server._tools_lock is not None and server._tools_lock.locked())
-        gone.call_soon_threadsafe(lambda: held.append(asyncio.ensure_future(server.close())))
-        wait_for(lambda: mcp_module._CLAIMS[id(server)].closing == 1)  # in its locked step, waiting for the listing
+        asyncio.run_coroutine_threadsafe(server._connect(), gone).result(10)
+        held.append(asyncio.run_coroutine_threadsafe(server.close(), gone))
+        wait_for(lambda: mcp_module._CLAIMS[id(server)].closing == 1)  # holding both locks, shutting the session down
         gone.call_soon_threadsafe(gone.stop)
         thread.join(10)
-        gone.close()  # with both pending
+        gone.close()  # with it pending
         owner_loop, stop = TestCloseOnAnotherLoop.owner_thread()
         try:
             listing = asyncio.run_coroutine_threadsafe(server.resolve(), owner_loop)
@@ -3553,6 +3555,109 @@ class TestOneOwningLoop:
             release_b.set()
             stop()
             TestCloseOnAnotherLoop.collect_closed_loops_tasks(held)
+
+    def test_a_call_its_loop_closed_under_in_prepare_leaves_no_count_behind(self, monkeypatch):
+        """A call waits in its auth's ``prepare()`` on the owning loop, and that loop closes with it pending. Another loop
+        takes the server over, uses it and closes it, which lets go: the closed loop's call counts for nothing."""
+        import threading
+
+        opened, held = [], []
+        self.fake_session(monkeypatch, opened)
+        gone, entered = asyncio.new_event_loop(), threading.Event()
+
+        class Auth(httpx.Auth):
+            async def prepare(self):
+                if asyncio.get_running_loop() is gone:
+                    entered.set()
+                    await asyncio.Event().wait()  # a token fetch that never answers there
+
+        server = MCPServer(transport="http", url="http://unused.test/mcp", auth=Auth())
+        thread = threading.Thread(target=gone.run_forever, daemon=True)
+        thread.start()
+        gone.call_soon_threadsafe(
+            lambda: held.append(asyncio.ensure_future(server._request(self.where, what="tools/call")))
+        )
+        assert entered.wait(10)
+        gone.call_soon_threadsafe(gone.stop)
+        thread.join(10)
+        gone.close()  # with the call pending in prepare()
+
+        async def use_then_close():
+            await server._request(self.where, what="tools/call")
+            await server.close()
+
+        try:
+            asyncio.run(asyncio.wait_for(use_then_close(), 10))
+            assert server._owner_loop is None and len(opened) == 1
+        finally:
+            TestCloseOnAnotherLoop.collect_closed_loops_tasks(held)
+
+    def test_a_close_that_waited_across_a_fork_does_not_count_on_the_childs_claim(self, monkeypatch):
+        """A close() on the owning loop waits for the tools lock behind a listing in its auth's ``prepare()`` when the
+        process forks, the child going on running that loop. When the listing fails and the close() takes the locks,
+        it counts on the claim it began with, not on the child's fresh one, which it would leave counted for good
+        (review). Simulated: the fork hook is called as a fork calls it."""
+        import threading
+
+        from timbal.core import mcp as mcp_module
+
+        go_on = threading.Event()
+
+        class Auth(httpx.Auth):
+            async def prepare(self):
+                await asyncio.get_running_loop().run_in_executor(None, go_on.wait, 10)
+                raise RuntimeError("the token service is down")
+
+        owner_loop, stop = TestCloseOnAnotherLoop.owner_thread()
+        server = MCPServer(transport="http", url="http://unused.test/mcp", auth=Auth())
+        try:
+            listing = asyncio.run_coroutine_threadsafe(server.resolve(), owner_loop)
+            asyncio.run(until(lambda: server._tools_lock is not None and server._tools_lock.locked(), 10))
+            closing = asyncio.run_coroutine_threadsafe(server.close(), owner_loop)
+            asyncio.run(until(lambda: server._tools_lock._waiters, 10))  # the close waits behind the listing
+            monkeypatch.setattr(mcp_module, "_CLAIM_LOCK", mcp_module._CLAIM_LOCK)  # put back after the test
+            mcp_module._forget_claims_in_child()  # as in a forked child
+            child = mcp_module._CLAIMS[id(server)]
+            go_on.set()  # the listing fails, and the close takes the locks
+            with pytest.raises(RuntimeError, match="token service"):
+                listing.result(10)
+            closing.result(10)
+            assert child.closing == 0 and child.preparing == 0
+        finally:
+            go_on.set()
+            stop()
+
+    def test_a_call_left_by_a_loop_collected_unclosed_leaves_no_count_behind(self, monkeypatch):
+        """A call waits in its auth's ``prepare()`` on a loop dropped without close() and collected: the claim holds that
+        loop weakly, so the call's own end finds no owner to count for and leaves its count. A claim whose loop is gone
+        is that of a loop that closed: another loop that uses the server and closes it lets go of it (review: the count
+        stayed, and the server was that loop's for good). The collected loop is stood for by a dead reference: whether a
+        collection frees a loop at a given point is the collector's business, not this test's."""
+        import weakref
+
+        from timbal.core import mcp as mcp_module
+
+        opened = []
+        self.fake_session(monkeypatch, opened)
+        server = MCPServer(transport="stdio", command="unused")
+
+        class Collected:
+            pass
+
+        gone = Collected()
+        dead = weakref.ref(gone)
+        del gone
+        assert dead() is None
+        claim = mcp_module._Claim(weakref.ref(server, partial(mcp_module._unclaimed, id(server))))
+        claim.owner_ref, claim.preparing = dead, 1  # its call in prepare() counted, its loop collected
+        monkeypatch.setitem(mcp_module._CLAIMS, id(server), claim)
+
+        async def use_then_close():
+            await server._request(self.where, what="tools/call")
+            await server.close()
+
+        asyncio.run(asyncio.wait_for(use_then_close(), 10))
+        assert server._owner_loop is None and server._preparing == 0 and len(opened) == 1
 
     def test_a_fork_during_a_close_leaves_the_child_no_count(self, monkeypatch):
         """A fork comes while the owning loop's close() is in its locked step (shutting its session down). The child's
@@ -3591,6 +3696,61 @@ class TestOneOwningLoop:
         finally:
             teardown.set()
             stop()
+
+    def test_a_close_queued_behind_a_listing_does_not_hide_its_lock(self, monkeypatch):
+        """On the owning loop a listing waits in its auth's ``prepare()``, holding the tools lock, and a close() there
+        waits for that lock behind it. A close() from another loop is refused, as for any loop whose lock is in use
+        (#332): only locks the owner's close() holds are left to it (review: the queued close() counted as holding
+        them, and the other loop's close() returned with both still pending)."""
+        server, entered, gates = TestCloseOnAnotherLoop.preparing(monkeypatch)
+        owner_loop, stop = TestCloseOnAnotherLoop.owner_thread()
+        try:
+            listing = asyncio.run_coroutine_threadsafe(server.resolve(), owner_loop)
+            assert entered.wait(10)
+            closing = asyncio.run_coroutine_threadsafe(server.close(), owner_loop)
+            asyncio.run(until(lambda: server._tools_lock._waiters, 10))  # the close waits behind the listing
+            with pytest.raises(RuntimeError, match=TestCloseOnAnotherLoop.OWNS):
+                asyncio.run(asyncio.wait_for(server.close(), 10))
+            owner_loop.call_soon_threadsafe(gates["release"].set)
+            assert listing.result(10) == [] and closing.result(10) is None
+            assert server._owner_loop is None
+        finally:
+            if "release" in gates:
+                owner_loop.call_soon_threadsafe(gates["release"].set)
+            stop()
+
+    def test_a_claimed_server_and_its_loop_are_collected(self):
+        """A server claimed by a loop that closed, its loop holding the application that holds the server (its
+        exception handler), is collected with that loop and the application once nothing else refers to them, as on
+        main: the claims refer to loops weakly (review: the registry held the loop, and with it all three, for good)."""
+        import gc
+        import weakref
+
+        class App:
+            def __init__(self):
+                self.server = MCPServer(
+                    transport="http", url="http://unused.test/mcp", auth=_AuthWhoseTokenServiceIsDown()
+                )
+
+            def on_error(self, loop, context):
+                pass
+
+        app, refs = App(), {}
+
+        async def first_resolve_fails(app):
+            loop = asyncio.get_running_loop()
+            loop.set_exception_handler(app.on_error)
+            refs["loop"] = weakref.ref(loop)
+            try:
+                await app.server.resolve()
+            except RuntimeError:
+                pass
+
+        asyncio.run(first_resolve_fails(app))
+        refs["app"], refs["server"] = weakref.ref(app), weakref.ref(app.server)
+        del app
+        gc.collect()
+        assert {name: ref() is None for name, ref in refs.items()} == {"loop": True, "app": True, "server": True}
 
     def test_two_loops_closing_an_unused_server_at_once_both_succeed(self, monkeypatch):
         """An unused server is closed on two loops at once: one finds it free and is about to claim it as the other

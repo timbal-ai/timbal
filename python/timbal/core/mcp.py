@@ -765,16 +765,45 @@ class _Claim:
     server is collected. A forked child lets go of every one (``_forget_claims_in_child``).
 
     ``owner``: the loop its session, locks and tool cache belong to. ``locks``: the loop its two locks were made for
-    (an asyncio lock contended once is bound to its loop for good, #349). ``preparing``: its calls of the owning loop in
+    (an asyncio lock contended once is bound to its loop for good, #349). Both are held weakly (``_loop_ref``): the
+    registry is global, and a loop that refers to its server (an application's exception handler holding it) was kept
+    alive with the server and the application for good (review). A loop collected has closed, and counts as none.
+    ``preparing``: its calls of the owning loop in
     their auth's ``prepare()``, claimed and holding nothing else yet, which keep it there (``_release``); written by
     that loop alone. ``closing``: its close()s on the owning loop holding the locks, which a close() from another loop
     leaves to them instead of refusing (``_refuse_other_loops``)."""
 
     ref: "weakref.ref[MCPServer]"
-    owner: asyncio.AbstractEventLoop | None = None
-    locks: asyncio.AbstractEventLoop | None = None
+    owner_ref: "Callable[[], asyncio.AbstractEventLoop | None] | None" = None
+    locks_ref: "Callable[[], asyncio.AbstractEventLoop | None] | None" = None
     preparing: int = 0
-    closing: int = 0  # close()s of the owning loop in their locked step: their locks are not a use (``_in_use``)
+    closing: int = 0  # close()s of the owning loop holding both locks: their locks are not a use (``_in_use``)
+
+    @property
+    def owner(self) -> asyncio.AbstractEventLoop | None:
+        return None if self.owner_ref is None else self.owner_ref()
+
+    @owner.setter
+    def owner(self, loop: asyncio.AbstractEventLoop | None) -> None:
+        self.owner_ref = _loop_ref(loop)
+
+    @property
+    def locks(self) -> asyncio.AbstractEventLoop | None:
+        return None if self.locks_ref is None else self.locks_ref()
+
+    @locks.setter
+    def locks(self, loop: asyncio.AbstractEventLoop | None) -> None:
+        self.locks_ref = _loop_ref(loop)
+
+
+def _loop_ref(loop: asyncio.AbstractEventLoop | None) -> "Callable[[], asyncio.AbstractEventLoop | None] | None":
+    """A weak reference to ``loop`` (``_Claim``), or a strong one for a loop that takes none."""
+    if loop is None:
+        return None
+    try:
+        return weakref.ref(loop)
+    except TypeError:
+        return lambda: loop
 
 
 _CLAIMS: "dict[int, _Claim]" = {}
@@ -1352,7 +1381,7 @@ class MCPServer(ToolSet):
         made anew for a loop they were not made for (#349: an asyncio lock contended once is bound to its loop)."""
         loop = asyncio.get_running_loop()
         claim = _CLAIMS.get(id(self))  # (a dict read: a pydantic private attribute costs about 0.8 us, every call)
-        if claim is not None and claim.owner is loop:
+        if claim is not None and (owner := claim.owner_ref) is not None and owner() is loop:
             return
         ended = self._claim_here(loop, what)
         if ended is not None:
@@ -1367,6 +1396,11 @@ class MCPServer(ToolSet):
             if claim is None:  # (registered before it is set: a fork between the two finds it, to let go of it)
                 claim = _CLAIMS[id(self)] = _Claim(weakref.ref(self, partial(_unclaimed, id(self))))
             owner = claim.owner
+            if owner is None and claim.owner_ref is not None:
+                # Its loop was collected (never closed): it has closed, and what its calls counted went with it, their
+                # ends finding no owner to count for (review: the count stayed, and the server was the next loop's
+                # for good).
+                claim.preparing = claim.closing = 0
             if owner is not loop:
                 if owner is None and (stray := self._owner_task) is not None and stray.get_loop() is not loop:
                     # A session it holds unclaimed: a copy's, or one set by hand. Still running, it is that loop's; ended,
@@ -2732,26 +2766,32 @@ class MCPServer(ToolSet):
             if self._owner_task is None:
                 self._drop_caches()
             return
-        claim = _CLAIMS[id(self)]
-        claim.closing += 1
-        try:
-            await self._close_session_here()  # (close() lets go of the server once it has waited for everything here)
-        finally:
-            if claim.owner is loop:  # (one a closed loop left, closed later, counts for no one now)
-                claim.closing -= 1
+        await self._close_session_here()  # (close() lets go of the server once it has waited for everything here)
 
     async def _close_session_here(self) -> None:
+        loop = asyncio.get_running_loop()
+        claim = _CLAIMS.get(id(self))  # (the one it began on: a fork while it waits gives the child a fresh one)
         async with self._get_tools_lock(), self._get_lock():
-            task, closed = self._session_task, self._session_closed
-            if task is not None:
-                # Recorded before the refs go: a close() on another thread sees the session or its owner, never
-                # neither (it would take the locks on its own loop instead of refusing).
-                self._owners_closing.add(task)
-                task.add_done_callback(self._owners_closing.discard)
-            self._forget_session()
-            if task is not None and closed is not None:
-                await self._shutdown_owner(task, closed)
-            self._drop_caches()
+            # Counted while it holds both locks, and only then: a close() from another loop leaves locks this one holds
+            # to it, never those of a listing it waits behind (review: counted from before it had them, it hid them).
+            # Only on a claim this loop still owns: a fork, or its loop closing, while it waited leaves it none.
+            counted = claim is not None and claim.owner is loop
+            if counted:
+                claim.closing += 1
+            try:
+                task, closed = self._session_task, self._session_closed
+                if task is not None:
+                    # Recorded before the refs go: a close() on another thread sees the session or its owner, never
+                    # neither (it would take the locks on its own loop instead of refusing).
+                    self._owners_closing.add(task)
+                    task.add_done_callback(self._owners_closing.discard)
+                self._forget_session()
+                if task is not None and closed is not None:
+                    await self._shutdown_owner(task, closed)
+                self._drop_caches()
+            finally:
+                if counted and claim.owner is loop:  # (one a closed loop left counts for no one now)
+                    claim.closing -= 1
 
     def _drop_caches(self) -> None:
         """What every close() clears with the session: the tool list, and the records of the calls whose loop has
