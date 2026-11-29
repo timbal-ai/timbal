@@ -1754,9 +1754,15 @@ class MCPServer(ToolSet):
         dead: asyncio.Task | None = None
         with _HOME_LOCK:
             home = self._home
+            if home is not None and self._home_pid != _current_pid():
+                # Claimed in another process: a forked child, with the parent's loop object (an asyncio.Runner forked
+                # between two run() calls is the very loop running here) or a copy no thread runs. Taken over
+                # whatever loop it is: the parent's session is not this process's to use (review of #346).
+                dead = self._take_over_home(home)
+                home = None
             if home is not here:
-                if home is not None and (home.is_closed() or self._home_pid != _current_pid()):
-                    dead = self._take_over_home(home)  # (a forked child's copy of the parent's loop never runs)
+                if home is not None and home.is_closed():
+                    dead = self._take_over_home(home)
                 elif home is not None and (self._home_users > 0 or not self._nothing_at_home()):
                     return home
                 # The home moves here: nothing holds or waits for the locks (that is when a home is free), and an
@@ -1771,14 +1777,16 @@ class MCPServer(ToolSet):
             self._read_owner_error(dead)  # (it logs: not under the lock)
         return None
 
-    def _leave_home(self, loop: asyncio.AbstractEventLoop) -> None:
-        """An operation that entered the home on ``loop`` is over, and the home is handed back once nothing of the
-        server is left on it. One of a loop that has closed since, whose home was taken over (its coroutine closed by
-        the garbage collector), leaves nothing: its count went with it."""
-        if loop.is_closed() or self._home is not loop:
+    def _leave_home(self, loop: asyncio.AbstractEventLoop, pid: int) -> None:
+        """An operation that entered the home on ``loop`` in process ``pid`` (the home's ``_home_pid`` as it entered)
+        is over, and the home is handed back once nothing of the server is left on it. One whose home was taken over
+        since leaves nothing, its count went with it: one of a loop that has closed (its coroutine closed by the
+        garbage collector), or a parent's call that a fork left on the loop it keeps, ending in the child (review of
+        #346: it counted the child's own call out)."""
+        if loop.is_closed() or self._home is not loop or self._home_pid != pid:
             return  # (not under the lock: a collection on a thread that holds it may run this)
         with _HOME_LOCK:
-            if self._home is not loop:
+            if self._home is not loop or self._home_pid != pid:
                 return
             self._home_users -= 1
             if self._home_users <= 0 and self._nothing_at_home():
@@ -1859,17 +1867,23 @@ class MCPServer(ToolSet):
         and resets ``_session`` so the next ``_connect()`` reopens the transport.
         The tool cache stays valid: tool handlers reconnect through ``self``.
         """
+        error = None if task.cancelled() else task.exception()  # (read first: the home's connect may forget it first)
         if task is not self._session_task:
             return
-        error = None if task.cancelled() else task.exception()
-        if self._session_closed is not None and self._session_closed.is_set():
+        closed = self._session_closed  # (one read: the home's connect may forget the session meanwhile)
+        if closed is not None and closed.is_set():
             return  # close() / _reset_session() drive the state reset on that path
         logger.warning(
             "MCP session ended unexpectedly; reconnecting on next use",
             server=self.name,
             error=_describe_error(error) if error else None,
         )
-        self._forget_session()
+        # Only if it is still that session, checked under the home lock: its owner has ended, so another loop may have
+        # taken the home and published a session of its own since the check above (review of #346: this erased it,
+        # and its owner outlived close()). Logged first, never under the lock.
+        with _HOME_LOCK:
+            if self._session_task is task:
+                self._forget_session(task)
 
     async def _shutdown_owner(self, task: asyncio.Task, closed: asyncio.Event) -> None:
         closed.set()
@@ -1961,10 +1975,23 @@ class MCPServer(ToolSet):
                 if self._owner_task is task:
                     self._owner_task = None
             raise
-        # The owner reference stays as it was: the same task from the handshake on.
-        self._session = session
-        self._session_task = task
-        self._session_closed = closed
+        # The owner reference stays as it was: the same task from the handshake on. Published under the home lock, as
+        # the session of an owner that ended is forgotten (_on_session_task_done): that owner's loop may run its
+        # callback after another loop took the home and published a session of its own.
+        with _HOME_LOCK:
+            published = self._owner_task is task
+            if published:
+                self._session = session
+                self._session_task = task
+                self._session_closed = closed
+        if not published:
+            # Taken over while it shook hands: a forked child took over the loop this handshake was left on, and has
+            # (or will have) a session of its own. This one is not the server's: not published over the child's
+            # (review of #346), and not closed either, since its transport is the parent's.
+            raise ConnectionError(
+                f"MCP server '{self._label}' failed to connect: its handshake was taken over (a forked process took over "
+                "the loop it was left on)"
+            )
         task.add_done_callback(self._on_session_task_done)
         return session
 
@@ -1997,8 +2024,16 @@ class MCPServer(ToolSet):
         if not ready.cancelled() and (error := ready.exception()) is not None:
             logger.debug("MCP connect failed after its caller let go of it", server=self.name, error=str(error))
 
+    def _live_session(self) -> "ClientSession | None":
+        """The published session while its owner runs, read once: an ended owner's loop may forget it from its own
+        thread at any moment (``_on_session_task_done``), between two reads of a field (review of #346)."""
+        session, task = self._session, self._session_task
+        if session is None or task is None or task.done():
+            return None
+        return session
+
     def _session_alive(self) -> bool:
-        return self._session is not None and self._session_task is not None and not self._session_task.done()
+        return self._live_session() is not None
 
     async def _connect(self) -> ClientSession:
         """Establish connection and store session for reuse.
@@ -2008,14 +2043,19 @@ class MCPServer(ToolSet):
         A session whose owner task has already finished (transport died, done
         callback not yet run) counts as absent and is reopened.
         """
-        if self._session_alive():
-            return self._session  # type: ignore[return-value]
+        session = self._live_session()
+        if session is not None:
+            return session
 
         async with self._get_lock():
-            if self._session_alive():
-                return self._session  # type: ignore[return-value]
-            if self._session_task is not None and self._session_task.done():
-                self._forget_session()
+            session = self._live_session()
+            if session is not None:
+                return session
+            task = self._session_task
+            if task is not None and task.done():
+                with _HOME_LOCK:  # (its loop's own callback may forget it too)
+                    if self._session_task is task:
+                        self._forget_session(task)
             return await self._open_session()
 
     async def _request(
@@ -2072,7 +2112,7 @@ class MCPServer(ToolSet):
                 what=what,
                 call=call,
             )
-        here = asyncio.get_running_loop()
+        here, pid = asyncio.get_running_loop(), self._home_pid
         try:
             # Two retries, each at most once: one after a lost answer (an idempotent request only: a tools/call may have
             # run), and one reset for a session the server no longer knows (it never saw that request). A retry after a
@@ -2132,7 +2172,7 @@ class MCPServer(ToolSet):
                         continue
                     raise
         finally:
-            self._leave_home(here)
+            self._leave_home(here, pid)
 
     async def _run_at_home(
         self,
@@ -2158,6 +2198,8 @@ class MCPServer(ToolSet):
             # handed to a loop that would claim the home again (Bugbot on #346).
             return await run()
         if not loop.is_running():
+            if not self._holds_home(loop):  # (again: it may have let go and stopped since the check above)
+                return await run()
             raise RuntimeError(
                 f"MCP server {self._label!r}: its session, or work on it under way (opening it, listing its tools), "
                 f"belongs to an event loop that is not running (an asyncio.Runner between two run() calls), so {what} "
@@ -2669,7 +2711,7 @@ class MCPServer(ToolSet):
             if not prepared:
                 await self._prepare()  # (a home that closed or let go meanwhile is found anew by _run_at_home)
             return await self._run_at_home(home, lambda: self._refresh_tools(run_id, prepared=True), what="tools/list")
-        here = asyncio.get_running_loop()
+        here, pid = asyncio.get_running_loop(), self._home_pid
         try:
             async with self._get_tools_lock():
                 if not self._tools_refresh_due(run_id):
@@ -2691,7 +2733,7 @@ class MCPServer(ToolSet):
                 self._tools_stale = False
                 return tools
         finally:
-            self._leave_home(here)
+            self._leave_home(here, pid)
 
     async def close(self) -> None:
         """Close the MCP server connection. Safe from any task of the loop that owns it, in any order.
@@ -2712,18 +2754,19 @@ class MCPServer(ToolSet):
         # prepare(), #332); one that has closed (or a forked child's copy of the parent's) is taken over, before the
         # owners are looked at. A service="api" server has no session of its own, and its calls never take its locks:
         # it claims nothing, and close() on two loops at once works as before.
-        entered = self.service is None
+        entered = self.service is None or self._home is not None  # (a server switched to the platform once connected)
         if entered and self._enter_home() is not None:
             raise RuntimeError(
                 f"MCP server {self._label!r}: close() was called on another event loop than the one that owns its "
                 f"session or is using it (listing its tools, or opening or resetting its session), which alone can "
                 f"close it. {_CLOSE_ON_OWNER}"
             )
+        pid = self._home_pid if entered else None
         try:
             self._refuse_other_loops(loop)
         except BaseException:
-            if entered:
-                self._leave_home(loop)
+            if pid is not None:
+                self._leave_home(loop, pid)
             raise
         # The server's session's owner task, at whichever stage it is (handshake or published): one read.
         session = self._owner_task
@@ -2741,7 +2784,7 @@ class MCPServer(ToolSet):
                 ledger.add(task)
         # Shielded: a close() that is cancelled stops waiting, the closes go on (gather would cancel them).
         waits = asyncio.gather(
-            self._wait_loop_closes(), self._close_own_session_at_home(loop, entered), return_exceptions=True
+            self._wait_loop_closes(), self._close_own_session_at_home(loop, pid), return_exceptions=True
         )
         for result in await asyncio.shield(waits):
             if isinstance(result, BaseException):
@@ -2803,14 +2846,19 @@ class MCPServer(ToolSet):
         left.sessions = sum(1 for owner in still if not owner.done() and owner.get_loop() is loop)
         return left
 
-    async def _close_own_session_at_home(self, loop: asyncio.AbstractEventLoop, entered: bool) -> None:
-        """``_close_own_session``, leaving the home close() entered once it is done: also when close() is cut, since
-        the close goes on (shielded) and keeps using the locks."""
+    async def _close_own_session_at_home(self, loop: asyncio.AbstractEventLoop, pid: int | None) -> None:
+        """``_close_own_session``, leaving the home close() entered (in process ``pid``) once it is done: also when
+        close() is cut, since the close goes on (shielded) and keeps using the locks. A ``service="api"`` server with
+        nothing of its own at home entered none, and takes no lock: its caches are cleared and that is all, so close()
+        on two loops at once closes each loop's run connections without one waiting for the other's (review of #348:
+        loop B waited, from its thread, for a lock loop A's close() held)."""
+        if pid is None:
+            self._drop_caches()
+            return
         try:
             await self._close_own_session(loop)
         finally:
-            if entered:
-                self._leave_home(loop)
+            self._leave_home(loop, pid)
 
     async def _close_own_session(self, loop: asyncio.AbstractEventLoop) -> None:
         """The server's own session (a standalone server's), closed on this loop, which owns it and its locks. One of
@@ -2818,11 +2866,9 @@ class MCPServer(ToolSet):
         the records of the calls that died with it cleared (``_drop_caches``: a call on a loop that has not closed
         keeps its record).
         One of another loop that still runs, its owner task ended (refused otherwise, ``_refuse_other_loops``), is
-        left to that loop: its done callback forgets it and reads its error. Nothing of a running loop's is written
-        here: it may publish a new session at any moment, with calls of its own in ``_inflight``, and no check made
-        here can stay true until a write after it. Known gap: letting go of a closed loop's reference is such a check
-        and write, so a handshake another thread starts between the two loses its owner reference (a strict xfail in
-        ``test_mcp.py``)."""
+        left to that loop: its done callback forgets it and reads its error. A closed loop's references are let go of
+        under the home lock, which every publish takes; close() holds the home here, so no other loop publishes a
+        session meanwhile (before the home, a strict xfail pinned that race, #340)."""
         task = self._owner_task  # (a handshake under way, or the published session: one read)
         if task is None:
             # Its refs gone (an earlier close() forgot them and is still shutting it down, holding the locks): the
@@ -2832,10 +2878,12 @@ class MCPServer(ToolSet):
         if task is not None and task.get_loop() is not loop:
             if task.get_loop().is_closed():
                 # Its done callback will never run: forgotten here, its error read as a close on its loop reads it.
-                if self._session_task is task:
-                    self._forget_session(task)
-                elif self._owner_task is task:
-                    self._owner_task = None
+                # Under the home lock, as every forget of a session another loop may have replaced.
+                with _HOME_LOCK:
+                    if self._session_task is task:
+                        self._forget_session(task)
+                    elif self._owner_task is task:
+                        self._owner_task = None
                 if task.done():
                     self._read_owner_error(task)
                 self._drop_caches()

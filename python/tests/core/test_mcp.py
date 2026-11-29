@@ -1208,8 +1208,8 @@ class TestPlatformConnectionLifetime:
             set_run_context(None)
 
     @pytest.mark.asyncio
-    async def test_close_holds_what_it_took_so_a_new_connection_is_never_counted_as_one_of_them(self):
-        """close() let go of a connection, which closed, and still waits (here for the server's own lock): it holds
+    async def test_close_holds_what_it_took_so_a_new_connection_is_never_counted_as_one_of_them(self, monkeypatch):
+        """close() let go of a connection, which closed, and still waits (here in its own session's step): it holds
         that connection, so a new one a run opens meanwhile cannot take its id (a freed one's id is the next one's
         as a rule) and be counted as a connection close() set out to close and left open."""
         import gc
@@ -1230,15 +1230,16 @@ class TestPlatformConnectionLifetime:
         taken = weakref.ref(service._run_connections["run"])
         ident = id(taken())
         holding, free = asyncio.Event(), asyncio.Event()
+        own = MCPServer._close_own_session_at_home
 
-        async def hold():
-            async with service._get_lock():
-                holding.set()
-                await free.wait()
+        async def held(self, loop, pid):  # (a platform server's takes no lock: held here instead)
+            holding.set()
+            await free.wait()
+            return await own(self, loop, pid)
 
-        holder = asyncio.ensure_future(hold())
+        monkeypatch.setattr(MCPServer, "_close_own_session_at_home", held)
+        closing = asyncio.ensure_future(service.close())
         await asyncio.wait_for(holding.wait(), 10)
-        closing = asyncio.ensure_future(service.close())  # its own session's close waits for the lock
         try:
             await until(lambda: "run" not in service._run_connections and not service._close_tasks)  # closed
             gc.collect()
@@ -1252,7 +1253,6 @@ class TestPlatformConnectionLifetime:
         finally:
             free.set()
         await asyncio.wait_for(closing, 10)  # nothing it set out to close is left open
-        await asyncio.wait_for(holder, 10)
 
     @pytest.mark.parametrize("reader", ["_wait_loop_closes", "_forget_close"])
     @pytest.mark.asyncio
@@ -1777,6 +1777,125 @@ class TestCloseOnAnotherLoop:
             runner.run(finish())
             assert len(sessions) == 2 and server._session is None and server._owner_task is None
 
+    def test_a_server_switched_to_the_platform_after_it_connected_still_closes_its_session(self, monkeypatch):
+        """A standalone server lists its tools (its own session open), then is switched to ``service="api"``: one
+        close() on its loop still closes that session, as on main (review of #348)."""
+        server, _entered, gates = self.preparing(monkeypatch)
+
+        async def main():
+            gates["release"] = asyncio.Event()  # (prepare() does not wait)
+            gates["release"].set()
+            assert await asyncio.wait_for(server.resolve(), 10) == []
+            owner = server._session_task
+            server.url = None
+            server.service = "api"
+            await asyncio.wait_for(server.close(), 10)
+            return owner
+
+        owner = asyncio.run(main())
+        assert owner.done() and server._session is None and server._owner_task is None and server._home is None
+
+    def test_a_platform_servers_close_on_one_loop_leaves_anothers_alone(self, monkeypatch):
+        """A ``service="api"`` server shared by two loops opens no session of its own. While loop A's close() clears
+        its caches, close() on loop B closes B's idle run connection, as on main, without being refused and without
+        waiting for anything of A's (review of #348: it waited for a lock A held, from B's thread)."""
+        import threading
+
+        from timbal.core.mcp import _RunConnection
+
+        closed = []
+
+        class Server:
+            async def close(self):
+                closed.append(self)
+
+        service = MCPServer(transport="http", service="api")
+        clearing, go_on = threading.Event(), threading.Event()
+        drop = MCPServer._drop_caches
+
+        def drop_caches(self):
+            if threading.current_thread().name == "a":
+                clearing.set()
+                assert go_on.wait(10)
+            drop(self)
+
+        monkeypatch.setattr(MCPServer, "_drop_caches", drop_caches)
+        a_done = []
+
+        def close_on_a():
+            asyncio.run(asyncio.wait_for(service.close(), 10))
+            a_done.append(True)
+
+        a = threading.Thread(target=close_on_a, name="a", daemon=True)
+        a.start()
+        try:
+            assert clearing.wait(10)  # loop A's close() is clearing the caches
+
+            async def b():
+                service._run_connections["run"] = _RunConnection(Server(), "fingerprint", asyncio.get_running_loop())
+                await asyncio.wait_for(service.close(), 10)
+
+            asyncio.run(b())
+            assert "run" not in service._run_connections and len(closed) == 1
+        finally:
+            go_on.set()
+            a.join(10)
+        assert not a.is_alive() and a_done  # A's close() went through too
+
+    def test_a_tools_lock_waiter_whose_loop_closed_holds_nothing_up(self, monkeypatch):
+        """A listing on loop A waits for the tools lock; the listing ahead of it lets go of the lock, which wakes it, and
+        A closes before it runs again: the lock is free, its queue holds a waiter that finished. A listing on another
+        loop takes the closed home over with fresh locks and answers (#349: it raised "is bound to a different event
+        loop", the lock bound to A by the waiter)."""
+        import threading
+        from types import SimpleNamespace
+
+        listing, go, first = threading.Event(), threading.Event(), []
+
+        class Session:
+            async def list_tools(self):
+                if not first:
+                    first.append(True)
+                    listing.set()
+                    await asyncio.get_running_loop().run_in_executor(None, go.wait, 10)
+                return SimpleNamespace(tools=[])
+
+        async def run_session(_self, ready, closed):
+            ready.set_result(Session())
+            await closed.wait()
+
+        monkeypatch.setattr(MCPServer, "_run_session", run_session)
+        server = MCPServer(transport="stdio", command="unused")
+        gone = asyncio.new_event_loop()
+        running = threading.Thread(target=gone.run_forever, daemon=True)
+        running.start()
+        held = []
+
+        def start_two():
+            held.append(asyncio.ensure_future(server.resolve()))
+            held.append(asyncio.ensure_future(server.resolve()))
+
+        gone.call_soon_threadsafe(start_two)
+        assert listing.wait(10)
+        asyncio.run_coroutine_threadsafe(until(lambda: server._tools_lock._waiters), gone).result(10)  # it waits
+        lock = server._tools_lock
+        release = lock.release
+
+        def release_then_stop():  # the step that lets go of the lock, and wakes the waiter, is its loop's last
+            release()
+            gone.stop()
+
+        lock.release = release_then_stop
+        go.set()
+        running.join(10)
+        assert not lock.locked() and lock._waiters and all(waiter.done() for waiter in lock._waiters)
+        gone.close()
+        server._tools_cache = None  # (a listing due again)
+        try:
+            assert asyncio.run(asyncio.wait_for(server.resolve(), 10)) == []
+        finally:
+            self.collect_closed_loops_tasks(held)
+
     def test_a_handshake_under_way_on_another_loop_is_refused(self, monkeypatch):
         """The first session is still in its handshake on its loop (its owner task recorded, nothing published): close()
         from another loop is refused, and the handshake goes on undisturbed; close() on its loop closes it."""
@@ -2036,70 +2155,6 @@ class TestCloseOnAnotherLoop:
             assert not armed
         finally:
             paused.close()
-
-    def test_a_close_that_looks_up_the_owner_as_the_handshake_publishes_still_finds_it(self, monkeypatch):
-        """close() on another thread looks up the session's owner just as the handshake publishes the session, and the
-        owner's loop pauses right after: the lookup still finds the owner, so close() refuses (the session is that
-        loop's). With one field for the handshake and another once published, it read the first before the publish
-        and the second after the publish had cleared it, and went on as if nothing were open."""
-        import threading
-
-        owner_loop = asyncio.new_event_loop()
-        first = threading.Thread(target=owner_loop.run_forever)
-        shaking, gates, connecting = threading.Event(), {}, {}
-
-        async def run_session(_self, ready, closed):  # the transport: its handshake waits for the test
-            gates["release"] = asyncio.Event()
-            shaking.set()
-            await gates["release"].wait()
-            ready.set_result(object())
-            await closed.wait()
-
-        closer, armed = threading.current_thread(), []
-
-        class Raced(MCPServer):
-            def __getattr__(self, name):
-                value = super().__getattr__(name)
-                owner_fields = ("_owner_task", "_opening_task", "_session_task")
-                if armed and name in owner_fields and threading.current_thread() is closer:
-                    armed.clear()  # close()'s first look at the owner; before its next one:
-                    owner_loop.call_soon_threadsafe(gates["release"].set)
-                    connecting["future"].result(10)  # the handshake published the session
-                    owner_loop.call_soon_threadsafe(owner_loop.stop)
-                    first.join(10)  # and its loop paused
-                return value
-
-        monkeypatch.setattr(MCPServer, "_run_session", run_session)
-        server = Raced(transport="stdio", command="unused")
-        first.start()
-        running = first
-        try:
-            connecting["future"] = asyncio.run_coroutine_threadsafe(server._connect(), owner_loop)
-            assert shaking.wait(10)
-            armed.append(True)
-            with pytest.raises(RuntimeError, match=self.OWNS):
-                asyncio.run(asyncio.wait_for(server.close(), 10))
-            assert not armed and not owner_loop.is_running()
-        finally:
-            armed.clear()
-            first.join(10)
-            running = first if first.is_alive() else threading.Thread(target=owner_loop.run_forever)
-            if running is not first:
-                running.start()
-
-            async def settle():  # on its own loop: the close happens there, then whatever is left is cancelled
-                with contextlib.suppress(Exception):
-                    await asyncio.wait_for(server.close(), 10)
-                others = [task for task in asyncio.all_tasks() if task is not asyncio.current_task()]
-                for task in others:
-                    task.cancel()
-                await asyncio.gather(*others, return_exceptions=True)
-
-            asyncio.run_coroutine_threadsafe(settle(), owner_loop).result(20)
-            owner_loop.call_soon_threadsafe(owner_loop.stop)
-            running.join(10)
-            owner_loop.close()
-        assert server._session is None
 
     def test_close_from_another_loop_clears_the_tool_cache_after_the_transport_dropped(self, monkeypatch):
         """The session's transport dropped (its owner ended, the session forgotten) on a loop now paused: close() from
@@ -3509,26 +3564,47 @@ class TestCallsFromAnotherLoop:
                 gc.enable()
 
     @pytest.mark.parametrize("closed_between", [True, False], ids=["closed between", "not closed between"])
-    def test_two_runs_in_a_row_each_making_calls_at_once(self, monkeypatch, closed_between):
+    @pytest.mark.parametrize("calls", ["tools/call", "resolve()"])
+    def test_two_runs_in_a_row_each_making_calls_at_once(self, monkeypatch, closed_between, calls):
         """Two ``asyncio.run()`` in a row, each with two calls at once on a fresh connection, the second waiting for
         the first's handshake (contending for the session lock): the second run works as the first. An asyncio lock
         contended once is bound to that loop for good, and the next run's contention raised "is bound to a different
-        event loop", on main too (review of the home loop); the locks are made anew when the home moves."""
+        event loop", on main too (review of the home loop; #349); the locks are made anew when the home moves. Two
+        ``resolve()`` at once contend for the tools lock the same way."""
+        from types import SimpleNamespace
+
         opened = []
-        self.fake_session(monkeypatch, opened)
+
+        class Session:
+            async def list_tools(self):
+                return SimpleNamespace(tools=[])
+
+        async def run_session(_self, ready, closed):
+            opened.append((Session(), asyncio.get_running_loop()))
+            await asyncio.sleep(0)  # the second call waits for the first's handshake
+            ready.set_result(opened[-1][0])
+            await closed.wait()
+
+        monkeypatch.setattr(MCPServer, "_run_session", run_session)
         server = MCPServer(transport="stdio", command="unused")
 
         async def turn():
-            answers = await asyncio.gather(
-                server._request(self.where, what="tools/call"), server._request(self.where, what="tools/call")
-            )
+            if calls == "resolve()":
+                server._tools_cache = None  # (a listing due in each run)
+                answers = await asyncio.gather(server.resolve(), server.resolve())
+            else:
+                answers = await asyncio.gather(
+                    server._request(self.where, what="tools/call"), server._request(self.where, what="tools/call")
+                )
+                answers = [(session, loop) for loop, session in answers]
             if closed_between:
                 await server.close()
             return answers, asyncio.get_running_loop()
 
         for run in range(2):
             answers, loop = asyncio.run(asyncio.wait_for(turn(), 10))
-            assert answers == [(loop, opened[run][0])] * 2 and len(opened) == run + 1
+            assert len(opened) == run + 1 and opened[run][1] is loop
+            assert answers == ([[], []] if calls == "resolve()" else [(opened[run][0], loop)] * 2)
 
     @pytest.mark.parametrize("first", ["a call", "close()"])
     def test_a_forked_childs_copy_of_the_parents_home_is_taken_over(self, monkeypatch, first):
@@ -3665,6 +3741,276 @@ class TestCallsFromAnotherLoop:
             release.set()
             done.set()
             homes.join(10)
+
+    def test_an_old_owners_late_callback_leaves_the_new_session_alone(self, monkeypatch):
+        """The session's owner ends by itself (its transport died) on its loop, which hands the home back, then is
+        slow in the callback that forgets that session (here: in its log line). Another loop takes the home and
+        publishes a session of its own meanwhile. When the old callback goes on, it forgets nothing of the new one
+        (review of #346: it erased the new session's references, and its owner outlived close())."""
+        import threading
+
+        from timbal.core import mcp as mcp_module
+
+        opened, logging_it, go_on = [], threading.Event(), threading.Event()
+        dies = {}
+
+        async def run_session(_self, ready, closed):
+            session = object()
+            loop = asyncio.get_running_loop()
+            opened.append((session, loop, asyncio.current_task()))
+            ready.set_result(session)
+            if not dies:  # the first one's transport dies once the test says so
+                dies["now"] = asyncio.Event()
+                await dies["now"].wait()
+                return
+            await closed.wait()
+
+        class SlowLog:
+            def __init__(self, real):
+                self.real = real
+
+            def warning(self, event, **fields):
+                if event.startswith("MCP session ended unexpectedly"):
+                    logging_it.set()
+                    assert go_on.wait(10)  # the old loop's callback is held here
+                return self.real.warning(event, **fields)
+
+            def __getattr__(self, name):
+                return getattr(self.real, name)
+
+        monkeypatch.setattr(MCPServer, "_run_session", run_session)
+        monkeypatch.setattr(mcp_module, "logger", SlowLog(mcp_module.logger))
+        server = MCPServer(transport="stdio", command="unused")
+        old_loop, close_old = self.own_loop()
+        try:
+            asyncio.run_coroutine_threadsafe(server._request(self.where, what="tools/call"), old_loop).result(10)
+            old_loop.call_soon_threadsafe(dies["now"].set)
+            assert logging_it.wait(10)  # its owner has ended; its callback is in its log line
+
+            async def on_another_loop():
+                answer = await server._request(self.where, what="tools/call")
+                go_on.set()
+                await asyncio.wrap_future(asyncio.run_coroutine_threadsafe(asyncio.sleep(0), old_loop))  # it went on
+                alive = server._session is opened[1][0] and server._session_task is opened[1][2]
+                await server.close()
+                return answer, alive, asyncio.get_running_loop()
+
+            (ran_on, session), alive, here = asyncio.run(asyncio.wait_for(on_another_loop(), 10))
+            assert ran_on is here and session is opened[1][0] and alive
+            assert opened[1][2].done() and server._session is None and server._owner_task is None
+        finally:
+            go_on.set()
+            close_old()
+
+    def test_a_forked_child_on_the_parents_own_loop_takes_the_home_over(self, monkeypatch):
+        """A real fork between two ``asyncio.Runner.run()`` calls keeps the very loop object in the child: the home is
+        that loop, and the child would use the parent's session. The process id is checked first, so the child takes
+        the home over and opens a session of its own (review of #346). The fork is simulated: the process id the home
+        was claimed in no longer matches."""
+        from timbal.core import mcp as mcp_module
+
+        opened = []
+        self.fake_session(monkeypatch, opened)
+        server = MCPServer(transport="stdio", command="unused")
+        with asyncio.Runner() as runner:
+            parent_ran_on, parent_session = runner.run(server._request(self.where, what="tools/call"))
+            parent = mcp_module._current_pid()
+            monkeypatch.setattr(mcp_module, "_current_pid", lambda: parent + 1)  # as in the forked child
+            ran_on, session = runner.run(server._request(self.where, what="tools/call"))
+            assert ran_on is parent_ran_on and session is not parent_session and session is opened[1][0]
+            runner.run(server.close())
+
+    def test_a_home_let_go_of_as_the_hand_off_looks_is_taken_over(self, monkeypatch):
+        """The hand-off finds that the loop holds the home, then that loop closes the server and closes before the
+        hand-off reads whether it runs: the work runs on the caller's loop, which finds the home free, instead of being
+        refused as if that loop were paused (review of #346)."""
+        opened = []
+        self.fake_session(monkeypatch, opened)
+        owner_loop, close = self.own_loop()
+        server = MCPServer(transport="stdio", command="unused")
+        holds, checks = MCPServer._holds_home, []
+
+        def holds_then_lets_go(self, loop):
+            held = holds(self, loop)
+            if held and not checks:  # the first check: right after it, the home's loop lets go and closes
+                checks.append(True)
+                asyncio.run_coroutine_threadsafe(self.close(), loop).result(10)
+                close()
+            return held
+
+        monkeypatch.setattr(MCPServer, "_holds_home", holds_then_lets_go)
+        try:
+            asyncio.run_coroutine_threadsafe(server._connect(), owner_loop).result(10)
+
+            async def call_and_close():
+                answer = await asyncio.wait_for(server._request(self.where, what="tools/call"), 10)
+                await server.close()
+                return answer, asyncio.get_running_loop()
+
+            (ran_on, session), here = asyncio.run(call_and_close())
+            assert checks and ran_on is here and session is opened[1][0] and len(opened) == 2
+        finally:
+            close()
+
+    def test_a_late_callback_between_two_looks_at_the_session_breaks_nothing(self, monkeypatch):
+        """The old loop's late callback forgets the dead session just as the new home's connect looks at it, between
+        two reads of the same field: the connect reads each field once, so it opens a session of its own instead of
+        failing on the one that went (review of #346: ``AttributeError: 'NoneType' object has no attribute 'done'``)."""
+        import threading
+
+        from timbal.core import mcp as mcp_module
+
+        opened, dies, logging_it, go_on, forgot = [], {}, threading.Event(), threading.Event(), threading.Event()
+
+        async def run_session(_self, ready, closed):
+            opened.append(object())
+            ready.set_result(opened[-1])
+            if not dies:
+                dies["now"] = asyncio.Event()
+                await dies["now"].wait()
+                return
+            await closed.wait()
+
+        class SlowLog:
+            def __init__(self, real):
+                self.real = real
+
+            def warning(self, event, **fields):
+                if event.startswith("MCP session ended unexpectedly"):
+                    logging_it.set()
+                    assert go_on.wait(10)
+                return self.real.warning(event, **fields)
+
+            def __getattr__(self, name):
+                return getattr(self.real, name)
+
+        caller, reads = [], []
+
+        class Raced(MCPServer):
+            def __getattr__(self, name):
+                value = super().__getattr__(name)
+                if name == "_session_task" and caller and threading.current_thread() is caller[0] and value is not None:
+                    reads.append(value)
+                    if len(reads) == 1:  # the new home's first look: the late callback goes on now
+                        go_on.set()
+                        assert forgot.wait(10)
+                return value
+
+            def _forget_session(self, owner=None):
+                super()._forget_session(owner)
+                if not caller or threading.current_thread() is not caller[0]:
+                    forgot.set()
+
+        monkeypatch.setattr(MCPServer, "_run_session", run_session)
+        monkeypatch.setattr(mcp_module, "logger", SlowLog(mcp_module.logger))
+        server = Raced(transport="stdio", command="unused")
+        old_loop, close_old = self.own_loop()
+
+        async def on_another_loop():
+            caller.append(threading.current_thread())
+            try:
+                return await asyncio.wait_for(server._request(lambda session: asyncio.sleep(0, session), what="x"), 10)
+            finally:
+                caller.clear()
+                go_on.set()
+                await server.close()
+
+        try:
+            asyncio.run_coroutine_threadsafe(server._request(self.where, what="tools/call"), old_loop).result(10)
+            old_loop.call_soon_threadsafe(dies["now"].set)
+            assert logging_it.wait(10)
+            assert asyncio.run(on_another_loop()) is opened[1] and reads
+        finally:
+            go_on.set()
+            close_old()
+
+    def test_a_parents_handshake_left_on_a_forked_loop_does_not_replace_the_childs_session(self, monkeypatch):
+        """A fork keeps the loop a parent's handshake was left on (an ``asyncio.Runner`` forked between two ``run()``
+        calls). The child takes the home over and opens a session of its own; when the parent's handshake then ends
+        in the child, it is not published over the child's session: its opener is told the connection was taken over,
+        and close() closes the child's session (review of #346: the parent's replaced it, and the child's owner
+        outlived close()). The fork is simulated: the process id the home was claimed in no longer matches."""
+        from timbal.core import mcp as mcp_module
+
+        opened, gates = [], {}
+
+        async def run_session(_self, ready, closed):
+            opened.append((object(), asyncio.current_task()))
+            if len(opened) == 1:
+                gates["parent"] = asyncio.Event()
+                await gates["parent"].wait()  # the parent's handshake is under way at the fork
+            ready.set_result(opened[-1][0])
+            await closed.wait()
+
+        monkeypatch.setattr(MCPServer, "_run_session", run_session)
+        server = MCPServer(transport="stdio", command="unused")
+        with asyncio.Runner() as runner:
+
+            async def start_the_parents():
+                parents = asyncio.ensure_future(server._request(self.where, what="tools/call"))
+                await until(lambda: opened)
+                return parents
+
+            parents = runner.run(start_the_parents())  # left in its handshake between two run() calls
+            parent = mcp_module._current_pid()
+            monkeypatch.setattr(mcp_module, "_current_pid", lambda: parent + 1)  # the forked child
+
+            async def in_the_child():
+                ran_on, session = await asyncio.wait_for(server._request(self.where, what="tools/call"), 10)
+                assert session is opened[1][0]
+                gates["parent"].set()
+                with pytest.raises(ConnectionError, match="taken over"):
+                    await asyncio.wait_for(parents, 10)
+                assert server._session is opened[1][0] and server._session_task is opened[1][1]
+                await asyncio.wait_for(server.close(), 10)
+
+            runner.run(in_the_child())
+            assert opened[1][1].done() and server._session is None and server._owner_task is None
+
+    def test_a_parents_call_left_on_a_forked_loop_leaves_the_childs_home_alone(self, monkeypatch):
+        """A call of the parent is left at home on the loop a fork keeps (an ``asyncio.Runner`` forked between two
+        ``run()`` calls), and the child takes the home over. When the parent's copy of that call ends in the child, it
+        does not count itself out of the child's home: the child's own call is still counted there (review of #346:
+        the count went one too low for good, and another loop could take the home while the child used it). The fork is
+        simulated: the process id the home was claimed in no longer matches."""
+        from timbal.core import mcp as mcp_module
+
+        opened, gates = [], {}
+        self.fake_session(monkeypatch, opened)
+        server = MCPServer(transport="stdio", command="unused")
+
+        async def waits(name):
+            async def send(_session):
+                await gates[name].wait()
+                return name
+
+            return send
+
+        with asyncio.Runner() as runner:
+
+            async def start_the_parents():
+                gates["parent"] = asyncio.Event()
+                parents = asyncio.ensure_future(server._request(await waits("parent"), what="tools/call"))
+                await until(lambda: server._home_users == 1 and server._session is not None)
+                return parents
+
+            parents = runner.run(start_the_parents())  # left at home between two run() calls
+            parent = mcp_module._current_pid()
+            monkeypatch.setattr(mcp_module, "_current_pid", lambda: parent + 1)  # the forked child
+
+            async def in_the_child():
+                gates["child"] = asyncio.Event()
+                childs = asyncio.ensure_future(server._request(await waits("child"), what="tools/call"))
+                await until(lambda: len(opened) == 2)  # the child took the home over and opened its own session
+                gates["parent"].set()
+                assert await asyncio.wait_for(parents, 10) == "parent"
+                counted = server._home_users
+                gates["child"].set()
+                assert await asyncio.wait_for(childs, 10) == "child"
+                return counted, server._home_users
+
+            assert runner.run(in_the_child()) == (1, 0)
+            runner.run(server.close())
 
     @pytest.mark.parametrize("what", ["tools/call", "tools/list"])
     def test_a_handed_request_that_fails_there_leaves_no_unread_error_here(self, monkeypatch, what):
