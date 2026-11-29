@@ -2726,16 +2726,26 @@ class TestSteeredMessages:
         assert "4111-1111" not in notice
         assert "charge({'amount': 5}) → charged 5 to card [card]" in notice
 
-    async def test_a_calls_arguments_are_shown_as_the_trace_redactor_left_them(self, db):
+    @pytest.mark.parametrize("by", ["text", "field"])
+    async def test_a_calls_arguments_are_shown_as_the_trace_redactor_left_them(self, db, by):
         """A trace redactor masks the card in the stored request and span. The notice showed the call's arguments
-        from the session's own record of it, taken before any redaction: the card went into the recovery prompt."""
+        from the session's own record of it, taken before any redaction: the card went into the recovery prompt.
+        ``field``: a redactor that masks a field by its name, which a record holding the arguments as one string
+        cut at 200 characters gave nothing to match. The record is taken through the redactor as the call's
+        arguments, so the session store does not hold the card either."""
         from timbal.guardrails import trace_redactor
         from timbal.guardrails.builtins.keywords import KeywordGuard
 
+        def mask_card(value):
+            if isinstance(value, dict):
+                return {key: "[REDACTED]" if key == "card" else mask_card(item) for key, item in value.items()}
+            if isinstance(value, list):
+                return [mask_card(item) for item in value]
+            return value
+
         provider, store = db
-        redacting = provider.configured(
-            _trace_redactor=trace_redactor(KeywordGuard(banned=["4111-1111"], action="redact"))
-        )
+        redactor = trace_redactor(KeywordGuard(banned=["4111-1111"], action="redact")) if by == "text" else mask_card
+        redacting = provider.configured(_trace_redactor=redactor)
         gate = Gate()
 
         def model(messages):
@@ -2756,6 +2766,7 @@ class TestSteeredMessages:
         session = ChatSession(agent(), session_store=store)
         session.send("pay")
         await asyncio.wait_for(gate.entered.wait(), 30)
+        assert "4111-1111" not in str((await store.load(session.id)).in_flight["dispatched"])
         await crash(session)
         redacting.crashed = provider.crashed = False
         restored = await ChatSession.from_store(agent(), store, session.id)

@@ -695,7 +695,9 @@ _RESULT_WITHHELD = "finished; its result is not shown here"
 
 
 def _redacted(value: Any, redact: Callable[[Any], Any] | None) -> Any:
-    """``value`` as the agent's trace redactor leaves it (the stored trace holds that copy, the session its own)."""
+    """``value`` as the agent's trace redactor leaves it (the stored trace holds that copy, the session its own):
+    a call's arguments as ``_note_dispatch`` records them, and again as the notice shows a record (one written before
+    records were redacted holds them as a string)."""
     if redact is None:
         return value
     try:
@@ -2723,8 +2725,12 @@ class ChatSession:
         before_model = root is not None and not any(
             span.path == llm_path and span.parent_call_id == root.call_id for span in context._trace.as_records()
         )
+        # The arguments as the trace redactor leaves them, as a stored request holds them: a recovery notice shows
+        # them, and the session store has no redactor of its own. Given the arguments themselves (one that masks a
+        # field by its name has nothing to match in a string cut at 200 characters); it returns a copy.
+        redact = getattr(context._tracing_provider, "_trace_redactor", None)
         for call_id, name, arguments in calls:
-            record = {"id": call_id, "name": name, "input": _brief(arguments, 200), "seq": seq}
+            record = {"id": call_id, "name": name, "input": _brief(_redacted(arguments, redact), 200), "seq": seq}
             if before_model:
                 record["before_model"] = True
             recorded.append(record)
