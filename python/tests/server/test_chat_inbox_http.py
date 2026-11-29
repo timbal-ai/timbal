@@ -616,6 +616,38 @@ class TestReviewRound2On341:
             == 404
         )
 
+    def test_a_keyed_wake_to_the_serving_worker_reads_no_snapshot(self, client, monkeypatch):
+        """The session is served here, so it is this agent's: a keyed wake asks the store only for its key (an
+        unreadable snapshot does not make it a ``503``) (review on #341)."""
+        session_id = client.post("/chat/sessions", json={}).json()["session_id"]
+        store = client.app.state.chat_store
+
+        async def unreadable(session_id):
+            raise OSError("the snapshot cannot be read")
+
+        monkeypatch.setattr(store, "load", unreadable)
+        response = post(client, session_id, "wake", {"text": "check in"}, **{"Idempotency-Key": "here-1"})
+        assert response.status_code == 202 and response.json()["queued"] == "inbox", response.text
+
+    def test_a_keyed_retry_brings_back_a_session_nobody_serves(self, client, monkeypatch):
+        """A retry answered from the store still asks for the session, as any request does: one nobody serves (its
+        owner let it go, or died) is restored here, in the background, and what waits in it applied, without waiting
+        for a watch's round (here the watch and the sweep never come round) (review on #341)."""
+        import timbal.server.chat as chat_module
+
+        monkeypatch.setattr(chat_module, "_RESTORE_RETRY_S", 3600.0)
+        monkeypatch.setattr(chat_module, "_INBOX_SWEEP_S", 3600.0)
+        session_id = served_elsewhere(client)
+        key = {"Idempotency-Key": "fire-9"}
+        first = post(client, session_id, "wake", {"text": "check in"}, **key)
+        assert first.status_code == 202 and first.json()["queued"] == "inbox", first.text
+        store = client.app.state.chat_store
+        client.portal.call(store.release_lease, session_id, ELSEWHERE)  # its owner let it go: nobody serves it
+        again = post(client, session_id, "wake", {"text": "check in"}, **key)
+        assert again.status_code == 202 and again.json()["inbox_id"] == first.json()["inbox_id"], again.text
+        until(lambda: session_id in client.app.state.chat_sessions, what="the session restored here")
+        until(lambda: inbox_waiting(client, session_id) == 0, what="its wake applied")
+
     def test_a_keyed_post_to_a_session_this_worker_then_lets_go_is_applied(self, client, monkeypatch):
         """Keyed, the serving worker queues the wake in its own inbox; if it lets the session go before its drain
         takes it (idle reaping, a shutdown), the item is restored and applied all the same."""

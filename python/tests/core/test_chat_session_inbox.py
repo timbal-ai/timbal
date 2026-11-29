@@ -635,10 +635,12 @@ async def test_a_snapshot_from_before_the_inbox_restores_with_nothing_seen(tmp_p
 
 
 class TestTheDrainKeepsGoing:
-    async def test_an_unexpected_error_after_a_pull_does_not_stop_the_drain(self, db, monkeypatch):
+    @pytest.mark.parametrize("error", [RuntimeError, KeyError, IndexError])
+    async def test_an_unexpected_error_after_a_pull_does_not_stop_the_drain(self, db, monkeypatch, error):
         """Anything but the pull failing in a way the drain does not expect (a save, a snapshot, a store's ack raising
         something else): the drain goes on a round later. Stopped, the session kept its lease, and the wakes queued
-        for it (every keyed one goes through the inbox) waited until it was let go (review on #341)."""
+        for it (every keyed one goes through the inbox) waited until it was let go (review on #341). A ``KeyError``
+        or an ``IndexError`` too, though they are ``LookupError``s: only the store's own "no such session" ends it."""
         provider, store = db
         session = await stored_session(provider, store)
         real, failed = ChatSession._inbox_stored, []
@@ -646,7 +648,7 @@ class TestTheDrainKeepsGoing:
         async def once_broken(self, *args, **kwargs):
             if not failed:
                 failed.append(True)
-                raise RuntimeError("something unexpected, not a store error")
+                raise error("something unexpected, not a store error")
             return await real(self, *args, **kwargs)
 
         monkeypatch.setattr(ChatSession, "_inbox_stored", once_broken)

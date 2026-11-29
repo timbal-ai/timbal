@@ -334,6 +334,32 @@ async def _oversized(store: ChatSessionStore, session_id: str, item: dict[str, A
     return found[0]
 
 
+def _restore_soon(app: Any, agent: Any, store: ChatSessionStore, session_id: str) -> None:
+    """A keyed retry answered from the store needs nothing of the session, and asks for it all the same, as any
+    request does: one nobody serves (its owner died as its turn ran, or let it go) is restored here in the
+    background, so that its dead turn is recovered and what waits is applied, as a request that looked the session
+    up did at once. Best effort, off the retry's answer: a session this worker cannot restore is left to one that can
+    (a watch, the sweep, a start), and is logged. Cancelled at shutdown."""
+    if getattr(app.state, "chat_closing", False):
+        return
+    tasks: set[asyncio.Task] | None = getattr(app.state, "chat_restoring_soon", None)
+    if tasks is None:
+        tasks = app.state.chat_restoring_soon = set()
+
+    async def restore() -> None:
+        try:
+            if not await _held(store, session_id):
+                await asyncio.wait_for(_restore_once(app, agent, store, session_id), _STARTUP_DISCOVERY_S)
+        except (SessionLeased, LookupError):
+            pass  # served elsewhere now, or gone
+        except Exception as e:
+            logger.warning("chat_session_restore_failed", session_id=session_id, error=str(e) or type(e).__name__)
+
+    task = asyncio.get_running_loop().create_task(restore())
+    tasks.add(task)
+    task.add_done_callback(tasks.discard)
+
+
 async def _of_this_agent(request: Request, session_id: str) -> None:
     """The wake route's check before it queues for a session another worker holds, or answers a key: the stored
     session is open and this agent's, from its snapshot (a read, no lease), else the ``404``. Several agents can share
@@ -819,6 +845,7 @@ async def close_chat_sessions(app: Any) -> None:
     watches = list((getattr(app.state, "chat_queued_watch", None) or {}).items())
     names = ("chat_discovery", "chat_restore_retry", "chat_inbox_sweep")
     named = [(name, getattr(app.state, name, None)) for name in names]
+    named += [("chat_restoring_soon", task) for task in list(getattr(app.state, "chat_restoring_soon", None) or ())]
     for name, task in named + [(f"chat_queued_watch:{session_id}", task) for session_id, task in watches]:
         if task is not None and not task.done():
             task.cancel()
@@ -1200,7 +1227,10 @@ async def wake_session(request: Request, session_id: str) -> JSONResponse:
         body = await _body(request)
         text, policy, trigger = _wake_fields(body)
         item = _checked_wake_item(body, text, policy, trigger)
-        await _of_this_agent(request, session_id)
+        here = _sessions(request).get(session_id)
+        elsewhere = here is None or here.handed_off
+        if elsewhere:
+            await _of_this_agent(request, session_id)  # (a session served here is this agent's)
         store = _store(request)
         found = await _bounded(store.find_inbox_key(session_id, key), session_id)
         if found is not None:
@@ -1209,6 +1239,8 @@ async def wake_session(request: Request, session_id: str) -> JSONResponse:
             inbox_id, acked = found
             if not acked:
                 _watch_queued(request.app, _agent(request), store, session_id)  # still waiting: watched, as its post
+            if elsewhere:
+                _restore_soon(request.app, _agent(request), store, session_id)
             return _json({"queued": "inbox", "inbox_id": inbox_id, "session_id": session_id}, status_code=202)
         await _oversized(store, session_id, item, None)  # a new key: refused before anything is done for it
         session, held = await _session_or_held(request, session_id)

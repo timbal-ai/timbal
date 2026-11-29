@@ -3115,16 +3115,17 @@ class ChatSession:
                     # old by the time the lock is free (the route's apply_queued() held it, or a slow batch): applied
                     # and acked meanwhile, maybe past what the session remembers of what it applied (its window),
                     # and applied once more as a second wake.
-                    items = await store.pull_inbox(self.id, owner)
+                    try:
+                        items = await store.pull_inbox(self.id, owner)
+                    except SessionLeased as e:
+                        self._lose(str(e))
+                        return
+                    except LookupError:
+                        return  # the stored session is gone (the store's own answer, not a KeyError further on)
                     taken, fresh, outcome = await self._take_items(items) if items else ([], False, _INBOX_APPLIED)
                 if outcome is _INBOX_CLOSED:
                     return  # the session closed: the rest is left for its next owner
                 stored = await self._inbox_stored(store, owner, taken, fresh=fresh) if items else True
-            except SessionLeased as e:
-                self._lose(str(e))
-                return
-            except LookupError:
-                return  # the stored session is gone: nothing more is queued for it
             except Exception as e:
                 # What the drain does not expect (a save or a snapshot that raised something else, a store's own
                 # bug): tried again a round later, what it applied not applied twice. Ended here, the session kept

@@ -304,8 +304,8 @@ def test_a_keyed_wake_retried_through_another_worker_after_its_owner_died_is_app
     wake, and loses the answer: to the worker that does not serve the session, which queues it for the one that
     does, or to the owner itself, which queues it in its own inbox. The owner takes the wake and dies (SIGKILL)
     while its turn runs the tool. The routine retries with the same key through the worker still up: that is the
-    original inbox item, answered from the store; the session, recovered there once something asks for it, does
-    not apply the wake again (its tool ran once), and nothing is left waiting in the inbox."""
+    original inbox item, answered from the store, and the session is restored there (nobody serves it now): its
+    dead turn is recovered, the wake is not applied again (its tool ran once), and nothing waits in the inbox."""
     (workdir / "wake_agent.py").write_text(WAKE_AGENT)
     owner = Server(workdir, agent_file="wake_agent.py").start()
     other = Server(workdir, agent_file="wake_agent.py").start()
@@ -326,8 +326,8 @@ def test_a_keyed_wake_retried_through_another_worker_after_its_owner_died_is_app
         assert again.status_code == 202 and again.json()["inbox_id"] == inbox_id, again.text
 
         base = f"{other.url}/chat/sessions/{session_id}"
-        # The retry needed nothing of the session; asked for, it is restored there and its dead turn recovered.
-        assert httpx.get(base).status_code == 200
+        # The retry is answered from the store, and brings the session back there all the same: its dead turn is
+        # recovered without another request.
         until(lambda: (workdir / "notice.txt").exists(), timeout=60, what="the dead wake turn to be recovered")
         until(lambda: not httpx.get(base).json()["busy"], what="the session to go idle")
         assert (workdir / "charges.log").read_text().count("charged") == 1  # applied once: its tool ran once
