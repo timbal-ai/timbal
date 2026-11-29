@@ -919,6 +919,9 @@ class ChatSession:
         # How many of them are kept (the oldest go first); None while a restore puts them back, in its own order
         # (_keep_agent_messages_in).
         self._agent_messages_cap: int | None = _AGENT_MESSAGES_KEPT
+        # The number the last message from an agent got as it was taken (its envelope's ``arrived``): the order
+        # they came in, which a restore puts its receipts back in. Clocks can tie and step back; this cannot.
+        self._agent_messages_arrived = 0
         # The loop that serves the session (its worker's): a message from another agent is taken there, whichever
         # thread or loop sends it (receive_agent_message). Known once the session runs on one; set here, before
         # anything below can start the worker.
@@ -1366,6 +1369,10 @@ class ChatSession:
                     earlier.peer = {**earlier.peer, "aliases": [*aliases, given_id][-_AGENT_MESSAGE_ALIASES_KEPT:]}
                     self._persist()
             return {**earlier.receipt(), "duplicate": True}
+        # Its place among the messages from agents this session took, stored with it: a restore keeps the newest
+        # receipts by it (_keep_agent_messages_in). Added after the screening, which sees the envelope as sent.
+        self._agent_messages_arrived += 1
+        peer = {**peer, "arrived": self._agent_messages_arrived}
         try:
             # Urgent is the steering lane, and nothing more: no 'interrupt' policy, which would let another
             # agent's model cut a reply in flight (a call that shares this session speaks its events).
@@ -1409,15 +1416,29 @@ class ChatSession:
             self._agent_messages.popitem(last=False)
 
     def _keep_agent_messages_in(self, order: list[str]) -> None:
-        """At the end of a restore: the messages from other agents kept for dedupe, in the order the restore takes
-        them to have come (``order``, by event id: those the dead turn took, then those still pending, then those
-        posted after the snapshot, as :meth:`from_store` queues them), the oldest left out past the cap. Remembered
-        as each step of the restore came to them, the dead turn's older ones went in after newer pending ones and
-        pushed those out, and a sender's retry of one of those, once delivered, was a new message."""
+        """At the end of a restore: the messages from other agents kept for dedupe, in the order they came in, the
+        oldest left out past the cap. Remembered as each step of the restore came to them, the dead turn's older
+        ones went in after newer pending ones and pushed those out, and a sender's retry of one of those, once
+        delivered, was a new message. The order is the number each got as the session took it (its envelope's
+        ``arrived``), not where the snapshot lists it: a message for the next turn that came in before the urgent
+        ones the turn then took is older than they are. Messages from a snapshot written before that number first,
+        in the order :meth:`from_store` queues them (``order``, by event id: those the dead turn took, those still
+        pending, those posted after the snapshot): they came in before any that has one."""
         rank: dict[str, int] = {}
         for event_id in order:
             rank.setdefault(event_id, len(rank))
-        ordered = sorted(self._agent_messages.items(), key=lambda item: rank.get(item[1].id, len(rank)))
+
+        def arrived(event: SessionEvent) -> int | None:
+            number = (event.peer or {}).get("arrived")
+            return number if isinstance(number, int) and not isinstance(number, bool) else None
+
+        def came_in(item: tuple[tuple[str, str], SessionEvent]) -> tuple[int, int]:
+            number = arrived(item[1])
+            return (0, rank.get(item[1].id, len(rank))) if number is None else (1, number)
+
+        ordered = sorted(self._agent_messages.items(), key=came_in)
+        numbers = [number for _, event in ordered if (number := arrived(event)) is not None]
+        self._agent_messages_arrived = max([self._agent_messages_arrived, *numbers])
         self._agent_messages = OrderedDict(ordered[-_AGENT_MESSAGES_KEPT:])
         self._agent_messages_cap = _AGENT_MESSAGES_KEPT
 

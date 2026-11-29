@@ -2620,14 +2620,14 @@ class TestSteeredMessages:
         assert again.calls == 0 and restored.state()["pending"] == []
         await restored.close()
 
-    async def test_the_newest_message_from_an_agent_is_still_a_duplicate_after_a_restore(self, db):
-        """The dead turn took as many messages from an agent as the session keeps for dedupe, and one more came in
-        after them, still pending at the crash. The restore rebuilds what it keeps in the order they arrived: the
-        dead turn's last, ahead of the pending one, pushed that one out, and once delivered its sender's retry was
-        a new message, delivered again (on main it was a duplicate)."""
+    async def _many_from_an_agent_then_crashed(self, provider, store, *, waiting_first=False, unstamped=False):
+        """A dead turn that took as many messages from an agent as the session keeps for dedupe (``old_*``,
+        urgent, steered in), and one more that came in after them and was still pending at the crash
+        (``newest``). ``waiting_first``: one for the next turn (``early``) came in before all of them.
+        ``unstamped``: the snapshot is one written before messages got their ``arrived`` number. The session is
+        restored; returns it, the receipts first given and the gate to release."""
         from timbal.core.chat_session import _AGENT_MESSAGES_KEPT
 
-        provider, store = db
         first, second = Gate(), Gate()
 
         def model(messages):
@@ -2644,24 +2644,66 @@ class TestSteeredMessages:
         session = ChatSession(agent, session_store=store)
         session.send("start")
         await asyncio.wait_for(first.entered.wait(), 30)
+        receipts = {}
+        if waiting_first:
+            receipts["early"] = await session.receive_agent_message("early", sender="peer", message_id="early")
         for i in range(_AGENT_MESSAGES_KEPT):
-            await session.receive_agent_message(f"old {i}", sender="peer", message_id=f"old_{i}", priority="urgent")
+            receipts[f"old_{i}"] = await session.receive_agent_message(
+                f"old {i}", sender="peer", message_id=f"old_{i}", priority="urgent"
+            )
         first.release.set()
         await asyncio.wait_for(second.entered.wait(), 30)
-        newest = {"text": "newest", "sender": "peer", "message_id": "newest"}
-        original = await session.receive_agent_message(**newest)
+        if not waiting_first:
+            receipts["newest"] = await session.receive_agent_message("newest", sender="peer", message_id="newest")
         await crash(session)
         provider.crashed = False
-
+        if unstamped:
+            stale = await store.load(session.id)
+            for event in [*stale.in_flight["events"], *stale.pending]:
+                (event.get("peer") or {}).pop("arrived", None)
+            await store.save(stale, expect_version=stale.version)
         reader = Agent(name="agent", model=TestModel(responses=["read"]), tracing_provider=provider)
         restored = await ChatSession.from_store(reader, store, session.id, on_dead_turn="drop")
+        await records(restored, "turn_finished", 1, after=after_restore(restored))
+        return restored, receipts, second
+
+    @pytest.mark.parametrize("unstamped", [False, True], ids=["stamped", "older_snapshot"])
+    async def test_the_newest_message_from_an_agent_is_still_a_duplicate_after_a_restore(self, db, unstamped):
+        """The dead turn took as many messages from an agent as the session keeps for dedupe, and one more came in
+        after them, still pending at the crash. Remembered as the restore came to them, the dead turn's went in
+        last and pushed the pending one out, and once delivered its sender's retry was a new message, delivered
+        again (on main it was a duplicate). ``older_snapshot``: without their ``arrived`` numbers, in the order
+        the restore queues them."""
+        from timbal.core.chat_session import _AGENT_MESSAGES_KEPT
+
+        provider, store = db
+        restored, receipts, second = await self._many_from_an_agent_then_crashed(provider, store, unstamped=unstamped)
         try:
-            await records(restored, "turn_finished", 1, after=after_restore(restored))
-            retry = await restored.receive_agent_message(**newest)
-            assert (retry["duplicate"], retry["state"], retry["event_id"]) == (True, "delivered", original["event_id"])
-            # The oldest are the ones it no longer keeps.
+            retry = await restored.receive_agent_message("newest", sender="peer", message_id="newest")
+            assert (retry["duplicate"], retry["state"]) == (True, "delivered")
+            assert retry["event_id"] == receipts["newest"]["event_id"]
+            # The oldest is the one it no longer keeps.
             assert restored._agent_message("peer", "old_0") is None
             assert restored._agent_message("peer", f"old_{_AGENT_MESSAGES_KEPT - 1}") is not None
+            # A message taken now comes after all of them.
+            fresh = await restored.receive_agent_message("fresh", sender="peer", message_id="fresh")
+            assert restored._agent_message("peer", "fresh").peer["arrived"] > (0 if unstamped else _AGENT_MESSAGES_KEPT)
+            assert fresh["duplicate"] is False
+        finally:
+            second.release.set()
+            await restored.close()
+
+    async def test_a_message_that_waited_for_the_next_turn_is_older_than_those_steered_in_after_it(self, db):
+        """A message for the next turn came in before the urgent ones the dead turn then took: the oldest of them,
+        and the one a restore leaves out at the cap. Ordered by where the snapshot lists them, the pending one
+        came last and the first the turn took was left out, and its sender's retry was delivered again."""
+        provider, store = db
+        restored, receipts, second = await self._many_from_an_agent_then_crashed(provider, store, waiting_first=True)
+        try:
+            retry = await restored.receive_agent_message("old 0", sender="peer", message_id="old_0", priority="urgent")
+            assert (retry["duplicate"], retry["state"]) == (True, "delivered")
+            assert retry["event_id"] == receipts["old_0"]["event_id"]
+            assert restored._agent_message("peer", "early") is None
         finally:
             second.release.set()
             await restored.close()
