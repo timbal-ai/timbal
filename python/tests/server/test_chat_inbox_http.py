@@ -1417,6 +1417,25 @@ class TestAWakeTooLargeToQueue:
             assert [a["inbox_id"] for a in applied(records)] == [first.json()["inbox_id"]]
             assert len(wake_turns(records)) == 1 and state["turns"] == 1
 
+    @pytest.mark.parametrize("bad", ["too large", "bad key"])
+    def test_a_keyed_wake_is_checked_before_the_session_is_looked_up(self, client, bad):
+        """A keyed wake that cannot be queued is refused before anything is done for it: on a worker where nobody
+        holds the session, looking it up would restore it here (its lease taken, its worker and a recovery started)
+        for a request that is then refused (review on #341)."""
+        session_id = client.post("/chat/sessions", json={}).json()["session_id"]
+        session = client.app.state.chat_sessions.pop(session_id)
+        client.portal.call(lambda: session.close(keep=True))  # let go: nobody holds it
+        store = client.app.state.chat_store
+        if bad == "too large":
+            body, headers, status = {"text": "x" * (300 * 1024)}, {"Idempotency-Key": "big-1"}, 413
+        else:
+            body, headers, status = {"text": "go"}, {"Idempotency-Key": "k" * 300}, 400
+        response = post(client, session_id, "wake", body, **headers)
+        assert response.status_code == status, response.text
+        assert session_id not in client.app.state.chat_sessions  # not restored here
+        assert not client.portal.call(lambda: store.lease_held(session_id))
+        assert inbox_rows(client, session_id) == 0
+
     def test_a_keyed_wake_is_measured_as_it_would_be_queued(self, client):
         """What decides between queuing a keyed wake and a ``413`` is the item the inbox would get (``silent_ok``
         made a bool, an empty trigger as none), not the body as it came: a few bytes off, a wake at the cap was

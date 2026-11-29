@@ -3091,7 +3091,7 @@ class ChatSession:
         store = self._session_store
         assert store is not None
         owner = process_owner()
-        stale = 0
+        stale, said = 0, None
         while not self.closed and not self._lost:
             try:
                 items = await store.pull_inbox(self.id, owner, wait_s=_INBOX_WAIT_S)
@@ -3106,11 +3106,23 @@ class ChatSession:
                 continue
             if not items:
                 continue
-            async with self._inbox_lock:
-                taken, fresh, outcome = await self._take_items(items)
-            if outcome is _INBOX_CLOSED:
-                return  # the session closed: the rest is left for its next owner
-            stored = await self._inbox_stored(store, owner, taken, fresh=fresh)
+            try:
+                async with self._inbox_lock:
+                    taken, fresh, outcome = await self._take_items(items)
+                if outcome is _INBOX_CLOSED:
+                    return  # the session closed: the rest is left for its next owner
+                stored = await self._inbox_stored(store, owner, taken, fresh=fresh)
+            except Exception as e:
+                # What the drain does not expect (a save or a snapshot that raised something else, a store's own
+                # bug): tried again a round later, what it applied not applied twice. Ended here, the session kept
+                # its lease while nothing drained its inbox until it was let go.
+                error = str(e) or type(e).__name__
+                if error != said:  # once per cause, not once a round
+                    said = error
+                    logger.error("chat_session_inbox_drain_failed", session_id=self.id, error=error)
+                await asyncio.sleep(_INBOX_RETRY_S)
+                continue
+            said = None
             stale = 0 if fresh else stale + 1
             if not stored or stale > 1:
                 # Pulled again then: what it applied is not applied twice. Nothing new twice in a row: the items

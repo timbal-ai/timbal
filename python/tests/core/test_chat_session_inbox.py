@@ -550,6 +550,36 @@ async def test_a_snapshot_from_before_the_inbox_restores_with_nothing_seen(tmp_p
     await restored.close()
 
 
+class TestTheDrainKeepsGoing:
+    async def test_an_unexpected_error_after_a_pull_does_not_stop_the_drain(self, db, monkeypatch):
+        """Anything but the pull failing in a way the drain does not expect (a save, a snapshot, a store's ack raising
+        something else): the drain goes on a round later. Stopped, the session kept its lease, and the wakes queued
+        for it (every keyed one goes through the inbox) waited until it was let go (review on #341)."""
+        provider, store = db
+        session = await stored_session(provider, store)
+        real, failed = ChatSession._inbox_stored, []
+
+        async def once_broken(self, *args, **kwargs):
+            if not failed:
+                failed.append(True)
+                raise RuntimeError("something unexpected, not a store error")
+            return await real(self, *args, **kwargs)
+
+        monkeypatch.setattr(ChatSession, "_inbox_stored", once_broken)
+        try:
+            await store.post_inbox(session.id, "wake", wake_body("first"))
+            await records(session, "inbox_item")
+            await until(lambda: failed)
+            await store.post_inbox(session.id, "wake", wake_body("second"), idempotency_key="k2")
+            await records(session, "inbox_item", count=2)
+            await nothing_waiting(store, session.id)
+            assert not session._inbox_task.done()
+            await idle(session)
+            assert await echoes(provider, session) == ["echo: first", "echo: second"]
+        finally:
+            await session.close(keep=True)
+
+
 class TestStoresThatDoNotTakeTheAck:
     async def test_a_save_that_takes_only_kwargs_is_acked_apart(self, tmp_path):
         """It may not hand ``inbox_acked`` on: trusted, the ack it drops left the item to be applied on every pull."""

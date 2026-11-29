@@ -285,28 +285,16 @@ async def _queue(
     session: ``202 {"queued": "inbox", "inbox_id", "session_id"}``. That process applies it within moments and
     stores it before it is acked. A store without an inbox: the ``409`` as before.
 
-    ``key`` (the ``Idempotency-Key`` header): a repeat is the same item, for a day after its ack too. A full inbox is a ``429``. A store that does not answer, or fails: ``503`` without
-    ``Retry-After`` (the route's rule: only when nothing was accepted, and the post may have landed); a retry
-    with the same key is the same item."""
+    ``key`` (the ``Idempotency-Key`` header): a repeat is the same item, for a day after its ack too. A full inbox
+    is a ``429``. A store that does not answer, or fails: ``503`` without ``Retry-After`` (the route's rule: only
+    when nothing was accepted, and the post may have landed); a retry with the same key is the same item."""
     store = _store(request)
     if store is None or not store.supports_inbox:
         assert held is not None  # (a request this process serves comes here only with a store that has an inbox)
         raise held
-    try:
-        size = _queued_size(item)
-    except (TypeError, ValueError, UnicodeEncodeError) as e:  # (_answerable refused what JSON cannot carry)
-        raise HTTPException(status_code=400, detail=f"The request cannot be queued: {e}") from e
-    if size > MAX_INBOX_ITEM_BYTES:
-        # Read back whole by the session's owner, up to the inbox's cap of items: bounded as the platform's routes
-        # are. Not for a retry of a key already accepted: that is its item, whatever this body holds (a key is one
-        # item per session, as a post with it finds).
-        found = await _bounded(store.find_inbox_key(session_id, key), session_id) if key is not None else None
-        if found is None:
-            raise HTTPException(
-                status_code=413,
-                detail=f"The request is {size} bytes as queued; a queued request holds at most {MAX_INBOX_ITEM_BYTES}.",
-            )
-        return _json({"queued": "inbox", "inbox_id": found[0], "session_id": session_id}, status_code=202)
+    found = await _oversized(store, session_id, item, key)
+    if found is not None:
+        return _json({"queued": "inbox", "inbox_id": found, "session_id": session_id}, status_code=202)
     timeout = _store_timeout()
     agent = _agent(request)
     try:
@@ -334,6 +322,26 @@ async def _queue(
         raise HTTPException(status_code=503, detail=f"{why}. It may have been queued: {then}.") from e
     _watch_queued(request.app, agent, store, session_id)
     return _json({"queued": "inbox", "inbox_id": inbox_id, "session_id": session_id}, status_code=202)
+
+
+async def _oversized(store: ChatSessionStore, session_id: str, item: dict[str, Any], key: str | None) -> str | None:
+    """None when ``item`` fits in the inbox. One larger than an item may be (``MAX_INBOX_ITEM_BYTES``: read back whole
+    by the session's owner, up to the inbox's cap of items, bounded as the platform's routes are) is a ``413``, unless
+    ``key`` names an item already accepted: that item's id, whatever this body holds (a key is one item per session,
+    as a post with it finds). ``400`` for an item JSON cannot carry (``_answerable`` refused it first)."""
+    try:
+        size = _queued_size(item)
+    except (TypeError, ValueError, UnicodeEncodeError) as e:
+        raise HTTPException(status_code=400, detail=f"The request cannot be queued: {e}") from e
+    if size <= MAX_INBOX_ITEM_BYTES:
+        return None
+    found = await _bounded(store.find_inbox_key(session_id, key), session_id) if key is not None else None
+    if found is None:
+        raise HTTPException(
+            status_code=413,
+            detail=f"The request is {size} bytes as queued; a queued request holds at most {MAX_INBOX_ITEM_BYTES}.",
+        )
+    return found[0]
 
 
 def _queued_size(item: dict[str, Any]) -> int:
@@ -1091,19 +1099,15 @@ async def send_message(request: Request, session_id: str) -> JSONResponse:
     )
 
 
-async def _session_or_held(
-    request: Request, session_id: str
-) -> tuple[ChatSession | None, _HeldElsewhere | None, str | None]:
-    """The session, or None and why when another live process serves it and the store has an inbox (the route
-    queues the request); and the request's ``Idempotency-Key``. Without an inbox the ``409`` comes first, before
-    the body is read, and the header is not looked at, as before the inbox."""
+async def _session_or_held(request: Request, session_id: str) -> tuple[ChatSession | None, _HeldElsewhere | None]:
+    """The session, or None and why when another live process serves it and the store has an inbox (the wake route
+    queues the wake). Without an inbox the ``409`` comes first, before the body is read, as before the inbox."""
     try:
-        session, held = await _session(request, session_id), None
+        return await _session(request, session_id), None
     except _HeldElsewhere as error:
         if not _has_inbox(request):
             raise
-        session, held = None, error
-    return session, held, _idempotency_key(request) if _has_inbox(request) else None
+        return None, error
 
 
 def _has_inbox(request: Request) -> bool:
@@ -1186,13 +1190,23 @@ async def wake_session(request: Request, session_id: str) -> JSONResponse:
     "inbox_id", "session_id"}``, :func:`_queue`). With an ``Idempotency-Key`` it
     goes through the inbox on every worker, the one serving the session too: a
     retry with the key is the same item (the same ``inbox_id``) whichever worker
-    it reaches, for a day after it was applied, and a new one larger than an
-    item may be is a ``413`` before anything is done.
+    it reaches, for a day after it was applied. A keyed wake is checked whole
+    before anything is done for it (a new one larger than an item may be is a
+    ``413``), not after the session was looked up: where nobody holds it, that
+    restores it here.
     """
-    session, held, key = await _session_or_held(request, session_id)
+    key = _idempotency_key(request) if _has_inbox(request) else None
+    if key is not None:
+        body = await _body(request)
+        text, policy, trigger = _wake_fields(body)
+        item = _checked_wake_item(body, text, policy, trigger)
+        await _oversized(_store(request), session_id, item, key)  # (an accepted key's item is answered by _queue)
+        session, held = await _session_or_held(request, session_id)
+        return await _queue(request, session_id, held, "wake", item, key=key)
+    session, held = await _session_or_held(request, session_id)
     body = await _body(request)
     text, policy, trigger = _wake_fields(body)
-    if session is not None and key is None:
+    if session is not None:
         # A wake queued earlier comes first (of two with the same ``key`` the later one stands); and a copy that
         # finds its lease gone has let the session go: the wake is queued for the process that holds it now.
         if await _apply_queued(session):
@@ -1201,11 +1215,15 @@ async def wake_session(request: Request, session_id: str) -> JSONResponse:
             except _LetGo:
                 pass  # let go meanwhile: queued for whoever serves it now
         held = _HeldElsewhere(session_id)
+    return await _queue(request, session_id, held, "wake", _checked_wake_item(body, text, policy, trigger))
+
+
+def _checked_wake_item(body: dict[str, Any], text: Any, policy: Any, trigger: Any) -> dict[str, Any]:
+    """:func:`_wake_item`, or the ``400`` for a wake the session would refuse."""
     try:
-        item = _wake_item(body, text, policy, trigger)
+        return _wake_item(body, text, policy, trigger)
     except (ValueError, TypeError) as e:
         raise HTTPException(status_code=400, detail=str(e)) from e
-    return await _queue(request, session_id, held, "wake", item, key=key)
 
 
 def _wake_item(body: dict[str, Any], text: Any, policy: Any, trigger: Any) -> dict[str, Any]:

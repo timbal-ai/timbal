@@ -8,9 +8,9 @@ A lease (owner + expiry, renewed while the session is open) keeps two processes 
 and every save is a compare-and-swap on ``version`` that also checks the lease: an owner whose lease another
 process took (it expired, or renewing it failed) cannot write, so the new owner is never the one to give up.
 
-A store can also hold an **inbox** per session (``supports_inbox``): work another process takes for a session it
-does not serve (a message, a wake, a message from another agent), for the lease owner to apply. See
-:class:`ChatSessionStore`.
+A store can also hold an **inbox** per session (``supports_inbox``): a wake another process takes for a session it
+does not serve, for the lease owner to apply (the store takes the platform's three kinds; the server queues, and
+the session applies, only wakes). See :class:`ChatSessionStore`.
 """
 
 from __future__ import annotations
