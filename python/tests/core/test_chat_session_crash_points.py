@@ -18,10 +18,11 @@ process would restore it, driven until it is idle, and checked:
 - **the thread keeps its root**: ``root_run_id`` (the MCP session hint) is the run the thread started with,
   never a run that died and was run again under another id; restored from snapshots written before the field
   existed (``rooted_legacy``), it is that run or unknown;
-- **what another worker queued is applied once**: a message posted to the session's inbox (a worker that does not
-  serve the session took it, ``from_the_inbox``) whose post returned is in the conversation exactly once, also
-  when the store acks it apart from the save that stored it and the process dies in between
-  (``from_the_inbox_acked_apart``), and nothing is left waiting in the inbox.
+- **what another worker queued is applied once**: a wake posted to the session's inbox (a routine's wake that a worker
+  not serving the session took, ``from_the_inbox``) whose post returned is in the conversation exactly once and
+  its tool ran at most once, also when the store acks it apart from the save that stored it and the process dies
+  in between (``from_the_inbox_acked_apart``); a retry of its key through another worker, after the recovery, is
+  the same item; and nothing is left waiting in the inbox.
 
 Further sweeps: the process dies a second time, during the recovery; it shuts down in order at that write
 instead of dying; it lives on while the session store, or the trace store, is away for a stretch of writes; it
@@ -468,6 +469,7 @@ class Client:
         self.acked: dict[str, str] = {}  # event id -> text
         self.acked_wakes: list[str] = []
         self.acked_posts: dict[str, str] = {}  # inbox item id -> text (posted by another worker)
+        self.keyed_posts: dict[str, tuple[str, dict]] = {}  # Idempotency-Key -> (inbox item id, the wake posted)
         self.must_not_run: set[str] = set()  # tools an acknowledged stop has ruled out
         self.approved = False  # the client has said yes to what the session asked
         fault.stop = self.stop
@@ -520,17 +522,19 @@ class Client:
         return False
 
     async def post_to_inbox(self, text, *, key=None) -> bool:
-        """A message another worker queued for the session (``POST .../messages`` reaching a worker that does not
-        serve it). True: the post returned, so its sender was told it is queued."""
+        """A wake another worker queued for the session (``POST .../wake`` reaching a worker that does not serve it,
+        or with an ``Idempotency-Key``: a routine's). Every tool allowed, so a wake that asks for ``work`` runs it
+        and the ledger counts it. True: the post returned, so its sender was told it is queued."""
         if not self._alive():
             return False
+        wake = {"text": text, "key": None, "tool_policy": None, "silent_ok": True, "trigger": None}
         try:
-            item_id = await another_worker(self.path).post_inbox(
-                self.session.id, "message", {"text": text, "mode": None}, idempotency_key=key
-            )
+            item_id = await another_worker(self.path).post_inbox(self.session.id, "wake", wake, idempotency_key=key)
         except (LookupError, InboxFull):
             return False  # not stored yet (nothing to queue for), or the cap: refused, its sender was told
         self.acked_posts[item_id] = text
+        if key is not None:
+            self.keyed_posts[key] = (item_id, wake)
         return True
 
     def stop(self) -> None:
@@ -748,13 +752,11 @@ async def from_an_agent_urgently(c):
 
 
 async def from_the_inbox(c):
-    """Another worker queued messages for the session (the server's ``202 queued``): the first one's sender retried
-    it with its key (the same item), and the inbox lets ``INBOX_CAP`` wait, so the last post is refused if the
-    session has not taken the others by then. As ``from_the_inbox_acked_apart`` the store acks after the save.
-
-    The first is posted with the session idle. A message steered into a turn that then runs a tool is repeated
-    by a recovery whose trace store was away (the dead run's memory does not show it, so it is queued again):
-    that is so for a message sent to the session as well, and is not the inbox's (see CLAUDE.md, Known gaps)."""
+    """A routine's wakes, queued for the session by another worker (the server's ``202 queued``): the first one's
+    sender lost the answer and retried it with its key (the same item), and it runs a tool with an effect
+    (``work``), which must run once. The inbox lets ``INBOX_CAP`` wait, so the last post is refused if the session
+    has not taken the others by then. After every recovery the check retries each key again, through another
+    worker. As ``from_the_inbox_acked_apart`` the store acks after the save."""
     await c.send("check")  # stored, and leased here: a worker that does not serve it queues for it
     await c.settle()
     await c.post_to_inbox("work (queued)", key="q1")
@@ -896,7 +898,7 @@ async def run_once(tmp_path, scenario, durability, *faults):
             await fault.closing
             forget(session)
         acked, acked_wakes, must_not_run = client.acked, client.acked_wakes, client.must_not_run
-        acked_posts = client.acked_posts
+        acked_posts, keyed_posts = client.acked_posts, client.keyed_posts
         fault = faults.pop(0) if faults else Fault()
         provider = FaultySqlite.configured(_path=path, fault=fault, durability=durability)
         store = faulty_store(path, fault, legacy=legacy, acks_apart=acks_apart)
@@ -909,7 +911,7 @@ async def run_once(tmp_path, scenario, durability, *faults):
         fault.session = session
         client = Client(session, fault, calls, path)
         client.acked, client.acked_wakes, client.must_not_run = acked, acked_wakes, must_not_run
-        client.acked_posts = acked_posts
+        client.acked_posts, client.keyed_posts = acked_posts, keyed_posts
         await client.settle()
         await stalled(fault, session)
         writes.append(fault.writes)
@@ -956,8 +958,12 @@ async def _check(result, label):
     for text in set(client.acked_posts.values()):
         # Each text is posted once (or retried with its key: the same item), so it is in the conversation once.
         said = sum(texts(m).count(text) for m in memory if m.get("role") == "user" and RECOVERY not in texts(m))
-        assert said <= 1, f"{label}: the queued message {text!r} was applied {said} times"
-        assert said == 1 or f'"{text}"' in notices, f"{label}: queued message {text!r} was lost"
+        assert said <= 1, f"{label}: the queued wake {text!r} was applied {said} times"
+        assert said == 1 or f'"{text}"' in notices, f"{label}: queued wake {text!r} was lost"
+    for key, (item_id, wake) in client.keyed_posts.items():
+        # The routine that lost its answer retries once more, through another worker: the item it was given.
+        again = await another_worker(result["path"]).post_inbox(session.id, "wake", wake, idempotency_key=key)
+        assert again == item_id, f"{label}: a retry of the key {key!r} is another item ({again}, not {item_id})"
     assert not await inbox_waiting(result["path"], session.id), f"{label}: items left waiting in the inbox"
     twice = [event_id for event_id, count in taken.items() if count > 1]
     assert not twice, f"{label}: answered twice: {[client.acked.get(e, e) for e in twice]}"

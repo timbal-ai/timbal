@@ -5,7 +5,6 @@ import concurrent.futures
 import contextlib
 import copy
 import functools
-import hashlib
 import inspect
 import json
 import math
@@ -31,7 +30,6 @@ from ..state.background import (
     BackgroundEventLog,
     BackgroundTaskStore,
     SessionEvent,
-    _restored_records,
     adopt_background_store,
     forget_idle_background_store,
     session_continues_from,
@@ -105,7 +103,7 @@ _AGENT_MESSAGES_KEPT = 512
 _INBOX_WAIT_S = 20.0
 _INBOX_RETRY_S = 1.0
 # What applying an inbox item came to (ChatSession._apply_inbox).
-_INBOX_APPLIED, _INBOX_CLOSED, _INBOX_LATER = object(), object(), object()
+_INBOX_APPLIED, _INBOX_CLOSED = object(), object()
 # How often a message handed to a session on another loop checks that loop is still there (a loop closed after it
 # took the receive and before it ran it settles nothing by itself).
 _HANDOVER_CHECK_S = 0.25
@@ -411,171 +409,6 @@ def check_wake(
                 f"The wake's trigger cannot be stored ({error}): a durable session takes what JSON can carry."
             ) from None
     return text, key, policy, owned
-
-
-def check_agent_message(
-    text: Any, *, sender: Any, message_id: Any = None, reply_to: Any = None, priority: Any = "normal", hops: Any = 0
-) -> tuple[str, str, str | None, str | None]:
-    """:meth:`ChatSession.receive_agent_message`'s checks of the message itself, without a session (not the
-    recipient's own: who it ``accepts``, its guardrails): the text, sender and ids as it takes them. Raises
-    :class:`~timbal.core.peers.PeerRejected` (``invalid``). A server checks a message with it before queuing it
-    for the worker that serves the session."""
-    sender, message_id, reply_to = _check_envelope(sender, message_id, reply_to, priority, hops)
-    return _check_agent_text(text), sender, message_id, reply_to
-
-
-def _check_envelope(sender: Any, message_id: Any, reply_to: Any, priority: Any, hops: Any) -> tuple[str, Any, Any]:
-    from .peers import PeerRejected, _check_message_id, _check_name
-
-    try:
-        sender = _check_name(sender)
-    except ValueError as e:
-        raise PeerRejected("invalid", f"The sender's name: {e}") from None
-    message_id = _check_message_id(message_id, "message_id")
-    reply_to = _check_message_id(reply_to, "reply_to")
-    if priority not in ("normal", "urgent"):
-        raise PeerRejected("invalid", f"priority must be 'normal' or 'urgent', got {priority!r}")
-    if not isinstance(hops, int) or isinstance(hops, bool):
-        raise PeerRejected("invalid", "hops must be an integer.")
-    return sender, message_id, reply_to
-
-
-def _check_agent_text(text: Any) -> str:
-    from .peers import PeerRejected
-
-    text = text.strip() if isinstance(text, str) else ""
-    if not text:
-        raise PeerRejected("invalid", "A message from an agent needs text.")
-    if len(text) > MAX_SESSION_EVENT_CHARS:
-        raise PeerRejected("invalid", f"A message from an agent is limited to {MAX_SESSION_EVENT_CHARS} characters.")
-    return text
-
-
-async def screen_agent_message(agent: Any, text: str, *, sender: str, peer: dict[str, Any]) -> tuple[str, list[Any]]:
-    """``agent``'s input guardrails on a message from another agent (as on a user's prompt): the text they leave,
-    and the rails that fired, for the guardrail report of the run that takes it. A rail gets the message as
-    ``ctx.payload``, as for a prompt: a ``user`` message from ``source="agent"`` with the envelope
-    (``metadata.peer``). A block raises :class:`~timbal.core.peers.PeerRejected` (``blocked``). What the session
-    applies to a message it receives, and what a server applies before it queues one for the worker that serves
-    the session: nothing a rail of the recipient keeps out is written to the store."""
-    from ..guardrails.types import GuardrailContext, GuardrailStage
-    from ..types.message import SESSION_EVENT_KIND
-    from .peers import PeerRejected
-
-    runner = getattr(agent, "_guardrail_runner", None)
-    if runner is None or not runner.has_stage(GuardrailStage.INPUT):
-        return text, []
-    # Not marked as the runtime's own text (``is_runtime()``): a rail that lets the runtime's notices through
-    # must still screen another agent's words.
-    payload = Message(
-        role="user",
-        content=[TextContent(text=text)],
-        metadata={"source": "agent", "kind": SESSION_EVENT_KIND, "peer": dict(peer)},
-    )
-    ctx = GuardrailContext(stage=GuardrailStage.INPUT, agent_path=agent._path, payload=payload)
-    outcome = await runner.run_stage(GuardrailStage.INPUT, text, ctx)
-    if outcome.verdict is not None:
-        # No run exists yet to carry a guardrail report, so the log is the record. Not of the text: it is what
-        # the rail kept out (a card number, a secret).
-        logger.warning("agent_message_blocked", rail=outcome.rail.name, sender=sender, chars=len(text))
-        raise PeerRejected("blocked", f"Blocked by the recipient's {outcome.rail.name!r} guardrail.")
-    return outcome.text, list(outcome.triggered)
-
-
-def input_rails_digest(agent: Any) -> str:
-    """Which input rails ``agent`` screens with: a digest of each one's name, type, stages, actions and flags, in
-    order (:meth:`~timbal.guardrails.runner.GuardrailRunner.describe`), a function rail by its code
-    (:func:`_code_identity`). The same in every process of one deployment. A message a server screened as it queued
-    it is taken as screened only by an owner whose rails this names (a rolling deploy that added a rail, or changed
-    one's code, screens it again). Not told apart: a built-in rail configured otherwise (``DetectPII(types=...)``)."""
-    from ..guardrails.types import GuardrailStage
-
-    runner = getattr(agent, "_guardrail_runner", None)
-    rows = []
-    if runner is not None:
-        for rail, row in zip(runner.rails, runner.describe(), strict=True):
-            if GuardrailStage.INPUT.value not in row["stages"]:
-                continue
-            fn = getattr(rail, "fn", None)
-            if callable(fn):
-                # A function rail by its code, not its name: an unnamed lambda's is made of ``repr(fn)``, an address
-                # that differs in every process, and the workers' digests never matched. Its code also tells apart a
-                # rail whose logic a deploy changed, under the same name.
-                row = {**row, "fn": _code_identity(fn)}
-                if getattr(fn, "__name__", "") == "<lambda>":
-                    row["name"] = "<lambda>"
-            rows.append(row)
-    encoded = json.dumps(rows, sort_keys=True, separators=(",", ":"), default=str)
-    return hashlib.sha256(encoded.encode("utf-8")).hexdigest()[:32]
-
-
-def _code_identity(fn: Any) -> str:
-    """A callable as every process of one deployment knows it: its module, qualified name and compiled code (the
-    bytecode, names and constants, nested code too), never an address or a file path."""
-    import types
-
-    target = getattr(fn, "func", fn)  # (a functools.partial: its function)
-    module = getattr(target, "__module__", None) or type(target).__module__
-    qualname = getattr(target, "__qualname__", None) or type(target).__qualname__
-    code = getattr(target, "__code__", None)
-    if code is None:  # (an object with a __call__ of its own)
-        code = getattr(inspect.getattr_static(type(target), "__call__", None), "__code__", None)
-    if not isinstance(code, types.CodeType):
-        return f"{module}:{qualname}"
-    digest = hashlib.sha256()
-
-    def constant(value: Any) -> str:
-        if isinstance(value, types.CodeType):
-            feed(value)
-            return "<code>"
-        if isinstance(value, frozenset):  # (its order is the hash seed's, which differs per process)
-            return "frozenset(" + ",".join(sorted(constant(item) for item in value)) + ")"
-        if isinstance(value, tuple):
-            return "(" + ",".join(constant(item) for item in value) + ")"
-        return repr(value)
-
-    def feed(unit: types.CodeType) -> None:
-        digest.update(unit.co_code)
-        digest.update(repr((unit.co_names, unit.co_varnames, unit.co_freevars)).encode("utf-8"))
-        digest.update(",".join(constant(value) for value in unit.co_consts).encode("utf-8"))
-
-    feed(code)
-    return f"{module}:{qualname}:{digest.hexdigest()[:16]}"
-
-
-def screened_marker(agent: Any, triggered: list[Any], message_id: str | None) -> dict[str, Any]:
-    """What a server's queued message from another agent carries of its screening (``screened``): the rails that
-    screened it (:func:`input_rails_digest`), the records of those that fired, and the id it gave the message when
-    the sender gave none (the envelope those rails saw, not an id the sender gave)."""
-    from ..state.background import _storable_records
-
-    return {"rails": input_rails_digest(agent), "records": _storable_records(triggered), "message_id": message_id}
-
-
-def _taken_as_screened(agent: Any, marker: Any) -> dict[str, Any] | None:
-    """``marker`` (an item's ``screened``) as the owner takes it: the records and the envelope id, when it says this
-    agent's own rails screened the message; else None, and the message is screened here. Whoever can post to the
-    inbox is trusted with that, as with the store itself: a store whose routes take bodies from anyone else must drop
-    the field. Anything it cannot read (another shape, an earlier one, records that are not records) counts as none."""
-    from .peers import _check_message_id
-
-    if not isinstance(marker, dict) or marker.get("rails") != input_rails_digest(agent):
-        return None
-    records = marker.get("records")
-    if not isinstance(records, list) or not all(isinstance(record, dict) for record in records):
-        return None
-    message_id = marker.get("message_id")
-    try:
-        message_id = _check_message_id(message_id, "message_id") if message_id is not None else None
-    except Exception:
-        return None
-    return {"records": records, "message_id": message_id}
-
-
-def _inbox_event_id(item_id: str) -> str:
-    """The id of the event an inbox item becomes: the item's own (``in_…``), so that what a turn's stored memory
-    shows it took (``metadata.event_ids``) names the item too, whatever process applied it."""
-    return item_id if item_id.startswith("in_") else f"in_{item_id}"
 
 
 def _acks_in_its_saves(store: ChatSessionStore | None) -> bool:
@@ -1229,11 +1062,11 @@ class ChatSession:
         self._saver: asyncio.Task | None = None
         self._leased = False
         self._lease_task: asyncio.Task | None = None
-        # Work other processes queued for the session in its store (_drain_inbox, run by the lease task while
+        # Wakes other processes queued for the session in its store (_drain_inbox, run by the lease task while
         # this process holds the lease). What was applied, so that an item pulled again is not applied twice:
         # with a store that acks in the save itself, the ids whose ack has not landed yet (the next save carries
         # them); with one that acks apart, the last ids applied, stored in the snapshot (inbox_seen), at least
-        # as many as the store lets wait. And messages to cut for (now / interrupt) once they are stored.
+        # as many as the store lets wait.
         self._inbox_task: asyncio.Task | None = None
         self._acks_with_save = _acks_in_its_saves(session_store)
         self._inbox_unacked: dict[str, None] = {}
@@ -1242,9 +1075,8 @@ class ChatSession:
         # With a store that acks in its saves: the last ids applied here, also once acked (in memory only), so that
         # one a pull hands out again is not applied again (see _inbox_applied).
         self._inbox_recent: deque[str] = deque(maxlen=window)
-        self._inbox_cuts: list[tuple[SessionEvent, SendMode | None, int]] = []
-        # Items the session refused (a bad body, its guardrails, who it accepts): acked with their keys forgotten
-        # (ack_inbox(forget=True)), so that a retry is screened again; until then, not refused twice.
+        # Items the session refused (a body it cannot take, a kind it does not apply): acked with their keys
+        # forgotten (ack_inbox(forget=True)), so that a retry is checked again; until then, not refused twice.
         self._inbox_refused: dict[str, None] = {}
         # The drain and apply_queued() apply one item at a time, in the order the store holds them.
         self._inbox_lock = asyncio.Lock()
@@ -1330,11 +1162,6 @@ class ChatSession:
         ``defer_cut``: ``now`` and ``interrupt`` only queue the message; the caller cuts the running turn
         with :meth:`cut_for` once the message is stored (a route that may still answer "not accepted").
         """
-        return self._send(text, mode=mode, defer_cut=defer_cut)
-
-    def _send(
-        self, text: str, *, mode: SendMode | None = None, defer_cut: bool = False, event_id: str | None = None
-    ) -> SessionEvent:
         if self.closed:
             raise RuntimeError("The chat session is closed.")
         mode = mode or self.busy_mode
@@ -1342,14 +1169,10 @@ class ChatSession:
             raise ValueError(f"mode must be one of {list(SEND_MODES)}, got {mode!r}")
         busy = self.busy
         if mode == "interrupt":
-            event = self._store.post_event(
-                text, source="user", mode="followup", announce="interrupt", event_id=event_id
-            )
+            event = self._store.post_event(text, source="user", mode="followup", announce="interrupt")
         else:
             # 'now' joins the running turn like steer, after cutting what is in flight.
-            event = self._store.post_event(
-                text, source="user", mode="steer" if mode == "now" else mode, event_id=event_id
-            )
+            event = self._store.post_event(text, source="user", mode="steer" if mode == "now" else mode)
         self.last_activity = time.monotonic()
         self._record("message", event_id=event.id, text=event.text, mode=mode, busy=busy)
         self._watch(event)
@@ -1476,13 +1299,11 @@ class ChatSession:
         reply_to: str | None = None,
         priority: "PeerPriority" = "normal",
         hops: int = 0,
-        _screened: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Take a message another agent sent (:class:`~timbal.core.peers.AgentDirectory`); returns its receipt.
 
         Taken on the loop that serves the session, whichever thread or loop calls it: its guardrails run there,
-        and its worker is started there. Raises :class:`~timbal.core.peers.PeerRejected`. (``_screened``: the
-        session's own inbox, for an item a server screened as it queued it.)
+        and its worker is started there. Raises :class:`~timbal.core.peers.PeerRejected`.
         """
         from .peers import PeerRejected
 
@@ -1495,14 +1316,7 @@ class ChatSession:
             # that step and closes never runs, and the sender would be told "closed" for a message in the inbox.
             outcome: concurrent.futures.Future = concurrent.futures.Future()
             receive = self._receive_and_report(
-                outcome,
-                text,
-                sender=sender,
-                message_id=message_id,
-                reply_to=reply_to,
-                priority=priority,
-                hops=hops,
-                screened=_screened,
+                outcome, text, sender=sender, message_id=message_id, reply_to=reply_to, priority=priority, hops=hops
             )
             try:
                 handed = asyncio.run_coroutine_threadsafe(receive, loop)
@@ -1535,13 +1349,7 @@ class ChatSession:
                     raise  # the caller's own cancellation
                 raise PeerRejected("closed", "The agent's session stopped while it took the message.") from None
         return await self._receive_agent_message(
-            text,
-            sender=sender,
-            message_id=message_id,
-            reply_to=reply_to,
-            priority=priority,
-            hops=hops,
-            screened=_screened,
+            text, sender=sender, message_id=message_id, reply_to=reply_to, priority=priority, hops=hops
         )
 
     async def _receive_and_report(self, outcome: concurrent.futures.Future, text: str, **kwargs: Any) -> None:
@@ -1570,16 +1378,8 @@ class ChatSession:
         reply_to: str | None = None,
         priority: "PeerPriority" = "normal",
         hops: int = 0,
-        event_id: str | None = None,
-        screened: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """:meth:`receive_agent_message`, on the session's own loop.
-
-        ``screened``: a message the agent's input rails already screened where it was queued (a server, with this
-        same agent's rails, :func:`screen_agent_message`; :func:`_taken_as_screened`): ``{records, message_id}``, the
-        records of the rails that fired there and the envelope id they saw. Taken as it is and those recorded, not
-        screened a second time (every rail would run twice, a model's call too). That id is the envelope's, not one
-        the sender gave: it neither deduplicates nor stands as an alias.
 
         It reaches the agent as a ``source="agent"`` event: the next turn takes it (one starts if the session
         is idle), or with ``priority="urgent"`` the running turn does after its tool batch (``lane="next"``; it
@@ -1588,19 +1388,33 @@ class ChatSession:
         guardrails screen the text: a block, or a redaction that leaves nothing, refuses it. Raises
         :class:`~timbal.core.peers.PeerRejected`.
         """
-        from .peers import PeerRejected
+        from .peers import PeerRejected, _check_message_id, _check_name
 
         if self.closed:
             raise PeerRejected("closed", "The agent's session is closed.")
-        sender, message_id, reply_to = _check_envelope(sender, message_id, reply_to, priority, hops)
+        try:
+            sender = _check_name(sender)
+        except ValueError as e:
+            raise PeerRejected("invalid", f"The sender's name: {e}") from None
+        message_id = _check_message_id(message_id, "message_id")
+        reply_to = _check_message_id(reply_to, "reply_to")
+        if priority not in ("normal", "urgent"):
+            raise PeerRejected("invalid", f"priority must be 'normal' or 'urgent', got {priority!r}")
+        if not isinstance(hops, int) or isinstance(hops, bool):
+            raise PeerRejected("invalid", "hops must be an integer.")
         if self._peer is not None and not self._peer.accepts_from(sender):
             raise PeerRejected("not_accepted", f"{self._peer.name} does not take messages from {sender}.")
-        text = _check_agent_text(text)
+        text = text.strip() if isinstance(text, str) else ""
+        if not text:
+            raise PeerRejected("invalid", "A message from an agent needs text.")
+        if len(text) > MAX_SESSION_EVENT_CHARS:
+            raise PeerRejected(
+                "invalid", f"A message from an agent is limited to {MAX_SESSION_EVENT_CHARS} characters."
+            )
         earlier = self._agent_messages.get((sender, message_id)) if message_id else None
         if earlier is not None:
             return {**earlier.receipt(), "duplicate": True}
-        envelope_id = screened.get("message_id") if screened is not None else None
-        given_id, message_id = message_id, message_id or envelope_id or f"am_{uuid7(as_type='hex')}"
+        given_id, message_id = message_id, message_id or f"am_{uuid7(as_type='hex')}"
         peer = {
             "from": sender,
             "message_id": message_id,
@@ -1608,10 +1422,7 @@ class ChatSession:
             "priority": priority,
             "hops": max(0, hops),
         }
-        if screened is None:
-            screened, triggered = await self._screen_agent_message(text, sender, peer)
-        else:
-            screened, triggered = text, _restored_records(screened["records"])
+        screened, triggered = await self._screen_agent_message(text, sender, peer)
         # The screening may have taken a while: the session may be gone, and a copy of the message may have
         # arrived meanwhile (a sender's retry). From here to the post nothing awaits.
         if self.closed:
@@ -1647,7 +1458,7 @@ class ChatSession:
             # Urgent is the steering lane, and nothing more: no 'interrupt' policy, which would let another
             # agent's model cut a reply in flight (a call that shares this session speaks its events).
             event = self._store.post_event(
-                screened, source="agent", peer=peer, lane="next" if priority == "urgent" else "later", event_id=event_id
+                screened, source="agent", peer=peer, lane="next" if priority == "urgent" else "later"
             )
         except ValueError as e:
             raise PeerRejected("invalid", str(e)) from None
@@ -1686,7 +1497,32 @@ class ChatSession:
             self._agent_messages.popitem(last=False)
 
     async def _screen_agent_message(self, text: str, sender: str, peer: dict[str, Any]) -> tuple[str, list[Any]]:
-        return await screen_agent_message(self._agent, text, sender=sender, peer=peer)
+        """The agent's input guardrails on a message from another agent (as on a user's prompt): the text they
+        leave, and the rails that fired, for the guardrail report of the run that takes it. A rail gets the message
+        as ``ctx.payload``, as for a prompt: a ``user`` message from ``source="agent"`` with the envelope
+        (``metadata.peer``)."""
+        from ..guardrails.types import GuardrailContext, GuardrailStage
+        from ..types.message import SESSION_EVENT_KIND
+        from .peers import PeerRejected
+
+        runner = getattr(self._agent, "_guardrail_runner", None)
+        if runner is None or not runner.has_stage(GuardrailStage.INPUT):
+            return text, []
+        # Not marked as the runtime's own text (``is_runtime()``): a rail that lets the runtime's notices through
+        # must still screen another agent's words.
+        payload = Message(
+            role="user",
+            content=[TextContent(text=text)],
+            metadata={"source": "agent", "kind": SESSION_EVENT_KIND, "peer": dict(peer)},
+        )
+        ctx = GuardrailContext(stage=GuardrailStage.INPUT, agent_path=self._agent._path, payload=payload)
+        outcome = await runner.run_stage(GuardrailStage.INPUT, text, ctx)
+        if outcome.verdict is not None:
+            # No run exists yet to carry a guardrail report, so the log is the record. Not of the text: it is what
+            # the rail kept out (a card number, a secret).
+            logger.warning("agent_message_blocked", rail=outcome.rail.name, sender=sender, chars=len(text))
+            raise PeerRejected("blocked", f"Blocked by the recipient's {outcome.rail.name!r} guardrail.")
+        return outcome.text, list(outcome.triggered)
 
     def interrupt(self) -> bool:
         """Cut what the session is doing; queued messages then start the next turn.
@@ -3138,10 +2974,6 @@ class ChatSession:
                 raise
             for item_id in acks or ():
                 self._inbox_unacked.pop(item_id, None)  # acked, with the effect it had
-            if self._inbox_cuts:
-                # A queued now / interrupt message this save stored cuts now, whoever made the save (a step of its
-                # own: cutting cancels a turn, which this loop is not the place for).
-                asyncio.get_running_loop().call_soon(self._cut_stored)
             if created:
                 # Inserted with this process's lease, in the same write (ChatSessionStore.save): the row never
                 # exists without an owner, and there is no second write that could fail and leave it so.
@@ -3199,11 +3031,6 @@ class ChatSession:
             else:
                 self._inbox_seen.append(item_id)
 
-    def refused_from_inbox(self, item_id: str) -> bool:
-        """Whether the session refused this inbox item and its key is not forgotten yet: a retry of it is screened
-        again, not answered as a duplicate of the item."""
-        return item_id in self._inbox_refused
-
     def _inbox_applied(self, item_id: str) -> bool:
         if item_id in self._inbox_unacked or item_id in self._inbox_seen or item_id in self._inbox_refused:
             return True
@@ -3224,29 +3051,21 @@ class ChatSession:
         else:
             self._inbox_seen.append(item_id)
 
-    async def apply_queued(self) -> bool:
-        """Apply what other processes queued for the session and the drain has not taken yet, without waiting for
-        more. A route calls it before it takes a request itself: an item queued before that request (its sender
-        had its ``202``) comes before it, also when the drain has not seen it yet (another process's post reaches
-        a waiting pull at the watch's next look). Nothing to do without a store that has an inbox, or the lease.
-        A pull that fails raises: a route then answers ``503`` and takes nothing (taken now, the request would go
-        ahead of work another worker accepted first). Its caller bounds the wait (``server/chat.py``). One that finds
-        the lease gone (:class:`~timbal.state.chat_store.SessionLeased`) lets the session go first.
-
-        False when it stopped at an item that cannot be taken yet (a message from another agent for a session whose
-        loop is not running): that item waits, with those after it, and so does what a route was about to take
-        itself (it queues it behind them). A session that closed meanwhile is True: the route's own request meets
-        the close (a session let go is the route's ``handed_off``; one deleted refuses it as closed, and queued it
-        would be cleared with the inbox by that delete)."""
+    async def apply_queued(self) -> None:
+        """Apply the wakes other processes queued for the session and the drain has not taken yet, without waiting
+        for more. The wake route calls it before it takes a wake itself: one queued before it (its sender had its
+        ``202``) comes first, also when the drain has not seen it yet (another process's post reaches a waiting pull
+        at the watch's next look), so that of two wakes with the same ``key`` the later one stands. Nothing to do
+        without a store that has an inbox, or the lease. A pull that fails raises: the route then answers ``503`` and
+        takes nothing. Its caller bounds the wait (``server/chat.py``). One that finds the lease gone
+        (:class:`~timbal.state.chat_store.SessionLeased`) lets the session go first."""
         store = self._session_store
         if store is None or not store.supports_inbox or not self._leased or self.closed or self._lost:
-            return True
-        # Read under the lock the drain applies its batches with: a request waiting for it (a slow guardrail on an
-        # item the drain applies) holds no copy of the backlog, one read at a time per session. Read before it,
-        # every request waiting there kept its own.
+            return
+        # Read under the lock the drain applies its batches with: one read at a time per session.
         async with self._inbox_lock:
             if self.closed or self._lost:
-                return True
+                return
             try:
                 items = await store.pull_inbox(self.id, process_owner())
             except SessionLeased as e:
@@ -3255,15 +3074,14 @@ class ChatSession:
                 self._lose(str(e))
                 raise
             if not items:
-                return True
-            _, fresh, outcome = await self._take_items(items)
+                return
+            _, fresh, _ = await self._take_items(items)
         if fresh:
             self._persist()  # stored with the caller's own change (and acked with it, by a store that acks so)
-        return outcome is not _INBOX_LATER
 
     async def _drain_inbox(self) -> None:
-        """Apply what other processes queued for the session (a message, a wake, a message from another agent sent
-        to a worker that does not serve it), store it, and have it acked.
+        """Apply the wakes other processes queued for the session (a wake sent to a worker that does not serve it, or
+        with an ``Idempotency-Key``), store them, and have them acked.
 
         At least once: an item stays in the store until acked, and is pulled again after a crash. Applied once:
         with a store that ``acks_with_save`` the save that stores an item's effect acks it in the same write; with
@@ -3294,15 +3112,15 @@ class ChatSession:
                 return  # the session closed: the rest is left for its next owner
             stored = await self._inbox_stored(store, owner, taken, fresh=fresh)
             stale = 0 if fresh else stale + 1
-            if not stored or outcome is _INBOX_LATER or stale > 1:
+            if not stored or stale > 1:
                 # Pulled again then: what it applied is not applied twice. Nothing new twice in a row: the items
                 # wait for an ack that has not landed, and a pull at once would hand the same ones out again.
                 await asyncio.sleep(_INBOX_RETRY_S)
 
     async def _take_items(self, items: list[dict[str, Any]]) -> tuple[list[str], bool, object]:
         """Apply, in order, the pulled items not applied yet (under ``_inbox_lock``: the drain and
-        :meth:`apply_queued` take turns). The ids taken (applied now or before), whether any was new, and why it
-        stopped early, if it did (``_INBOX_CLOSED``, ``_INBOX_LATER``: the item and those after it wait)."""
+        :meth:`apply_queued` take turns). The ids taken (applied now or before), whether any was new, and
+        ``_INBOX_CLOSED`` if it stopped early because the session closed (the rest is left for its next owner)."""
         taken, fresh = [], False
         for item in items:
             item_id = str(item.get("id"))
@@ -3356,90 +3174,37 @@ class ChatSession:
             return False
         return True
 
-    def _cut_stored(self) -> None:
-        """Cut for the queued ``now`` / ``interrupt`` messages the store holds now, as a route does once its message
-        is stored: after any save that covers one (not only the drain's own)."""
-        waiting = []
-        for event, mode, mark in self._inbox_cuts:
-            if self.stored_since(mark):
-                self.cut_for(event, mode)
-            else:
-                waiting.append((event, mode, mark))
-        self._inbox_cuts = waiting
-
     async def _apply_inbox(self, item_id: str, item: dict[str, Any]) -> object:
-        """One queued item, as the route that queued it would have taken it here. ``_INBOX_APPLIED`` once it is
-        marked applied (with its effect, or refused: logged, and acked so that it never comes back; its sender was
-        told only that it was queued); ``_INBOX_CLOSED`` when the session closed first, which leaves it for the
-        next owner; ``_INBOX_LATER`` when it cannot be taken now (the loop that serves the session is not
-        running), which leaves it for the next round."""
-        from .peers import PeerRejected
+        """One queued wake, as the wake route would have taken it here. ``_INBOX_APPLIED`` once it is marked applied
+        (with its effect, or refused: logged, and acked with its key forgotten so that it never comes back; its sender
+        was told only that it was queued); ``_INBOX_CLOSED`` when the session closed first, which leaves it for the
+        next owner.
 
+        Only wakes, the application's own trusted turns: the server queues nothing else (a message, or one from
+        another agent, sent to a worker that does not serve the session is its ``409``), and an item of another kind
+        (posted to the store by something else) is refused here, not taken on that worker's word."""
         kind, body = item.get("kind"), item.get("body")
-        event_id = _inbox_event_id(item_id)
-        if event_id in self._shown_events:
-            # A turn of the process that died took it (steered into a running turn, its trace stored) before the
-            # snapshot that would have acked it landed: it was applied. Acked now, not applied again.
-            self._mark_applied(item_id)
-            self._record("inbox_item", inbox_id=item_id, item_kind=kind, event_id=event_id, taken_before=True)
-            return _INBOX_APPLIED
         try:
+            if kind != "wake":
+                raise ValueError(f"only wakes are taken from the inbox, not {kind!r}")
             if not isinstance(body, dict):
                 raise ValueError("an inbox item's body must be an object")
-            if kind in ("message", "agent_message") and not isinstance(body.get("text"), str):
-                raise ValueError("an inbox item's text must be a string")
-            if kind == "message":
-                mode = body.get("mode") or None
-                event = self._send(body["text"], mode=mode, defer_cut=True, event_id=event_id)
-                self._mark_applied(item_id)
-                if (mode or self.busy_mode) in ("now", "interrupt"):
-                    self._inbox_cuts.append((event, mode, self._changes))
-                done = {"event_id": event.id}
-            elif kind == "wake":
-                wake_id = self.wake(
-                    body.get("text"),
-                    key=body.get("key"),
-                    tool_policy=body.get("tool_policy", "read_only"),
-                    silent_ok=bool(body.get("silent_ok", True)),
-                    trigger=body.get("trigger"),
-                )
-                self._mark_applied(item_id)
-                done = {"wake_id": wake_id}
-            elif kind == "agent_message":
-                hops = body.get("hops", 0)
-                fields = {
-                    "sender": body.get("from"),
-                    "message_id": body.get("message_id"),
-                    "reply_to": body.get("reply_to"),
-                    "priority": body.get("priority") or "normal",
-                    "hops": 0 if hops is None else hops,
-                }
-                # Screened where it was queued (the server's route, with this agent's rails): its result is in the item,
-                # and the rails do not run again. An item without it (queued by an earlier version, posted to the store
-                # directly, or by a store that keeps only the platform's fields) is screened here, as any message is.
-                screened = _taken_as_screened(self._agent, body.get("screened"))
-                if self._loop is None or self._loop is _running_loop():
-                    receipt = await self._receive_agent_message(
-                        body["text"], **fields, event_id=event_id, screened=screened
-                    )
-                else:  # (the session is served on another loop: handed over there, with an id of its own)
-                    receipt = await self.receive_agent_message(body["text"], **fields, _screened=screened)
-                self._mark_applied(item_id)  # (from its post to here nothing awaits)
-                done = {"event_id": receipt["event_id"], "duplicate": receipt["duplicate"]}
-            else:
-                raise ValueError(f"unknown inbox kind {kind!r}")
+            wake_id = self.wake(
+                body.get("text"),
+                key=body.get("key"),
+                tool_policy=body.get("tool_policy", "read_only"),
+                silent_ok=bool(body.get("silent_ok", True)),
+                trigger=body.get("trigger"),
+            )
+            self._mark_applied(item_id)  # (in the step the wake was queued: no snapshot holds one without the other)
         except Exception as e:
             if self.closed:
                 return _INBOX_CLOSED
-            if isinstance(e, PeerRejected) and e.reason == "closed":
-                # The session is open, and the loop that serves it is not running (receive_agent_message): it is
-                # not refused, it waits for that loop.
-                return _INBOX_LATER
             self._inbox_refused[item_id] = None  # (acked with its key forgotten: _inbox_stored)
             logger.warning("chat_session_inbox_item_refused", session_id=self.id, inbox_id=item_id, error=str(e))
             self._record("inbox_refused", inbox_id=item_id, item_kind=kind, error=str(e))
             return _INBOX_APPLIED
-        self._record("inbox_item", inbox_id=item_id, item_kind=kind, **done)
+        self._record("inbox_item", inbox_id=item_id, item_kind=kind, wake_id=wake_id)
         return _INBOX_APPLIED
 
     async def _keep_lease(self) -> None:

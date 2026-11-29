@@ -8,9 +8,10 @@ does not hold is restored on first use, those with work waiting at startup,
 and shutdown keeps them for the next process. Otherwise a request for a
 session another worker (or an earlier process) held is a 404.
 
-With several workers on one store, a message, wake or agent message for a
-session another worker serves is queued in the store's inbox for that worker
-(``202 {"queued": "inbox", "inbox_id"}``) instead of refused with a 409.
+With several workers on one store, a wake for a session another worker serves
+is queued in the store's inbox for that worker (``202 {"queued": "inbox",
+"inbox_id"}``) instead of refused with a 409. Messages, and messages from other
+agents, are still a 409 there.
 """
 
 import asyncio
@@ -26,19 +27,15 @@ from typing import Any
 import structlog
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
-from uuid_extensions import uuid7
 
 from ..core.chat_session import (
     SEND_MODES,
     ChatSession,
-    check_agent_message,
     check_wake,
-    screen_agent_message,
-    screened_marker,
     served_here,
     served_here_among,
 )
-from ..state.background import BACKGROUND_LOG_GAPPED, MAX_SESSION_EVENT_CHARS
+from ..state.background import BACKGROUND_LOG_GAPPED
 from ..state.chat_store import (
     MAX_INBOX_ITEM_BYTES,
     MAX_INBOX_KEY_CHARS,
@@ -259,26 +256,20 @@ async def _restore(request: Request, session_id: str) -> ChatSession | None:
 
 class _HeldElsewhere(HTTPException):
     """Another live process holds the session's lease: a 409, unless the route queues the request for it
-    (:func:`_queue`)."""
+    (:func:`_queue`; only the wake route does)."""
 
     def __init__(self, session_id: str) -> None:
         super().__init__(status_code=409, detail=f"Chat session {session_id!r} is served by another process.")
 
 
 def _idempotency_key(request: Request) -> str | None:
-    """The request's ``Idempotency-Key`` header: a queued post repeated with it is the same item."""
+    """The request's ``Idempotency-Key`` header (the wake route): a wake repeated with it is the same item."""
     key = request.headers.get("idempotency-key")
     if key is None:
         return None
     if not 1 <= len(key) <= MAX_INBOX_KEY_CHARS:
         raise HTTPException(status_code=400, detail=f"Idempotency-Key must be 1 to {MAX_INBOX_KEY_CHARS} characters.")
-    if key.startswith(_AGENT_KEY_PREFIX):
-        # The keys the server gives messages from agents (_agent_message_key): a client's would take over one.
-        raise HTTPException(status_code=400, detail=f"Idempotency-Key cannot start with {_AGENT_KEY_PREFIX!r}.")
     return key
-
-
-_AGENT_KEY_PREFIX = "agent_message:"
 
 
 async def _queue(
@@ -294,8 +285,7 @@ async def _queue(
     session: ``202 {"queued": "inbox", "inbox_id", "session_id"}``. That process applies it within moments and
     stores it before it is acked. A store without an inbox: the ``409`` as before.
 
-    ``key`` (the ``Idempotency-Key`` header unless the route derives one): a repeat is the same item, for a day
-    after its ack too. A full inbox is a ``429``. A store that does not answer, or fails: ``503`` without
+    ``key`` (the ``Idempotency-Key`` header): a repeat is the same item, for a day after its ack too. A full inbox is a ``429``. A store that does not answer, or fails: ``503`` without
     ``Retry-After`` (the route's rule: only when nothing was accepted, and the post may have landed); a retry
     with the same key is the same item."""
     store = _store(request)
@@ -307,11 +297,16 @@ async def _queue(
     except (TypeError, ValueError, UnicodeEncodeError) as e:  # (_answerable refused what JSON cannot carry)
         raise HTTPException(status_code=400, detail=f"The request cannot be queued: {e}") from e
     if size > MAX_INBOX_ITEM_BYTES:
-        # Read back whole by the session's owner, up to the inbox's cap of items: bounded as the platform's routes are.
-        raise HTTPException(
-            status_code=413,
-            detail=f"The request is {size} bytes as queued; a queued request holds at most {MAX_INBOX_ITEM_BYTES}.",
-        )
+        # Read back whole by the session's owner, up to the inbox's cap of items: bounded as the platform's routes
+        # are. Not for a retry of a key already accepted: that is its item, whatever this body holds (a key is one
+        # item per session, as a post with it finds).
+        found = await _bounded(store.find_inbox_key(session_id, key), session_id) if key is not None else None
+        if found is None:
+            raise HTTPException(
+                status_code=413,
+                detail=f"The request is {size} bytes as queued; a queued request holds at most {MAX_INBOX_ITEM_BYTES}.",
+            )
+        return _json({"queued": "inbox", "inbox_id": found[0], "session_id": session_id}, status_code=202)
     timeout = _store_timeout()
     agent = _agent(request)
     try:
@@ -344,18 +339,6 @@ async def _queue(
 def _queued_size(item: dict[str, Any]) -> int:
     """How many bytes ``item`` takes as the store writes it (its own JSON encoding, UTF-8)."""
     return len(_encode_json(item).encode("utf-8"))
-
-
-def _taken_here_whole(session: ChatSession | None, key: str | None, item: dict[str, Any]) -> str | None:
-    """The key a request served here goes through the inbox with, or None when it is taken directly: one larger
-    than a queued item may be (MAX_INBOX_ITEM_BYTES) is taken as main took every request here, its key aside (a retry
-    of it is not deduplicated), not refused with the ``413`` an item queued for another worker gets."""
-    if session is None or key is None:
-        return key
-    with contextlib.suppress(TypeError, ValueError, UnicodeEncodeError):
-        if _queued_size(item) <= MAX_INBOX_ITEM_BYTES:
-            return key
-    return None
 
 
 def _posts_take_agent(store: ChatSessionStore) -> bool:
@@ -499,21 +482,17 @@ def _watch_done(watches: dict[str, asyncio.Task], posts: dict[str, int], session
 
 
 async def _apply_queued(session: ChatSession) -> bool:
-    """What other workers queued for the session, applied before the route takes its own request
-    (:meth:`ChatSession.apply_queued`), within the routes' store bound. When that cannot be read the request is
-    not taken (taken, it would go ahead of work another worker accepted first): ``503`` with ``Retry-After``, since
-    nothing of it was accepted. False: the store says another process holds the session now (this copy has let
-    it go), and the route queues the request for that one, as for any session another worker serves; or an item
-    queued first could not be taken yet (it waits, with those after it), and the route queues the request behind
-    it."""
+    """The wakes other workers queued for the session, applied before the route takes its own
+    (:meth:`ChatSession.apply_queued`), within the routes' store bound. When that cannot be read the wake is not
+    taken (taken, it could be superseded by an older one queued with its ``key``): ``503`` with ``Retry-After``,
+    since nothing of it was accepted. False: the store says another process holds the session now (this copy has
+    let it go), and the route queues the wake for that one, as for any session another worker serves."""
     timeout = _store_timeout()
     try:
-        applied = await asyncio.wait_for(session.apply_queued(), timeout)
+        await asyncio.wait_for(session.apply_queued(), timeout)
     except SessionLeased:
         return False
     except Exception as e:
-        # A timeout may be the store, or a batch the drain is applying (another agent's message being screened):
-        # either way the request would go ahead of it.
         hung = isinstance(e, TimeoutError)
         why = f"not done {_within(timeout)}" if hung else f"the session store failed: {e}"
         logger.error("chat_session_inbox_read_failed", session_id=session.id, error=why)
@@ -524,32 +503,25 @@ async def _apply_queued(session: ChatSession) -> bool:
             headers=_RETRY,
         ) from e
     # Let go meanwhile (another request found the lease gone, idle reaping): this copy takes nothing more.
-    return applied is not False and not session.handed_off
+    return not session.handed_off
 
 
 class _LetGo(Exception):
     """The copy a route was using was let go (another process took the session, or it was closed and kept for the
-    next one) before the request was stored here: nothing of it is (a copy let go writes nothing more), so the
-    route queues it for whoever serves the session now."""
+    next one) before the wake was stored here: nothing of it is (a copy let go writes nothing more), so the route
+    queues it for whoever serves the session now."""
 
 
-async def _stored_here(
-    request: Request, session: ChatSession, mark: int, undo: Any, ran: Callable[[], bool] | None = None
-) -> None:
-    """:func:`_stored` for a request the route took itself. :class:`_LetGo` when the copy was let go before the
-    request was stored, with a store that has an inbox (without one, the ``409`` as before): nothing of it is
-    stored, and the route queues it for whoever serves the session now. Stored before it was let go, it stands;
-    a write that may hold it still out is a ``503`` that says not to resend, and so is a request a run that started
-    here has (``ran``: a message steered into the running turn, whose trace recovery reads), which queued again
-    would be a second copy there.
+async def _stored_here(request: Request, session: ChatSession, mark: int, undo: Callable[[], bool]) -> None:
+    """:func:`_stored` for a wake the route took itself. :class:`_LetGo` when the copy was let go before the wake
+    was stored, with a store that has an inbox (without one, the ``409`` as before): nothing of it is stored, and
+    the route queues it for whoever serves the session now. Stored before it was let go, it stands; a write that may
+    hold it still out is a ``503`` that says not to resend.
 
-    ``undo`` takes the request back (None: a copy of one the session has, with nothing of its own, which is the
-    same ``503``: queued under its own id, it would be a second message once the one it repeats is taken). Not taken back
-    at once, it may be held by a turn that never started (its start waits on the same save, and it hands its work
-    back as the copy stops): the copy is waited for until it is done closing, and the request taken back then, so
-    that it does not come back with a restore in this process next to the queued item. No run starts with it
-    meanwhile: a turn's start is stored first, and that write would have stored the request too (``stored_since``).
-    A wake is never taken by a running turn (``ran`` None)."""
+    ``undo`` takes the wake back. Not taken back at once, it is held by a turn that never started (its start waits
+    on the same save): the copy is waited for until it is done closing, which drops what such a turn took, so that
+    it does not come back with a restore in this process next to the queued item. No run starts with it meanwhile:
+    a turn's start is stored first, and that write would have stored the wake too (``stored_since``)."""
     try:
         await _stored(session, mark, undo)
     except HTTPException as e:
@@ -563,29 +535,11 @@ async def _stored_here(
                 detail=f"Chat session {session.id!r} moved to another process while this was stored: it may have "
                 "been stored. Do not resend.",
             ) from e
-        if ran is not None and ran():
-            raise _taken_here(session) from e
-        if undo is None:
-            # A copy of a message the session has (a duplicate receipt): nothing of its own to take back. Queued
-            # under its own id it was a second message, where the new owner had taken the one it repeats first: the
-            # id it adds to that one, or a message coalesced with it by its text, is not stored.
-            raise HTTPException(
-                status_code=503,
-                detail=f"Chat session {session.id!r} moved to another process while this was stored. It repeats a "
-                "message the session already had, whose own answer says what became of it. Do not resend.",
-            ) from e
         if not undo():
             try:
                 await asyncio.wait_for(session.wait_closed(), _store_timeout())
             except TimeoutError:
                 raise _taken_here(session) from e  # still held where this cannot see: it may come back here
-            if ran is not None and ran():
-                raise _taken_here(session) from e
-            # Handed back to the closed copy: taken out of it. A wake is not handed back (a closed session drops
-            # what a turn that never started took); an event that is not there is held by something else, and
-            # queued it could be a second copy.
-            if undo is not None and not undo() and ran is not None:
-                raise _taken_here(session) from e
         raise _LetGo from e
 
 
@@ -1111,32 +1065,14 @@ async def delete_session(request: Request, session_id: str) -> JSONResponse:
 
 @router.post("/sessions/{session_id}/messages")
 async def send_message(request: Request, session_id: str) -> JSONResponse:
-    """Send a user message: ``{"text", "mode"?}`` (``steer`` | ``followup`` | ``collect`` | ``interrupt``).
-
-    For a session another worker serves: queued for it (``202 {"queued": "inbox", "inbox_id"}``, see
-    :func:`_queue`). With an ``Idempotency-Key`` it goes through the store's inbox here too, so that a retry is
-    the same message whichever worker it reaches."""
-    session, held, key = await _session_or_held(request, session_id)
-    text, mode = _message_fields(await _body(request))
-    key = _taken_here_whole(session, key, {"text": text, "mode": mode})
-    if session is not None and key is None and not await _apply_queued(session):
-        # What other workers queued comes first (queued behind it when it could not be taken yet); and a copy that
-        # finds its lease gone has let the session go: the request is queued for the process that holds it now.
-        session, held = None, _HeldElsewhere(session_id)
-    if session is not None and key is None:
-        try:
-            return await _send_here(request, session, text, mode)
-        except _LetGo:
-            held = _HeldElsewhere(session_id)  # let go meanwhile: queued for whoever serves it now
-    if mode is not None and mode not in SEND_MODES:
-        # What send() refuses there, refused here: the worker that applies it can tell nobody.
-        raise HTTPException(status_code=400, detail=f"mode must be one of {list(SEND_MODES)}, got {mode!r}")
-    if not text.strip():
-        raise HTTPException(status_code=400, detail="A session event needs non-empty text.")  # (as send())
-    return await _queue(request, session_id, held, "message", {"text": text, "mode": mode}, key=key)
-
-
-async def _send_here(request: Request, session: ChatSession, text: str, mode: Any) -> JSONResponse:
+    """Send a user message: ``{"text", "mode"?}`` (``steer`` | ``followup`` | ``collect`` | ``interrupt``)."""
+    session = await _session(request, session_id)
+    body = await _body(request)
+    _answerable(body, "The message", ("text", "mode"))
+    text = body.get("text")
+    mode = body.get("mode") or None
+    if not isinstance(text, str):
+        raise HTTPException(status_code=400, detail="'text' must be a string.")
     busy = session.busy
     try:
         # The message is only queued here: 'now' and 'interrupt' cut the running turn once it is stored, so a
@@ -1145,13 +1081,9 @@ async def _send_here(request: Request, session: ChatSession, text: str, mode: An
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e)) from e
     except RuntimeError as e:
-        if session.handed_off and _has_inbox(request):
-            raise _LetGo from e  # closed and kept since the route found it: nothing was posted
         raise HTTPException(status_code=409, detail=str(e)) from e
     mark = session.mark()
-    # A 202 survives a restart. A run that started has it once it is delivered (steered into a running turn).
-    ran = lambda: event.state == "delivered"  # noqa: E731
-    await _stored_here(request, session, mark, lambda: session.withdraw(event.id), ran)
+    await _stored(session, mark, lambda: session.withdraw(event.id))  # the 202 means it survives a restart
     session.cut_for(event, mode)
     return _json(
         {"message": {**event.receipt(), "text": event.text}, "mode": mode or session.busy_mode, "busy": busy},
@@ -1179,15 +1111,6 @@ def _has_inbox(request: Request) -> bool:
     return store is not None and store.supports_inbox
 
 
-def _message_fields(body: dict[str, Any]) -> tuple[str, Any]:
-    _answerable(body, "The message", ("text", "mode"))
-    text = body.get("text")
-    mode = body.get("mode") or None
-    if not isinstance(text, str):
-        raise HTTPException(status_code=400, detail="'text' must be a string.")
-    return text, mode
-
-
 _REJECTED_STATUS = {"not_accepted": 403, "blocked": 403, "closed": 409, "invalid": 422, "unknown": 404}
 
 
@@ -1202,141 +1125,20 @@ async def agent_message(request: Request, session_id: str) -> JSONResponse:
     session's ``accepts`` refuses the sender (``not_accepted``) or its input
     guardrails block the text (``blocked``), 409 ``closed``, 422 ``invalid``.
     The 202 means it survives a restart (a durable session stored it).
-
-    For a session another worker serves: checked as here, and screened here,
-    once, by the agent's input guardrails (a block is the same ``403 blocked``;
-    what is queued is what they leave, so what a rail keeps out is never stored,
-    and the item carries the rails that fired, which the run that takes it
-    records), then queued for it: ``202 {"queued": "inbox", "inbox_id"}``. Who
-    the recipient ``accepts`` is that worker's: what it refuses there is dropped
-    with a log line. A repeat of the same ``message_id`` from the same sender is
-    the same queued item. With an ``Idempotency-Key`` (which wins) it goes
-    through the store's inbox here too.
     """
     from ..core.peers import PeerRejected
 
-    session, held, key = await _session_or_held(request, session_id)
+    session = await _session(request, session_id)
     body = await _body(request)
-    sender, text, hops = _agent_message_fields(body)
-    if session is not None and key is None and not await _apply_queued(session):
-        # What other workers queued comes first (queued behind it when it could not be taken yet); and a copy that
-        # finds its lease gone has let the session go: the request is queued for the process that holds it now.
-        session, held = None, _HeldElsewhere(session_id)
-    if session is not None and key is None:
-        try:
-            return await _receive_here(request, session, session_id, body, sender, text, hops)
-        except _LetGo:
-            held = _HeldElsewhere(session_id)  # let go meanwhile: queued for whoever serves it now
-    priority = body.get("priority") or "normal"
-    try:
-        text, sender, message_id, reply_to = check_agent_message(
-            text,
-            sender=sender,
-            message_id=body.get("message_id"),
-            reply_to=body.get("reply_to"),
-            priority=priority,
-            hops=hops,
-        )
-    except PeerRejected as e:
-        return _refused(e)
-    if key is None and message_id is not None:
-        key = _agent_message_key(sender, message_id)
-    store = _store(request)
-    if key is not None and store is not None and store.supports_inbox:
-        # A retry of a message queued before is that item, before anything screens it again: screened again, a rail
-        # that decides otherwise this time (a model's second opinion, a sampled rail) refused the retry while the
-        # message stood, and the sender was told it was not sent. Not one the session here refused (its key is
-        # being forgotten): that one is screened again.
-        found = await _bounded(store.find_inbox_key(session_id, key), session_id)
-        if found is not None and session is not None and session.refused_from_inbox(found[0]):
-            # The item under this key is one the session here refused, its key still being forgotten: queued now,
-            # the retry would be that item (post_inbox answers a key with its item) and be dropped with it. Taken
-            # directly instead, its key aside, as main took every request here.
-            if await _apply_queued(session):
-                try:
-                    return await _receive_here(request, session, session_id, body, sender, text, hops)
-                except _LetGo:
-                    pass
-            held = _HeldElsewhere(session_id)  # let go meanwhile (or a queued item must go first): queued
-        elif found is not None:
-            answer = {"queued": "inbox", "inbox_id": found[0], "session_id": session_id, "duplicate": True}
-            return _json(answer, status_code=202)
-    # The id the owner would give it (a message sent without one), given here and carried in the marker: the rails
-    # see the envelope it is stored with, as on the direct path. Not the body's ``message_id``, which stays the
-    # sender's: an id the sender gave deduplicates and stands as an alias, and this one must do neither. Its key,
-    # likewise, is the sender's own id's (none: a retry is a new message).
-    envelope_id = None if message_id is not None else f"am_{uuid7(as_type='hex')}"
-    try:
-        # Screened here, once, with the agent's own rails, before anything is written: on main a message from an
-        # agent is screened before anything stores it, and what a rail keeps out (a secret) must not sit in the
-        # store, or a backup of it, until the owner takes it. The item carries what they decided (``screened``: the
-        # rails that fired, recorded on the run that takes it), and the owner does not screen it again (every rail
-        # would run twice, a model's call too). Who it ``accepts`` is the owner's to say.
-        peer = {
-            "from": sender,
-            "message_id": message_id or envelope_id,
-            "reply_to": reply_to,
-            "priority": priority,
-            "hops": max(0, hops),  # (as the session gives its rails)
-        }
-        agent = _agent(request)
-        screened, triggered = await screen_agent_message(agent, text, sender=sender, peer=peer)
-        screened = screened.strip()
-        if not screened:
-            logger.warning("agent_message_blocked", rail="redaction", sender=sender, chars=len(text), emptied=True)
-            raise PeerRejected("blocked", "Blocked by the recipient's guardrails: nothing of the message was left.")
-        if len(screened) > MAX_SESSION_EVENT_CHARS:
-            # A redaction that lengthened it past what an event holds: refused as the direct path refuses it (the
-            # owner would refuse the item, and its sender would have been told it was queued).
-            raise PeerRejected("invalid", f"A session event is limited to {MAX_SESSION_EVENT_CHARS} characters.")
-    except PeerRejected as e:
-        return _refused(e)
-    # What the checks took (the trimmed text and sender), not the body as it came: that passed the length checks
-    # padded with whitespace, and the store would keep it at any size. ``screened`` (beyond the platform's fields):
-    # a store that keeps only those drops it, and the owner then screens the item itself.
-    item = {"from": sender, "text": screened, "message_id": message_id, "reply_to": reply_to}
-    item.update(priority=priority, hops=hops, screened=screened_marker(agent, triggered, envelope_id))
-    return await _queue(request, session_id, held, "agent_message", item, key=key)
-
-
-def _refused(error: Any) -> JSONResponse:
-    """A refusal of a message from another agent, as the route answers it: ``{"detail", "reason"}``."""
-    return JSONResponse(
-        status_code=_REJECTED_STATUS.get(error.reason, 422), content={"detail": str(error), "reason": error.reason}
-    )
-
-
-async def _receive_here(
-    request: Request, session: ChatSession, session_id: str, body: dict[str, Any], sender: str, text: str, hops: int
-) -> JSONResponse:
-    from ..core.peers import PeerRejected, _check_name
-
-    # The message's key in the store, also here: queued before (to another worker, or to this one before a restore,
-    # which forgets what the session held in memory), it is that item. Asked only when the session's own dedupe
-    # does not know the message (which says how it stands), and never written here: a worker that never queues pays
-    # one read, no write. A key whose item the session refused was forgotten (ack_inbox(forget=True)), or is being:
-    # the retry is screened again.
-    store = _store(request)
-    if store is not None and store.supports_inbox:
-        try:
-            _, known_sender, known_id, _ = check_agent_message(
-                text,
-                sender=sender,
-                message_id=body.get("message_id"),
-                reply_to=body.get("reply_to"),
-                priority=body.get("priority") or "normal",
-                hops=hops,
-            )
-        except PeerRejected:
-            known_id = None  # refused below, as before
-        if known_id is not None and session._agent_message(known_sender, known_id) is None:
-            key = _agent_message_key(known_sender, known_id)
-            found = await _bounded(store.find_inbox_key(session_id, key), session_id)
-            if found is not None and not session.refused_from_inbox(found[0]):
-                # Answered as that item, the answer its post had (_queue): which event it became is not kept (one
-                # with the same text and sender, pending as it was applied, stands for it), so none is named.
-                answer = {"queued": "inbox", "inbox_id": found[0], "session_id": session_id, "duplicate": True}
-                return _json(answer, status_code=202)
+    _answerable(body, "The message", ("from", "text", "message_id", "reply_to", "priority", "hops"))
+    sender, text, hops = body.get("from"), body.get("text"), body.get("hops", 0)
+    if not isinstance(sender, str) or not isinstance(text, str):
+        raise HTTPException(status_code=400, detail="'from' and 'text' must be strings.")
+    if not isinstance(hops, int) or isinstance(hops, bool):
+        raise HTTPException(status_code=400, detail="'hops' must be an integer.")
+    for name in ("message_id", "reply_to"):
+        if body.get(name) is not None and not isinstance(body[name], str):
+            raise HTTPException(status_code=400, detail=f"{name!r} must be a string.")
     try:
         receipt = await session.receive_agent_message(
             text,
@@ -1347,27 +1149,14 @@ async def _receive_here(
             hops=hops,
         )
     except PeerRejected as e:
-        if e.reason == "closed" and session.handed_off and _has_inbox(request):
-            raise _LetGo from e  # closed and kept since the route found it: nothing was posted
         return JSONResponse(
             status_code=_REJECTED_STATUS.get(e.reason, 422), content={"detail": str(e), "reason": e.reason}
         )
     mark = session.mark()
-    # A copy of one it has: nothing new to take back if the store fails. A run that started has it once that event
-    # (the one it stands for, for a copy) is delivered.
+    # A copy of one it has: nothing new to take back if the store fails.
     undo = None if receipt["duplicate"] else (lambda: session.withdraw(receipt["event_id"]))
-    # By the name the session keeps (trimmed): the one the request carries may have spaces around it.
-    name = _check_name(sender)  # (taken, so a name it accepts)
-    event = session._agent_message(name, receipt["message_id"]) if receipt.get("message_id") else None
-    await _stored_here(request, session, mark, undo, lambda: event is not None and event.state == "delivered")
+    await _stored(session, mark, undo)
     return _json(receipt, status_code=202)
-
-
-def _agent_message_key(sender: str, message_id: str) -> str:
-    """An agent message's idempotency key: its sender and id, which may both hold colons, so the sender's length
-    comes first (``support:eu`` + ``7`` and ``support`` + ``eu:7`` are two keys). At most 210 characters. A
-    client's ``Idempotency-Key`` cannot take this prefix (_idempotency_key)."""
-    return f"{_AGENT_KEY_PREFIX}{len(sender)}:{sender}:{message_id}"
 
 
 async def _bounded(call: Any, session_id: str) -> Any:
@@ -1383,19 +1172,6 @@ async def _bounded(call: Any, session_id: str) -> Any:
         raise HTTPException(status_code=503, detail=f"{why}. Nothing was accepted: retry.", headers=_RETRY) from e
 
 
-def _agent_message_fields(body: dict[str, Any]) -> tuple[str, str, int]:
-    _answerable(body, "The message", ("from", "text", "message_id", "reply_to", "priority", "hops"))
-    sender, text, hops = body.get("from"), body.get("text"), body.get("hops", 0)
-    if not isinstance(sender, str) or not isinstance(text, str):
-        raise HTTPException(status_code=400, detail="'from' and 'text' must be strings.")
-    if not isinstance(hops, int) or isinstance(hops, bool):
-        raise HTTPException(status_code=400, detail="'hops' must be an integer.")
-    for name in ("message_id", "reply_to"):
-        if body.get(name) is not None and not isinstance(body[name], str):
-            raise HTTPException(status_code=400, detail=f"{name!r} must be a string.")
-    return sender, text, hops
-
-
 @router.post("/sessions/{session_id}/wake")
 async def wake_session(request: Request, session_id: str) -> JSONResponse:
     """Start a turn for the application: ``{"text", "key"?, "tool_policy"?, "silent_ok"?, "trigger"?}``.
@@ -1406,27 +1182,25 @@ async def wake_session(request: Request, session_id: str) -> JSONResponse:
     is merged into the turn's root ``metadata.trigger`` (a routine fire's ids).
 
     For a session another worker serves: checked as the session would check it,
-    then queued for it (``202 {"queued": "inbox", "inbox_id"}``). With an
-    ``Idempotency-Key`` it goes through the store's inbox here too.
+    then queued in the store's inbox for that worker (``202 {"queued": "inbox",
+    "inbox_id", "session_id"}``, :func:`_queue`). With an ``Idempotency-Key`` it
+    goes through the inbox on every worker, the one serving the session too: a
+    retry with the key is the same item (the same ``inbox_id``) whichever worker
+    it reaches, for a day after it was applied, and a new one larger than an
+    item may be is a ``413`` before anything is done.
     """
     session, held, key = await _session_or_held(request, session_id)
     body = await _body(request)
     text, policy, trigger = _wake_fields(body)
-    try:
-        whole = _wake_item(body, text, policy, trigger)  # (the item the inbox would get, to measure)
-    except (ValueError, TypeError):
-        whole = None  # refused below, either way it goes
-    if whole is not None:
-        key = _taken_here_whole(session, key, whole)
-    if session is not None and key is None and not await _apply_queued(session):
-        # What other workers queued comes first (queued behind it when it could not be taken yet); and a copy that
-        # finds its lease gone has let the session go: the request is queued for the process that holds it now.
-        session, held = None, _HeldElsewhere(session_id)
     if session is not None and key is None:
-        try:
-            return await _wake_here(request, session, body, text, policy, trigger)
-        except _LetGo:
-            held = _HeldElsewhere(session_id)  # let go meanwhile: queued for whoever serves it now
+        # A wake queued earlier comes first (of two with the same ``key`` the later one stands); and a copy that
+        # finds its lease gone has let the session go: the wake is queued for the process that holds it now.
+        if await _apply_queued(session):
+            try:
+                return await _wake_here(request, session, body, text, policy, trigger)
+            except _LetGo:
+                pass  # let go meanwhile: queued for whoever serves it now
+        held = _HeldElsewhere(session_id)
     try:
         item = _wake_item(body, text, policy, trigger)
     except (ValueError, TypeError) as e:

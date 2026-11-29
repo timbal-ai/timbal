@@ -154,11 +154,11 @@ class InboxFull(RuntimeError):
 
 
 INBOX_KINDS = ("message", "wake", "agent_message")
-"""What another process can queue for a session's owner (:meth:`ChatSessionStore.post_inbox`), as the platform's
+"""The kinds an item queued for a session's owner can have (:meth:`ChatSessionStore.post_inbox`), as the platform's
 session store names them: a user message ``{text, mode}``, a wake ``{text, key, tool_policy, silent_ok, trigger}``,
-a message from another agent ``{from, text, message_id, reply_to, priority, hops}`` (a server also gives it
-``screened``: which input rails screened it, those that fired, the envelope id; an owner with the same rails takes it
-as screened, so whoever can post to the inbox is trusted with them)."""
+a message from another agent ``{from, text, message_id, reply_to, priority, hops}``. The store takes the three; the
+server queues only wakes, and a :class:`~timbal.core.chat_session.ChatSession` applies only wakes (an item of another
+kind is refused, and acked with its key forgotten)."""
 
 MAX_INBOX_ITEMS = 256
 """How many items may wait (posted, not acked) in one session's inbox: a post past it raises :class:`InboxFull`
@@ -450,7 +450,7 @@ class ChatSessionStore(ABC):
     async def ack_inbox(self, session_id: str, owner: str, ids: Collection[str], *, forget: bool = False) -> None:
         """Remove items the owner applied and stored (one with a key stays as its key alone, for
         :data:`INBOX_KEY_KEPT_S`). ``forget``: their keys go too, for items the owner refused (a retry of one is
-        screened again, not answered as the item that was refused). :class:`SessionLeased` when another owner holds
+        checked again, not answered as the item that was refused). :class:`SessionLeased` when another owner holds
         the lease, and then nothing is removed. ``LookupError``: no stored session."""
         raise NotImplementedError(f"{type(self).__name__} has no inbox")
 

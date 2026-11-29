@@ -1,6 +1,7 @@
-"""The Timbal server queueing a request for a session another live process serves (``POST .../messages``,
-``.../wake``, ``.../agent_messages``) in the store's inbox: ``202 {"queued": "inbox", "inbox_id"}`` instead of the
-``409`` a store without an inbox still answers."""
+"""The Timbal server queueing a wake for a session another live process serves (``POST .../wake``) in the store's
+inbox: ``202 {"queued": "inbox", "inbox_id"}`` instead of the ``409`` a store without an inbox still answers. Only
+wakes, the application's own trusted turns: a message or a message from another agent sent to a worker that does
+not serve the session is still a ``409``, and a session refuses an item of another kind found in its inbox."""
 
 import asyncio
 import json
@@ -14,12 +15,10 @@ from timbal.state.chat_store import process_owner
 
 AGENT = textwrap.dedent(
     """
-    import json
     import os
     from pathlib import Path
     from timbal import Agent
     from timbal.core.test_model import TestModel
-    from timbal.guardrails import Verdict, guardrail
     from timbal.state.tracing.providers import SqliteTracingProvider
 
     DIR = Path(os.environ["E2E_DIR"])
@@ -28,35 +27,9 @@ AGENT = textwrap.dedent(
         text = next((m.collect_text() for m in reversed(messages) if m.role == "user"), "")
         return f"echo: {text.splitlines()[-1][:60]}"
 
-    # Refuses what says "forbidden" while the file `blocking` exists: a refusal a test can lift (a rail that failed).
-    rail = guardrail(
-        lambda text: Verdict.block("forbidden") if "forbidden" in text and (DIR / "blocking").exists() else True,
-        name="forbidden",
-        stages=["input"],
-    )
-
-    # Redacts a marker: what it takes out must never reach the session store.
-    secrets = guardrail(
-        lambda text: text.replace("SECRET", "[redacted]") if "SECRET" in text else True,
-        name="secrets",
-        stages=["input"],
-        action="redact",
-    )
-
-    # Writes down every message from an agent it screens, with the envelope it saw, while the file `counting` exists.
-    def seen(text, ctx):
-        peer = (getattr(ctx.payload, "metadata", None) or {}).get("peer")
-        if peer and (DIR / "counting").exists():
-            with open(DIR / "screens", "a") as screens:
-                screens.write(json.dumps({"message_id": peer.get("message_id"), "hops": peer.get("hops")}) + "\\n")
-        return True
-
-    counted = guardrail(seen, name="counted", stages=["input"])
-
     agent = Agent(
         name="agent",
         model=TestModel(handler=handler),
-        guardrails=[rail, secrets, counted],
         tracing_provider=SqliteTracingProvider.configured(_path=DIR / "timbal.db"),
     )
     """
@@ -65,12 +38,17 @@ AGENT = textwrap.dedent(
 ELSEWHERE = "elsewhere:1:x"  # another host's process: only its lease's expiry would free the session
 
 
-@pytest.fixture
-def client(tmp_path, monkeypatch):
+def use_agent(tmp_path, monkeypatch):
+    """The server's agent for this test, with its traces and sessions in ``tmp_path / "timbal.db"``."""
     (tmp_path / "agent.py").write_text(AGENT)
     monkeypatch.setenv("E2E_DIR", str(tmp_path))
     monkeypatch.setenv("TIMBAL_RUNNABLE", f"{tmp_path / 'agent.py'}::agent")
     monkeypatch.delenv("TIMBAL_CHAT_STORE", raising=False)
+
+
+@pytest.fixture
+def client(tmp_path, monkeypatch):
+    use_agent(tmp_path, monkeypatch)
     with TestClient(create_app()) as client:
         yield client
 
@@ -88,104 +66,164 @@ def waiting(client, session_id):
     return client.portal.call(client.app.state.chat_store.pull_inbox, session_id, ELSEWHERE)
 
 
+def inbox_waiting(client, session_id) -> int:
+    return client.portal.call(client.app.state.chat_store.inbox_waiting, session_id)
+
+
 def post(client, session_id, route, body, **headers):
     return client.post(f"/chat/sessions/{session_id}/{route}", json=body, headers=headers)
 
 
+def wake_item(text="check in", key=None):
+    """A wake as the inbox holds it (what the wake route queues)."""
+    return {"text": text, "key": key, "tool_policy": "read_only", "silent_ok": True, "trigger": None}
+
+
+def until(predicate, timeout=30.0, what="the condition"):
+    deadline = time.monotonic() + timeout  # a hang guard
+    while not predicate():
+        if time.monotonic() > deadline:
+            raise AssertionError(f"{what} never came true")
+        time.sleep(0.02)
+
+
+def ran_here(client, session_id, turns=1, timeout=10.0):
+    """Wait until this server serves the session and it has run ``turns`` turns."""
+    sessions = client.app.state.chat_sessions
+    until(
+        lambda: (session := sessions.get(session_id)) is not None and session.turns == turns,
+        timeout,
+        f"{turns} turn(s) of {session_id} here",
+    )
+
+
+def turns_and_applied(client, session_id):
+    state = client.get(f"/chat/sessions/{session_id}").json()
+    log = client.get(f"/chat/sessions/{session_id}/log", params={"after": 0, "limit": 2000}).json()
+    records = [e["data"] for e in log["events"] if isinstance(e["data"], dict) and e["data"].get("type") == "SESSION"]
+    return state, records
+
+
+def settled(client, session_id, done, timeout=30.0):
+    deadline = time.monotonic() + timeout  # a hang guard
+    while time.monotonic() < deadline:
+        state, records = turns_and_applied(client, session_id)
+        if done(state, records) and not state["busy"] and not state["pending"] and not state["wakes"]:
+            return state, records
+        time.sleep(0.02)
+    raise AssertionError(f"never settled: {state}")
+
+
+def wake_turns(records) -> list[str]:
+    """The wake ids of the turns the session started for wakes, in order."""
+    return [
+        r["trigger"]["wake_id"]
+        for r in records
+        if r["kind"] == "turn_started" and "wake_id" in (r.get("trigger") or {})
+    ]
+
+
+def applied(records) -> list[dict]:
+    return [r for r in records if r["kind"] == "inbox_item"]
+
+
 class TestQueued:
-    def test_a_message_is_queued_for_the_process_that_serves_the_session(self, client):
+    def test_a_wake_is_queued_for_the_process_that_serves_the_session(self, client):
         session_id = served_elsewhere(client)
         assert client.get(f"/chat/sessions/{session_id}").status_code == 409  # reads still say where it is
-        response = post(client, session_id, "messages", {"text": "hi", "mode": "steer"})
+        body = {"text": "check in", "key": "daily", "tool_policy": ["lookup"], "trigger": {"kind": "routine"}}
+        response = post(client, session_id, "wake", body)
         assert response.status_code == 202, response.text
         answer = response.json()
         assert answer == {"queued": "inbox", "inbox_id": answer["inbox_id"], "session_id": session_id}
         (item,) = waiting(client, session_id)
-        assert (item["id"], item["kind"], item["body"]) == (
-            answer["inbox_id"],
-            "message",
-            {"text": "hi", "mode": "steer"},
-        )
-
-    def test_a_wake_is_queued(self, client):
-        session_id = served_elsewhere(client)
-        body = {"text": "check in", "key": "daily", "tool_policy": ["lookup"], "trigger": {"kind": "routine"}}
-        response = post(client, session_id, "wake", body)
-        assert response.status_code == 202 and response.json()["queued"] == "inbox", response.text
-        (item,) = waiting(client, session_id)
-        assert item["kind"] == "wake"
+        assert (item["id"], item["kind"]) == (answer["inbox_id"], "wake")
         assert item["body"] == {**body, "silent_ok": True}
-
-    def test_an_agent_message_is_queued(self, client):
-        session_id = served_elsewhere(client)
-        body = {"from": "bob", "text": "done", "message_id": "am_1", "priority": "urgent", "hops": 2}
-        response = post(client, session_id, "agent_messages", body)
-        assert response.status_code == 202 and response.json()["queued"] == "inbox", response.text
-        (item,) = waiting(client, session_id)
-        assert item["kind"] == "agent_message"
-        # (``screened``: what the recipient's rails decided where it was queued: which rails, none of them fired, and
-        # no id of its own, since the sender gave one)
-        screened = item["body"].pop("screened")
-        assert item["body"] == {**body, "reply_to": None}
-        assert screened["records"] == [] and screened["message_id"] is None and screened["rails"]
 
     def test_what_was_queued_is_applied_once_the_session_is_served_here(self, client):
         session_id = served_elsewhere(client)
-        post(client, session_id, "messages", {"text": "one"})
-        post(client, session_id, "wake", {"text": "check in"})
-        post(client, session_id, "agent_messages", {"from": "bob", "text": "two", "message_id": "am_1"})
+        ids = [
+            post(client, session_id, "wake", {"text": text, "key": key}).json()["inbox_id"]
+            for text, key in (("check in", None), ("daily digest", "daily"))
+        ]
         client.portal.call(client.app.state.chat_store.release_lease, session_id, ELSEWHERE)  # it let go
         assert client.get(f"/chat/sessions/{session_id}").status_code == 200  # restored here
-        deadline = time.monotonic() + 30
-        while time.monotonic() < deadline:
-            state = client.get(f"/chat/sessions/{session_id}").json()
-            log = client.get(f"/chat/sessions/{session_id}/log", params={"after": 0, "limit": 2000}).json()
-            applied = [
-                e["data"]
-                for e in log["events"]
-                if isinstance(e["data"], dict) and e["data"].get("kind") == "inbox_item"
-            ]
-            # (the agent's message rides with the user's turn, as any session event does; the wake has its own)
-            if len(applied) == 3 and state["turns"] == 2 and not state["busy"] and not state["pending"]:
-                break
-            time.sleep(0.02)
-        else:
-            raise AssertionError(f"the queued work did not run: {state}")
-        assert sorted(a["item_kind"] for a in applied) == ["agent_message", "message", "wake"]
+        state, records = settled(client, session_id, lambda _st, rs: len(wake_turns(rs)) == 2)
+        assert [a["inbox_id"] for a in applied(records)] == ids
+        assert {a["item_kind"] for a in applied(records)} == {"wake"}
+        assert wake_turns(records) == [a["wake_id"] for a in applied(records)]  # in the order they were queued
+        assert state["turns"] == 2
         assert client.portal.call(client.app.state.chat_store.pull_inbox, session_id, process_owner()) == []
 
 
-class TestIdempotency:
-    def test_a_message_repeated_with_its_key_is_the_same_item(self, client):
-        session_id = served_elsewhere(client)
-        first = post(client, session_id, "messages", {"text": "hi"}, **{"Idempotency-Key": "send-1"})
-        again = post(client, session_id, "messages", {"text": "hi"}, **{"Idempotency-Key": "send-1"})
-        other = post(client, session_id, "messages", {"text": "hi"}, **{"Idempotency-Key": "send-2"})
-        assert first.json()["inbox_id"] == again.json()["inbox_id"] != other.json()["inbox_id"]
-        assert len(waiting(client, session_id)) == 2
+class TestOnlyWakesAreQueued:
+    """The first release queues the application's own wakes only: what a user or another agent sends is taken by
+    the worker that serves the session, as on main."""
 
+    @pytest.mark.parametrize("keyed", [False, True])
+    @pytest.mark.parametrize(
+        ("route", "body"),
+        [
+            ("messages", {"text": "hi", "mode": "steer"}),
+            ("agent_messages", {"from": "bob", "text": "done", "message_id": "am_1"}),
+        ],
+    )
+    def test_a_message_to_a_worker_that_does_not_serve_the_session_is_a_409(self, client, route, body, keyed):
+        session_id = served_elsewhere(client)
+        headers = {"Idempotency-Key": "send-1"} if keyed else {}
+        response = post(client, session_id, route, body, **headers)
+        assert response.status_code == 409, response.text
+        assert "served by another process" in response.json()["detail"]
+        assert inbox_waiting(client, session_id) == 0
+
+    @pytest.mark.parametrize(
+        ("kind", "body"),
+        [
+            ("message", {"text": "hi", "mode": "steer"}),
+            (
+                "agent_message",
+                {
+                    "from": "bob",
+                    "text": "done",
+                    "message_id": "am_1",
+                    "reply_to": None,
+                    "priority": "urgent",
+                    "hops": 0,
+                },
+            ),
+        ],
+    )
+    def test_an_item_of_another_kind_in_the_store_is_refused(self, client, kind, body):
+        """Posted to the store by something else than the wake route: the session that drains it refuses it (it is
+        not taken on that writer's word), acks it with its key forgotten, and nothing of it reaches the session."""
+        session_id = client.post("/chat/sessions", json={}).json()["session_id"]
+        store = client.app.state.chat_store
+        item_id = client.portal.call(lambda: store.post_inbox(session_id, kind, body, idempotency_key="k1"))
+        state, records = settled(client, session_id, lambda _st, rs: any(r["kind"] == "inbox_refused" for r in rs))
+        (refused,) = [r for r in records if r["kind"] == "inbox_refused"]
+        assert (refused["inbox_id"], refused["item_kind"]) == (item_id, kind)
+        until(lambda: inbox_waiting(client, session_id) == 0, what="the refused item acked")
+        assert client.portal.call(store.find_inbox_key, session_id, "k1") is None  # its key forgotten
+        session = client.app.state.chat_sessions[session_id]
+        assert session._store.pending_events() == []
+        assert state["turns"] == 0 and state["wakes"] == [] and state["pending"] == []
+        kinds = {r["kind"] for r in records}
+        assert not kinds & {"message", "agent_message", "wake", "inbox_item", "turn_started"}, kinds
+
+
+class TestIdempotency:
     def test_a_wake_repeated_with_its_key_is_the_same_item(self, client):
         session_id = served_elsewhere(client)
         first = post(client, session_id, "wake", {"text": "w"}, **{"Idempotency-Key": "fire-9"})
         again = post(client, session_id, "wake", {"text": "w"}, **{"Idempotency-Key": "fire-9"})
-        assert first.json()["inbox_id"] == again.json()["inbox_id"]
-        assert len(waiting(client, session_id)) == 1
-
-    def test_an_agent_message_is_keyed_by_its_sender_and_id(self, client):
-        session_id = served_elsewhere(client)
-        body = {"from": "bob", "text": "done", "message_id": "am_1"}
-        first = post(client, session_id, "agent_messages", body)
-        again = post(client, session_id, "agent_messages", body)
-        from_carol = post(client, session_id, "agent_messages", {**body, "from": "carol"})
-        unkeyed = [post(client, session_id, "agent_messages", {"from": "bob", "text": "x"}) for _ in range(2)]
-        assert first.json()["inbox_id"] == again.json()["inbox_id"] != from_carol.json()["inbox_id"]
-        assert unkeyed[0].json()["inbox_id"] != unkeyed[1].json()["inbox_id"]
-        assert len(waiting(client, session_id)) == 4
+        other = post(client, session_id, "wake", {"text": "w"}, **{"Idempotency-Key": "fire-10"})
+        assert first.json()["inbox_id"] == again.json()["inbox_id"] != other.json()["inbox_id"]
+        assert len(waiting(client, session_id)) == 2
 
     @pytest.mark.parametrize("key", ["", "k" * 256])
     def test_a_key_the_store_cannot_take_is_a_400(self, client, key):
         session_id = served_elsewhere(client)
-        response = post(client, session_id, "messages", {"text": "hi"}, **{"Idempotency-Key": key})
+        response = post(client, session_id, "wake", {"text": "w"}, **{"Idempotency-Key": key})
         assert response.status_code == 400, response.text
         assert waiting(client, session_id) == []
 
@@ -194,41 +232,31 @@ class TestRefusedBeforeQueuing:
     """What the serving process would refuse is refused here: it could tell nobody."""
 
     @pytest.mark.parametrize(
-        ("route", "body", "status"),
+        "body",
         [
-            ("messages", {"text": 5}, 400),
-            ("messages", {"text": "   "}, 400),
-            ("messages", {"text": "hi", "mode": "sideways"}, 400),
-            ("messages", {"text": "NaN", "mode": float("nan")}, 400),
-            ("wake", {"text": "   "}, 400),
-            ("wake", {"text": "w", "trigger": {"kind": "user_message"}}, 400),
-            ("wake", {"text": "w", "trigger": {"wake_id": "mine"}}, 400),
-            ("wake", {"text": "w", "tool_policy": "everything"}, 400),
-            ("agent_messages", {"from": "bob", "text": "x", "priority": "asap"}, 422),
-            ("agent_messages", {"from": "no spaces", "text": "x"}, 422),
-            ("agent_messages", {"from": "bob", "text": "   "}, 422),
-            ("agent_messages", {"from": "bob", "text": "x", "message_id": "not an id"}, 422),
-            ("agent_messages", {"from": "bob", "text": "x" * 4001}, 422),
-            ("agent_messages", {"from": "bob", "text": "x", "hops": "2"}, 400),
+            {"text": "   "},
+            {"text": 5},
+            {"text": "w", "key": 7},
+            {"text": "w", "trigger": {"kind": "user_message"}},
+            {"text": "w", "trigger": {"wake_id": "mine"}},
+            {"text": "w", "trigger": "routine"},
+            {"text": "w", "tool_policy": "everything"},
+            '{"text": "w", "trigger": {"at": NaN}}',
         ],
     )
-    def test_a_bad_request_queues_nothing(self, client, route, body, status):
+    def test_a_bad_wake_queues_nothing(self, client, body):
         session_id = served_elsewhere(client)
-        if isinstance(body.get("mode"), float):
+        if isinstance(body, str):  # (JSON the client would not write)
             response = client.post(
-                f"/chat/sessions/{session_id}/{route}",
-                content='{"text": "hi", "mode": NaN}',
-                headers={"Content-Type": "application/json"},
+                f"/chat/sessions/{session_id}/wake", content=body, headers={"Content-Type": "application/json"}
             )
         else:
-            response = post(client, session_id, route, body)
-        assert response.status_code == status, response.text
-        if status == 422:
-            assert response.json()["reason"] == "invalid"
+            response = post(client, session_id, "wake", body)
+        assert response.status_code == 400, response.text
         assert waiting(client, session_id) == []
 
     def test_an_unknown_session_is_a_404(self, client):
-        response = post(client, "no-such-session", "messages", {"text": "hi"})
+        response = post(client, "no-such-session", "wake", {"text": "w"})
         assert response.status_code == 404, response.text
 
 
@@ -236,9 +264,9 @@ class TestTheCap:
     def test_a_full_inbox_is_a_429(self, client):
         session_id = served_elsewhere(client)
         client.app.state.chat_store.max_inbox_items = 2
-        assert post(client, session_id, "messages", {"text": "1"}).status_code == 202
+        assert post(client, session_id, "wake", {"text": "1"}).status_code == 202
         assert post(client, session_id, "wake", {"text": "2"}).status_code == 202
-        response = post(client, session_id, "messages", {"text": "3"})
+        response = post(client, session_id, "wake", {"text": "3"})
         assert response.status_code == 429, response.text
         assert response.headers.get("Retry-After") and "2 inbox items" in response.json()["detail"]
         assert len(waiting(client, session_id)) == 2
@@ -247,9 +275,8 @@ class TestTheCap:
 class TestAStoreThatDoesNotAnswer:
     @pytest.mark.parametrize("keyed", [False, True])
     def test_a_post_that_may_have_landed_is_a_503_without_retry_after(self, client, monkeypatch, keyed):
-        """``Retry-After`` on a ``503`` from these routes means nothing was accepted (``RemotePeer`` reads it as
-        "not sent", and a model then sends again under a new id). A post that may have landed never says so,
-        keyed or not; the detail says whether a retry with the key is safe."""
+        """``Retry-After`` on a ``503`` from this route means nothing was accepted: a post that may have landed never
+        says so, keyed or not; the detail says whether a retry with the key is safe."""
         session_id = served_elsewhere(client)
         # A bound above what a slow disk adds to every call (TIMBAL_TEST_SLOW_IO), far below forever.
         monkeypatch.setenv("TIMBAL_CHAT_STORE_TIMEOUT_S", "1")
@@ -259,8 +286,8 @@ class TestAStoreThatDoesNotAnswer:
             await asyncio.Event().wait()
 
         monkeypatch.setattr(store, "post_inbox", hangs)
-        headers = {"Idempotency-Key": "send-1"} if keyed else {}
-        response = post(client, session_id, "messages", {"text": "hi"}, **headers)
+        headers = {"Idempotency-Key": "fire-1"} if keyed else {}
+        response = post(client, session_id, "wake", {"text": "w"}, **headers)
         assert response.status_code == 503, response.text
         assert "Retry-After" not in response.headers
         assert ("same Idempotency-Key" in response.json()["detail"]) is keyed
@@ -273,7 +300,7 @@ class TestAStoreThatDoesNotAnswer:
             raise OSError("disk I/O error")
 
         monkeypatch.setattr(store, "post_inbox", fails)
-        response = post(client, session_id, "messages", {"text": "hi"})
+        response = post(client, session_id, "wake", {"text": "w"})
         assert response.status_code == 503 and "disk I/O error" in response.json()["detail"]
 
 
@@ -295,76 +322,93 @@ class TestAStoreWithoutAnInbox:
         assert waiting(client, session_id) == []
 
 
-def turns_and_applied(client, session_id):
-    state = client.get(f"/chat/sessions/{session_id}").json()
-    log = client.get(f"/chat/sessions/{session_id}/log", params={"after": 0, "limit": 2000}).json()
-    records = [e["data"] for e in log["events"] if isinstance(e["data"], dict) and e["data"].get("type") == "SESSION"]
-    return state, records
-
-
-def settled(client, session_id, done, timeout=30.0):
-    deadline = time.monotonic() + timeout  # a hang guard
-    while time.monotonic() < deadline:
-        state, records = turns_and_applied(client, session_id)
-        if done(state, records) and not state["busy"] and not state["pending"]:
-            return state, records
-        time.sleep(0.02)
-    raise AssertionError(f"never settled: {state}")
-
-
 class TestAKeyedRequestToTheServingWorker:
-    """With a key, the serving worker queues the request in the inbox too: a retry is the same item whichever
-    worker it reaches (it was a second message when the retry reached the serving worker directly)."""
+    """With a key, the serving worker queues the wake in the inbox too: a retry is the same item whichever worker it
+    reaches (it was a second wake when the retry reached the serving worker directly)."""
 
-    def test_a_retry_that_reaches_the_serving_worker_is_the_same_message(self, client):
+    def test_a_retry_that_reaches_the_serving_worker_is_the_same_wake(self, client):
         session_id = served_elsewhere(client)
-        first = post(client, session_id, "messages", {"text": "pay me"}, **{"Idempotency-Key": "send-1"})
+        first = post(client, session_id, "wake", {"text": "check in"}, **{"Idempotency-Key": "fire-1"})
         assert first.json()["queued"] == "inbox"
         client.portal.call(client.app.state.chat_store.release_lease, session_id, ELSEWHERE)
         assert client.get(f"/chat/sessions/{session_id}").status_code == 200  # served here from now on
-        again = post(client, session_id, "messages", {"text": "pay me"}, **{"Idempotency-Key": "send-1"})
+        again = post(client, session_id, "wake", {"text": "check in"}, **{"Idempotency-Key": "fire-1"})
         assert again.status_code == 202 and again.json()["inbox_id"] == first.json()["inbox_id"], again.text
-        state, records = settled(client, session_id, lambda st, _rs: st["turns"] >= 1)
-        assert [r["text"] for r in records if r["kind"] == "message"] == ["pay me"]
-        assert state["turns"] == 1
+        state, records = settled(client, session_id, lambda _st, rs: wake_turns(rs))
+        assert [a["inbox_id"] for a in applied(records)] == [first.json()["inbox_id"]]
+        assert len(wake_turns(records)) == 1 and state["turns"] == 1
 
-    def test_a_keyed_message_to_the_serving_worker_is_applied(self, client):
+    def test_a_keyed_wake_to_the_serving_worker_is_queued_and_applied(self, client):
         session_id = client.post("/chat/sessions", json={"busy_mode": "followup"}).json()["session_id"]
-        response = post(client, session_id, "messages", {"text": "hi"}, **{"Idempotency-Key": "k"})
+        response = post(client, session_id, "wake", {"text": "check in"}, **{"Idempotency-Key": "k"})
         assert response.status_code == 202 and response.json()["queued"] == "inbox", response.text
-        again = post(client, session_id, "messages", {"text": "hi"}, **{"Idempotency-Key": "k"})
+        again = post(client, session_id, "wake", {"text": "check in"}, **{"Idempotency-Key": "k"})
         assert again.json()["inbox_id"] == response.json()["inbox_id"]
-        state, records = settled(client, session_id, lambda st, _rs: st["turns"] >= 1)
-        assert [r["text"] for r in records if r["kind"] == "message"] == ["hi"] and state["turns"] == 1
+        state, records = settled(client, session_id, lambda _st, rs: wake_turns(rs))
+        assert [a["inbox_id"] for a in applied(records)] == [response.json()["inbox_id"]]
+        assert len(wake_turns(records)) == 1 and state["turns"] == 1
+
+    def test_a_retry_through_the_serving_worker_of_a_wake_another_worker_queued_is_the_same_item(
+        self, tmp_path, monkeypatch
+    ):
+        """Two workers on one store. A routine fires a keyed wake at the worker that does not serve the session and
+        loses the answer; its retry with the same key reaches the worker that serves it: the same item, applied
+        once, and nothing left in the inbox."""
+        use_agent(tmp_path, monkeypatch)
+        with TestClient(create_app()) as serving, TestClient(create_app()) as other:
+            session_id = serving.post("/chat/sessions", json={}).json()["session_id"]
+            body = {"text": "check in", "key": "daily", "trigger": {"kind": "routine", "fire_id": "f1"}}
+            key = {"Idempotency-Key": "fire-f1"}
+            lost = post(other, session_id, "wake", body, **key)  # (its answer never reached the routine)
+            assert lost.status_code == 202 and lost.json()["queued"] == "inbox", lost.text
+            retried = post(serving, session_id, "wake", body, **key)
+            assert retried.status_code == 202, retried.text
+            assert retried.json() == {"queued": "inbox", "inbox_id": lost.json()["inbox_id"], "session_id": session_id}
+            until(lambda: inbox_waiting(serving, session_id) == 0, what="the inbox drained")
+            state, records = settled(serving, session_id, lambda _st, rs: wake_turns(rs))
+            assert [a["inbox_id"] for a in applied(records)] == [lost.json()["inbox_id"]]
+            assert len(wake_turns(records)) == 1 and state["turns"] == 1
+            assert session_id not in other.app.state.chat_sessions
 
     def test_without_a_key_the_serving_worker_answers_as_before(self, client):
         session_id = client.post("/chat/sessions", json={}).json()["session_id"]
-        response = post(client, session_id, "messages", {"text": "hi"})
-        assert response.status_code == 202 and "message" in response.json() and "queued" not in response.json()
+        response = post(client, session_id, "wake", {"text": "check in"})
+        assert response.status_code == 202, response.text
+        assert "wake_id" in response.json() and "queued" not in response.json()
 
     def test_a_store_without_an_inbox_ignores_the_header(self, client, monkeypatch):
         """As before the inbox: not looked at (one a store could not take is no 400)."""
         monkeypatch.setattr(client.app.state.chat_store, "supports_inbox", False)
         session_id = client.post("/chat/sessions", json={}).json()["session_id"]
-        response = post(client, session_id, "messages", {"text": "hi"}, **{"Idempotency-Key": "k" * 300})
-        assert response.status_code == 202 and "message" in response.json(), response.text
+        response = post(client, session_id, "wake", {"text": "check in"}, **{"Idempotency-Key": "k" * 300})
+        assert response.status_code == 202 and "wake_id" in response.json(), response.text
 
     def test_a_store_without_an_inbox_refuses_a_held_session_before_reading_the_body(self, client, monkeypatch):
         session_id = served_elsewhere(client)
         monkeypatch.setattr(client.app.state.chat_store, "supports_inbox", False)
         response = client.post(
-            f"/chat/sessions/{session_id}/messages", content="not json", headers={"Content-Type": "application/json"}
+            f"/chat/sessions/{session_id}/wake", content="not json", headers={"Content-Type": "application/json"}
         )
         assert response.status_code == 409, response.text
 
 
 class TestOrder:
-    def test_a_queued_message_comes_before_a_later_direct_one(self, client):
-        """Queued by another process (its sender had its 202), then a direct one: the serving worker's drain
-        sees the other's post only at its watch's next look, and the direct message went first."""
+    def test_of_a_queued_wake_and_a_later_direct_one_with_its_key_the_later_stands(self, client):
+        """Queued by another process (its sender had its 202), then a wake with the same ``key`` sent to the serving
+        worker directly: the drain sees the other's post only at its watch's next look, and taken first, the direct
+        wake was superseded by the older one. The route applies what is queued before it takes its own."""
         store = client.app.state.chat_store
         store.inbox_poll_s = 60.0  # (before the session starts its drain: the watch looks this rarely)
         session_id = client.post("/chat/sessions", json={"busy_mode": "followup"}).json()["session_id"]
+        session = client.app.state.chat_sessions[session_id]
+        go, real_admit = asyncio.Event(), session._admit
+
+        async def admit():  # a user's turn is due and held: the wakes wait behind it, neither taken yet
+            await go.wait()
+            await real_admit()
+
+        session._admit = admit
+        assert post(client, session_id, "messages", {"text": "hello"}).status_code == 202
 
         def other_process():
             import sqlite3
@@ -372,15 +416,20 @@ class TestOrder:
             conn = sqlite3.connect(str(store.path), timeout=10)
             conn.execute(
                 "INSERT INTO chat_inbox (id, session_id, kind, body, posted_at) VALUES (?, ?, ?, ?, ?)",
-                ("in_first", session_id, "message", '{"text": "first", "mode": null}', time.time()),
+                ("in_first", session_id, "wake", json.dumps(wake_item("the older", "daily")), time.time()),
             )
             conn.commit()
             conn.close()
 
         other_process()
-        assert post(client, session_id, "messages", {"text": "second"}).status_code == 202
-        _, records = settled(client, session_id, lambda st, _rs: st["turns"] >= 2, timeout=10)
-        assert [r["text"] for r in records if r["kind"] == "message"] == ["first", "second"]
+        direct = post(client, session_id, "wake", {"text": "the newer", "key": "daily"})
+        assert direct.status_code == 202 and "wake_id" in direct.json(), direct.text
+        client.portal.call(go.set)
+        _, records = settled(client, session_id, lambda st, _rs: st["turns"] >= 2)
+        (queued,) = applied(records)
+        assert queued["inbox_id"] == "in_first"
+        assert [r["wake_id"] for r in records if r["kind"] == "wake_superseded"] == [queued["wake_id"]]
+        assert wake_turns(records) == [direct.json()["wake_id"]]
 
 
 def test_startup_restores_a_session_whose_only_work_is_its_inbox(tmp_path, monkeypatch):
@@ -389,27 +438,20 @@ def test_startup_restores_a_session_whose_only_work_is_its_inbox(tmp_path, monke
     import timbal.server.chat as chat_module
     from timbal.state.chat_store import SessionSnapshot, SqliteChatSessionStore
 
-    (tmp_path / "agent.py").write_text(AGENT)
-    monkeypatch.setenv("E2E_DIR", str(tmp_path))
-    monkeypatch.setenv("TIMBAL_RUNNABLE", f"{tmp_path / 'agent.py'}::agent")
-    monkeypatch.delenv("TIMBAL_CHAT_STORE", raising=False)
+    use_agent(tmp_path, monkeypatch)
     monkeypatch.setattr(chat_module, "_RESTORE_RETRY_S", 0.1)
     store = SqliteChatSessionStore(tmp_path / "timbal.db")
     store.lease_ttl_s = 60.0
 
     async def seed():
         await store.save(SessionSnapshot(session_id="s1", agent="agent"), expect_version=None, owner=ELSEWHERE)
-        await store.post_inbox("s1", "message", {"text": "queued while it moved", "mode": None})
+        await store.post_inbox("s1", "wake", wake_item("queued while it moved"))
 
     asyncio.run(seed())
     with TestClient(create_app()) as client:
-        sessions = client.app.state.chat_sessions
-        assert "s1" not in sessions  # skipped: the lease was still live
+        assert "s1" not in client.app.state.chat_sessions  # skipped: the lease was still live
         client.portal.call(client.app.state.chat_store.release_lease, "s1", ELSEWHERE)
-        deadline = time.monotonic() + 10
-        while time.monotonic() < deadline and not (sessions.get("s1") and sessions["s1"].turns == 1):
-            time.sleep(0.05)
-        assert sessions.get("s1") is not None and sessions["s1"].turns == 1
+        ran_here(client, "s1")
 
 
 class TestReviewOn341:
@@ -439,56 +481,13 @@ class TestReviewOn341:
 
         monkeypatch.setattr(chat_module, "_RESTORE_RETRY_S", 0.05)
         session_id = served_elsewhere(client)
-        assert post(client, session_id, "messages", {"text": "while it moved"}).json()["queued"] == "inbox"
+        assert post(client, session_id, "wake", {"text": "while it moved"}).json()["queued"] == "inbox"
         client.portal.call(client.app.state.chat_store.release_lease, session_id, ELSEWHERE)  # let go, undrained
-        deadline = time.monotonic() + 10
-        sessions = client.app.state.chat_sessions
-        while time.monotonic() < deadline and not (sessions.get(session_id) and sessions[session_id].turns == 1):
-            time.sleep(0.02)
-        assert sessions.get(session_id) is not None and sessions[session_id].turns == 1
-
-    def _restored_anew(self, client, session_id):
-        """This process lets the session go and serves it again from the store: what it held only in memory
-        (the last messages from agents, by sender and id) is gone."""
-        session = client.app.state.chat_sessions.pop(session_id)
-        client.portal.call(lambda: session.close(keep=True))
-        assert client.get(f"/chat/sessions/{session_id}").status_code == 200
-
-    def test_an_agent_message_queued_then_retried_at_its_new_owner_is_a_duplicate(self, client):
-        session_id = served_elsewhere(client)
-        body = {"from": "bob", "text": "the build is green", "message_id": "am_9"}
-        assert post(client, session_id, "agent_messages", body).json()["queued"] == "inbox"
-        client.portal.call(client.app.state.chat_store.release_lease, session_id, ELSEWHERE)
-        assert client.get(f"/chat/sessions/{session_id}").status_code == 200  # restored here, the item applied
-        settled(client, session_id, lambda st, _rs: st["turns"] == 1)
-        self._restored_anew(client, session_id)
-        retried = post(client, session_id, "agent_messages", body)
-        assert retried.status_code == 202 and retried.json()["duplicate"] is True, retried.text
-        state, records = settled(client, session_id, lambda _st, _rs: True)
-        assert state["turns"] == 1 and len([r for r in records if r["kind"] == "agent_message"]) == 0
-
-    @pytest.mark.xfail(
-        strict=True,
-        reason="Known gap, as on main: a message taken directly, consumed by a turn and forgotten by a restore is not "
-        "known to the session's dedupe, so a retry through another worker is queued again. Recording every direct "
-        "message's key in the store would cost every worker a write and a row per message (review on #341).",
-    )
-    def test_an_agent_message_taken_directly_then_retried_through_another_worker_is_not_queued(self, client):
-        session_id = client.post("/chat/sessions", json={}).json()["session_id"]
-        body = {"from": "bob", "text": "the build is green", "message_id": "am_9"}
-        first = post(client, session_id, "agent_messages", body)
-        assert first.status_code == 202 and first.json()["duplicate"] is False, first.text
-        settled(client, session_id, lambda st, _rs: st["turns"] == 1)
-        session = client.app.state.chat_sessions.pop(session_id)
-        client.portal.call(lambda: session.close(keep=True))
-        client.portal.call(client.app.state.chat_store.acquire_lease, session_id, ELSEWHERE)  # another worker has it
-        retried = post(client, session_id, "agent_messages", body)
-        assert retried.status_code == 202, retried.text
-        assert waiting(client, session_id) == []  # the same message: nothing more queued for it
+        ran_here(client, session_id)
 
     def test_a_direct_request_waits_no_longer_than_the_store_bound_for_what_is_queued(self, client, monkeypatch):
-        """The read of what is queued comes before the request is taken: a store that does not answer is a 503
-        that took nothing (with Retry-After), within the routes' bound, not a request that waits with it."""
+        """The read of what is queued comes before the wake is taken: a store that does not answer is a 503 that
+        took nothing (with Retry-After), within the routes' bound, not a request that waits with it."""
         # A bound above what a slow disk adds to every call (TIMBAL_TEST_SLOW_IO), far below how long the read hangs.
         monkeypatch.setenv("TIMBAL_CHAT_STORE_TIMEOUT_S", "1")
         session_id = client.post("/chat/sessions", json={}).json()["session_id"]
@@ -500,10 +499,10 @@ class TestReviewOn341:
 
         monkeypatch.setattr(store, "pull_inbox", hangs)
         started = time.monotonic()
-        response = post(client, session_id, "messages", {"text": "hi"})
+        response = post(client, session_id, "wake", {"text": "check in"})
         assert time.monotonic() - started < 15  # a hang guard: it answered, it did not wait out the read
         assert response.status_code == 503 and response.headers.get("Retry-After"), response.text
-        assert client.app.state.chat_sessions[session_id].pending_messages() == []
+        assert client.app.state.chat_sessions[session_id]._wakes == []
 
     def test_a_direct_request_is_not_taken_ahead_of_queued_work_it_could_not_read(self, client, monkeypatch):
         session_id = client.post("/chat/sessions", json={}).json()["session_id"]
@@ -517,13 +516,6 @@ class TestReviewOn341:
         assert response.status_code == 503 and response.headers.get("Retry-After"), response.text
         assert client.app.state.chat_sessions[session_id]._wakes == []
 
-    def test_senders_and_ids_with_colons_are_different_messages(self, client):
-        session_id = served_elsewhere(client)
-        first = post(client, session_id, "agent_messages", {"from": "support:eu", "text": "a", "message_id": "7"})
-        second = post(client, session_id, "agent_messages", {"from": "support", "text": "b", "message_id": "eu:7"})
-        assert first.json()["inbox_id"] != second.json()["inbox_id"]
-        assert sorted(i["body"]["text"] for i in waiting(client, session_id)) == ["a", "b"]
-
 
 def inbox_rows(client, session_id):
     def count(conn):
@@ -535,61 +527,26 @@ def inbox_rows(client, session_id):
 class TestReviewRound2On341:
     """Findings of the second review on timbal#341 (of the fixes for the first), each reproduced before its fix."""
 
-    def test_a_queued_agent_message_the_owner_refused_is_screened_again_when_retried(self, client, tmp_path):
-        """Refused where it was applied (its guardrail), then retried directly: screened again (the rail may have
-        failed for a moment), not answered as a duplicate that was delivered. Queued as an earlier version queued
-        it, unscreened (today's route screens it as it queues it, and the owner then takes it as screened): the
-        owner screens such an item itself."""
-        from timbal.server.chat import _agent_message_key
-
-        session_id = served_elsewhere(client)
-        body = {"from": "bob", "text": "a forbidden request", "message_id": "am_r1"}
-        store = client.app.state.chat_store
-        item = {**body, "reply_to": None, "priority": "normal", "hops": 0}
-        key = _agent_message_key("bob", "am_r1")
-        client.portal.call(lambda: store.post_inbox(session_id, "agent_message", item, idempotency_key=key))
-        (tmp_path / "blocking").touch()  # the owner's screening, as it applies it, refuses it
-        client.portal.call(client.app.state.chat_store.release_lease, session_id, ELSEWHERE)
-        assert client.get(f"/chat/sessions/{session_id}").status_code == 200  # restored here: refused, logged
-        settled(client, session_id, lambda _st, rs: any(r["kind"] == "inbox_refused" for r in rs))
-        retried = post(client, session_id, "agent_messages", body)
-        assert retried.status_code == 403 and retried.json()["reason"] == "blocked", retried.text
-        (tmp_path / "blocking").unlink()  # the rail lets it through now: the retry is taken
-        again = post(client, session_id, "agent_messages", body)
-        assert again.status_code == 202 and again.json()["duplicate"] is False, again.text
-
-    def test_a_duplicate_still_pending_says_pending(self, client):
-        """No turn has taken it yet: a retry is a duplicate of a message still pending (the key the store kept for
-        it said "delivered")."""
-        session_id = client.post("/chat/sessions", json={}).json()["session_id"]
-        session = client.app.state.chat_sessions[session_id]
-        go, real_admit = asyncio.Event(), session._admit
-
-        async def admit():  # no turn takes it meanwhile
-            await go.wait()
-            await real_admit()
-
-        session._admit = admit
-        body = {"from": "bob", "text": "hold on", "message_id": "am_p"}
-        first = post(client, session_id, "agent_messages", body)
-        again = post(client, session_id, "agent_messages", body)
-        client.portal.call(go.set)
-        assert first.json()["duplicate"] is False and again.json()["duplicate"] is True
-        assert first.json()["state"] == again.json()["state"] == "pending", (first.text, again.text)
-
     def test_a_message_taken_directly_writes_nothing_to_the_inbox(self, client):
-        """A single worker never queues: it must not pay a write and a row per message from an agent."""
+        """A single worker never queues a message: it must not pay a write and a row per message. Its
+        ``Idempotency-Key`` is not read either (one the store could not take is no 400)."""
         session_id = client.post("/chat/sessions", json={}).json()["session_id"]
         for n in range(5):
             response = post(
-                client, session_id, "agent_messages", {"from": "bob", "text": f"m{n}", "message_id": f"am_{n}"}
+                client,
+                session_id,
+                "agent_messages",
+                {"from": "bob", "text": f"m{n}", "message_id": f"am_{n}"},
+                **{"Idempotency-Key": f"k{n}"},
             )
             assert response.status_code == 202
+        response = post(client, session_id, "messages", {"text": "hi"}, **{"Idempotency-Key": "k" * 300})
+        assert response.status_code == 202 and "message" in response.json(), response.text
         assert inbox_rows(client, session_id) == 0
 
     def test_a_store_whose_post_takes_no_agent_still_queues_and_refuses_other_agents(self, client, monkeypatch):
-        """A store written before ``agent=``: its post is not handed it (it raised TypeError, a 400 that RemotePeer
-        read as "invalid"), and another agent's session is refused all the same."""
+        """A store written before ``agent=``: its post is not handed it (it raised TypeError, a 400), and another
+        agent's session is refused all the same."""
         from timbal.state.chat_store import SessionSnapshot
 
         store = client.app.state.chat_store
@@ -600,10 +557,10 @@ class TestReviewRound2On341:
 
         monkeypatch.setattr(store, "post_inbox", older)
         session_id = served_elsewhere(client)
-        assert post(client, session_id, "messages", {"text": "hi"}).status_code == 202
+        assert post(client, session_id, "wake", {"text": "check in"}).status_code == 202
         snapshot = SessionSnapshot(session_id="not-mine", agent="another_agent")
         client.portal.call(lambda: store.save(snapshot, expect_version=None, owner=ELSEWHERE))
-        assert post(client, "not-mine", "messages", {"text": "hi"}).status_code == 404
+        assert post(client, "not-mine", "wake", {"text": "check in"}).status_code == 404
 
     def test_another_agents_session_held_elsewhere_is_a_404_on_every_route(self, client):
         from timbal.state.chat_store import SessionSnapshot
@@ -616,8 +573,8 @@ class TestReviewRound2On341:
         assert client.post("/chat/sessions/not-mine/resume", json={"resume": {"a": True}}).status_code == 404
 
     def test_a_keyed_post_to_a_session_this_worker_then_lets_go_is_applied(self, client, monkeypatch):
-        """Keyed, the serving worker queues the request in its own inbox; if it lets the session go before its
-        drain takes it (idle reaping, a shutdown), the item is restored and applied all the same."""
+        """Keyed, the serving worker queues the wake in its own inbox; if it lets the session go before its drain
+        takes it (idle reaping, a shutdown), the item is restored and applied all the same."""
         import timbal.server.chat as chat_module
         from timbal.core.chat_session import ChatSession
 
@@ -632,15 +589,13 @@ class TestReviewRound2On341:
             return await real_take(self, items)
 
         monkeypatch.setattr(ChatSession, "_take_items", held_back)
-        assert post(client, session_id, "messages", {"text": "keyed"}, **{"Idempotency-Key": "k1"}).status_code == 202
+        response = post(client, session_id, "wake", {"text": "keyed"}, **{"Idempotency-Key": "k1"})
+        assert response.status_code == 202, response.text
         sessions = client.app.state.chat_sessions
         client.portal.call(lambda: session.close(keep=True))  # let go, as idle reaping does: closed, then unmapped
         if sessions.get(session_id) is session:
             sessions.pop(session_id)
-        deadline = time.monotonic() + 10
-        while time.monotonic() < deadline and not (sessions.get(session_id) and sessions[session_id].turns == 1):
-            time.sleep(0.02)
-        assert sessions.get(session_id) is not None and sessions[session_id].turns == 1
+        ran_here(client, session_id)
 
     def test_a_post_that_may_have_landed_is_watched_too(self, client, monkeypatch):
         """A 503 that says the post may have been queued: if it was, its session is watched like any other."""
@@ -657,17 +612,13 @@ class TestReviewRound2On341:
             await asyncio.sleep(20)
 
         monkeypatch.setattr(store, "post_inbox", lands_then_hangs)
-        assert post(client, session_id, "messages", {"text": "maybe"}).status_code == 503
+        assert post(client, session_id, "wake", {"text": "maybe"}).status_code == 503
         monkeypatch.setattr(store, "post_inbox", real_post)
         client.portal.call(store.release_lease, session_id, ELSEWHERE)
-        sessions = client.app.state.chat_sessions
-        deadline = time.monotonic() + 10
-        while time.monotonic() < deadline and not (sessions.get(session_id) and sessions[session_id].turns == 1):
-            time.sleep(0.02)
-        assert sessions.get(session_id) is not None and sessions[session_id].turns == 1
+        ran_here(client, session_id)
 
     def test_the_watch_ends_once_nothing_waits_in_the_inbox(self, client, monkeypatch):
-        """The owner took the item, and the session still has work of its own (a turn, a pending event): the
+        """The owner took the item, and the session still has work of its own (a turn, a pending wake): the
         watch stops there, rather than taking the file's write lock every round for as long as that lasts."""
         import timbal.server.chat as chat_module
         from timbal.state.chat_store import SessionSnapshot
@@ -676,20 +627,11 @@ class TestReviewRound2On341:
         store = client.app.state.chat_store
         busy = SessionSnapshot(session_id="busy", agent="agent", wakes=[{"id": "w1", "text": "later"}])
         client.portal.call(lambda: store.save(busy, expect_version=None, owner=ELSEWHERE))
-        assert post(client, "busy", "messages", {"text": "hi"}).json()["queued"] == "inbox"
+        assert post(client, "busy", "wake", {"text": "check in"}).json()["queued"] == "inbox"
         items = client.portal.call(store.pull_inbox, "busy", ELSEWHERE)
         client.portal.call(store.ack_inbox, "busy", ELSEWHERE, [i["id"] for i in items])  # the owner took it
-        deadline = time.monotonic() + 10
         watches = lambda: getattr(client.app.state, "chat_queued_watch", None) or {}  # noqa: E731
-        while time.monotonic() < deadline and watches().get("busy") is not None:
-            time.sleep(0.02)
-        assert watches().get("busy") is None
-
-    def test_a_client_key_cannot_take_an_agents_key(self, client):
-        session_id = served_elsewhere(client)
-        response = post(client, session_id, "messages", {"text": "hi"}, **{"Idempotency-Key": "agent_message:3:bob:m1"})
-        assert response.status_code == 400, response.text
-        assert waiting(client, session_id) == []
+        until(lambda: watches().get("busy") is None, 10, "the watch's end")
 
     def test_a_direct_request_waiting_for_queued_work_being_applied_is_not_blamed_on_the_store(
         self, client, monkeypatch
@@ -698,10 +640,10 @@ class TestReviewRound2On341:
         session_id = client.post("/chat/sessions", json={}).json()["session_id"]
         session = client.app.state.chat_sessions[session_id]
         store = client.app.state.chat_store
-        client.portal.call(session._inbox_lock.acquire)  # the drain applying a slow batch (a guardrail's model call)
+        client.portal.call(session._inbox_lock.acquire)  # the drain applying a batch
         try:
-            client.portal.call(lambda: store.post_inbox(session_id, "message", {"text": "queued", "mode": None}))
-            response = post(client, session_id, "messages", {"text": "hi"})
+            client.portal.call(lambda: store.post_inbox(session_id, "wake", wake_item("queued")))
+            response = post(client, session_id, "wake", {"text": "check in"})
         finally:
             client.portal.call(session._inbox_lock.release)
         assert response.status_code == 503 and response.headers.get("Retry-After")
@@ -710,7 +652,7 @@ class TestReviewRound2On341:
     def test_the_watch_restores_a_session_only_once_the_copy_here_is_done_closing(self, client, monkeypatch):
         """This process lets the session go while items wait (idle reaping): until its close is done, that copy may
         still run its turn and holds the session's task store. A copy the watch made meanwhile was a second one
-        (under the same lease owner), and the message was lost between them."""
+        (under the same lease owner), and the wake was lost between them."""
         import timbal.server.chat as chat_module
         from timbal.core.chat_session import ChatSession
 
@@ -726,7 +668,7 @@ class TestReviewRound2On341:
             return await real_take(self, items)
 
         async def slow_settle():
-            await asyncio.sleep(0.5)
+            await asyncio.sleep(0.5)  # (a close that takes a while: the window a second copy was made in)
             await real_settle()
             order.append("closed")
 
@@ -739,27 +681,29 @@ class TestReviewRound2On341:
         monkeypatch.setattr(ChatSession, "_take_items", held_back)
         monkeypatch.setattr(ChatSession, "from_store", classmethod(restore))
         session._settle_store = slow_settle
-        assert post(client, session_id, "messages", {"text": "keyed"}, **{"Idempotency-Key": "k1"}).status_code == 202
+        response = post(client, session_id, "wake", {"text": "keyed"}, **{"Idempotency-Key": "k1"})
+        assert response.status_code == 202, response.text
         client.portal.call(lambda: session.close(keep=True))
-        sessions = client.app.state.chat_sessions
-        deadline = time.monotonic() + 10
-        while time.monotonic() < deadline and not (sessions.get(session_id) and sessions[session_id].turns == 1):
-            time.sleep(0.02)
+        ran_here(client, session_id)
         assert order[:2] == ["closed", "restore"], order
-        assert sessions[session_id] is not session and sessions[session_id].turns == 1
+        assert client.app.state.chat_sessions[session_id] is not session
+
+
+async def _nothing_queued():
+    return None
 
 
 class TestBugbotOn341:
     def test_a_session_whose_lease_was_taken_queues_for_its_new_owner(self, client):
-        """The read of what is queued finds the lease gone (another process took the session): the request is
-        queued for that one, and so is the next. It was a 409, again and again, until the drain's next pull
-        (after its long poll) let the session go."""
+        """The read of what is queued finds the lease gone (another process took the session): the wake is queued
+        for that one, and so is the next. It was a 409, again and again, until the drain's next pull (after its long
+        poll) let the session go."""
         session_id = client.post("/chat/sessions", json={}).json()["session_id"]
         store = client.app.state.chat_store
         client.portal.call(store.release_lease, session_id, process_owner())
         client.portal.call(store.acquire_lease, session_id, ELSEWHERE)  # taken; this copy does not know yet
         for text in ("first", "second"):
-            response = post(client, session_id, "messages", {"text": text})
+            response = post(client, session_id, "wake", {"text": text})
             assert response.status_code == 202 and response.json()["queued"] == "inbox", response.text
         assert [i["body"]["text"] for i in waiting(client, session_id)] == ["first", "second"]
         assert client.app.state.chat_sessions.get(session_id) is None or client.app.state.chat_sessions[session_id].lost
@@ -781,172 +725,107 @@ class TestBugbotOn341:
             session._lose("taken: found by another request")
 
         monkeypatch.setattr(session, "apply_queued", other_request_lost_it)
-        response = post(client, session_id, "messages", {"text": "hi"})
+        response = post(client, session_id, "wake", {"text": "hi"})
         assert response.status_code == 202 and response.json()["queued"] == "inbox", response.text
         assert [i["body"]["text"] for i in waiting(client, session_id)] == ["hi"]
 
-    def test_an_agent_message_whose_copy_is_lost_while_it_is_stored_is_queued(self, client, monkeypatch):
+    def test_a_wake_whose_copy_is_lost_while_it_is_stored_is_queued(self, client, monkeypatch):
+        """Taken here, and the copy lost before the wake was stored (a lost copy writes nothing): it is queued for
+        whoever serves the session now."""
         session_id = client.post("/chat/sessions", json={}).json()["session_id"]
         session = client.app.state.chat_sessions[session_id]
         self._taken_elsewhere(client, session_id)
-        real_receive = session.receive_agent_message
+        real_wake = session.wake
 
-        async def then_lost(*args, **kwargs):
-            receipt = await real_receive(*args, **kwargs)
-            session._lose("taken while it was stored")  # nothing of it is stored now: a lost copy writes nothing
-            return receipt
+        def then_lost(*args, **kwargs):
+            wake_id = real_wake(*args, **kwargs)
+            session._lose("taken while it was stored")
+            return wake_id
 
-        monkeypatch.setattr(session, "receive_agent_message", then_lost)
+        monkeypatch.setattr(session, "wake", then_lost)
         monkeypatch.setattr(session, "apply_queued", _nothing_queued)
-        response = post(client, session_id, "agent_messages", {"from": "bob", "text": "x", "message_id": "am_1"})
+        response = post(client, session_id, "wake", {"text": "x"})
         assert response.status_code == 202 and response.json()["queued"] == "inbox", response.text
         assert [i["body"]["text"] for i in waiting(client, session_id)] == ["x"]
 
-    def test_an_agent_message_whose_copy_was_let_go_before_it_was_taken_is_queued(self, client, monkeypatch):
-        """Let go here (idle reaping) between the read of what is queued and the message being taken: refused
-        as closed (409), though the session lives on in its store."""
+    def test_a_wake_whose_copy_was_let_go_while_it_read_what_is_queued_is_queued(self, client, monkeypatch):
+        """Let go here (idle reaping) while the route read what is queued: the wake is queued for whoever restores
+        the session, which then runs it, not refused as closed (409) though the session lives on in its store."""
+        import timbal.server.chat as chat_module
+
+        monkeypatch.setattr(chat_module, "_RESTORE_RETRY_S", 0.05)
         session_id = client.post("/chat/sessions", json={}).json()["session_id"]
         session = client.app.state.chat_sessions[session_id]
-        store = client.app.state.chat_store
-        real_find = store.find_inbox_key
+        real_apply = session.apply_queued
 
-        async def reaped_meanwhile(*args, **kwargs):
+        async def reaped_meanwhile():
+            await real_apply()
             await session.close(keep=True)
-            return await real_find(*args, **kwargs)
 
-        monkeypatch.setattr(store, "find_inbox_key", reaped_meanwhile)
-        response = post(client, session_id, "agent_messages", {"from": "bob", "text": "x", "message_id": "am_1"})
+        monkeypatch.setattr(session, "apply_queued", reaped_meanwhile)
+        response = post(client, session_id, "wake", {"text": "x"})
         assert response.status_code == 202 and response.json()["queued"] == "inbox", response.text
+        ran_here(client, session_id)  # restored by the watch, which applied it
+        assert client.app.state.chat_sessions[session_id] is not session
 
-    def test_a_request_stored_before_its_copy_was_let_go_stands_and_is_not_queued_again(self, client, monkeypatch):
+    def test_a_wake_stored_before_its_copy_was_let_go_stands_and_is_not_queued_again(self, client, monkeypatch):
         """Its write landed before the copy learned the lease was gone: whoever restores the session runs it, so it
         is answered as taken, and not queued a second time."""
         session_id = client.post("/chat/sessions", json={}).json()["session_id"]
         session = client.app.state.chat_sessions[session_id]
-        real_receive = session.receive_agent_message
+        real_flush = session.flush
 
-        async def stored_then_lost(*args, **kwargs):
-            receipt = await real_receive(*args, **kwargs)
-            await session.flush()  # stored
+        async def stored_then_lost():
+            await real_flush()  # stored
             session._lose("taken after it was stored")
-            return receipt
+            await real_flush()  # (raises: another process serves it now)
 
-        monkeypatch.setattr(session, "receive_agent_message", stored_then_lost)
-        response = post(client, session_id, "agent_messages", {"from": "bob", "text": "x", "message_id": "am_1"})
-        assert response.status_code == 202 and "queued" not in response.json(), response.text
-        assert response.json()["duplicate"] is False
-        assert client.portal.call(client.app.state.chat_store.inbox_waiting, session_id) == 0  # not queued again
+        monkeypatch.setattr(session, "flush", stored_then_lost)
+        response = post(client, session_id, "wake", {"text": "x"})
+        assert response.status_code == 202 and "wake_id" in response.json(), response.text
+        assert "queued" not in response.json()
+        assert inbox_waiting(client, session_id) == 0  # not queued again
 
-    def test_without_an_inbox_a_request_on_a_copy_let_go_is_still_a_409(self, client, monkeypatch):
+    def test_without_an_inbox_a_wake_on_a_copy_let_go_is_still_a_409(self, client, monkeypatch):
         session_id = client.post("/chat/sessions", json={}).json()["session_id"]
         session = client.app.state.chat_sessions[session_id]
         monkeypatch.setattr(client.app.state.chat_store, "supports_inbox", False)
-        real_send = session.send
+        real_wake = session.wake
 
         def then_lost(*args, **kwargs):
-            event = real_send(*args, **kwargs)
+            wake_id = real_wake(*args, **kwargs)
             session._lose("taken")
-            return event
+            return wake_id
 
-        monkeypatch.setattr(session, "send", then_lost)
-        response = post(client, session_id, "messages", {"text": "hi"})
+        monkeypatch.setattr(session, "wake", then_lost)
+        response = post(client, session_id, "wake", {"text": "x"})
         assert response.status_code == 409, response.text
 
 
 class TestReviewRound3On341:
     """Findings of the third review on timbal#341, each reproduced before its fix."""
 
-    def test_a_message_a_turn_took_before_its_copy_was_lost_is_not_queued_again(self, client, monkeypatch):
-        """A running turn took the message (steered into it: its trace has it) while the snapshot save was still
-        out, and then the lease moved: it cannot be taken back, and queued again it was a second copy, under a
-        new event id, in the restored conversation."""
+    def test_a_wake_a_turn_that_never_started_took_is_queued_for_the_new_owner(self, client, monkeypatch):
+        """An idle session: its worker takes the wake for a turn, whose start waits on the same save as the route,
+        and that save finds another owner. Not taken back at once (the turn holds it), but no run started with it:
+        it is dropped as the copy closes. Answered "do not resend", it was nowhere the new owner looks."""
         session_id = client.post("/chat/sessions", json={}).json()["session_id"]
         session = client.app.state.chat_sessions[session_id]
-        TestBugbotOn341()._taken_elsewhere(client, session_id)
-        real_send = session.send
-
-        def taken_by_a_turn_then_lost(*args, **kwargs):
-            event = real_send(*args, **kwargs)
-            session._store.drain_events("run_steered", where=lambda e: e.id == event.id)  # as a steering turn does
-            session._lose("taken while it was stored")
-            return event
-
-        monkeypatch.setattr(session, "send", taken_by_a_turn_then_lost)
+        TestBugbotOn341()._taken_elsewhere(client, session_id)  # no patched wake: a real save conflict
         monkeypatch.setattr(session, "apply_queued", _nothing_queued)
-        response = post(client, session_id, "messages", {"text": "steered in", "mode": "steer"})
-        assert response.status_code == 503 and "Retry-After" not in response.headers, response.text
-        assert "do not resend" in response.json()["detail"].lower()
-        assert waiting(client, session_id) == []  # not a second copy for the new owner
-
-    @pytest.mark.parametrize(
-        ("route", "body"),
-        [
-            ("messages", {"text": "hello", "mode": "steer"}),
-            ("wake", {"text": "check in"}),
-            ("agent_messages", {"from": "bob", "text": "news", "message_id": "am_z"}),
-        ],
-    )
-    def test_work_a_turn_that_never_started_took_is_queued_for_the_new_owner(self, client, monkeypatch, route, body):
-        """An idle session: its worker takes the request for a turn, whose start waits on the same save as the
-        route, and that save finds another owner. Not taken back at once (the turn holds it), but no run started
-        with it: it hands it back as the copy closes. Answered "do not resend", it was nowhere the new owner looks.
-        And taken back from the closed copy once it is back there: left, a restore in this process would bring it
-        back next to the queued item (a review of the fix for the test above)."""
-        session_id = client.post("/chat/sessions", json={}).json()["session_id"]
-        session = client.app.state.chat_sessions[session_id]
-        TestBugbotOn341()._taken_elsewhere(client, session_id)  # no patched send: a real save conflict
-        monkeypatch.setattr(session, "apply_queued", _nothing_queued)
-        response = post(client, session_id, route, body)
+        response = post(client, session_id, "wake", {"text": "check in"})
         assert response.status_code == 202 and response.json()["queued"] == "inbox", response.text
         assert len(waiting(client, session_id)) == 1
-        client.portal.call(session.wait_closed)
-        assert [e.text for e in session._store.pending_events()] == []
-        # Nothing is left in it: not kept registered for a restore here to adopt (it was, until one did).
+        client.portal.call(lambda: asyncio.wait_for(session.wait_closed(), 10))
+        # The closed copy's task store is not kept registered for a restore here to adopt (it was, until one did).
         from timbal.state.background import _STORES_BY_RUN_ID
 
         assert session._store not in _STORES_BY_RUN_ID.values()
 
-    @pytest.mark.parametrize("sender", ["bob", " bob "])
-    def test_an_agent_message_a_turn_took_before_its_copy_was_lost_is_not_queued_again(
-        self, client, monkeypatch, sender
-    ):
-        """As for a user message: an urgent message from an agent, steered into the running turn, then the lease
-        moved. The event was looked up by the sender's name as it came, which the session keeps trimmed: a name
-        with spaces around it found nothing, and the message was queued as a second copy."""
-        session_id = client.post("/chat/sessions", json={}).json()["session_id"]
-        session = client.app.state.chat_sessions[session_id]
-        TestBugbotOn341()._taken_elsewhere(client, session_id)
-        real_receive = session.receive_agent_message
-
-        async def steered_then_lost(*args, **kwargs):
-            receipt = await real_receive(*args, **kwargs)
-            session._store.drain_events("run_steered", where=lambda e: e.id == receipt["event_id"])
-            session._lose("taken while it was stored")
-            return receipt
-
-        monkeypatch.setattr(session, "receive_agent_message", steered_then_lost)
-        monkeypatch.setattr(session, "apply_queued", _nothing_queued)
-        body = {"from": sender, "text": "news", "message_id": "am_u", "priority": "urgent"}
-        response = post(client, session_id, "agent_messages", body)
-        assert response.status_code == 503 and "Retry-After" not in response.headers, response.text
-        assert waiting(client, session_id) == []
-
-    def test_a_message_the_closed_copy_cannot_give_back_is_not_queued(self, client, monkeypatch):
-        """Not taken back once the copy is done closing, and no run started with it: something else holds it
-        (nothing found today does), and queued it could be a second copy. Answered "do not resend" instead."""
-        session_id = client.post("/chat/sessions", json={}).json()["session_id"]
-        session = client.app.state.chat_sessions[session_id]
-        TestBugbotOn341()._taken_elsewhere(client, session_id)
-        monkeypatch.setattr(session, "apply_queued", _nothing_queued)
-        monkeypatch.setattr(session, "withdraw", lambda _work_id: False)
-        response = post(client, session_id, "messages", {"text": "hello"})
-        assert response.status_code == 503 and "Retry-After" not in response.headers, response.text
-        assert waiting(client, session_id) == []
-
     def test_a_post_that_lands_while_the_watch_reads_an_empty_inbox_keeps_it_watching(self, client, monkeypatch):
         """The watch read the inbox empty (the owner took the first item) while a second post was in flight: that
         post found the watch alive and left it to the watch, which then ended on what it had read. Once the owner
-        let the session go, nobody applied the second message."""
+        let the session go, nobody applied the second wake."""
         import threading
 
         import timbal.server.chat as chat_module
@@ -965,91 +844,18 @@ class TestReviewRound3On341:
             return count
 
         monkeypatch.setattr(store, "inbox_waiting", a_slow_read)
-        assert post(client, session_id, "messages", {"text": "first"}).json()["queued"] == "inbox"
+        assert post(client, session_id, "wake", {"text": "first"}).json()["queued"] == "inbox"
         first = waiting(client, session_id)
         client.portal.call(store.ack_inbox, session_id, ELSEWHERE, [i["id"] for i in first])  # the owner took it
         assert read_empty.wait(10)
-        assert post(client, session_id, "messages", {"text": "second"}).json()["queued"] == "inbox"
+        assert post(client, session_id, "wake", {"text": "second"}).json()["queued"] == "inbox"
         client.portal.call(release.set)
         client.portal.call(store.release_lease, session_id, ELSEWHERE)  # let go before it took the second one
-        sessions = client.app.state.chat_sessions
-        deadline = time.monotonic() + 10
-        while time.monotonic() < deadline and not (sessions.get(session_id) and sessions[session_id].turns == 1):
-            time.sleep(0.02)
-        assert sessions.get(session_id) is not None and sessions[session_id].turns == 1
-
-    def test_a_retry_of_a_coalesced_agent_message_names_no_event_it_did_not_become(self, client):
-        """Two queued messages from one sender with the same text and two ids are delivered once: the second is a
-        duplicate of the first's event. Its retry, once the session forgot both (a turn took the event, a restore),
-        is found by its key, and answered with an event id made from its own inbox row, an event that never was."""
-        from timbal.server.chat import _agent_message_key
-
-        session_id = client.post("/chat/sessions", json={}).json()["session_id"]
-        session = client.app.state.chat_sessions[session_id]
-        store = client.app.state.chat_store
-        go, real_admit = asyncio.Event(), session._admit
-
-        async def admit():  # no turn takes the first before the second arrives
-            await go.wait()
-            await real_admit()
-
-        session._admit = admit
-        ids = {}
-        for message_id in ("am_c1", "am_c2"):
-            body = {"from": "bob", "text": "the same news", "message_id": message_id, "reply_to": None}
-            body.update(priority="normal", hops=0)
-            key = _agent_message_key("bob", message_id)
-            ids[message_id] = client.portal.call(
-                lambda b=body, k=key: store.post_inbox(session_id, "agent_message", b, idempotency_key=k)
-            )
-        client.portal.call(session.apply_queued)
-        client.portal.call(go.set)
-        _state, records = settled(client, session_id, lambda st, _rs: st["turns"] == 1)
-        applied = {r["inbox_id"]: r for r in records if r["kind"] == "inbox_item"}
-        assert applied[ids["am_c2"]]["duplicate"] is True  # coalesced into the first's event
-        TestReviewOn341()._restored_anew(client, session_id)
-        retried = post(
-            client, session_id, "agent_messages", {"from": "bob", "text": "the same news", "message_id": "am_c2"}
-        )
-        assert retried.status_code == 202, retried.text
-        answer = retried.json()
-        assert answer["duplicate"] is True and answer.get("event_id") in (None, applied[ids["am_c2"]]["event_id"])
-        assert answer == {"queued": "inbox", "inbox_id": ids["am_c2"], "session_id": session_id, "duplicate": True}
+        ran_here(client, session_id)
 
 
 class TestReviewRound4On341:
     """Findings of the fourth review on timbal#341, each reproduced before its fix."""
-
-    def test_a_coalesced_retry_whose_copy_is_lost_before_its_id_is_stored_is_not_queued(self, client, monkeypatch):
-        """A retry under another id, with the text of a message the session has pending (stored): delivered once,
-        its id remembered with that message, and the lease moved before that was stored. Queued under its own id,
-        it reached a new owner that had taken the message it repeats, did not know the id, and started a second
-        turn. It has nothing of its own: a 503 that says not to resend."""
-        session_id = client.post("/chat/sessions", json={}).json()["session_id"]
-        session = client.app.state.chat_sessions[session_id]
-        go, real_admit = asyncio.Event(), session._admit
-
-        async def admit():  # the first stays pending
-            await go.wait()
-            await real_admit()
-
-        session._admit = admit
-        first = post(client, session_id, "agent_messages", {"from": "bob", "text": "the build", "message_id": "am_1"})
-        assert first.status_code == 202 and first.json()["duplicate"] is False, first.text  # stored
-        TestBugbotOn341()._taken_elsewhere(client, session_id)
-        real_receive = session.receive_agent_message
-
-        async def then_lost(*args, **kwargs):
-            receipt = await real_receive(*args, **kwargs)
-            session._lose("taken before the retry's id was stored")
-            return receipt
-
-        monkeypatch.setattr(session, "receive_agent_message", then_lost)
-        monkeypatch.setattr(session, "apply_queued", _all_applied)
-        retry = post(client, session_id, "agent_messages", {"from": "bob", "text": "the build", "message_id": "am_2"})
-        client.portal.call(go.set)
-        assert retry.status_code == 503 and "Retry-After" not in retry.headers, retry.text
-        assert waiting(client, session_id) == []
 
     @pytest.mark.parametrize("where", ["post", "queued", "key", "stored", "restore", "create"])
     def test_a_store_that_times_out_with_no_route_deadline_is_a_503(self, client, monkeypatch, where):
@@ -1073,7 +879,7 @@ class TestReviewRound4On341:
                 raise TimeoutError
 
             monkeypatch.setattr(store, "post_inbox", lands_then_times_out)
-            response = post(client, session_id, "messages", {"text": "hi"})
+            response = post(client, session_id, "wake", {"text": "w"})
             watches = getattr(client.app.state, "chat_queued_watch", None) or {}
             assert session_id in watches  # watched: it landed
         elif where in ("queued", "key", "stored"):
@@ -1081,16 +887,15 @@ class TestReviewRound4On341:
             session = client.app.state.chat_sessions[session_id]
             if where == "queued":
                 monkeypatch.setattr(session, "apply_queued", times_out)
+                response = post(client, session_id, "wake", {"text": "w"})
             elif where == "key":
+                # Looked up for a keyed wake too large to queue: a retry of an item accepted already is that item.
                 monkeypatch.setattr(store, "find_inbox_key", times_out)
+                body = {"text": "x" * (300 * 1024)}
+                response = post(client, session_id, "wake", body, **{"Idempotency-Key": "big-1"})
             else:
-                monkeypatch.setattr(session, "flush", times_out)
-            route, body = (
-                ("agent_messages", {"from": "bob", "text": "x", "message_id": "am_1"})
-                if where == "key"
-                else ("messages", {"text": "hi"})
-            )
-            response = post(client, session_id, route, body)
+                monkeypatch.setattr(session, "flush", times_out)  # (the routes' own _stored, for main's routes too)
+                response = post(client, session_id, "messages", {"text": "hi"})
         elif where == "restore":
             monkeypatch.setattr(chat_module, "_restore_once", times_out)
             response = client.get("/chat/sessions/not-here")
@@ -1099,32 +904,6 @@ class TestReviewRound4On341:
             response = client.post("/chat/sessions", json={})
         assert response.status_code == 503, response.text
         assert "timed out" in response.json()["detail"], response.text
-
-    def test_a_direct_request_is_queued_behind_an_item_that_had_to_wait(self, client, monkeypatch):
-        """The item queued first could not be taken yet (a message from an agent for a session served on a loop
-        that is not running): the read of what is queued stopped there, and the route took the request ahead of
-        it. Queued behind it instead, in the order they came."""
-        from timbal.core import chat_session as chat_session_module
-        from timbal.core.chat_session import ChatSession
-
-        session_id = client.post("/chat/sessions", json={}).json()["session_id"]
-        session = client.app.state.chat_sessions[session_id]
-        store = client.app.state.chat_store
-        real_apply = ChatSession._apply_inbox
-
-        async def must_wait(self, item_id, item):
-            if self is session and item["kind"] == "agent_message":
-                return chat_session_module._INBOX_LATER
-            return await real_apply(self, item_id, item)
-
-        monkeypatch.setattr(ChatSession, "_apply_inbox", must_wait)
-        body = {"from": "bob", "text": "first", "message_id": "am_w", "reply_to": None, "priority": "normal", "hops": 0}
-        client.portal.call(lambda: store.post_inbox(session_id, "agent_message", body))
-        response = post(client, session_id, "messages", {"text": "second"})
-        assert response.status_code == 202 and response.json().get("queued") == "inbox", response.text
-        items = client.portal.call(lambda: store.pull_inbox(session_id, process_owner()))
-        assert [item["kind"] for item in items] == ["agent_message", "message"]
-        assert session.turns == 0  # the direct message did not go first
 
     def test_no_inbox_statement_scans_the_table(self, client):
         """Every statement the store sends on its inbox finds its rows by an index: the cleanup of a session's old
@@ -1146,9 +925,7 @@ class TestReviewRound4On341:
                 for k in range(3):
                     key = f"k{k}" if k else None
                     client.portal.call(
-                        lambda s=sid, key=key: store.post_inbox(
-                            s, "message", {"text": "x", "mode": None}, idempotency_key=key
-                        )
+                        lambda s=sid, key=key: store.post_inbox(s, "wake", wake_item("x"), idempotency_key=key)
                     )
                 items = client.portal.call(lambda s=sid: store.pull_inbox(s, ELSEWHERE))
                 client.portal.call(lambda s=sid, i=items: store.ack_inbox(s, ELSEWHERE, [x["id"] for x in i[:2]]))
@@ -1186,11 +963,9 @@ class TestReviewRound4On341:
         }
         assert scans == {}, scans
 
-    def test_a_direct_request_on_a_session_deleted_while_it_reads_the_inbox_is_refused_as_closed(
-        self, client, monkeypatch
-    ):
-        """A DELETE as a direct request reads what is queued (the session closes, not kept): the read stopped there
-        and the request was queued, with a 202, in an inbox the delete then cleared. Refused as closed, as before."""
+    def test_a_wake_on_a_session_deleted_while_it_reads_the_inbox_is_refused_as_closed(self, client, monkeypatch):
+        """A DELETE as a direct wake reads what is queued (the session closes, not kept): the read stopped there and
+        the wake was queued, with a 202, in an inbox the delete then cleared. Refused as closed, as before."""
         store = client.app.state.chat_store
         real_pull, held = store.pull_inbox, {}
 
@@ -1206,9 +981,9 @@ class TestReviewRound4On341:
         monkeypatch.setattr(store, "pull_inbox", deleted_meanwhile)
         session_id = client.post("/chat/sessions", json={}).json()["session_id"]
         session = held["session"] = client.app.state.chat_sessions[session_id]
-        client.portal.call(lambda: store.post_inbox(session_id, "message", {"text": "queued", "mode": None}))
-        response = post(client, session_id, "messages", {"text": "hi"})
-        client.portal.call(session.wait_closed)
+        client.portal.call(lambda: store.post_inbox(session_id, "wake", wake_item("queued")))
+        response = post(client, session_id, "wake", {"text": "check in"})
+        client.portal.call(lambda: asyncio.wait_for(session.wait_closed(), 10))
         assert response.status_code == 409, response.text
 
 
@@ -1222,10 +997,7 @@ class TestReviewRound5On341:
 
         monkeypatch.setattr(chat_module, "_INBOX_SWEEP_S", 0.05, raising=False)
         monkeypatch.setattr(chat_module, "_RESTORE_RETRY_S", 0.05)
-        (tmp_path / "agent.py").write_text(AGENT)
-        monkeypatch.setenv("E2E_DIR", str(tmp_path))
-        monkeypatch.setenv("TIMBAL_RUNNABLE", f"{tmp_path / 'agent.py'}::agent")
-        monkeypatch.delenv("TIMBAL_CHAT_STORE", raising=False)
+        use_agent(tmp_path, monkeypatch)
         with TestClient(create_app()) as client:
             yield client
 
@@ -1236,14 +1008,9 @@ class TestReviewRound5On341:
         client = swept
         session_id = served_elsewhere(client)  # (another worker holds it)
         store = client.app.state.chat_store
-        wake = {"text": "check in", "key": None, "tool_policy": "read_only", "silent_ok": True, "trigger": None}
-        client.portal.call(lambda: store.post_inbox(session_id, "wake", wake, idempotency_key="w1"))
+        client.portal.call(lambda: store.post_inbox(session_id, "wake", wake_item(), idempotency_key="w1"))
         client.portal.call(store.release_lease, session_id, ELSEWHERE)  # it shut down
-        sessions = client.app.state.chat_sessions
-        deadline = time.monotonic() + 10  # a hang guard
-        while time.monotonic() < deadline and not (sessions.get(session_id) and sessions[session_id].turns == 1):
-            time.sleep(0.02)
-        assert sessions.get(session_id) is not None and sessions[session_id].turns == 1
+        ran_here(client, session_id)
 
     def test_the_sweep_leaves_another_agents_sessions_alone(self, swept, monkeypatch):
         """Several agents may share a store: the sweep never takes the lease of a session that is not this
@@ -1253,7 +1020,7 @@ class TestReviewRound5On341:
         client = swept
         store = client.app.state.chat_store
         client.portal.call(lambda: store.save(SessionSnapshot(session_id="theirs", agent="other"), expect_version=None))
-        client.portal.call(lambda: store.post_inbox("theirs", "message", {"text": "x", "mode": None}))
+        client.portal.call(lambda: store.post_inbox("theirs", "wake", wake_item()))
         leased, real_acquire = [], store.acquire_lease
 
         async def acquire(session_id, owner):
@@ -1262,10 +1029,8 @@ class TestReviewRound5On341:
 
         monkeypatch.setattr(store, "acquire_lease", acquire)
         swept_before = getattr(client.app.state, "chat_inbox_sweeps", 0)
-        deadline = time.monotonic() + 10  # a hang guard: until it has swept a few times
-        while time.monotonic() < deadline and getattr(client.app.state, "chat_inbox_sweeps", 0) < swept_before + 3:
-            time.sleep(0.02)
-        assert getattr(client.app.state, "chat_inbox_sweeps", 0) >= swept_before + 3  # it does sweep
+        sweeps = lambda: getattr(client.app.state, "chat_inbox_sweeps", 0)  # noqa: E731
+        until(lambda: sweeps() >= swept_before + 3, 10, "three sweeps")  # it does sweep
         assert "theirs" not in leased and "theirs" not in client.app.state.chat_sessions
 
     def test_a_watch_whose_restore_keeps_failing_backs_off(self, swept, monkeypatch):
@@ -1284,13 +1049,10 @@ class TestReviewRound5On341:
 
         monkeypatch.setattr(ChatSession, "from_store", classmethod(unreadable))
         store = client.app.state.chat_store
-        client.portal.call(lambda: store.post_inbox(session_id, "message", {"text": "x", "mode": None}))
+        client.portal.call(lambda: store.post_inbox(session_id, "wake", wake_item()))
         client.portal.call(store.release_lease, session_id, ELSEWHERE)
-        deadline = time.monotonic() + 10  # a hang guard: until it has tried
-        while time.monotonic() < deadline and not tries:
-            time.sleep(0.01)
-        assert tries
-        time.sleep(1.5)
+        until(lambda: bool(tries), 10, "a restore attempt")
+        time.sleep(1.5)  # (a window to count the tries in)
         # Rounds of 50 ms: every round is 30 tries in 1.5 s. Doubling to 8 rounds is at most 1 + 4 + 3 = 8 or so
         # (sleeps never end early, so a slow machine only tries less).
         assert len(tries) <= 12, len(tries)
@@ -1307,9 +1069,7 @@ class TestReviewRound5On341:
         client.portal.call(
             lambda: store.save(SessionSnapshot(session_id="s", agent="agent"), expect_version=None, owner=ELSEWHERE)
         )
-        item = client.portal.call(
-            lambda: store.post_inbox("s", "message", {"text": "x", "mode": None}, idempotency_key="k")
-        )
+        item = client.portal.call(lambda: store.post_inbox("s", "wake", wake_item("x"), idempotency_key="k"))
         client.portal.call(lambda: store._run(lambda conn: conn.set_trace_callback(sent.append)))
         try:
             client.portal.call(lambda: store.ack_inbox("s", ELSEWHERE, [item]))
@@ -1334,10 +1094,7 @@ class TestReviewRound6On341:
 
         monkeypatch.setattr(chat_module, "_INBOX_SWEEP_S", 0.05)
         monkeypatch.setattr(chat_module, "_RESTORE_RETRY_S", 0.05)
-        (tmp_path / "agent.py").write_text(AGENT)
-        monkeypatch.setenv("E2E_DIR", str(tmp_path))
-        monkeypatch.setenv("TIMBAL_RUNNABLE", f"{tmp_path / 'agent.py'}::agent")
-        monkeypatch.delenv("TIMBAL_CHAT_STORE", raising=False)
+        use_agent(tmp_path, monkeypatch)
         held, real_take = {}, ChatSession._take_items
 
         async def drain_held(self, items):
@@ -1350,16 +1107,13 @@ class TestReviewRound6On341:
             session_id = first.post("/chat/sessions", json={}).json()["session_id"]
             session = held["session"] = first.app.state.chat_sessions[session_id]
             store = first.app.state.chat_store
-            first.portal.call(lambda: store.post_inbox(session_id, "message", {"text": "x", "mode": None}))
-            before = getattr(second.app.state, "chat_inbox_sweeps", 0)
-            deadline = time.monotonic() + 10  # a hang guard: until the second has swept a few times
-            while time.monotonic() < deadline and getattr(second.app.state, "chat_inbox_sweeps", 0) < before + 4:
-                time.sleep(0.02)
-            assert getattr(second.app.state, "chat_inbox_sweeps", 0) >= before + 4
+            first.portal.call(lambda: store.post_inbox(session_id, "wake", wake_item()))
+            sweeps = lambda: getattr(second.app.state, "chat_inbox_sweeps", 0)  # noqa: E731
+            before = sweeps()
+            until(lambda: sweeps() >= before + 4, 10, "the second's sweeps")
             # A watch a sweep started gets rounds of its own (50 ms each) while the second sweeps on.
-            later = getattr(second.app.state, "chat_inbox_sweeps", 0)
-            while time.monotonic() < deadline and getattr(second.app.state, "chat_inbox_sweeps", 0) < later + 4:
-                time.sleep(0.02)
+            later = sweeps()
+            until(lambda: sweeps() >= later + 4, 10, "the second's sweeps")
             assert session_id not in second.app.state.chat_sessions
             assert not session.lost and first.app.state.chat_sessions.get(session_id) is session
 
@@ -1381,13 +1135,12 @@ class TestReviewRound6On341:
 
         # Posted through the route (which tries the lease itself, to learn it is held: one write, as on main): its
         # own watch, and (once the sweep's next round runs) the sweep's. Counted from then on.
-        assert post(client, session_id, "messages", {"text": "x"}).json()["queued"] == "inbox"
+        assert post(client, session_id, "wake", {"text": "x"}).json()["queued"] == "inbox"
         monkeypatch.setattr(store, "acquire_lease", acquire)
         sweeps = getattr(client.app.state, "chat_inbox_sweeps", 0)
-        deadline = time.monotonic() + 15  # a hang guard: the sweep's first round waits out the default interval
-        while time.monotonic() < deadline and getattr(client.app.state, "chat_inbox_sweeps", 0) < sweeps + 4:
-            time.sleep(0.02)
-        time.sleep(0.3)  # the watch's rounds
+        # A hang guard: the sweep's first round waits out the default interval.
+        until(lambda: getattr(client.app.state, "chat_inbox_sweeps", 0) >= sweeps + 4, 15, "four sweeps")
+        time.sleep(0.3)  # (a window for the watch's rounds)
         assert session_id not in writes, len(writes)
 
     def test_a_post_counts_for_a_watch_the_sweep_started(self, client):
@@ -1408,20 +1161,13 @@ class TestReviewRound6On341:
         counted = client.portal.call(start_then_post)
         assert app.state.chat_queued_posts is counted and counted.get("s") == 1
 
-    @staticmethod
-    def _two_apps(tmp_path, monkeypatch):
-        (tmp_path / "agent.py").write_text(AGENT)
-        monkeypatch.setenv("E2E_DIR", str(tmp_path))
-        monkeypatch.setenv("TIMBAL_RUNNABLE", f"{tmp_path / 'agent.py'}::agent")
-        monkeypatch.delenv("TIMBAL_CHAT_STORE", raising=False)
-
     def test_a_second_server_starting_in_the_process_does_not_restore_a_session_the_first_serves(
         self, tmp_path, monkeypatch
     ):
         """Its startup restores the sessions with work, and the lease (the same owner) let it take one the first
         server was serving: two copies, the second treating the first's running turn as dead (independent review
         of the fix above). Every way into a restore asks the process's own copies first."""
-        self._two_apps(tmp_path, monkeypatch)
+        use_agent(tmp_path, monkeypatch)
         with TestClient(create_app()) as first:
             session_id = first.post("/chat/sessions", json={}).json()["session_id"]
             session = first.app.state.chat_sessions[session_id]
@@ -1444,7 +1190,7 @@ class TestReviewRound6On341:
     def test_a_session_one_server_let_go_is_restored_by_another_in_the_process(self, tmp_path, monkeypatch):
         """The check is for a copy that is live: once the first server has let the session go (idle reaping,
         closed and kept), the second restores it as before."""
-        self._two_apps(tmp_path, monkeypatch)
+        use_agent(tmp_path, monkeypatch)
         with TestClient(create_app()) as first, TestClient(create_app()) as second:
             session_id = first.post("/chat/sessions", json={}).json()["session_id"]
             session = first.app.state.chat_sessions.pop(session_id)
@@ -1463,10 +1209,7 @@ class TestBugbotOn341Round2:
 
         monkeypatch.setattr(chat_module, "_INBOX_SWEEP_S", 0.05)
         monkeypatch.setattr(chat_module, "_RESTORE_RETRY_S", 0.05)
-        (tmp_path / "agent.py").write_text(AGENT)
-        monkeypatch.setenv("E2E_DIR", str(tmp_path))
-        monkeypatch.setenv("TIMBAL_RUNNABLE", f"{tmp_path / 'agent.py'}::agent")
-        monkeypatch.delenv("TIMBAL_CHAT_STORE", raising=False)
+        use_agent(tmp_path, monkeypatch)
         with TestClient(create_app()) as client:
             store = client.app.state.chat_store
             session_id = client.post("/chat/sessions", json={}).json()["session_id"]
@@ -1478,20 +1221,8 @@ class TestBugbotOn341Round2:
             monkeypatch.setattr(store, "release_lease", kept_its_lease)
             client.portal.call(lambda: session.close(keep=True))
             assert client.portal.call(store.lease_held, session_id)  # held, by this process, for ~30 s more
-            client.portal.call(lambda: store.post_inbox(session_id, "message", {"text": "x", "mode": None}))
-            sessions = client.app.state.chat_sessions
-            deadline = time.monotonic() + 10  # a hang guard, well under the lease
-            while time.monotonic() < deadline and not (sessions.get(session_id) and sessions[session_id].turns == 1):
-                time.sleep(0.02)
-            assert sessions.get(session_id) is not None and sessions[session_id].turns == 1
-
-
-async def _all_applied():
-    return True
-
-
-async def _nothing_queued():
-    return None
+            client.portal.call(lambda: store.post_inbox(session_id, "wake", wake_item()))
+            ran_here(client, session_id)  # (well under the lease)
 
 
 class TestReviewRound7On341:
@@ -1505,10 +1236,7 @@ class TestReviewRound7On341:
         import timbal.server.chat as chat_module
         from timbal.state.chat_store import SessionSnapshot, SqliteChatSessionStore
 
-        (tmp_path / "agent.py").write_text(AGENT)
-        monkeypatch.setenv("E2E_DIR", str(tmp_path))
-        monkeypatch.setenv("TIMBAL_RUNNABLE", f"{tmp_path / 'agent.py'}::agent")
-        monkeypatch.delenv("TIMBAL_CHAT_STORE", raising=False)
+        use_agent(tmp_path, monkeypatch)
         monkeypatch.setattr(chat_module, "_RESTORE_RETRY_S", 0.05)
         store = SqliteChatSessionStore(tmp_path / "timbal.db")
         store.lease_ttl_s = 60.0
@@ -1518,7 +1246,7 @@ class TestReviewRound7On341:
             for session_id in ids:
                 snapshot = SessionSnapshot(session_id=session_id, agent="agent")
                 await store.save(snapshot, expect_version=None, owner=ELSEWHERE)
-                await store.post_inbox(session_id, "message", {"text": "for the live owner", "mode": None})
+                await store.post_inbox(session_id, "wake", wake_item("for the live owner"))
 
         asyncio.run(seed())
         calls: dict[str, int] = {"acquire": 0, "release": 0, "list": 0, "load": 0}
@@ -1542,10 +1270,7 @@ class TestReviewRound7On341:
             for name, key in (("acquire_lease", "acquire"), ("release_lease", "release"), ("list_ids", "list")):
                 monkeypatch.setattr(SqliteChatSessionStore, name, counted(name, key))
             monkeypatch.setattr(SqliteChatSessionStore, "load", load)
-            deadline = time.monotonic() + 10  # a hang guard: until the retry has gone round a few times
-            while time.monotonic() < deadline and calls["load"] < 4 * len(ids):
-                time.sleep(0.02)
-            assert calls["load"] >= 4 * len(ids)
+            until(lambda: calls["load"] >= 4 * len(ids), 10, "the retry's rounds")
             assert (calls["acquire"], calls["release"], calls["list"]) == (0, 0, 0), calls
 
     async def test_the_sweep_reads_the_file_once_a_round_not_once_a_session(self, tmp_path, monkeypatch):
@@ -1613,81 +1338,29 @@ class TestReviewRound7On341:
 class TestReviewRound8On341:
     """Findings of the eighth review on timbal#341, each reproduced before its fix."""
 
-    @staticmethod
-    def _stored_bytes(tmp_path) -> bytes:
-        return b"".join(path.read_bytes() for path in tmp_path.glob("timbal.db*"))
-
-    def test_an_agent_message_is_screened_before_it_is_queued(self, client, tmp_path):
-        """A message from another agent queued for a session another worker serves was written to the store as it
-        came, before any guardrail of the recipient read it: what a rail redacts (a secret) sat in the file, and in
-        its backups, until the owner took it. On ``main`` such a message is screened before anything stores it. The
-        worker that queues it screens it with the same agent's rails, and queues what they leave."""
-        session_id = served_elsewhere(client)
-        response = post(client, session_id, "agent_messages", {"from": "bob", "text": "the code is SECRET"})
-        assert response.status_code == 202, response.text
-        (item,) = waiting(client, session_id)
-        assert item["body"]["text"] == "the code is [redacted]"
-        client.portal.call(client.app.state.chat_store.list_ids)  # (a store call: every write before it has landed)
-        assert b"SECRET" not in self._stored_bytes(tmp_path)
-
-    def test_an_agent_message_the_rails_block_is_refused_before_it_is_queued(self, client, tmp_path):
-        """Blocked by the recipient's rails, it was queued all the same and dropped by the owner with a log line, the
-        sender told it was sent. Refused as the direct path refuses it: ``403 blocked``, nothing queued."""
-        session_id = served_elsewhere(client)
-        (tmp_path / "blocking").touch()
-        response = post(client, session_id, "agent_messages", {"from": "bob", "text": "forbidden plans"})
-        assert response.status_code == 403 and response.json()["reason"] == "blocked", response.text
-        assert waiting(client, session_id) == []
-
     def test_a_queued_item_holds_what_the_checks_took(self, client):
-        """The routes checked the trimmed text (and sender, key, trigger) but queued the body as it came: an agent
-        message padded with whitespace passed the 4,000-character check and was stored at any size, and a wake kept
+        """The route checked the trimmed text and key (and the trigger) but queued the body as it came: a wake kept
         what its checks had trimmed. The item is what the checks returned."""
         session_id = served_elsewhere(client)
-        padded = "  hi there" + " " * 50_000
-        response = post(client, session_id, "agent_messages", {"from": " bob ", "text": padded, "message_id": "m1"})
+        body = {"text": "  check in  ", "key": " k1 ", "trigger": {"kind": "cron"}}
+        response = post(client, session_id, "wake", body)
         assert response.status_code == 202, response.text
-        response = post(
-            client, session_id, "wake", {"text": "  check in  ", "key": " k1 ", "trigger": {"kind": "cron"}}
-        )
-        assert response.status_code == 202, response.text
-        message, wake = waiting(client, session_id)
-        assert message["body"]["text"] == "hi there" and message["body"]["from"] == "bob"
-        assert wake["body"]["text"] == "check in" and wake["body"]["key"] == "k1"
+        (wake,) = waiting(client, session_id)
+        assert wake["body"] == {
+            "text": "check in",
+            "key": "k1",
+            "tool_policy": "read_only",
+            "silent_ok": True,
+            "trigger": {"kind": "cron"},
+        }
 
     def test_a_queued_item_is_capped_at_the_platforms_size(self, client):
-        """Nothing bounded a queued item (a user's message has no length limit), so the store took what the
-        platform's routes refuse (256 KiB) and the owner read it back whole. Past it the route answers ``413`` and
-        queues nothing; a message to the worker that serves the session is taken as before."""
+        """Nothing bounded a queued item, so the store took what the platform's routes refuse (256 KiB) and the
+        owner read it back whole. Past it the route answers ``413`` and queues nothing."""
         session_id = served_elsewhere(client)
-        response = post(client, session_id, "messages", {"text": "x" * (300 * 1024)})
+        response = post(client, session_id, "wake", {"text": "x" * (300 * 1024)})
         assert response.status_code == 413, response.text
         assert waiting(client, session_id) == []
-
-    def test_a_retry_of_a_queued_agent_message_is_that_item_whatever_the_rails_say_now(self, client, tmp_path):
-        """Independent review of the round: the retry was screened again before its key was looked up, and a rail
-        that decided otherwise the second time refused it (``403``) while the message stood queued, so the sender
-        was told it was not sent. A retry of a queued message is that item."""
-        session_id = served_elsewhere(client)
-        body = {"from": "bob", "text": "forbidden plans", "message_id": "am_q1"}
-        first = post(client, session_id, "agent_messages", body)
-        assert first.status_code == 202, first.text
-        (tmp_path / "blocking").touch()  # the rail decides otherwise now
-        again = post(client, session_id, "agent_messages", body)
-        assert again.status_code == 202, again.text
-        assert again.json()["inbox_id"] == first.json()["inbox_id"] and again.json()["duplicate"] is True
-        assert len(waiting(client, session_id)) == 1
-
-    def test_an_oversized_keyed_request_to_the_serving_worker_is_taken_as_main_took_it(self, client):
-        """Independent review of the round: with an ``Idempotency-Key`` the serving worker queues a request too,
-        so the size cap refused (``413``) what main took there (it ignored the header). Too large to queue, it is
-        taken directly, as on main."""
-        session_id = client.post("/chat/sessions", json={}).json()["session_id"]
-        response = post(client, session_id, "messages", {"text": "x" * (300 * 1024)}, **{"Idempotency-Key": "big-1"})
-        assert response.status_code == 202 and "message" in response.json(), response.text
-        trigger = {"kind": "cron", "blob": "y" * (300 * 1024)}
-        response = post(client, session_id, "wake", {"text": "go", "trigger": trigger}, **{"Idempotency-Key": "big-2"})
-        assert response.status_code == 202 and "wake_id" in response.json(), response.text
 
     def test_a_queued_item_is_measured_as_the_store_writes_it(self, client):
         """Independent review of the round: the size was measured with Python's default separators, a byte more
@@ -1697,157 +1370,63 @@ class TestReviewRound8On341:
         response = post(client, session_id, "wake", {"text": "go", "trigger": {"kind": "cron", "xs": [0] * 100_000}})
         assert response.status_code == 202 and response.json()["queued"] == "inbox", response.text
 
-    def test_a_redaction_that_lengthens_the_text_past_the_cap_is_refused_as_directly(self, client):
-        """Independent review of the round: a rail's redaction can make the text longer than an event holds
-        (4,000 characters). The direct path refuses that (``422 invalid``); queued, the owner refused it with a log
-        line, its sender told it was queued."""
-        session_id = served_elsewhere(client)
-        response = post(client, session_id, "agent_messages", {"from": "bob", "text": "SECRET " * 570})
-        assert response.status_code == 422 and response.json()["reason"] == "invalid", response.text
-        assert waiting(client, session_id) == []
 
+class TestAWakeTooLargeToQueue:
+    """A keyed wake goes through the inbox on every worker, the serving one too, so a new one larger than an item may
+    be is a ``413`` wherever it is sent; a retry whose key the inbox already took is that item."""
 
-class TestScreenedOnceWhereQueued:
-    """A message from another agent queued for the worker that serves the session is screened once, where it is
-    queued, and the item carries what the rails decided (independent review of the eighth round on timbal#341)."""
-
-    @staticmethod
-    def _applied_here(client, session_id):
-        """The worker that held the session lets it go; this one restores it and applies what was queued."""
-        client.portal.call(client.app.state.chat_store.release_lease, session_id, ELSEWHERE)
-        assert client.get(f"/chat/sessions/{session_id}").status_code == 200
-        settled(client, session_id, lambda st, rs: any(r["kind"] == "inbox_item" for r in rs) and st["turns"] >= 1)
-
-    @staticmethod
-    def _screens(tmp_path):
-        path = tmp_path / "screens"
-        return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
-
-    def test_the_rails_run_once_for_a_queued_message(self, client, tmp_path):
-        """Screened where it was queued and again where it was applied: every rail ran twice, a model's call too,
-        and a rail that alerts alerted twice. The owner takes the item as screened."""
-        session_id = served_elsewhere(client)
-        (tmp_path / "counting").touch()
-        response = post(client, session_id, "agent_messages", {"from": "bob", "text": "status?", "message_id": "am_o1"})
-        assert response.status_code == 202, response.text
-        self._applied_here(client, session_id)
-        assert [screen["message_id"] for screen in self._screens(tmp_path)] == ["am_o1"]
-
-    def test_the_run_that_takes_it_records_the_rails_that_fired_where_it_was_queued(self, client):
-        """The owner screened the text the queueing worker had redacted already, so a redaction rail did not fire
-        again and the run's guardrail report left it out (the direct path reports it). The item carries the rails
-        that fired, and the run that takes the message records them."""
-        import json as json_module
-
-        from timbal.state import RunContext
-
-        session_id = served_elsewhere(client)
-        response = post(client, session_id, "agent_messages", {"from": "bob", "text": "the code is SECRET"})
-        assert response.status_code == 202, response.text
-        self._applied_here(client, session_id)
-        provider = client.app.state.runnable.tracing_provider
-        session = client.app.state.chat_sessions[session_id]
-        trace = client.portal.call(lambda: provider.get(RunContext(parent_id=session.head, tracing_provider=provider)))
-        report = trace.get_path("agent")[0].metadata.get("guardrails")
-        assert "secrets" in json_module.dumps(report), report
-
-    def test_the_rails_see_the_envelope_the_message_is_stored_with(self, client, tmp_path):
-        """A message sent without an id was screened with none (the owner then gave it one), and with hops as sent
-        (the owner clamps them): a rail that reads the envelope saw other values than the stored event has."""
-        session_id = served_elsewhere(client)
-        (tmp_path / "counting").touch()
-        response = post(client, session_id, "agent_messages", {"from": "bob", "text": "ping", "hops": -2})
-        assert response.status_code == 202, response.text
-        (item,) = waiting(client, session_id)
-        (screen,) = self._screens(tmp_path)
-        assert item["body"]["message_id"] is None  # (the sender's: it gave none)
-        assert screen["message_id"] == item["body"]["screened"]["message_id"] and screen["message_id"].startswith("am_")
-        assert screen["hops"] == 0
-        self._applied_here(client, session_id)
-        (event,) = [r for r in turns_and_applied(client, session_id)[1] if r["kind"] == "agent_message"]
-        assert event["message_id"] == screen["message_id"]  # stored with the envelope the rails saw
-
-
-class TestTheScreeningMarker:
-    """Second independent review of the eighth round: what an item's ``screened`` may vouch for, and what else the
-    screened path changed."""
-
-    @pytest.mark.parametrize("which", ["a list", "other rails", "records that are not"])
-    def test_a_marker_that_does_not_name_the_owners_rails_is_screened(self, client, tmp_path, which):
-        """Any list was taken as "screened", whoever wrote the item (an application's own post, an earlier shape),
-        and so was an item screened by a worker whose rails differ (a rolling deploy). The owner takes an item as
-        screened only when the marker names its own input rails; anything else it screens."""
-        from timbal.core.chat_session import input_rails_digest
-
-        session_id = served_elsewhere(client)
-        mine = input_rails_digest(client.app.state.runnable)
-        marker = {
-            "a list": [],
-            "other rails": {"rails": "0" * 32, "records": [], "message_id": None},
-            "records that are not": {"rails": mine, "records": [1], "message_id": None},
-        }[which]
-        body = {"from": "bob", "text": "forbidden plans", "message_id": "am_m1", "reply_to": None}
-        body.update(priority="normal", hops=0, screened=marker)
-        store = client.app.state.chat_store
-        client.portal.call(lambda: store.post_inbox(session_id, "agent_message", body))
-        (tmp_path / "blocking").touch()  # the owner's rail refuses it, if the owner screens it
-        client.portal.call(store.release_lease, session_id, ELSEWHERE)
-        assert client.get(f"/chat/sessions/{session_id}").status_code == 200
-        settled(client, session_id, lambda _st, rs: any(r["kind"] in ("inbox_refused", "inbox_item") for r in rs))
-        kinds = [r["kind"] for r in turns_and_applied(client, session_id)[1]]
-        assert "inbox_refused" in kinds and "agent_message" not in kinds, kinds
-
-    def test_copies_without_an_id_add_no_aliases(self, client):
-        """The id a server gave a message sent without one was the item's ``message_id``, so the owner took it as
-        the sender's: a copy coalesced by its text stood as an alias, a write each, and copies pushed real ids out
-        of the event's aliases and the session's map. It is the envelope's, carried in the marker."""
-        session_id = served_elsewhere(client)
-        assert post(
-            client, session_id, "agent_messages", {"from": "bob", "text": "ping", "message_id": "am_m1"}
-        ).is_success
-        for _ in range(3):
-            assert post(client, session_id, "agent_messages", {"from": "bob", "text": "ping"}).is_success
-        TestScreenedOnceWhereQueued._applied_here(client, session_id)
-        session = client.app.state.chat_sessions[session_id]
-        assert [key for key in session._agent_messages if key[0] == "bob"] == [("bob", "am_m1")]
-
-    def test_a_retry_while_its_refused_item_is_being_forgotten_is_taken(self, client, tmp_path, monkeypatch):
-        """The session here refused the item under a key and had not forgotten it yet: a retry with that key was
-        queued, ``post_inbox`` answered it with the refused item, and it was dropped with it. Taken directly."""
-        session_id = client.post("/chat/sessions", json={}).json()["session_id"]
-        session = client.app.state.chat_sessions[session_id]
-        store = client.app.state.chat_store
-        real_ack, forgetting = store.ack_inbox, asyncio.Event()
-
-        async def slow_forget(sid, owner, ids, forget=False):
-            if forget:
-                await forgetting.wait()
-            return await real_ack(sid, owner, ids, forget=forget)
-
-        monkeypatch.setattr(store, "ack_inbox", slow_forget)
-        (tmp_path / "blocking").touch()
-        old = {"from": "bob", "text": "forbidden plans", "message_id": None, "reply_to": None}
-        old.update(priority="normal", hops=0)  # (queued unscreened, by an earlier version: the owner's rail refuses it)
-        refused = client.portal.call(lambda: store.post_inbox(session_id, "agent_message", old, idempotency_key="K1"))
-        deadline = time.monotonic() + 10  # a hang guard
-        while time.monotonic() < deadline and not session.refused_from_inbox(refused):
-            time.sleep(0.01)
-        assert session.refused_from_inbox(refused)
-        retry = post(
-            client, session_id, "agent_messages", {"from": "bob", "text": "fine now"}, **{"Idempotency-Key": "K1"}
+    @pytest.mark.parametrize("where", ["serving", "elsewhere"])
+    def test_a_new_oversized_keyed_wake_is_a_413_on_every_worker(self, client, where):
+        session_id = (
+            client.post("/chat/sessions", json={}).json()["session_id"]
+            if where == "serving"
+            else served_elsewhere(client)
         )
-        client.portal.call(forgetting.set)
+        body = {"text": "go", "trigger": {"kind": "cron", "blob": "y" * (300 * 1024)}}
+        response = post(client, session_id, "wake", body, **{"Idempotency-Key": "big-1"})
+        assert response.status_code == 413 and "as queued" in response.json()["detail"], response.text
+        assert inbox_rows(client, session_id) == 0
+        if where == "serving":
+            state, records = turns_and_applied(client, session_id)
+            assert state["wakes"] == [] and state["turns"] == 0, state
+            assert not {r["kind"] for r in records} & {"wake", "inbox_item"}, records
+            # Without a key the serving worker takes it directly, as on main: nothing of it goes to the inbox.
+            response = post(client, session_id, "wake", body)
+            assert response.status_code == 202 and "wake_id" in response.json(), response.text
+            assert inbox_rows(client, session_id) == 0
+
+    @pytest.mark.parametrize("where", ["serving", "elsewhere"])
+    def test_an_oversized_retry_of_a_key_already_accepted_is_that_item(self, client, where):
+        """The key names an item the inbox took (still waiting, or applied and acked: its key is kept a day): that
+        item's answer, whatever this body holds."""
+        session_id = (
+            client.post("/chat/sessions", json={}).json()["session_id"]
+            if where == "serving"
+            else served_elsewhere(client)
+        )
+        key = {"Idempotency-Key": "fire-1"}
+        first = post(client, session_id, "wake", {"text": "check in"}, **key)
+        assert first.status_code == 202 and first.json()["queued"] == "inbox", first.text
+        retry = post(client, session_id, "wake", {"text": "x" * (300 * 1024)}, **key)
         assert retry.status_code == 202, retry.text
-        settled(client, session_id, lambda _st, rs: any(r.get("text") == "fine now" for r in rs))
+        assert retry.json() == {"queued": "inbox", "inbox_id": first.json()["inbox_id"], "session_id": session_id}
+        if where == "elsewhere":
+            assert [item["id"] for item in waiting(client, session_id)] == [first.json()["inbox_id"]]
+        else:
+            state, records = settled(client, session_id, lambda _st, rs: wake_turns(rs))
+            assert [a["inbox_id"] for a in applied(records)] == [first.json()["inbox_id"]]
+            assert len(wake_turns(records)) == 1 and state["turns"] == 1
 
     def test_a_keyed_wake_is_measured_as_it_would_be_queued(self, client):
-        """The estimate that decides whether a keyed request to the serving worker is queued or taken directly
-        read the body as it came, ``silent_ok`` true and the trigger as sent: a few bytes under the item the inbox
-        would get, so a wake at the cap was queued and refused with ``413``. It measures that item."""
+        """What decides between queuing a keyed wake and a ``413`` is the item the inbox would get (``silent_ok``
+        made a bool, an empty trigger as none), not the body as it came: a few bytes off, a wake at the cap was
+        refused, or one past it queued. At the cap it is queued; a byte more is a ``413``."""
         from timbal.server.chat import MAX_INBOX_ITEM_BYTES, _queued_size
 
         session_id = client.post("/chat/sessions", json={}).json()["session_id"]
-        base = {"text": "", "key": None, "tool_policy": "read_only", "silent_ok": True, "trigger": {}}
-        body = {"text": "x" * (MAX_INBOX_ITEM_BYTES - _queued_size(base)), "silent_ok": False, "trigger": {}}
-        keyed = post(client, session_id, "wake", body, **{"Idempotency-Key": "edge"})
-        assert keyed.status_code == 202, keyed.text
+        empty = {"text": "", "key": None, "tool_policy": "read_only", "silent_ok": False, "trigger": None}
+        body = {"text": "x" * (MAX_INBOX_ITEM_BYTES - _queued_size(empty)), "silent_ok": 0, "trigger": {}}
+        at_the_cap = post(client, session_id, "wake", body, **{"Idempotency-Key": "edge"})
+        assert at_the_cap.status_code == 202 and at_the_cap.json()["queued"] == "inbox", at_the_cap.text
+        over = post(client, session_id, "wake", {**body, "text": body["text"] + "x"}, **{"Idempotency-Key": "edge-2"})
+        assert over.status_code == 413, over.text

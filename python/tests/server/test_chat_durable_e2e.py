@@ -219,69 +219,121 @@ SLOW_AGENT = AGENT.replace(
 
 @pytest.mark.parametrize("busy_mode", ["followup", "steer"])
 def test_two_workers_on_one_file_never_run_a_session_twice(workdir, busy_mode):
-    """A message that reaches the process not serving the session is queued for the one that does (``202``
-    ``queued``: another live process holds it), never a second copy of the session: every accepted message is
-    delivered once, whichever process took it, and a queued one is applied once.
-
-    Two servers on one file, posted to in turn, rather than one server with ``--workers 2``: which worker takes a
-    connection is the OS's call (macOS handed every one to the same worker, Linux spreads them), so that test
-    reached the other worker only on some runs, and read the queued answer as a direct one on those.
+    """A request that reaches the worker not serving the session gets a 409 (another live process holds it),
+    never a second copy of the session: every accepted message is delivered once, whichever worker took it.
 
     ``followup`` gives each message a turn of its own, so the turn count must match exactly. Under ``steer`` (the
     server's default) a message that arrives while a turn runs joins it, so turns can only be fewer."""
     # Slow trace saves keep each turn running while the next message arrives, so ``steer`` really folds them.
     (workdir / "slow_agent.py").write_text(SLOW_AGENT)
-    servers = []
+    server = Server(workdir, workers=2, agent_file="slow_agent.py").start()
     try:
-        servers.append(Server(workdir, agent_file="slow_agent.py").start())
-        servers.append(Server(workdir, agent_file="slow_agent.py").start())
-        session_id = httpx.post(f"{servers[0].url}/chat/sessions", json={"busy_mode": busy_mode}).json()["session_id"]
-        direct, queued = [], []
-        for n in range(12):
-            response = httpx.post(f"{servers[n % 2].url}/chat/sessions/{session_id}/messages", json={"text": f"m{n}"})
-            assert response.status_code == 202, response.text
-            answer = response.json()
-            if "queued" in answer:
-                assert answer["queued"] == "inbox" and answer["session_id"] == session_id
-                queued.append(answer["inbox_id"])
-            else:
-                direct.append(answer["message"]["event_id"])
-        assert len(direct) == len(queued) == 6, (direct, queued)  # the session's process took every other one
-        accepted = len(direct) + len(queued)
+        session_id = httpx.post(f"{server.url}/chat/sessions", json={"busy_mode": busy_mode}).json()["session_id"]
+        base = f"{server.url}/chat/sessions/{session_id}"
+        codes = []
+        accepted_ids = []
+
+        def send():
+            response = httpx.post(f"{base}/messages", json={"text": f"m{len(codes)}"})
+            codes.append(response.status_code)
+            if response.status_code == 202:
+                accepted_ids.append(response.json()["message"]["event_id"])
+            return response.status_code
+
+        for _ in range(12):
+            send()
+        # Which worker takes a connection is the OS's call, and not an even one (Windows can hand a run of them
+        # to the same worker): keep going until one reaches the session's worker, not a fixed number of tries.
+        until(lambda: 202 in codes or send() == 202, timeout=30, what="a message to reach the session's worker")
+        assert set(codes) <= {202, 409}
+        accepted = codes.count(202)
+        assert len(accepted_ids) == accepted
 
         def from_the_session_worker(path, **params):
-            for server in servers:  # the other answers 409
-                response = httpx.get(f"{server.url}/chat/sessions/{session_id}{path}", params=params)
+            # The other worker answers 409, and the OS may hand it every one of these: only call this from `until`.
+            for _ in range(10):
+                response = httpx.get(f"{base}{path}", params=params)
                 if response.status_code == 200:
                     return response.json()
             return None
-
-        def delivered():
-            log = from_the_session_worker("/log", after=0, limit=2000)
-            if log is None:
-                return None
-            records = [e["data"] for e in log["events"] if isinstance(e["data"], dict)]
-            settled = [
-                r["event_id"] for r in records if r.get("kind") == "message_settled" and r.get("state") == "delivered"
-            ]
-            applied = [(r["inbox_id"], r["event_id"]) for r in records if r.get("kind") == "inbox_item"]
-            return (settled, applied) if len(settled) >= accepted and len(applied) >= len(queued) else None
 
         def idle():
             state = from_the_session_worker("")
             return state if state and not state["busy"] and not state["pending"] else None
 
-        settled, applied = until(delivered, what="every accepted message to be delivered")
-        assert sorted(inbox_id for inbox_id, _ in applied) == sorted(queued)  # each queued one applied once
-        assert sorted(settled) == sorted(direct + [event_id for _, event_id in applied])  # none lost, none twice
+        def delivered():
+            log = from_the_session_worker("/log", after=0)
+            if log is None:
+                return None
+            ids = [
+                e["data"]["event_id"]
+                for e in log["events"]
+                if isinstance(e["data"], dict)
+                and e["data"].get("kind") == "message_settled"
+                and e["data"].get("state") == "delivered"
+            ]
+            return ids if len(ids) >= accepted else None
+
         state = until(idle, what="the session to go idle")  # every message taken: the turn count is final
+        ids = until(delivered, what="every accepted message to be delivered")
+        assert sorted(ids) == sorted(accepted_ids)  # each once: none lost, none run twice
         if busy_mode == "followup":
             assert state["turns"] == accepted
         else:
             assert 1 <= state["turns"] <= accepted
     finally:
-        for server in servers:
-            server.stop()
+        server.stop()
+
+
+# A routine's wake, which runs the charge (every tool allowed: tool_policy null). Its prompt carries the turn's notes
+# after the text, so it is matched by what it holds.
+WAKE_AGENT = AGENT.replace('if text == "pay":', 'if text == "pay" or "pay (routine)" in text:', 1)
+
+
+def unacked_inbox_items(workdir: Path, session_id: str) -> int:
+    import sqlite3
+
+    with sqlite3.connect(workdir / "timbal.db") as conn:
+        query = "SELECT count(*) FROM chat_inbox WHERE session_id = ? AND acked_at IS NULL"
+        return conn.execute(query, (session_id,)).fetchone()[0]
+
+
+def test_a_keyed_wake_retried_through_another_worker_after_its_owner_died_is_applied_once(workdir):
+    """The first slice of the session inbox, end to end with two servers on one file. A routine posts a keyed
+    wake to the worker that does not serve the session, which queues it for the one that does, and loses the
+    answer. The owner takes the wake and dies (SIGKILL) while its turn runs the tool. The routine retries with
+    the same key through the worker still up: that is the original inbox item; the session, recovered there,
+    does not apply the wake again (its tool ran once), and nothing is left waiting in the inbox."""
+    (workdir / "wake_agent.py").write_text(WAKE_AGENT)
+    owner = Server(workdir, agent_file="wake_agent.py").start()
+    other = Server(workdir, agent_file="wake_agent.py").start()
+    try:
+        session_id = httpx.post(f"{owner.url}/chat/sessions", json={}).json()["session_id"]  # served by owner
+        (workdir / "hang").touch()
+        wake = {"text": "pay (routine)", "tool_policy": None}
+        key = {"Idempotency-Key": "routine:fire-1"}
+        first = httpx.post(f"{other.url}/chat/sessions/{session_id}/wake", json=wake, headers=key)
+        assert first.status_code == 202 and first.json()["queued"] == "inbox", first.text
+        inbox_id = first.json()["inbox_id"]  # (what the routine never read)
+        until(lambda: (workdir / "charges.log").exists(), what="the owner to take the wake and run its tool")
+        owner.kill()
+        (workdir / "hang").unlink()
+
+        again = httpx.post(f"{other.url}/chat/sessions/{session_id}/wake", json=wake, headers=key)
+        assert again.status_code == 202 and again.json()["inbox_id"] == inbox_id, again.text
+
+        base = f"{other.url}/chat/sessions/{session_id}"
+        until(lambda: (workdir / "notice.txt").exists(), timeout=60, what="the dead wake turn to be recovered")
+        until(lambda: not httpx.get(base).json()["busy"], what="the session to go idle")
+        assert (workdir / "charges.log").read_text().count("charged") == 1  # applied once: its tool ran once
+        assert "charge(" in (workdir / "notice.txt").read_text()
+        log = httpx.get(f"{base}/log", params={"after": 0, "limit": 2000}).json()
+        records = [e["data"] for e in log["events"] if isinstance(e["data"], dict)]
+        assert not [r for r in records if r.get("kind") == "inbox_item"], records  # not applied a second time
+        assert unacked_inbox_items(workdir, session_id) == 0
+    finally:
+        owner.stop()
+        other.stop()
 
 
 REAL_AGENT = textwrap.dedent(
