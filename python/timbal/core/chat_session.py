@@ -624,17 +624,19 @@ def _tool_calls(context: RunContext, dispatched: list[dict[str, Any]] | tuple = 
                 if len(runs) == len(calls):
                     span_of.update(zip(calls, runs, strict=True))
     # Spans whose id is none of the records' (none recorded: a trace from before spans did; or one a trace redactor
-    # masked): each is the next unmatched call to its tool's, once.
+    # masked): by tool, the k-th for the k-th call to it that has no span, only where they are as many and no
+    # dispatch without a span could own one (it runs under the tool it names). Else which call owns one is not known:
+    # none is used, and none is listed as a call of its own (it is one of theirs).
     strays = [span for span in spans if tool_call_id(span) is None or tool_call_id(span) not in calls_by_id]
-    for index, record in enumerate(dispatched):
-        if index not in span_of:
-            span = next(
-                (s for s in strays if id(s) not in accounted and s.path.rsplit(".", 1)[-1] == record.get("name")),
-                None,
-            )
-            if span is not None:
-                span_of[index] = span
-                accounted.add(id(span))
+    unmatched = [index for index in range(len(dispatched)) if index not in span_of]
+    dispatches = any(is_call_tool_name(dispatched[index].get("name") or "") for index in unmatched)
+    for tool in dict.fromkeys(span.path.rsplit(".", 1)[-1] for span in strays if id(span) not in accounted):
+        runs = [span for span in strays if id(span) not in accounted and span.path.rsplit(".", 1)[-1] == tool]
+        calls = [index for index in unmatched if dispatched[index].get("name") == tool]
+        if calls and len(calls) == len(runs) and not dispatches:
+            span_of.update(zip(calls, runs, strict=True))
+        if calls or dispatches:
+            accounted.update(id(span) for span in runs)
 
     # Spans with work of their own under them (an agent's or a workflow's: its steps, its calls), whatever its status.
     acted = {span.parent_call_id for span in context._trace.as_records()}

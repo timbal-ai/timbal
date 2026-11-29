@@ -2921,6 +2921,39 @@ def test_a_span_whose_call_id_a_redactor_masked_is_still_its_calls():
     assert _tool_calls(context, records) == (["measure({'n': 1})"], ["later({'n': 2})"])
 
 
+def test_a_masked_span_a_dispatch_may_own_is_no_other_calls():
+    """``call_tool`` ran ``measure(1)`` and finished; then ``measure(2)`` was called directly and cut before its span
+    was stored. A trace redactor masked the first span's id. Matched by its tool, the span (under ``measure``, the
+    tool the dispatch named) went to the direct call: the cut ``measure(2)`` read as finished, the dispatch as one
+    that may have run. Which call owns it is not known: both may have run, and the span is not listed on its own."""
+    from timbal.core.chat_session import _tool_calls
+
+    context = _dead_run([{"role": "user", "content": [{"type": "text", "text": "go"}]}], [], [], [])
+    _span(context, "s-1", "measure", "[masked]", {"n": 1}, output="1 meter")
+    records = [
+        {"id": "call-d", "name": "call_tool", "input": "{'name': 'measure', 'arguments': {'n': 1}}", "seq": 1},
+        {"id": "call-m", "name": "measure", "input": "{'n': 2}", "seq": 2},
+    ]
+    assert _tool_calls(context, records) == (
+        [],
+        ["call_tool({'name': 'measure', 'arguments': {'n': 1}})", "measure({'n': 2})"],
+    )
+
+
+def test_a_masked_span_of_one_of_two_calls_to_its_tool_is_neither_calls():
+    """Two calls to ``measure`` with ids of their own; one span is stored, its id masked. Matched by its tool, it went
+    to the first call, which may be the one whose span is missing: neither takes it."""
+    from timbal.core.chat_session import _tool_calls
+
+    context = _dead_run([{"role": "user", "content": [{"type": "text", "text": "go"}]}], [], [], [])
+    _span(context, "s-1", "measure", "[masked]", {"n": 2}, output="2 meters")
+    records = [
+        {"id": "call-1", "name": "measure", "input": "{'n': 1}", "seq": 1},
+        {"id": "call-2", "name": "measure", "input": "{'n': 2}", "seq": 2},
+    ]
+    assert _tool_calls(context, records) == ([], ["measure({'n': 1})", "measure({'n': 2})"])
+
+
 def test_two_calls_with_one_id_keep_their_outcomes_when_the_clock_went_back():
     """``measure(1)`` finished and ``measure(2)``, under the same id, failed; the wall clock was set back between
     their starts, so the second span's ``t0`` is the earlier. Paired after sorting by ``t0``, the two outcomes were
