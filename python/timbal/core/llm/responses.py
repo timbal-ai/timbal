@@ -180,7 +180,7 @@ def prepare_responses_request(
             if model_name == "grok-4.7"
             else openai_reasoning and (not source_model or supports_encrypted_reasoning(source_model))
         )
-        for item in message.to_openai_responses_input():
+        for item in message.to_openai_responses_input(provider=provider):
             if item.get("type") == "reasoning" and item.get("encrypted_content") and not keep_reasoning:
                 continue
             if not openai_reasoning:

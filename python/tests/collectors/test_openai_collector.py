@@ -2427,3 +2427,49 @@ class TestResponseCollectorToolSearch:
         items = message.to_openai_responses_input()
         assert items[0]["namespace"] == "get_weather" and "namespace" not in items[1]
         assert "namespace" not in str(message.to_anthropic_input())
+
+
+class TestResponseCollectorImageGeneration:
+    """The hosted image tool's item (GenerateImage's native mode, OpenAI's and xAI's)."""
+
+    def test_the_picture_is_kept_for_replay_and_its_progress_is_quiet(self, caplog):
+        import base64
+
+        from openai.types.responses import ResponseImageGenCallGeneratingEvent, ResponseImageGenCallInProgressEvent
+        from openai.types.responses.response_output_item import ImageGenerationCall
+
+        from timbal.tools.generate_image import images_in
+        from timbal.types.content.custom import CustomContent
+
+        _make_context()
+        collector = ResponseCollector(async_gen=_empty_gen(), start=time.perf_counter())
+        picture = b"\x89PNG\r\n\x1a\n" + b"\x00" * 16
+        started = ImageGenerationCall(id="ig_1", type="image_generation_call", status="in_progress", result=None)
+        finished = ImageGenerationCall.model_construct(
+            id="ig_1", type="image_generation_call", status="completed",
+            result=base64.b64encode(picture).decode(), revised_prompt="A red cube.",
+        )
+        streamed = collector.process(ResponseOutputItemAddedEvent(
+            type="response.output_item.added", item=started, output_index=0, sequence_number=0,
+        ))
+        assert isinstance(streamed, ToolUse) and streamed.is_server_tool_use and streamed.name == "generate_image"
+        for index, event in enumerate((
+            ResponseImageGenCallInProgressEvent(
+                type="response.image_generation_call.in_progress", item_id="ig_1", output_index=0, sequence_number=1),
+            ResponseImageGenCallGeneratingEvent(
+                type="response.image_generation_call.generating", item_id="ig_1", output_index=0, sequence_number=2),
+        )):
+            assert collector.process(event) is None, index
+        collector.process(ResponseOutputItemDoneEvent(
+            type="response.output_item.done", item=finished, output_index=0, sequence_number=3,
+        ))
+        assert "Unhandled response event" not in caplog.text
+        message = collector.result()
+        (kept,) = [c for c in message.content if isinstance(c, CustomContent)]
+        assert kept.value["type"] == "image_generation_call" and kept.value["revised_prompt"] == "A red cube."
+        replayed = message.to_openai_responses_input()[0]
+        assert replayed["role"] == "user"
+        assert replayed["content"][1]["image_url"] == "data:image/png;base64," + kept.value["result"]
+        (shown,) = images_in(message)
+        shown.seek(0)
+        assert shown.read() == picture

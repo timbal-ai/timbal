@@ -559,6 +559,10 @@ class ResponseCollector(BaseCollector):
             return None
         elif isinstance(event, ResponseWebSearchCallCompletedEvent):
             return None
+        elif str(getattr(event, "type", "")).startswith("response.image_generation_call."):
+            # Progress of the hosted image tool (and partial previews, when asked
+            # for): the picture arrives whole on the item's `output_item.done`.
+            return None
         elif isinstance(event, ResponseOutputItemDoneEvent):
             return self._handle_output_item_done(event)
         elif isinstance(event, ResponseCompletedEvent | ResponseIncompleteEvent):
@@ -606,6 +610,9 @@ class ResponseCollector(BaseCollector):
             self.content_blocks.add(event.item.id)
             if event.item.type == "tool_search_call":
                 return TimbalToolUse(id=event.item.id, name="tool_search", input="", is_server_tool_use=True)
+            if event.item.type == "image_generation_call":
+                # The provider's own image tool (GenerateImage's native mode).
+                return TimbalToolUse(id=event.item.id, name="generate_image", input="", is_server_tool_use=True)
             return None
         if isinstance(event.item, ResponseFunctionToolCall):
             self.content[event.item.id] = {
