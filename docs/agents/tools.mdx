@@ -156,9 +156,8 @@ can generate pictures inside the model call. Other models use the function tool,
 To edit a conversation image, the function accepts `image:1` for the newest picture, `image:2` for the
 previous one, and so on. Uploaded images and previous tool results both count.
 
-Supply the provider-qualified image model when passing an API key, for example
-`GenerateImage(model="openai/gpt-image-2.5-flare", api_key=openai_key)`. The tool uses function mode
-for explicit routing, tool-local guardrails, approvals, and agent-wide tool argument guardrails.
+When passing `api_key`, set `model` to a provider-qualified image model from the same provider.
+The tool uses function mode for explicit routing, tool-local guardrails, approvals, and agent-wide tool argument guardrails.
 Hosted generation skips agent-wide tool result guardrails because the provider produces the image
 inside the model request. Use `GenerateImage(via="platform")` or `GenerateImage(via="direct")` to
 apply those result guardrails to every image. For approval before billing, set `requires_approval=True`.
