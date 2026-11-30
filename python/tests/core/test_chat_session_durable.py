@@ -2795,6 +2795,23 @@ class TestOnlyTheDeadTurnsOwnCalls:
         else:
             assert _tool_calls(context) == ([], ["charge({'amount': 5})", "charge({'amount': 500})"])
 
+    @pytest.mark.parametrize("span_id", ["call-0", None], ids=["with_id", "by_name"])
+    def test_legacy_span_pairs_nested_arguments_with_an_explicit_null(self, span_id):
+        from timbal.core.chat_session import _tool_calls
+
+        first = {"options": {"items": [1]}, "tag": None}
+        second = {"options": {"items": [2]}, "tag": None}
+        batch = {
+            "role": "assistant",
+            "content": [{**_use("call-0", "ship")["content"][0], "input": args} for args in (first, second)],
+        }
+        context = _dead_run([_said("user", "go")], [batch], [(batch, "success")], [])
+        _span(context, "finished", "ship", span_id, {"options": {"items": [2]}, "default": True}, output="shipped")
+        assert _tool_calls(context) == ([], [f"ship({first})", f"ship({second})"])
+
+        context._trace["finished"].input["tag"] = None
+        assert _tool_calls(context) == ([f"ship({second}) → shipped"], [f"ship({first})"])
+
     @pytest.mark.parametrize("stale_root", [False, True])
     def test_compaction_can_recreate_an_earlier_batch_s_prefix(self, stale_root):
         from timbal.core.chat_session import _tool_calls

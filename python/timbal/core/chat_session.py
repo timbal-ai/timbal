@@ -865,7 +865,11 @@ def _pair_span(span: Any, candidates: list[_Call]) -> bool:
                 call.name != name or not isinstance(call.args, dict) for call in matches
             ):
                 return True
-            matches = [call for call in matches if call.args.items() <= span.input.items()]
+            matches = [
+                call
+                for call in matches
+                if all(key in span.input and span.input[key] == value for key, value in call.args.items())
+            ]
     if len(matches) == 1:
         matches[0].span = span
     return True
