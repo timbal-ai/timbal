@@ -7,16 +7,20 @@ Runs a real FastMCP streamable-http server in a subprocess so the transport code
 
 import asyncio
 import contextlib
+import dataclasses
 import gc
 import gzip
 import json
+import select
 import socket
 import subprocess
 import sys
 import threading
 import time
+import types
 import weakref
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from typing import Any
 
 import httpx
 import pytest
@@ -26,8 +30,9 @@ from timbal.core.test_model import TestModel
 
 try:
     from mcp import types as mcp_types
+    from mcp.shared.exceptions import McpError
 except ImportError:  # pragma: no cover
-    mcp_types = None
+    mcp_types = McpError = None
 
 pytestmark = pytest.mark.skipif(mcp_types is None, reason="mcp package not installed")
 
@@ -797,9 +802,10 @@ class TestResponseStreamEnds:
             finally:
                 await client.close()
 
-    async def test_a_call_that_stopped_waiting_leaves_no_warning(self, monkeypatch):
-        """A request that timed out before its stream ended gets the error all the same, from the SDK's task: the
-        session finds no request waiting for it and passes it on as an error, which is not worth a warning."""
+    async def test_a_call_that_stopped_waiting_gets_nothing_sent_after_it(self, monkeypatch):
+        """A request that timed out before its stream ended: the SDK's handling of it ended with the wait (#344), so
+        no error for it reaches the session afterwards, nor a warning about one. Before, the stream's end sent one,
+        which the session found no request waiting for."""
         seen, on_message = [], MCPServer._on_message
 
         async def recording(self, message):
@@ -812,7 +818,8 @@ class TestResponseStreamEnds:
             try:
                 with pytest.raises(TimeoutError):
                     await _call(client)
-                await until(lambda: any("timbal: the response stream ended" in str(m) for m in seen), 10)
+                await asyncio.sleep(0.5)  # past the stream's end (0.2 s): it sent the error then
+                assert not [m for m in seen if "timbal: the response stream ended" in str(m)], seen
                 assert not [entry for entry in logs if entry.get("event") == "MCP session error"], logs
             finally:
                 await client.close()
@@ -838,3 +845,684 @@ class TestAnsweredWriter:
         answer = mcp_types.JSONRPCResponse(jsonrpc="2.0", id="1", result={})
         await answered.send(SessionMessage(mcp_types.JSONRPCMessage(answer)))
         assert answered.answered and len(sent) == 1
+
+
+_STATUS_TOOLS = ("fail", "healthy", "ok", "long", "resume", "hold", "silent", "pings", "asks")
+
+
+class _StatusHandler(BaseHTTPRequestHandler):
+    """A sessionful MCP server for #344: a status error on one request, and a request whose handling outlives its
+    caller. Sessions have ids ``s1``, ``s2``, …; ``server.known.clear()`` makes those issued so far unknown, which it
+    answers with ``server.unknown_status`` and a JSON-RPC error with ``id: null`` (``400``: what the TypeScript SDK's
+    example server answers a session id it does not know). ``initialize`` answers ``server.init_status`` when set.
+    ``tools/list`` answers ``server.list_status`` to its first ``server.failing_lists`` requests, the tools after.
+    ``/redirect`` answers every request with ``307`` to ``/mcp``. ``POST /token`` answers ``500``.
+
+    ``tools/call``, by tool name:
+
+    - ``fail``: answers ``server.status`` (``server.failed`` is set once it did);
+    - ``healthy``: answered once ``fail`` was; ``ok``: answered at once;
+    - ``resume``: an event stream holding an event with an id (and ``retry: 10``), then a clean end. A resumption
+      (``GET`` with ``Last-Event-ID``, noted in ``server.gets``) gets a comment and a clean end, which the SDK resumes
+      again; the one after ``server.answer_after`` of them gets the answer instead (``None``: never);
+    - ``hold``: an event stream that sends a comment every 20 ms until the client closes it;
+    - ``silent``: no response at all, until the client closes the connection;
+    - ``pings``: an event stream in which the server pings the client (request id ``"p1"``), then answers the call once
+      the client's answer to the ping arrived (``server.pinged``), which it answers ``server.answer_status``;
+    - ``asks``: the same with a ``roots/list`` request (``"r1"``), whose answer the tool waits for: when it answered our
+      answer with an error status, the stream stays open (``hold``) instead.
+
+    ``server.dropped`` is set once the client closed a ``hold`` / ``silent`` / refused ``asks`` request's connection.
+    ``server.note_failure`` fails the first ``notifications/initialized``: ``"status"`` answers ``500``, ``"connection"``
+    closes the connection without a response once ``server.release_note`` is set (``server.notes`` records it).
+    ``initialize`` sets ``server.init_started`` and takes ``server.init_delay`` seconds. A ``ping`` on a known session is
+    answered (``server.pings`` counts them)."""
+
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, *_):
+        pass
+
+    def _send(self, status, body=b"", content_type="text/plain", session=None, headers=None):
+        self.send_response(status)
+        for header, value in (headers or {}).items():
+            self.send_header(header, value)
+        if body:
+            self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(body)))
+        if session:
+            self.send_header("Mcp-Session-Id", session)
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _json(self, payload, session=None):
+        self._send(200, json.dumps(payload).encode(), "application/json", session)
+
+    def _stream(self):
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.send_header("Transfer-Encoding", "chunked")
+        self.send_header("Connection", "close")
+        self.end_headers()
+        self.close_connection = True
+
+    def _chunk(self, data):
+        self.wfile.write(b"%x\r\n%s\r\n" % (len(data), data))
+        self.wfile.flush()
+
+    def _until_dropped(self, heartbeat):
+        deadline = time.monotonic() + 30
+        while time.monotonic() < deadline and not self.server.stopping.is_set():
+            try:
+                if heartbeat:
+                    self._chunk(b": working\n\n")
+                    time.sleep(0.02)
+                    continue
+                readable, _, _ = select.select([self.connection], [], [], 0.02)
+                if readable and not self.connection.recv(1, socket.MSG_PEEK):
+                    break
+            except OSError:
+                break
+        else:
+            return
+        self.server.dropped.set()
+
+    def _redirected(self):
+        if not self.path.startswith("/redirect"):
+            return False
+        self.rfile.read(int(self.headers.get("Content-Length") or 0))
+        self.send_response(307)
+        self.send_header("Location", "/mcp")
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+        return True
+
+    def do_GET(self):
+        server = self.server
+        if self._redirected():
+            return
+        if self.headers.get("Last-Event-ID") is None:
+            return self._send(405)  # no standalone stream
+        server.gets.append(time.monotonic())
+        self._stream()
+        if server.answer_after is not None and len(server.gets) > server.answer_after:
+            self._chunk(_CutStreamHandler._answer(server.request_id))
+        else:
+            self._chunk(b": still working\n\n")
+        self._chunk(b"")
+
+    def do_DELETE(self):
+        if not self._redirected():
+            self._send(204)
+
+    def do_POST(self):
+        server = self.server
+        if self._redirected():
+            return
+        body = json.loads(self.rfile.read(int(self.headers.get("Content-Length") or 0)) or b"{}")
+        if self.path == "/token":
+            server.calls.append("token")
+            return self._send(500, b"identity provider down")
+        method, session = body.get("method"), self.headers.get("Mcp-Session-Id")
+        if method == "ping":
+            server.ping_started.set()
+            delays = server.ping_delays
+            deadline = time.monotonic() + (delays[server.pings] if server.pings < len(delays) else 0)
+            server.pings += 1
+            while time.monotonic() < deadline and not server.stopping.is_set():
+                time.sleep(0.01)
+        if method == "initialize":
+            server.init_started.set()
+            time.sleep(server.init_delay)
+            if server.init_status:
+                return self._send(server.init_status, b"unavailable")
+            server.inits += 1
+            session = f"s{server.inits}"
+            server.known.add(session)
+            result = {
+                "protocolVersion": body["params"]["protocolVersion"],
+                "capabilities": {"tools": {}},
+                "serverInfo": {"name": "status", "version": "0"},
+            }
+            return self._json({"jsonrpc": "2.0", "id": body["id"], "result": result}, session=session)
+        if session not in server.known:
+            error = {"code": -32000, "message": "Bad Request: No valid session ID provided"}
+            out = json.dumps({"jsonrpc": "2.0", "error": error, "id": None}).encode()
+            return self._send(server.unknown_status, out, "application/json")
+        if method == "notifications/initialized" and server.note_failure and not server.notes:
+            server.notes.append(server.note_failure)
+            if server.note_failure == "status":
+                return self._send(500, b"refused")
+            server.release_note.wait(10)
+            self.close_connection = True
+            return
+        if body.get("id") in ("p1", "r1") and method is None:  # our answer to the server's ping / roots/list
+            server.pinged.set()
+            return self._send(server.answer_status)
+        if method == "ping":
+            if server.ping_status:
+                self.send_response(server.ping_status)
+                for header, value in server.ping_headers.items():
+                    self.send_header(header, value)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            return self._json({"jsonrpc": "2.0", "id": body["id"], "result": {}})
+        if method not in ("tools/call", "tools/list"):
+            return self._send(202)  # notifications
+        if method == "tools/list":
+            server.calls.append("tools/list")
+            if server.calls.count("tools/list") <= server.failing_lists:
+                return self._send(server.list_status, b"try again", headers=server.status_headers)
+            schema = {"type": "object", "properties": {}}
+            tools = [{"name": name, "inputSchema": schema} for name in _STATUS_TOOLS]
+            return self._json({"jsonrpc": "2.0", "id": body["id"], "result": {"tools": tools}})
+        name = body["params"]["name"]
+        server.calls.append(name)
+        answer = {"content": [{"type": "text", "text": "answered"}], "isError": False}
+        if name == "fail":
+            self._send(server.status, b"it failed", headers=server.status_headers)
+            server.failed.set()
+            return
+        if name in ("healthy", "ok", "long"):
+            if name == "healthy":
+                server.failed.wait(10)
+            if name == "long":  # answered once a ping came, and after any reset it led to
+                server.ping_started.wait(10)
+                time.sleep(0.3)
+            return self._json({"jsonrpc": "2.0", "id": body["id"], "result": answer})
+        server.request_id = body["id"]
+        if name == "resume":
+            self._stream()
+            note = {"jsonrpc": "2.0", "method": "notifications/message", "params": {"level": "info", "data": "x"}}
+            self._chunk(b"id: 1\nretry: 10\ndata: %s\n\n" % json.dumps(note).encode())
+            self._chunk(b"")
+            return
+        if name == "asks":
+            self._stream()
+            ask = json.dumps({"jsonrpc": "2.0", "id": "r1", "method": "roots/list"}).encode()
+            self._chunk(b"event: message\ndata: %s\n\n" % ask)
+            server.pinged.wait(10)
+            if server.answer_status >= 400:  # the tool never got its answer: it waits
+                return self._until_dropped(heartbeat=True)
+            self._chunk(_CutStreamHandler._answer(body["id"]))
+            self._chunk(b"")
+            return
+        if name == "pings":
+            self._stream()
+            self._chunk(
+                b"event: message\ndata: %s\n\n" % json.dumps({"jsonrpc": "2.0", "id": "p1", "method": "ping"}).encode()
+            )
+            server.pinged.wait(10)
+            self._chunk(_CutStreamHandler._answer(body["id"]))
+            self._chunk(b"")
+            return
+        if name == "hold":
+            self._stream()
+        self._until_dropped(heartbeat=name == "hold")
+
+
+@contextlib.contextmanager
+def _status_server(**settings):
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _StatusHandler)
+    server.status, server.list_status, server.failing_lists = 500, 503, 0
+    server.unknown_status, server.init_status, server.answer_after = 400, None, None
+    server.inits, server.calls, server.gets, server.known, server.request_id = 0, [], [], set(), None
+    server.failed, server.dropped, server.stopping = threading.Event(), threading.Event(), threading.Event()
+    server.note_failure, server.notes, server.pinged, server.answer_status = None, [], threading.Event(), 202
+    server.release_note, server.init_started, server.init_delay, server.pings = (
+        threading.Event(),
+        threading.Event(),
+        0,
+        0,
+    )
+    server.ping_started, server.ping_delays, server.ping_status, server.ping_headers = threading.Event(), [], None, {}
+    server.status_headers = {}
+    for key, value in settings.items():
+        setattr(server, key, value)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        yield server, f"http://127.0.0.1:{server.server_address[1]}/mcp"
+    finally:
+        server.stopping.set()
+        server.shutdown()
+        server.server_close()
+        thread.join(10)
+
+
+async def _tool(client, name, timeout=10):
+    return await asyncio.wait_for(client._request(lambda s: s.call_tool(name, {}), what="tools/call"), timeout)
+
+
+class TestStatusErrors:
+    """A status error on one request fails that request alone (#344). The SDK raises it (``raise_for_status``) in the
+    task that handles the request's POST, which runs in the transport's task group: the transport ended with it, every
+    call in flight on the session failed as "connection lost", and the next one opened a new session."""
+
+    @pytest.mark.parametrize("status", [500, 503, 429, 401, 413])
+    @pytest.mark.parametrize("auth", [None, "reads bodies"])
+    async def test_a_status_error_fails_its_own_call_alone(self, status, auth):
+        """The failing call gets the status; another call in flight on the session gets its answer, and so does the
+        next one, on the same session. Also with an auth flow that reads every body before the SDK does."""
+        with _status_server(status=status) as (server, url):
+            client = MCPServer(name="st", transport="http", url=url, timeout=60, auth=_ReadsBodies() if auth else None)
+            try:
+                healthy = asyncio.ensure_future(_tool(client, "healthy", 20))
+                await until(lambda: "healthy" in server.calls, 10)
+                with pytest.raises(McpError, match=rf"MCP server 'st': tools/call failed: HTTP {status} ") as failed:
+                    await _tool(client, "fail")
+                assert failed.value.error.code == status
+                assert (await healthy).content[0].text == "answered"
+                assert (await _tool(client, "ok")).content[0].text == "answered"
+                assert server.calls.count("fail") == 1  # not sent again: the tool may have run
+                assert server.inits == 1  # kept: the session answered its ping (a 429 is not even pinged)
+                assert server.pings == (0 if status == 429 else 1)
+            finally:
+                await client.close()
+
+    async def test_a_status_error_after_a_redirect_is_the_requests_own(self):
+        """A POST redirected (``307``) before its status: the request that got it carries the POST's body."""
+        with _status_server() as (server, url):
+            client = MCPServer(name="st", transport="http", url=url.rsplit("/", 1)[0] + "/redirect", timeout=60)
+            try:
+                with pytest.raises(McpError, match="tools/call failed: HTTP 500 "):
+                    await _tool(client, "fail")
+                assert (await _tool(client, "ok")).content[0].text == "answered"
+                assert server.inits == 1
+            finally:
+                await client.close()
+
+    async def test_the_model_sees_the_status(self):
+        with _status_server() as (server, url):
+            client = MCPServer(name="st", transport="http", url=url, timeout=60)
+            try:
+                tools = {tool.name: tool for tool in await asyncio.wait_for(client.resolve(), 10)}
+                result = await asyncio.wait_for(tools["st__fail"]().collect(), 10)
+                assert result.status.code == "error"
+                assert "HTTP 500 Internal Server Error" in result.error["message"], result.error
+            finally:
+                await client.close()
+
+    async def test_a_tools_list_that_got_a_status_error_is_asked_again_on_its_session(self):
+        """``tools/list`` changes nothing, so it is asked once more, as after a lost connection; on the same session."""
+        with _status_server(failing_lists=1) as (server, url):
+            client = MCPServer(name="st", transport="http", url=url, timeout=60)
+            try:
+                assert len(await asyncio.wait_for(client.resolve(), 10)) == len(_STATUS_TOOLS)
+                assert server.calls == ["tools/list", "tools/list"]
+                assert server.inits == 1
+            finally:
+                await client.close()
+
+    async def test_a_tools_list_that_keeps_getting_a_status_error_fails_with_it(self):
+        with _status_server(failing_lists=5) as (server, url):
+            client = MCPServer(name="st", transport="http", url=url, timeout=60)
+            try:
+                with pytest.raises(McpError, match="tools/list failed: HTTP 503 Service Unavailable"):
+                    await asyncio.wait_for(client.resolve(), 10)
+                assert server.calls == ["tools/list", "tools/list"]
+                assert server.inits == 1
+            finally:
+                await client.close()
+
+    @pytest.mark.parametrize("status", [400, 401, 403, 410, 502, 503])
+    @pytest.mark.parametrize("what", ["tools/list", "tools/call"])
+    async def test_a_session_the_server_no_longer_knows_is_opened_again(self, status, what):
+        """A server (or a gateway whose backend for the session id went away) that answers a session it no longer knows
+        with a status other than ``404``: the TypeScript SDK's example answers ``400``, a load balancer ``502``. The ping
+        after the failure gets the status too, so the session is reset: ``tools/list`` is asked again on a new one, and
+        the ``tools/call`` fails with its status, the next one going out on a new session. Kept, every later request
+        failed with the status until ``close()`` (review of #344); on ``main`` any status ended the session."""
+        with _status_server(unknown_status=status) as (server, url):
+            client = MCPServer(name="st", transport="http", url=url, timeout=60)
+            try:
+                assert (await _tool(client, "ok")).content[0].text == "answered"
+                server.known.clear()  # the server restarted
+                if what == "tools/list":
+                    listed = await asyncio.wait_for(
+                        client._request(lambda s: s.list_tools(), what="tools/list", idempotent=True), 10
+                    )
+                    assert len(listed.tools) == len(_STATUS_TOOLS)
+                else:
+                    with pytest.raises(McpError, match=rf"tools/call failed: HTTP {status} "):
+                        await _tool(client, "ok")
+                    assert (await _tool(client, "ok")).content[0].text == "answered"
+                assert server.inits == 2
+            finally:
+                await client.close()
+
+    @pytest.mark.parametrize("status", [429, 404, 503])
+    async def test_a_tool_call_keeps_its_result_when_the_tools_list_after_it_fails(self, status):
+        """On a session that has not listed the tools, ``call_tool`` lists them after the tool's answer, to validate it.
+        That listing failing lost the result: the call was reported failed with the listing's status, and after a
+        ``404`` ("Session terminated") sent again on a new session, running the tool twice (review of #344)."""
+        with _status_server(failing_lists=1, list_status=status) as (server, url):
+            client = MCPServer(name="st", transport="http", url=url, timeout=60)
+            try:
+                assert (await _tool(client, "ok")).content[0].text == "answered"
+                assert server.calls == ["ok", "tools/list"]  # the tool ran once
+            finally:
+                await client.close()
+
+    async def test_a_status_error_on_the_handshake_fails_the_connect_with_it(self):
+        with _status_server(init_status=503) as (server, url):
+            client = MCPServer(name="st", transport="http", url=url, timeout=60)
+            try:
+                with pytest.raises(ConnectionError, match="503 Service Unavailable"):
+                    await asyncio.wait_for(client.resolve(), 10)
+            finally:
+                await client.close()
+
+    async def test_a_status_error_of_an_auth_flows_own_request_is_not_the_servers(self):
+        """An auth flow that asks an identity provider for a token before each request on the session, and raises for
+        the provider's ``500``: that status is not the MCP server's answer, and ends the session as on ``main``."""
+
+        class TokenFirst(httpx.Auth):
+            def __init__(self, token_url):
+                self.token_url = token_url
+
+            async def async_auth_flow(self, request):
+                if b'"tools/call"' in request.content:
+                    response = yield httpx.Request("POST", self.token_url, json={})
+                    response.raise_for_status()
+                yield request
+
+        with _status_server() as (server, url):
+            token_url = url.rsplit("/", 1)[0] + "/token"
+            client = MCPServer(name="st", transport="http", url=url, timeout=60, auth=TokenFirst(token_url))
+            try:
+                with pytest.raises(ConnectionError, match="connection lost during tools/call"):
+                    await _tool(client, "ok")
+                assert server.calls == ["token"] and server.inits == 1
+                listed = await client._request(lambda s: s.list_tools(), what="tools/list", idempotent=True)
+                assert len(listed.tools) == len(_STATUS_TOOLS) and server.inits == 2
+            finally:
+                await client.close()
+
+
+class TestHandlingEndsWithItsCaller:
+    """The SDK handles each request in a task of its own, which went on after ``_request`` stopped waiting for the
+    answer (#344): it resumed an event stream that kept ending cleanly for as long as the server let it (its retry
+    count starts again after each one), and held a response nobody would read open for as long as the server did
+    (the read timeout is unbounded). It now ends when its caller stops waiting; a caller still waiting gets a late
+    answer."""
+
+    @pytest.mark.parametrize("stop", ["timeout", "cancelled"])
+    async def test_a_resumption_stops_once_its_caller_stops_waiting(self, stop):
+        with _status_server() as (server, url):
+            client = MCPServer(name="st", transport="http", url=url, timeout=1.0 if stop == "timeout" else 60)
+            try:
+                call = asyncio.ensure_future(_tool(client, "resume"))
+                await until(lambda: len(server.gets) >= 2, 10)  # resumed, and resumed again
+                if stop == "cancelled":
+                    call.cancel()
+                    with pytest.raises(asyncio.CancelledError):
+                        await call
+                else:
+                    with pytest.raises(TimeoutError):
+                        await call
+                seen = len(server.gets)
+                await asyncio.sleep(0.3)  # 30 retry intervals: it resumed all along
+                assert len(server.gets) <= seen + 1  # one already on its way
+                assert (await _tool(client, "ok")).content[0].text == "answered"
+                assert server.inits == 1
+            finally:
+                await client.close()
+
+    async def test_a_caller_still_waiting_gets_the_answer_of_a_later_resumption(self):
+        with _status_server(answer_after=3) as (server, url):
+            client = MCPServer(name="st", transport="http", url=url, timeout=10)
+            try:
+                assert (await _tool(client, "resume")).content[0].text == "answered"
+                assert len(server.gets) == 4
+            finally:
+                await client.close()
+
+    @pytest.mark.parametrize("tool", ["hold", "silent"])
+    @pytest.mark.parametrize("stop", ["timeout", "cancelled"])
+    async def test_a_response_nobody_waits_for_is_let_go(self, tool, stop):
+        """An event stream the server keeps open, and a response that never comes: their connection is closed."""
+        with _status_server() as (server, url):
+            client = MCPServer(name="st", transport="http", url=url, timeout=0.3 if stop == "timeout" else 60)
+            try:
+                call = asyncio.ensure_future(_tool(client, tool))
+                await until(lambda: tool in server.calls, 10)
+                if stop == "cancelled":
+                    call.cancel()
+                    with pytest.raises(asyncio.CancelledError):
+                        await call
+                else:
+                    with pytest.raises(TimeoutError):
+                        await call
+                await until(server.dropped.is_set, 5)
+                assert (await _tool(client, "ok")).content[0].text == "answered"
+                assert server.inits == 1
+            finally:
+                await client.close()
+
+
+class TestMessagesAlone:
+    """The SDK sends a notification, or our answer to a server's request, in its writer's own task, which caught any
+    error of its POST and ended: the session stayed up unable to send anything, every later request failing with
+    ``ClosedResourceError`` until ``close()`` (#344). An error status now drops that message alone; any other failure
+    ends the session, and the next request reconnects."""
+
+    async def test_a_notification_refused_with_a_status_is_dropped(self):
+        with _status_server(note_failure="status") as (server, url), structlog.testing.capture_logs() as logs:
+            client = MCPServer(name="st", transport="http", url=url, timeout=60)
+            try:
+                assert len(await asyncio.wait_for(client.resolve(), 10)) == len(_STATUS_TOOLS)
+                assert (await _tool(client, "ok")).content[0].text == "answered"
+                assert server.notes == ["status"] and server.inits == 1
+                dropped = [entry for entry in logs if entry.get("event") == "MCP server refused a message; dropped"]
+                assert [(e["message"], e["status"]) for e in dropped] == [("notifications/initialized", 500)]
+            finally:
+                await client.close()
+
+    async def test_our_answer_to_a_ping_refused_with_a_status_is_dropped(self):
+        """Our answer to the server's ping gets a ``500``: the call the server answers next still gets its answer."""
+        with _status_server(answer_status=500) as (server, url), structlog.testing.capture_logs() as logs:
+            client = MCPServer(name="st", transport="http", url=url, timeout=60)
+            try:
+                assert (await _tool(client, "pings")).content[0].text == "answered"
+                assert (await _tool(client, "ok")).content[0].text == "answered"
+                assert server.inits == 1
+                dropped = [entry for entry in logs if entry.get("event") == "MCP server refused a message; dropped"]
+                assert [e["message"] for e in dropped] == ["the answer to the server's request 'p1'"]
+            finally:
+                await client.close()
+
+    @pytest.mark.parametrize("answer_status", [502, 404, 202])
+    async def test_a_call_whose_server_request_could_not_be_answered_fails_at_once(self, answer_status):
+        """The server asks the client something during a call (``roots/list``) and its tool waits for the answer. Our
+        answer's POST gets a ``502``: the server never got it, so the call fails with that status at once and its
+        stream is let go of, instead of waiting its whole timeout; the session stays up. Also a ``404``, on which the
+        SDK returns quietly for a message that is not a request. Answered, the call gets its result (reviews of
+        #344)."""
+        with _status_server(answer_status=answer_status) as (server, url):
+            client = MCPServer(name="st", transport="http", url=url, timeout=60)
+            try:
+                if answer_status == 202:
+                    assert (await _tool(client, "asks")).content[0].text == "answered"
+                else:
+                    message = f"tools/call failed: our answer to a request the server made during it failed: HTTP {answer_status} "
+                    with pytest.raises(McpError, match=message):
+                        await _tool(client, "asks")
+                    await until(server.dropped.is_set, 5)
+                assert (await _tool(client, "ok")).content[0].text == "answered"
+                assert server.inits == 1
+            finally:
+                await client.close()
+
+    @pytest.mark.parametrize("what", ["tools/list", "tools/call"])
+    async def test_a_notification_that_could_not_be_sent_ends_the_session(self, what):
+        """The connection closes before any response to ``notifications/initialized``, while the first request waits
+        to go out behind it: that request never went out. ``tools/list`` is asked again, on a new session;
+        ``tools/call`` fails as a lost connection (``call_tool`` may list the tools after the tool ran, so it is not
+        sent again), and the next one goes out on a new session."""
+        with _status_server(note_failure="connection") as (server, url):
+            client = MCPServer(name="st", transport="http", url=url, timeout=60)
+
+            def queued():  # the first request waits to go out behind the notification
+                session = client._session
+                return session is not None and session._write_stream.statistics().tasks_waiting_send > 0
+
+            try:
+                if what == "tools/list":
+                    first = asyncio.ensure_future(asyncio.wait_for(client.resolve(), 10))
+                else:
+                    first = asyncio.ensure_future(_tool(client, "ok"))
+                await until(queued, 10)
+                server.release_note.set()
+                if what == "tools/list":
+                    assert len(await first) == len(_STATUS_TOOLS)
+                else:
+                    with pytest.raises(ConnectionError, match="connection lost during tools/call"):
+                        await first
+                    assert (await _tool(client, "ok")).content[0].text == "answered"
+                    assert server.calls.count("ok") == 1  # the first never went out
+                assert server.notes == ["connection"] and server.inits == 2
+            finally:
+                server.release_note.set()
+                await client.close()
+
+    async def test_a_session_that_could_not_send_after_its_opener_left_reports_its_error(self):
+        """A connect whose caller is cut during ``initialize`` (HTTP handshakes go on), then a
+        ``notifications/initialized`` that cannot be sent: the owner task ends with ``_MessageNotSent`` in an exception
+        group, which it logs instead of leaving it for asyncio to report as never retrieved (review of #344)."""
+        with _status_server(note_failure="connection", init_delay=0.4) as (server, url):
+            server.release_note.set()
+            client = MCPServer(name="st", transport="http", url=url, timeout=10)
+            try:
+                connect = asyncio.ensure_future(client._connect())
+                await until(server.init_started.is_set, 5)
+                owner = client._owner_task
+                assert owner is not None
+                connect.cancel()
+                await asyncio.wait({connect}, timeout=10)
+                await asyncio.wait({owner}, timeout=10)
+                assert owner.done() and server.notes == ["connection"]
+                assert not owner._log_traceback, owner.exception()  # asyncio would log it as never retrieved
+            finally:
+                await asyncio.wait_for(client.close(), 10)
+
+    async def test_a_request_its_caller_left_before_it_went_out_is_not_sent(self):
+        """The SDK starts the task that POSTs a request once the session handed it over; a caller that stopped waiting
+        before that task began leaves nothing to send."""
+        from mcp.shared.message import SessionMessage
+        from timbal.core.mcp import _end_with_callers, _fail_unanswered
+
+        posted = []
+
+        class Transport:
+            async def _handle_post_request(self, ctx):
+                posted.append(ctx.session_message.message.root.id)
+
+            async def _handle_json_response(self, *args):
+                pass
+
+            async def _handle_sse_response(self, *args):
+                pass
+
+            def get_session_id(self):
+                return "s1"
+
+        class Writer:
+            async def send(self, item):
+                pass
+
+        @dataclasses.dataclass
+        class Context:
+            session_message: Any
+            read_stream_writer: Any
+
+        def context(request_id):
+            request = mcp_types.JSONRPCRequest(jsonrpc="2.0", id=request_id, method="tools/list")
+            return Context(SessionMessage(mcp_types.JSONRPCMessage(request)), Writer())
+
+        transport = Transport()
+        requests = _fail_unanswered(transport.get_session_id)
+        session = types.SimpleNamespace(_response_streams={})
+        _end_with_callers(session, requests)
+        session._response_streams[1] = object()  # a caller waits for request 1, none for request 2
+        await transport._handle_post_request(context(1))
+        await transport._handle_post_request(context(2))
+        assert posted == [1]
+
+
+class TestThePingAfterAStatus:
+    """After an error status, the session is pinged to find out whether it is gone (``MCPServer._session_gone``; review
+    of #344)."""
+
+    async def test_a_close_during_the_ping_does_not_hold_the_failed_call(self):
+        """The ping was not raced against the session's owner: torn down under it, the failed call waited out the
+        ping's bound (10 s) before it raised its status."""
+        with _status_server(ping_delays=[30]) as (server, url):
+            client = MCPServer(name="st", transport="http", url=url, timeout=60)
+            try:
+                failing = asyncio.ensure_future(_tool(client, "fail", 30))
+                await until(server.ping_started.is_set, 10)
+                started = time.monotonic()
+                await asyncio.wait_for(client.close(), 10)
+                with pytest.raises(McpError, match="tools/call failed: HTTP 500 "):
+                    await failing
+                assert time.monotonic() - started < 2
+            finally:
+                await client.close()
+
+    async def test_a_tools_list_whose_ping_another_reset_overtook_is_asked_again(self):
+        """The server restarted (it answers ``400`` to the old session id). A ``tools/list`` gets the ``400``, and its
+        ping is slow; a ``tools/call`` gets the ``400`` too, its ping finds the session gone, and resets it. The
+        listing's ping, cut by that reset, waited out its bound, found nothing, and the listing failed with the
+        ``400``: it is asked again on the new session instead."""
+        with _status_server(ping_delays=[3, 0]) as (server, url):
+            client = MCPServer(name="st", transport="http", url=url, timeout=60)
+            try:
+                assert (await _tool(client, "ok")).content[0].text == "answered"
+                server.known.clear()  # the server restarted
+                started = time.monotonic()
+                listing = asyncio.ensure_future(
+                    asyncio.wait_for(client._request(lambda s: s.list_tools(), what="tools/list", idempotent=True), 30)
+                )
+                await until(server.ping_started.is_set, 10)  # the listing's ping is out
+                with pytest.raises(McpError, match="tools/call failed: HTTP 400 "):
+                    await _tool(client, "ok")
+                assert len((await listing).tools) == len(_STATUS_TOOLS)
+                assert time.monotonic() - started < 2.5 and server.inits == 2
+            finally:
+                await client.close()
+
+    @pytest.mark.parametrize("ping", ["429", "503 with Retry-After"])
+    async def test_a_session_whose_ping_is_told_to_try_later_is_kept(self, ping):
+        """A call gets a ``503``, and the ping after it a rate limit (or a server shedding load): no sign the session is
+        gone, so a call in flight on it is not failed by a reset. ``503`` without ``Retry-After`` on the ping counts as
+        gone (``test_a_session_the_server_no_longer_knows_is_opened_again``)."""
+        status, headers = (429, {}) if ping == "429" else (503, {"Retry-After": "1"})
+        with _status_server(status=503, ping_status=status, ping_headers=headers) as (server, url):
+            client = MCPServer(name="st", transport="http", url=url, timeout=60)
+            try:
+                long = asyncio.ensure_future(_tool(client, "long", 20))
+                await until(lambda: "long" in server.calls, 10)
+                with pytest.raises(McpError, match="tools/call failed: HTTP 503 "):
+                    await _tool(client, "fail")
+                assert (await long).content[0].text == "answered"
+                assert server.pings == 1 and server.inits == 1
+            finally:
+                await client.close()
+
+    @pytest.mark.parametrize("told", ["429", "503 with Retry-After"])
+    async def test_a_request_told_to_try_later_is_neither_pinged_nor_asked_again(self, told):
+        """A rate limit on the request itself: nothing to find out about the session, and a ``tools/list`` asked again
+        at once would get the same answer (review of #344)."""
+        status, headers = (429, {}) if told == "429" else (503, {"Retry-After": "1"})
+        with _status_server(failing_lists=5, list_status=status, status_headers=headers) as (server, url):
+            client = MCPServer(name="st", transport="http", url=url, timeout=60)
+            try:
+                with pytest.raises(McpError, match=f"tools/list failed: HTTP {status} "):
+                    await asyncio.wait_for(
+                        client._request(lambda s: s.list_tools(), what="tools/list", idempotent=True), 10
+                    )
+                assert server.calls == ["tools/list"] and server.pings == 0 and server.inits == 1
+            finally:
+                await client.close()
