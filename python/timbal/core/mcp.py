@@ -512,49 +512,65 @@ def _end_with_callers(session: ClientSession, requests: _Requests | None) -> Non
     requests.waiting = session._response_streams = _Waiters(requests)
 
 
+def _next_cursor(page: Any, seen: set[str]) -> str | None:
+    """The cursor of the ``tools/list`` page after ``page``, ``None`` at the last (#370): a server with more tools than
+    fit a page lists the rest on later pages, which a single request never saw. A cursor sent again ends the listing
+    (the server would be listed forever), as do ``_MAX_TOOL_PAGES`` pages, with a warning; ``seen`` holds the cursors
+    followed so far."""
+    cursor = getattr(page, "nextCursor", None)
+    if not isinstance(cursor, str) or not cursor:
+        return None
+    if cursor in seen:
+        logger.warning("MCP tools/list sent a cursor again", cursor=cursor, pages=len(seen) + 1)
+        return None
+    if len(seen) + 1 >= _MAX_TOOL_PAGES:
+        logger.warning("MCP tools/list has more pages than are followed", pages=len(seen) + 1)
+        return None
+    seen.add(cursor)
+    return cursor
+
+
+def _page_request(cursor: str | None) -> Callable[[ClientSession], Awaitable[Any]]:
+    """The ``tools/list`` request for one page: the first asked for as before, with no arguments."""
+    if cursor is None:
+        return lambda session: session.list_tools()
+    return lambda session: session.list_tools(params=mcp_types.PaginatedRequestParams(cursor=cursor))
+
+
 async def _tool_pages(session: ClientSession) -> AsyncIterator[Any]:
-    """Each page of the server's ``tools/list``, following ``nextCursor`` to the last (#370): a server with more tools
-    than fit a page lists the rest on later pages, which a single request never saw. The first page is asked for as
-    before, with no cursor. A cursor sent again ends the listing (the server would be listed forever), as do
-    ``_MAX_TOOL_PAGES`` pages, with a warning."""
-    result = await session.list_tools()
-    yield result
+    """Each page of the server's ``tools/list`` on ``session``, to the last (``_next_cursor``)."""
     seen: set[str] = set()
-    while isinstance(cursor := getattr(result, "nextCursor", None), str) and cursor:
-        if cursor in seen:
-            logger.warning("MCP tools/list sent a cursor again", cursor=cursor, pages=len(seen) + 1)
+    cursor: str | None = None
+    while True:
+        page = await _page_request(cursor)(session)
+        yield page
+        if (cursor := _next_cursor(page, seen)) is None:
             return
-        if len(seen) + 1 >= _MAX_TOOL_PAGES:
-            logger.warning("MCP tools/list has more pages than are followed", pages=len(seen) + 1)
-            return
-        seen.add(cursor)
-        result = await session.list_tools(params=mcp_types.PaginatedRequestParams(cursor=cursor))
-        yield result
 
 
-async def _list_tools(session: ClientSession) -> tuple[list[mcp_types.Tool], bool]:
-    """Every tool the server lists, on every page (``_tool_pages``), each name once (its last entry, as the SDK's
-    schema cache keeps it), and whether the listing is complete. A later page the server answers with an error of its
-    own (a cursor it no longer takes) keeps the pages listed, with a warning: failing them all, ``resolve()`` lost the
-    tools a single request found before (review). Not an error of the connection (a lost or ended session, a status,
-    which ``_request`` handles: retried from the first page), nor one on the first page. Incomplete too when the pages
-    ended early (``_tool_pages``)."""
+async def _list_tools(request: Callable[..., Awaitable[Any]]) -> tuple[list[mcp_types.Tool], bool]:
+    """Every tool the server lists, on every page, each name once (its last entry, as the SDK's schema cache keeps it),
+    and whether the listing is complete. ``request`` is ``MCPServer._request``: each page is a request of its own, with
+    its own timeout and retries, so a later page that fails, however (an error of the server's own such as a cursor it
+    no longer takes, no answer, a status asked again in vain, a lost connection), keeps the pages listed, with a
+    warning, and the listing is incomplete. Listed as one request, a later page's failure lost them all, where a single
+    request had found the first page's tools (review, and Bugbot on #373). The first page's failure fails the listing,
+    as before. Incomplete too when the pages ended early (``_next_cursor``)."""
     tools: dict[str, mcp_types.Tool] = {}
-    last: Any = None
-    async with contextlib.aclosing(_tool_pages(session)) as pages:
+    seen: set[str] = set()
+    page = await request(_page_request(None), what="tools/list", idempotent=True)
+    while True:
+        for tool in page.tools:
+            tools[tool.name] = tool
+        cursor = _next_cursor(page, seen)
+        if cursor is None:
+            ended = getattr(page, "nextCursor", None)
+            return list(tools.values()), not (isinstance(ended, str) and ended)
         try:
-            async for page in pages:
-                last = page
-                for tool in page.tools:
-                    tools[tool.name] = tool
-        except McpError as error:
-            connection = error.error is None or error.error.code == mcp_types.CONNECTION_CLOSED
-            if last is None or connection or _http_status(error) is not None or _is_session_terminated(error):
-                raise
+            page = await request(_page_request(cursor), what="tools/list", idempotent=True)
+        except Exception as error:  # a later page's failure: what was listed stands (cancellation goes through)
             logger.warning("MCP tools/list page failed; keeping the pages listed", error=_describe_error(error))
             return list(tools.values()), False
-    cursor = getattr(last, "nextCursor", None)
-    return list(tools.values()), not (isinstance(cursor, str) and cursor)
 
 
 def _note_unvalidated(tool: str, reason: str) -> None:
@@ -3241,7 +3257,7 @@ class MCPServer(ToolSet):
         """
         if self.service is not None:
             async with self._project_connection() as server:
-                listed, _complete = await server._request(_list_tools, what="tools/list", idempotent=True)
+                listed, _complete = await _list_tools(server._request)
             return [self._make_tool(tool) for tool in sorted(listed, key=lambda tool: tool.name)]
 
         self._claim("resolve()")  # (before the cache: another loop's resolve() is refused, as its calls would be)
@@ -3257,7 +3273,7 @@ class MCPServer(ToolSet):
 
                 with _TOOL_CACHE_LOCK:
                     changes = self._tools_changes
-                listed, complete = await self._request(_list_tools, what="tools/list", idempotent=True)
+                listed, complete = await _list_tools(self._request)
                 mcp_tools = sorted(listed, key=lambda t: t.name)
                 tools: list[Runnable] = [self._make_tool(mcp_tool) for mcp_tool in mcp_tools]
                 logger.info("Resolved MCP tools", server=self.name, tools=[t.name for t in tools])

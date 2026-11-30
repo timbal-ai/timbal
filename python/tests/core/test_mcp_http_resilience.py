@@ -901,7 +901,8 @@ class _StatusHandler(BaseHTTPRequestHandler):
     ``tools/list`` serves the tools in ``server.tool_pages`` pages (``nextCursor`` ``page-2``, …; ``server.cursor_loop``
     sends ``page-2`` again after the last), noting each request's cursor in ``server.cursors``; the first
     ``server.stalled_lists`` listings are never answered, and the first one answered takes ``server.first_list_delay``
-    seconds; ``server.refuse_cursor`` answers a request with a cursor with a JSON-RPC error. ``late`` is answered at
+    seconds; ``server.cursor_failure`` fails every request with a cursor: ``"error"`` with a JSON-RPC error, ``"stall"``
+    with no answer, a status with that status. ``late`` is answered at
     once (the last tool listed).
     ``initialize`` sets ``server.init_started`` and takes ``server.init_delay`` seconds. A ``ping`` on a known session is
     answered (``server.pings`` counts them)."""
@@ -1053,9 +1054,13 @@ class _StatusHandler(BaseHTTPRequestHandler):
                 return self._until_dropped(heartbeat=False)  # never answered
             if server.calls.count("tools/list") == 1:
                 time.sleep(server.first_list_delay)
-            if cursor is not None and server.refuse_cursor:
+            if cursor is not None and server.cursor_failure == "error":
                 error = {"code": -32602, "message": "Invalid cursor"}
                 return self._json({"jsonrpc": "2.0", "id": body["id"], "error": error})
+            if cursor is not None and server.cursor_failure == "stall":
+                return self._until_dropped(heartbeat=False)
+            if cursor is not None and isinstance(server.cursor_failure, int):
+                return self._send(server.cursor_failure, b"page unavailable")
             if server.calls.count("tools/list") <= server.failing_lists:
                 return self._send(server.list_status, b"try again", headers=server.status_headers)
             schema = {"type": "object", "properties": {}}
@@ -1134,7 +1139,7 @@ def _status_server(**settings):
     server.ping_started, server.ping_delays, server.ping_status, server.ping_headers = threading.Event(), [], None, {}
     server.status_headers = {}
     server.tool_pages, server.cursor_loop, server.cursors, server.stalled_lists = 1, False, [], 0
-    server.first_list_delay, server.refuse_cursor = 0, False
+    server.first_list_delay, server.cursor_failure = 0, None
     server.release_first_ping = None
     server.unknown_methods = []
     server.expire_after_tool = server.optional_roots = False
@@ -1779,25 +1784,40 @@ class TestToolPages:
             finally:
                 await client.close()
 
-    async def test_a_page_the_server_refuses_keeps_the_pages_listed(self):
-        """A later page answered with an error of the server's own (a cursor it no longer takes): the pages listed are
-        kept, and listed again at the next run. Failing them all, ``resolve()`` lost what one request found before."""
+    @pytest.mark.parametrize("failure", ["error", "stall", 503])
+    async def test_a_later_page_that_fails_keeps_the_pages_listed(self, failure):
+        """A later page refused with an error of the server's own (a cursor it no longer takes), one that never answers,
+        or one that keeps getting a status: the pages listed are kept, and listed again at the next run. Listed as one
+        request, a page that timed out or failed lost them all, where a single request had found the first page's tools
+        (review, and Bugbot on #373). Each page is its own request, with its own timeout and retries."""
         with (
-            _status_server(tool_pages=2, refuse_cursor=True) as (server, url),
+            _status_server(tool_pages=2, cursor_failure=failure) as (server, url),
             structlog.testing.capture_logs() as logs,
         ):
-            client = MCPServer(name="st", transport="http", url=url, timeout=60)
+            client = MCPServer(name="st", transport="http", url=url, timeout=0.5)
             try:
                 tools = await asyncio.wait_for(client.resolve(), 10)
                 first_page = _STATUS_TOOLS[: len(_STATUS_TOOLS) // 2]
                 assert [tool.name for tool in tools] == sorted(f"st__{name}" for name in first_page)
-                assert [
+                kept = [
                     entry
                     for entry in logs
                     if entry.get("event") == "MCP tools/list page failed; keeping the pages listed"
                 ]
+                assert len(kept) == 1, logs
+                pages = server.cursors.count("page-2")
+                assert pages == (2 if failure == 503 else 1)  # a 5xx is asked again once, the page alone
                 await asyncio.wait_for(client.resolve(), 10)  # another run: incomplete, so listed again
-                assert server.cursors == [None, "page-2", None, "page-2"]
+                assert server.cursors.count(None) == 2
+            finally:
+                await client.close()
+
+    async def test_a_first_page_that_fails_still_fails_resolve(self):
+        with _status_server(failing_lists=5) as (server, url):
+            client = MCPServer(name="st", transport="http", url=url, timeout=60)
+            try:
+                with pytest.raises(McpError, match="tools/list failed: HTTP 503 "):
+                    await asyncio.wait_for(client.resolve(), 10)
             finally:
                 await client.close()
 
@@ -1811,7 +1831,7 @@ class TestToolPages:
 
         async def listing(_send, **_kwargs):
             await client._on_message(changed)  # arrives while the listing is out
-            return [mcp_types.Tool(name="ok", inputSchema={})], True
+            return mcp_types.ListToolsResult(tools=[mcp_types.Tool(name="ok", inputSchema={})])
 
         monkeypatch.setattr(client, "_request", listing)
         tools = await client.resolve()
@@ -2021,7 +2041,7 @@ class TestTheSharedLookup:
 
     async def test_a_schema_a_page_listed_is_used_when_a_later_page_fails(self):
         with (
-            _status_server(tool_pages=2, refuse_cursor=True) as (server, url),
+            _status_server(tool_pages=2, cursor_failure="error") as (server, url),
             structlog.testing.capture_logs() as logs,
         ):
             client = MCPServer(name="st", transport="http", url=url, timeout=30)
