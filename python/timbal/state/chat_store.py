@@ -289,7 +289,8 @@ class SessionSnapshot:
     last_options: dict[str, Any] = field(default_factory=dict)
     in_flight: dict[str, Any] | None = None
     """The turn running at save time: ``run_id``, ``parent_id``, ``trigger``, ``prompt`` (dumped), ``options``,
-    ``events`` (the messages it took). Cleared when it finishes; still set after a crash."""
+    ``events`` (the messages it took), ``run_options`` (the message options it ran with, when it had any). Cleared
+    when it finishes; still set after a crash."""
     pending: list[dict[str, Any]] = field(default_factory=list)
     """Events no turn has taken yet (user messages, app/client events): ids and timestamps kept."""
     wakes: list[dict[str, Any]] = field(default_factory=list)

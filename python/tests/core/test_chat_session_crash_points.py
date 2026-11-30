@@ -18,6 +18,9 @@ process would restore it, driven until it is idle, and checked:
 - **the thread keeps its root**: ``root_run_id`` (the MCP session hint) is the run the thread started with,
   never a run that died and was run again under another id; restored from snapshots written before the field
   existed (``rooted_legacy``), it is that run or unknown;
+- **a turn runs on the model its messages chose**: the turn that takes a message sent with ``options`` runs on
+  that model, the one that resumes it and the recovery turn after it too, also when it runs after a restore;
+  every other turn on the agent's own (``chosen_models``, and every scenario: none chooses);
 - **what another worker queued is applied once**: a wake posted to the session's inbox (a routine's wake that a worker
   not serving the session took, ``from_the_inbox``) whose post returned is in the conversation exactly once and
   its tool ran at most once, also when the store acks it apart from the save that stored it and the process dies
@@ -47,7 +50,7 @@ from timbal.core import chat_session
 from timbal.core.agent import _is_pause
 from timbal.core.chat_session import ChatSession
 from timbal.core.test_model import TestModel
-from timbal.state import background, set_call_id, set_parent_call_id, set_run_context, suspend
+from timbal.state import background, get_run_context, set_call_id, set_parent_call_id, set_run_context, suspend
 from timbal.state.chat_store import InboxFull, SessionNotStored, SqliteChatSessionStore
 from timbal.state.tracing.providers import SqliteTracingProvider
 from timbal.types.content import ToolUseContent
@@ -413,9 +416,31 @@ def child_model(messages):
 
 
 class _Ledger:
-    """Where the tools of the one agent count their runs: swapped for every run of a sweep."""
+    """Where the tools of the one agent count their runs: swapped for every run of a sweep. ``runs``: what each
+    turn ran on (the model it was given, None for the agent's own), what started it and the run it continues;
+    ``chosen``: the options every message was sent with, by event id."""
 
     calls: collections.Counter = collections.Counter()
+    runs: dict[str, tuple[str | None, dict, str | None]] = {}
+    chosen: dict[str, dict | None] = {}
+
+
+class _ModelsAgent(Agent):
+    """Runs a ``test/<name>`` model a message chose on the same plans (no provider is called), and notes what
+    every turn ran on in the ledger."""
+
+    async def handler(self, **kwargs):
+        context = get_run_context()
+        chosen = kwargs.get("model")
+        _Ledger.runs[context.id] = (
+            chosen if isinstance(chosen, str) else None,
+            dict(context.trigger or {}),
+            context.parent_id,
+        )
+        if isinstance(chosen, str):
+            kwargs["model"] = TestModel(handler=model)
+        async for event in super().handler(**kwargs):
+            yield event
 
 
 def _build_agent():
@@ -431,7 +456,7 @@ def _build_agent():
         _Ledger.calls["ask"] += 1
         return str(suspend({"question": "Ship it?"}))
 
-    return Agent(
+    return _ModelsAgent(
         name="agent",
         model=TestModel(handler=model),
         tools=[
@@ -461,6 +486,8 @@ def make_agent(provider, calls):
     global _AGENT
     if _AGENT is None:
         _AGENT = _build_agent()
+    if _Ledger.calls is not calls:  # a new run of the sweep (its restores keep the same ledger)
+        _Ledger.runs, _Ledger.chosen = {}, {}
     _Ledger.calls = calls
     _AGENT.tracing_provider = provider
     for tool in _AGENT.tools:
@@ -499,12 +526,13 @@ class Client:
     def _alive(self) -> bool:
         return not self.fault.gone.is_set() and not self.session.closed
 
-    async def send(self, text, mode=None) -> bool:
+    async def send(self, text, mode=None, options=None) -> bool:
         """Send a message as the route does. True: it was acknowledged."""
         if not self._alive():
             return False
         with contextlib.suppress(RuntimeError):  # closed under us
-            event = self.session.send(text, mode=mode, defer_cut=True)
+            event = self.session.send(text, mode=mode, defer_cut=True, options=options)
+            _Ledger.chosen[event.id] = options  # (acknowledged or not: a message stored may still be answered)
             mark = self.session.mark()
             if await self.stored() or (self._alive() and self.session.stored_since(mark)):
                 self.acked[event.id] = text
@@ -869,6 +897,16 @@ async def from_the_inbox(c):
     await c.settle()
 
 
+async def chosen_models(c):
+    """Messages that choose their turn's model (``options``): one that parks on a question (its resume runs on
+    the same model), one queued behind it, and one that chooses nothing (the agent's own)."""
+    await c.send("pay", options={"model": "test/payer"})
+    if await c.until(lambda: c.session.parked or c.at_rest()):
+        await c.send("later", mode="followup", options={"model": "test/later"})
+        await c.send("then", mode="followup")
+    await c.settle()
+
+
 # Scenarios whose snapshots load as ones written before ``root_run_id`` existed.
 LEGACY_SNAPSHOTS = {"rooted_legacy"}
 # Scenarios whose store acks inbox items after the save that stored them, with a call of its own.
@@ -908,6 +946,7 @@ SCENARIOS = {
     "from_an_agent_urgently": from_an_agent_urgently,
     "from_the_inbox": from_the_inbox,
     "from_the_inbox_acked_apart": from_the_inbox,
+    "chosen_models": chosen_models,
 }
 
 
@@ -1144,6 +1183,24 @@ async def _check(result, label):
     twice = [event_id for event_id, count in taken.items() if count > 1]
     assert not twice, f"{label}: answered twice: {[client.acked.get(e, e) for e in twice]}"
     await notices_speak_of_their_own_turn(session, label)
+    # (No scenario steers a message with options into a running turn: that one chooses nothing, which the expected
+    # model below does not model.)
+    for run_id, (ran_on, trigger, parent_id) in _Ledger.runs.items():
+        kind = trigger.get("kind")
+        if kind == "user_message":
+            picks = [_Ledger.chosen[e]["model"] for e in trigger.get("event_ids") or () if _Ledger.chosen.get(e)]
+            expected = picks[-1] if picks else None
+        elif kind == "resume":
+            if parent_id not in _Ledger.runs:
+                continue
+            expected = _Ledger.runs[parent_id][0]  # the turn it resumes
+        elif kind == "recovery":
+            if trigger.get("dead_run_id") not in _Ledger.runs:
+                continue  # (cut before it ran anything of its own)
+            expected = _Ledger.runs[trigger["dead_run_id"]][0]  # the turn it continues
+        else:
+            expected = None
+        assert ran_on == expected, f"{label}: the {kind} turn {run_id} ran on {ran_on!r}, not {expected!r}"
     if len(result["writes"]) == 1:
         # One process, start to end: what it told the user it answered is what the next turn will read.
         said = [texts(m) for m in memory if m.get("role") == "assistant"]

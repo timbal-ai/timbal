@@ -25,8 +25,11 @@ from ..state.background import (
     forget_idle_background_store,
     format_session_notice,
     format_user_message,
+    latest_message_options,
+    message_options_kwargs,
 )
 from ..state.context import _own_copy
+from .fallback_model import FallbackModel
 
 if TYPE_CHECKING:
     from ..state.context import RunContext
@@ -57,6 +60,87 @@ class SessionBusyError(RuntimeError):
     """Another turn of the session is in flight and its owner refuses to queue."""
 
 
+def model_provider(model: Any) -> str | None:
+    if isinstance(model, str):
+        return model.partition("/")[0]
+    if getattr(model, "__timbal_fallback_model__", False):
+        return model.entries[0].model.partition("/")[0]
+    return getattr(model, "provider", None)
+
+
+# An agent has two default layers: run arguments, then the internal LLM tool's defaults.
+# This skips an injected run argument while leaving the LLM's own setting in its original layer.
+# A string, not an object: it is in the turn's input as given, which a turn cut before its input is resolved
+# stores and reports as it is (so JSON must carry it, and a replay of that input skips the default again).
+USE_LLM_DEFAULT = "timbal:llm-default"
+PROVIDER_SETTINGS = ("api_key", "base_url", "provider_params")
+MESSAGE_MODEL_ENTRY = "_message_model_entry"
+
+
+def scope_provider_settings(kwargs: dict[str, Any], model: str, agent: Any, *, only_run_defaults: bool = False) -> None:
+    """Keep explicit and inherited provider settings with the model that supplied them."""
+    target = model_provider(model)
+    agent_provider = model_provider(agent.model)
+    fixed, runtime = agent._default_fixed_params, agent._default_runtime_params
+    # An overridden callable model is never evaluated, so its provider is unknown.
+    default_provider = None if "model" in runtime else model_provider(fixed.get("model", agent.model))
+    session_provider = model_provider(kwargs["model"]) if "model" in kwargs else default_provider
+    for key in PROVIDER_SETTINGS:
+        injected = key in fixed or key in runtime
+        if only_run_defaults and not injected:
+            continue
+        if target != session_provider:
+            kwargs.pop(key, None)
+        inherited_provider = default_provider if injected else agent_provider
+        if target != inherited_provider:
+            kwargs.setdefault(key, USE_LLM_DEFAULT if target == agent_provider else None)
+
+
+def apply_message_options(kwargs: dict[str, Any], options: dict[str, Any] | None, agent: Any) -> None:
+    """Apply message overrides to this turn, keeping provider settings with the model they belong to."""
+    overrides = message_options_kwargs(options)
+    if "model" in overrides:
+        model = overrides["model"]
+        scope_provider_settings(kwargs, model, agent)
+        # Keep the entry's connection settings and retries on the chain, out of the stored input.
+        # Configured chains can be looked up again when that input is replayed.
+        session_model = kwargs.get("model")
+        fixed_model = agent._default_fixed_params.get("model")
+        for chain in (session_model, fixed_model, agent.model):
+            if isinstance(chain, FallbackModel) and (entry := chain.select(model)) is not None:
+                if chain is fixed_model:
+                    kwargs[MESSAGE_MODEL_ENTRY] = "default_params"
+                elif chain is agent.model:
+                    kwargs[MESSAGE_MODEL_ENTRY] = "agent"
+                else:
+                    kwargs[MESSAGE_MODEL_ENTRY] = entry
+                break
+    kwargs.update(overrides)
+
+
+def resolve_message_model_entry(agent: Any, model: Any, source: Any) -> FallbackModel:
+    """Bind the selected entry for the LLM call without putting its credentials on the agent span."""
+    if source == "agent":
+        chain = agent.model
+    elif source == "default_params":
+        chain = agent._default_fixed_params.get("model")
+    elif isinstance(source, FallbackModel) and str(source) == model:
+        return source
+    else:
+        raise ValueError(f"Replay of {model!r} requires the session's original FallbackModel as model=.")
+    if isinstance(chain, FallbackModel) and (selected := chain.select(model)) is not None:
+        return selected
+    raise ValueError(f"Replaying the selected model {model!r} requires its configured FallbackModel.")
+
+
+def record_message_options(root: Any, options: dict[str, Any] | None) -> None:
+    """Note on the run's root span the message options it runs with: a session opened on the run later (parked on
+    a question) resumes it with them (``ChatSession._park_on``). Stamped with the root's call id, so a
+    ``message_options`` key the agent's own metadata brought is never read as this record."""
+    if options:
+        root.metadata["message_options"] = {"call_id": root.call_id, "options": dict(options)}
+
+
 @dataclass(eq=False)
 class Followup:
     """A turn the session starts on its own: its prompt, and what it took from the store.
@@ -77,8 +161,19 @@ class Followup:
         return [note["task_id"] for note in self.completions]
 
     @property
+    def options(self) -> dict[str, Any] | None:
+        """The options the receiving run takes from its messages (``SessionEvent.options``): those of the latest
+        user message that has any, or None."""
+        return latest_message_options(self.events)[0]
+
+    def run_kwargs(self) -> dict[str, Any]:
+        """The agent run arguments :attr:`options` set (``model=``, ...), for the channel to pass to the run."""
+        return message_options_kwargs(self.options)
+
+    @property
     def trigger(self) -> dict[str, Any]:
-        """Root-span ``metadata.trigger`` for the receiving run."""
+        """Root-span ``metadata.trigger`` for the receiving run. With ``options`` (and ``options_from``, the
+        message they came from) when its messages set any: the trace says what the turn ran with, and why."""
         if any(event.source == "user" for event in self.events):
             kind = "user_message"
         else:
@@ -88,6 +183,9 @@ class Followup:
             trigger["event_ids"] = [event.id for event in self.events]
         if self.urgent:
             trigger["announce"] = "interrupt"
+        options, source = latest_message_options(self.events)
+        if options:
+            trigger["options"], trigger["options_from"] = options, source
         return trigger
 
     def started(self, run_context: "RunContext") -> None:
@@ -103,6 +201,7 @@ class Followup:
         root = run_context.root_span()
         if root is not None:
             root.metadata["trigger"] = trigger
+            record_message_options(root, trigger.get("options"))
         record_delivery(run_context, root, self.events)
 
     def release(self) -> None:
@@ -161,7 +260,7 @@ def user_batch(events: list[SessionEvent]) -> list[SessionEvent]:
     users = [event for event in events if event.source == "user"]
     urgent = [event for event in users if event.announce == "interrupt"]
     if urgent:
-        return _one_sender(urgent)
+        return _same_batch(urgent)
     if not users or users[0].mode == "followup":
         return users[:1]
     batch: list[SessionEvent] = []
@@ -169,7 +268,7 @@ def user_batch(events: list[SessionEvent]) -> list[SessionEvent]:
         if event.mode == "followup":
             break
         batch.append(event)
-    return _one_sender(batch)
+    return _same_batch(batch)
 
 
 def pending_user_batch(store: BackgroundTaskStore) -> list[SessionEvent]:
@@ -184,11 +283,13 @@ def pending_user_batch(store: BackgroundTaskStore) -> list[SessionEvent]:
     return user_batch([event for event in store.pending_events() if event.kept_for is None])
 
 
-def _one_sender(batch: list[SessionEvent]) -> list[SessionEvent]:
-    """The leading messages of ``batch`` posted the same way as its first: by a person, or by a call's code."""
+def _same_batch(batch: list[SessionEvent]) -> list[SessionEvent]:
+    """A batch shares a sender. A later arrival with options must start separately from a replay."""
     by_code = batch[0].sent_by is not None
+    replay = batch[0]._replay_batch
+    separate_replay = replay is not None and any(e.options for e in batch if e._replay_batch != replay)
     for index, event in enumerate(batch):
-        if (event.sent_by is not None) != by_code:
+        if (event.sent_by is not None) != by_code or (separate_replay and event._replay_batch != replay):
             return batch[:index]
     return batch
 

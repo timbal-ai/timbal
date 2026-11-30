@@ -53,7 +53,7 @@ from ..core.llm.prompt_cache import (
     reset_prompt_cache_key,
     system_prompt_text,
 )
-from ..core.session_scheduler import Followup, OnBusy, SessionScheduler, is_parked
+from ..core.session_scheduler import Followup, OnBusy, SessionScheduler, apply_message_options, is_parked
 from ..core.voice_context import CURRENT_VOICE_SESSION
 from ..guardrails.types import GuardrailContext, GuardrailStage
 from ..state import get_run_context, set_run_context
@@ -4778,6 +4778,8 @@ class VoiceSession:
             agent_kwargs: dict[str, Any] = {"prompt": msg}
             if self.model:
                 agent_kwargs["model"] = self.model
+            if followup is not None:
+                apply_message_options(agent_kwargs, followup.options, self.agent)
             if getattr(self.agent, "delivery", "text") != "text":
                 # A call reads the reply aloud as it streams. With delivery="tool" that text is a
                 # private draft and the reply is a tool call's argument, so here the agent answers

@@ -375,6 +375,7 @@ class RunContext(BaseModel):
     #   _trace_unsaved: bool — the latest write-through save of the trace failed (cleared by the
     #       next one that lands): what the provider holds is behind the run. A chat session does
     #       not go on to the next turn while it is (the next turn reads this one from the provider)
+    #   _before_steering: durable chat hook that commits a batch containing message options before delivery.
     #   _before_tool_dispatch: async (agent_path, [(tool_use_id, name, input)], *, command=False) | None — awaited
     #       by every agent of the run right before it runs tool calls (a model's, a slash
     #       command's, those a resume left pending): a durable chat session records them
@@ -522,6 +523,7 @@ class RunContext(BaseModel):
             _silence_token=None,
             _cut=None,
             _before_tool_dispatch=None,
+            _before_steering=None,
             _trace_unsaved=False,
         )
         # Inherit the parent session's background-task bag (usually None) so a

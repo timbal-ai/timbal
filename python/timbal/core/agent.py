@@ -89,13 +89,23 @@ from ..types.message import Message
 from ..types.run_status import RunStatus
 from ..utils import coerce_to_dict, dump, invalidate_message_dump_caches
 from .attachment_limit import AttachmentSpills, apply_attachment_limit
+from .fallback_model import FallbackModel
 from .llm import _llm_router
 from .llm.prompt_cache import SystemPrompt
 from .memory_compaction import MemoryCompactor
 from .models import Model, base_usage_metric, get_context_window
 from .peers import _SEND_TO_AGENT_FALLBACKS, SEND_TO_AGENT_NAME, carry_sent_ids, start_batch
 from .runnable import Runnable, RunnableLike
-from .session_scheduler import note_peer_hops, record_delivery
+from .session_scheduler import (
+    MESSAGE_MODEL_ENTRY,
+    PROVIDER_SETTINGS,
+    USE_LLM_DEFAULT,
+    model_provider,
+    note_peer_hops,
+    record_delivery,
+    resolve_message_model_entry,
+    scope_provider_settings,
+)
 from .skill import ReadSkill, Skill
 from .tool import Tool
 from .tool_policy import READ_ONLY_POLICY, ReadOnlyWithin, describe_tool_policy
@@ -1788,13 +1798,37 @@ If the file is relevant for the user query, USE the `read_skill` tool to get its
         return AgentContinuation(self, max_idle_secs=max_idle_secs, max_continuations=max_continuations, **kwargs)
 
     async def _resolve_input_params(self, input: dict[str, Any] | None = None) -> dict[str, Any]:
-        """Resolve a callable ``system_prompt`` inside the run, before the trace dump.
+        """Resolve run defaults and a callable ``system_prompt`` before the trace dump.
 
         Voice turns pass a callable so it sees the forked ``RunContext`` (session
         data, ``parent_id``). A string is left as-is. The resolved text is what
         lands on ``span.input``.
         """
+        if input and MESSAGE_MODEL_ENTRY in input and isinstance(chain := input.get("model"), FallbackModel):
+            # A raw replay can resupply a session-owned chain. Its stored reference is the selected name.
+            name = input[MESSAGE_MODEL_ENTRY]
+            selected = chain.select(name)
+            if selected is None:
+                raise ValueError(f"The supplied FallbackModel has no entry for {name!r}.")
+            input = {**input, "model": name, MESSAGE_MODEL_ENTRY: selected}
+        if (
+            input
+            and isinstance(model := input.get("model"), str)
+            and (self._default_fixed_params or self._default_runtime_params)
+        ):
+            # A completed input names its model but omits settings taken from the inner LLM tool.
+            # Scope the defaults again before Runnable can inject or evaluate them on replay.
+            input = dict(input)
+            scope_provider_settings(input, model, self, only_run_defaults=True)
         resolved = await super()._resolve_input_params(input)
+        if input and "model" in input:
+            for key in PROVIDER_SETTINGS:
+                if resolved.get(key) == USE_LLM_DEFAULT:
+                    if model_provider(resolved["model"]) == model_provider(self.model):
+                        del resolved[key]
+                    else:
+                        # The agent's declared provider may have changed since this input was stored.
+                        resolved[key] = None
         prompt = resolved.get("system_prompt")
         if callable(prompt):
             value = prompt()
@@ -2379,7 +2413,7 @@ If the file is relevant for the user query, USE the `read_skill` tool to get its
             return None
         return record
 
-    def _take_steering(self, run_context: Any, current_span: Any) -> list[Any]:
+    async def _take_steering(self, run_context: Any, current_span: Any) -> list[Any]:
         """The messages posted for the running turn (``lane="next"``), settled as delivered to it.
 
         A runtime notice for events, then one user message per message the user
@@ -2420,6 +2454,12 @@ If the file is relevant for the user query, USE the `read_skill` tool to get its
             )
         if not events:
             return []
+        if run_context._before_steering is not None and any(event.options for event in events):
+            try:
+                await run_context._before_steering(events)
+            except BaseException:
+                store.requeue([], events)
+                raise
         current_span.metadata.setdefault("steered_events", []).extend(event.id for event in events)
         record_delivery(run_context, current_span, events)
         messages = []
@@ -4857,6 +4897,10 @@ If the file is relevant for the user query, USE the `read_skill` tool to get its
                 self._hold_background_compaction(run_context, predecessor.record)
 
         model = kwargs.pop("model", self.model)
+        llm_model = model
+        if MESSAGE_MODEL_ENTRY in kwargs:
+            llm_model = resolve_message_model_entry(self, model, kwargs.pop(MESSAGE_MODEL_ENTRY))
+            model = str(llm_model)  # Tool and context-window selection use the concrete name.
 
         # ? Do we want to allow the user to pass parameterized system prompts
         system_prompt = kwargs.pop("system_prompt", None)
@@ -5244,7 +5288,7 @@ If the file is relevant for the user query, USE the `read_skill` tool to get its
                 with the answer just given, with the budget and the tools of a new request.
                 """
                 nonlocal steered, steered_user
-                messages = self._take_steering(run_context, current_span)
+                messages = await self._take_steering(run_context, current_span)
                 steered = steered_user = False
                 runner = self._guardrail_runner
                 screen = runner is not None and runner.has_stage(GuardrailStage.INPUT)
@@ -5789,7 +5833,7 @@ If the file is relevant for the user query, USE the `read_skill` tool to get its
                         spills=self._attachment_spills,
                     )
                 active_events = self._llm._stream(
-                    model=model,
+                    model=llm_model,
                     messages=llm_messages,
                     system_prompt=system_prompt,
                     tools=llm_tools,
