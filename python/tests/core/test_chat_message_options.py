@@ -10,7 +10,7 @@ from contextlib import aclosing
 
 import pytest
 from timbal import Agent, Tool
-from timbal.core import chat_session
+from timbal.core import chat_session, session_scheduler
 from timbal.core.chat_session import ChatSession
 from timbal.core.session_scheduler import take_followup
 from timbal.core.test_model import TestModel
@@ -207,10 +207,6 @@ class TestCheckMessageOptions:
         assert check_message_options(options) == options
         assert set(options) == set(MESSAGE_OPTIONS)
 
-    def test_a_huge_integer_is_a_number_like_any_other(self):
-        # (math.isfinite would overflow on it: a caller mapping ValueError/TypeError to a 400 would answer 500.)
-        assert check_message_options({"temperature": 10**400}) == {"temperature": 10**400}
-
     @pytest.mark.parametrize(
         "options",
         [
@@ -226,6 +222,7 @@ class TestCheckMessageOptions:
             {"max_tokens": 1.5},
             {"max_tokens": "100"},
             {"temperature": -0.1},
+            {"temperature": 10**400},
             {"temperature": math.nan},
             {"temperature": math.inf},
             {"temperature": True},
@@ -285,6 +282,8 @@ class TestPostedWithTheMessage:
         assert "options" not in plain.to_dict()  # stored as before
         restored = BackgroundTaskStore().restore_event(data)
         assert restored.id == event.id and restored.options == {"model": "test/fast", "max_tokens": 9}
+        data["options"]["model"] = "test/edited"
+        assert restored.options == event.options == {"model": "test/fast", "max_tokens": 9}
         receipt = event.receipt()
         assert receipt["options"] == {"model": "test/fast", "max_tokens": 9}
         receipt["options"]["model"] = "test/other"  # the caller's copy
@@ -408,11 +407,39 @@ class TestTurnsRunWithTheirMessagesOptions:
             assert llm.input["max_tokens"] == 77 and llm.input["temperature"] == 0.3
             assert llm.input["provider_params"] == {"thinking": "on"}  # the agent's own, whatever the model
 
+    async def test_provider_settings_only_reach_their_own_provider(self):
+        agent = SwitchingAgent(
+            name="agent",
+            model="openai/primary",
+            api_key="example",
+            base_url="https://example.invalid",
+            model_params={"service_tier": "priority"},
+            tracing_provider=InMemoryTracingProvider,
+        )
+        async with ChatSession(agent) as session:
+            session.send("hi", options=FAST)
+            await records(session, "turn_finished", 1)
+            assert answers(session) == ["fast: hi"]
+            llm = next(e for e in session.log.peek()[0] if isinstance(e, OutputEvent) and e.path == "agent.llm")
+            assert all(llm.input.get(key) is None for key in ("api_key", "base_url", "provider_params"))
+
+    async def test_session_provider_settings_do_not_override_the_chosen_providers_defaults(self):
+        agent = make_agent(model_params={"service_tier": "default"}, base_url="https://agent.invalid")
+        async with ChatSession(
+            agent, model="other/session", base_url="https://session.invalid", provider_params={"session_only": True}
+        ) as session:
+            session.send("hi", options=FAST)
+            await records(session, "turn_finished", 1)
+            llm = next(e for e in session.log.peek()[0] if isinstance(e, OutputEvent) and e.path == "agent.llm")
+            assert llm.input["base_url"] == "https://agent.invalid"
+            assert llm.input["provider_params"] == {"service_tier": "default"}
+
     async def test_a_resumed_turn_runs_with_the_options_it_started_with(self):
         async with ChatSession(make_agent()) as session:
-            session.send("pay", options=FAST)
+            event = session.send("pay", options=FAST)
             await records(session, "turn_finished", 1)
             assert session.parked
+            event.options["model"] = "test/edited"
             session.resume({approval(session).approval_id: True})
             started = await records(session, "turn_started", 2)
             await records(session, "turn_finished", 2)
@@ -450,7 +477,11 @@ class TestTurnsRunWithTheirMessagesOptions:
             model=answering("default"),
             tools=[Tool(name="work", handler=work, background_mode="always")],
         )
-        stream = agent.stream_until_idle(prompt="start", max_continuations=1)
+        primary = answering("default")
+        primary.provider = "primary"
+        stream = agent.stream_until_idle(
+            prompt="start", model=primary, base_url="https://primary.invalid", max_continuations=1
+        )
         outputs = []
 
         async def consume():
@@ -471,6 +502,8 @@ class TestTurnsRunWithTheirMessagesOptions:
         followup = outputs[1]
         assert followup.output.collect_text() == "fast: next" and followup.input["model"] == "test/fast"
         assert followup.metadata["trigger"]["options_from"] == event.id
+        assert outputs[0].input["base_url"] == "https://primary.invalid"
+        assert followup.input.get("base_url") is None
         release.set()
         store = store_for_run(followup.run_id)
         await asyncio.wait_for(asyncio.gather(*(r.task for r in store._tasks.values())), 30)
@@ -624,9 +657,12 @@ class TestRestored:
         assert started["trigger"]["options"] == {"model": "test/held"}
         await restored.close()
 
-    async def test_a_session_opened_on_a_parked_run_resumes_it_on_its_model(self, db):
+    @pytest.mark.parametrize("legacy_trace", [False, True])
+    async def test_a_session_opened_on_a_parked_run_resumes_it_on_its_model(self, db, monkeypatch, legacy_trace):
         """No snapshot: a session continuing a run (``parent_id=``) reads what it ran with from its trace."""
         provider, _ = db
+        if legacy_trace:
+            monkeypatch.setattr(session_scheduler, "record_message_options", lambda _root, _options: None)
         async with ChatSession(make_agent(provider)) as first:
             first.send("pay", options=FAST)
             await records(first, "turn_finished", 1)
@@ -637,6 +673,70 @@ class TestRestored:
             await records(second, "turn_finished", 1)
             assert answers(second) == ["fast: done"]
             assert root_outputs(second)[0].input["model"] == "test/fast"
+
+    async def test_opening_a_parked_job_ignores_application_metadata(self, db):
+        provider, _ = db
+        metadata = {
+            "trigger": {"kind": "routine", "options": FAST},
+            "message_options": {"call_id": "other", "options": FAST},
+        }
+        agent = make_agent(provider, metadata=metadata)
+        initial = await agent(prompt="pay").collect()
+        async with ChatSession(agent, parent_id=initial.run_id) as chat:
+            (decision,) = chat.state()["pending_approvals"]
+            chat.resume({decision["approval_id"]: True})
+            await records(chat, "turn_finished", 1)
+            assert answers(chat) == ["default: done"]
+
+    async def test_a_pending_steer_cannot_choose_the_model_of_a_replayed_turn(self, db):
+        provider, store = db
+        first = asyncio.Event(), asyncio.Event()
+        HELD["held"] = HeldModel("held", {"A": first})
+        chat = ChatSession(make_agent(provider), session_store=store)
+        initial = chat.send("A", options={"model": "test/held"})
+        await asyncio.wait_for(first[0].wait(), 5)
+        chat.send("B", mode="steer", options=FAST)
+        await crash(chat)
+        forget(chat)
+        first[1].set()
+        provider.crashed = False
+
+        restored = await ChatSession.from_store(make_agent(provider), store, chat.id)
+        try:
+            await records(restored, "turn_finished", 1, after=restored.log.forgotten_through)
+            assert answers(restored) == ["held: B"]
+            trigger = root_outputs(restored)[0].metadata["trigger"]
+            assert trigger["options_from"] == initial.id
+        finally:
+            await restored.close()
+
+    async def test_steer_is_stored_before_delivery(self, db, monkeypatch):
+        provider, store = db
+        first = asyncio.Event(), asyncio.Event()
+        HELD["held"] = HeldModel("held", {"A": first})
+        writing, release = asyncio.Event(), asyncio.Event()
+        save = store.save
+
+        async def delayed_save(snapshot, **kwargs):
+            if any(e.get("steered") for e in (snapshot.in_flight or {}).get("events", [])):
+                writing.set()
+                await release.wait()
+            return await save(snapshot, **kwargs)
+
+        monkeypatch.setattr(store, "save", delayed_save)
+        async with ChatSession(make_agent(provider), session_store=store) as chat:
+            chat.send("A", options={"model": "test/held"})
+            await asyncio.wait_for(first[0].wait(), 5)
+            joined = chat.send("B", mode="steer", options=FAST)
+            await chat.flush()
+            first[1].set()
+            try:
+                await asyncio.wait_for(writing.wait(), 5)
+                assert joined.state == "pending"
+            finally:
+                release.set()
+            await records(chat, "turn_finished", 1)
+            assert joined.state == "delivered" and answers(chat) == ["held: B"]
 
     async def test_turns_that_chose_nothing_store_as_before(self, db):
         """A session whose messages choose nothing stores what it stored before options existed."""

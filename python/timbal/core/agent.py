@@ -2379,7 +2379,7 @@ If the file is relevant for the user query, USE the `read_skill` tool to get its
             return None
         return record
 
-    def _take_steering(self, run_context: Any, current_span: Any) -> list[Any]:
+    async def _take_steering(self, run_context: Any, current_span: Any) -> list[Any]:
         """The messages posted for the running turn (``lane="next"``), settled as delivered to it.
 
         A runtime notice for events, then one user message per message the user
@@ -2420,6 +2420,12 @@ If the file is relevant for the user query, USE the `read_skill` tool to get its
             )
         if not events:
             return []
+        if run_context._before_steering is not None and any(event.options for event in events):
+            try:
+                await run_context._before_steering(events)
+            except BaseException:
+                store.requeue([], events)
+                raise
         current_span.metadata.setdefault("steered_events", []).extend(event.id for event in events)
         record_delivery(run_context, current_span, events)
         messages = []
@@ -5244,7 +5250,7 @@ If the file is relevant for the user query, USE the `read_skill` tool to get its
                 with the answer just given, with the budget and the tools of a new request.
                 """
                 nonlocal steered, steered_user
-                messages = self._take_steering(run_context, current_span)
+                messages = await self._take_steering(run_context, current_span)
                 steered = steered_user = False
                 runner = self._guardrail_runner
                 screen = runner is not None and runner.has_stage(GuardrailStage.INPUT)

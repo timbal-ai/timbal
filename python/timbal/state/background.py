@@ -42,9 +42,9 @@ import asyncio
 import contextvars
 import html
 import json
-import math
 import os
 import re
+import sys
 import threading
 import time
 import weakref
@@ -719,7 +719,7 @@ MESSAGE_OPTIONS: tuple[str, ...] = ("model", "max_tokens", "temperature")
 agent run's ``model=`` (a ``"provider/model"`` string), ``max_tokens=`` and ``temperature=``. Nothing else: a
 message must not reach the rest of a turn's arguments (its system prompt, a credential), nor the provider request
 itself (``model_params`` is merged into it as it is, ``system`` and ``model`` included). The agent's own
-``model_params`` go with every turn, whatever model a message chooses."""
+``model_params`` are scoped to that model's provider."""
 
 
 def check_message_options(options: Any) -> dict[str, Any] | None:
@@ -751,8 +751,7 @@ def check_message_options(options: Any) -> dict[str, Any] | None:
     if temperature is not None and (
         isinstance(temperature, bool)
         or not isinstance(temperature, int | float)
-        or (isinstance(temperature, float) and not math.isfinite(temperature))  # (an int is: isfinite may overflow)
-        or temperature < 0
+        or not 0 <= temperature <= sys.float_info.max
     ):
         raise ValueError(f"options['temperature'] must be a finite number, 0 or more, got {temperature!r:.80}")
     try:
@@ -778,7 +777,7 @@ def latest_message_options(events: Sequence[SessionEvent]) -> tuple[dict[str, An
     """The options a turn that takes ``events`` runs with, and the id of the message they came from: those of the
     latest user message that has any (not merged with earlier ones). ``(None, None)`` when none has."""
     for event in reversed(events):
-        if event.source == "user" and event.options:
+        if event.source == "user" and event._options:
             return event.options, event.id
     return None, None
 
@@ -880,7 +879,8 @@ class SessionEvent:
         "sent_by",
         "kept_for",
         "peer",
-        "options",
+        "_options",
+        "_replay_batch",
         "guardrails",
         "posted_at",
         "state",
@@ -916,7 +916,8 @@ class SessionEvent:
         # twice). Process-local, cleared when the session takes it back (restore_event).
         self.kept_for: str | None = None
         self.peer: dict[str, Any] | None = peer
-        self.options: dict[str, Any] | None = options
+        self._options: dict[str, Any] | None = dict(options) if options else None
+        self._replay_batch: str | None = None
         self.guardrails: list[Any] = []
         self.posted_at = time.time()
         self.state: SessionEventState = "pending"
@@ -924,6 +925,11 @@ class SessionEvent:
         # Whoever awaits settled(), each with the loop it waits on: a future is woken on its own loop.
         self._waiters: list[tuple[asyncio.AbstractEventLoop, asyncio.Future[None]]] | None = None
         self._on_settle: list[Callable[[SessionEvent], None]] | None = None
+
+    @property
+    def options(self) -> dict[str, Any] | None:
+        """A copy of the options accepted with this message."""
+        return dict(self._options) if self._options else None
 
     def on_settle(self, callback: Callable[[SessionEvent], None]) -> None:
         """Call ``callback(event)`` the moment it leaves ``pending`` (at once if it already has).
@@ -986,8 +992,10 @@ class SessionEvent:
             data["sent_by"] = self.sent_by  # kept across a restart: it must not come back as a person's
         if self.peer is not None:
             data["peer"] = self.peer  # a message from another agent: its envelope (only those have one)
-        if self.options is not None:
-            data["options"] = self.options  # what the turn that takes it runs with (only user messages have them)
+        if self._options is not None:
+            data["options"] = self.options
+        if self._replay_batch is not None:
+            data["replay_batch"] = self._replay_batch
         if self.guardrails and self.peer is not None:
             # What screened a message from another agent (a redaction): the run that takes it after a restore
             # reports them too. (Other events are stored as they always were.)
@@ -998,8 +1006,8 @@ class SessionEvent:
         receipt = {"event_id": self.id, "key": self.key, "state": self.state, "run_id": self.run_id}
         if self.mode is not None:
             receipt["mode"] = self.mode
-        if self.options is not None:
-            receipt["options"] = dict(self.options)  # (the caller's to change: not the message's)
+        if self._options is not None:
+            receipt["options"] = self.options
         if self.peer is not None:
             receipt["message_id"] = self.peer.get("message_id")
         return receipt
@@ -2012,6 +2020,7 @@ class BackgroundTaskStore:
         so the receipt its sender holds is the one that settles."""
         if held is not None and held.state == "pending":
             held.kept_for = None  # back with the session it was kept for
+            held._replay_batch = data.get("replay_batch")
             self._queue_event(held)
             return held
         event = SessionEvent(
@@ -2026,6 +2035,7 @@ class BackgroundTaskStore:
             options=data.get("options") or None,
         )
         event.id = data["id"]
+        event._replay_batch = data.get("replay_batch")
         event.posted_at = data.get("posted_at", event.posted_at)
         event.sent_by = data.get("sent_by")
         event.guardrails = _restored_records(data.get("guardrails"))

@@ -181,6 +181,33 @@ class TestEventTurn:
         trigger = session._last_run_context.root_span().metadata["trigger"]
         assert trigger == {"kind": "session_event", "task_ids": [], "event_ids": [event.id]}
 
+    async def test_standalone_call_applies_posted_user_options(self, monkeypatch) -> None:
+        default, selected = _Model("Ready."), _Model(REPLY)
+        session, stt, _ = _session(default)
+        calls = []
+        options = {"model": "test/selected", "max_tokens": 41, "temperature": 0.2}
+
+        async def route(model, messages, **kwargs):
+            calls.append((model, kwargs))
+            responder = selected.model if model == "test/selected" else default.model
+            async for chunk in responder.stream(messages):
+                yield chunk
+
+        monkeypatch.setattr(session.agent._llm, "handler", route)
+
+        async def drive(events: list[VoiceSessionEvent]) -> None:
+            await session.notify(NOTE)
+            await _until(lambda: "Ready." in _texts(events) and session._current_turn_task.done())
+            first_run = session._last_run_context.id
+            post_session_event(first_run, "Follow up", source="user", options=options)
+            await _until(lambda: session._current_turn_task.done() and len(calls) == 2)
+
+        events = await _run(session, stt, drive)
+        model, kwargs = calls[-1]
+        assert model == "test/selected" and kwargs["max_tokens"] == 41 and kwargs["temperature"] == 0.2
+        assert REPLY in _texts(events)
+        assert session._last_run_context.root_span().metadata["trigger"]["options"] == options
+
     async def test_a_tool_in_the_event_turn_reads_what_started_it(self) -> None:
         """The event turn's trigger is its run context's (``ctx.trigger``) before any tool runs, as on its root."""
         from timbal import Tool

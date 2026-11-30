@@ -59,6 +59,35 @@ class SessionBusyError(RuntimeError):
     """Another turn of the session is in flight and its owner refuses to queue."""
 
 
+def _model_provider(model: Any) -> str | None:
+    if isinstance(model, str):
+        return model.partition("/")[0]
+    if getattr(model, "__timbal_fallback_model__", False):
+        return model.entries[0].model.partition("/")[0]
+    return getattr(model, "provider", None)
+
+
+def apply_message_options(kwargs: dict[str, Any], options: dict[str, Any] | None, agent: Any) -> None:
+    """Apply message overrides to this turn, keeping provider settings with the model they belong to."""
+    overrides = message_options_kwargs(options)
+    if "model" in overrides:
+        target = _model_provider(overrides["model"])
+        agent_provider = _model_provider(agent.model)
+        session_provider = _model_provider(kwargs["model"]) if "model" in kwargs else agent_provider
+        for key in ("api_key", "base_url", "provider_params"):
+            if target != session_provider:
+                kwargs.pop(key, None)
+            if target != agent_provider:
+                # An explicit None masks the internal LLM tool's default so the router resolves the target.
+                kwargs.setdefault(key, None)
+    kwargs.update(overrides)
+
+
+def record_message_options(root: Any, options: dict[str, Any] | None) -> None:
+    if options:
+        root.metadata["message_options"] = {"call_id": root.call_id, "options": dict(options)}
+
+
 @dataclass(eq=False)
 class Followup:
     """A turn the session starts on its own: its prompt, and what it took from the store.
@@ -102,8 +131,8 @@ class Followup:
         if self.urgent:
             trigger["announce"] = "interrupt"
         options, source = latest_message_options(self.events)
-        if options is not None:
-            trigger["options"], trigger["options_from"] = _own_copy(options), source
+        if options:
+            trigger["options"], trigger["options_from"] = options, source
         return trigger
 
     def started(self, run_context: "RunContext") -> None:
@@ -119,6 +148,7 @@ class Followup:
         root = run_context.root_span()
         if root is not None:
             root.metadata["trigger"] = trigger
+            record_message_options(root, trigger.get("options"))
         record_delivery(run_context, root, self.events)
 
     def release(self) -> None:
@@ -177,7 +207,7 @@ def user_batch(events: list[SessionEvent]) -> list[SessionEvent]:
     users = [event for event in events if event.source == "user"]
     urgent = [event for event in users if event.announce == "interrupt"]
     if urgent:
-        return _one_sender(urgent)
+        return _same_batch(urgent)
     if not users or users[0].mode == "followup":
         return users[:1]
     batch: list[SessionEvent] = []
@@ -185,7 +215,7 @@ def user_batch(events: list[SessionEvent]) -> list[SessionEvent]:
         if event.mode == "followup":
             break
         batch.append(event)
-    return _one_sender(batch)
+    return _same_batch(batch)
 
 
 def pending_user_batch(store: BackgroundTaskStore) -> list[SessionEvent]:
@@ -200,11 +230,13 @@ def pending_user_batch(store: BackgroundTaskStore) -> list[SessionEvent]:
     return user_batch([event for event in store.pending_events() if event.kept_for is None])
 
 
-def _one_sender(batch: list[SessionEvent]) -> list[SessionEvent]:
-    """The leading messages of ``batch`` posted the same way as its first: by a person, or by a call's code."""
+def _same_batch(batch: list[SessionEvent]) -> list[SessionEvent]:
+    """A batch shares a sender. A later arrival with options must start separately from a replay."""
     by_code = batch[0].sent_by is not None
+    replay = batch[0]._replay_batch
+    separate_replay = replay is not None and any(e.options for e in batch if e._replay_batch != replay)
     for index, event in enumerate(batch):
-        if (event.sent_by is not None) != by_code:
+        if (event.sent_by is not None) != by_code or (separate_replay and event._replay_batch != replay):
             return batch[:index]
     return batch
 

@@ -34,7 +34,6 @@ from ..state.background import (
     adopt_background_store,
     check_message_options,
     forget_idle_background_store,
-    message_options_kwargs,
     session_continues_from,
     store_for_run,
 )
@@ -51,10 +50,17 @@ from ..state.chat_store import (
 from ..types.approval import ApprovalResolution, Cancel
 from ..types.content import TextContent
 from ..types.events import OutputEvent
-from ..types.message import RUNTIME_SOURCE, Message
+from ..types.message import RUNTIME_SOURCE, USER_MESSAGE_KIND, Message
 from .peers import _leave_on_close
 from .runnable import ATTENDED_TRIGGER_KINDS, _own_copy
-from .session_scheduler import Followup, SessionScheduler, is_parked, pending_user_batch
+from .session_scheduler import (
+    Followup,
+    SessionScheduler,
+    apply_message_options,
+    is_parked,
+    pending_user_batch,
+    record_message_options,
+)
 from .tool_policy import ReadOnlyWithin, read_only_within, restore_tool_policy
 from .tool_policy import ToolPaths as _ToolPaths  # noqa: F401 — re-exported for callers and tests
 from .tool_policy import allowed_tool_paths as _allowed_tool_paths  # noqa: F401
@@ -382,10 +388,24 @@ def _load_run_options(stored: Any) -> dict[str, Any] | None:
         return None
 
 
-def _trigger_options(root: Any) -> dict[str, Any] | None:
-    """The message options the run ``root`` ran with: its trigger records them (``ChatSession._turn_inputs``)."""
-    trigger = (getattr(root, "metadata", None) or {}).get("trigger")
-    return _load_run_options(trigger.get("options")) if isinstance(trigger, dict) else None
+def _parked_message_options(root: Any, prompt_metadata: dict[str, Any] | None) -> dict[str, Any] | None:
+    metadata = root.metadata or {}
+    record = metadata.get("message_options")
+    if isinstance(record, dict) and record.get("call_id") == root.call_id:
+        return _load_run_options(record.get("options"))
+
+    # Early traces only recorded the choice on the trigger. Require a session-generated prompt and
+    # corroborate the fields against the actual run input before using them on a resume.
+    kind = (prompt_metadata or {}).get("kind")
+    trigger = metadata.get("trigger")
+    if kind not in (USER_MESSAGE_KIND, RECOVERY_KIND) or not isinstance(trigger, dict):
+        return None
+    if trigger.get("kind") not in (kind, "resume"):
+        return None
+    options = _load_run_options(trigger.get("options"))
+    if options and all((root.input or {}).get(key) == value for key, value in options.items()):
+        return options
+    return None
 
 
 def _check_tool_policy(policy: Any) -> Any:
@@ -2842,9 +2862,7 @@ class ChatSession:
         # Its question is this session's to answer: not lent to a call while it waits (see SessionScheduler).
         self._scheduler.note_parked(context.id)
         meta = prompt.get("metadata") if isinstance(prompt, dict) else getattr(prompt, "metadata", None)
-        # The message options it ran with (model=, ...): its resume runs with them too. Not an application's wake:
-        # it runs with none, and its trigger is the application's own (an "options" key there is not these).
-        run_options = None if meta and meta.get("kind") == WAKE_KIND else _trigger_options(root)
+        run_options = _parked_message_options(root, meta)
         if meta and meta.get("kind") in (WAKE_KIND, RECOVERY_KIND):
             self._last_options = replace(self._wake_options(meta, context._trace), run_options=run_options)
         elif handed_over:
@@ -3227,15 +3245,14 @@ class ChatSession:
         kwargs["prompt"] = prompt
         return self._with_run_options(kwargs, trigger, options)
 
-    @staticmethod
     def _with_run_options(
-        kwargs: dict[str, Any], trigger: dict[str, Any], options: _TurnOptions
+        self, kwargs: dict[str, Any], trigger: dict[str, Any], options: _TurnOptions
     ) -> tuple[dict[str, Any], dict[str, Any], _TurnOptions]:
         """The turn's message options as its run arguments (over the session's own), and on its trigger: the trace
         says what the turn ran with, and a session restored on it later (a parked turn) runs its resume the same."""
         if options.run_options is None:
             return kwargs, trigger, options
-        kwargs.update(message_options_kwargs(options.run_options))
+        apply_message_options(kwargs, options.run_options, self._agent)
         if "options" not in trigger:  # (a user turn's says so already, with the message they came from)
             trigger = {**trigger, "options": copy.deepcopy(options.run_options)}
         return kwargs, trigger, options
@@ -3314,6 +3331,7 @@ class ChatSession:
             if self._session_store is not None:
                 # The agent says which tool calls it is about to run, and waits for the store to hold them.
                 context._before_tool_dispatch = functools.partial(self._note_dispatch, in_flight, context)
+                context._before_steering = functools.partial(self._store_steering, in_flight)
             self._in_flight = in_flight
             self._persist()
             turn = asyncio.get_running_loop().create_task(
@@ -3518,6 +3536,8 @@ class ChatSession:
                         )
                         if followup is not None:
                             followup.started(context)  # (the trigger is on the root already: context.trigger)
+                        elif in_flight.get("run_options"):
+                            record_message_options(context.root_span(), in_flight["run_options"])
                     self.log.put_nowait(event)
                     if isinstance(event, OutputEvent) and event.run_id == context.id and event.parent_call_id is None:
                         output = event
@@ -4224,7 +4244,7 @@ class ChatSession:
         if self._last_context is not None:
             self._cancel_pending(self._last_context, reason)
 
-    def _restore_events(self, stored: list[dict[str, Any]]) -> None:
+    def _restore_events(self, stored: list[dict[str, Any]], *, replay_batch: str | None = None) -> None:
         # A snapshot can name an event twice: with the turn that took it and, handed back as that turn was
         # cut before it started, pending again. Queued once, where it comes first.
         queued = {event.id for event in self._store.pending_events()}
@@ -4233,12 +4253,14 @@ class ChatSession:
                 continue
             queued.add(data["id"])
             held = self._kept_events.pop(data["id"], None)
+            if replay_batch is not None and data.get("source") == "user":
+                data = {**data, "replay_batch": replay_batch}
             if data.get("steered") and data.get("options") is not None:
                 # It joined a running turn, whose options it did not change: back in the queue (that turn is run
                 # again, or it was never shown to it), it does not choose what runs it either.
                 data = {key: value for key, value in data.items() if key != "options"}
                 if held is not None:
-                    held.options = None
+                    held._options = None
             # The event itself when this process still has it (from_store() took it out of the task store).
             event = self._store.restore_event(data, held=held)
             if event.source == "user":
@@ -4478,7 +4500,9 @@ class ChatSession:
                 # conversation instead, as something the user stopped.
                 self._drop_stopped(events, wake, run_id)
             else:
-                self._restore_events(events)
+                # Pending messages may have arrived after the turn bound its options. They can still
+                # steer the replay, but cannot be collected into its initial prompt and choose its model.
+                self._restore_events(events, replay_batch=run_id)
                 if wake is not None:
                     self._wakes.insert(0, _Wake.from_dict(wake))
             if resumed:
@@ -4593,6 +4617,21 @@ class ChatSession:
         if self._keep_with_turn(event) and not self.closed:
             self._persist()
 
+    async def _store_steering(self, flight: dict[str, Any], events: list[SessionEvent]) -> None:
+        """Commit the batch before an option-bearing steer is delivered. A restart can then tell it joined."""
+        start = len(flight["events"])
+        for event in events:
+            if event.task_id is None:
+                self._append_steered(flight, event)
+        self._persist()
+        try:
+            await self._write_ahead(self.mark(), wait=True)
+        except BaseException:
+            # The agent puts the undelivered batch back before yielding control.
+            del flight["events"][start:]
+            self._persist()
+            raise
+
     def _keep_with_turn(self, event: SessionEvent) -> bool:
         """An event steered into the running turn is no longer pending, and until that run's trace is stored
         it is nowhere else: kept with the turn (``in_flight.events``), so a restart puts it back or tells the
@@ -4605,8 +4644,12 @@ class ChatSession:
             or any(taken.get("id") == event.id for taken in flight["events"])
         ):
             return False
+        self._append_steered(flight, event)
+        return True
+
+    @staticmethod
+    def _append_steered(flight: dict[str, Any], event: SessionEvent) -> None:
         # With how many times the turn had dispatched tool calls then: calls dispatched after it came from a model
         # call that read it (it is taken at a step boundary, before that step's model call), so a restart that
         # finds no trace of it does not take it for a message nothing acted on (_acted_on).
         flight["events"].append({**event.to_dict(), "steered": True, "dispatched_before": flight.get("dispatches", 0)})
-        return True
