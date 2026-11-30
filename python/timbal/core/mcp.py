@@ -2458,6 +2458,8 @@ class MCPServer(ToolSet):
             except McpError as error:
                 refused = not _try_later(error) and (_http_status(error) is not None or _is_session_terminated(error))
             except Exception as error:
+                # A failed send (e.g. a closed writer) is conclusive even if other tools are still waiting.
+                refused = True
                 logger.debug("MCP ping after an error status failed", server=self.name, error=_describe_error(error))
         if owner.done() or self._session_task is not owner:
             return True

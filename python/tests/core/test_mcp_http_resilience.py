@@ -22,6 +22,7 @@ import weakref
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 
+import anyio
 import httpx
 import pytest
 import structlog
@@ -847,7 +848,6 @@ class TestAnsweredWriter:
         assert answered.answered and len(sent) == 1
 
     async def test_server_request_ids_keep_their_json_types(self):
-        import anyio
         from mcp.shared.message import SessionMessage
         from timbal.core.mcp import _Answered, _Requests
 
@@ -1361,6 +1361,27 @@ class TestStatusErrors:
                 assert await executing == "answered"
                 assert (await _tool(client, "ok")).content[0].text == "answered"
                 assert server.calls.count("ok") == 2 and server.inits == 1
+            finally:
+                server.failed.set()
+                await asyncio.gather(executing, return_exceptions=True)
+                await client.close()
+
+    @pytest.mark.parametrize("error", [anyio.ClosedResourceError, ConnectionError])
+    async def test_failed_probe_reconnects_even_with_a_tool_on_the_old_session(self, monkeypatch, error):
+        with _status_server(failing_lists=1, list_status=502) as (server, url):
+            client = MCPServer(name="st", transport="http", url=url)
+            healthy = client._make_tool(mcp_types.Tool(name="healthy", inputSchema={}))
+            executing = asyncio.create_task(healthy.handler())
+            try:
+                await until(lambda: "healthy" in server.calls, 5)
+                assert (await _tool(client, "ok")).content[0].text == "answered"
+
+                async def failed_ping():
+                    raise error()
+
+                monkeypatch.setattr(client._session, "send_ping", failed_ping)
+                assert (await _tool(client, "ok")).content[0].text == "answered"
+                assert server.inits == 2 and server.calls.count("ok") == 2
             finally:
                 server.failed.set()
                 await asyncio.gather(executing, return_exceptions=True)
