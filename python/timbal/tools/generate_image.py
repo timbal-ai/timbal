@@ -53,12 +53,14 @@ Where a function call goes, first match wins:
 ``via="platform"`` always uses the platform, even when a tool key is set.
 ``via="direct"`` always uses the provider. Either option or an explicit key
 selects function mode so the tool controls the route. The default function model
-is Gemini. A tool key requires an explicit model or model list from one provider.
+is Gemini, including on an OpenAI host when approvals or hooks select the function. Set
+model=NATIVE_OPENAI_MODEL to keep those calls on OpenAI. A tool key requires an explicit model
+or model list from one provider.
 Approvals, guardrails configured on the tool, hooks, and deferred loading also use the function.
 Only confirmed absence of the platform Gemini tool allows automatic routing to a configured
 GEMINI_API_KEY. Once the provider has accepted a call, generating again can incur a second charge.
 
-Agent-wide tool argument guardrails also select the function, so they can gate a billed call.
+Enforcing agent-wide tool argument guardrails also select the function, so they can gate a billed call.
 Hosted generation happens inside the provider's model request and skips function result guardrails.
 Set via="platform" or via="direct" to apply an agent-wide result rail to every generated picture.
 """
@@ -371,6 +373,28 @@ def refusal(status: int, answer: Any) -> str:
     return f"No picture was made: the request was refused ({status}: {message or 'no reason given'})."
 
 
+async def _read_image_response(response: httpx.Response) -> httpx.Response:
+    """Read a bounded image before the pinned connection closes."""
+    if not response.is_success:
+        # Signed CDN URLs may need refreshing after a 403. Keep only the status for errors.
+        return httpx.Response(response.status_code, request=response.request)
+    if response.headers.get("content-encoding", "identity").lower() != "identity":
+        raise ImageRefused("The image server returned an unsupported transfer encoding.")
+    if int(response.headers.get("content-length", 0)) > MAX_IMAGE_BYTES:
+        raise ImageRefused(f"The picture exceeds the {MAX_IMAGE_BYTES}-byte limit.")
+    data = bytearray()
+    async for chunk in response.aiter_raw(chunk_size=64 * 1024):
+        if len(data) + len(chunk) > MAX_IMAGE_BYTES:
+            raise ImageRefused(f"The picture exceeds the {MAX_IMAGE_BYTES}-byte limit.")
+        data.extend(chunk)
+    return httpx.Response(
+        response.status_code,
+        content=bytes(data),
+        headers={"content-type": response.headers.get("content-type", "")},
+        request=response.request,
+    )
+
+
 async def _public_image_response(source: str) -> httpx.Response:
     """Fetch the public HTTPS resource directly, with bounded reads and no redirects."""
     url = httpx.URL(source)
@@ -382,38 +406,28 @@ async def _public_image_response(source: str) -> httpx.Response:
         )
     except TimeoutError as exc:
         raise ImageRefused("The image URL's DNS lookup timed out.") from exc
-    ips = [ipaddress.ip_address(addr[4][0]) for addr in addresses]
+    ips = list(dict.fromkeys(ipaddress.ip_address(addr[4][0]) for addr in addresses))
     if not ips or any(not ip.is_global or ip.is_multicast or ip.is_reserved for ip in ips):
         raise ImageRefused("The image URL must have a public internet address.")
     # Connect to the checked address: a second DNS lookup could choose a different destination.
     # Keep the original TLS identity and HTTP virtual host.
     headers = {"Host": url.netloc.decode("ascii"), "Accept-Encoding": "identity"}
-    async with httpx.AsyncClient(trust_env=False, timeout=30) as client:
-        async with client.stream(
-            "GET",
-            url.copy_with(host=str(ips[0])),
-            headers=headers,
-            extensions={"sni_hostname": url.raw_host.decode("ascii")},
-            follow_redirects=False,
-        ) as response:
-            if not response.is_success:
-                # Signed CDN URLs may need refreshing after a 403. Keep only the status for errors.
-                return httpx.Response(response.status_code, request=response.request)
-            if response.headers.get("content-encoding", "identity").lower() != "identity":
-                raise ImageRefused("The image server returned an unsupported transfer encoding.")
-            if int(response.headers.get("content-length", 0)) > MAX_IMAGE_BYTES:
-                raise ImageRefused(f"The picture exceeds the {MAX_IMAGE_BYTES}-byte limit.")
-            data = bytearray()
-            async for chunk in response.aiter_raw(chunk_size=64 * 1024):
-                if len(data) + len(chunk) > MAX_IMAGE_BYTES:
-                    raise ImageRefused(f"The picture exceeds the {MAX_IMAGE_BYTES}-byte limit.")
-                data.extend(chunk)
-            return httpx.Response(
-                response.status_code,
-                content=bytes(data),
-                headers={"content-type": response.headers.get("content-type", "")},
-                request=response.request,
-            )
+    verify = httpx.create_ssl_context(trust_env=True)
+    async with httpx.AsyncClient(verify=verify, trust_env=False, timeout=30) as client:
+        # Retry only connection failures, across addresses validated by the same DNS lookup.
+        for ip in ips:
+            try:
+                async with client.stream(
+                    "GET",
+                    url.copy_with(host=str(ip)),
+                    headers=headers,
+                    extensions={"sni_hostname": url.raw_host.decode("ascii")},
+                    follow_redirects=False,
+                ) as response:
+                    return await _read_image_response(response)
+            except (httpx.ConnectError, httpx.ConnectTimeout):
+                if ip == ips[-1]:
+                    raise
 
 
 async def _download_picture(source: str) -> tuple[bytes, str]:
@@ -620,13 +634,15 @@ def images_in(message: Any) -> list[File]:
     return pictures
 
 
-def _conversation_images() -> list[File]:
+def _conversation_images() -> dict[str, File]:
     """Images visible to the calling agent before its current tool batch, newest first."""
-    from ..state import get_run_context
+    from ..state import get_call_id, get_run_context
     from ..types.content import FileContent, ToolResultContent, ToolUseContent
 
     context = get_run_context()
-    span = context.current_span()
+    span = context._trace.get(get_call_id()) if context is not None else None
+    if span is None:
+        return {}
     parent = context.parent_of(span)
     memory = (parent.memory or []) if parent is not None else []
     call_id = span.metadata.get("tool_call_id")
@@ -635,13 +651,17 @@ def _conversation_images() -> list[File]:
             if any(isinstance(c, ToolUseContent) and c.id == call_id for c in memory[index].content):
                 memory = memory[:index]
                 break
-    files = []
+    files = {}
+    position = 0
     for message in reversed(memory):
-        for block in reversed(message.content):
-            parts = reversed(block.content) if isinstance(block, ToolResultContent) else (block,)
+        for block in message.content:
+            parts = block.content if isinstance(block, ToolResultContent) else (block,)
             for part in parts:
                 if isinstance(part, FileContent) and (part.file.__content_type__ or "").startswith("image/"):
-                    files.append(part.file)
+                    position += 1
+                    files[f"image:{position}"] = part.file
+                    if isinstance(block, ToolResultContent):
+                        files.setdefault(f"image:result:{block.id}", part.file)
     return files
 
 
@@ -653,12 +673,11 @@ def _image_sources(images: list[str], marked: str | None) -> tuple[list[Any], An
         if source is None or _IMAGE_URL.match(source):
             resolved.append(source)
             continue
-        if re.fullmatch(r"image:[1-9][0-9]{0,8}", source):
+        if source.startswith("image:"):
             if history is None:
                 history = _conversation_images()
-            index = int(source[6:]) - 1
-            if index < len(history):
-                resolved.append(history[index])
+            if source in history:
+                resolved.append(history[source])
                 continue
             raise ImageRefused(f"No picture at {source} in this conversation.")
         raise ImageRefused("Give an image reference (image:1 is the most recent), an HTTPS URL or an image data URL.")
@@ -697,8 +716,9 @@ class GenerateImage(Tool):
             images: list[str] | None = Field(
                 None,
                 description=(
-                    f"Up to {MAX_IMAGES} pictures. Put the base first, then references. Use image:1 for the newest "
-                    "conversation image, image:2 for the preceding image, or an HTTPS or image data URL."
+                    f"Up to {MAX_IMAGES} pictures, base first. Use the image:result: reference from a tool result, "
+                    "or image:1, image:2, etc. Count newest messages first, in display order within each message. "
+                    "HTTPS and image data URLs are also accepted."
                 ),
             ),
             marked: str | None = Field(
@@ -744,6 +764,12 @@ class GenerateImage(Tool):
             line = f"Made a picture with {label}" + (f" ({dims[0]}x{dims[1]})" if dims else "") + "."
             if made.note:
                 line += f" The image model read the request as: {made.note[:500]}"
+            from ..state import get_call_id, get_run_context
+
+            context = get_run_context()
+            span = context._trace.get(get_call_id()) if context is not None else None
+            if span is not None and (call_id := span.metadata.get("tool_call_id")):
+                line += f" Image reference: image:result:{call_id}"
             return [line, File(made.data, extension=made.extension)]
 
         kwargs.setdefault("handler", generate_image_handler)
@@ -765,7 +791,7 @@ class GenerateImage(Tool):
         if self._agent_guardrails is not None:
             from ..guardrails.types import GuardrailStage
 
-            if self._agent_guardrails.has_stage(GuardrailStage.TOOL_ARGS):
+            if self._agent_guardrails.has_enforcing_stage(GuardrailStage.TOOL_ARGS):
                 return None
         if provider == "xai":
             return {"type": "image_generation"} if self.model is None else None

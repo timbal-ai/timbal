@@ -475,6 +475,31 @@ def test_agent_guardrail_preset_preserves_hosted_generation(provider, model):
     assert schema["type"] == "image_generation"
 
 
+@pytest.mark.parametrize(
+    "options,mode,expected",
+    [
+        ({"shadow": True}, "enforce", "image_generation"),
+        ({}, "shadow", "image_generation"),
+        ({"action": "warn"}, "enforce", "image_generation"),
+        ({"on_tool_args": "warn"}, "enforce", "image_generation"),
+        ({"action": "warn", "on_tool_args": "block"}, "enforce", "function"),
+        ({"action": "warn", "strict": True}, "enforce", "function"),
+    ],
+)
+def test_only_enforcing_agent_argument_rails_select_function_mode(options, mode, expected):
+    from timbal.guardrails import KeywordGuard
+
+    rail = KeywordGuard(banned=["secret"], stages={"tool_args"}, **options)
+    agent = Agent(
+        name="artist",
+        model=f"openai/{gi.OPENAI_HOST_MODEL}",
+        tools=[GenerateImage()],
+        guardrails=[rail],
+        guardrail_mode=mode,
+    )
+    assert _responses_tool_schema(agent.tools[0], "openai", gi.OPENAI_HOST_MODEL)["type"] == expected
+
+
 async def test_without_a_model_the_function_uses_the_default(wire, monkeypatch):
     monkeypatch.setenv("GEMINI_API_KEY", "gemini-key")
     with pytest.raises(ValueError, match="explicit image model"):
@@ -659,25 +684,33 @@ async def test_edit_references_resolve_uploaded_and_previously_generated_files(w
     def call(call_id, **args):
         return Message(role="assistant", content=[ToolUseContent(id=call_id, name="generate_image", input=args)])
 
-    model = TestModel(
-        responses=[
-            call("edit_upload", prompt="edit upload", images=["image:1"]),
-            call("edit_result", prompt="edit again", images=["image:1", "image:2"]),
-            "done",
-        ]
-    )
+    logo, photo, first_edit, second_edit = png(3, 2), png(5, 3), png(7, 3), png(8, 4)
+    first_ref = None
+
+    def next_step(messages):
+        nonlocal first_ref
+        if messages[-1].role == "user":
+            wire.answer = gemini_answer(first_edit)
+            return call("edit_upload", prompt="put the logo on the photo", images=["image:2", "image:1"])
+        tool_result = messages[-1].content[0]
+        if tool_result.id == "edit_upload":
+            first_ref = tool_result.content[0].text.split("Image reference: ")[1]
+            wire.answer = gemini_answer(second_edit)
+            return call("edit_again", prompt="make it lighter", images=["image:1", "image:2"])
+        if tool_result.id == "edit_again":
+            return call("edit_first", prompt="edit the first version", images=[first_ref, "image:1", "image:4"])
+        return "done"
+
+    model = TestModel(handler=next_step)
     agent = Agent(name="editor", model=model, tools=[GenerateImage(model=gi.DEFAULT_MODEL, api_key="k")])
-    original, edited = png(3, 2), png(7, 3)
-    wire.answer = gemini_answer(edited)
-    result = await agent(
-        prompt=Message(role="user", content=[FileContent(file=File(original, extension=".png"))])
-    ).collect()
+    attachments = [FileContent(file=File(data, extension=".png")) for data in [logo, photo]]
+    result = await agent(prompt=Message(role="user", content=attachments)).collect()
     assert result.status.code == "success"
     sent = [
         [base64.b64decode(p["inline_data"]["data"]) for p in body["contents"][0]["parts"][1:]]
         for _, _, body in wire.sent
     ]
-    assert sent == [[original], [edited, original]]
+    assert sent == [[photo, logo], [first_edit, logo], [first_edit, second_edit, photo]]
 
 
 async def test_public_image_download_checks_the_destination_and_streams_with_a_limit(monkeypatch):
@@ -735,6 +768,49 @@ async def test_public_image_download_checks_the_destination_and_streams_with_a_l
     assert len(requests) == 4
 
 
+async def test_public_download_uses_custom_ca_and_falls_back_to_a_second_address(monkeypatch):
+    import asyncio
+    import ssl
+
+    import certifi
+    import httpx
+
+    async def resolve(_host, port, **_kwargs):
+        return [(None, None, None, None, (ip, port)) for ip in ("2001:4860:4860::8888", "8.8.8.8")]
+
+    monkeypatch.setattr(asyncio.get_running_loop(), "getaddrinfo", resolve)
+    monkeypatch.setenv("SSL_CERT_FILE", certifi.where())
+    monkeypatch.setenv("HTTPS_PROXY", "http://unused.example:8080")
+    contexts = []
+    create_context = ssl.create_default_context
+
+    def capture_context(**kwargs):
+        contexts.append(kwargs)
+        return create_context(**kwargs)
+
+    monkeypatch.setattr(ssl, "create_default_context", capture_context)
+    requests = []
+
+    def respond(request):
+        requests.append(request)
+        if len(requests) == 1:
+            raise httpx.ConnectError("network unreachable", request=request)
+        return httpx.Response(404)
+
+    client = httpx.AsyncClient
+
+    def make_client(**kwargs):
+        assert kwargs["trust_env"] is False and isinstance(kwargs["verify"], ssl.SSLContext)
+        return client(transport=httpx.MockTransport(respond), **kwargs)
+
+    monkeypatch.setattr(httpx, "AsyncClient", make_client)
+    response = await gi._public_image_response("https://pictures.example/img")
+    assert response.status_code == 404
+    assert [r.url.host for r in requests] == ["2001:4860:4860::8888", "8.8.8.8"]
+    assert all(r.headers["host"] == r.extensions["sni_hostname"] == "pictures.example" for r in requests)
+    assert contexts == [{"cafile": certifi.where()}]
+
+
 async def test_dns_timeout_is_an_image_refusal(monkeypatch):
     import asyncio
 
@@ -758,7 +834,7 @@ async def test_agent_argument_approval_runs_before_image_generation(wire):
     from timbal.guardrails import Verdict, guardrail
     from timbal.types.content import ToolUseContent
 
-    gate = guardrail(lambda _text: Verdict.escalate("Approve this image?"), stages=["tool_args"])
+    gate = guardrail(lambda _text: Verdict.escalate("Approve this image?"), stages=["tool_args"], action="warn")
     call = Message(role="assistant", content=[ToolUseContent(id="c", name="generate_image", input={"prompt": "draw"})])
     agent = Agent(name="artist", model=TestModel(responses=[call, "done"]), tools=[GenerateImage()], guardrails=[gate])
     assert _responses_tool_schema(agent.tools[0], "openai", gi.OPENAI_HOST_MODEL)["type"] == "function"
