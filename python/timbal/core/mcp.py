@@ -16,7 +16,7 @@ import threading
 import types
 import unicodedata
 import weakref
-from collections.abc import Awaitable, Callable, Iterator, Mapping
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Mapping
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from functools import cached_property, partial
@@ -297,6 +297,17 @@ status (at most the request's own ``timeout``)."""
 _RESET_DELETE_TIMEOUT_S = 1.0
 """Maximum grace for HTTP teardown when replacing an unusable session."""
 
+_SCHEMA_LOOKUP_TIMEOUT_S = 10.0
+"""How long the ``tools/list`` sent after a tool's answer, to validate it (``_keep_tool_results``), may take before the
+answer is returned unvalidated (#371)."""
+
+_SCHEMA_LOOKUP_LIFETIME_S = 60.0
+"""How long that lookup may stay out before the next call that needs it asks again (``_keep_tool_results``): a listing
+that never answers is not waited on for the session's whole life."""
+
+_MAX_TOOL_PAGES = 1000
+"""How many ``tools/list`` pages a listing follows at most (``_tool_pages``)."""
+
 
 def _status_error(response: httpx.Response, about: str = "") -> mcp_types.ErrorData:
     """The error ``_fail_unanswered`` sends a request whose POST got an error status, or whose stream carried a server's
@@ -363,7 +374,8 @@ class _RequestState:
     """Diagnostics for one attempt, shared by the SDK caller and its HTTP request handler."""
 
     reply_error: mcp_types.ErrorData | None = None
-    schema_error: McpError | anyio.BrokenResourceError | anyio.ClosedResourceError | None = None
+    schema_error: BaseException | None = None
+    answer: tuple[str, Any] | None = None  # (tool, result) once a tool answered: what the call returns (#371)
 
 
 _REQUEST_STATE: contextvars.ContextVar[_RequestState | None] = contextvars.ContextVar(
@@ -500,38 +512,166 @@ def _end_with_callers(session: ClientSession, requests: _Requests | None) -> Non
     requests.waiting = session._response_streams = _Waiters(requests)
 
 
-def _keep_tool_results(session: ClientSession) -> None:
+async def _tool_pages(session: ClientSession) -> AsyncIterator[Any]:
+    """Each page of the server's ``tools/list``, following ``nextCursor`` to the last (#370): a server with more tools
+    than fit a page lists the rest on later pages, which a single request never saw. The first page is asked for as
+    before, with no cursor. A cursor sent again ends the listing (the server would be listed forever), as do
+    ``_MAX_TOOL_PAGES`` pages, with a warning."""
+    result = await session.list_tools()
+    yield result
+    seen: set[str] = set()
+    while isinstance(cursor := getattr(result, "nextCursor", None), str) and cursor:
+        if cursor in seen:
+            logger.warning("MCP tools/list sent a cursor again", cursor=cursor, pages=len(seen) + 1)
+            return
+        if len(seen) + 1 >= _MAX_TOOL_PAGES:
+            logger.warning("MCP tools/list has more pages than are followed", pages=len(seen) + 1)
+            return
+        seen.add(cursor)
+        result = await session.list_tools(params=mcp_types.PaginatedRequestParams(cursor=cursor))
+        yield result
+
+
+async def _list_tools(session: ClientSession) -> tuple[list[mcp_types.Tool], bool]:
+    """Every tool the server lists, on every page (``_tool_pages``), each name once (its last entry, as the SDK's
+    schema cache keeps it), and whether the listing is complete. A later page the server answers with an error of its
+    own (a cursor it no longer takes) keeps the pages listed, with a warning: failing them all, ``resolve()`` lost the
+    tools a single request found before (review). Not an error of the connection (a lost or ended session, a status,
+    which ``_request`` handles: retried from the first page), nor one on the first page. Incomplete too when the pages
+    ended early (``_tool_pages``)."""
+    tools: dict[str, mcp_types.Tool] = {}
+    last: Any = None
+    async with contextlib.aclosing(_tool_pages(session)) as pages:
+        try:
+            async for page in pages:
+                last = page
+                for tool in page.tools:
+                    tools[tool.name] = tool
+        except McpError as error:
+            connection = error.error is None or error.error.code == mcp_types.CONNECTION_CLOSED
+            if last is None or connection or _http_status(error) is not None or _is_session_terminated(error):
+                raise
+            logger.warning("MCP tools/list page failed; keeping the pages listed", error=_describe_error(error))
+            return list(tools.values()), False
+    cursor = getattr(last, "nextCursor", None)
+    return list(tools.values()), not (isinstance(cursor, str) and cursor)
+
+
+def _note_unvalidated(tool: str, reason: str) -> None:
+    """A tool's result returned without the validation of its structured content the SDK does, which needs the tool's
+    output schema: logged, and noted on the calling tool's span (``metadata.mcp_unvalidated``), where the run's trace
+    shows it."""
+    logger.warning("MCP tool result not validated", tool=tool, reason=reason)
+    context = get_run_context()
+    if context is not None:
+        with contextlib.suppress(RuntimeError):  # no span for this call (the request was made outside a run's tool)
+            context.current_span().metadata["mcp_unvalidated"] = {"tool": tool, "reason": reason}
+
+
+def _read_lookup(task: asyncio.Task) -> None:
+    """A shared schema lookup ended (``_keep_tool_results``): its error is read, which each call waiting on it has
+    reported already."""
+    if not task.cancelled() and (error := task.exception()) is not None:
+        logger.debug("MCP tools/list lookup failed", error=_describe_error(error))
+
+
+def _read_abandoned(future: asyncio.Future) -> None:
+    """A request ``_request`` stopped waiting for ended: its error is read. It was cancelled, but a cancellation that
+    lands as the request finishes can be swallowed on Python 3.11 (``asyncio.wait_for``'s inner task done first)."""
+    if not future.cancelled():
+        future.exception()
+
+
+def _keep_tool_results(session: ClientSession) -> Callable[[], None] | None:
     """A tool's result is not lost to the ``tools/list`` the SDK sends after it. ``call_tool`` lists the server's tools
     once a tool answered, when the tool's output schema is not known on this session (every tool's, on a session opened
     after the one ``resolve()`` listed on), to validate the result's structured content. When that listing failed (an
     error status, a server that no longer knows the session), the call failed after its tool had run: ``_request``
     reported the tool call itself as failed, and after "Session terminated" sent it again on a new session, running the
-    tool twice (review of #344). The listing's failure now leaves the result unvalidated and logged, as the SDK leaves
-    the result of a tool it does not find listed. A validation that fails still fails the call. An SDK without these
-    pieces is left as it is."""
+    tool twice (review of #344). The listing's failure now leaves the result unvalidated and noted
+    (``_note_unvalidated``), as the SDK leaves the result of a tool it does not find listed. So does a listing with no
+    answer within ``_SCHEMA_LOOKUP_TIMEOUT_S``: a stalled one held the answer until the call's own timeout, which then
+    failed a tool that had run (#371); ``_request`` returns the answer too when that timeout comes first
+    (``_RequestState.answer``). The listing follows every page (``_tool_pages``): from the first page alone, a tool
+    listed later was never validated, and looked up again on every call (#370).
+
+    One lookup at a time per session, shared by the calls that need it, waited for with ``asyncio.wait`` so that a call
+    that stops waiting never cuts it: cut, a server whose listing takes longer than the bound never had its schemas
+    cached, and every call paid the bound again (review). The bound counts from the lookup's start, so a call that joins
+    a lookup out longer than that does not wait at all; a lookup that has listed no page for
+    ``_SCHEMA_LOOKUP_LIFETIME_S`` is cancelled by the next call that needs it, which asks again (one that never answers was otherwise waited on by every call while the
+    session lived). A schema a page already listed is used, whatever the rest of the listing does. The lookup runs in
+    a context of its own (no caller's run pinned) and ends with the session: the returned function cancels it, and the
+    connection calls it as the session ends (the SDK does not fail a request still out as it tears down, so it waited
+    for good, holding the session). A validation that fails still fails the call. An SDK without these pieces is left
+    as it is (``None``)."""
     validate = getattr(session, "_validate_tool_result", None)
     if validate is None or not isinstance(getattr(session, "_tool_output_schemas", None), dict):
-        return
+        return None
+    lookup: asyncio.Task | None = None
+    began = progressed = 0.0  # when the lookup began, and when it last listed a page
+    ended = False  # the session ended (``stop``)
+
+    async def list_schemas() -> None:
+        nonlocal progressed
+        async with contextlib.aclosing(_tool_pages(session)) as pages:
+            async for _page in pages:  # the SDK keeps each page's schemas
+                progressed = asyncio.get_running_loop().time()
+
+    def shared_lookup() -> tuple[asyncio.Task, float]:
+        nonlocal lookup, began, progressed
+        loop = asyncio.get_running_loop()
+        if lookup is not None and not lookup.done() and loop.time() - progressed >= _SCHEMA_LOOKUP_LIFETIME_S:
+            lookup.cancel()  # no page for too long: asked again, now (cancelled is not done yet)
+            lookup = None
+        if lookup is None or lookup.done():
+            lookup = loop.create_task(list_schemas(), context=contextvars.Context())
+            lookup.add_done_callback(_read_lookup)
+            began = progressed = loop.time()
+        return lookup, began
+
+    def stop() -> None:
+        nonlocal ended
+        ended = True
+        if lookup is not None and not lookup.done():
+            lookup.cancel()
 
     async def validate_tool_result(name: str, result: Any) -> None:
+        state = _REQUEST_STATE.get()
+        if state is not None:
+            state.answer = (name, result)  # the tool has run: the call returns this, however the lookup ends (#371)
         if name not in session._tool_output_schemas:
-            try:
-                await session.list_tools()
-            except (McpError, anyio.BrokenResourceError, anyio.ClosedResourceError) as error:
-                if (state := _REQUEST_STATE.get()) is not None:
-                    state.schema_error = error
-                logger.warning(
-                    "MCP tools/list after a tool's answer failed; its result is not validated",
-                    tool=name,
-                    error=_describe_error(error),
-                )
+            if ended:  # its answer came as the session tore down: no lookup on it
+                _note_unvalidated(name, "the session ended while tools/list after its answer was out")
                 return
-            if name not in session._tool_output_schemas:
-                logger.warning("MCP tool not listed by the server; its result is not validated", tool=name)
+            task, started = shared_lookup()
+            remaining = started + _SCHEMA_LOOKUP_TIMEOUT_S - asyncio.get_running_loop().time()
+            waited = remaining > 0 and not task.done()
+            if waited:
+                await asyncio.wait({task}, timeout=remaining)  # waits, never cuts it
+            if name not in session._tool_output_schemas:  # a page already listed may have it
+                error: BaseException | None = None
+                if not task.done():
+                    out_for = asyncio.get_running_loop().time() - started
+                    error = TimeoutError(f"tools/list has not answered for {out_for:.1f}s")
+                elif task.cancelled() and ended:
+                    _note_unvalidated(name, "the session ended while tools/list after its answer was out")
+                    return
+                elif task.cancelled():
+                    error = asyncio.CancelledError("the tools/list was cancelled")
+                else:
+                    error = task.exception()
+                if error is None:
+                    _note_unvalidated(name, "the server does not list it")
+                    return
+                if state is not None and (waited or not isinstance(error, TimeoutError)):
+                    state.schema_error = error  # a call that joined a stalled lookup checks nothing more
+                _note_unvalidated(name, f"tools/list after its answer failed: {_describe_error(error)}")
                 return
         await validate(name, result)
 
     session._validate_tool_result = validate_tool_result
+    return stop
 
 
 _RESPONSE_READ_ERRORS = (httpx.ReadError, httpx.RemoteProtocolError)
@@ -1611,6 +1751,7 @@ class MCPServer(ToolSet):
     _tools_cache: list[Runnable] | None = PrivateAttr(default=None)
     _tools_cache_run_id: str | None = PrivateAttr(default=None)
     _tools_stale: bool = PrivateAttr(default=False)
+    _tools_changes: int = PrivateAttr(default=0)  # tools/list_changed notifications received
     _lock: asyncio.Lock | None = PrivateAttr(default=None)
     _tools_lock: asyncio.Lock | None = PrivateAttr(default=None)
     _inflight: dict[int, _InflightCall] = PrivateAttr(default_factory=dict)
@@ -2103,9 +2244,14 @@ class MCPServer(ToolSet):
             # connect still noted "starting" is in that start, with no shutdown of the process to cut.
             _note_up()
             async with self._client_session(read, write) as session:
-                await self._handshake(session)
-                logger.info("Connected to MCP server via stdio", command=self.command)
-                yield session
+                stop_lookup = _keep_tool_results(session)
+                try:
+                    await self._handshake(session)
+                    logger.info("Connected to MCP server via stdio", command=self.command)
+                    yield session
+                finally:
+                    if stop_lookup is not None:
+                        stop_lookup()
 
     def _http_timeout(self) -> httpx.Timeout:
         """httpx timeouts for the streamable HTTP transport.
@@ -2141,7 +2287,7 @@ class MCPServer(ToolSet):
                     requests = _fail_unanswered(get_session_id)  # before any request goes out
                     async with self._client_session(read, write) as session:
                         _end_with_callers(session, requests)
-                        _keep_tool_results(session)
+                        stop_lookup = _keep_tool_results(session)
                         await self._handshake(session)  # not cut: its answer carries the session id
                         self._get_session_id = get_session_id
                         logger.info("Connected to MCP server via http", url=self.url)
@@ -2158,6 +2304,8 @@ class MCPServer(ToolSet):
                         try:
                             yield session
                         finally:
+                            if stop_lookup is not None:
+                                stop_lookup()
                             if self._http_transport_scope is transport_scope:
                                 self._http_transport_scope = None
 
@@ -2465,14 +2613,22 @@ class MCPServer(ToolSet):
             return True
         return refused
 
-    def _note_schema_failure(
-        self, owner: asyncio.Task | None, error: McpError | anyio.BrokenResourceError | anyio.ClosedResourceError
-    ) -> None:
-        """Return the finished tool's result immediately. Check this session before dispatching another request."""
+    def _note_schema_failure(self, owner: asyncio.Task | None, error: BaseException) -> None:
+        """Return the finished tool's result immediately. Check this session before dispatching another request: reset
+        it for a writer gone or "Session terminated"; ping it first for an error status (not one to try later) or a
+        lookup that got no answer in time (#371). Any other failure of the lookup says nothing of the session."""
         if owner is None or self._session_task is not owner:
             return
-        must_reset = not isinstance(error, McpError) or _is_session_terminated(error)
-        if isinstance(error, McpError) and not must_reset and (_http_status(error) is None or _try_later(error)):
+        if isinstance(error, TimeoutError) and self.transport != "http":
+            return  # a pipe drops nothing: a slow listing says nothing of the session (a ping it cannot answer while
+            # it lists, on a server that takes one request at a time, would restart its process)
+        must_reset = isinstance(error, anyio.BrokenResourceError | anyio.ClosedResourceError) or (
+            isinstance(error, McpError) and _is_session_terminated(error)
+        )
+        ambiguous = isinstance(error, TimeoutError) or (
+            isinstance(error, McpError) and _http_status(error) is not None and not _try_later(error)
+        )
+        if not must_reset and not ambiguous:
             return
         pending = self._pending_session_check
         if pending is None or not pending.must_reset:
@@ -2582,7 +2738,20 @@ class MCPServer(ToolSet):
             finally:
                 if not request.done():
                     request.cancel()
+                    request.add_done_callback(_read_abandoned)
             if request not in done:
+                if state.answer is not None:  # the tool answered; only the lookup to validate it was still out (#371)
+                    tool, answer = state.answer
+                    if abort is not None and abort.done() and not abort.cancelled():
+                        abort.exception()  # read: the answer came, whatever the server asked meanwhile
+                    if owner is not None and owner in done:
+                        _note_unvalidated(tool, "the session ended while tools/list after its answer was out")
+                    elif done:
+                        _note_unvalidated(tool, "the call was aborted while tools/list after its answer was out")
+                    else:
+                        _note_unvalidated(tool, "tools/list after its answer did not answer before the call's timeout")
+                        self._note_schema_failure(owner, TimeoutError())
+                    return answer
                 if abort is not None and abort in done:
                     raise abort.exception()  # type: ignore[misc]
                 if not done:
@@ -2668,6 +2837,7 @@ class MCPServer(ToolSet):
             # Never swap tools mid-run: resolve() only refetches once the run id changes.
             with _TOOL_CACHE_LOCK:
                 self._tools_stale = True
+                self._tools_changes += 1
             logger.info(
                 "MCP server reported tools/list_changed; tool list refreshes on the next run",
                 server=self.name,
@@ -3062,7 +3232,7 @@ class MCPServer(ToolSet):
     async def resolve(self) -> list[Runnable]:
         """See base class.
 
-        Lists the server's tools once and caches them until ``close()``. A
+        Lists the server's tools once, every page of them (``_list_tools``), and caches them until ``close()``. A
         ``tools/list_changed`` notification marks the cache stale, but the refetch
         waits for the next run (different run id) so the tool set stays fixed for
         the whole run (prompt-cache friendly, no mid-run surprises). Tools are
@@ -3071,8 +3241,8 @@ class MCPServer(ToolSet):
         """
         if self.service is not None:
             async with self._project_connection() as server:
-                result = await server._request(lambda session: session.list_tools(), what="tools/list", idempotent=True)
-            return [self._make_tool(tool) for tool in sorted(result.tools, key=lambda tool: tool.name)]
+                listed, _complete = await server._request(_list_tools, what="tools/list", idempotent=True)
+            return [self._make_tool(tool) for tool in sorted(listed, key=lambda tool: tool.name)]
 
         self._claim("resolve()")  # (before the cache: another loop's resolve() is refused, as its calls would be)
         run_context = get_run_context()
@@ -3085,14 +3255,18 @@ class MCPServer(ToolSet):
                 if (cached := self._cached_tools(run_id)) is not None:
                     return cached
 
-                result = await self._request(lambda session: session.list_tools(), what="tools/list", idempotent=True)
-                mcp_tools = sorted(result.tools, key=lambda t: t.name)
+                with _TOOL_CACHE_LOCK:
+                    changes = self._tools_changes
+                listed, complete = await self._request(_list_tools, what="tools/list", idempotent=True)
+                mcp_tools = sorted(listed, key=lambda t: t.name)
                 tools: list[Runnable] = [self._make_tool(mcp_tool) for mcp_tool in mcp_tools]
                 logger.info("Resolved MCP tools", server=self.name, tools=[t.name for t in tools])
                 with _TOOL_CACHE_LOCK:
                     self._tools_cache = tools
                     self._tools_cache_run_id = run_id
-                    self._tools_stale = False
+                    # Listed again at the next run when the listing was incomplete, or a tools/list_changed came
+                    # while it was out (its pages may be older than the change): marked fresh, the change was lost.
+                    self._tools_stale = not complete or self._tools_changes != changes
                 return tools
 
     async def close(self) -> None:

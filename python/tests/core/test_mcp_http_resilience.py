@@ -870,7 +870,7 @@ class TestAnsweredWriter:
         assert second.failure is not None and second.failure.code == 502
 
 
-_STATUS_TOOLS = ("fail", "healthy", "ok", "long", "resume", "hold", "silent", "pings", "asks")
+_STATUS_TOOLS = ("fail", "healthy", "ok", "long", "resume", "hold", "silent", "pings", "asks", "late")
 
 
 class _StatusHandler(BaseHTTPRequestHandler):
@@ -898,6 +898,11 @@ class _StatusHandler(BaseHTTPRequestHandler):
     ``server.dropped`` is set once the client closed a ``hold`` / ``silent`` / refused ``asks`` request's connection.
     ``server.note_failure`` fails the first ``notifications/initialized``: ``"status"`` answers ``500``, ``"connection"``
     closes the connection without a response once ``server.release_note`` is set (``server.notes`` records it).
+    ``tools/list`` serves the tools in ``server.tool_pages`` pages (``nextCursor`` ``page-2``, …; ``server.cursor_loop``
+    sends ``page-2`` again after the last), noting each request's cursor in ``server.cursors``; the first
+    ``server.stalled_lists`` listings are never answered, and the first one answered takes ``server.first_list_delay``
+    seconds; ``server.refuse_cursor`` answers a request with a cursor with a JSON-RPC error. ``late`` is answered at
+    once (the last tool listed).
     ``initialize`` sets ``server.init_started`` and takes ``server.init_delay`` seconds. A ``ping`` on a known session is
     answered (``server.pings`` counts them)."""
 
@@ -1042,11 +1047,27 @@ class _StatusHandler(BaseHTTPRequestHandler):
             return self._send(202)  # notifications
         if method == "tools/list":
             server.calls.append("tools/list")
+            cursor = (body.get("params") or {}).get("cursor")
+            server.cursors.append(cursor)
+            if server.calls.count("tools/list") <= server.stalled_lists:
+                return self._until_dropped(heartbeat=False)  # never answered
+            if server.calls.count("tools/list") == 1:
+                time.sleep(server.first_list_delay)
+            if cursor is not None and server.refuse_cursor:
+                error = {"code": -32602, "message": "Invalid cursor"}
+                return self._json({"jsonrpc": "2.0", "id": body["id"], "error": error})
             if server.calls.count("tools/list") <= server.failing_lists:
                 return self._send(server.list_status, b"try again", headers=server.status_headers)
             schema = {"type": "object", "properties": {}}
-            tools = [{"name": name, "inputSchema": schema} for name in _STATUS_TOOLS]
-            return self._json({"jsonrpc": "2.0", "id": body["id"], "result": {"tools": tools}})
+            size = -(-len(_STATUS_TOOLS) // server.tool_pages)
+            page = 0 if cursor is None else int(cursor.removeprefix("page-")) - 1
+            names = _STATUS_TOOLS[page * size : (page + 1) * size]
+            result = {"tools": [{"name": name, "inputSchema": schema} for name in names]}
+            if page + 1 < server.tool_pages:
+                result["nextCursor"] = f"page-{page + 2}"
+            elif server.cursor_loop and server.tool_pages > 1:
+                result["nextCursor"] = "page-2"  # a server that sends a cursor it already sent
+            return self._json({"jsonrpc": "2.0", "id": body["id"], "result": result})
         name = body["params"]["name"]
         server.calls.append(name)
         answer = {"content": [{"type": "text", "text": "answered"}], "isError": False}
@@ -1054,7 +1075,7 @@ class _StatusHandler(BaseHTTPRequestHandler):
             self._send(server.status, b"it failed", headers=server.status_headers)
             server.failed.set()
             return
-        if name in ("healthy", "ok", "long"):
+        if name in ("healthy", "ok", "long", "late"):
             if name == "healthy":
                 server.failed.wait(10)
             if name == "long":  # answered once a ping came, and after any reset it led to
@@ -1112,6 +1133,8 @@ def _status_server(**settings):
     )
     server.ping_started, server.ping_delays, server.ping_status, server.ping_headers = threading.Event(), [], None, {}
     server.status_headers = {}
+    server.tool_pages, server.cursor_loop, server.cursors, server.stalled_lists = 1, False, [], 0
+    server.first_list_delay, server.refuse_cursor = 0, False
     server.release_first_ping = None
     server.unknown_methods = []
     server.expire_after_tool = server.optional_roots = False
@@ -1738,3 +1761,308 @@ class TestThePingAfterAStatus:
                 assert server.calls == ["tools/list"] and server.pings == 0 and server.inits == 1
             finally:
                 await client.close()
+
+
+class TestToolPages:
+    """``tools/list`` is paginated: a server that has more tools than fit a page sends ``nextCursor``. ``resolve()``
+    listed the first page alone, so the tools on later pages were never offered to the model (#370)."""
+
+    async def test_resolve_lists_every_page(self):
+        with _status_server(tool_pages=3) as (server, url):
+            client = MCPServer(name="st", transport="http", url=url, timeout=60)
+            try:
+                tools = await asyncio.wait_for(client.resolve(), 10)
+                assert [tool.name for tool in tools] == sorted(f"st__{name}" for name in _STATUS_TOOLS)
+                assert server.cursors == [None, "page-2", "page-3"]
+                await asyncio.wait_for(client.resolve(), 10)
+                assert len(server.cursors) == 3  # complete: kept
+            finally:
+                await client.close()
+
+    async def test_a_page_the_server_refuses_keeps_the_pages_listed(self):
+        """A later page answered with an error of the server's own (a cursor it no longer takes): the pages listed are
+        kept, and listed again at the next run. Failing them all, ``resolve()`` lost what one request found before."""
+        with (
+            _status_server(tool_pages=2, refuse_cursor=True) as (server, url),
+            structlog.testing.capture_logs() as logs,
+        ):
+            client = MCPServer(name="st", transport="http", url=url, timeout=60)
+            try:
+                tools = await asyncio.wait_for(client.resolve(), 10)
+                first_page = _STATUS_TOOLS[: len(_STATUS_TOOLS) // 2]
+                assert [tool.name for tool in tools] == sorted(f"st__{name}" for name in first_page)
+                assert [
+                    entry
+                    for entry in logs
+                    if entry.get("event") == "MCP tools/list page failed; keeping the pages listed"
+                ]
+                await asyncio.wait_for(client.resolve(), 10)  # another run: incomplete, so listed again
+                assert server.cursors == [None, "page-2", None, "page-2"]
+            finally:
+                await client.close()
+
+    async def test_a_tools_list_changed_during_a_listing_is_not_lost(self, monkeypatch):
+        """The listing's pages may be older than the change: the next run lists again. Marked fresh, the change was
+        lost until the next notification or ``close()``."""
+        client = MCPServer(name="st", transport="http", url="http://127.0.0.1:9/mcp")
+        changed = mcp_types.ServerNotification(
+            mcp_types.ToolListChangedNotification(method="notifications/tools/list_changed")
+        )
+
+        async def listing(_send, **_kwargs):
+            await client._on_message(changed)  # arrives while the listing is out
+            return [mcp_types.Tool(name="ok", inputSchema={})], True
+
+        monkeypatch.setattr(client, "_request", listing)
+        tools = await client.resolve()
+        assert [tool.name for tool in tools] == ["st__ok"]
+        assert client._tools_stale
+
+    async def test_a_cursor_sent_again_ends_the_listing(self):
+        """A server that sends a cursor it already sent would be listed forever: the listing ends there, with what it
+        had, each tool once, and a warning."""
+        with (
+            _status_server(tool_pages=2, cursor_loop=True) as (server, url),
+            structlog.testing.capture_logs() as logs,
+        ):
+            client = MCPServer(name="st", transport="http", url=url, timeout=60)
+            try:
+                tools = await asyncio.wait_for(client.resolve(), 10)
+                assert [tool.name for tool in tools] == sorted(f"st__{name}" for name in _STATUS_TOOLS)
+                assert server.cursors == [None, "page-2"]
+                assert [entry for entry in logs if entry.get("event") == "MCP tools/list sent a cursor again"]
+            finally:
+                await client.close()
+
+
+class TestTheListingAfterATool:
+    """``call_tool`` lists the server's tools after a tool's answer when the tool's output schema is not known on the
+    session (every tool's, on a session other than the one ``resolve()`` listed on), to validate the result. The tool
+    has run by then: how that listing ends must not change the call's outcome (#371)."""
+
+    async def test_a_listing_that_never_answers_does_not_turn_the_answer_into_a_timeout(self):
+        """The call's own timeout passes while the listing is out: it returned ``TimeoutError`` for a tool that had
+        run, which a caller may well run again."""
+        with _status_server(stalled_lists=1) as (server, url):
+            client = MCPServer(name="st", transport="http", url=url, timeout=0.3)
+            try:
+                assert (await _tool(client, "ok")).content[0].text == "answered"
+                assert server.calls == ["ok", "tools/list"]
+                assert (await _tool(client, "ok")).content[0].text == "answered"  # the stalled listing still out
+                assert server.pings == 1 and server.calls.count("tools/list") == 1  # checked once, not listed again
+            finally:
+                await client.close()
+            await until(server.dropped.is_set, 5)  # the listing still out is let go of with the session
+
+    async def test_a_listing_that_never_answers_holds_the_answer_for_its_own_bound(self, monkeypatch):
+        """With a long call timeout, the listing has a bound of its own (``_SCHEMA_LOOKUP_TIMEOUT_S``), so the result
+        is not held until the call's timeout; the session is checked before the next request."""
+        monkeypatch.setattr(sys.modules[MCPServer.__module__], "_SCHEMA_LOOKUP_TIMEOUT_S", 0.3)
+        with _status_server(stalled_lists=1) as (server, url):
+            client = MCPServer(name="st", transport="http", url=url, timeout=60)
+            try:
+                started = time.monotonic()
+                assert (await _tool(client, "ok", 30)).content[0].text == "answered"
+                assert time.monotonic() - started < 5
+                assert (await _tool(client, "ok")).content[0].text == "answered"
+                assert server.pings == 1 and server.inits == 1  # pinged before it was used again, and kept
+            finally:
+                await client.close()
+
+    async def test_an_unvalidated_result_is_noted_on_the_tool_span(self, monkeypatch):
+        monkeypatch.setattr(sys.modules[MCPServer.__module__], "_SCHEMA_LOOKUP_TIMEOUT_S", 0.3)
+        with _status_server(stalled_lists=1) as (server, url):
+            client = MCPServer(name="st", transport="http", url=url, timeout=60)
+            try:
+                tool = client._make_tool(mcp_types.Tool(name="ok", inputSchema={"type": "object", "properties": {}}))
+                result = await asyncio.wait_for(tool().collect(), 10)
+                assert result.status.code == "success" and result.output == "answered"
+                noted = result.metadata["mcp_unvalidated"]
+                assert noted["tool"] == "ok" and "tools/list" in noted["reason"], noted
+            finally:
+                await client.close()
+
+    async def test_a_tool_on_a_later_page_is_found_once(self):
+        """The listing follows the pages until it finds the tool, whose schema then stays known: listed from the first
+        page alone, a tool on a later page was looked up again on every call, and never validated."""
+        with _status_server(tool_pages=2) as (server, url):
+            client = MCPServer(name="st", transport="http", url=url, timeout=60)
+            try:
+                assert (await _tool(client, "late")).content[0].text == "answered"
+                assert (await _tool(client, "late")).content[0].text == "answered"
+                assert server.calls == ["late", "tools/list", "tools/list", "late"]
+                assert server.cursors == [None, "page-2"]
+            finally:
+                await client.close()
+
+    async def test_one_lookup_lists_every_page_for_the_session(self):
+        """The lookup lists every page, so another tool on a later page is not looked up again."""
+        with _status_server(tool_pages=2) as (server, url):
+            client = MCPServer(name="st", transport="http", url=url, timeout=60)
+            try:
+                assert (await _tool(client, "ok")).content[0].text == "answered"
+                assert (await _tool(client, "late")).content[0].text == "answered"
+                assert server.calls == ["ok", "tools/list", "tools/list", "late"]
+                assert server.cursors == [None, "page-2"]
+            finally:
+                await client.close()
+
+    async def test_a_slow_listing_is_kept_once_it_finishes(self, monkeypatch):
+        """A listing slower than the lookup's bound goes on after the call stopped waiting for it, and its schemas are
+        kept: cut, it was asked again by every call, each waiting out the bound, and never finished (review)."""
+        monkeypatch.setattr(sys.modules[MCPServer.__module__], "_SCHEMA_LOOKUP_TIMEOUT_S", 0.3)
+        with _status_server(first_list_delay=1.0) as (server, url):
+            client = MCPServer(name="st", transport="http", url=url, timeout=60)
+            try:
+                started = time.monotonic()
+                assert (await _tool(client, "ok", 30)).content[0].text == "answered"
+                assert time.monotonic() - started < 1  # not held for the listing
+                await until(lambda: "late" in client._session._tool_output_schemas, 10)
+                assert (await _tool(client, "late")).content[0].text == "answered"
+                assert server.calls == ["ok", "tools/list", "late"] and server.inits == 1
+            finally:
+                await client.close()
+
+    async def test_an_answer_returned_while_the_lookup_is_out_reads_an_abort(self):
+        """A stateless server's question fails the call's ``abort`` while the lookup is out: the answer is returned,
+        and the abort's error read, not left for asyncio to report as never retrieved (review)."""
+        errors = []
+        loop = asyncio.get_running_loop()
+        previous = loop.get_exception_handler()
+        loop.set_exception_handler(lambda _loop, context: errors.append(context))
+        with _status_server(stalled_lists=1) as (server, url):
+            client = MCPServer(name="st", transport="http", url=url, timeout=30)
+            try:
+                await client._connect()
+                call = client._begin_call("ok")
+                calling = asyncio.ensure_future(
+                    client._request(lambda s: s.call_tool("ok", {}), what="tools/call ok", call=call, timeout=20)
+                )
+                await until(lambda: "tools/list" in server.calls, 5)
+                with structlog.testing.capture_logs() as logs:
+                    client._abort_inflight_for_stateless([call], "elicitation")
+                    assert (await asyncio.wait_for(calling, 10)).content[0].text == "answered"
+                reasons = [entry["reason"] for entry in logs if entry.get("event") == "MCP tool result not validated"]
+                assert reasons == ["the call was aborted while tools/list after its answer was out"], reasons
+                client._end_call(call)
+                del call
+                gc.collect()
+                assert not [context for context in errors if "never retrieved" in context.get("message", "")], errors
+            finally:
+                await client.close()
+                loop.set_exception_handler(previous)
+
+    async def test_an_answer_whose_session_ends_while_the_lookup_is_out_is_returned(self):
+        with _status_server(stalled_lists=1) as (server, url), structlog.testing.capture_logs() as logs:
+            client = MCPServer(name="st", transport="http", url=url, timeout=30)
+            try:
+                await client._connect()
+                calling = asyncio.ensure_future(_tool(client, "ok", 20))
+                await until(lambda: "tools/list" in server.calls, 5)
+                client._session_task.cancel()
+                assert (await asyncio.wait_for(calling, 10)).content[0].text == "answered"
+                reasons = [entry["reason"] for entry in logs if entry.get("event") == "MCP tool result not validated"]
+                assert reasons == ["the session ended while tools/list after its answer was out"], reasons
+            finally:
+                await client.close()
+
+
+def _lookups():
+    """The schema lookups still running (``_keep_tool_results``)."""
+    return [task for task in asyncio.all_tasks() if "list_schemas" in repr(task.get_coro())]
+
+
+class TestTheSharedLookup:
+    """One schema lookup per session, shared by the calls that need it (review of #371)."""
+
+    @pytest.mark.parametrize("end", ["close", "reset"])
+    async def test_a_lookup_still_out_ends_with_its_session(self, monkeypatch, end):
+        """The SDK does not fail a request still out as its session tears down: the lookup waited for good, holding
+        the session, its server and the run of the call that began it."""
+        monkeypatch.setattr(sys.modules[MCPServer.__module__], "_SCHEMA_LOOKUP_TIMEOUT_S", 0.2)
+        with _status_server(stalled_lists=1) as (server, url):
+            client = MCPServer(name="st", transport="http", url=url, timeout=30)
+            try:
+                assert (await _tool(client, "ok")).content[0].text == "answered"
+                assert len(_lookups()) == 1
+                if end == "close":
+                    await asyncio.wait_for(client.close(), 10)
+                else:
+                    await asyncio.wait_for(client._reset_session(client._session_task), 10)
+                await until(lambda: not _lookups(), 5)
+            finally:
+                await client.close()
+
+    async def test_a_stalled_lookup_is_waited_on_once_and_asked_again_later(self, monkeypatch):
+        """A listing that never answers: the call that began the lookup waits its bound, a call that joins it later
+        does not wait, and once it has been out ``_SCHEMA_LOOKUP_LIFETIME_S`` the next call asks again. Every call
+        waited the bound on the same stalled listing for as long as the session lived (review)."""
+        module = sys.modules[MCPServer.__module__]
+        monkeypatch.setattr(module, "_SCHEMA_LOOKUP_TIMEOUT_S", 0.3)
+        monkeypatch.setattr(module, "_SCHEMA_LOOKUP_LIFETIME_S", 1.0)
+        with _status_server(stalled_lists=1) as (server, url):
+            client = MCPServer(name="st", transport="http", url=url, timeout=30)
+            try:
+                started = time.monotonic()
+                assert (await _tool(client, "ok")).content[0].text == "answered"
+                assert time.monotonic() - started >= 0.3  # began the lookup: waited its bound
+                started = time.monotonic()
+                assert (await _tool(client, "ok")).content[0].text == "answered"
+                assert time.monotonic() - started < 0.3  # joined it: did not wait
+                await asyncio.sleep(1.0)  # past the lookup's lifetime
+                with structlog.testing.capture_logs() as logs:
+                    assert (await _tool(client, "ok")).content[0].text == "answered"  # asks again: answered this time
+                assert server.calls.count("tools/list") == 2
+                assert not [entry for entry in logs if entry.get("event") == "MCP tool result not validated"], logs
+                assert (await _tool(client, "ok")).content[0].text == "answered"  # validated, from the schemas kept
+                assert server.calls.count("tools/list") == 2
+            finally:
+                await client.close()
+
+    async def test_a_schema_a_page_listed_is_used_when_a_later_page_fails(self):
+        with (
+            _status_server(tool_pages=2, refuse_cursor=True) as (server, url),
+            structlog.testing.capture_logs() as logs,
+        ):
+            client = MCPServer(name="st", transport="http", url=url, timeout=30)
+            try:
+                assert (await _tool(client, "ok")).content[0].text == "answered"
+                assert server.cursors == [None, "page-2"]
+                assert not [entry for entry in logs if entry.get("event") == "MCP tool result not validated"]
+            finally:
+                await client.close()
+
+    async def test_a_call_answered_as_its_session_ends_starts_no_lookup(self):
+        """A call whose tool's answer is handled after its session's teardown began (``stop`` ran): no lookup is begun on
+        the closing session, and the note says why."""
+        from timbal.core.mcp import _keep_tool_results
+
+        listed = []
+
+        class Session:
+            _tool_output_schemas: dict = {}
+
+            async def list_tools(self, **_kwargs):
+                listed.append(True)
+                return mcp_types.ListToolsResult(tools=[])
+
+            async def _validate_tool_result(self, name, result):
+                pass
+
+        session = Session()
+        stop = _keep_tool_results(session)
+        stop()
+        with structlog.testing.capture_logs() as logs:
+            await session._validate_tool_result("ok", object())
+        assert not listed and not _lookups()
+        reasons = [entry["reason"] for entry in logs if entry.get("event") == "MCP tool result not validated"]
+        assert reasons == ["the session ended while tools/list after its answer was out"]
+
+    def test_a_stdio_session_is_not_checked_for_a_slow_listing(self):
+        """A pipe drops nothing, and a server that takes one request at a time cannot answer a ping while it lists:
+        a reset would restart its process (review)."""
+        client = MCPServer(name="st", transport="stdio", command="unused")
+        owner = object()
+        client._session_task = owner
+        client._note_schema_failure(owner, TimeoutError())
+        assert client._pending_session_check is None

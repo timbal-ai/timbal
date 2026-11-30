@@ -6182,3 +6182,46 @@ class TestConvertCallToolResult:
         assert isinstance(converted, Message)
         assert any(isinstance(c, TextContent) and c.text == "here is your image" for c in converted.content)
         assert any(isinstance(c, FileContent) for c in converted.content)
+
+
+STALLED_LISTING_SCRIPT = """
+import asyncio
+import sys
+
+from mcp.server.fastmcp import FastMCP
+
+
+class StalledListing(FastMCP):
+    listings = 0
+
+    async def list_tools(self):
+        StalledListing.listings += 1
+        if StalledListing.listings > 1:  # the first is the server's own, as it runs the call: answered
+            await asyncio.sleep(600)  # the client's, after the answer: never answered within the test
+        return await super().list_tools()
+
+
+mcp = StalledListing("stalled")
+
+
+@mcp.tool()
+def ok() -> str:
+    return "answered"
+
+
+mcp.run()
+"""
+
+
+async def test_a_stdio_call_keeps_its_answer_when_the_listing_after_it_stalls(tmp_path, monkeypatch):
+    """A stdio session has no schemas until it lists the tools, so ``call_tool`` lists them after the answer: a listing
+    that never answers no longer turns the answer into a timeout (#371)."""
+    monkeypatch.setattr(sys.modules[MCPServer.__module__], "_SCHEMA_LOOKUP_TIMEOUT_S", 0.5)
+    script = tmp_path / "stalled.py"
+    script.write_text(STALLED_LISTING_SCRIPT)
+    server = MCPServer(name="st", transport="stdio", command=sys.executable, args=[str(script)], timeout=60)
+    try:
+        result = await asyncio.wait_for(server._request(lambda s: s.call_tool("ok", {}), what="tools/call ok"), 30)
+        assert result.content[0].text == "answered"
+    finally:
+        await asyncio.wait_for(server.close(), 30)
