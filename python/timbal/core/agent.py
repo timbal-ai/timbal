@@ -78,6 +78,7 @@ from ..state.background import (
 from ..types.content import (
     CustomContent,
     FileContent,
+    HostedImageContent,
     TextContent,
     ThinkingContent,
     ToolResultContent,
@@ -1031,13 +1032,17 @@ class _CuttableModelEvents:
 
 
 def _cut_answer(message: Any) -> Message | None:
-    """The visible text of an answer a 'now' message cut off, as an assistant message marked interrupted."""
+    """Keep visible text and completed pictures when a 'now' message interrupts the answer."""
     if not isinstance(message, Message):
         return None
-    texts = [TextContent(text=c.text) for c in message.content if isinstance(c, TextContent) and c.text.strip()]
-    if not texts:
+    visible = [
+        c if isinstance(c, HostedImageContent) else TextContent(text=c.text)
+        for c in message.content
+        if isinstance(c, HostedImageContent) or (isinstance(c, TextContent) and c.text.strip())
+    ]
+    if not visible:
         return None
-    return Message(role="assistant", content=texts, stop_reason="interrupted", metadata={"interrupted": "steer_now"})
+    return Message(role="assistant", content=visible, stop_reason="interrupted", metadata={"interrupted": "steer_now"})
 
 
 _NO_NAMES: frozenset[str] = frozenset()
@@ -1055,9 +1060,12 @@ def _has_deferred(tools: list[Any]) -> bool:
 
 
 def _empty_at_limit(message: Any) -> bool:
-    """A final answer the output limit cut off before any visible text."""
+    """A final answer the output limit cut off before any visible text or generated picture."""
     return (
-        isinstance(message, Message) and message.stop_reason in _TRUNCATED_STOPS and not message_text(message).strip()
+        isinstance(message, Message)
+        and message.stop_reason in _TRUNCATED_STOPS
+        and not message_text(message).strip()
+        and not any(isinstance(c, HostedImageContent) for c in message.content)
     )
 
 

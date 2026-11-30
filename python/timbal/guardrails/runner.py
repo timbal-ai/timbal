@@ -142,6 +142,21 @@ class GuardrailRunner:
     def has_stage(self, stage: GuardrailStage) -> bool:
         return any(r.runs_on(stage) for r in self.rails)
 
+    def has_enforcing_stage(self, stage: GuardrailStage) -> bool:
+        """Whether skipping this stage could bypass an enforced verdict."""
+        from .builtins import LLMJudge, Moderate, TopicGuard
+
+        for rail in self.stage_rails(stage):
+            if self._is_shadowed(rail):
+                continue
+            if rail.strict or rail.action_for(stage) != "warn":
+                return True
+            # These checks honor the configured warn action. Other checks, including
+            # user callbacks, can return a block or escalation regardless of that setting.
+            if type(rail) not in (LLMJudge, Moderate, TopicGuard) and type(rail).check is not Guardrail.check:
+                return True
+        return False
+
     def needs_buffering(self, *stages: GuardrailStage) -> bool:
         """True when any enforced rail on these stages requires a full-text verdict before
         content may be released (block/retry/escalate, or a replace that is not a

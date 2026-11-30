@@ -26,7 +26,7 @@ from typing import Any
 
 import structlog
 from fastapi import APIRouter, HTTPException, Request
-from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
+from fastapi.responses import HTMLResponse, JSONResponse, Response, StreamingResponse
 
 from ..core.chat_session import (
     SEND_MODES,
@@ -1362,6 +1362,33 @@ async def resume_session(request: Request, session_id: str) -> JSONResponse:
         raise HTTPException(status_code=409, detail=str(e)) from e
     await _stored(session, session.mark(), lambda: session.withdraw_answers(values))
     return _json({"resumed": True}, status_code=202)
+
+
+@router.get("/sessions/{session_id}/log/{seq}/images/{index}")
+async def session_image(request: Request, session_id: str, seq: int, index: int) -> Response:
+    """Serve the picture bytes from a session's live LLM event when its persisted file is local."""
+    from ..types.content import HostedImageContent
+    from ..types.events import OutputEvent
+    from ..types.message import Message
+
+    session = await _session(request, session_id, allow_closed=True)
+    events, cursor, gapped = session.log.read(seq - 1, 1)
+    if seq < 1 or index < 0 or gapped or not events or cursor != seq:
+        raise HTTPException(404)
+    event = events[0]
+    if not isinstance(event, OutputEvent) or not event.path.endswith(".llm") or not isinstance(event.output, Message):
+        raise HTTPException(404)
+    blocks = event.output.content
+    if index >= len(blocks) or not isinstance(blocks[index], HostedImageContent):
+        raise HTTPException(404)
+    file = blocks[index].file
+    if file.__source_scheme__ != "bytes" or file.__content_type__ not in {"image/png", "image/jpeg", "image/webp"}:
+        raise HTTPException(404)
+    position = file.tell()
+    file.seek(0)
+    data = file.read()
+    file.seek(position)
+    return Response(data, media_type=file.__content_type__, headers={"Cache-Control": "private, no-store"})
 
 
 @router.get("/sessions/{session_id}/log")

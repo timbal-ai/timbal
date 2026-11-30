@@ -35,7 +35,7 @@ from timbal.core.llm.responses import (
     prepare_responses_request,
     supports_encrypted_reasoning,
 )
-from timbal.types.content import ThinkingContent, ToolUseContent
+from timbal.types.content import CustomContent, TextContent, ThinkingContent, ToolResultContent, ToolUseContent
 from timbal.types.message import Message
 
 
@@ -190,6 +190,33 @@ class TestPrepareResponsesRequestInclude:
         types = [i.get("type") or i.get("role") for i in kwargs["input"]]
         assert types == ["user", "reasoning", "function_call"]
         assert kwargs["input"][1] == {"type": "reasoning", "id": "rs_1", "encrypted_content": "enc-1", "summary": []}
+
+    @pytest.mark.parametrize("follow_up", [False, True])
+    async def test_generated_images_follow_all_parallel_call_outputs(self, follow_up):
+        image = CustomContent(value={"type": "image_generation_call", "result": "iVBORw0KGgo="})
+        calls = [ToolUseContent(id=f"c{i}", name="lookup", input={"i": i}) for i in range(2)]
+        memory = [
+            Message.validate("Draw and look up both items"),
+            Message(
+                role="assistant",
+                content=[ThinkingContent(thinking="", id="rs_1", encrypted_content="enc-1"), calls[0], image, calls[1]],
+            ),
+        ]
+        for call in calls:
+            result = ToolResultContent(id=call.id, content=[TextContent(text="ok")])
+            memory.append(Message(role="tool", content=[result]))
+        if follow_up:
+            memory.append(Message.validate("Edit the picture"))
+        items = (await _kwargs_sent("gpt-5.6-luna", messages=memory))["input"]
+        expected = [
+            "user", "reasoning", "function_call", "function_call",
+            "function_call_output", "function_call_output", "user",
+        ]
+        if follow_up:
+            expected.append("user")
+        assert [item.get("type") or item["role"] for item in items] == expected
+        assert [item["call_id"] for item in items[2:6]] == ["c0", "c1", "c0", "c1"]
+        assert items[6]["content"][-1]["type"] == "input_image"
 
 
 # ---------------------------------------------------------------------------

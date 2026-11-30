@@ -149,6 +149,33 @@ tool = Tool(
 
 Timbal provides built-in tools for common use cases. These tools are ready to use and don't require implementing handlers.
 
+### GenerateImage
+
+`GenerateImage()` makes and edits pictures. Supported OpenAI Responses models and xAI's `grok-4.7`
+can generate pictures inside the model call. Other models use the function tool, which defaults to Gemini.
+To edit attachments, use `image:1`, `image:2`, and so on. Count from the newest message and use
+display order within each message. A generated picture also includes an `image:result:…` reference
+in its tool result. Use that reference to edit the same picture after more pictures arrive.
+
+The function defaults to Gemini even on OpenAI agents when approval, hooks, deferred loading,
+tool-local guardrails, or enforcing agent-wide tool argument guardrails select function mode.
+To require approval before billing and keep image generation on OpenAI, pass the OpenAI image model explicitly.
+
+```python
+from timbal.tools import GenerateImage
+from timbal.tools.generate_image import NATIVE_OPENAI_MODEL
+
+tool = GenerateImage(model=NATIVE_OPENAI_MODEL, requires_approval=True)
+```
+
+When passing `api_key`, set `model` to an image model from the same provider. Hosted generation
+runs inside the model request, so monitoring-only tool argument rails and tool result rails do not
+observe it. Use `via="platform"` or `via="direct"` to run those rails on every image.
+
+HTTPS input URLs connect directly to validated public addresses and bypass proxy settings. The downloader honors
+`SSL_CERT_FILE` and `SSL_CERT_DIR` for certificate verification. Deployments that require an
+egress proxy should pass image attachments or image data URLs.
+
 ### WebSearch
 
 `WebSearch` enables agents to search the web. 

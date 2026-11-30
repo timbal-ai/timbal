@@ -169,6 +169,7 @@ def prepare_responses_request(
         responses_kwargs["instructions"] = instructions
 
     input_items = list(leading_items)
+    pending_images: list[dict[str, Any]] = []
     openai_reasoning = supports_encrypted_reasoning(model_name)
     for message in messages:
         # Grok 4.7 always returns encrypted reasoning without an include flag.
@@ -180,12 +181,21 @@ def prepare_responses_request(
             if model_name == "grok-4.7"
             else openai_reasoning and (not source_model or supports_encrypted_reasoning(source_model))
         )
-        for item in message.to_openai_responses_input():
+        for item in message.to_openai_responses_input(provider=provider):
+            # OpenAI replays hosted images as synthetic user messages. Place them
+            # after any parallel function results, including results in later messages.
+            if message.role == "assistant" and item.get("role") == "user":
+                pending_images.append(item)
+                continue
+            if pending_images and item.get("type") != "function_call_output":
+                input_items.extend(pending_images)
+                pending_images.clear()
             if item.get("type") == "reasoning" and item.get("encrypted_content") and not keep_reasoning:
                 continue
             if not openai_reasoning:
                 item = {k: v for k, v in item.items() if k != "phase"}
             input_items.append(item)
+    input_items.extend(pending_images)
     responses_kwargs["input"] = input_items
 
     if tools:

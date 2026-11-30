@@ -186,6 +186,8 @@ async def _dump_async(value: Any) -> Any:
             "type": value.type,
             "file": await _dump_async(value.file),
         }
+        if metadata := getattr(value, "image_generation_call", None):
+            result["image_generation_call"] = metadata
         if value.name is not None:
             result["name"] = value.name
         return result

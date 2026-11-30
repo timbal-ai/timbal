@@ -54,8 +54,8 @@ from ...core.models import (
 )
 from ...state import get_billing_id, get_run_context
 from ...types.content.custom import CustomContent
+from ...types.content.hosted_image import responses_content
 from ...types.content.text import TextContent
-from ..harmony_leak import LEAKED_TOOL_CALL_UNRECOVERED, contains_leak, leak_state, parse_leaked_tool_calls
 from ...types.content.thinking import ThinkingContent
 from ...types.content.tool_use import ToolUseContent
 from ...types.events.delta import (
@@ -82,6 +82,7 @@ from ...types.events.delta import (
 from ...types.message import Message
 from .. import register_collector
 from ..base import BaseCollector
+from ..harmony_leak import LEAKED_TOOL_CALL_UNRECOVERED, contains_leak, leak_state, parse_leaked_tool_calls
 
 
 def _usage_tier_suffix(billing_id: str, input_tokens: int, service_tier: str | None = None) -> str:
@@ -559,6 +560,10 @@ class ResponseCollector(BaseCollector):
             return None
         elif isinstance(event, ResponseWebSearchCallCompletedEvent):
             return None
+        elif str(getattr(event, "type", "")).startswith("response.image_generation_call."):
+            # Progress of the hosted image tool (and partial previews, when asked
+            # for): the picture arrives whole on the item's `output_item.done`.
+            return None
         elif isinstance(event, ResponseOutputItemDoneEvent):
             return self._handle_output_item_done(event)
         elif isinstance(event, ResponseCompletedEvent | ResponseIncompleteEvent):
@@ -606,6 +611,9 @@ class ResponseCollector(BaseCollector):
             self.content_blocks.add(event.item.id)
             if event.item.type == "tool_search_call":
                 return TimbalToolUse(id=event.item.id, name="tool_search", input="", is_server_tool_use=True)
+            if event.item.type == "image_generation_call":
+                # The provider's own image tool (GenerateImage's native mode).
+                return TimbalToolUse(id=event.item.id, name="generate_image", input="", is_server_tool_use=True)
             return None
         if isinstance(event.item, ResponseFunctionToolCall):
             self.content[event.item.id] = {
@@ -805,14 +813,14 @@ class ResponseCollector(BaseCollector):
     def _handle_output_item_done(self, event: ResponseOutputItemDoneEvent) -> None:
         """Handle output item done events from OpenAI."""
         if getattr(event.item, "type", None) in CustomContent.OPENAI_ITEMS:
-            # Stored verbatim: the next request replays them so the loaded tools stay callable.
+            # Keep hosted search items for replay and convert a completed picture to a persistable File.
             item = event.item
             value = item.model_dump(mode="json", exclude_none=True) if hasattr(item, "model_dump") else dict(item)
             if value.get("type") == "tool_search_output":
                 bid = self._usage_billing_id()
                 if bid:
                     get_run_context().update_usage(f"{bid}:tool_search_requests", 1)
-            self.content[item.id] = {"type": "openai_item", "value": value}
+            self.content[item.id] = {"type": "openai_item", "value": responses_content(value)}
             return TimbalContentBlockStop(id=item.id) if item.id in self.content_blocks else None
         if isinstance(event.item, ResponseFunctionWebSearch):
             bid = self._usage_billing_id()
@@ -951,7 +959,7 @@ class ResponseCollector(BaseCollector):
                 continue
             elif content_block["type"] == "openai_item":
                 if content_block["value"] is not None:
-                    content.append(CustomContent(value=content_block["value"]))
+                    content.append(content_block["value"])
             elif content_block["type"] == "thinking":
                 thinking = content_block.get("thinking") or ""
                 encrypted = content_block.get("encrypted_content")
