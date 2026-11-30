@@ -9,6 +9,7 @@ import math
 from contextlib import aclosing
 
 import pytest
+from pydantic import SecretStr
 from timbal import Agent, Tool
 from timbal.core import chat_session
 from timbal.core.chat_session import ChatSession
@@ -433,6 +434,74 @@ class TestTurnsRunWithTheirMessagesOptions:
             llm = next(e for e in session.log.peek()[0] if isinstance(e, OutputEvent) and e.path == "agent.llm")
             assert llm.input["base_url"] == "https://agent.invalid"
             assert llm.input["provider_params"] == {"service_tier": "default"}
+
+    @pytest.mark.parametrize("session_model", [None, "session/base"])
+    async def test_message_model_scopes_agent_run_defaults(self, session_model, monkeypatch):
+        primary_key = SecretStr("primary-test-value")
+        tenant_key = SecretStr("tenant-test-value")
+        resolved = []
+
+        async def tenant_api_key():
+            resolved.append("tenant")
+            return tenant_key
+
+        agent = Agent(
+            name="agent",
+            model="primary/base",
+            api_key=primary_key,
+            base_url="https://primary.invalid",
+            model_params={"tier": "primary"},
+            default_params={
+                "model": "tenant/base",
+                "api_key": tenant_api_key,
+                "base_url": "https://tenant.invalid",
+                "provider_params": {"tier": "tenant"},
+            },
+            tracing_provider=InMemoryTracingProvider,
+        )
+        calls = []
+
+        async def route(model, messages, api_key=None, base_url=None, provider_params=None, **_kwargs):
+            calls.append((model, api_key, base_url, provider_params))
+            async for chunk in answering("offline").stream(messages):
+                yield chunk
+
+        monkeypatch.setattr(agent._llm, "handler", route)
+        kwargs = {"model": session_model} if session_model else {}
+        async with ChatSession(agent, base_url="https://session.invalid", **kwargs) as session:
+            for turn, model in enumerate(("primary/new", "tenant/new", "third/new", "session/new"), 1):
+                session.send("hello", options={"model": model})
+                await records(session, "turn_finished", turn)
+            # The primary key stays on the internal LLM tool, never copied into the agent's root trace.
+            assert "api_key" not in root_outputs(session)[0].input
+
+        tenant_url = "https://tenant.invalid" if session_model else "https://session.invalid"
+        assert calls == [
+            ("primary/new", primary_key, "https://primary.invalid", {"tier": "primary"}),
+            ("tenant/new", tenant_key, tenant_url, {"tier": "tenant"}),
+            ("third/new", None, None, None),
+            ("session/new", None, "https://session.invalid" if session_model else None, None),
+        ]
+        assert resolved == ["tenant"]
+
+    async def test_overridden_callable_model_does_not_supply_provider_settings(self):
+        evaluated = []
+
+        def default_model():
+            evaluated.append("model")
+            return answering("runtime")
+
+        agent = make_agent(default_params={"model": default_model, "provider_params": {"tier": "runtime"}})
+        async with ChatSession(agent) as session:
+            session.send("hi", options=FAST)
+            await records(session, "turn_finished", 1)
+            session.send("again", options={"temperature": 0.2})
+            await records(session, "turn_finished", 2)
+            assert answers(session) == ["fast: hi", "runtime: again"]
+            calls = [e for e in session.log.peek()[0] if isinstance(e, OutputEvent) and e.path == "agent.llm"]
+            assert calls[0].input.get("provider_params") is None
+            assert calls[1].input["provider_params"] == {"tier": "runtime"}
+        assert evaluated == ["model"]
 
     async def test_a_resumed_turn_runs_with_the_options_it_started_with(self):
         async with ChatSession(make_agent()) as session:
