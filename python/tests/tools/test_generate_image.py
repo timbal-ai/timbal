@@ -549,7 +549,10 @@ def test_a_native_picture_is_replayed_to_responses_and_skipped_elsewhere():
     "provider,model,hosted",
     [
         ("openai", "gpt-6.2-sol", True),
+        ("openai", "gpt-5.5-2026-04-23", True),
         ("openai", "o3", False),
+        ("openai", "o3-2025-04-16", False),
+        ("xai", "grok-4.7-2026-04-23", False),
         ("xai", "grok-4", False),
         ("openai", "future-model", False),
         ("xai", "future-model", False),
@@ -730,6 +733,24 @@ async def test_public_image_download_checks_the_destination_and_streams_with_a_l
     with pytest.raises(gi.ImageRefused, match="could not be fetched or decoded"):
         await gi._picture("data:image/png;base64,A")
     assert len(requests) == 4
+
+
+async def test_dns_timeout_is_an_image_refusal(monkeypatch):
+    import asyncio
+
+    async def lookup(*_args, **_kwargs):
+        await asyncio.Future()
+
+    wait_for = asyncio.wait_for
+
+    async def expire(awaitable, *, timeout):
+        assert timeout > 0
+        return await wait_for(awaitable, timeout=0)
+
+    monkeypatch.setattr(asyncio.get_running_loop(), "getaddrinfo", lookup)
+    monkeypatch.setattr(asyncio, "wait_for", expire)
+    with pytest.raises(gi.ImageRefused, match="DNS lookup timed out"):
+        await gi._picture("https://pictures.example/image")
 
 
 async def test_agent_argument_approval_runs_before_image_generation(wire):

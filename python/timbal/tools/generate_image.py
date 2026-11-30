@@ -376,9 +376,12 @@ async def _public_image_response(source: str) -> httpx.Response:
     url = httpx.URL(source)
     if url.scheme != "https" or not url.host or url.userinfo:
         raise ImageRefused("Give a public HTTPS image URL without credentials.")
-    addresses = await asyncio.wait_for(
-        asyncio.get_running_loop().getaddrinfo(url.host, url.port or 443, type=socket.SOCK_STREAM), timeout=10
-    )
+    try:
+        addresses = await asyncio.wait_for(
+            asyncio.get_running_loop().getaddrinfo(url.host, url.port or 443, type=socket.SOCK_STREAM), timeout=10
+        )
+    except TimeoutError as exc:
+        raise ImageRefused("The image URL's DNS lookup timed out.") from exc
     ips = [ipaddress.ip_address(addr[4][0]) for addr in addresses]
     if not ips or any(not ip.is_global or ip.is_multicast or ip.is_reserved for ip in ips):
         raise ImageRefused("The image URL must have a public internet address.")
@@ -750,10 +753,9 @@ class GenerateImage(Tool):
         """Use the hosted tool when the provider, image model, and tool settings permit it."""
         if self.api_key is not None or self.via != "auto":
             return None
-        if (
-            model_name not in NATIVE_HOST_MODELS.get(provider, ())
-            or len({self.model, *(self.models or [])} - {None}) > 1
-        ):
+        # OpenAI's dated snapshots carry the hosted-tool capabilities of their base model.
+        host = re.sub(r"-[0-9]{4}-[0-9]{2}-[0-9]{2}$", "", model_name) if provider == "openai" else model_name
+        if host not in NATIVE_HOST_MODELS.get(provider, ()) or len({self.model, *(self.models or [])} - {None}) > 1:
             return None
         # A hosted call runs entirely at the provider. Local controls and hooks need a function call.
         if self.requires_approval or self.defer_loading or self.guardrails:
