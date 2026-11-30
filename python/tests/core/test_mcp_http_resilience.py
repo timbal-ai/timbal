@@ -846,6 +846,29 @@ class TestAnsweredWriter:
         await answered.send(SessionMessage(mcp_types.JSONRPCMessage(answer)))
         assert answered.answered and len(sent) == 1
 
+    async def test_server_request_ids_keep_their_json_types(self):
+        import anyio
+        from mcp.shared.message import SessionMessage
+        from timbal.core.mcp import _Answered, _Requests
+
+        class Writer:
+            async def send(self, item):
+                pass
+
+        requests = _Requests()
+        first = _Answered(Writer(), 10, requests)
+        second = _Answered(Writer(), 11, requests)
+        for call, callback_id in ((first, 1), (second, "1")):
+            call.scope = anyio.CancelScope()
+            question = mcp_types.JSONRPCRequest(jsonrpc="2.0", id=callback_id, method="roots/list")
+            await call.send(SessionMessage(mcp_types.JSONRPCMessage(question)))
+
+        assert requests.refused(1, httpx.Response(404))
+        assert first.failure is not None and second.failure is None
+        requests.done(first)
+        assert requests.refused("1", httpx.Response(502))
+        assert second.failure is not None and second.failure.code == 502
+
 
 _STATUS_TOOLS = ("fail", "healthy", "ok", "long", "resume", "hold", "silent", "pings", "asks")
 
@@ -952,8 +975,12 @@ class _StatusHandler(BaseHTTPRequestHandler):
         self._chunk(b"")
 
     def do_DELETE(self):
-        if not self._redirected():
-            self._send(204)
+        if self._redirected():
+            return
+        if self.headers.get("Mcp-Session-Id") == self.server.stalled_delete:
+            self.server.delete_started.set()
+            self.server.release_delete.wait(10)
+        self._send(204)
 
     def do_POST(self):
         server = self.server
@@ -986,6 +1013,7 @@ class _StatusHandler(BaseHTTPRequestHandler):
             }
             return self._json({"jsonrpc": "2.0", "id": body["id"], "result": result}, session=session)
         if session not in server.known:
+            server.unknown_methods.append(method)
             error = {"code": -32000, "message": "Bad Request: No valid session ID provided"}
             out = json.dumps({"jsonrpc": "2.0", "error": error, "id": None}).encode()
             return self._send(server.unknown_status, out, "application/json")
@@ -1030,6 +1058,8 @@ class _StatusHandler(BaseHTTPRequestHandler):
             if name == "long":  # answered once a ping came, and after any reset it led to
                 server.ping_started.wait(10)
                 time.sleep(0.3)
+            if server.expire_after_tool and session == "s1":
+                server.known.discard(session)
             return self._json({"jsonrpc": "2.0", "id": body["id"], "result": answer})
         server.request_id = body["id"]
         if name == "resume":
@@ -1043,7 +1073,9 @@ class _StatusHandler(BaseHTTPRequestHandler):
             ask = json.dumps({"jsonrpc": "2.0", "id": "r1", "method": "roots/list"}).encode()
             self._chunk(b"event: message\ndata: %s\n\n" % ask)
             server.pinged.wait(10)
-            if server.answer_status >= 400:  # the tool never got its answer: it waits
+            if server.optional_roots:
+                time.sleep(0.1)  # the refusal arrives before the tool finishes independently
+            elif server.answer_status >= 400:
                 return self._until_dropped(heartbeat=True)
             self._chunk(_CutStreamHandler._answer(body["id"]))
             self._chunk(b"")
@@ -1078,6 +1110,11 @@ def _status_server(**settings):
     )
     server.ping_started, server.ping_delays, server.ping_status, server.ping_headers = threading.Event(), [], None, {}
     server.status_headers = {}
+    server.unknown_methods = []
+    server.expire_after_tool = server.optional_roots = False
+    server.stalled_delete = None
+    server.delete_started = threading.Event()
+    server.release_delete = threading.Event()
     for key, value in settings.items():
         setattr(server, key, value)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
@@ -1203,6 +1240,34 @@ class TestStatusErrors:
                 assert (await _tool(client, "ok")).content[0].text == "answered"
                 assert server.calls == ["ok", "tools/list"]  # the tool ran once
             finally:
+                await client.close()
+
+    @pytest.mark.parametrize("unknown_status", [400, 404])
+    async def test_expired_session_during_validation_preserves_both_tool_results(self, unknown_status):
+        with _status_server(expire_after_tool=True, unknown_status=unknown_status) as (server, url):
+            client = MCPServer(name="st", transport="http", url=url)
+            try:
+                assert (await _tool(client, "ok")).content[0].text == "answered"
+                assert (await _tool(client, "ok")).content[0].text == "answered"
+                assert server.calls == ["ok", "ok", "tools/list"]
+                assert "tools/call" not in server.unknown_methods
+                assert server.inits == 2
+            finally:
+                await client.close()
+
+    async def test_stale_session_reset_can_reconnect_while_delete_is_unanswered(self):
+        with _status_server(stalled_delete="s1") as (server, url):
+            client = MCPServer(name="st", transport="http", url=url, timeout=1)
+            try:
+                await client.resolve()
+                server.known.clear()
+                with pytest.raises(McpError, match="HTTP 400"):
+                    await _tool(client, "ok", timeout=3)
+                assert server.delete_started.is_set()
+                assert (await _tool(client, "ok", timeout=3)).content[0].text == "answered"
+                assert server.inits == 2
+            finally:
+                server.release_delete.set()
                 await client.close()
 
     async def test_a_status_error_on_the_handshake_fails_the_connect_with_it(self):
@@ -1333,15 +1398,20 @@ class TestMessagesAlone:
             finally:
                 await client.close()
 
+    async def test_tool_can_answer_after_its_optional_callback_was_refused(self):
+        with _status_server(answer_status=404, optional_roots=True) as (server, url):
+            client = MCPServer(name="st", transport="http", url=url)
+            try:
+                assert (await _tool(client, "asks")).content[0].text == "answered"
+                assert server.calls.count("asks") == 1 and server.pings == 0
+            finally:
+                await client.close()
+
     @pytest.mark.parametrize("answer_status", [502, 404, 202])
-    async def test_a_call_whose_server_request_could_not_be_answered_fails_at_once(self, answer_status):
-        """The server asks the client something during a call (``roots/list``) and its tool waits for the answer. Our
-        answer's POST gets a ``502``: the server never got it, so the call fails with that status at once and its
-        stream is let go of, instead of waiting its whole timeout; the session stays up. Also a ``404``, on which the
-        SDK returns quietly for a message that is not a request. Answered, the call gets its result (reviews of
-        #344)."""
+    async def test_an_unanswered_tool_reports_its_callback_refusal_at_its_deadline(self, answer_status):
+        """A required roots/list reply was refused. Its tool stays pending until its deadline, then reports the status."""
         with _status_server(answer_status=answer_status) as (server, url):
-            client = MCPServer(name="st", transport="http", url=url, timeout=60)
+            client = MCPServer(name="st", transport="http", url=url, timeout=1)
             try:
                 if answer_status == 202:
                     assert (await _tool(client, "asks")).content[0].text == "answered"
