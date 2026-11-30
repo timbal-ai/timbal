@@ -1255,6 +1255,39 @@ class TestStatusErrors:
             finally:
                 await client.close()
 
+    @pytest.mark.parametrize("status", [503, 500, 408, 429])
+    async def test_a_passing_failure_of_the_listing_after_a_tool_does_not_hold_its_result(self, status):
+        """The ``tools/list`` sent to validate a tool's result fails with a status a session that was just answering
+        gives in passing: the result is returned at once and the session kept. Checked with a ping, a server slow to
+        answer it held the finished result for up to 10 s."""
+        with _status_server(failing_lists=1, list_status=status, ping_delays=[5]) as (server, url):
+            client = MCPServer(name="st", transport="http", url=url, timeout=60)
+            try:
+                started = time.monotonic()
+                assert (await _tool(client, "ok", 30)).content[0].text == "answered"
+                assert time.monotonic() - started < 1
+                assert server.calls == ["ok", "tools/list"] and server.pings == 0
+                assert (await _tool(client, "ok")).content[0].text == "answered"
+                assert server.inits == 1
+            finally:
+                await client.close()
+
+    async def test_a_session_checked_after_a_tool_holds_its_result_briefly_at_most(self):
+        """The listing after a tool gets a ``400``, which can mean the server no longer knows the session, so the
+        session is pinged; a server slow to answer the ping holds the result for ``_AFTER_ANSWER_CHECK_S`` (1 s) at
+        most, and the session, not found gone, is kept."""
+        with _status_server(failing_lists=1, list_status=400, ping_delays=[5]) as (server, url):
+            client = MCPServer(name="st", transport="http", url=url, timeout=60)
+            try:
+                started = time.monotonic()
+                assert (await _tool(client, "ok", 30)).content[0].text == "answered"
+                assert time.monotonic() - started < 2.5
+                assert server.pings == 1
+                assert (await _tool(client, "ok")).content[0].text == "answered"
+                assert server.inits == 1
+            finally:
+                await client.close()
+
     async def test_stale_session_reset_can_reconnect_while_delete_is_unanswered(self):
         with _status_server(stalled_delete="s1") as (server, url):
             client = MCPServer(name="st", transport="http", url=url, timeout=1)

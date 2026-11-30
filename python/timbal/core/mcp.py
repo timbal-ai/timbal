@@ -297,6 +297,10 @@ status (at most the request's own ``timeout``)."""
 _RESET_DELETE_TIMEOUT_S = 1.0
 """Maximum grace for HTTP teardown when replacing an unusable session."""
 
+_AFTER_ANSWER_CHECK_S = 1.0
+"""How long a tool's result may wait, at most, for the ping that checks its session after the ``tools/list`` sent to
+validate it failed (``MCPServer._retire_after_answer``)."""
+
 
 def _status_error(response: httpx.Response, about: str = "") -> mcp_types.ErrorData:
     """The error ``_fail_unanswered`` sends a request whose POST got an error status, or whose stream carried a server's
@@ -2464,6 +2468,25 @@ class MCPServer(ToolSet):
         await self._reset_session(owner, timeout)
         return True
 
+    async def _retire_after_answer(
+        self,
+        session: ClientSession,
+        owner: asyncio.Task | None,
+        error: McpError | anyio.BrokenResourceError | anyio.ClosedResourceError,
+        timeout: float | None,
+    ) -> None:
+        """A tool answered, and the ``tools/list`` the SDK then sent to validate its result failed
+        (``_keep_tool_results``): retire the session if that failure says it is gone, without holding the result long.
+        The session was answering a moment ago, so a ``5xx``, ``408`` or ``429`` is taken for a passing failure and
+        checks nothing: pinged, a slow server held the finished result for up to ``_PING_TIMEOUT_S``. "Session
+        terminated" and a writer gone reset it at once; another ``4xx`` (one that can mean the server no longer knows
+        the session) is checked with a ping and a reset bounded by ``_AFTER_ANSWER_CHECK_S``."""
+        status = _http_status(error) if isinstance(error, McpError) else None
+        if status is not None and (status >= 500 or status in (408, 429)):
+            return
+        bound = _AFTER_ANSWER_CHECK_S if timeout is None else min(timeout, _AFTER_ANSWER_CHECK_S)
+        await self._reset_if_unusable(session, owner, error, bound)
+
     async def _request(
         self,
         send: Callable[[ClientSession], Awaitable[T]],
@@ -2597,7 +2620,7 @@ class MCPServer(ToolSet):
                 raise
             if state.schema_error is not None:
                 # The tool has already answered. Retire its session if needed, without ever replaying the tool.
-                await self._reset_if_unusable(session, owner, state.schema_error, timeout)
+                await self._retire_after_answer(session, owner, state.schema_error, timeout)
             return result
 
     def _request_error(self, what: str, error: mcp_types.ErrorData) -> McpError:
