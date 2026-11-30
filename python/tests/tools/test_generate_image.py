@@ -811,6 +811,39 @@ async def test_public_download_uses_custom_ca_and_falls_back_to_a_second_address
     assert contexts == [{"cafile": certifi.where()}]
 
 
+async def test_connection_attempts_share_one_download_deadline(monkeypatch, wire):
+    import asyncio
+
+    import httpx
+
+    loop = asyncio.get_running_loop()
+    addresses = [f"8.8.8.{n}" for n in range(1, 13)]
+
+    async def resolve(_host, port, **_kwargs):
+        return [(None, None, None, None, (ip, port)) for ip in addresses]
+
+    monkeypatch.setattr(loop, "getaddrinfo", resolve)
+    clock = loop.time
+    elapsed = 0.0
+    monkeypatch.setattr(loop, "time", lambda: clock() + elapsed)
+    attempted = []
+
+    async def unreachable(request):
+        nonlocal elapsed
+        attempted.append(request.url.host)
+        elapsed += request.extensions["timeout"]["connect"]
+        # Yield to the loop so pending deadlines fire at the simulated time.
+        await asyncio.sleep(0.001)
+        raise httpx.ConnectTimeout("unreachable", request=request)
+
+    client = httpx.AsyncClient
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **kw: client(transport=httpx.MockTransport(unreachable), **kw))
+    with pytest.raises(gi.ImageRefused, match="download timed out"):
+        await gi.generate_image("edit", images=["https://pictures.example/img"])
+    assert attempted == addresses[:6]
+    assert elapsed == 30 and wire.sent == []
+
+
 async def test_dns_timeout_is_an_image_refusal(monkeypatch):
     import asyncio
 

@@ -101,6 +101,7 @@ BACKGROUNDS = ("auto", "transparent", "opaque")
 # Pictures one call takes: the one to change and its references.
 MAX_IMAGES = 5
 MAX_IMAGE_BYTES = 20 * 1024 * 1024
+DOWNLOAD_TIMEOUT_S = 30.0
 # OpenAI's image tool runs inside a Responses call: the cheapest mainline
 # model, as it only passes the request on.
 OPENAI_HOST_MODEL = "gpt-5.6-luna"
@@ -413,7 +414,8 @@ async def _public_image_response(source: str) -> httpx.Response:
     # Keep the original TLS identity and HTTP virtual host.
     headers = {"Host": url.netloc.decode("ascii"), "Accept-Encoding": "identity"}
     verify = httpx.create_ssl_context(trust_env=True)
-    async with httpx.AsyncClient(verify=verify, trust_env=False, timeout=30) as client:
+    timeout = httpx.Timeout(DOWNLOAD_TIMEOUT_S, connect=5.0)
+    async with httpx.AsyncClient(verify=verify, trust_env=False, timeout=timeout) as client:
         # Retry only connection failures, across addresses validated by the same DNS lookup.
         for ip in ips:
             try:
@@ -432,9 +434,15 @@ async def _public_image_response(source: str) -> httpx.Response:
 
 async def _download_picture(source: str) -> tuple[bytes, str]:
     signed = _SignedContentUrl.resolve(source)
-    response = (
-        await _get_signed_content(signed, _public_image_response) if signed else await _public_image_response(source)
-    )
+    try:
+        # DNS, any signed URL refresh, all connection attempts, and the body share one budget.
+        async with asyncio.timeout(DOWNLOAD_TIMEOUT_S):
+            if signed:
+                response = await _get_signed_content(signed, _public_image_response)
+            else:
+                response = await _public_image_response(source)
+    except TimeoutError as exc:
+        raise ImageRefused("The image download timed out.") from exc
     response.raise_for_status()
     mime = response.headers["content-type"].partition(";")[0].strip().lower()
     if mime in ("", "application/octet-stream", "binary/octet-stream"):
