@@ -50,7 +50,7 @@ from ..state.chat_store import (
 from ..types.approval import ApprovalResolution, Cancel
 from ..types.content import TextContent
 from ..types.events import OutputEvent
-from ..types.message import RUNTIME_SOURCE, USER_MESSAGE_KIND, Message
+from ..types.message import RUNTIME_SOURCE, Message
 from .peers import _leave_on_close
 from .runnable import ATTENDED_TRIGGER_KINDS, _own_copy
 from .session_scheduler import (
@@ -388,23 +388,13 @@ def _load_run_options(stored: Any) -> dict[str, Any] | None:
         return None
 
 
-def _parked_message_options(root: Any, prompt_metadata: dict[str, Any] | None) -> dict[str, Any] | None:
-    metadata = root.metadata or {}
-    record = metadata.get("message_options")
+def _parked_message_options(root: Any) -> dict[str, Any] | None:
+    """The message options the parked run ``root`` ran with, for its resume: the record the runtime wrote on its root
+    (``record_message_options``), stamped with that root's own call id. Not its trigger, which a caller can set
+    (``POST /run``'s ``context.trigger``), nor a ``message_options`` key an agent's own metadata brought."""
+    record = (root.metadata or {}).get("message_options")
     if isinstance(record, dict) and record.get("call_id") == root.call_id:
         return _load_run_options(record.get("options"))
-
-    # Early traces only recorded the choice on the trigger. Require a session-generated prompt and
-    # corroborate the fields against the actual run input before using them on a resume.
-    kind = (prompt_metadata or {}).get("kind")
-    trigger = metadata.get("trigger")
-    if kind not in (USER_MESSAGE_KIND, RECOVERY_KIND) or not isinstance(trigger, dict):
-        return None
-    if trigger.get("kind") not in (kind, "resume"):
-        return None
-    options = _load_run_options(trigger.get("options"))
-    if options and all((root.input or {}).get(key) == value for key, value in options.items()):
-        return options
     return None
 
 
@@ -2862,7 +2852,7 @@ class ChatSession:
         # Its question is this session's to answer: not lent to a call while it waits (see SessionScheduler).
         self._scheduler.note_parked(context.id)
         meta = prompt.get("metadata") if isinstance(prompt, dict) else getattr(prompt, "metadata", None)
-        run_options = _parked_message_options(root, meta)
+        run_options = _parked_message_options(root)
         if meta and meta.get("kind") in (WAKE_KIND, RECOVERY_KIND):
             self._last_options = replace(self._wake_options(meta, context._trace), run_options=run_options)
         elif handed_over:

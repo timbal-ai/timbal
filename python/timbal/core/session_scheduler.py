@@ -84,6 +84,9 @@ def apply_message_options(kwargs: dict[str, Any], options: dict[str, Any] | None
 
 
 def record_message_options(root: Any, options: dict[str, Any] | None) -> None:
+    """Note on the run's root span the message options it runs with: a session opened on the run later (parked on
+    a question) resumes it with them (``ChatSession._park_on``). Stamped with the root's call id, so a
+    ``message_options`` key the agent's own metadata brought is never read as this record."""
     if options:
         root.metadata["message_options"] = {"call_id": root.call_id, "options": dict(options)}
 

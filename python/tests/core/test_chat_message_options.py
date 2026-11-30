@@ -10,7 +10,7 @@ from contextlib import aclosing
 
 import pytest
 from timbal import Agent, Tool
-from timbal.core import chat_session, session_scheduler
+from timbal.core import chat_session
 from timbal.core.chat_session import ChatSession
 from timbal.core.session_scheduler import take_followup
 from timbal.core.test_model import TestModel
@@ -657,12 +657,9 @@ class TestRestored:
         assert started["trigger"]["options"] == {"model": "test/held"}
         await restored.close()
 
-    @pytest.mark.parametrize("legacy_trace", [False, True])
-    async def test_a_session_opened_on_a_parked_run_resumes_it_on_its_model(self, db, monkeypatch, legacy_trace):
+    async def test_a_session_opened_on_a_parked_run_resumes_it_on_its_model(self, db):
         """No snapshot: a session continuing a run (``parent_id=``) reads what it ran with from its trace."""
         provider, _ = db
-        if legacy_trace:
-            monkeypatch.setattr(session_scheduler, "record_message_options", lambda _root, _options: None)
         async with ChatSession(make_agent(provider)) as first:
             first.send("pay", options=FAST)
             await records(first, "turn_finished", 1)
