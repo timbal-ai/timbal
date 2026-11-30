@@ -297,10 +297,6 @@ status (at most the request's own ``timeout``)."""
 _RESET_DELETE_TIMEOUT_S = 1.0
 """Maximum grace for HTTP teardown when replacing an unusable session."""
 
-_AFTER_ANSWER_CHECK_S = 1.0
-"""How long a tool's result may wait, at most, for the ping that checks its session after the ``tools/list`` sent to
-validate it failed (``MCPServer._retire_after_answer``)."""
-
 
 def _status_error(response: httpx.Response, about: str = "") -> mcp_types.ErrorData:
     """The error ``_fail_unanswered`` sends a request whose POST got an error status, or whose stream carried a server's
@@ -352,6 +348,14 @@ def _normalized_id(request_id: Any) -> Any:
         with contextlib.suppress(ValueError):
             return int(request_id)
     return request_id
+
+
+@dataclass(frozen=True)
+class _SessionCheck:
+    """One check shared by requests about to reuse this HTTP session."""
+
+    lock: asyncio.Lock
+    must_reset: bool
 
 
 @dataclass
@@ -1602,6 +1606,7 @@ class MCPServer(ToolSet):
     _owners_closing: set[asyncio.Task] = PrivateAttr(default_factory=set)
     _session_closed: asyncio.Event | None = PrivateAttr(default=None)
     _http_transport_scope: anyio.CancelScope | None = PrivateAttr(default=None)
+    _pending_session_check: _SessionCheck | None = PrivateAttr(default=None)
     _get_session_id: Callable[[], str | None] | None = PrivateAttr(default=None)
     _tools_cache: list[Runnable] | None = PrivateAttr(default=None)
     _tools_cache_run_id: str | None = PrivateAttr(default=None)
@@ -2243,6 +2248,7 @@ class MCPServer(ToolSet):
         self._session_task = None
         self._session_closed = None
         self._http_transport_scope = None
+        self._pending_session_check = None
         self._get_session_id = None
         if owner is not None and self._owner_task is owner:
             self._owner_task = None
@@ -2280,6 +2286,12 @@ class MCPServer(ToolSet):
         if error is not None:
             logger.error("Error closing MCP connection", server=self.name, error=_describe_error(error))
 
+    def _bound_http_teardown(self, timeout: float | None) -> None:
+        # httpx closes outside this scope even if the SDK's DELETE reaches its deadline.
+        if self._http_transport_scope is not None:
+            grace = _RESET_DELETE_TIMEOUT_S if timeout is None else min(timeout, _RESET_DELETE_TIMEOUT_S)
+            self._http_transport_scope.deadline = anyio.current_time() + grace
+
     async def _reset_session(self, task: asyncio.Task | None, timeout: float | None = None) -> None:
         """Tear down the session owned by ``task`` (if it is still current) so the next ``_connect()`` reopens.
 
@@ -2292,11 +2304,7 @@ class MCPServer(ToolSet):
                 if self._session_task is not task:
                     return  # somebody else already replaced or dropped it
                 closed = self._session_closed
-                if self._http_transport_scope is not None:
-                    # Give DELETE a chance to release server resources without holding the connection lock forever.
-                    # The httpx client closes outside this scope even when the SDK's teardown reaches the deadline.
-                    grace = _RESET_DELETE_TIMEOUT_S if timeout is None else min(timeout, _RESET_DELETE_TIMEOUT_S)
-                    self._http_transport_scope.deadline = anyio.current_time() + grace
+                self._bound_http_teardown(timeout)
                 self._owners_closing.add(task)  # before the refs go, as in close()
                 task.add_done_callback(self._owners_closing.discard)
                 self._forget_session()
@@ -2419,7 +2427,9 @@ class MCPServer(ToolSet):
                     self._forget_session()
                 return await self._open_session()
 
-    async def _session_gone(self, session: ClientSession, owner: asyncio.Task | None, timeout: float | None) -> bool:
+    async def _session_gone(
+        self, session: ClientSession, owner: asyncio.Task | None, timeout: float | None
+    ) -> bool | None:
         """Whether ``session``, one of whose requests just got an error status, is gone (#344): asked for a ``ping``, it
         gets an error status too (a server, or a gateway whose backend for this session id went away, that answers a
         session it does not know with something other than ``404``: the TypeScript SDK's example answers ``400``, a load
@@ -2427,8 +2437,8 @@ class MCPServer(ToolSet):
         ended or was replaced meanwhile (another call's reset, ``close()``): the ping is raced against its owner task,
         as ``_request`` races a request, since a transport torn down under it leaves it unanswered. A ping it answers,
         with an error of the server's own included, keeps it, as does one told to try later (``_try_later``: a rate
-        limit is no sign the session is gone, and a reset would fail every call in flight on it) or one with no answer
-        within ``_PING_TIMEOUT_S`` (or the request's ``timeout``, when shorter): no evidence either way. Kept when dead,
+        limit is no sign the session is gone, and a reset would fail every call in flight on it). No answer within
+        ``_PING_TIMEOUT_S`` (or the request's shorter ``timeout``) gives ``None``. Kept when dead,
         every later request failed with its status until ``close()``; reset when alive, every call in flight on it
         failed with it."""
         if owner is None or self._session_task is not owner or owner.done():
@@ -2440,52 +2450,57 @@ class MCPServer(ToolSet):
         finally:
             if not ping.done():
                 ping.cancel()
-        refused = False
+        refused = None
         if ping in done:
             try:
                 ping.result()
+                refused = False
             except McpError as error:
                 refused = not _try_later(error) and (_http_status(error) is not None or _is_session_terminated(error))
             except Exception as error:
                 logger.debug("MCP ping after an error status failed", server=self.name, error=_describe_error(error))
-        return refused or owner.done() or self._session_task is not owner
+        if owner.done() or self._session_task is not owner:
+            return True
+        return refused
 
-    async def _reset_if_unusable(
-        self,
-        session: ClientSession,
-        owner: asyncio.Task | None,
-        error: McpError | anyio.BrokenResourceError | anyio.ClosedResourceError,
-        timeout: float | None,
-    ) -> bool:
-        """Check ambiguous HTTP statuses before retiring the session used by this request."""
-        if isinstance(error, McpError) and not _is_session_terminated(error):
-            if (
-                _http_status(error) is None
-                or _try_later(error)
-                or not await self._session_gone(session, owner, timeout)
-            ):
-                return False
-        await self._reset_session(owner, timeout)
-        return True
-
-    async def _retire_after_answer(
-        self,
-        session: ClientSession,
-        owner: asyncio.Task | None,
-        error: McpError | anyio.BrokenResourceError | anyio.ClosedResourceError,
-        timeout: float | None,
+    def _note_schema_failure(
+        self, owner: asyncio.Task | None, error: McpError | anyio.BrokenResourceError | anyio.ClosedResourceError
     ) -> None:
-        """A tool answered, and the ``tools/list`` the SDK then sent to validate its result failed
-        (``_keep_tool_results``): retire the session if that failure says it is gone, without holding the result long.
-        The session was answering a moment ago, so a ``5xx``, ``408`` or ``429`` is taken for a passing failure and
-        checks nothing: pinged, a slow server held the finished result for up to ``_PING_TIMEOUT_S``. "Session
-        terminated" and a writer gone reset it at once; another ``4xx`` (one that can mean the server no longer knows
-        the session) is checked with a ping and a reset bounded by ``_AFTER_ANSWER_CHECK_S``."""
-        status = _http_status(error) if isinstance(error, McpError) else None
-        if status is not None and (status >= 500 or status in (408, 429)):
+        """Return the finished tool's result immediately. Check this session before dispatching another request."""
+        if owner is None or self._session_task is not owner:
             return
-        bound = _AFTER_ANSWER_CHECK_S if timeout is None else min(timeout, _AFTER_ANSWER_CHECK_S)
-        await self._reset_if_unusable(session, owner, error, bound)
+        must_reset = not isinstance(error, McpError) or _is_session_terminated(error)
+        if isinstance(error, McpError) and not must_reset and (_http_status(error) is None or _try_later(error)):
+            return
+        pending = self._pending_session_check
+        if pending is None or not pending.must_reset:
+            # A ping started before this failure cannot clear it. Keep concurrent probes on the same lock.
+            self._pending_session_check = _SessionCheck(pending.lock if pending else asyncio.Lock(), must_reset)
+
+    async def _check_before_reuse(
+        self, check: _SessionCheck, session: ClientSession, owner: asyncio.Task | None, timeout: float | None
+    ) -> None:
+        try:
+            async with asyncio.timeout(timeout):
+                await check.lock.acquire()
+        except TimeoutError:
+            raise TimeoutError(f"MCP server '{self._label}': timed out waiting for the session check") from None
+        try:
+            if self._pending_session_check is not check:
+                return  # another caller checked this session, or it was closed
+            if not check.must_reset:
+                gone = await self._session_gone(session, owner, timeout)
+                if self._pending_session_check is not check:
+                    return
+                if gone is False:
+                    self._pending_session_check = None
+                    return
+                if gone is None and self._calls_on(session):
+                    # An unanswered probe cannot justify interrupting a tool already executing on this session.
+                    raise TimeoutError(f"MCP server '{self._label}': could not verify the session before reuse")
+            await self._reset_session(owner, timeout)
+        finally:
+            check.lock.release()
 
     async def _request(
         self,
@@ -2543,6 +2558,9 @@ class MCPServer(ToolSet):
         while True:
             session = await self._connect(what)
             owner = self._session_task
+            if (check := self._pending_session_check) is not None:
+                await self._check_before_reuse(check, session, owner, timeout)
+                continue  # reacquire the checked session or its replacement before sending
             abort = call.abort if call is not None else None
             if call is not None:
                 call.session = session  # before the request can reach the server
@@ -2591,7 +2609,9 @@ class MCPServer(ToolSet):
                 status = _http_status(e)
                 if status is not None:  # its POST got an error status (#344): the request's own failure
                     later = _try_later(e)  # nothing to find out, and nothing to ask again now
-                    gone = await self._reset_if_unusable(session, owner, e, timeout)
+                    gone = not later and await self._session_gone(session, owner, timeout)
+                    if gone:
+                        await self._reset_session(owner, timeout)
                     if idempotent and not asked_again and not later and (gone or status >= 500 or status == 408):
                         asked_again = True
                         logger.warning("MCP request got an error status; retrying", server=self.name, what=what)
@@ -2619,8 +2639,7 @@ class MCPServer(ToolSet):
                     continue
                 raise
             if state.schema_error is not None:
-                # The tool has already answered. Retire its session if needed, without ever replaying the tool.
-                await self._retire_after_answer(session, owner, state.schema_error, timeout)
+                self._note_schema_failure(owner, state.schema_error)
             return result
 
     def _request_error(self, what: str, error: mcp_types.ErrorData) -> McpError:
@@ -3228,6 +3247,8 @@ class MCPServer(ToolSet):
     async def _close_session_here(self) -> None:
         async with self._get_tools_lock(), self._get_lock():
             task, closed = self._session_task, self._session_closed
+            if self._pending_session_check is not None:
+                self._bound_http_teardown(self.timeout)
             if task is not None:
                 # Recorded before the refs go: a close() on another thread sees the session or its owner, never
                 # neither (it would take the locks on its own loop instead of refusing).

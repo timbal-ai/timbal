@@ -993,6 +993,8 @@ class _StatusHandler(BaseHTTPRequestHandler):
         method, session = body.get("method"), self.headers.get("Mcp-Session-Id")
         if method == "ping":
             server.ping_started.set()
+            if server.pings == 0 and server.release_first_ping is not None:
+                server.release_first_ping.wait(10)
             delays = server.ping_delays
             deadline = time.monotonic() + (delays[server.pings] if server.pings < len(delays) else 0)
             server.pings += 1
@@ -1110,6 +1112,7 @@ def _status_server(**settings):
     )
     server.ping_started, server.ping_delays, server.ping_status, server.ping_headers = threading.Event(), [], None, {}
     server.status_headers = {}
+    server.release_first_ping = None
     server.unknown_methods = []
     server.expire_after_tool = server.optional_roots = False
     server.stalled_delete = None
@@ -1242,9 +1245,12 @@ class TestStatusErrors:
             finally:
                 await client.close()
 
-    @pytest.mark.parametrize("unknown_status", [400, 404])
-    async def test_expired_session_during_validation_preserves_both_tool_results(self, unknown_status):
-        with _status_server(expire_after_tool=True, unknown_status=unknown_status) as (server, url):
+    @pytest.mark.parametrize(("unknown_status", "ping_delay"), [(400, 1.2), (404, 0), (502, 0), (503, 0), (408, 0)])
+    async def test_expired_session_during_validation_preserves_both_tool_results(self, unknown_status, ping_delay):
+        with _status_server(expire_after_tool=True, unknown_status=unknown_status, ping_delays=[ping_delay]) as (
+            server,
+            url,
+        ):
             client = MCPServer(name="st", transport="http", url=url)
             try:
                 assert (await _tool(client, "ok")).content[0].text == "answered"
@@ -1255,36 +1261,118 @@ class TestStatusErrors:
             finally:
                 await client.close()
 
-    @pytest.mark.parametrize("status", [503, 500, 408, 429])
-    async def test_a_passing_failure_of_the_listing_after_a_tool_does_not_hold_its_result(self, status):
-        """The ``tools/list`` sent to validate a tool's result fails with a status a session that was just answering
-        gives in passing: the result is returned at once and the session kept. Checked with a ping, a server slow to
-        answer it held the finished result for up to 10 s."""
-        with _status_server(failing_lists=1, list_status=status, ping_delays=[5]) as (server, url):
-            client = MCPServer(name="st", transport="http", url=url, timeout=60)
+    @pytest.mark.parametrize(
+        ("status", "headers", "expected_pings"),
+        [(500, {}, 1), (503, {}, 1), (408, {}, 1), (429, {}, 0), (503, {"Retry-After": "1"}, 0)],
+    )
+    async def test_concurrent_calls_share_the_check_after_a_validation_failure(self, status, headers, expected_pings):
+        with _status_server(failing_lists=1, list_status=status, status_headers=headers, ping_delays=[0.2]) as (
+            server,
+            url,
+        ):
+            client = MCPServer(name="st", transport="http", url=url)
             try:
-                started = time.monotonic()
-                assert (await _tool(client, "ok", 30)).content[0].text == "answered"
-                assert time.monotonic() - started < 1
-                assert server.calls == ["ok", "tools/list"] and server.pings == 0
                 assert (await _tool(client, "ok")).content[0].text == "answered"
-                assert server.inits == 1
+                assert server.pings == 0
+                results = await asyncio.gather(_tool(client, "ok"), _tool(client, "ok"))
+                assert [r.content[0].text for r in results] == ["answered", "answered"]
+                assert server.pings == expected_pings and server.inits == 1
             finally:
                 await client.close()
 
-    async def test_a_session_checked_after_a_tool_holds_its_result_briefly_at_most(self):
-        """The listing after a tool gets a ``400``, which can mean the server no longer knows the session, so the
-        session is pinged; a server slow to answer the ping holds the result for ``_AFTER_ANSWER_CHECK_S`` (1 s) at
-        most, and the session, not found gone, is kept."""
-        with _status_server(failing_lists=1, list_status=400, ping_delays=[5]) as (server, url):
-            client = MCPServer(name="st", transport="http", url=url, timeout=60)
+    async def test_completed_result_is_returned_before_a_slow_probe_and_stalled_delete(self):
+        with _status_server(expire_after_tool=True, unknown_status=400, ping_delays=[0.75], stalled_delete="s1") as (
+            server,
+            url,
+        ):
+            client = MCPServer(name="st", transport="http", url=url)
             try:
-                started = time.monotonic()
-                assert (await _tool(client, "ok", 30)).content[0].text == "answered"
-                assert time.monotonic() - started < 2.5
-                assert server.pings == 1
                 assert (await _tool(client, "ok")).content[0].text == "answered"
-                assert server.inits == 1
+                assert not server.ping_started.is_set() and not server.delete_started.is_set()
+                assert (await _tool(client, "ok")).content[0].text == "answered"
+                assert server.delete_started.is_set() and server.inits == 2
+                assert "tools/call" not in server.unknown_methods
+            finally:
+                server.release_delete.set()
+                await client.close()
+
+    async def test_cancelled_session_check_is_retried_before_dispatch(self):
+        with _status_server(expire_after_tool=True, unknown_status=502, ping_delays=[2]) as (server, url):
+            client = MCPServer(name="st", transport="http", url=url)
+            try:
+                assert (await _tool(client, "ok")).content[0].text == "answered"
+                checking = asyncio.create_task(_tool(client, "ok"))
+                await until(server.ping_started.is_set, 5)
+                with pytest.raises(TimeoutError, match="timed out waiting for the session check"):
+                    await client._request(lambda s: s.call_tool("ok", {}), what="tools/call", timeout=0.1)
+                checking.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await checking
+                assert (await _tool(client, "ok")).content[0].text == "answered"
+                assert server.calls.count("ok") == 2 and "tools/call" not in server.unknown_methods
+            finally:
+                await client.close()
+
+    async def test_a_ping_cannot_clear_a_validation_failure_that_happened_after_it_started(self):
+        release_ping = threading.Event()
+        with _status_server(failing_lists=2, list_status=502, release_first_ping=release_ping) as (server, url):
+            client = MCPServer(name="st", transport="http", url=url)
+            other = asyncio.create_task(_tool(client, "healthy"))
+            tasks = [other]
+            try:
+                await until(lambda: "healthy" in server.calls, 5)
+                assert (await _tool(client, "ok")).content[0].text == "answered"
+                checking = asyncio.create_task(_tool(client, "ok"))
+                tasks.append(checking)
+                await until(server.ping_started.is_set, 5)
+                server.failed.set()  # let the other tool answer and its validation listing fail
+                assert (await other).content[0].text == "answered"
+                release_ping.set()
+                assert (await checking).content[0].text == "answered"
+                assert server.pings == 2 and server.inits == 1
+            finally:
+                release_ping.set()
+                server.failed.set()
+                await asyncio.gather(*tasks, return_exceptions=True)
+                await client.close()
+
+    async def test_close_before_reuse_bounds_teardown_without_probing(self):
+        with _status_server(expire_after_tool=True, unknown_status=400, stalled_delete="s1") as (server, url):
+            client = MCPServer(name="st", transport="http", url=url)
+            try:
+                assert (await _tool(client, "ok")).content[0].text == "answered"
+                await asyncio.wait_for(client.close(), 3)
+                assert server.delete_started.is_set() and server.pings == 0
+            finally:
+                server.release_delete.set()
+                await client.close()
+
+    async def test_unanswered_probe_preserves_an_executing_tool(self):
+        with _status_server(failing_lists=1, list_status=502, ping_delays=[2]) as (server, url):
+            client = MCPServer(name="st", transport="http", url=url)
+            healthy = client._make_tool(mcp_types.Tool(name="healthy", inputSchema={}))
+            executing = asyncio.create_task(healthy.handler())
+            try:
+                await until(lambda: "healthy" in server.calls, 5)
+                assert (await _tool(client, "ok")).content[0].text == "answered"
+                with pytest.raises(TimeoutError, match="could not verify the session before reuse"):
+                    await client._request(lambda s: s.call_tool("ok", {}), what="tools/call", timeout=0.2)
+                server.failed.set()
+                assert await executing == "answered"
+                assert (await _tool(client, "ok")).content[0].text == "answered"
+                assert server.calls.count("ok") == 2 and server.inits == 1
+            finally:
+                server.failed.set()
+                await asyncio.gather(executing, return_exceptions=True)
+                await client.close()
+
+    async def test_unanswered_probe_replaces_an_idle_suspect_session(self):
+        with _status_server(expire_after_tool=True, unknown_status=502, ping_delays=[2]) as (server, url):
+            client = MCPServer(name="st", transport="http", url=url, timeout=0.5)
+            try:
+                assert (await _tool(client, "ok")).content[0].text == "answered"
+                assert (await _tool(client, "ok")).content[0].text == "answered"
+                assert server.inits == 2 and "tools/call" not in server.unknown_methods
             finally:
                 await client.close()
 
