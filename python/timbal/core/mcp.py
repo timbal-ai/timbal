@@ -286,6 +286,61 @@ def _stream_ended(error: BaseException) -> bool:
     )
 
 
+_HTTP_STATUS_KEY = "timbal_http_status"
+_RETRY_AFTER_KEY = "timbal_retry_after"
+
+_PING_TIMEOUT_S = 10.0
+"""How long ``MCPServer._session_gone`` waits for the ping it sends a session one of whose requests got an error
+status (at most the request's own ``timeout``)."""
+
+
+_RESET_DELETE_TIMEOUT_S = 1.0
+"""Maximum grace for HTTP teardown when replacing an unusable session."""
+
+
+def _status_error(response: httpx.Response, about: str = "") -> mcp_types.ErrorData:
+    """The error ``_fail_unanswered`` sends a request whose POST got an error status, or whose stream carried a server's
+    request our answer to which got one (``about`` says so): the status is its code, as the SDK's own ``408`` for a
+    request that timed out."""
+    status = response.status_code
+    message = f"{about}HTTP {status} {response.reason_phrase}".rstrip()
+    data: dict[str, Any] = {_HTTP_STATUS_KEY: status}
+    if "retry-after" in response.headers:
+        data[_RETRY_AFTER_KEY] = response.headers["retry-after"]
+    return mcp_types.ErrorData(code=status, message=message, data=data)
+
+
+def _http_status(error: BaseException) -> int | None:
+    """The status of the error ``_fail_unanswered`` sent for a request whose POST got one (``_status_error``)."""
+    if not isinstance(error, McpError) or error.error is None:
+        return None
+    data = error.error.data
+    if isinstance(data, dict) and data.get(_HTTP_STATUS_KEY) == error.error.code:
+        return error.error.code
+    return None
+
+
+def _try_later(error: McpError) -> bool:
+    """Whether an error status says to try again later: ``429``, or a ``503`` with ``Retry-After`` (a rate limit, a
+    server shedding load): no sign the session is gone, and a request asked again at once would get it again."""
+    status = _http_status(error)
+    if status is None:
+        return False
+    data = error.error.data if isinstance(error.error.data, dict) else {}
+    return status == 429 or (status == 503 and _RETRY_AFTER_KEY in data)
+
+
+class _MessageNotSent(BaseException):
+    """A notification, or our answer to a server's request, whose POST failed other than by a status (#344). The SDK
+    sends those in its writer's own task, which catches ``Exception``: the writer ended quietly and the session stayed
+    up unable to send anything, every later request failing with ``ClosedResourceError`` until ``close()``. Raised past
+    that catch, it ends the transport instead, as a request's own error does, and the next request reconnects. The
+    owner task ends with it (in exception groups), and reads it as any failure (``_is_failure``)."""
+
+    def __init__(self, what: str, error: BaseException) -> None:
+        super().__init__(f"{what} could not be sent: {_describe_error(error)}")
+
+
 def _normalized_id(request_id: Any) -> Any:
     """A JSON-RPC id as the SDK matches a response to its request (``BaseSession._normalize_request_id``): a string
     that is an integer is that integer (the client sends integer ids)."""
@@ -295,19 +350,45 @@ def _normalized_id(request_id: Any) -> Any:
     return request_id
 
 
+@dataclass(frozen=True)
+class _SessionCheck:
+    """One check shared by requests about to reuse this HTTP session."""
+
+    lock: asyncio.Lock
+    must_reset: bool
+
+
+@dataclass
+class _RequestState:
+    """Diagnostics for one attempt, shared by the SDK caller and its HTTP request handler."""
+
+    reply_error: mcp_types.ErrorData | None = None
+    schema_error: McpError | anyio.BrokenResourceError | anyio.ClosedResourceError | None = None
+
+
+_REQUEST_STATE: contextvars.ContextVar[_RequestState | None] = contextvars.ContextVar(
+    "timbal_mcp_request", default=None
+)
+
+
 class _Answered:
     """A request's read-stream writer, as the SDK's handling of its POST sends through it: notes whether the request's
     answer (a response or an error with its id, matched as the SDK matches it) went through, whether a response body
     was read for it at all (``read``: a JSON answer, an event stream or a body of another type was handled, or failed
     while being read), and which HTTP request received successful response headers for this POST."""
 
-    def __init__(self, writer: Any, request_id: Any) -> None:
+    def __init__(self, writer: Any, request_id: Any, requests: "_Requests | None" = None) -> None:
         self._writer = writer
         self._request_id = _normalized_id(request_id)
+        self._requests = requests  # notes the server's requests that come on this request's stream (``asked``)
         self.answered = False
         self.read = False
         self.successful_request: httpx.Request | None = None
+        self.response: httpx.Response | None = None  # the latest response the POST's own request got
         self.stream: Any = None  # the body stream of the request built for the POST (``_note_posts``)
+        self.scope: anyio.CancelScope | None = None  # the SDK's handling of the POST, cut when its caller leaves
+        self.failure: mcp_types.ErrorData | None = None  # set by ``_Requests.refused``
+        self.asked: list[Any] = []  # the ids of the server's requests noted in ``_Requests.asked``
 
     def answers(self, request_id: Any) -> bool:
         """Whether ``request_id`` is this request's, matched as the SDK matches it."""
@@ -326,10 +407,131 @@ class _Answered:
         root = getattr(getattr(item, "message", None), "root", None)
         if isinstance(root, mcp_types.JSONRPCResponse | mcp_types.JSONRPCError) and self.answers(root.id):
             self.answered = True
+        elif isinstance(root, mcp_types.JSONRPCRequest) and root.method != "ping" and self._requests is not None:
+            # Server-assigned IDs are echoed verbatim. The number 1 and the string "1" can both be in flight.
+            self._requests.asked[root.id] = self
+            self.asked.append(root.id)
         await self._writer.send(item)
 
     def __getattr__(self, name: str) -> Any:
         return getattr(self._writer, name)
+
+
+class _Requests:
+    """The requests the SDK is handling on one HTTP transport (``handling``: request id → its ``_Answered``), and the
+    session's callers waiting for an answer (``waiting``: its ``_Waiters``, once the session is set up). The SDK handles
+    each request in a task of its own, which went on after its caller stopped waiting (#344): resuming an event stream
+    that keeps ending cleanly for as long as the server lets it (the SDK's retry count starts again after each one),
+    and holding a response nobody would read open for as long as the server does (the read timeout is unbounded)."""
+
+    __slots__ = ("asked", "handling", "waiting")
+
+    def __init__(self) -> None:
+        self.handling: dict[Any, _Answered] = {}
+        self.waiting: _Waiters | None = None
+        self.asked: dict[Any, _Answered] = {}  # a server's request id → the request on whose stream it came
+
+    def awaited(self, request_id: Any) -> bool:
+        """Whether a caller still waits for the answer to ``request_id`` (always, before the session is set up)."""
+        return self.waiting is None or _normalized_id(request_id) in self.waiting
+
+    def left(self, request_id: Any) -> None:
+        """The caller of ``request_id`` stopped waiting: the SDK's handling of it ends, unless its answer came."""
+        answered = self.handling.get(_normalized_id(request_id))
+        if answered is not None and not answered.answered and answered.scope is not None:
+            answered.scope.cancel()
+
+    def refused(self, server_request_id: Any, response: httpx.Response) -> bool:
+        """Remember a refused callback reply in case the parent stream ends or times out without its own answer."""
+        answered = self.asked.get(server_request_id)
+        if answered is None or answered.answered:
+            return False
+        if answered.failure is None:
+            answered.failure = _status_error(response, "our answer to a request the server made during it failed: ")
+            if self.waiting is not None and (state := self.waiting.states.get(answered._request_id)) is not None:
+                state.reply_error = answered.failure
+        return True
+
+    def done(self, answered: _Answered) -> None:
+        """The SDK is done with ``answered``'s POST."""
+        if self.handling.get(answered._request_id) is answered:
+            del self.handling[answered._request_id]
+        for key in answered.asked:
+            if self.asked.get(key) is answered:
+                del self.asked[key]
+
+
+class _Waiters(dict):
+    """A session's response streams (the SDK's ``BaseSession._response_streams``: request id → the stream its caller
+    waits on), which tell the transport (``_Requests.left``) when a caller stops waiting: the SDK pops a request's
+    stream once its answer came (in its receive loop, after ``_Answered`` saw it) and when its caller leaves (timed
+    out, cancelled), and only then."""
+
+    __slots__ = ("_requests", "states")
+
+    def __init__(self, requests: _Requests) -> None:
+        super().__init__()
+        self._requests = requests
+        self.states: dict[Any, _RequestState] = {}
+
+    def __setitem__(self, key: Any, stream: Any) -> None:
+        super().__setitem__(key, stream)
+        if (state := _REQUEST_STATE.get()) is not None:
+            # A tools/call may start a second request for its output schema after the tool has answered.
+            state.reply_error = None
+            self.states[key] = state
+
+    def pop(self, key: Any, *default: Any) -> Any:
+        self.states.pop(key, None)
+        if key not in self:
+            return super().pop(key, *default)
+        value = super().pop(key)
+        self._requests.left(key)
+        return value
+
+
+def _end_with_callers(session: ClientSession, requests: _Requests | None) -> None:
+    """The SDK's handling of each request on ``session`` ends when its caller stops waiting (``_Requests``): installed on
+    the new session, before its first request. A session whose SDK keeps its response streams otherwise, or a
+    transport ``_fail_unanswered`` left as it is, is left as it is."""
+    streams = getattr(session, "_response_streams", None)
+    if requests is None or type(streams) is not dict or streams:
+        return
+    requests.waiting = session._response_streams = _Waiters(requests)
+
+
+def _keep_tool_results(session: ClientSession) -> None:
+    """A tool's result is not lost to the ``tools/list`` the SDK sends after it. ``call_tool`` lists the server's tools
+    once a tool answered, when the tool's output schema is not known on this session (every tool's, on a session opened
+    after the one ``resolve()`` listed on), to validate the result's structured content. When that listing failed (an
+    error status, a server that no longer knows the session), the call failed after its tool had run: ``_request``
+    reported the tool call itself as failed, and after "Session terminated" sent it again on a new session, running the
+    tool twice (review of #344). The listing's failure now leaves the result unvalidated and logged, as the SDK leaves
+    the result of a tool it does not find listed. A validation that fails still fails the call. An SDK without these
+    pieces is left as it is."""
+    validate = getattr(session, "_validate_tool_result", None)
+    if validate is None or not isinstance(getattr(session, "_tool_output_schemas", None), dict):
+        return
+
+    async def validate_tool_result(name: str, result: Any) -> None:
+        if name not in session._tool_output_schemas:
+            try:
+                await session.list_tools()
+            except (McpError, anyio.BrokenResourceError, anyio.ClosedResourceError) as error:
+                if (state := _REQUEST_STATE.get()) is not None:
+                    state.schema_error = error
+                logger.warning(
+                    "MCP tools/list after a tool's answer failed; its result is not validated",
+                    tool=name,
+                    error=_describe_error(error),
+                )
+                return
+            if name not in session._tool_output_schemas:
+                logger.warning("MCP tool not listed by the server; its result is not validated", tool=name)
+                return
+        await validate(name, result)
+
+    session._validate_tool_result = validate_tool_result
 
 
 _RESPONSE_READ_ERRORS = (httpx.ReadError, httpx.RemoteProtocolError)
@@ -398,6 +600,7 @@ async def _note_request_sent(_request: httpx.Request) -> None:
     answered = _POSTING.get()
     if answered is not None:
         answered.successful_request = None
+        answered.response = None  # what the POST got is told by the response to this request, if it is the POST's
 
 
 async def _note_response_headers(response: httpx.Response) -> None:
@@ -406,54 +609,132 @@ async def _note_response_headers(response: httpx.Response) -> None:
     status (the old session's 404 from a server replaced meanwhile, a gateway's 5xx) is not a response that ended
     unanswered, and a read error on its body ends the session as before, so the next request reconnects."""
     answered = _posted(response.request)
-    if answered is not None and response.is_success:
+    if answered is None:
+        return
+    answered.response = response  # what a message's POST got (``send_message``: the SDK says nothing of a 404)
+    if response.is_success:
         answered.successful_request = response.request
 
 
-def _fail_unanswered(get_session_id: Any) -> None:
-    """A request whose response ends before its answer arrives fails at once, and alone (#292). The SDK's transport (of
-    which ``get_session_id`` is a method) handles each POST in ``_handle_post_request``: it reads a JSON answer
-    (``_handle_json_response``) or an event stream, which it resumes from an event's id (``_handle_sse_response``).
-    When a response was read for the request and the SDK is done with the POST without its answer having gone through
-    (the stream ended, the body was cut short or was not JSON), nothing will answer it, and the SDK left it pending:
-    ``_request`` waited its whole ``timeout``. So does a body of a type the SDK cannot read an answer from
-    (``_handle_unexpected_content_type``). A successful response whose body failed as an auth flow read it, before the
-    SDK read it, counts as read (``_RESPONSE_READ_ERRORS``, an error raised for that response's request): the SDK's
-    request task ended on it, and the transport and every call with it. Wrapped for this session's transport alone: the request then gets a connection-closed
-    error through the SDK's own writer, in the SDK's task, after all the response did send, which ``_request`` raises
-    as ``ConnectionError``. Decided once the SDK is done with the POST, not from its bytes, which an auth flow may read
-    first, which may be compressed, and whose last event the SDK may dispatch only at their end. A POST with no body
-    read (``202 Accepted``), and every other error (a status the SDK raises for, a connection refused, a server that
-    closes before any response), stay as the SDK has them. Needs the session's httpx client to note its POSTs
-    (``_note_posts``) and carry the hooks ``_note_request_sent`` / ``_note_response_headers``. An SDK without these
-    pieces is left as it is."""
+def _fail_unanswered(get_session_id: Any) -> _Requests | None:
+    """A request's POST fails that request alone, at once, and its handling ends with its caller. The SDK's transport (of
+    which ``get_session_id`` is a method) handles each POST in ``_handle_post_request``, a request's in a task of its
+    own in the transport's task group: it reads a JSON answer (``_handle_json_response``) or an event stream, which it
+    resumes from an event's id (``_handle_sse_response``). Wrapped for this session's transport alone:
+
+    - **A response that ends unanswered** (#292). When a response was read for the request and the SDK is done with the
+      POST without its answer having gone through (the stream ended, the body was cut short or was not JSON), nothing
+      will answer it, and the SDK left it pending: ``_request`` waited its whole ``timeout``. So does a body of a type
+      the SDK cannot read an answer from (``_handle_unexpected_content_type``). A successful response whose body failed
+      as an auth flow read it, before the SDK read it, counts as read (``_RESPONSE_READ_ERRORS``, an error raised for
+      that response's request): the SDK's request task ended on it, and the transport and every call with it. The
+      request gets a connection-closed error (``_STREAM_ENDED``), which ``_request`` raises as ``ConnectionError``.
+      Decided once the SDK is done with the POST, not from its bytes, which an auth flow may read first, which may be
+      compressed, and whose last event the SDK may dispatch only at their end. A POST with no body read (``202
+      Accepted``) stays as the SDK has it.
+    - **An error status** (#344): the SDK raises it (``raise_for_status``) in the request's task, and the transport ended
+      with it, failing every call in flight on the session. The request gets the status instead (``_status_error``);
+      ``_request`` then finds out whether the session is gone (``MCPServer._session_gone``). Not the ``initialize``'s
+      (the connect fails with it). Only the status of the POST's own request (``_posted``): one an auth flow's own
+      request got (an identity provider's) is the auth's, and ends the session with its cause, as before.
+    - **A caller that stops waiting** (#344): the request's handling ends (``_Requests``, ``_end_with_callers``); one
+      whose caller left before its POST began is not sent. Not the ``initialize``, whose answer carries the session id
+      the transport needs to close the server's session (``_handshake``).
+    - **A notification, or our answer to a server's request**, which the SDK sends in its writer's own task: an error
+      status of its POST is logged and the message dropped. A refused callback reply is recorded on its parent
+      request in case that request ends unanswered. Any other failure ends the
+      session (``_MessageNotSent``), as a request's does. The writer caught both, and the session stayed up unable to
+      send anything again.
+
+    The errors are sent through the SDK's own writer, in the SDK's task, after all the response did send, and only to
+    a caller still waiting. Every other error of a request (a connection refused, a server that closes before any
+    response) stays as the SDK has it: the transport ends, and the next request reconnects. Needs the session's httpx
+    client to note its POSTs (``_note_posts``) and carry the hooks ``_note_request_sent`` / ``_note_response_headers``.
+    An SDK without these pieces is left as it is (``None``)."""
     transport = getattr(get_session_id, "__self__", None)
     post = getattr(transport, "_handle_post_request", None)
     read_json = getattr(transport, "_handle_json_response", None)
     read_sse = getattr(transport, "_handle_sse_response", None)
     read_other = getattr(transport, "_handle_unexpected_content_type", None)
     if post is None or read_json is None or read_sse is None:
-        return
+        return None
+    requests = _Requests()
+
+    def own_status(answered: _Answered, error: BaseException) -> bool:
+        """Whether ``error`` is an error status of the POST's own request (``_posted``), not of one an auth flow made."""
+        return isinstance(error, httpx.HTTPStatusError) and _posted(error.request) is answered
+
+    async def send_message(ctx: Any, root: Any, *args: Any, **kwargs: Any) -> None:
+        """A message that is not a request: a notification, or our answer to a server's request."""
+        what = getattr(root, "method", None) or f"the answer to the server's request {getattr(root, 'id', None)!r}"
+        answered = _Answered(ctx.read_stream_writer, None)  # notes the POST's request (``_note_posts``)
+        posting = _POSTING.set(answered)
+        try:
+            await post(ctx, *args, **kwargs)
+        except Exception as error:
+            if not own_status(answered, error):
+                raise _MessageNotSent(what, error) from error
+            refused = error.response  # type: ignore[attr-defined]
+        else:  # the SDK returns quietly on a ``404`` (the session unknown), which the message did not reach either
+            refused = (
+                answered.response if answered.response is not None and answered.response.status_code == 404 else None
+            )
+        finally:
+            _POSTING.reset(posting)
+        if refused is None:
+            return
+        if getattr(root, "method", None) is None and requests.refused(root.id, refused):
+            logger.warning(
+                "MCP server refused our answer to its request; waiting for the tool result",
+                message=what,
+                status=refused.status_code,
+            )
+        else:
+            logger.warning("MCP server refused a message; dropped", message=what, status=refused.status_code)
 
     async def handle_post_request(ctx: Any, *args: Any, **kwargs: Any) -> None:
         root = getattr(getattr(getattr(ctx, "session_message", None), "message", None), "root", None)
         fields = {field.name for field in dataclasses.fields(ctx)} if dataclasses.is_dataclass(ctx) else set()
-        if not isinstance(root, mcp_types.JSONRPCRequest) or "read_stream_writer" not in fields:
+        if root is None or "read_stream_writer" not in fields:
             return await post(ctx, *args, **kwargs)  # not one it knows: as the SDK does
-        answered = _Answered(ctx.read_stream_writer, root.id)
+        if not isinstance(root, mcp_types.JSONRPCRequest):
+            return await send_message(ctx, root, *args, **kwargs)
+        initializing = root.method == "initialize"
+        key = _normalized_id(root.id)
+        answered = _Answered(ctx.read_stream_writer, root.id, None if initializing else requests)
+        scope = answered.scope = anyio.CancelScope()
+        if not initializing:
+            if not requests.awaited(key):
+                return  # its caller stopped waiting before it went out
+            requests.handling[key] = answered
+        refused: httpx.Response | None = None
         posting = _POSTING.set(answered)
         try:
-            await post(dataclasses.replace(ctx, read_stream_writer=answered), *args, **kwargs)
-        except _RESPONSE_READ_ERRORS as error:
-            if not answered.owns_read_error(error):
+            with scope:
+                await post(dataclasses.replace(ctx, read_stream_writer=answered), *args, **kwargs)
+        except Exception as error:
+            if scope.cancel_called:  # its caller left, or it failed: whatever the SDK raised as it stopped
+                logger.debug("MCP request let go of", error=_describe_error(error))
+            elif isinstance(error, _RESPONSE_READ_ERRORS) and answered.owns_read_error(error):
+                logger.debug("MCP response failed as it was read", error=_describe_error(error))
+                answered.read = True
+            elif not initializing and own_status(answered, error):
+                refused = error.response  # type: ignore[attr-defined]
+            else:
                 raise
-            logger.debug("MCP response failed as it was read", error=_describe_error(error))
-            answered.read = True
         finally:
             _POSTING.reset(posting)
-        if not answered.read or answered.answered:
+            requests.done(answered)
+        if answered.answered or scope.cancel_called:
             return
-        failure = mcp_types.ErrorData(code=mcp_types.CONNECTION_CLOSED, message=_STREAM_ENDED)
+        if refused is not None:
+            failure = _status_error(refused)
+        elif answered.read:
+            failure = answered.failure or mcp_types.ErrorData(code=mcp_types.CONNECTION_CLOSED, message=_STREAM_ENDED)
+        else:
+            return
+        if not requests.awaited(key):
+            return  # its caller left meanwhile
         message = mcp_types.JSONRPCMessage(mcp_types.JSONRPCError(jsonrpc="2.0", id=root.id, error=failure))
         with contextlib.suppress(anyio.ClosedResourceError, anyio.BrokenResourceError):  # the session has ended
             await ctx.read_stream_writer.send(SessionMessage(message))
@@ -478,6 +759,7 @@ def _fail_unanswered(get_session_id: Any) -> None:
     transport._handle_sse_response = handle_sse_response
     if read_other is not None:
         transport._handle_unexpected_content_type = handle_unexpected_content_type
+    return requests
 
 
 def _approval_policy_arity(policy: Callable[..., Any]) -> int:
@@ -613,6 +895,18 @@ _CONNECTING: contextvars.ContextVar[_Connecting | None] = contextvars.ContextVar
 
 class _HandshakeCut(Exception):
     """The opener let go of the connect during its handshake (``_handshake``): nothing to report."""
+
+
+def _is_failure(error: BaseException) -> bool:
+    """Whether ``error`` is a failure, not an interruption: an ``Exception``, ``_MessageNotSent``, or exception groups of
+    those (the transport's anyio task groups wrap what ends them), with no cancellation, ``KeyboardInterrupt`` or
+    ``SystemExit`` among them."""
+    if isinstance(error, Exception | _MessageNotSent):
+        return True
+    if isinstance(error, BaseExceptionGroup):
+        interruptions, _ = error.split((asyncio.CancelledError, KeyboardInterrupt, SystemExit))
+        return interruptions is None
+    return False
 
 
 def _only_cut(error: BaseException) -> bool:
@@ -1311,6 +1605,8 @@ class MCPServer(ToolSet):
     # waits for them, its session refs being gone by then.
     _owners_closing: set[asyncio.Task] = PrivateAttr(default_factory=set)
     _session_closed: asyncio.Event | None = PrivateAttr(default=None)
+    _http_transport_scope: anyio.CancelScope | None = PrivateAttr(default=None)
+    _pending_session_check: _SessionCheck | None = PrivateAttr(default=None)
     _get_session_id: Callable[[], str | None] | None = PrivateAttr(default=None)
     _tools_cache: list[Runnable] | None = PrivateAttr(default=None)
     _tools_cache_run_id: str | None = PrivateAttr(default=None)
@@ -1839,23 +2135,31 @@ class MCPServer(ToolSet):
             event_hooks={"request": [_note_request_sent], "response": [_note_response_headers]},  # _fail_unanswered
         ) as http_client:
             _note_posts(http_client)  # _fail_unanswered
-            async with streamable_http_client(self.url, http_client=http_client) as (read, write, get_session_id):
-                _note_up()
-                _fail_unanswered(get_session_id)  # before any request goes out
-                async with self._client_session(read, write) as session:
-                    await self._handshake(session)  # not cut: its answer carries the session id
-                    self._get_session_id = get_session_id
-                    logger.info("Connected to MCP server via http", url=self.url)
-                    if self._stateless_http() and (self.elicitation or self.sampling_model):
-                        logger.warning(
-                            "MCP server is stateless (no Mcp-Session-Id): it cannot receive answers to "
-                            "server-initiated requests (elicitation, sampling) on this protocol version. "
-                            "Tools that use them will fail fast instead of hanging; use approval= for "
-                            "confirmations or wait for MRTR (2026-07-28).",
-                            server=self.name,
-                            url=self.url,
-                        )
-                    yield session
+            with anyio.CancelScope() as transport_scope:
+                async with streamable_http_client(self.url, http_client=http_client) as (read, write, get_session_id):
+                    _note_up()
+                    requests = _fail_unanswered(get_session_id)  # before any request goes out
+                    async with self._client_session(read, write) as session:
+                        _end_with_callers(session, requests)
+                        _keep_tool_results(session)
+                        await self._handshake(session)  # not cut: its answer carries the session id
+                        self._get_session_id = get_session_id
+                        logger.info("Connected to MCP server via http", url=self.url)
+                        if self._stateless_http() and (self.elicitation or self.sampling_model):
+                            logger.warning(
+                                "MCP server is stateless (no Mcp-Session-Id): it cannot receive answers to "
+                                "server-initiated requests (elicitation, sampling) on this protocol version. "
+                                "Tools that use them will fail fast instead of hanging; use approval= for "
+                                "confirmations or wait for MRTR (2026-07-28).",
+                                server=self.name,
+                                url=self.url,
+                            )
+                        self._http_transport_scope = transport_scope
+                        try:
+                            yield session
+                        finally:
+                            if self._http_transport_scope is transport_scope:
+                                self._http_transport_scope = None
 
     def _stateless_http(self) -> bool:
         """An HTTP server that issued no ``Mcp-Session-Id`` treats every POST as independent,
@@ -1925,7 +2229,7 @@ class MCPServer(ToolSet):
                     wrapped.__cause__ = e
                     ready.set_exception(wrapped)
                 return
-            if ready.cancelled() and isinstance(e, Exception):
+            if ready.cancelled() and _is_failure(e):
                 # The connect failed after its opener let go of it (a refused handshake, then a cut): nobody waits for
                 # this error, which asyncio would otherwise log as never retrieved.
                 logger.debug(
@@ -1943,6 +2247,8 @@ class MCPServer(ToolSet):
         self._session = None
         self._session_task = None
         self._session_closed = None
+        self._http_transport_scope = None
+        self._pending_session_check = None
         self._get_session_id = None
         if owner is not None and self._owner_task is owner:
             self._owner_task = None
@@ -1980,17 +2286,25 @@ class MCPServer(ToolSet):
         if error is not None:
             logger.error("Error closing MCP connection", server=self.name, error=_describe_error(error))
 
-    async def _reset_session(self, task: asyncio.Task | None) -> None:
+    def _bound_http_teardown(self, timeout: float | None) -> None:
+        # httpx closes outside this scope even if the SDK's DELETE reaches its deadline.
+        if self._http_transport_scope is not None:
+            grace = _RESET_DELETE_TIMEOUT_S if timeout is None else min(timeout, _RESET_DELETE_TIMEOUT_S)
+            self._http_transport_scope.deadline = anyio.current_time() + grace
+
+    async def _reset_session(self, task: asyncio.Task | None, timeout: float | None = None) -> None:
         """Tear down the session owned by ``task`` (if it is still current) so the next ``_connect()`` reopens.
 
-        Used when the server tells us it no longer knows our session: the owner task is
-        alive and healthy, the transport is fine, but every request would 404 forever.
+        A close already in progress owns the old transport and may be waiting for its DELETE.
         """
+        if task is None or self._session_task is not task:
+            return
         with self._using():
             async with self._get_lock():
-                if task is None or self._session_task is not task:
+                if self._session_task is not task:
                     return  # somebody else already replaced or dropped it
                 closed = self._session_closed
+                self._bound_http_teardown(timeout)
                 self._owners_closing.add(task)  # before the refs go, as in close()
                 task.add_done_callback(self._owners_closing.discard)
                 self._forget_session()
@@ -2113,6 +2427,83 @@ class MCPServer(ToolSet):
                     self._forget_session()
                 return await self._open_session()
 
+    async def _session_gone(
+        self, session: ClientSession, owner: asyncio.Task | None, timeout: float | None
+    ) -> bool | None:
+        """Whether ``session``, one of whose requests just got an error status, is gone (#344): asked for a ``ping``, it
+        gets an error status too (a server, or a gateway whose backend for this session id went away, that answers a
+        session it does not know with something other than ``404``: the TypeScript SDK's example answers ``400``, a load
+        balancer ``502``), or the server says it no longer knows it (``Session terminated``). Gone too when the session
+        ended or was replaced meanwhile (another call's reset, ``close()``): the ping is raced against its owner task,
+        as ``_request`` races a request, since a transport torn down under it leaves it unanswered. A ping it answers,
+        with an error of the server's own included, keeps it, as does one told to try later (``_try_later``: a rate
+        limit is no sign the session is gone, and a reset would fail every call in flight on it). No answer within
+        ``_PING_TIMEOUT_S`` (or the request's shorter ``timeout``) gives ``None``. Kept when dead,
+        every later request failed with its status until ``close()``; reset when alive, every call in flight on it
+        failed with it."""
+        if owner is None or self._session_task is not owner or owner.done():
+            return True
+        bound = _PING_TIMEOUT_S if timeout is None else min(timeout, _PING_TIMEOUT_S)
+        ping: asyncio.Future = asyncio.ensure_future(session.send_ping())
+        try:
+            done, _ = await asyncio.wait({ping, owner}, timeout=bound, return_when=asyncio.FIRST_COMPLETED)
+        finally:
+            if not ping.done():
+                ping.cancel()
+        refused = None
+        if ping in done:
+            try:
+                ping.result()
+                refused = False
+            except McpError as error:
+                refused = not _try_later(error) and (_http_status(error) is not None or _is_session_terminated(error))
+            except Exception as error:
+                # A failed send (e.g. a closed writer) is conclusive even if other tools are still waiting.
+                refused = True
+                logger.debug("MCP ping after an error status failed", server=self.name, error=_describe_error(error))
+        if owner.done() or self._session_task is not owner:
+            return True
+        return refused
+
+    def _note_schema_failure(
+        self, owner: asyncio.Task | None, error: McpError | anyio.BrokenResourceError | anyio.ClosedResourceError
+    ) -> None:
+        """Return the finished tool's result immediately. Check this session before dispatching another request."""
+        if owner is None or self._session_task is not owner:
+            return
+        must_reset = not isinstance(error, McpError) or _is_session_terminated(error)
+        if isinstance(error, McpError) and not must_reset and (_http_status(error) is None or _try_later(error)):
+            return
+        pending = self._pending_session_check
+        if pending is None or not pending.must_reset:
+            # A ping started before this failure cannot clear it. Keep concurrent probes on the same lock.
+            self._pending_session_check = _SessionCheck(pending.lock if pending else asyncio.Lock(), must_reset)
+
+    async def _check_before_reuse(
+        self, check: _SessionCheck, session: ClientSession, owner: asyncio.Task | None, timeout: float | None
+    ) -> None:
+        try:
+            async with asyncio.timeout(timeout):
+                await check.lock.acquire()
+        except TimeoutError:
+            raise TimeoutError(f"MCP server '{self._label}': timed out waiting for the session check") from None
+        try:
+            if self._pending_session_check is not check:
+                return  # another caller checked this session, or it was closed
+            if not check.must_reset:
+                gone = await self._session_gone(session, owner, timeout)
+                if self._pending_session_check is not check:
+                    return
+                if gone is False:
+                    self._pending_session_check = None
+                    return
+                if gone is None and self._calls_on(session):
+                    # An unanswered probe cannot justify interrupting a tool already executing on this session.
+                    raise TimeoutError(f"MCP server '{self._label}': could not verify the session before reuse")
+            await self._reset_session(owner, timeout)
+        finally:
+            check.lock.release()
+
     async def _request(
         self,
         send: Callable[[ClientSession], Awaitable[T]],
@@ -2132,7 +2523,15 @@ class MCPServer(ToolSet):
           Safe for any request — a 404 means the server never saw it.
         - **No answer within** ``timeout`` (server alive, never replies): ``TimeoutError``.
           The session stays up; the server may still be running the tool. Defaults to
-          ``self.timeout``; ``tools/call`` passes the tool's ``tool_timeouts`` entry.
+          ``self.timeout``; ``tools/call`` passes the tool's ``tool_timeouts`` entry. The SDK's handling of the
+          request (its POST, a resumed stream) ends with the wait, as when the caller is cancelled (#344).
+        - **An error status** on the request's POST (a ``500``, a gateway's ``503``): ``McpError`` whose code is the
+          status, for this request alone (#344). The session stays up unless a ping finds it gone
+          (``_session_gone``): then it is reset, and the next request reconnects. ``idempotent=True`` asks once more
+          first, when that can help: after a reset, a ``5xx`` or a ``408``. A status that says to try later
+          (``_try_later``: ``429``, ``503`` with ``Retry-After``) is raised as it is: no ping, no retry.
+        - **A session that stopped taking requests** (its writer ended; the request never went out): reset, so the
+          next request reconnects; ``ConnectionError``, after one more try when ``idempotent=True``.
         - ``call``: the ``tools/call``'s in-flight record. The session the request goes out on is noted on it, so
           the server's requests on that session find it (``_calls_on``); its ``abort`` future, which a callback may
           fail when it learns the call can never complete (stateless server asked us something), is raised here
@@ -2161,10 +2560,18 @@ class MCPServer(ToolSet):
         while True:
             session = await self._connect(what)
             owner = self._session_task
+            if (check := self._pending_session_check) is not None:
+                await self._check_before_reuse(check, session, owner, timeout)
+                continue  # reacquire the checked session or its replacement before sending
             abort = call.abort if call is not None else None
             if call is not None:
                 call.session = session  # before the request can reach the server
-            request: asyncio.Future = asyncio.ensure_future(send(session))
+            state = _RequestState()
+            token = _REQUEST_STATE.set(state)
+            try:
+                request: asyncio.Future = asyncio.ensure_future(send(session))
+            finally:
+                _REQUEST_STATE.reset(token)
             try:
                 waiting: set[asyncio.Future] = {request}
                 if owner is not None:
@@ -2179,6 +2586,8 @@ class MCPServer(ToolSet):
                 if abort is not None and abort in done:
                     raise abort.exception()  # type: ignore[misc]
                 if not done:
+                    if state.reply_error is not None:
+                        raise self._request_error(what, state.reply_error)
                     raise TimeoutError(f"MCP server '{self._label}': {what} timed out after {timeout}s")
                 if idempotent and not asked_again:
                     asked_again = True
@@ -2186,8 +2595,30 @@ class MCPServer(ToolSet):
                     continue
                 raise ConnectionError(f"MCP server '{self._label}': connection lost during {what}")
             try:
-                return request.result()
+                result = request.result()
+            except (anyio.BrokenResourceError, anyio.ClosedResourceError):
+                # The session's writer stopped taking requests (a message it could not send ended its transport,
+                # ``_MessageNotSent``; on ``main`` any error there left the session unable to send until close()). Reset
+                # so the next request reconnects. Only an idempotent request is asked again: ``call_tool`` may list the
+                # tools after its answer came, and fail here once the tool has run.
+                await self._reset_session(owner, timeout)
+                if idempotent and not asked_again:
+                    asked_again = True
+                    logger.warning("MCP session stopped taking requests; retrying", server=self.name, what=what)
+                    continue
+                raise ConnectionError(f"MCP server '{self._label}': connection lost during {what}") from None
             except McpError as e:
+                status = _http_status(e)
+                if status is not None:  # its POST got an error status (#344): the request's own failure
+                    later = _try_later(e)  # nothing to find out, and nothing to ask again now
+                    gone = not later and await self._session_gone(session, owner, timeout)
+                    if gone:
+                        await self._reset_session(owner, timeout)
+                    if idempotent and not asked_again and not later and (gone or status >= 500 or status == 408):
+                        asked_again = True
+                        logger.warning("MCP request got an error status; retrying", server=self.name, what=what)
+                        continue
+                    raise self._request_error(what, e.error) from None
                 if _stream_ended(e):  # its response ended unanswered (#292): as a lost connection
                     if idempotent and not asked_again:
                         asked_again = True
@@ -2206,9 +2637,17 @@ class MCPServer(ToolSet):
                         server=self.name,
                         what=what,
                     )
-                    await self._reset_session(owner)
+                    await self._reset_session(owner, timeout)
                     continue
                 raise
+            if state.schema_error is not None:
+                self._note_schema_failure(owner, state.schema_error)
+            return result
+
+    def _request_error(self, what: str, error: mcp_types.ErrorData) -> McpError:
+        return McpError(
+            mcp_types.ErrorData(code=error.code, message=f"MCP server '{self._label}': {what} failed: {error.message}")
+        )
 
     # ---------------------------------------------------------- server callbacks
 
@@ -2217,8 +2656,10 @@ class MCPServer(ToolSet):
         message: Any,
     ) -> None:
         if isinstance(message, Exception):
-            if isinstance(message, RuntimeError) and _STREAM_ENDED in str(message):
-                return  # the error _fail_unanswered sent for a request no longer waiting (cancelled, timed out)
+            if isinstance(message, RuntimeError) and (
+                _STREAM_ENDED in str(message) or f"'{_HTTP_STATUS_KEY}': " in str(message)
+            ):
+                return  # an error _fail_unanswered sent as its request's caller stopped waiting (cancelled, timed out)
             logger.warning("MCP session error", server=self.name, error=str(message))
             return
         if isinstance(message, mcp_types.ServerNotification) and isinstance(
@@ -2808,6 +3249,8 @@ class MCPServer(ToolSet):
     async def _close_session_here(self) -> None:
         async with self._get_tools_lock(), self._get_lock():
             task, closed = self._session_task, self._session_closed
+            if self._pending_session_check is not None:
+                self._bound_http_teardown(self.timeout)
             if task is not None:
                 # Recorded before the refs go: a close() on another thread sees the session or its owner, never
                 # neither (it would take the locks on its own loop instead of refusing).
