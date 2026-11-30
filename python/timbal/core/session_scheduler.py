@@ -29,6 +29,7 @@ from ..state.background import (
     message_options_kwargs,
 )
 from ..state.context import _own_copy
+from .fallback_model import FallbackModel
 
 if TYPE_CHECKING:
     from ..state.context import RunContext
@@ -59,7 +60,7 @@ class SessionBusyError(RuntimeError):
     """Another turn of the session is in flight and its owner refuses to queue."""
 
 
-def _model_provider(model: Any) -> str | None:
+def model_provider(model: Any) -> str | None:
     if isinstance(model, str):
         return model.partition("/")[0]
     if getattr(model, "__timbal_fallback_model__", False):
@@ -73,28 +74,63 @@ def _model_provider(model: Any) -> str | None:
 # stores and reports as it is (so JSON must carry it, and a replay of that input skips the default again).
 USE_LLM_DEFAULT = "timbal:llm-default"
 PROVIDER_SETTINGS = ("api_key", "base_url", "provider_params")
+MESSAGE_MODEL_ENTRY = "_message_model_entry"
+
+
+def scope_provider_settings(kwargs: dict[str, Any], model: str, agent: Any, *, only_run_defaults: bool = False) -> None:
+    """Keep explicit and inherited provider settings with the model that supplied them."""
+    target = model_provider(model)
+    agent_provider = model_provider(agent.model)
+    fixed, runtime = agent._default_fixed_params, agent._default_runtime_params
+    # An overridden callable model is never evaluated, so its provider is unknown.
+    default_provider = None if "model" in runtime else model_provider(fixed.get("model", agent.model))
+    session_provider = model_provider(kwargs["model"]) if "model" in kwargs else default_provider
+    for key in PROVIDER_SETTINGS:
+        injected = key in fixed or key in runtime
+        if only_run_defaults and not injected:
+            continue
+        if target != session_provider:
+            kwargs.pop(key, None)
+        inherited_provider = default_provider if injected else agent_provider
+        if target != inherited_provider:
+            kwargs.setdefault(key, USE_LLM_DEFAULT if target == agent_provider else None)
 
 
 def apply_message_options(kwargs: dict[str, Any], options: dict[str, Any] | None, agent: Any) -> None:
     """Apply message overrides to this turn, keeping provider settings with the model they belong to."""
     overrides = message_options_kwargs(options)
     if "model" in overrides:
-        target = _model_provider(overrides["model"])
-        agent_provider = _model_provider(agent.model)
-        fixed, runtime = agent._default_fixed_params, agent._default_runtime_params
-        # Runnable skips a callable model default when the message supplies its own model.
-        # Its provider is then unknown, so settings attached to that default cannot be inherited.
-        default_provider = None if "model" in runtime else _model_provider(fixed.get("model", agent.model))
-        session_provider = _model_provider(kwargs["model"]) if "model" in kwargs else default_provider
-        for key in PROVIDER_SETTINGS:
-            if target != session_provider:
-                kwargs.pop(key, None)
-            inherited_provider = default_provider if key in fixed or key in runtime else agent_provider
-            if target != inherited_provider:
-                # Keep a matching session override. Otherwise skip foreign run defaults and use the
-                # declared model's own LLM settings, or let a different provider resolve its own.
-                kwargs.setdefault(key, USE_LLM_DEFAULT if target == agent_provider else None)
+        model = overrides["model"]
+        scope_provider_settings(kwargs, model, agent)
+        # Keep the entry's connection settings and retries on the chain, out of the stored input.
+        # Configured chains can be looked up again when that input is replayed.
+        session_model = kwargs.get("model")
+        fixed_model = agent._default_fixed_params.get("model")
+        for chain in (session_model, fixed_model, agent.model):
+            if isinstance(chain, FallbackModel) and (entry := chain.select(model)) is not None:
+                if chain is fixed_model:
+                    kwargs[MESSAGE_MODEL_ENTRY] = "default_params"
+                elif chain is agent.model:
+                    kwargs[MESSAGE_MODEL_ENTRY] = "agent"
+                else:
+                    kwargs[MESSAGE_MODEL_ENTRY] = entry
+                break
     kwargs.update(overrides)
+
+
+def resolve_message_model_entry(agent: Any, model: Any, source: Any) -> FallbackModel:
+    """Bind the selected entry for the LLM call without putting its credentials on the agent span."""
+    if source == "agent":
+        chain = agent.model
+    elif source == "default_params":
+        chain = agent._default_fixed_params.get("model")
+    elif isinstance(source, FallbackModel) and str(source) == model:
+        return source
+    else:
+        raise ValueError(f"Replay of {model!r} requires the session's original FallbackModel as model=.")
+    if isinstance(chain, FallbackModel) and (selected := chain.select(model)) is not None:
+        return selected
+    raise ValueError(f"Replaying the selected model {model!r} requires its configured FallbackModel.")
 
 
 def record_message_options(root: Any, options: dict[str, Any] | None) -> None:

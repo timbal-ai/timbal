@@ -11,7 +11,7 @@ from contextlib import aclosing
 
 import pytest
 from pydantic import SecretStr
-from timbal import Agent, Tool
+from timbal import Agent, FallbackModel, ModelEntry, Tool
 from timbal.core import chat_session
 from timbal.core.chat_session import ChatSession
 from timbal.core.session_scheduler import USE_LLM_DEFAULT, take_followup
@@ -488,7 +488,13 @@ class TestTurnsRunWithTheirMessagesOptions:
                 session.send("hello", options={"model": model})
                 await records(session, "turn_finished", turn)
             # The primary key stays on the internal LLM tool, never copied into the agent's root trace.
-            assert "api_key" not in root_outputs(session)[0].input
+            primary_run = root_outputs(session)[0]
+            assert "api_key" not in primary_run.input
+            stored = (await stored_root(InMemoryTracingProvider, primary_run.run_id))._input_dump
+
+        # A completed root omits the LLM tool's credentials. Replaying it must still skip the tenant defaults.
+        replayed = [event async for event in agent(**json.loads(json.dumps(stored)))]
+        assert replayed[-1].output.collect_text() == "offline: hello"
 
         tenant_url = "https://tenant.invalid" if session_model else "https://session.invalid"
         assert calls == [
@@ -496,8 +502,57 @@ class TestTurnsRunWithTheirMessagesOptions:
             ("tenant/new", tenant_key, tenant_url, {"tier": "tenant"}),
             ("third/new", None, None, None),
             ("session/new", None, "https://session.invalid" if session_model else None, None),
+            ("primary/new", primary_key, "https://primary.invalid", {"tier": "primary"}),
         ]
         assert resolved == ["tenant"]
+
+    @pytest.mark.parametrize("source", ["agent", "default_params", "session"])
+    @pytest.mark.parametrize("selected", ["primary/chat", "backup/chat"])
+    async def test_named_fallback_entry_uses_its_configured_route(self, source, selected, monkeypatch):
+        chain = FallbackModel(
+            ModelEntry("primary/chat", api_key="primary-test", base_url="https://primary.invalid"),
+            ModelEntry("backup/chat", api_key="backup-test", base_url="https://backup.invalid", provider_params={}),
+        )
+        agent = Agent(
+            name="agent",
+            model=chain if source == "agent" else "primary/base",
+            default_params={"model": chain} if source == "default_params" else {},
+            model_params={"tier": "shared"},
+            tracing_provider=InMemoryTracingProvider,
+        )
+        calls = []
+
+        async def route(model, messages, api_key=None, base_url=None, provider_params=None, **kwargs):
+            if isinstance(model, FallbackModel):
+                async for chunk in model.route(
+                    route, messages=messages, api_key=api_key, base_url=base_url, provider_params=provider_params
+                ):
+                    yield chunk
+                return
+            calls.append((model, api_key, base_url, provider_params, kwargs.get("max_retries")))
+            async for chunk in answering("offline").stream(messages):
+                yield chunk
+
+        monkeypatch.setattr(agent._llm, "handler", route)
+        async with ChatSession(agent, **({"model": chain} if source == "session" else {})) as session:
+            session.send("hello", options={"model": selected})
+            await records(session, "turn_finished", 1)
+            root = root_outputs(session)[0]
+            stored = json.loads(json.dumps((await stored_root(InMemoryTracingProvider, root.run_id))._input_dump))
+            assert stored["model"] == selected
+            assert "-test" not in json.dumps(stored)
+        if source == "session":
+            # A bare trace contains no session-owned chain. Refuse to route until it is supplied again.
+            missing = [event async for event in agent(**stored)]
+            assert missing[-1].status.code == "error"
+            assert "session's original FallbackModel" in missing[-1].error["message"]
+            assert len(calls) == 1
+            stored["model"] = chain
+        replayed = [event async for event in agent(**stored)]
+        assert replayed[-1].output.collect_text() == "offline: hello"
+        provider = selected.split("/")[0]
+        params = {"tier": "shared"} if provider == "primary" else {}
+        assert calls == [(selected, f"{provider}-test", f"https://{provider}.invalid", params, 2)] * 2
 
     async def test_a_turn_cut_before_its_input_is_resolved_stores_its_input_as_json(self, monkeypatch):
         """The marker that skips an agent default for another provider is in the turn's input as given: a turn cut
