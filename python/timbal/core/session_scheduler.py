@@ -25,6 +25,8 @@ from ..state.background import (
     forget_idle_background_store,
     format_session_notice,
     format_user_message,
+    latest_message_options,
+    message_options_kwargs,
 )
 from ..state.context import _own_copy
 
@@ -77,8 +79,19 @@ class Followup:
         return [note["task_id"] for note in self.completions]
 
     @property
+    def options(self) -> dict[str, Any] | None:
+        """The options the receiving run takes from its messages (``SessionEvent.options``): those of the latest
+        user message that has any, or None."""
+        return latest_message_options(self.events)[0]
+
+    def run_kwargs(self) -> dict[str, Any]:
+        """The agent run arguments :attr:`options` set (``model=``, ...), for the channel to pass to the run."""
+        return message_options_kwargs(self.options)
+
+    @property
     def trigger(self) -> dict[str, Any]:
-        """Root-span ``metadata.trigger`` for the receiving run."""
+        """Root-span ``metadata.trigger`` for the receiving run. With ``options`` (and ``options_from``, the
+        message they came from) when its messages set any: the trace says what the turn ran with, and why."""
         if any(event.source == "user" for event in self.events):
             kind = "user_message"
         else:
@@ -88,6 +101,9 @@ class Followup:
             trigger["event_ids"] = [event.id for event in self.events]
         if self.urgent:
             trigger["announce"] = "interrupt"
+        options, source = latest_message_options(self.events)
+        if options is not None:
+            trigger["options"], trigger["options_from"] = _own_copy(options), source
         return trigger
 
     def started(self, run_context: "RunContext") -> None:
