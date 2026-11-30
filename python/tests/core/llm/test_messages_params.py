@@ -4,9 +4,13 @@ from types import SimpleNamespace
 
 import pytest
 from timbal.core.llm.messages import prepare_messages_request, rejects_temperature
+from timbal.types.content import CustomContent
+from timbal.types.message import Message
 
 
-async def _request_kwargs(model_name: str, temperature: float | None, provider_params: dict | None = None) -> dict:
+async def _request_kwargs(
+    model_name: str, temperature: float | None, provider_params: dict | None = None, messages: list[Message] | None = None
+) -> dict:
     received: dict = {}
 
     async def empty():
@@ -19,12 +23,20 @@ async def _request_kwargs(model_name: str, temperature: float | None, provider_p
 
     stream, _ = prepare_messages_request(
         client=SimpleNamespace(messages=SimpleNamespace(create=create)),
-        model_name=model_name, request_headers={}, system_prompt=None, messages=[], tools=None,
+        model_name=model_name, request_headers={}, system_prompt=None, messages=messages or [], tools=None,
         max_tokens=64, temperature=temperature, output_model=None, provider_params=provider_params or {},
     )
     async for _ in stream():
         pass
     return received
+
+
+async def test_image_only_assistant_turn_is_skipped_on_provider_switch():
+    user_turns = [Message.validate("Draw a tree"), Message.validate("Thanks!")]
+    image = CustomContent(value={"type": "image_generation_call", "result": "iVBORw0KGgo="})
+    history = [user_turns[0], Message(role="assistant", content=[image]), user_turns[1]]
+    kwargs = await _request_kwargs("claude-sonnet-4-6", None, messages=history)
+    assert kwargs["messages"] == [message.to_anthropic_input() for message in user_turns]
 
 
 @pytest.mark.parametrize("model_name", [

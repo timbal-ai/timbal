@@ -116,6 +116,9 @@ def test_an_edits_rules_go_first_in_the_order_its_pictures_go():
         < told.index("make it blue")
     )
     assert "Never render the red marks" in told
+    assert "third image onward" in told
+    unmarked = gi.compose_prompt("make it blue", editing=True, marked=False, references=True)
+    assert "second image onward" in unmarked
 
 
 def test_gemini_gets_the_request_then_its_pictures_with_the_image_config():
@@ -174,7 +177,12 @@ def test_openai_gets_one_forced_image_tool_call():
 
 def test_the_picture_is_read_back_or_the_reason_there_is_none():
     picture = png()
-    made = gi.read_gemini(gemini_answer(picture, "Here it is."), "google/gemini-3.1-flash-image")
+    answer = gemini_answer(picture, "Here it is.")
+    answer["candidates"][0]["content"]["parts"][:0] = [
+        {"thought": True, "text": "Working on it."},
+        {"thought": True, "inlineData": {"mimeType": "image/png", "data": base64.b64encode(png(1, 1)).decode()}},
+    ]
+    made = gi.read_gemini(answer, "google/gemini-3.1-flash-image")
     assert (made.data, made.mime_type, made.note, made.extension, made.size) == (
         picture,
         "image/png",
@@ -195,13 +203,15 @@ def test_the_picture_is_read_back_or_the_reason_there_is_none():
     assert (made.data, made.note) == (picture, "A red cube.")
     with pytest.raises(gi.ImageRefused, match="It said: Sorry"):
         gi.read_openai({"output": [{"type": "message", "content": [{"text": "Sorry."}]}]}, "m")
+    with pytest.raises(gi.ImageRefused, match="It said: Refusal reason"):
+        gi.read_openai(
+            {"output": [{"type": "message", "content": [{"type": "refusal", "refusal": "Refusal reason"}]}]}, "m"
+        )
 
 
 def test_refusals_are_said_plainly():
     assert "safety rules" in gi.refusal(400, {"error": {"code": "moderation_blocked", "message": "Blocked."}})
-    assert "safety rules" in gi.refusal(
-        400, [{"error": {"code": 400, "message": "Blocked by safety filters."}}][0] | {}
-    )
+    assert "safety rules" in gi.refusal(400, [{"error": {"code": 400, "message": "Blocked by safety filters."}}])
     assert "credits or limits" in gi.refusal(402, {"code": "CREDITS_EXHAUSTED", "message": "No credits."})
     assert "not available here" in gi.refusal(404, {})
     assert "tried once more" in gi.refusal(503, {})
@@ -259,7 +269,7 @@ async def test_without_a_key_the_platform_bills_the_org(wire, monkeypatch):
 
 async def test_the_platform_tools_answer_is_googles_or_the_platforms_refusal(wire, monkeypatch):
     platform(monkeypatch)
-    wire.answer = platform_tool_answer(400, {"error": {"code": 400, "message": "Blocked by safety filters."}})
+    wire.answer = platform_tool_answer(400, [{"error": {"code": 400, "message": "Blocked by safety filters."}}])
     with pytest.raises(gi.ImageRefused, match="safety rules"):
         await gi.generate_image("x")
     wire.answer = platform_tool_answer(200, {"promptFeedback": {"blockReason": "PROHIBITED_CONTENT"}})
@@ -284,9 +294,12 @@ async def test_the_environments_key_is_the_last_resort_and_via_forces_a_way(wire
     platform(monkeypatch)
     await gi.generate_image("x", via="direct")
     assert wire.sent[-1][0].startswith("https://generativelanguage.googleapis.com/")
+    wire.answer = platform_tool_answer(200, gemini_answer(png()))
+    await gi.generate_image("x", via="platform", api_key="direct-key")
+    assert wire.sent[-1][1]["Authorization"] == "Bearer member-token"
     monkeypatch.setattr(gi, "_platform_config", lambda: None)
     with pytest.raises(gi.ImageRefused, match="no Timbal platform subject"):
-        await gi.generate_image("x", via="platform")
+        await gi.generate_image("x", via="platform", api_key="direct-key")
 
 
 async def test_an_edit_sends_the_original_the_marked_copy_then_the_references(wire):
@@ -321,6 +334,15 @@ async def test_what_is_refused_before_any_call(wire):
         await gi.generate_image("x", model="midjourney/v7", api_key="k")
     with pytest.raises(gi.ImageRefused, match="not an image"):
         await gi.generate_image("x", api_key="k", images=[data_url(b"hello", "text/plain")])
+    with pytest.raises(gi.ImageRefused, match="not an image"):
+        await gi.generate_image("x", api_key="k", images=[(b"hello", "text/plain")])
+    assert wire.sent == []
+
+
+async def test_raw_images_obey_the_size_limit(wire, monkeypatch):
+    monkeypatch.setattr(gi, "MAX_IMAGE_BYTES", 4)
+    with pytest.raises(gi.ImageRefused, match="over the 4"):
+        await gi.generate_image("x", api_key="k", images=[(b"large", "image/png")])
     assert wire.sent == []
 
 
@@ -357,8 +379,22 @@ async def test_the_tool_answers_a_line_and_the_picture(wire):
     assert said.startswith("The image model refused")
 
 
-async def test_offered_models_are_picked_per_call_and_transparency_goes_to_openai(wire):
-    tool = GenerateImage(models=["google/gemini-3.1-flash-image", "openai/gpt-image-2.5-sunburst"], api_key="k")
+async def test_tool_accepts_only_image_urls_from_the_agent(wire, tmp_path):
+    path = tmp_path / "picture.png"
+    path.write_bytes(png())
+    tool = GenerateImage(api_key="k")
+    for inputs in ({"images": [str(path)]}, {"images": [data_url(png())], "marked": str(path)}):
+        (reason,) = (await tool(prompt="edit", **inputs).collect()).output
+        assert "URL" in reason
+    assert wire.sent == []
+
+
+async def test_offered_models_are_picked_per_call_and_transparency_goes_to_openai(wire, monkeypatch):
+    models = ["google/gemini-3.1-flash-image", "openai/gpt-image-2.5-sunburst"]
+    with pytest.raises(ValueError, match="one provider"):
+        GenerateImage(models=models, api_key="k")
+    monkeypatch.setenv("OPENAI_API_KEY", "openai-key")
+    tool = GenerateImage(models=models)
     schema = json.dumps(tool.openai_responses_schema)
     assert "openai/gpt-image-2.5-sunburst" in schema and "Leave out for google/gemini-3.1-flash-image" in schema
     wire.answer = openai_answer(png())
@@ -367,6 +403,7 @@ async def test_offered_models_are_picked_per_call_and_transparency_goes_to_opena
         "a transparent picture goes to the OpenAI model offered"
     )
     assert wire.sent[-1][2]["tools"][0]["background"] == "transparent"
+    assert wire.sent[-1][1]["Authorization"] == "Bearer openai-key"
 
     result = await tool(prompt="x", model="stability/sdxl").collect()
     assert result.status.code == "error"
@@ -403,6 +440,20 @@ def test_the_function_runs_where_there_is_no_native_tool_or_another_model_was_as
     assert is_function(_responses_tool_schema(GenerateImage(model="openai/gpt-image-2.5-flare"), "xai", "m"))
     offered = GenerateImage(models=["openai/gpt-image-2.5-flare", "google/gemini-3.1-flash-image"])
     assert is_function(_responses_tool_schema(offered, "openai", "m")), "a choice of models is the function's"
+    for routing in ({"api_key": "k"}, {"via": "direct"}, {"via": "platform"}):
+        tool = GenerateImage(model="openai/gpt-image-2.5-flare", **routing)
+        assert is_function(_responses_tool_schema(tool, "openai", "m"))
+        assert is_function(_responses_tool_schema(GenerateImage(**routing), "xai", "m"))
+
+
+@pytest.mark.parametrize("settings", [
+    {"requires_approval": True}, {"defer_loading": True}, {"guardrails": "pii:redact"},
+    {"pre_hook": lambda: None}, {"post_hook": lambda: None},
+])
+def test_local_controls_run_through_the_function(settings):
+    tool = GenerateImage(**settings)
+    for provider in ("openai", "xai"):
+        assert _responses_tool_schema(tool, provider, "m")["type"] == "function"
 
 
 async def test_without_a_model_the_function_uses_the_default(wire):

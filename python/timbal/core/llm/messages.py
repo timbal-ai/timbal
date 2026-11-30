@@ -73,9 +73,10 @@ def prepare_messages_request(
     ``deferred_tools``: names sent with ``defer_loading`` behind Anthropic's own
     tool search (``Agent.tool_search``), which is added to the tools when any are.
     """
+    serialized = (message.to_anthropic_input() for message in messages)
     anthropic_kwargs = {
         "model": model_name,
-        "messages": [message.to_anthropic_input() for message in messages],
+        "messages": [item for item in serialized if item["content"]],
         "max_tokens": max_tokens,
         "stream": True,
     }

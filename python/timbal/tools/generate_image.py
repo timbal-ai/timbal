@@ -9,8 +9,8 @@ is a function that calls an image model::
     GenerateImage(model="openai/gpt-image-2.5-flare")      # OpenAI's tool on OpenAI agents, a function elsewhere
     GenerateImage(models=["google/gemini-3.1-flash-image", "openai/gpt-image-2.5-sunburst"])
 
-**Native** (``model`` unset, or an OpenAI model on an OpenAI agent): on OpenAI's
-and xAI's Responses API the tool is the provider's hosted ``image_generation``
+**Native**: with automatic routing and no tool key, an OpenAI or xAI agent
+can use its Responses API's hosted ``image_generation``
 tool (OpenAI's on ``NATIVE_OPENAI_MODEL`` unless ``model`` names another;
 xAI's on its Grok Imagine model). The provider makes the picture inside the
 agent's own call and bills it with that call; the picture comes back in the
@@ -50,7 +50,12 @@ Where a function call goes, first match wins:
    proxy (``/proxies/openai-responses/v1/responses``).
 3. ``GEMINI_API_KEY`` / ``OPENAI_API_KEY`` in the environment, as in 1.
 
-``via="platform"`` or ``via="direct"`` forces one. A call is sent once: a retry
+``via="platform"`` always uses the platform, even when a tool key is set.
+``via="direct"`` always uses the provider. Either option or an explicit key
+selects function mode so the tool controls the route. The default function model
+uses a Gemini key. An explicit key can serve multiple models from the same provider.
+Approvals, tool guardrails, hooks, and deferred loading also use the function.
+A call is sent once: a retry
 after the provider made the picture would be billed twice.
 """
 
@@ -60,6 +65,7 @@ import asyncio
 import base64
 import math
 import os
+import re
 import struct
 from dataclasses import dataclass
 from typing import Any, Literal
@@ -106,6 +112,7 @@ _PLATFORM_PATH = {
     "openai": "orgs/{org}/proxies/openai-responses/v1/responses",
 }
 _ENV_KEY = {"google": "GEMINI_API_KEY", "openai": "OPENAI_API_KEY"}
+_IMAGE_URL = re.compile(r"(?:https://|data:image/)", re.IGNORECASE)
 
 _EDIT_RULES = (
     "Edit the provided image. Apply only the requested changes. Preserve subject identity, camera angle, "
@@ -119,9 +126,9 @@ _MARKED_RULES = (
     "red marks, or any trace of them, in the output. "
 )
 _REFERENCES_RULES = (
-    "The first image is the base canvas: keep its scene, camera angle, framing and lighting. The additional "
-    "reference images show elements to bring into that canvas (objects, people, materials, styling), not a "
-    "new scene to recreate. "
+    "The first image is the base canvas. Keep its scene, camera angle, framing and lighting. "
+    "Use the pictures from the {start} image onward as references for elements to bring into that canvas "
+    "(objects, people, materials, styling). "
 )
 
 DESCRIPTION = (
@@ -183,9 +190,11 @@ def compose_prompt(prompt: str, *, editing: bool, marked: bool, references: bool
     """The request as the image model gets it: the edit's rules, in the order
     its pictures go (the original, the marked copy, the references), then the
     request."""
-    rules = (
-        (_EDIT_RULES if editing else "") + (_MARKED_RULES if marked else "") + (_REFERENCES_RULES if references else "")
-    )
+    rules = _EDIT_RULES if editing else ""
+    if marked:
+        rules += _MARKED_RULES
+    if references:
+        rules += _REFERENCES_RULES.format(start="third" if marked else "second")
     return rules + prompt
 
 
@@ -261,9 +270,13 @@ def openai_body(
 
 
 def _texts(parts: Any) -> str:
-    return " ".join(
-        " ".join(str(p.get("text", "")).split()) for p in parts or [] if isinstance(p, dict) and p.get("text")
-    ).strip()
+    text = []
+    for part in parts or []:
+        if isinstance(part, dict):
+            value = part.get("text") or part.get("refusal")
+            if value:
+                text.append(" ".join(str(value).split()))
+    return " ".join(text).strip()
 
 
 def read_gemini(answer: Any, model: str) -> GeneratedImage:
@@ -274,7 +287,7 @@ def read_gemini(answer: Any, model: str) -> GeneratedImage:
     if blocked:
         raise ImageRefused(f"The image model refused this request ({blocked}).")
     for candidate in answer.get("candidates") or []:
-        parts = (candidate.get("content") or {}).get("parts") or []
+        parts = [part for part in (candidate.get("content") or {}).get("parts") or [] if not part.get("thought")]
         for part in parts:
             inline = part.get("inlineData") or part.get("inline_data")
             if isinstance(inline, dict) and inline.get("data"):
@@ -314,15 +327,15 @@ def read_openai(answer: Any, model: str) -> GeneratedImage:
 
 def refusal(status: int, answer: Any) -> str:
     """What the agent is told when the provider or the platform said no."""
-    error = answer.get("error") if isinstance(answer, dict) else None
-    if isinstance(error, list) and error:  # Gemini answers a list on some errors
-        error = error[0].get("error") if isinstance(error[0], dict) else None
-    message = ""
-    code = ""
-    if isinstance(error, dict):
-        message, code = str(error.get("message") or ""), str(error.get("code") or error.get("status") or "")
-    elif isinstance(answer, dict):
-        message, code = str(answer.get("message") or ""), str(answer.get("code") or "")
+    if isinstance(answer, dict) and isinstance(answer.get("error"), list):
+        answer = answer["error"]
+    if isinstance(answer, list):
+        answer = next((item for item in answer if isinstance(item, dict) and ("error" in item or "message" in item)), {})
+    details = answer if isinstance(answer, dict) else {}
+    if isinstance(details.get("error"), dict):
+        details = details["error"]
+    message = str(details.get("message") or "")
+    code = str(details.get("code") or details.get("status") or "")
     message = " ".join(message.split())[:300]
     lowered = message.lower()
     if code == "moderation_blocked" or "safety" in lowered:
@@ -339,15 +352,16 @@ def refusal(status: int, answer: Any) -> str:
 async def _picture(source: Any) -> tuple[bytes, str]:
     """A picture given as a `File`, a URL (`https://`, `data:`) or a path, as bytes and type."""
     if isinstance(source, tuple) and len(source) == 2 and isinstance(source[0], bytes):
-        return source
-    file = source if isinstance(source, File) else File(source)
-    await file.load()
-    file.seek(0)
-    data = file.read()
+        data, mime = source
+    else:
+        file = source if isinstance(source, File) else File(source)
+        await file.load()
+        file.seek(0)
+        data = file.read()
+        mime = file.__content_type__
     if len(data) > MAX_IMAGE_BYTES:
         raise ImageRefused(f"A picture given is {len(data)} bytes, over the {MAX_IMAGE_BYTES} an image model takes.")
-    mime = getattr(file, "__content_type__", None) or "image/png"
-    if not str(mime).startswith("image/"):
+    if not isinstance(mime, str) or not mime.startswith("image/"):
         raise ImageRefused(f"A picture given is not an image ({mime}).")
     return data, mime
 
@@ -381,7 +395,7 @@ async def _post(url: str, headers: dict[str, str], body: dict[str, Any]) -> tupl
 def route(provider: str, api_key: str | None, via: str) -> tuple[str, Any]:
     """Where a call goes (see the module's "Where a function call goes"):
     `("platform", its config)` or `("direct", the key)`."""
-    if api_key is None and via != "direct":
+    if via == "platform" or (via == "auto" and api_key is None):
         config = _platform_config()
         if config is not None:
             return "platform", config
@@ -518,9 +532,12 @@ class GenerateImage(Tool):
         if not kwargs.get("model") and offered:
             kwargs["model"] = offered[0]
         default = kwargs.get("model") or DEFAULT_MODEL
-        for candidate in [default, *offered]:
-            provider_of(candidate)
         choices = [default, *[m for m in offered if m != default]]
+        providers = {provider_of(candidate) for candidate in choices}
+        if len(providers) > 1 and kwargs.get("api_key") is not None and kwargs.get("via") != "platform":
+            raise ValueError(
+                "An api_key can only be used with models from one provider. Use provider environment keys or the platform."
+            )
 
         async def generate_image_handler(
             prompt: str = Field(..., description="The whole picture, or the edit to make."),
@@ -544,6 +561,9 @@ class GenerateImage(Tool):
                 else f"Always {default}: leave out.",
             ),
         ) -> list[Any]:
+            for source in [*(images or []), marked]:
+                if source is not None and not _IMAGE_URL.match(source):
+                    return ["Give each picture as an HTTPS URL or an image data URL."]
             chosen = (model or "").strip() or default
             if chosen not in choices:
                 raise ValueError(f"`model` must be one of {', '.join(choices)}.")
@@ -576,11 +596,20 @@ class GenerateImage(Tool):
         super().__init__(**kwargs)
 
     def native_schema(self, provider: str) -> dict[str, Any] | None:
-        """The hosted `image_generation` tool of an agent on `provider`'s
-        Responses API, or None where the function runs instead: a provider
-        with no such tool, a model of another provider, or a choice of models."""
+        """Use the hosted tool when the provider, image model, and tool settings permit it."""
+        if self.api_key is not None or self.via != "auto":
+            return None
         if provider not in NATIVE_PROVIDERS or len({self.model, *(self.models or [])} - {None}) > 1:
             return None
+        # A hosted call runs entirely at the provider. Local controls and hooks need a function call.
+        if self.requires_approval or self.defer_loading or self.pre_hook is not None or self.post_hook is not None:
+            return None
+        runner = self._resolve_guardrail_runner()
+        if runner is not None:
+            from ..guardrails.types import GuardrailStage
+
+            if runner.has_stage(GuardrailStage.TOOL_ARGS) or runner.has_stage(GuardrailStage.TOOL_RESULT):
+                return None
         if provider == "xai":
             return {"type": "image_generation"} if self.model is None else None
         model = self.model or NATIVE_OPENAI_MODEL
