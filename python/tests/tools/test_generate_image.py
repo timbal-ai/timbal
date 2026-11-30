@@ -12,6 +12,7 @@ import zlib
 from typing import Any
 
 import pytest
+from timbal import Agent
 from timbal.core.llm.responses import _responses_tool_schema
 from timbal.state.config import PlatformConfig
 from timbal.tools import GenerateImage
@@ -454,6 +455,14 @@ def test_local_controls_run_through_the_function(settings):
     tool = GenerateImage(**settings)
     for provider in ("openai", "xai"):
         assert _responses_tool_schema(tool, provider, "m")["type"] == "function"
+
+
+@pytest.mark.parametrize("provider,model", [("openai", "gpt-5.6-luna"), ("xai", "grok-4.7")])
+def test_agent_guardrail_preset_preserves_hosted_generation(provider, model):
+    tool = GenerateImage()
+    agent = Agent(name="illustrator", model=f"{provider}/{model}", tools=[tool], guardrails="pii:redact")
+    schema = _responses_tool_schema(agent.tools[0], provider, model)
+    assert schema["type"] == "image_generation"
 
 
 async def test_without_a_model_the_function_uses_the_default(wire):

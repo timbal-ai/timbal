@@ -54,7 +54,7 @@ Where a function call goes, first match wins:
 ``via="direct"`` always uses the provider. Either option or an explicit key
 selects function mode so the tool controls the route. The default function model
 uses a Gemini key. An explicit key can serve multiple models from the same provider.
-Approvals, tool guardrails, hooks, and deferred loading also use the function.
+Approvals, guardrails configured on the tool, hooks, and deferred loading also use the function.
 A call is sent once: a retry
 after the provider made the picture would be billed twice.
 """
@@ -602,14 +602,10 @@ class GenerateImage(Tool):
         if provider not in NATIVE_PROVIDERS or len({self.model, *(self.models or [])} - {None}) > 1:
             return None
         # A hosted call runs entirely at the provider. Local controls and hooks need a function call.
-        if self.requires_approval or self.defer_loading or self.pre_hook is not None or self.post_hook is not None:
+        if self.requires_approval or self.defer_loading or self.guardrails:
             return None
-        runner = self._resolve_guardrail_runner()
-        if runner is not None:
-            from ..guardrails.types import GuardrailStage
-
-            if runner.has_stage(GuardrailStage.TOOL_ARGS) or runner.has_stage(GuardrailStage.TOOL_RESULT):
-                return None
+        if self.pre_hook is not None or self.post_hook is not None:
+            return None
         if provider == "xai":
             return {"type": "image_generation"} if self.model is None else None
         model = self.model or NATIVE_OPENAI_MODEL
