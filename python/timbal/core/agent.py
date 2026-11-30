@@ -4501,6 +4501,7 @@ If the file is relevant for the user query, USE the `read_skill` tool to get its
         tool_call: ToolUseContent,
         tool_span_call_id: str | None,
         tool_span_parent_call_id: str | None,
+        batch_index: int | None = None,
     ) -> tuple[Any, str | None, str | None]:
         """Link tool_call_id, capture the tool span, adopt foreign native events.
 
@@ -4515,6 +4516,8 @@ If the file is relevant for the user query, USE the `read_skill` tool to get its
             if span is not None:
                 span.metadata["tool_call_id"] = tool_call.id
                 if tool_span_call_id is None:
+                    if batch_index is not None:
+                        span.metadata["tool_call_index"] = batch_index
                     return event, span.call_id, span.parent_call_id
                 return event, tool_span_call_id, tool_span_parent_call_id
             # Foreign START (not in this run's trace).
@@ -4604,7 +4607,7 @@ If the file is relevant for the user query, USE the `read_skill` tool to get its
         queue = asyncio.Queue()
         tasks = []
 
-        async def consume_tool(tool_call: ToolUseContent):
+        async def consume_tool(tool_call: ToolUseContent, batch_index: int | None):
             tool_span_call_id: str | None = None
             tool_span_parent_call_id: str | None = None
             try:
@@ -4625,6 +4628,7 @@ If the file is relevant for the user query, USE the `read_skill` tool to get its
                             tool_call,
                             tool_span_call_id,
                             tool_span_parent_call_id,
+                            batch_index,
                         )
                         queue.put_nowait((tool_call, event))
                 finally:
@@ -4642,8 +4646,13 @@ If the file is relevant for the user query, USE the `read_skill` tool to get its
                 queue.put_nowait((tool_call, None))
 
         try:
-            for tc in tool_calls:
-                task = asyncio.create_task(consume_tool(tc), context=contextvars.copy_context())
+            # A provider can reuse an ID within a parallel batch. Keep its dispatch position
+            # on the span as well as in the session record, even if only this child is saved.
+            repeated_ids = len({call.id for call in tool_calls}) < len(tool_calls)
+            for index, tc in enumerate(tool_calls):
+                task = asyncio.create_task(
+                    consume_tool(tc, index if repeated_ids else None), context=contextvars.copy_context()
+                )
                 tasks.append(task)
 
             remaining = len(tool_calls)
@@ -5498,7 +5507,7 @@ If the file is relevant for the user query, USE the `read_skill` tool to get its
                                 _llm_memory_saved = True
                                 if run_context._before_tool_dispatch is not None:
                                     await run_context._before_tool_dispatch(
-                                        self._path, [(tool_use_id, tool.name, tool_input)]
+                                        self._path, [(tool_use_id, tool.name, tool_input)], command=True
                                     )
                                 # Run the tool (raw stream — see _multiplex_tools;
                                 # same pending-cancel detection as the fast path)

@@ -2777,20 +2777,70 @@ class TestOnlyTheDeadTurnsOwnCalls:
         _span(context, "s-ship", "ship", "call-0", {}, output="ship done")
         assert _tool_calls(context) == (["ship({}) → ship done"], ["lokup({})"])
 
-    def test_batches_follow_the_memory_s_order(self):
-        """A batch's results are read from what joined the memory after its own model call's messages, whichever model
-        call the trace holds first (spans still need the order they started in: a tool span is read as a call of the
-        model call before it)."""
+    @pytest.mark.parametrize("span_id", ["call-0", None], ids=["with_id", "by_name"])
+    @pytest.mark.parametrize("amount", [500, None], ids=["distinct_arguments", "ambiguous_arguments"])
+    def test_parallel_calls_with_one_id_and_tool_do_not_take_each_others_span(self, span_id, amount):
+        """A platform delta may contain only the second call's finished span."""
+        from timbal.core.chat_session import _tool_calls
+
+        small = _use("call-0", "charge")["content"][0]
+        large = {**small, "input": {"amount": 500}}
+        small["input"] = {"amount": 5}
+        both = {"role": "assistant", "content": [small, large]}
+        context = _dead_run([_said("user", "go")], [both], [(both, "success")], [])
+        _span(context, "finished", "charge", span_id, {"amount": amount}, output="charged 500")
+
+        if amount == 500:
+            assert _tool_calls(context) == (["charge({'amount': 500}) → charged 500"], ["charge({'amount': 5})"])
+        else:
+            assert _tool_calls(context) == ([], ["charge({'amount': 5})", "charge({'amount': 500})"])
+
+    @pytest.mark.parametrize("stale_root", [False, True])
+    def test_compaction_can_recreate_an_earlier_batch_s_prefix(self, stale_root):
+        from timbal.core.chat_session import _tool_calls
+
+        go = [_said("user", "go")]
+        poll = _use("poll", "poll")
+        prefix = [*go, poll, _result("poll", "pending")]
+        charge = _use("call-0", "charge")
+        context = _dead_run([], [], [], [])
+        _model_call(context, "poll-1", go, poll)
+        _span(context, "s-poll-1", "poll", "poll", {}, output="pending")
+        _model_call(context, "charge-1", prefix, charge)
+        _span(context, "s-charge-1", "charge", "call-0", {}, output="first receipt")
+        _model_call(context, "poll-2", [*go, charge, _result("call-0", "first receipt")], poll)
+        _span(context, "s-poll-2", "poll", "poll", {}, output="pending")
+        _model_call(context, "charge-2", prefix, charge)
+        if stale_root:
+            context.root_span().memory = [*prefix, charge, _result("call-0", "first receipt")]
+        else:
+            _span(context, "s-charge-2", "charge", "call-0", {}, output="second receipt")
+            context.root_span().memory = [*prefix, charge, _result("call-0", "second receipt")]
+
+        completed, unconfirmed = _tool_calls(context)
+        expected = ["poll({}) → pending", "charge({}) → first receipt", "poll({}) → pending"]
+        if stale_root:
+            assert (completed, unconfirmed) == (expected, ["charge({})"])
+        else:
+            assert (completed, unconfirmed) == ([*expected, "charge({}) → second receipt"], [])
+
+    @pytest.mark.parametrize("saved_span", [True, False])
+    def test_an_out_of_order_trace_uses_the_batch_s_own_span(self, saved_span):
         from timbal.core.chat_session import _tool_calls
 
         lookup, ship = _use("call-0", "lookup"), _use("call-0", "ship")
         go = [_said("user", "go")]
         given = [*go, lookup, _result("call-0", "found")]
         context = _dead_run([], [], [], [])
-        context._trace["root"].memory = [*given, ship, _result("call-0", "shipped")]
+        context.root_span().memory = [*given, ship, _result("call-0", "shipped")]
         _model_call(context, "llm-1", given, ship)
+        if saved_span:
+            _span(context, "ship-span", "ship", "call-0", {}, output="ships Friday")
         _model_call(context, "llm-0", go, lookup)
-        assert _tool_calls(context) == (["ship({}) → shipped", "lookup({}) → found"], [])
+        if saved_span:
+            assert _tool_calls(context) == (["ship({}) → ships Friday", "lookup({}) → found"], [])
+        else:
+            assert _tool_calls(context) == (["lookup({}) → found"], ["ship({})"])
 
     def test_an_approved_call_stands_for_one_record(self):
         """Untraced, a resume lists the calls it approved, then its records: one that reads like an approved call is a
@@ -2917,6 +2967,98 @@ class TestOnlyTheDeadTurnsOwnCalls:
         else:
             assert "Started but not confirmed (each may or may not have run): first({}); second({})." in notice
         await records(restored, "turn_finished", 1, after=after_restore(restored))
+        await restored.close()
+
+    async def test_a_partial_parallel_trace_preserves_the_dispatch_index(self, db):
+        provider, store = db
+        waiting = Gate()
+
+        async def charge(amount: int) -> str:
+            if amount == 5:
+                await waiting.work()
+            return f"charged {amount}"
+
+        requests = Message(
+            role="assistant",
+            content=[ToolUseContent(id="call-0", name="charge", input={"amount": amount}) for amount in (5, 500)],
+            stop_reason="tool_use",
+        )
+        agent = Agent(
+            name="agent", model=TestModel(responses=[requests]), tracing_provider=provider, tools=[Tool(handler=charge)]
+        )
+        session = ChatSession(agent, session_store=store)
+        session.send("charge")
+        await asyncio.wait_for(waiting.entered.wait(), 30)
+        await until(
+            lambda: any(
+                isinstance(event, OutputEvent) and event.path == "agent.charge" for event in session.log.peek()[0]
+            )
+        )
+        flight = (await store.load(session.id)).in_flight
+        await crash(session)
+        context = await session._load_run(flight["run_id"])
+        for span in context._trace.get_path("agent.charge"):
+            if span.t1 is None:
+                del context._trace[span.call_id]  # platform delta saves omit running children
+            else:
+                assert span.metadata["tool_call_index"] == 1
+                span.input = {}  # a redacted span still identifies its call
+        assert chat_session._tool_calls(context, flight["dispatched"]) == (
+            ["charge({'amount': 500}) → charged 500"],
+            ["charge({'amount': 5})"],
+        )
+
+    def test_a_legacy_record_does_not_claim_a_command_from_an_earlier_turn(self):
+        command = {**_use("reused", "report"), "metadata": {"kind": "command"}}
+        history = [_said("user", "/report"), command, _result("reused", "previous receipt"), _said("user", "again")]
+        context = _dead_run(history, [], [], [])
+        _model_call(context, "model", history, None)
+        record = {"id": "reused", "name": "report", "input": "{}", "asked_by": "model"}
+        assert chat_session._tool_calls(context, [record]) == ([], ["report({})"])
+
+    async def test_a_steered_command_keeps_its_own_screened_result(self, db):
+        from timbal.state import get_run_context
+
+        provider, store = db
+        first, checkpoint = Gate(), Gate()
+
+        async def hold_after_command():
+            await get_run_context()._save_trace(barrier=True)
+            await checkpoint.work()
+
+        def report() -> str:
+            return "reference 4111-1111"
+
+        agent = Agent(
+            name="agent",
+            model=TestModel(handler=handler),
+            tracing_provider=provider,
+            tools=[Tool(name="work", handler=first.work), Tool(handler=report, command="report")],
+            guardrails=card_rails("tool_result"),
+            post_hook=hold_after_command,
+        )
+        session = ChatSession(agent, session_store=store)
+        session.send("start")
+        await asyncio.wait_for(first.entered.wait(), 30)
+        session.send("/report", mode="steer")
+        first.release.set()
+        await asyncio.wait_for(checkpoint.entered.wait(), 30)
+        flight = (await store.load(session.id)).in_flight
+        model_call, command = flight["dispatched"]
+        assert command["command_after"] == model_call["asked_by"]
+        assert "asked_by" not in command
+
+        await crash(session)
+        provider.crashed = False
+        checkpoint.release.set()
+        restored = await ChatSession.from_store(agent, store, session.id)
+        assert "report({}) → reference [card]" in restored._wakes[0].text
+        # A previous writer stored the preceding model call as the command's requester.
+        legacy = {**command, "asked_by": command["command_after"]}
+        del legacy["command_after"]
+        context = await restored._load_run(flight["run_id"])
+        completed, _ = chat_session._tool_calls(context, [model_call, legacy], withheld=restored._outcome_withheld)
+        assert "report({}) → reference [card]" in completed
         await restored.close()
 
     async def test_a_result_the_turn_s_memory_holds_is_quoted_as_the_guardrails_left_it(self, db):
