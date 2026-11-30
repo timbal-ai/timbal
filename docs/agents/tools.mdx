@@ -149,6 +149,20 @@ tool = Tool(
 
 Timbal provides built-in tools for common use cases. These tools are ready to use and don't require implementing handlers.
 
+### GenerateImage
+
+`GenerateImage()` makes and edits pictures. Supported OpenAI Responses models and xAI's `grok-4.7`
+can generate pictures inside the model call. Other models use the function tool, which defaults to Gemini.
+To edit a conversation image, the function accepts `image:1` for the newest picture, `image:2` for the
+previous one, and so on. Uploaded images and previous tool results both count.
+
+Supply the provider-qualified image model when passing an API key, for example
+`GenerateImage(model="openai/gpt-image-2.5-flare", api_key=openai_key)`. The tool uses function mode
+for explicit routing, tool-local guardrails, approvals, and agent-wide tool argument guardrails.
+Hosted generation skips agent-wide tool result guardrails because the provider produces the image
+inside the model request. Use `GenerateImage(via="platform")` or `GenerateImage(via="direct")` to
+apply those result guardrails to every image. For approval before billing, set `requires_approval=True`.
+
 ### WebSearch
 
 `WebSearch` enables agents to search the web. 

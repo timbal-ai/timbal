@@ -4,6 +4,7 @@ from ..file import File
 from .base import BaseContent
 from .custom import CustomContent
 from .file import FileContent
+from .hosted_image import HostedImageContent, responses_content
 from .text import TextContent
 from .thinking import ThinkingContent
 from .tool_result import ToolResultContent
@@ -21,7 +22,10 @@ def content_factory(value: Any) -> BaseContent:
     elif isinstance(value, dict):
         content_type = value.get("type", None)
         if content_type == "custom":
-            return CustomContent(value=value.get("value"))
+            item = value.get("value")
+            if isinstance(item, dict) and item.get("type") == "image_generation_call":
+                return responses_content(item)
+            return CustomContent(value=item)
         elif content_type == "text":
             return TextContent(text=value.get("text"), phase=value.get("phase"))
         elif content_type == "thinking":
@@ -32,6 +36,8 @@ def content_factory(value: Any) -> BaseContent:
                 encrypted_content=value.get("encrypted_content"),
             )
         elif content_type == "file":
+            if "image_generation_call" in value:
+                return HostedImageContent.model_validate(value)
             return FileContent(file=File(value.get("file")), name=value.get("name"))
         elif content_type == "tool_use":
             return ToolUseContent(

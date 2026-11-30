@@ -215,8 +215,8 @@ def test_refusals_are_said_plainly():
     assert "safety rules" in gi.refusal(400, [{"error": {"code": 400, "message": "Blocked by safety filters."}}])
     assert "credits or limits" in gi.refusal(402, {"code": "CREDITS_EXHAUSTED", "message": "No credits."})
     assert "not available here" in gi.refusal(404, {})
-    assert "tried once more" in gi.refusal(503, {})
-    assert "tried once more" in gi.refusal(0, {"message": "ConnectError"})
+    assert "may already have been made and billed" in gi.refusal(503, {})
+    assert "may already have been made and billed" in gi.refusal(0, {"message": "ConnectError"})
 
 
 def test_a_jpegs_size_is_read_from_its_frame_header():
@@ -233,7 +233,7 @@ def test_a_jpegs_size_is_read_from_its_frame_header():
 
 async def test_a_key_on_the_call_goes_to_the_provider_itself(wire):
     wire.answer = gemini_answer(png())
-    made = await gi.generate_image("a red cube", api_key="gem-key")
+    made = await gi.generate_image("a red cube", model=gi.DEFAULT_MODEL, api_key="gem-key")
     ((url, headers, body),) = wire.sent
     assert url == "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.1-flash-image:generateContent"
     assert headers == {"x-goog-api-key": "gem-key"}
@@ -296,24 +296,28 @@ async def test_the_environments_key_is_the_last_resort_and_via_forces_a_way(wire
     await gi.generate_image("x", via="direct")
     assert wire.sent[-1][0].startswith("https://generativelanguage.googleapis.com/")
     wire.answer = platform_tool_answer(200, gemini_answer(png()))
-    await gi.generate_image("x", via="platform", api_key="direct-key")
+    await gi.generate_image("x", via="platform", model=gi.DEFAULT_MODEL, api_key="direct-key")
     assert wire.sent[-1][1]["Authorization"] == "Bearer member-token"
     monkeypatch.setattr(gi, "_platform_config", lambda: None)
     with pytest.raises(gi.ImageRefused, match="no Timbal platform subject"):
-        await gi.generate_image("x", via="platform", api_key="direct-key")
+        await gi.generate_image("x", via="platform", model=gi.DEFAULT_MODEL, api_key="direct-key")
 
 
 async def test_an_edit_sends_the_original_the_marked_copy_then_the_references(wire):
     wire.answer = gemini_answer(png())
     original, marks, logo = png(2, 2), png(3, 3), png(5, 5)
     await gi.generate_image(
-        "make the sky orange", api_key="k", images=[data_url(original), data_url(logo)], marked=data_url(marks)
+        "make the sky orange",
+        model=gi.DEFAULT_MODEL,
+        api_key="k",
+        images=[data_url(original), data_url(logo)],
+        marked=data_url(marks),
     )
     parts = wire.sent[-1][2]["contents"][0]["parts"]
     assert [base64.b64decode(p["inline_data"]["data"]) for p in parts[1:]] == [original, marks, logo]
     assert "red brush marks" in parts[0]["text"] and "base canvas" in parts[0]["text"]
 
-    await gi.generate_image("x", api_key="k", images=[(b"raw", "image/webp")])
+    await gi.generate_image("x", model=gi.DEFAULT_MODEL, api_key="k", images=[(b"raw", "image/webp")])
     assert wire.sent[-1][2]["contents"][0]["parts"][1]["inline_data"] == {
         "mime_type": "image/webp",
         "data": base64.b64encode(b"raw").decode(),
@@ -330,20 +334,20 @@ async def test_what_is_refused_before_any_call(wire):
         ({"prompt": "x", "images": [data_url(png())] * 6}, "At most 5"),
     ):
         with pytest.raises(gi.ImageRefused, match=why):
-            await gi.generate_image(api_key="k", **kwargs)
+            await gi.generate_image(model=gi.DEFAULT_MODEL, api_key="k", **kwargs)
     with pytest.raises(ValueError, match="provider of google, openai"):
         await gi.generate_image("x", model="midjourney/v7", api_key="k")
     with pytest.raises(gi.ImageRefused, match="not an image"):
-        await gi.generate_image("x", api_key="k", images=[data_url(b"hello", "text/plain")])
+        await gi.generate_image("x", model=gi.DEFAULT_MODEL, api_key="k", images=[data_url(b"hello", "text/plain")])
     with pytest.raises(gi.ImageRefused, match="not an image"):
-        await gi.generate_image("x", api_key="k", images=[(b"hello", "text/plain")])
+        await gi.generate_image("x", model=gi.DEFAULT_MODEL, api_key="k", images=[(b"hello", "text/plain")])
     assert wire.sent == []
 
 
 async def test_raw_images_obey_the_size_limit(wire, monkeypatch):
     monkeypatch.setattr(gi, "MAX_IMAGE_BYTES", 4)
     with pytest.raises(gi.ImageRefused, match="over the 4"):
-        await gi.generate_image("x", api_key="k", images=[(b"large", "image/png")])
+        await gi.generate_image("x", model=gi.DEFAULT_MODEL, api_key="k", images=[(b"large", "image/png")])
     assert wire.sent == []
 
 
@@ -364,12 +368,12 @@ async def test_a_refused_call_says_why(wire):
 async def test_the_tool_answers_a_line_and_the_picture(wire):
     picture = png(8, 6)
     wire.answer = gemini_answer(picture, "A red cube on a white table.")
-    tool = GenerateImage(api_key="k")
+    tool = GenerateImage(model=gi.DEFAULT_MODEL, api_key="k")
     output = (await tool(prompt="a red cube").collect()).output
     line, shown = output
     assert (
-        line
-        == "Made a picture with Gemini Nano Banana 2 (8x6). The image model read the request as: A red cube on a white table."
+        line == "Made a picture with Gemini Nano Banana 2 (8x6). "
+        "The image model read the request as: A red cube on a white table."
     )
     assert isinstance(shown, File)
     shown.seek(0)
@@ -383,7 +387,7 @@ async def test_the_tool_answers_a_line_and_the_picture(wire):
 async def test_tool_accepts_only_image_urls_from_the_agent(wire, tmp_path):
     path = tmp_path / "picture.png"
     path.write_bytes(png())
-    tool = GenerateImage(api_key="k")
+    tool = GenerateImage(model=gi.DEFAULT_MODEL, api_key="k")
     for inputs in ({"images": [str(path)]}, {"images": [data_url(png())], "marked": str(path)}):
         (reason,) = (await tool(prompt="edit", **inputs).collect()).output
         assert "URL" in reason
@@ -443,18 +447,24 @@ def test_the_function_runs_where_there_is_no_native_tool_or_another_model_was_as
     assert is_function(_responses_tool_schema(offered, "openai", "m")), "a choice of models is the function's"
     for routing in ({"api_key": "k"}, {"via": "direct"}, {"via": "platform"}):
         tool = GenerateImage(model="openai/gpt-image-2.5-flare", **routing)
-        assert is_function(_responses_tool_schema(tool, "openai", "m"))
-        assert is_function(_responses_tool_schema(GenerateImage(**routing), "xai", "m"))
+        assert is_function(_responses_tool_schema(tool, "openai", "gpt-5.6-luna"))
+        assert is_function(_responses_tool_schema(tool, "xai", "grok-4.7"))
 
 
-@pytest.mark.parametrize("settings", [
-    {"requires_approval": True}, {"defer_loading": True}, {"guardrails": "pii:redact"},
-    {"pre_hook": lambda: None}, {"post_hook": lambda: None},
-])
+@pytest.mark.parametrize(
+    "settings",
+    [
+        {"requires_approval": True},
+        {"defer_loading": True},
+        {"guardrails": "pii:redact"},
+        {"pre_hook": lambda: None},
+        {"post_hook": lambda: None},
+    ],
+)
 def test_local_controls_run_through_the_function(settings):
     tool = GenerateImage(**settings)
-    for provider in ("openai", "xai"):
-        assert _responses_tool_schema(tool, provider, "m")["type"] == "function"
+    for provider, model in (("openai", "gpt-5.6-luna"), ("xai", "grok-4.7")):
+        assert _responses_tool_schema(tool, provider, model)["type"] == "function"
 
 
 @pytest.mark.parametrize("provider,model", [("openai", "gpt-5.6-luna"), ("xai", "grok-4.7")])
@@ -465,9 +475,14 @@ def test_agent_guardrail_preset_preserves_hosted_generation(provider, model):
     assert schema["type"] == "image_generation"
 
 
-async def test_without_a_model_the_function_uses_the_default(wire):
+async def test_without_a_model_the_function_uses_the_default(wire, monkeypatch):
+    monkeypatch.setenv("GEMINI_API_KEY", "gemini-key")
+    with pytest.raises(ValueError, match="explicit image model"):
+        GenerateImage(api_key="unbound-key")
+    with pytest.raises(ValueError, match="explicit image model"):
+        await gi.generate_image("draw", api_key="unbound-key")
     wire.answer = gemini_answer(png())
-    line, _ = (await GenerateImage(api_key="k")(prompt="a red cube").collect()).output
+    line, _ = (await GenerateImage()(prompt="a red cube").collect()).output
     assert wire.sent[-1][0].endswith("/gemini-3.1-flash-image:generateContent")
     assert line.startswith("Made a picture with Gemini Nano Banana 2")
 
@@ -528,3 +543,203 @@ def test_a_native_picture_is_replayed_to_responses_and_skipped_elsewhere():
     empty = CustomContent(value={"type": "image_generation_call", "id": "ig_3", "status": "failed"})
     assert Message(role="assistant", content=[empty]).to_openai_responses_input() == []
     assert item.to_anthropic_input() is None and item.to_openai_chat_completions_input() is None
+
+
+@pytest.mark.parametrize(
+    "provider,model,hosted",
+    [
+        ("openai", "gpt-6.2-sol", True),
+        ("openai", "o3", False),
+        ("xai", "grok-4", False),
+        ("openai", "future-model", False),
+        ("xai", "future-model", False),
+    ],
+)
+def test_hosted_generation_requires_a_supported_host(provider, model, hosted):
+    schema = _responses_tool_schema(GenerateImage(), provider, model)
+    assert schema["type"] == ("image_generation" if hosted else "function")
+
+
+@pytest.mark.parametrize(
+    "status,body,via,fallback",
+    [
+        (404, {}, "auto", True),
+        (403, {"message": "tool is not available for platform proxy: gemini_image"}, "auto", True),
+        (403, {"message": "Access denied"}, "auto", False),
+        (404, {}, "platform", False),
+        (200, platform_tool_answer(404, {"message": "model missing"}), "auto", False),
+        (503, {"message": "timeout"}, "auto", False),
+    ],
+)
+async def test_only_an_unavailable_proxy_falls_back_before_generation(monkeypatch, status, body, via, fallback):
+    platform(monkeypatch)
+    monkeypatch.setenv("GEMINI_API_KEY", "env-key")
+    calls = []
+
+    async def post(url, headers, _body):
+        calls.append((url, headers))
+        return (status, body) if len(calls) == 1 else (200, gemini_answer(png()))
+
+    monkeypatch.setattr(gi, "_post", post)
+    if fallback:
+        assert (await gi.generate_image("draw", via=via)).data == png()
+        assert calls[1][1] == {"x-goog-api-key": "env-key"}
+    else:
+        with pytest.raises(gi.ImageRefused):
+            await gi.generate_image("draw", via=via)
+    assert len(calls) == (2 if fallback else 1)
+
+
+async def test_file_backed_image_survives_trace_restore_and_stateless_replay(tmp_path, monkeypatch):
+    import tempfile
+
+    from timbal.core.agent import _cut_answer, _empty_at_limit
+    from timbal.types.content import HostedImageContent
+    from timbal.utils import dump
+
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+    raw = {
+        "type": "image_generation_call",
+        "id": "ig_7",
+        "status": "completed",
+        "result": base64.b64encode(png()).decode(),
+    }
+    message = Message.validate(
+        {
+            "role": "assistant",
+            "stop_reason": "max_output_tokens",
+            "content": [
+                {"type": "thinking", "id": "rs_1", "encrypted_content": "sealed"},
+                {"type": "custom", "value": raw},
+            ],
+        }
+    )
+    assert not _empty_at_limit(message)
+    assert isinstance(_cut_answer(message).content[0], HostedImageContent)
+    stored = await dump(message)
+    assert raw["result"] not in json.dumps(stored)
+    restored = Message.validate(json.loads(json.dumps(stored)))
+    assert restored.to_openai_responses_input(provider="xai")[-1] == raw
+    (image_message,) = restored.to_openai_responses_input(provider="openai")
+    assert image_message["content"][-1]["image_url"] == data_url(png())
+    assert len(gi.images_in(restored)) == 1
+
+
+async def test_native_child_returns_its_completed_picture_to_parent_once():
+    from timbal.core.test_model import TestModel
+    from timbal.types.content import FileContent, ToolUseContent, responses_content
+
+    native = responses_content(
+        {"type": "image_generation_call", "id": "ig_1", "result": base64.b64encode(png()).decode()}
+    )
+    model = TestModel(responses=[Message(role="assistant", content=[native], stop_reason="max_output_tokens")])
+    child = Agent(name="illustrator", model=model, max_tokens=1000)
+    received = []
+
+    def planner(messages):
+        if messages[-1].role == "tool":
+            received.extend(messages[-1].content[0].content)
+            return "done"
+        return Message(role="assistant", content=[ToolUseContent(id="c", name="illustrator", input={"prompt": "draw"})])
+
+    parent = Agent(name="planner", model=TestModel(handler=planner), tools=[child])
+    result = await parent(prompt="draw").collect()
+    assert result.status.code == "success" and model.call_count == 1
+    assert len(received) == 1 and isinstance(received[0], FileContent)
+    assert received[0].file.to_data_url() == data_url(png())
+
+
+async def test_edit_references_resolve_uploaded_and_previously_generated_files(wire):
+    from timbal.core.test_model import TestModel
+    from timbal.types.content import FileContent, ToolUseContent
+
+    def call(call_id, **args):
+        return Message(role="assistant", content=[ToolUseContent(id=call_id, name="generate_image", input=args)])
+
+    model = TestModel(
+        responses=[
+            call("edit_upload", prompt="edit upload", images=["image:1"]),
+            call("edit_result", prompt="edit again", images=["image:1", "image:2"]),
+            "done",
+        ]
+    )
+    agent = Agent(name="editor", model=model, tools=[GenerateImage(model=gi.DEFAULT_MODEL, api_key="k")])
+    original, edited = png(3, 2), png(7, 3)
+    wire.answer = gemini_answer(edited)
+    result = await agent(
+        prompt=Message(role="user", content=[FileContent(file=File(original, extension=".png"))])
+    ).collect()
+    assert result.status.code == "success"
+    sent = [
+        [base64.b64decode(p["inline_data"]["data"]) for p in body["contents"][0]["parts"][1:]]
+        for _, _, body in wire.sent
+    ]
+    assert sent == [[original], [edited, original]]
+
+
+async def test_public_image_download_checks_the_destination_and_streams_with_a_limit(monkeypatch):
+    import asyncio
+
+    import httpx
+
+    calls = []
+    requests = []
+
+    async def resolve(host, port, **_kwargs):
+        calls.append(host)
+        return [(None, None, None, None, ("8.8.8.8", port))]
+
+    monkeypatch.setattr(asyncio.get_running_loop(), "getaddrinfo", resolve)
+    content = png()
+
+    class Chunks(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            yield content[:4]
+            yield content[4:]
+
+    status = 200
+
+    def respond(request):
+        requests.append(request)
+        return httpx.Response(status, stream=Chunks(), headers={"content-type": "image/png", "location": "/elsewhere"})
+
+    client_type = httpx.AsyncClient
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **kw: client_type(transport=httpx.MockTransport(respond), **kw))
+    source = "https://pictures.example/image"
+    assert await gi._picture(source) == (content, "image/png")
+    assert str(requests[0].url) == "https://8.8.8.8/image"
+    assert requests[0].headers["host"] == requests[0].extensions["sni_hostname"] == "pictures.example"
+    status = 302
+    with pytest.raises(gi.ImageRefused, match="could not be fetched"):
+        await gi._picture(source)
+    status = 404
+    with pytest.raises(gi.ImageRefused, match="could not be fetched"):
+        await gi._picture(source)
+    status = 200
+    monkeypatch.setattr(gi, "MAX_IMAGE_BYTES", 4)
+    with pytest.raises(gi.ImageRefused, match="exceeds"):
+        await gi._picture(source)
+    assert len(requests) == len(calls) == 4
+
+    async def local(*_args, **_kwargs):
+        return [(None, None, None, None, ("127.0.0.1", 443))]
+
+    monkeypatch.setattr(asyncio.get_running_loop(), "getaddrinfo", local)
+    with pytest.raises(gi.ImageRefused, match="public internet address"):
+        await gi._picture(source)
+    with pytest.raises(gi.ImageRefused, match="could not be fetched or decoded"):
+        await gi._picture("data:image/png;base64,A")
+    assert len(requests) == 4
+
+
+async def test_agent_argument_approval_runs_before_image_generation(wire):
+    from timbal.core.test_model import TestModel
+    from timbal.guardrails import Verdict, guardrail
+    from timbal.types.content import ToolUseContent
+
+    gate = guardrail(lambda _text: Verdict.escalate("Approve this image?"), stages=["tool_args"])
+    call = Message(role="assistant", content=[ToolUseContent(id="c", name="generate_image", input={"prompt": "draw"})])
+    agent = Agent(name="artist", model=TestModel(responses=[call, "done"]), tools=[GenerateImage()], guardrails=[gate])
+    assert _responses_tool_schema(agent.tools[0], "openai", gi.OPENAI_HOST_MODEL)["type"] == "function"
+    result = await agent(prompt="draw").collect()
+    assert result.status.reason == "approval_required" and wire.sent == []

@@ -9,7 +9,10 @@ from timbal.types.message import Message
 
 
 async def _request_kwargs(
-    model_name: str, temperature: float | None, provider_params: dict | None = None, messages: list[Message] | None = None
+    model_name: str,
+    temperature: float | None,
+    provider_params: dict | None = None,
+    messages: list[Message] | None = None,
 ) -> dict:
     received: dict = {}
 

@@ -53,19 +53,26 @@ Where a function call goes, first match wins:
 ``via="platform"`` always uses the platform, even when a tool key is set.
 ``via="direct"`` always uses the provider. Either option or an explicit key
 selects function mode so the tool controls the route. The default function model
-uses a Gemini key. An explicit key can serve multiple models from the same provider.
+is Gemini. A tool key requires an explicit model or model list from one provider.
 Approvals, guardrails configured on the tool, hooks, and deferred loading also use the function.
-A call is sent once: a retry
-after the provider made the picture would be billed twice.
+Only confirmed absence of the platform Gemini tool allows automatic routing to a configured
+GEMINI_API_KEY. Once the provider has accepted a call, generating again can incur a second charge.
+
+Agent-wide tool argument guardrails also select the function, so they can gate a billed call.
+Hosted generation happens inside the provider's model request and skips function result guardrails.
+Set via="platform" or via="direct" to apply an agent-wide result rail to every generated picture.
 """
 
 from __future__ import annotations
 
 import asyncio
 import base64
+import ipaddress
 import math
+import mimetypes
 import os
 import re
+import socket
 import struct
 from dataclasses import dataclass
 from typing import Any, Literal
@@ -74,7 +81,7 @@ import httpx
 from pydantic import Field, SecretStr
 
 from ..core.tool import Tool
-from ..types.file import File
+from ..types.file import File, _get_signed_content, _SignedContentUrl
 
 DEFAULT_MODEL = "google/gemini-3.1-flash-image"
 # Known image models, by id: what each can do. Any `google/` or `openai/` id is
@@ -99,7 +106,16 @@ OPENAI_HOST_MODEL = "gpt-5.6-luna"
 # named: the platform bills the image model the tool entry names.
 NATIVE_OPENAI_MODEL = "openai/gpt-image-2.5-flare"
 # Agent providers whose Responses API has a hosted `image_generation` tool.
-NATIVE_PROVIDERS = ("openai", "xai")
+# OpenAI's Responses image-tool support list, plus the xAI host verified with this tool.
+# https://developers.openai.com/api/docs/guides/tools-image-generation#supported-models
+NATIVE_HOST_MODELS = {
+    "openai": frozenset(
+        "chat-latest gpt-5.2 gpt-5.2-pro gpt-5.4 gpt-5.4-mini gpt-5.4-pro gpt-5.5 gpt-5.5-pro "
+        "gpt-5.6-cyber gpt-5.6-luna gpt-5.6-sol gpt-5.6-terra gpt-6-astra gpt-6-cyber gpt-6-luna "
+        "gpt-6-sol gpt-6.1-sol gpt-6.1-terra gpt-6.2-astra gpt-6.2-sol".split()
+    ),
+    "xai": frozenset({"grok-4.7"}),
+}
 # A high-quality picture can take a couple of minutes.
 TIMEOUT_S = 300.0
 
@@ -134,7 +150,8 @@ _REFERENCES_RULES = (
 DESCRIPTION = (
     "Make or edit a picture with an image model: a photo, an illustration, a logo, a poster, a product shot. "
     "Write the whole request in `prompt` (subject, style, composition, light, colours, any text to render "
-    "exactly, in quotes). To edit, give the picture's URL first in `images`; further URLs are references to "
+    "exactly, in quotes). To edit an upload or generated picture, use image:1 for the newest, "
+    "image:2 for the previous one, etc. Give the base picture first in `images`; further URLs are references to "
     "bring into its scene. To change only part of it, give in `marked` a copy with red brush marks over that "
     "part. `background: transparent` for a logo or an icon. Each call makes one picture and is billed."
 )
@@ -330,7 +347,9 @@ def refusal(status: int, answer: Any) -> str:
     if isinstance(answer, dict) and isinstance(answer.get("error"), list):
         answer = answer["error"]
     if isinstance(answer, list):
-        answer = next((item for item in answer if isinstance(item, dict) and ("error" in item or "message" in item)), {})
+        answer = next(
+            (item for item in answer if isinstance(item, dict) and ("error" in item or "message" in item)), {}
+        )
     details = answer if isinstance(answer, dict) else {}
     if isinstance(details.get("error"), dict):
         details = details["error"]
@@ -345,8 +364,65 @@ def refusal(status: int, answer: Any) -> str:
     if status == 404 and not message:
         return "No picture was made: this image model is not available here."
     if status >= 500 or status == 0:
-        return f"No picture was made: the image service did not answer ({message or status}). It may work if tried once more."
+        return (
+            f"The image service did not confirm the result ({message or status}). "
+            "The picture may already have been made and billed. Check before requesting it again."
+        )
     return f"No picture was made: the request was refused ({status}: {message or 'no reason given'})."
+
+
+async def _public_image_response(source: str) -> httpx.Response:
+    """Fetch the public HTTPS resource directly, with bounded reads and no redirects."""
+    url = httpx.URL(source)
+    if url.scheme != "https" or not url.host or url.userinfo:
+        raise ImageRefused("Give a public HTTPS image URL without credentials.")
+    addresses = await asyncio.wait_for(
+        asyncio.get_running_loop().getaddrinfo(url.host, url.port or 443, type=socket.SOCK_STREAM), timeout=10
+    )
+    ips = [ipaddress.ip_address(addr[4][0]) for addr in addresses]
+    if not ips or any(not ip.is_global or ip.is_multicast or ip.is_reserved for ip in ips):
+        raise ImageRefused("The image URL must have a public internet address.")
+    # Connect to the checked address: a second DNS lookup could choose a different destination.
+    # Keep the original TLS identity and HTTP virtual host.
+    headers = {"Host": url.netloc.decode("ascii"), "Accept-Encoding": "identity"}
+    async with httpx.AsyncClient(trust_env=False, timeout=30) as client:
+        async with client.stream(
+            "GET",
+            url.copy_with(host=str(ips[0])),
+            headers=headers,
+            extensions={"sni_hostname": url.raw_host.decode("ascii")},
+            follow_redirects=False,
+        ) as response:
+            if not response.is_success:
+                # Signed CDN URLs may need refreshing after a 403. Keep only the status for errors.
+                return httpx.Response(response.status_code, request=response.request)
+            if response.headers.get("content-encoding", "identity").lower() != "identity":
+                raise ImageRefused("The image server returned an unsupported transfer encoding.")
+            if int(response.headers.get("content-length", 0)) > MAX_IMAGE_BYTES:
+                raise ImageRefused(f"The picture exceeds the {MAX_IMAGE_BYTES}-byte limit.")
+            data = bytearray()
+            async for chunk in response.aiter_raw(chunk_size=64 * 1024):
+                if len(data) + len(chunk) > MAX_IMAGE_BYTES:
+                    raise ImageRefused(f"The picture exceeds the {MAX_IMAGE_BYTES}-byte limit.")
+                data.extend(chunk)
+            return httpx.Response(
+                response.status_code,
+                content=bytes(data),
+                headers={"content-type": response.headers.get("content-type", "")},
+                request=response.request,
+            )
+
+
+async def _download_picture(source: str) -> tuple[bytes, str]:
+    signed = _SignedContentUrl.resolve(source)
+    response = (
+        await _get_signed_content(signed, _public_image_response) if signed else await _public_image_response(source)
+    )
+    response.raise_for_status()
+    mime = response.headers["content-type"].partition(";")[0].strip().lower()
+    if mime in ("", "application/octet-stream", "binary/octet-stream"):
+        mime = mimetypes.guess_type(httpx.URL(source).path)[0] or "application/octet-stream"
+    return response.content, mime
 
 
 async def _picture(source: Any) -> tuple[bytes, str]:
@@ -354,15 +430,31 @@ async def _picture(source: Any) -> tuple[bytes, str]:
     if isinstance(source, tuple) and len(source) == 2 and isinstance(source[0], bytes):
         data, mime = source
     else:
-        file = source if isinstance(source, File) else File(source)
-        await file.load()
-        file.seek(0)
-        data = file.read()
-        mime = file.__content_type__
+        try:
+            if isinstance(source, str) and source[:8].lower() == "https://":
+                data, mime = await _download_picture(source)
+            else:
+                if (
+                    isinstance(source, str)
+                    and source[:5].lower() == "data:"
+                    and len(source) > 3 * MAX_IMAGE_BYTES + 256
+                ):
+                    raise ImageRefused(f"The picture exceeds the {MAX_IMAGE_BYTES}-byte limit.")
+                file = source if isinstance(source, File) else File(source)
+                await file.load()
+                file.seek(0)
+                data = file.read(MAX_IMAGE_BYTES + 1)
+                mime = file.__content_type__
+        except (httpx.HTTPError, httpx.InvalidURL, OSError, ValueError) as exc:
+            raise ImageRefused(
+                "A picture could not be fetched or decoded. Check its URL or supply the image again."
+            ) from exc
     if len(data) > MAX_IMAGE_BYTES:
         raise ImageRefused(f"A picture given is {len(data)} bytes, over the {MAX_IMAGE_BYTES} an image model takes.")
     if not isinstance(mime, str) or not mime.startswith("image/"):
         raise ImageRefused(f"A picture given is not an image ({mime}).")
+    if not data:
+        raise ImageRefused("A picture could not be decoded: it contains no image data.")
     return data, mime
 
 
@@ -412,6 +504,18 @@ def route(provider: str, api_key: str | None, via: str) -> tuple[str, Any]:
     return "direct", key
 
 
+class _PlatformToolUnavailable(ImageRefused):
+    """The platform rejected the tool before dispatch to Google."""
+
+
+def _missing_gemini_tool(answer: Any) -> bool:
+    if not isinstance(answer, dict):
+        return False
+    detail = answer.get("error", answer)
+    message = detail.get("message", "") if isinstance(detail, dict) else detail
+    return isinstance(message, str) and "tool is not available for platform proxy: gemini_image" in message
+
+
 async def send(provider: str, model: str, body: dict[str, Any], to: tuple[str, Any]) -> tuple[int, Any]:
     """Send one request where `route` said: the provider's status and answer."""
     kind, target = to
@@ -425,6 +529,8 @@ async def send(provider: str, model: str, body: dict[str, Any], to: tuple[str, A
         path = _PLATFORM_PATH[provider].format(org=target.subject.org_id)
         url, headers = _resolve_url_and_headers(None, path, headers, target)
         status, answer = await _post(url, headers, body)
+        if provider == "google" and (status == 404 or (status == 403 and _missing_gemini_tool(answer))):
+            raise _PlatformToolUnavailable(refusal(status, answer))
         if provider != "google" or status != 200:
             return status, answer
         # The tool proxy answers {"tool", "provider", "version", "output"}; the
@@ -441,7 +547,7 @@ async def send(provider: str, model: str, body: dict[str, Any], to: tuple[str, A
 async def generate_image(
     prompt: str,
     *,
-    model: str = DEFAULT_MODEL,
+    model: str | None = None,
     images: list[Any] | None = None,
     marked: Any = None,
     aspect_ratio: str | None = None,
@@ -455,6 +561,10 @@ async def generate_image(
     prompt = (prompt or "").strip()
     if not prompt:
         raise ImageRefused("Say what the picture should show in `prompt`.")
+    if model is None:
+        if api_key is not None:
+            raise ValueError("Choose an explicit image model when supplying api_key so the key goes to its provider.")
+        model = DEFAULT_MODEL
     provider = provider_of(model)
     if aspect_ratio is not None and aspect_ratio not in ASPECT_RATIOS:
         raise ImageRefused(f"`aspect_ratio` must be one of {', '.join(ASPECT_RATIOS)}.")
@@ -481,37 +591,75 @@ async def generate_image(
         body = gemini_body(text, pictures, aspect_ratio, quality)
     else:
         body = openai_body(text, pictures, model, aspect_ratio, quality, background)
-    status, answer = await send(provider, model, body, to)
+    try:
+        status, answer = await send(provider, model, body, to)
+    except _PlatformToolUnavailable:
+        key = os.environ.get("GEMINI_API_KEY")
+        if via != "auto" or not key:
+            raise
+        body = gemini_body(text, pictures, aspect_ratio, quality)
+        status, answer = await send(provider, model, body, ("direct", key))
     if status != 200:
         raise ImageRefused(refusal(status, answer))
     return read_gemini(answer, model) if provider == "google" else read_openai(answer, model)
 
 
-def _picture_type(data: bytes) -> str:
-    if data[:2] == b"\xff\xd8":
-        return ".jpg"
-    if data[:4] == b"RIFF" and data[8:12] == b"WEBP":
-        return ".webp"
-    return ".png"
-
-
 def images_in(message: Any) -> list[File]:
-    """The pictures a provider's own image tool made in an agent's answer (a
-    `Message`, or its content): native mode's `image_generation_call` items."""
-    from ..types.content import CustomContent
+    """The files produced by hosted image calls, including older in-memory messages."""
+    from ..types.content import CustomContent, HostedImageContent, responses_content
 
-    content = getattr(message, "content", message) or []
     pictures = []
-    for item in content:
-        value = item.value if isinstance(item, CustomContent) else None
-        if not isinstance(value, dict) or value.get("type") != "image_generation_call" or not value.get("result"):
-            continue
-        try:
-            data = base64.b64decode(value["result"], validate=True)
-        except (ValueError, TypeError):
-            continue
-        pictures.append(File(data, extension=_picture_type(data)))
+    for item in getattr(message, "content", message) or ():
+        if isinstance(item, CustomContent):
+            item = responses_content(item.value)
+        if isinstance(item, HostedImageContent):
+            pictures.append(item.file)
     return pictures
+
+
+def _conversation_images() -> list[File]:
+    """Images visible to the calling agent before its current tool batch, newest first."""
+    from ..state import get_run_context
+    from ..types.content import FileContent, ToolResultContent, ToolUseContent
+
+    context = get_run_context()
+    span = context.current_span()
+    parent = context.parent_of(span)
+    memory = (parent.memory or []) if parent is not None else []
+    call_id = span.metadata.get("tool_call_id")
+    if call_id:
+        for index in range(len(memory) - 1, -1, -1):
+            if any(isinstance(c, ToolUseContent) and c.id == call_id for c in memory[index].content):
+                memory = memory[:index]
+                break
+    files = []
+    for message in reversed(memory):
+        for block in reversed(message.content):
+            parts = reversed(block.content) if isinstance(block, ToolResultContent) else (block,)
+            for part in parts:
+                if isinstance(part, FileContent) and (part.file.__content_type__ or "").startswith("image/"):
+                    files.append(part.file)
+    return files
+
+
+def _image_sources(images: list[str], marked: str | None) -> tuple[list[Any], Any]:
+    """Resolve conversation references only against this agent's visible memory."""
+    history = None
+    resolved = []
+    for source in [*images, marked]:
+        if source is None or _IMAGE_URL.match(source):
+            resolved.append(source)
+            continue
+        if re.fullmatch(r"image:[1-9][0-9]{0,8}", source):
+            if history is None:
+                history = _conversation_images()
+            index = int(source[6:]) - 1
+            if index < len(history):
+                resolved.append(history[index])
+                continue
+            raise ImageRefused(f"No picture at {source} in this conversation.")
+        raise ImageRefused("Give an image reference (image:1 is the most recent), an HTTPS URL or an image data URL.")
+    return resolved[:-1], resolved[-1]
 
 
 class GenerateImage(Tool):
@@ -531,23 +679,28 @@ class GenerateImage(Tool):
         offered = list(kwargs.get("models") or [])
         if not kwargs.get("model") and offered:
             kwargs["model"] = offered[0]
+        if kwargs.get("api_key") is not None and not kwargs.get("model"):
+            raise ValueError("Choose an explicit image model when supplying api_key so the key goes to its provider.")
         default = kwargs.get("model") or DEFAULT_MODEL
         choices = [default, *[m for m in offered if m != default]]
         providers = {provider_of(candidate) for candidate in choices}
         if len(providers) > 1 and kwargs.get("api_key") is not None and kwargs.get("via") != "platform":
             raise ValueError(
-                "An api_key can only be used with models from one provider. Use provider environment keys or the platform."
+                "An api_key is valid for one provider. For multiple providers, use environment keys or the platform."
             )
 
         async def generate_image_handler(
             prompt: str = Field(..., description="The whole picture, or the edit to make."),
             images: list[str] | None = Field(
                 None,
-                description=f"URLs (https or data:) of pictures to edit (the first) or bring into its scene (the rest); at most {MAX_IMAGES}.",
+                description=(
+                    f"Up to {MAX_IMAGES} pictures. Put the base first, then references. Use image:1 for the newest "
+                    "conversation image, image:2 for the preceding image, or an HTTPS or image data URL."
+                ),
             ),
             marked: str | None = Field(
                 None,
-                description="URL of a copy of the first picture with semi-transparent red brush marks over what to change.",
+                description="Image reference or URL of the red-marked copy that identifies the region to edit.",
             ),
             aspect_ratio: str | None = Field(
                 None, description=f"One of {', '.join(ASPECT_RATIOS)}; the model's own when left out."
@@ -561,9 +714,6 @@ class GenerateImage(Tool):
                 else f"Always {default}: leave out.",
             ),
         ) -> list[Any]:
-            for source in [*(images or []), marked]:
-                if source is not None and not _IMAGE_URL.match(source):
-                    return ["Give each picture as an HTTPS URL or an image data URL."]
             chosen = (model or "").strip() or default
             if chosen not in choices:
                 raise ValueError(f"`model` must be one of {', '.join(choices)}.")
@@ -572,11 +722,12 @@ class GenerateImage(Tool):
                 if transparent is not None:
                     chosen = transparent
             try:
+                sources, marked_source = _image_sources(images or [], marked)
                 made = await generate_image(
                     prompt,
                     model=chosen,
-                    images=images,
-                    marked=marked,
+                    images=sources,
+                    marked=marked_source,
                     aspect_ratio=aspect_ratio,
                     quality=quality,
                     background=background,
@@ -595,17 +746,25 @@ class GenerateImage(Tool):
         kwargs.setdefault("handler", generate_image_handler)
         super().__init__(**kwargs)
 
-    def native_schema(self, provider: str) -> dict[str, Any] | None:
+    def native_schema(self, provider: str, model_name: str) -> dict[str, Any] | None:
         """Use the hosted tool when the provider, image model, and tool settings permit it."""
         if self.api_key is not None or self.via != "auto":
             return None
-        if provider not in NATIVE_PROVIDERS or len({self.model, *(self.models or [])} - {None}) > 1:
+        if (
+            model_name not in NATIVE_HOST_MODELS.get(provider, ())
+            or len({self.model, *(self.models or [])} - {None}) > 1
+        ):
             return None
         # A hosted call runs entirely at the provider. Local controls and hooks need a function call.
         if self.requires_approval or self.defer_loading or self.guardrails:
             return None
         if self.pre_hook is not None or self.post_hook is not None:
             return None
+        if self._agent_guardrails is not None:
+            from ..guardrails.types import GuardrailStage
+
+            if self._agent_guardrails.has_stage(GuardrailStage.TOOL_ARGS):
+                return None
         if provider == "xai":
             return {"type": "image_generation"} if self.model is None else None
         model = self.model or NATIVE_OPENAI_MODEL
@@ -613,9 +772,9 @@ class GenerateImage(Tool):
             return None
         return {"type": "image_generation", "model": model.split("/", 1)[1], "output_format": "png"}
 
-    def openai_responses_schema_for(self, provider: str, model_name: str) -> dict[str, Any]:  # noqa: ARG002
+    def openai_responses_schema_for(self, provider: str, model_name: str) -> dict[str, Any]:
         """The provider's own image tool where it has one (see `native_schema`), else the function."""
-        return self.native_schema(provider) or self.openai_responses_schema
+        return self.native_schema(provider, model_name) or self.openai_responses_schema
 
     def get_config(self) -> dict[str, Any]:
         """See base class."""

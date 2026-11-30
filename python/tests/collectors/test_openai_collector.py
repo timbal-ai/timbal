@@ -2437,9 +2437,8 @@ class TestResponseCollectorImageGeneration:
 
         from openai.types.responses import ResponseImageGenCallGeneratingEvent, ResponseImageGenCallInProgressEvent
         from openai.types.responses.response_output_item import ImageGenerationCall
-
         from timbal.tools.generate_image import images_in
-        from timbal.types.content.custom import CustomContent
+        from timbal.types.content.hosted_image import HostedImageContent
 
         _make_context()
         collector = ResponseCollector(async_gen=_empty_gen(), start=time.perf_counter())
@@ -2465,11 +2464,12 @@ class TestResponseCollectorImageGeneration:
         ))
         assert "Unhandled response event" not in caplog.text
         message = collector.result()
-        (kept,) = [c for c in message.content if isinstance(c, CustomContent)]
-        assert kept.value["type"] == "image_generation_call" and kept.value["revised_prompt"] == "A red cube."
+        (kept,) = [c for c in message.content if isinstance(c, HostedImageContent)]
+        assert kept.image_generation_call["type"] == "image_generation_call"
+        assert kept.image_generation_call["revised_prompt"] == "A red cube."
         replayed = message.to_openai_responses_input()[0]
         assert replayed["role"] == "user"
-        assert replayed["content"][1]["image_url"] == "data:image/png;base64," + kept.value["result"]
+        assert replayed["content"][1]["image_url"] == "data:image/png;base64," + finished.result
         (shown,) = images_in(message)
         shown.seek(0)
         assert shown.read() == picture

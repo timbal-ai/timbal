@@ -11,7 +11,15 @@ from pydantic import (
 )
 from pydantic_core import CoreSchema, core_schema
 
-from .content import CustomContent, TextContent, ThinkingContent, ToolResultContent, ToolUseContent, content_factory
+from .content import (
+    CustomContent,
+    HostedImageContent,
+    TextContent,
+    ThinkingContent,
+    ToolResultContent,
+    ToolUseContent,
+    content_factory,
+)
 
 # Shared empty view returned by the ``metadata`` property when unset. Never
 # stored on the instance — MappingProxyType is not deepcopy/pickle-safe, and
@@ -139,6 +147,7 @@ class Message:
         message_content: list[dict[str, Any]] = []
         message_phase: str | None = None
         trailing: list[dict[str, Any]] = []
+        image_reasoning: set[int] = set()
 
         def flush() -> None:
             nonlocal message_content, message_phase
@@ -177,13 +186,20 @@ class Message:
                 else:
                     add_part(item_input, None)
             else:
-                if isinstance(content_item, CustomContent):
+                if isinstance(content_item, HostedImageContent) and self.role == "assistant":
+                    kind = "image_generation_call"
+                    item_input = content_item.replay(provider)
+                elif isinstance(content_item, CustomContent):
+                    kind = content_item.value.get("type")
                     item_input = content_item.to_openai_responses_input(role=self.role, provider=provider)
                 else:
+                    kind = None
                     item_input = content_item.to_openai_responses_input(role=self.role)
+                if kind == "image_generation_call" and (item_input is None or item_input.get("role") == "user"):
+                    if inputs and not message_content and inputs[-1].get("type") == "reasoning":
+                        image_reasoning.add(len(inputs) - 1)
                 if item_input is None:
                     continue
-                kind = content_item.value.get("type") if isinstance(content_item, CustomContent) else None
                 if kind in CustomContent.OPENAI_ITEMS:
                     if item_input.get("role") == "user" and self.role != "user":
                         trailing.append(item_input)
@@ -194,6 +210,11 @@ class Message:
                 phase = getattr(content_item, "phase", None) if self.role == "assistant" else None
                 add_part(item_input, phase)
         flush()
+        # A stateless reasoning item needs a following assistant output. Its hosted picture
+        # became a user message; keep the reasoning only if another assistant output follows.
+        for index in sorted(image_reasoning, reverse=True):
+            if index + 1 == len(inputs) or inputs[index + 1].get("type") == "reasoning":
+                del inputs[index]
         return inputs + trailing
 
     def to_openai_chat_completions_input(
@@ -226,6 +247,8 @@ class Message:
                 if content_item.thinking and reasoning_as == "reasoning_content":
                     reasoning_parts.append(content_item.thinking)
             else:
+                if self.role == "assistant" and isinstance(content_item, HostedImageContent):
+                    continue
                 openai_input = content_item.to_openai_chat_completions_input()
                 if openai_input is None:
                     continue
@@ -254,6 +277,8 @@ class Message:
         """Convert the message to Anthropic's expected input format."""
         content: list[dict[str, Any]] = []
         for content_item in self.content:
+            if self.role == "assistant" and isinstance(content_item, HostedImageContent):
+                continue
             _append_anthropic_content_blocks(content, content_item.to_anthropic_input())
         # Anthropic doesn't accept the tool role. We must send this under the user role.
         role = self.role

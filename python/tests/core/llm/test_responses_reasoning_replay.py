@@ -208,7 +208,10 @@ class TestPrepareResponsesRequestInclude:
         if follow_up:
             memory.append(Message.validate("Edit the picture"))
         items = (await _kwargs_sent("gpt-5.6-luna", messages=memory))["input"]
-        expected = ["user", "reasoning", "function_call", "function_call", "function_call_output", "function_call_output", "user"]
+        expected = [
+            "user", "reasoning", "function_call", "function_call",
+            "function_call_output", "function_call_output", "user",
+        ]
         if follow_up:
             expected.append("user")
         assert [item.get("type") or item["role"] for item in items] == expected
