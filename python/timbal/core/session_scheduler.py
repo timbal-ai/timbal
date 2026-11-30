@@ -69,8 +69,10 @@ def _model_provider(model: Any) -> str | None:
 
 # An agent has two default layers: run arguments, then the internal LLM tool's defaults.
 # This skips an injected run argument while leaving the LLM's own setting in its original layer.
-_USE_LLM_DEFAULT = object()
-_PROVIDER_SETTINGS = ("api_key", "base_url", "provider_params")
+# A string, not an object: it is in the turn's input as given, which a turn cut before its input is resolved
+# stores and reports as it is (so JSON must carry it, and a replay of that input skips the default again).
+USE_LLM_DEFAULT = "timbal:llm-default"
+PROVIDER_SETTINGS = ("api_key", "base_url", "provider_params")
 
 
 def apply_message_options(kwargs: dict[str, Any], options: dict[str, Any] | None, agent: Any) -> None:
@@ -84,14 +86,14 @@ def apply_message_options(kwargs: dict[str, Any], options: dict[str, Any] | None
         # Its provider is then unknown, so settings attached to that default cannot be inherited.
         default_provider = None if "model" in runtime else _model_provider(fixed.get("model", agent.model))
         session_provider = _model_provider(kwargs["model"]) if "model" in kwargs else default_provider
-        for key in _PROVIDER_SETTINGS:
+        for key in PROVIDER_SETTINGS:
             if target != session_provider:
                 kwargs.pop(key, None)
             inherited_provider = default_provider if key in fixed or key in runtime else agent_provider
             if target != inherited_provider:
                 # Keep a matching session override. Otherwise skip foreign run defaults and use the
                 # declared model's own LLM settings, or let a different provider resolve its own.
-                kwargs.setdefault(key, _USE_LLM_DEFAULT if target == agent_provider else None)
+                kwargs.setdefault(key, USE_LLM_DEFAULT if target == agent_provider else None)
     kwargs.update(overrides)
 
 

@@ -5,6 +5,7 @@ that takes the message runs with it. Not kept for later turns, and never applied
 """
 
 import asyncio
+import json
 import math
 from contextlib import aclosing
 
@@ -13,7 +14,7 @@ from pydantic import SecretStr
 from timbal import Agent, Tool
 from timbal.core import chat_session
 from timbal.core.chat_session import ChatSession
-from timbal.core.session_scheduler import take_followup
+from timbal.core.session_scheduler import USE_LLM_DEFAULT, take_followup
 from timbal.core.test_model import TestModel
 from timbal.state import (
     RunContext,
@@ -119,6 +120,20 @@ class SwitchingAgent(Agent):
             kwargs["model"] = HELD.get(tag) or answering(tag)
         async for event in super().handler(**kwargs):
             yield event
+
+
+class LoadsSlowly(InMemoryTracingProvider):
+    """Once ``entered`` is set: a turn's session data (its parent's trace) loads only when ``go`` is set."""
+
+    entered = None
+    go = None
+
+    @classmethod
+    async def get(cls, run_context):
+        if cls.entered is not None and run_context.parent_id is not None:
+            cls.entered.set()
+            await cls.go.wait()
+        return await super().get(run_context)
 
 
 class Gate:
@@ -483,6 +498,43 @@ class TestTurnsRunWithTheirMessagesOptions:
             ("session/new", None, "https://session.invalid" if session_model else None, None),
         ]
         assert resolved == ["tenant"]
+
+    async def test_a_turn_cut_before_its_input_is_resolved_stores_its_input_as_json(self, monkeypatch):
+        """The marker that skips an agent default for another provider is in the turn's input as given: a turn cut
+        before its input is resolved (here, while its session data loads) stores and reports it as it is. It is JSON,
+        and a replay of that input skips the default again."""
+        from timbal.core.llm import router
+
+        def offline(*_args, **_kwargs):
+            raise AssertionError("no provider is called")
+
+        monkeypatch.setattr(router, "_resolve_client", offline)
+        provider = LoadsSlowly.configured(entered=None, go=None)
+        agent = SwitchingAgent(
+            name="agent",
+            model=answering("default"),  # provider "test"
+            default_params={"model": "other/base", "api_key": "other-provider-key"},
+            tracing_provider=provider,
+        )
+        async with ChatSession(agent) as session:
+            session.send("one", options={"model": "test/a"})
+            await records(session, "turn_finished", 1)
+            provider.entered, provider.go = asyncio.Event(), asyncio.Event()
+            session.send("two", options={"model": "test/b"})
+            await asyncio.wait_for(provider.entered.wait(), 30)
+            session.interrupt()
+            provider.go.set()
+            await records(session, "turn_finished", 2)
+            cut = root_outputs(session)[-1]
+            assert (cut.status.code, cut.status.reason) == ("cancelled", "interrupted")
+            assert cut.input["api_key"] == USE_LLM_DEFAULT
+            stored = (await stored_root(provider, cut.run_id))._input_dump
+            assert json.loads(json.dumps(stored))["api_key"] == USE_LLM_DEFAULT
+        provider.entered = None
+        replayed = [event async for event in agent(**stored)]
+        llm = next(e for e in replayed if isinstance(e, OutputEvent) and e.path == "agent.llm")
+        assert llm.input.get("api_key") is None  # not the other provider's default, nor the marker
+        assert replayed[-1].output.collect_text() == "b: two"
 
     async def test_overridden_callable_model_does_not_supply_provider_settings(self):
         evaluated = []

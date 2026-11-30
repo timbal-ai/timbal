@@ -95,7 +95,7 @@ from .memory_compaction import MemoryCompactor
 from .models import Model, base_usage_metric, get_context_window
 from .peers import _SEND_TO_AGENT_FALLBACKS, SEND_TO_AGENT_NAME, carry_sent_ids, start_batch
 from .runnable import Runnable, RunnableLike
-from .session_scheduler import _PROVIDER_SETTINGS, _USE_LLM_DEFAULT, note_peer_hops, record_delivery
+from .session_scheduler import PROVIDER_SETTINGS, USE_LLM_DEFAULT, note_peer_hops, record_delivery
 from .skill import ReadSkill, Skill
 from .tool import Tool
 from .tool_policy import READ_ONLY_POLICY, ReadOnlyWithin, describe_tool_policy
@@ -1796,8 +1796,8 @@ If the file is relevant for the user query, USE the `read_skill` tool to get its
         """
         resolved = await super()._resolve_input_params(input)
         if self._default_fixed_params or self._default_runtime_params:
-            for key in _PROVIDER_SETTINGS:
-                if resolved.get(key) is _USE_LLM_DEFAULT:
+            for key in PROVIDER_SETTINGS:
+                if resolved.get(key) == USE_LLM_DEFAULT:
                     # The marker suppressed this run default. Leave the LLM tool's own setting in place.
                     del resolved[key]
         prompt = resolved.get("system_prompt")
