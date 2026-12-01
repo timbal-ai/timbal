@@ -641,8 +641,10 @@ def _keep_tool_results(session: ClientSession) -> Callable[[], None] | None:
     that stops waiting never cuts it: cut, a server whose listing takes longer than the bound never had its schemas
     cached, and every call paid the bound again (review). The bound counts from the lookup's start, so a call that joins
     a lookup out longer than that does not wait at all; a lookup that has listed no page for
-    ``_SCHEMA_LOOKUP_LIFETIME_S`` is cancelled by the next call that needs it, which asks again (one that never answers was otherwise waited on by every call while the
-    session lived). A schema a page already listed is used, whatever the rest of the listing does. The lookup runs in
+    ``_SCHEMA_LOOKUP_LIFETIME_S`` is cancelled by the next call that needs it, which asks again (one that never
+    answers was otherwise waited on by every call while the session lived). A schema a page already listed is used,
+    whatever the rest of the listing does, and a call stops waiting as soon as a page lists its tool
+    (``until_listed``): it waited for the whole listing, the full bound with a later page stalled. The lookup runs in
     a context of its own (no caller's run pinned) and ends with the session: the returned function cancels it, and the
     connection calls it as the session ends (the SDK does not fail a request still out as it tears down, so it waited
     for good, holding the session). A validation that fails still fails the call. An SDK without these pieces is left
@@ -654,19 +656,36 @@ def _keep_tool_results(session: ClientSession) -> Callable[[], None] | None:
     began = progressed = 0.0  # when the lookup began, and when it last listed a page
     ended = False  # the session ended (``stop``)
 
+    paged: asyncio.Future | None = None  # completed as the lookup lists a page, then replaced
+
     async def list_schemas() -> None:
-        nonlocal progressed
+        nonlocal progressed, paged
+        loop = asyncio.get_running_loop()
         async with contextlib.aclosing(_tool_pages(session)) as pages:
             async for _page in pages:  # the SDK keeps each page's schemas
-                progressed = asyncio.get_running_loop().time()
+                progressed = loop.time()
+                listed, paged = paged, loop.create_future()
+                if listed is not None and not listed.done():
+                    listed.set_result(None)
+
+    async def until_listed(task: asyncio.Task, name: str, remaining: float) -> None:
+        """Wait, at most ``remaining`` seconds, until the lookup lists ``name``'s schema or ends: a page the lookup
+        lists wakes the waiters, so a tool on an early page does not wait for the pages after it."""
+        deadline = asyncio.get_running_loop().time() + remaining
+        while name not in session._tool_output_schemas and not task.done():
+            left = deadline - asyncio.get_running_loop().time()
+            if left <= 0 or paged is None:
+                return
+            await asyncio.wait({task, paged}, timeout=left, return_when=asyncio.FIRST_COMPLETED)  # never cuts it
 
     def shared_lookup() -> tuple[asyncio.Task, float]:
-        nonlocal lookup, began, progressed
+        nonlocal lookup, began, progressed, paged
         loop = asyncio.get_running_loop()
         if lookup is not None and not lookup.done() and loop.time() - progressed >= _SCHEMA_LOOKUP_LIFETIME_S:
             lookup.cancel()  # no page for too long: asked again, now (cancelled is not done yet)
             lookup = None
         if lookup is None or lookup.done():
+            paged = loop.create_future()
             lookup = loop.create_task(list_schemas(), context=contextvars.Context())
             lookup.add_done_callback(_read_lookup, context=contextvars.Context())
             began = progressed = loop.time()
@@ -690,7 +709,7 @@ def _keep_tool_results(session: ClientSession) -> Callable[[], None] | None:
             remaining = started + _SCHEMA_LOOKUP_TIMEOUT_S - asyncio.get_running_loop().time()
             waited = remaining > 0 and not task.done()
             if waited:
-                await asyncio.wait({task}, timeout=remaining)  # waits, never cuts it
+                await until_listed(task, name, remaining)
             if name not in session._tool_output_schemas:  # a page already listed may have it
                 error: BaseException | None = None
                 if not task.done():

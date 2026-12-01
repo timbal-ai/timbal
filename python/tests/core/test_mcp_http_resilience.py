@@ -1934,6 +1934,25 @@ class TestTheListingAfterATool:
                 await client.close()
             await until(server.dropped.is_set, 5)  # the listing still out is let go of with the session
 
+    async def test_a_call_whose_schema_is_listed_is_validated_without_waiting_for_later_pages(self):
+        """The tool's schema arrives on page one and page two stalls: the call is validated as soon as page one is
+        listed, not after waiting out the lookup's bound (10 s) for the pages that do not concern it."""
+        schemas = {"ok": {"type": "object"}}
+        with (
+            _status_server(tool_pages=2, cursor_failure="stall", output_schemas=schemas) as (server, url),
+            structlog.testing.capture_logs() as logs,
+        ):
+            client = MCPServer(name="st", transport="http", url=url, timeout=60)
+            try:
+                started = time.monotonic()
+                with pytest.raises(RuntimeError, match="did not return structured content"):  # validated: text only
+                    await _tool(client, "ok", 30)
+                assert time.monotonic() - started < 2
+                await until(lambda: server.calls.count("tools/list") == 2, 5)  # the lookup goes on to page two
+                assert not [entry for entry in logs if entry.get("event") == "MCP tool result not validated"]
+            finally:
+                await client.close()
+
     async def test_call_timeout_validates_with_a_schema_from_an_earlier_page(self):
         with _status_server(tool_pages=2, cursor_failure="stall", output_schemas={"ok": {"type": "object"}}) as (
             server,
@@ -1944,6 +1963,7 @@ class TestTheListingAfterATool:
                 # The tool returns only text. Its schema arrives on page one before page two stalls.
                 with pytest.raises(RuntimeError, match="did not return structured content"):
                     await _tool(client, "ok")
+                await until(lambda: server.calls.count("tools/list") == 2, 5)  # the lookup goes on to page two
                 assert server.calls == ["ok", "tools/list", "tools/list"]
             finally:
                 await client.close()
@@ -2127,7 +2147,7 @@ class TestTheSharedLookup:
             client = MCPServer(name="st", transport="http", url=url, timeout=30)
             try:
                 assert (await _tool(client, "ok")).content[0].text == "answered"
-                assert server.cursors == [None, "page-2"]
+                await until(lambda: server.cursors == [None, "page-2"], 5)  # the lookup goes on to page two
                 assert not [entry for entry in logs if entry.get("event") == "MCP tool result not validated"]
             finally:
                 await client.close()
