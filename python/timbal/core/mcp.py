@@ -704,6 +704,7 @@ def _keep_tool_results(session: ClientSession) -> Callable[[], None] | None:
     lookup: asyncio.Task | None = None
     lookup_id = 0
     lookup_schemas: dict[str, dict[str, Any] | None] = {}
+    cancelled_schemas: dict[str, _PublishedToolSchema] = {}
     began = progressed = 0.0  # when the lookup began, and when it last listed a page
     ended = False  # the session ended (``stop``)
 
@@ -717,13 +718,21 @@ def _keep_tool_results(session: ClientSession) -> Callable[[], None] | None:
                     schemas.update((tool.name, tool.outputSchema) for tool in page.tools)
                     complete = _last_tool_page(page)
         finally:
-            # Cancellation still leaves usable pages. Publication preserves newer definitions for overlapping names.
-            _publish_tool_schemas(listed_schemas, listing_id, schemas.items(), complete=complete)
+            if asyncio.current_task().cancelling():
+                # Keep these pages as fallbacks without changing the order or status of finished listings.
+                _publish_tool_schemas(cancelled_schemas, listing_id, schemas.items(), complete=False)
+            else:
+                _publish_tool_schemas(listed_schemas, listing_id, schemas.items(), complete=complete)
             schemas.clear()
 
     async def validate_available(name: str, result: Any) -> bool:
         """Validate using a known tool definition. Return False if validation would require another listing."""
         published = listed_schemas.get(name)
+        fallback = cancelled_schemas.get(name)
+        if fallback is not None and (
+            published is None or (published.status == "provisional" and fallback.listing_id > published.listing_id)
+        ):
+            published = fallback
         if name in lookup_schemas and (
             published is None or (published.status == "provisional" and lookup_id > published.listing_id)
         ):

@@ -2058,6 +2058,43 @@ class TestTheListingAfterATool:
             finally:
                 await client.close()
 
+    @pytest.mark.parametrize("overlap", [False, True], ids=["already-confirmed", "discovery-finishes-later"])
+    async def test_cancelled_lookup_preserves_a_complete_listing(self, monkeypatch, overlap):
+        release = threading.Event()
+        with _status_server(tool_names=("ok", "other"), tool_pages=2, output_schemas={"ok": {"type": "object"}}) as (
+            server,
+            url,
+        ):
+            client = MCPServer(transport="http", url=url)
+            try:
+                server.release_cursor = release if overlap else None
+                discovery = asyncio.create_task(client.resolve())
+                if overlap:
+                    await until(server.cursor_waiting.is_set, 5)
+                else:
+                    await discovery
+
+                server.output_schemas.clear()
+                server.cursor_failure = "stall"
+                first = asyncio.create_task(_tool(client, "late"))
+                await until(lambda: server.cursors.count("page-2") == 2, 5)
+                monkeypatch.setattr(sys.modules[MCPServer.__module__], "_SCHEMA_LOOKUP_LIFETIME_S", 0)
+                server.tool_names, server.tool_pages = ("late",), 1
+                await _tool(client, "late")  # replaces the stalled lookup, whose first page saw ok without a schema
+                await first
+
+                server.tool_names, server.tool_pages = ("ok", "other"), 2
+                server.cursor_failure = None
+                release.set()
+                await discovery
+                pages_before = list(server.cursors)
+                with pytest.raises(RuntimeError, match="did not return structured content"):
+                    await _tool(client, "ok")
+                assert server.cursors == pages_before  # use discovery's confirmed schema without another lookup
+            finally:
+                release.set()
+                await client.close()
+
     @pytest.mark.parametrize("warm", [False, True], ids=["provisional", "last-confirmed"])
     async def test_failed_retry_uses_published_schema_after_sdk_cache_eviction(self, warm):
         with _status_server(tool_names=("ok", "other"), tool_pages=2, output_schemas={"ok": {"type": "object"}}) as (
