@@ -134,6 +134,8 @@ agent = Agent(
 )
 ```
 
+Models accept different effort levels: `none` is refused by `gemini-3.5-flash-lite` and the GPT-5 family, `minimal` by `gemini-3.8-flash` and newer GPT models. An effort (`reasoning_effort`, or `reasoning.effort`) that the model doesn't take is sent as the nearest level it does, from `reasoning_efforts` in `models.yaml`; ties go to the lower level. Announced provider reroutes (`routes_to`) are followed from their date. The LLM span records the change in `metadata["reasoning_effort"]`. If the provider still refuses a request that named an effort with a 400, Timbal sends it once more without the effort and logs `reasoning_effort_rejected`, which means the catalog needs updating (`scripts/probe_reasoning_efforts.py`).
+
 Define tools as Python functions - the framework handles schema generation, parameter validation, and execution orchestration.
 
 ## Running Agents

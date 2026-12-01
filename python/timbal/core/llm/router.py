@@ -4,6 +4,7 @@ file loading, and per-API request dispatch through the shared retry loop."""
 import asyncio
 from typing import Any
 
+import structlog
 from pydantic import BaseModel, SecretStr
 
 from ...state import get_call_id, get_or_create_run_context, get_run_context, set_billing_id
@@ -12,11 +13,14 @@ from ..attachment_limit import bound_unfittable_attachments
 from ..runnable import Runnable
 from .chat_completions import prepare_chat_completions_request
 from .clients import _get_file_client, _resolve_client
+from .effort import EffortChange, map_reasoning_effort, requested_effort, served_model, without_effort
 from .messages import prepare_messages_request
 from .prompt_cache import PROMPT_CACHE_KEY_HEADER, SystemPrompt, session_prompt_cache_key
 from .registry import _PROVIDERS, TIMBAL_OPENAI_API
 from .responses import prepare_responses_request
 from .retry import _retry_on_error
+
+logger = structlog.get_logger("timbal.core.llm")
 
 
 def _set_model_metadata(provider: str, model_name: str) -> None:
@@ -27,6 +31,19 @@ def _set_model_metadata(provider: str, model_name: str) -> None:
     span = run_context._trace.get(get_call_id())
     if span is not None:
         span.metadata.update(model_provider=provider, model_name=model_name)
+
+
+def _note_effort_change(model: str, change: EffortChange, error: str | None = None) -> None:
+    """Record on the call's span, and in the log, that the effort sent differs from the one asked for."""
+    run_context = get_run_context()
+    span = run_context._trace.get(get_call_id()) if run_context is not None else None
+    if span is not None:
+        span.metadata["reasoning_effort"] = change.as_metadata()
+    if change.reason == "catalog":
+        logger.info("reasoning_effort_mapped", model=model, **change.as_metadata())
+    else:
+        # The catalog was wrong or silent about this model: worth fixing there.
+        logger.warning("reasoning_effort_rejected", model=model, error=error, **change.as_metadata())
 
 
 async def _llm_router(
@@ -102,6 +119,12 @@ async def _llm_router(
     if config is None:
         raise ValueError(f"Unsupported provider: {provider}")
 
+    # model_params outlive the model they were written for (a Studio publish, a
+    # per-call override, a provider reroute): send the effort this model takes.
+    provider_params, effort_change = map_reasoning_effort(model, provider_params)
+    if effort_change is not None:
+        _note_effort_change(model, effort_change)
+
     # Anthropic requires max_tokens
     if provider == "anthropic" and not max_tokens:
         raise ValueError("'max_tokens' is required for claude models.")
@@ -161,26 +184,47 @@ async def _llm_router(
         "max_tokens": max_tokens,
         "temperature": temperature,
         "output_model": output_model,
-        "provider_params": provider_params,
     }
-    if provider == "anthropic":
-        create_stream, context = prepare_messages_request(**request_kwargs, deferred_tools=deferred_tools)
-    elif provider in ("openai", "xai") and TIMBAL_OPENAI_API == "responses":
-        create_stream, context = prepare_responses_request(
-            provider=provider, **request_kwargs, deferred_tools=deferred_tools
-        )
-    else:
+
+    def prepare(params: dict[str, Any]):
+        if provider == "anthropic":
+            return prepare_messages_request(**request_kwargs, provider_params=params, deferred_tools=deferred_tools)
+        if provider in ("openai", "xai") and TIMBAL_OPENAI_API == "responses":
+            return prepare_responses_request(
+                provider=provider, **request_kwargs, provider_params=params, deferred_tools=deferred_tools
+            )
         # OpenAI Chat Completions compatible providers
-        create_stream, context = prepare_chat_completions_request(
-            provider=provider, config=config, **request_kwargs,
+        return prepare_chat_completions_request(provider=provider, config=config, **request_kwargs, provider_params=params)
+
+    def stream(params: dict[str, Any]):
+        create_stream, context = prepare(params)
+        return _retry_on_error(
+            create_stream,
+            max_retries,
+            retry_delay,
+            context,
+            fail_fast_rate_limit=fail_fast_rate_limit,
+            idle_timeout=stream_idle_timeout,
         )
 
-    async for res_chunk in _retry_on_error(
-        create_stream,
-        max_retries,
-        retry_delay,
-        context,
-        fail_fast_rate_limit=fail_fast_rate_limit,
-        idle_timeout=stream_idle_timeout,
-    ):
+    # Safety net for what the catalog can't know (an unannounced reroute, a
+    # model it doesn't list): a provider that refuses a request naming an
+    # effort gets it once more without one. Messages takes no effort alias.
+    fallback = without_effort(provider_params) if provider != "anthropic" else None
+    emitted = False
+    try:
+        async for res_chunk in stream(provider_params):
+            emitted = True
+            yield res_chunk  # type: ignore[return-type]
+        return
+    except Exception as e:
+        if emitted or fallback is None or getattr(e, "status_code", None) != 400:
+            raise
+        asked = requested_effort(provider_params) or ""
+        _note_effort_change(
+            model,
+            EffortChange(asked=asked, sent=None, served_by=served_model(model), reason="provider_rejected"),
+            error=str(e),
+        )
+    async for res_chunk in stream(fallback):
         yield res_chunk  # type: ignore[return-type]
