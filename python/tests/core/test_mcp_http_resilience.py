@@ -1062,7 +1062,7 @@ class _StatusHandler(BaseHTTPRequestHandler):
                 return self._send(server.unknown_status, b"unknown session")
             if cursor is None:
                 server.page_one_on.add(session)
-            if cursor is not None and server.cursor_failure == "error":
+            if cursor is not None and (session not in server.page_one_on or server.cursor_failure == "error"):
                 error = {"code": -32602, "message": "Invalid cursor"}
                 return self._json({"jsonrpc": "2.0", "id": body["id"], "error": error})
             if cursor is not None and server.cursor_failure == "stall":
@@ -1078,6 +1078,9 @@ class _StatusHandler(BaseHTTPRequestHandler):
             if session != "s1":  # the restarted server's version names some tools anew
                 names = tuple(server.renamed.get(name, name) for name in names)
             result = {"tools": [{"name": name, "inputSchema": schema} for name in names]}
+            for tool in result["tools"]:
+                if tool["name"] in server.output_schemas:
+                    tool["outputSchema"] = server.output_schemas[tool["name"]]
             if page + 1 < server.tool_pages:
                 result["nextCursor"] = f"page-{page + 2}"
             elif server.cursor_loop and server.tool_pages > 1:
@@ -1151,6 +1154,7 @@ def _status_server(**settings):
     server.tool_pages, server.cursor_loop, server.cursors, server.stalled_lists = 1, False, [], 0
     server.first_list_delay, server.cursor_failure = 0, None
     server.restart_at_cursor, server.renamed, server.page_one_on = set(), {}, set()
+    server.output_schemas = {}
     server.release_first_ping = None
     server.unknown_methods = []
     server.expire_after_tool = server.optional_roots = False
@@ -1825,9 +1829,8 @@ class TestToolPages:
 
     @pytest.mark.parametrize("unknown_status", [404, 400])
     async def test_a_listing_whose_session_changes_starts_again(self, unknown_status):
-        """The server restarts between pages (``404``: "Session terminated"; ``400``: a session it no longer knows), as a
-        version that renamed a tool: the later page, asked again on the new session, is not stitched to the first page
-        of the old one. The listing starts again from the first page, on the new session (Bugbot on #373)."""
+        """The replacement server renames a tool and rejects cursors from the previous session.
+        For either restart status, the first request on its new session must ask for page one."""
         renamed = {"fail": "fails"}
         with _status_server(tool_pages=2, restart_at_cursor={"s1"}, unknown_status=unknown_status, renamed=renamed) as (
             server,
@@ -1838,7 +1841,7 @@ class TestToolPages:
                 tools = await asyncio.wait_for(client.resolve(), 10)
                 names = [renamed.get(name, name) for name in _STATUS_TOOLS]
                 assert [tool.name for tool in tools] == sorted(f"st__{name}" for name in names)
-                assert server.inits == 2 and server.cursors[-2:] == [None, "page-2"]
+                assert server.inits == 2 and server.cursors == [None, "page-2", None, "page-2"]
             finally:
                 await client.close()
 
@@ -1930,6 +1933,20 @@ class TestTheListingAfterATool:
             finally:
                 await client.close()
             await until(server.dropped.is_set, 5)  # the listing still out is let go of with the session
+
+    async def test_call_timeout_validates_with_a_schema_from_an_earlier_page(self):
+        with _status_server(tool_pages=2, cursor_failure="stall", output_schemas={"ok": {"type": "object"}}) as (
+            server,
+            url,
+        ):
+            client = MCPServer(name="st", transport="http", url=url, timeout=1)
+            try:
+                # The tool returns only text. Its schema arrives on page one before page two stalls.
+                with pytest.raises(RuntimeError, match="did not return structured content"):
+                    await _tool(client, "ok")
+                assert server.calls == ["ok", "tools/list", "tools/list"]
+            finally:
+                await client.close()
 
     async def test_a_listing_that_never_answers_holds_the_answer_for_its_own_bound(self, monkeypatch):
         """With a long call timeout, the listing has a bound of its own (``_SCHEMA_LOOKUP_TIMEOUT_S``), so the result
@@ -2060,8 +2077,14 @@ class TestTheSharedLookup:
         with _status_server(stalled_lists=1) as (server, url):
             client = MCPServer(name="st", transport="http", url=url, timeout=30)
             try:
-                assert (await _tool(client, "ok")).content[0].text == "answered"
+                answer = await _tool(client, "ok")
+                assert answer.content[0].text == "answered"
+                saved_answer = weakref.ref(answer)
+                del answer
+                await asyncio.sleep(0)
+                gc.collect()
                 assert len(_lookups()) == 1
+                assert saved_answer() is None  # the running lookup released its caller's request state
                 if end == "close":
                     await asyncio.wait_for(client.close(), 10)
                 else:

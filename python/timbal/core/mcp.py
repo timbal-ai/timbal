@@ -530,18 +530,14 @@ def _next_cursor(page: Any, seen: set[str]) -> str | None:
     return cursor
 
 
-def _page_request(cursor: str | None, served: list[Any] | None = None) -> Callable[[ClientSession], Awaitable[Any]]:
-    """The ``tools/list`` request for one page: the first asked for as before, with no arguments. Each session it is
-    sent on (``_request`` may send it again on a new one) is appended to ``served``."""
+class _ToolListSessionChanged(Exception):
+    """A page request would send a cursor on a different session than the one that issued it."""
 
-    def send(session: ClientSession) -> Awaitable[Any]:
-        if served is not None:
-            served.append(session)
-        if cursor is None:
-            return session.list_tools()
-        return session.list_tools(params=mcp_types.PaginatedRequestParams(cursor=cursor))
 
-    return send
+def _list_tool_page(session: ClientSession, cursor: str | None) -> Awaitable[mcp_types.ListToolsResult]:
+    if cursor is None:
+        return session.list_tools()
+    return session.list_tools(params=mcp_types.PaginatedRequestParams(cursor=cursor))
 
 
 async def _tool_pages(session: ClientSession) -> AsyncIterator[Any]:
@@ -549,7 +545,7 @@ async def _tool_pages(session: ClientSession) -> AsyncIterator[Any]:
     seen: set[str] = set()
     cursor: str | None = None
     while True:
-        page = await _page_request(cursor)(session)
+        page = await _list_tool_page(session, cursor)
         yield page
         if (cursor := _next_cursor(page, seen)) is None:
             return
@@ -564,18 +560,24 @@ async def _list_tools(request: Callable[..., Awaitable[Any]]) -> tuple[list[mcp_
     request had found the first page's tools (review, and Bugbot on #373). The first page's failure fails the listing,
     as before. Incomplete too when the pages ended early (``_next_cursor``).
 
-    Every page comes from one session: a later page that ``_request`` sent again on a new session (the old one was
-    reset: "Session terminated", a lost connection, a session the server no longer knows) was stitched to the first
-    pages of the old one, from a server that may have restarted with other tools, and cached as complete (Bugbot on
-    #373). The listing starts again from the first page on the new session, once; a session that changes again keeps
-    the pages listed on one session, and the listing is incomplete."""
+    Cursors belong to the session that issued them. If a retry reconnects, start from page one on the new session.
+    A second session change keeps the pages collected during the restart and marks the listing incomplete."""
+    listed_on: ClientSession | None = None
+
+    def list_page(session: ClientSession) -> Awaitable[mcp_types.ListToolsResult]:
+        nonlocal listed_on
+        if cursor is None:
+            listed_on = session
+        elif session is not listed_on:
+            raise _ToolListSessionChanged
+        return _list_tool_page(session, cursor)
+
     restarted = False
     while True:
         tools: dict[str, mcp_types.Tool] = {}
         seen: set[str] = set()
-        served: list[Any] = []
-        page = await request(_page_request(None, served), what="tools/list", idempotent=True)
-        listed_on = served[-1] if served else None
+        cursor = None
+        page = await request(list_page, what="tools/list", idempotent=True)
         while True:
             for tool in page.tools:
                 tools[tool.name] = tool
@@ -584,17 +586,17 @@ async def _list_tools(request: Callable[..., Awaitable[Any]]) -> tuple[list[mcp_
                 ended = getattr(page, "nextCursor", None)
                 return list(tools.values()), not (isinstance(ended, str) and ended)
             try:
-                page = await request(_page_request(cursor, served), what="tools/list", idempotent=True)
-            except Exception as error:  # a later page's failure: what was listed stands (cancellation goes through)
-                logger.warning("MCP tools/list page failed; keeping the pages listed", error=_describe_error(error))
-                return list(tools.values()), False
-            if served and served[-1] is not listed_on:  # answered on another session than the pages before it
+                page = await request(list_page, what="tools/list", idempotent=True)
+            except _ToolListSessionChanged:
                 if restarted:
                     logger.warning("MCP tools/list changed session again; keeping the pages listed")
                     return list(tools.values()), False
                 restarted = True
                 logger.info("MCP tools/list changed session; listing again from the first page")
                 break
+            except Exception as error:  # a later page's failure: what was listed stands (cancellation goes through)
+                logger.warning("MCP tools/list page failed; keeping the pages listed", error=_describe_error(error))
+                return list(tools.values()), False
 
 
 def _note_unvalidated(tool: str, reason: str) -> None:
@@ -666,7 +668,7 @@ def _keep_tool_results(session: ClientSession) -> Callable[[], None] | None:
             lookup = None
         if lookup is None or lookup.done():
             lookup = loop.create_task(list_schemas(), context=contextvars.Context())
-            lookup.add_done_callback(_read_lookup)
+            lookup.add_done_callback(_read_lookup, context=contextvars.Context())
             began = progressed = loop.time()
         return lookup, began
 
@@ -2784,6 +2786,10 @@ class MCPServer(ToolSet):
                     tool, answer = state.answer
                     if abort is not None and abort.done() and not abort.cancelled():
                         abort.exception()  # read: the answer came, whatever the server asked meanwhile
+                    if tool in session._tool_output_schemas:
+                        # An earlier page supplied the schema while the shared lookup was waiting for a later page.
+                        await session._validate_tool_result(tool, answer)
+                        return answer
                     if owner is not None and owner in done:
                         _note_unvalidated(tool, "the session ended while tools/list after its answer was out")
                     elif done:
