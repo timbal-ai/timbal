@@ -222,9 +222,21 @@ class TestTwilioBridge:
             ws.send_json(_twilio_start_frame())
             frames = _collect_frames(ws)
 
+        # Session teardown may fire a trailing clear (audio still "playing"
+        # when the session ends counts as an interruption), followed by the
+        # reply's faded tail. The turn is what came before it.
+        events = [f["event"] for f in frames]
+        if "clear" in events:
+            after = [f for f in frames[events.index("clear") :] if f["event"] == "media"]
+            assert len(after) <= 1
+            for f in after:
+                tail = memoryview(ulaw_decode(base64.b64decode(f["media"]["payload"]))).cast("h")
+                assert len(tail) <= 800  # 100ms at 8kHz
+                assert all(abs(a) >= abs(b) for a, b in zip(tail, tail[1:], strict=False))
+            frames = frames[: events.index("clear")]
         media = [f for f in frames if f["event"] == "media"]
         marks = [f for f in frames if f["event"] == "mark"]
-        assert media, f"no media frames in {[f['event'] for f in frames]}"
+        assert media, f"no media frames in {events}"
         assert all(f["streamSid"] == "MZ_test_stream" for f in media + marks)
 
         # Two 100ms TTS chunks → ~1600 μ-law bytes total on the wire.
@@ -236,13 +248,6 @@ class TestTwilioBridge:
         names = [int(f["mark"]["name"]) for f in marks]
         assert names == sorted(names)
         assert names[-1] == total_ulaw
-
-        # Session teardown may fire a trailing clear (audio still "playing"
-        # when the session ends counts as an interruption) — but no clear may
-        # interrupt the media mid-stream.
-        events = [f["event"] for f in frames]
-        last_media = max(i for i, e in enumerate(events) if e == "media")
-        assert "clear" not in events[:last_media]
 
     def test_uplink_audio_reaches_stt_resampled(self, monkeypatch, tmp_path) -> None:
         pytest.importorskip("av")

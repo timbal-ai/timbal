@@ -43,7 +43,7 @@ The server sends speech as `{"type": "audio", "data": "..."}` in the same PCM fo
 {"type": "playback", "played_ms": 1250.0}
 ```
 
-Count playback, not bytes received or merely scheduled. On `interrupted`, stop playback and discard queued audio. The session uses playback acknowledgements to align the caller's heard reply with conversation memory; without them it estimates the position from the buffered playback schedule. Closing the socket closes the session.
+Count playback, not bytes received or merely scheduled. On `interrupted`, stop playback and discard queued audio; a short fade (the built-in transports use 100 ms) sounds better than a hard stop. The session uses playback acknowledgements to align the caller's heard reply with conversation memory; without them it estimates the position from the buffered playback schedule. Closing the socket closes the session.
 
 Other JSON messages include `session_started`, `transcript_partial`, `transcript_committed`, `agent_status`, `agent_text_delta`, `agent_text_done`, `agent_approval`, `agent_interaction`, `filler`, `backchannel`, `metrics`, `voice_usage`, `interrupted`, `error`, `event_turn_started`, `notify_ack`, `session_transcript`, and `session_ended`. `agent_status` reports tool activity. `backchannel` is a [listening sound](/voice/configuration#listening-sounds) the agent made while the caller was talking: it is not a reply and not part of the transcript. A committed transcript with `replace=true` replaces the previous user transcript bubble rather than appending another. An empty `text` with `replace=true` retracts that bubble (a cancelled early turn).
 
