@@ -870,7 +870,7 @@ class TestAnsweredWriter:
         assert second.failure is not None and second.failure.code == 502
 
 
-_STATUS_TOOLS = ("fail", "healthy", "ok", "long", "resume", "hold", "silent", "pings", "asks")
+_STATUS_TOOLS = ("fail", "healthy", "ok", "long", "resume", "hold", "silent", "pings", "asks", "late")
 
 
 class _StatusHandler(BaseHTTPRequestHandler):
@@ -898,6 +898,15 @@ class _StatusHandler(BaseHTTPRequestHandler):
     ``server.dropped`` is set once the client closed a ``hold`` / ``silent`` / refused ``asks`` request's connection.
     ``server.note_failure`` fails the first ``notifications/initialized``: ``"status"`` answers ``500``, ``"connection"``
     closes the connection without a response once ``server.release_note`` is set (``server.notes`` records it).
+    ``tools/list`` serves the tools in ``server.tool_pages`` pages (``nextCursor`` ``page-2``, …; ``server.cursor_loop``
+    sends ``page-2`` again after the last), noting each request's cursor in ``server.cursors``; the first
+    ``server.stalled_lists`` listings are never answered, and the first one answered takes ``server.first_list_delay``
+    seconds; ``server.restart_at_cursor`` (session ids) makes such a session unknown when it is asked for a later page
+    after it served the first (answered ``server.unknown_status``), and sessions after ``s1`` list the tools renamed
+    by ``server.renamed``;
+    ``server.cursor_failure`` fails every request with a cursor: ``"error"`` with a JSON-RPC error, ``"stall"``
+    with no answer, a status with that status. ``late`` is answered at
+    once (the last tool listed).
     ``initialize`` sets ``server.init_started`` and takes ``server.init_delay`` seconds. A ``ping`` on a known session is
     answered (``server.pings`` counts them)."""
 
@@ -1042,19 +1051,56 @@ class _StatusHandler(BaseHTTPRequestHandler):
             return self._send(202)  # notifications
         if method == "tools/list":
             server.calls.append("tools/list")
+            cursor = (body.get("params") or {}).get("cursor")
+            server.cursors.append(cursor)
+            if server.calls.count("tools/list") <= server.stalled_lists:
+                return self._until_dropped(heartbeat=False)  # never answered
+            if server.calls.count("tools/list") == 1:
+                time.sleep(server.first_list_delay)
+            if cursor is not None and session in server.restart_at_cursor and session in server.page_one_on:
+                server.known.discard(session)  # the server restarts as it is asked for a later page
+                return self._send(server.unknown_status, b"unknown session")
+            if cursor is None:
+                server.page_one_on.add(session)
+            if cursor is not None and (session not in server.page_one_on or server.cursor_failure == "error"):
+                error = {"code": -32602, "message": "Invalid cursor"}
+                return self._json({"jsonrpc": "2.0", "id": body["id"], "error": error})
+            if cursor is not None and server.cursor_failure == "stall":
+                return self._until_dropped(heartbeat=False)
+            if cursor is not None and server.release_cursor is not None:
+                server.cursor_waiting.set()
+                server.release_cursor.wait(10)
+            if cursor is not None and isinstance(server.cursor_failure, int):
+                return self._send(server.cursor_failure, b"page unavailable")
             if server.calls.count("tools/list") <= server.failing_lists:
                 return self._send(server.list_status, b"try again", headers=server.status_headers)
             schema = {"type": "object", "properties": {}}
-            tools = [{"name": name, "inputSchema": schema} for name in _STATUS_TOOLS]
-            return self._json({"jsonrpc": "2.0", "id": body["id"], "result": {"tools": tools}})
+            size = -(-len(server.tool_names) // server.tool_pages)
+            page = 0 if cursor is None else int((cursor or "page-2").removeprefix("page-")) - 1
+            names = server.tool_names[page * size : (page + 1) * size]
+            if session != "s1":  # the restarted server's version names some tools anew
+                names = tuple(server.renamed.get(name, name) for name in names)
+            result = {"tools": [{"name": name, "inputSchema": schema} for name in names]}
+            for tool in result["tools"]:
+                if tool["name"] in server.output_schemas:
+                    tool["outputSchema"] = server.output_schemas[tool["name"]]
+            if cursor is not None:
+                result["tools"].extend(server.extra_cursor_tools)
+            if page + 1 < server.tool_pages:
+                result["nextCursor"] = server.second_cursor if page == 0 else f"page-{page + 2}"
+            elif server.cursor_loop and server.tool_pages > 1:
+                result["nextCursor"] = server.second_cursor  # a server that sends a cursor it already sent
+            return self._json({"jsonrpc": "2.0", "id": body["id"], "result": result})
         name = body["params"]["name"]
         server.calls.append(name)
         answer = {"content": [{"type": "text", "text": "answered"}], "isError": False}
+        if server.structured_result is not None:
+            answer["structuredContent"] = server.structured_result
         if name == "fail":
             self._send(server.status, b"it failed", headers=server.status_headers)
             server.failed.set()
             return
-        if name in ("healthy", "ok", "long"):
+        if name in ("healthy", "ok", "long", "late"):
             if name == "healthy":
                 server.failed.wait(10)
             if name == "long":  # answered once a ping came, and after any reset it led to
@@ -1112,6 +1158,14 @@ def _status_server(**settings):
     )
     server.ping_started, server.ping_delays, server.ping_status, server.ping_headers = threading.Event(), [], None, {}
     server.status_headers = {}
+    server.tool_pages, server.cursor_loop, server.cursors, server.stalled_lists = 1, False, [], 0
+    server.second_cursor = "page-2"
+    server.tool_names = _STATUS_TOOLS
+    server.first_list_delay, server.cursor_failure = 0, None
+    server.restart_at_cursor, server.renamed, server.page_one_on = set(), {}, set()
+    server.output_schemas = {}
+    server.release_cursor, server.extra_cursor_tools, server.structured_result = None, [], None
+    server.cursor_waiting = threading.Event()
     server.release_first_ping = None
     server.unknown_methods = []
     server.expire_after_tool = server.optional_roots = False
@@ -1738,3 +1792,1046 @@ class TestThePingAfterAStatus:
                 assert server.calls == ["tools/list"] and server.pings == 0 and server.inits == 1
             finally:
                 await client.close()
+
+
+class TestToolPages:
+    """``tools/list`` is paginated: a server that has more tools than fit a page sends ``nextCursor``. ``resolve()``
+    listed the first page alone, so the tools on later pages were never offered to the model (#370)."""
+
+    @pytest.mark.parametrize("discover", [True, False], ids=["discovery", "validation"])
+    @pytest.mark.parametrize("repeat", [False, True], ids=["complete", "repeated-cursor"])
+    async def test_empty_cursor_reaches_the_next_page(self, discover, repeat):
+        with _status_server(
+            tool_names=("other", "ok"),
+            tool_pages=2,
+            second_cursor="",
+            cursor_loop=repeat,
+            output_schemas={"ok": {"type": "object"}},
+        ) as (server, url):
+            client = MCPServer(transport="http", url=url)
+            try:
+                if discover:
+                    assert [tool.name for tool in await client.resolve()] == ["ok", "other"]
+                else:
+                    with pytest.raises(RuntimeError, match="did not return structured content"):
+                        await _tool(client, "ok")
+                assert server.cursors == [None, ""]
+                entry = client._session._timbal_listed_schemas.entries["ok"]
+                assert entry.status == ("provisional" if repeat else "confirmed")
+            finally:
+                await client.close()
+
+    async def test_resolve_lists_every_page(self):
+        with _status_server(tool_pages=3) as (server, url):
+            client = MCPServer(name="st", transport="http", url=url, timeout=60)
+            try:
+                tools = await asyncio.wait_for(client.resolve(), 10)
+                assert [tool.name for tool in tools] == sorted(f"st__{name}" for name in _STATUS_TOOLS)
+                assert server.cursors == [None, "page-2", "page-3"]
+                await asyncio.wait_for(client.resolve(), 10)
+                assert len(server.cursors) == 3  # complete: kept
+            finally:
+                await client.close()
+
+    @pytest.mark.parametrize("failure", ["error", "stall", 503])
+    async def test_a_later_page_that_fails_keeps_the_pages_listed(self, failure):
+        """A later page refused with an error of the server's own (a cursor it no longer takes), one that never answers,
+        or one that keeps getting a status: the pages listed are kept, and listed again at the next run. Listed as one
+        request, a page that timed out or failed lost them all, where a single request had found the first page's tools
+        (review, and Bugbot on #373). Each page is its own request, with its own timeout and retries."""
+        with (
+            _status_server(tool_pages=2, cursor_failure=failure) as (server, url),
+            structlog.testing.capture_logs() as logs,
+        ):
+            client = MCPServer(name="st", transport="http", url=url, timeout=0.5)
+            try:
+                tools = await asyncio.wait_for(client.resolve(), 10)
+                first_page = _STATUS_TOOLS[: len(_STATUS_TOOLS) // 2]
+                assert [tool.name for tool in tools] == sorted(f"st__{name}" for name in first_page)
+                kept = [
+                    entry
+                    for entry in logs
+                    if entry.get("event") == "MCP tools/list page failed; keeping the pages listed"
+                ]
+                assert len(kept) == 1, logs
+                pages = server.cursors.count("page-2")
+                assert pages == (2 if failure == 503 else 1)  # a 5xx is asked again once, the page alone
+                await asyncio.wait_for(client.resolve(), 10)  # another run: incomplete, so listed again
+                assert server.cursors.count(None) == 2
+            finally:
+                await client.close()
+
+    @pytest.mark.parametrize("unknown_status", [404, 400])
+    async def test_a_listing_whose_session_changes_starts_again(self, unknown_status):
+        """The replacement server renames a tool and rejects cursors from the previous session.
+        For either restart status, the first request on its new session must ask for page one."""
+        renamed = {"fail": "fails"}
+        with _status_server(tool_pages=2, restart_at_cursor={"s1"}, unknown_status=unknown_status, renamed=renamed) as (
+            server,
+            url,
+        ):
+            client = MCPServer(name="st", transport="http", url=url, timeout=60)
+            try:
+                tools = await asyncio.wait_for(client.resolve(), 10)
+                names = [renamed.get(name, name) for name in _STATUS_TOOLS]
+                assert [tool.name for tool in tools] == sorted(f"st__{name}" for name in names)
+                assert server.inits == 2 and server.cursors == [None, "page-2", None, "page-2"]
+            finally:
+                await client.close()
+
+    async def test_a_listing_whose_session_changes_again_keeps_one_sessions_pages(self):
+        """The server restarts between pages again during the listing that started over: the pages listed on one
+        session are kept, incomplete, so the next run lists again."""
+        renamed = {"fail": "fails"}
+        with (
+            _status_server(tool_pages=2, restart_at_cursor={"s1", "s2"}, unknown_status=404, renamed=renamed) as (
+                server,
+                url,
+            ),
+            structlog.testing.capture_logs() as logs,
+        ):
+            client = MCPServer(name="st", transport="http", url=url, timeout=60)
+            try:
+                tools = await asyncio.wait_for(client.resolve(), 10)
+                first_page = [renamed.get(name, name) for name in _STATUS_TOOLS[: len(_STATUS_TOOLS) // 2]]
+                assert [tool.name for tool in tools] == sorted(f"st__{name}" for name in first_page)  # s2's own page
+                assert [
+                    entry
+                    for entry in logs
+                    if entry.get("event") == "MCP tools/list changed session again; keeping the pages listed"
+                ]
+                assert server.inits == 3
+                await asyncio.wait_for(client.resolve(), 10)  # incomplete: listed again
+                assert server.cursors.count(None) == 3
+            finally:
+                await client.close()
+
+    async def test_a_first_page_that_fails_still_fails_resolve(self):
+        with _status_server(failing_lists=5) as (server, url):
+            client = MCPServer(name="st", transport="http", url=url, timeout=60)
+            try:
+                with pytest.raises(McpError, match="tools/list failed: HTTP 503 "):
+                    await asyncio.wait_for(client.resolve(), 10)
+            finally:
+                await client.close()
+
+    async def test_a_tools_list_changed_during_a_listing_is_not_lost(self, monkeypatch):
+        """The listing's pages may be older than the change: the next run lists again. Marked fresh, the change was
+        lost until the next notification or ``close()``."""
+        client = MCPServer(name="st", transport="http", url="http://127.0.0.1:9/mcp")
+        changed = mcp_types.ServerNotification(
+            mcp_types.ToolListChangedNotification(method="notifications/tools/list_changed")
+        )
+
+        async def listing(_send, **_kwargs):
+            await client._on_message(changed)  # arrives while the listing is out
+            return mcp_types.ListToolsResult(tools=[mcp_types.Tool(name="ok", inputSchema={})])
+
+        monkeypatch.setattr(client, "_request", listing)
+        tools = await client.resolve()
+        assert [tool.name for tool in tools] == ["st__ok"]
+        assert client._tools_stale
+
+    async def test_a_cursor_sent_again_ends_the_listing(self):
+        """A server that sends a cursor it already sent would be listed forever: the listing ends there, with what it
+        had, each tool once, and a warning."""
+        with (
+            _status_server(tool_pages=2, cursor_loop=True) as (server, url),
+            structlog.testing.capture_logs() as logs,
+        ):
+            client = MCPServer(name="st", transport="http", url=url, timeout=60)
+            try:
+                tools = await asyncio.wait_for(client.resolve(), 10)
+                assert [tool.name for tool in tools] == sorted(f"st__{name}" for name in _STATUS_TOOLS)
+                assert server.cursors == [None, "page-2"]
+                assert [entry for entry in logs if entry.get("event") == "MCP tools/list sent a cursor again"]
+            finally:
+                await client.close()
+
+
+class TestTheListingAfterATool:
+    """``call_tool`` lists the server's tools after a tool's answer when the tool's output schema is not known on the
+    session (every tool's, on a session other than the one ``resolve()`` listed on), to validate the result. The tool
+    has run by then: how that listing ends must not change the call's outcome (#371)."""
+
+    @pytest.mark.parametrize("finish", ["complete", "deadline", "call-deadline", "cancelled", "page-error"])
+    async def test_changed_first_duplicate_preserves_the_last_definition(self, monkeypatch, finish):
+        module = sys.modules[MCPServer.__module__]
+        if finish == "deadline":
+            monkeypatch.setattr(module, "_SCHEMA_LOOKUP_TIMEOUT_S", 0.3)
+        duplicate = {"name": "ok", "inputSchema": {}, "outputSchema": {"type": "object", "required": ["count"]}}
+        release = threading.Event()
+        with _status_server(
+            tool_names=("ok", "other"),
+            tool_pages=2,
+            output_schemas={"ok": {"type": "object"}},
+            extra_cursor_tools=[duplicate],
+            structured_result={"wrong": 1},
+        ) as (server, url):
+            client = MCPServer(transport="http", url=url)
+            try:
+                await client.resolve()
+                if finish == "call-deadline":
+                    client.timeout = 0.5
+                server.output_schemas.clear()  # page one now accepts anything; the final occurrence still governs
+                server.release_cursor = release
+                if finish == "page-error":
+                    server.cursor_failure = "error"
+                    await _tool(client, "late")
+                else:
+                    lookup = asyncio.create_task(_tool(client, "late"))
+                    await until(server.cursor_waiting.is_set, 5)
+
+                entered = asyncio.Event()
+                validate = client._session._validate_tool_result
+
+                async def mark_validation(name, result):
+                    entered.set()
+                    await validate(name, result)
+
+                monkeypatch.setattr(client._session, "_validate_tool_result", mark_validation)
+                call = asyncio.create_task(_tool(client, "ok"))
+                await asyncio.wait_for(entered.wait(), 5)
+                if finish == "complete":
+                    duplicate["outputSchema"]["required"] = ["updated"]
+                    release.set()
+                elif finish == "cancelled":
+                    server.tool_names, server.tool_pages = ("late",), 1
+                    monkeypatch.setattr(module, "_SCHEMA_LOOKUP_LIFETIME_S", 0)
+                    await _tool(client, "late")
+                required = "updated" if finish == "complete" else "count"
+                with pytest.raises(RuntimeError, match=f"'{required}' is a required property"):
+                    await call
+                release.set()
+                if finish != "page-error":
+                    await lookup
+            finally:
+                release.set()
+                await client.close()
+
+    @pytest.mark.parametrize(("old", "new"), [(True, 1), (0, False)])
+    @pytest.mark.parametrize("failure", ["error", "stall"])
+    async def test_schema_comparison_distinguishes_booleans_from_numbers(self, monkeypatch, old, new, failure):
+        monkeypatch.setattr(sys.modules[MCPServer.__module__], "_SCHEMA_LOOKUP_TIMEOUT_S", 0.3)
+
+        def schema(value):
+            return {"type": "object", "properties": {"value": {"enum": [value]}}}
+
+        with _status_server(
+            tool_names=("ok", "other"),
+            tool_pages=2,
+            output_schemas={"ok": schema(old)},
+            structured_result={"value": new},
+        ) as (server, url):
+            client = MCPServer(transport="http", url=url)
+            try:
+                await client.resolve()
+                server.output_schemas["ok"] = schema(new)
+                server.cursor_failure = failure
+                await _tool(client, "late")
+                await _tool(client, "ok")
+                server.structured_result = {"value": old}
+                with pytest.raises(RuntimeError, match="Invalid structured content"):
+                    await _tool(client, "ok")
+            finally:
+                await client.close()
+
+    @pytest.mark.parametrize("newer", ["incomplete", "complete", "notification"])
+    def test_older_listing_cannot_change_retry_schedule(self, newer):
+        from timbal.core.mcp import _TOOL_LISTING_IDS, _ToolSchemas
+
+        state = _ToolSchemas({})
+        older_id = next(_TOOL_LISTING_IDS)
+        state.publish(next(_TOOL_LISTING_IDS), {"ok": [None]}, complete=False)
+        if newer == "notification":
+            state.changed()
+        else:
+            state.publish(next(_TOOL_LISTING_IDS), {"ok": [None]}, complete=newer == "complete")
+        schedule = state.retry_at, state.retry_delay
+        state.publish(older_id, {"older-only": [None]}, complete=newer == "incomplete")
+        assert (state.retry_at, state.retry_delay) == schedule
+        assert "older-only" in state.entries
+
+    @pytest.mark.parametrize("required_on_last_page", [True, False])
+    @pytest.mark.parametrize("discovering", [False, True])
+    async def test_duplicate_tool_uses_its_last_schema(self, required_on_last_page, discovering):
+        schema = {"type": "object", "required": ["count"]}
+        duplicate = {"name": "ok", "inputSchema": {}}
+        if required_on_last_page:
+            duplicate["outputSchema"] = schema
+        release = threading.Event()
+        with _status_server(
+            tool_pages=2,
+            output_schemas={} if required_on_last_page else {"ok": schema},
+            extra_cursor_tools=[duplicate],
+            release_cursor=release,
+            structured_result={"wrong": 1},
+        ) as (server, url):
+            client = MCPServer(transport="http", url=url)
+
+            async def check_call():
+                if required_on_last_page:
+                    with pytest.raises(RuntimeError, match="'count' is a required property"):
+                        await _tool(client, "ok")
+                else:
+                    assert (await _tool(client, "ok")).structuredContent == {"wrong": 1}
+
+            try:
+                discovery = asyncio.create_task(client.resolve()) if discovering else None
+                if discovery is not None:
+                    await until(lambda: "page-2" in server.cursors, 5)
+                first = asyncio.create_task(check_call())
+                await until(lambda: "page-2" in server.cursors and "ok" in server.calls, 5)
+                concurrent = asyncio.create_task(check_call())
+                await until(lambda: server.calls.count("ok") == 2, 5)
+                release.set()
+                if discovery is not None:
+                    assert [tool.name for tool in await discovery].count("ok") == 1
+                await asyncio.gather(first, concurrent)
+                await check_call()  # the same payload and definition after the listing is cached
+            finally:
+                release.set()
+                await client.close()
+
+    @pytest.mark.parametrize("older_is_discovery", [False, True], ids=["lookup-first", "discovery-first"])
+    @pytest.mark.parametrize("partial_refresh", [False, True], ids=["complete", "partial"])
+    async def test_older_listing_cannot_replace_a_newer_schema(self, older_is_discovery, partial_refresh):
+        release = threading.Event()
+        with _status_server(tool_pages=2, release_cursor=release, structured_result={"wrong": 1}) as (server, url):
+            client = MCPServer(transport="http", url=url)
+            try:
+                older = asyncio.create_task(client.resolve() if older_is_discovery else _tool(client, "late"))
+                try:
+                    await until(server.cursor_waiting.is_set, 5)
+                    # The older listing already saw ok without a schema. Only the refresh sees the new definition.
+                    server.output_schemas["ok"] = {"type": "object", "required": ["count"]}
+                    if partial_refresh:
+                        server.cursor_failure = "error"
+                    else:
+                        server.tool_pages = 1
+                    if older_is_discovery:
+                        await _tool(client, "late")
+                    else:
+                        await client.resolve()
+                    with pytest.raises(RuntimeError, match="'count' is a required property"):
+                        await _tool(client, "ok")
+                    schemas = client._session._timbal_listed_schemas
+                    retry_schedule = schemas.retry_at, schemas.retry_delay
+                finally:
+                    release.set()
+                    await older
+                assert (schemas.retry_at, schemas.retry_delay) == retry_schedule
+                with pytest.raises(RuntimeError, match="'count' is a required property"):
+                    await _tool(client, "ok")
+                # Even when the refresh missed late, the older listing can still publish its schema.
+                listed = len(server.cursors)
+                await _tool(client, "late")
+                assert len(server.cursors) == listed
+            finally:
+                await client.close()
+
+    @pytest.mark.parametrize("discover", [False, True], ids=["validation", "discovery"])
+    @pytest.mark.parametrize("warm", [False, True], ids=["cold", "confirmed"])
+    async def test_incomplete_listing_retries_duplicate_schema(self, discover, warm, monkeypatch):
+        # Each call retries the incomplete listing at once: which definition wins is what this is about, not the
+        # back-off between retries (``test_an_incomplete_listing_is_not_retried_on_every_call``).
+        monkeypatch.setattr(sys.modules[MCPServer.__module__], "_SCHEMA_RETRY_MIN_S", 0.0)
+        duplicate = {"name": "ok", "inputSchema": {}, "outputSchema": {"type": "object", "required": ["count"]}}
+        with _status_server(
+            tool_names=("ok", "other"), tool_pages=2, extra_cursor_tools=[duplicate], structured_result={"wrong": 1}
+        ) as (server, url):
+            client = MCPServer(transport="http", url=url)
+            try:
+                if warm:
+                    await client.resolve()
+                    await client._on_message(
+                        mcp_types.ServerNotification(
+                            mcp_types.ToolListChangedNotification(method="notifications/tools/list_changed")
+                        )
+                    )
+                server.cursor_failure = "error"
+                if discover:
+                    await client.resolve()
+                else:
+                    await _tool(client, "late")  # callable but unlisted, so validation requests the catalog
+
+                if warm:
+                    with pytest.raises(RuntimeError, match="'count' is a required property"):
+                        await _tool(client, "ok")  # keep the confirmed last definition while page two fails
+                else:
+                    assert (await _tool(client, "ok")).structuredContent == {"wrong": 1}
+
+                server.cursor_failure = None
+                pages_before = len(server.cursors)
+                if warm:
+                    server.extra_cursor_tools = []  # the recovered catalog now permits the payload
+                    assert (await _tool(client, "ok")).structuredContent == {"wrong": 1}
+                else:
+                    with pytest.raises(RuntimeError, match="'count' is a required property"):
+                        await _tool(client, "ok")  # only page two requires count
+                assert server.cursors[pages_before:] == [None, "page-2"]
+            finally:
+                await client.close()
+
+    async def test_an_incomplete_listing_keeps_a_schema_it_confirms(self, monkeypatch):
+        """A failed lookup (a call to a tool the server does not list, then a page error) sees ``ok`` exactly as the
+        complete listing did: ``ok`` stays confirmed, so its calls neither list nor wait for a stalled later page.
+        Demoted, each paid the lookup's bound again (review of #373)."""
+        monkeypatch.setattr(sys.modules[MCPServer.__module__], "_SCHEMA_LOOKUP_TIMEOUT_S", 1.0)
+        with _status_server(tool_names=("ok", "other", "x", "y"), tool_pages=2) as (server, url):
+            client = MCPServer(transport="http", url=url)
+            try:
+                await asyncio.wait_for(client.resolve(), 10)  # complete: ok confirmed
+                server.cursor_failure = "error"
+                await _tool(client, "late")  # its lookup fails at page two, after listing ok again
+                server.cursor_failure = "stall"
+                listed = len(server.cursors)
+                started = time.monotonic()
+                await _tool(client, "ok")
+                assert time.monotonic() - started < 0.5
+                assert len(server.cursors) == listed
+            finally:
+                await asyncio.wait_for(client.close(), 10)
+
+    @pytest.mark.parametrize("broken", ["error", "loop"])
+    async def test_an_incomplete_listing_is_not_retried_on_every_call(self, broken):
+        """A server whose listing never completes (a later page always fails, or a cursor repeats): a call retries
+        it once, then the retries back off, and the calls between validate with what the listing gave. Every call
+        listed every page again (review of #373)."""
+        settings = {"tool_names": ("ok", "other", "x", "y"), "tool_pages": 2, "cursor_loop": broken == "loop"}
+        with _status_server(**settings) as (server, url):
+            client = MCPServer(transport="http", url=url)
+            try:
+                server.cursor_failure = "error" if broken == "error" else None
+                await asyncio.wait_for(client.resolve(), 10)
+                listed = len(server.cursors)
+                for _ in range(5):
+                    assert (await _tool(client, "ok")).content[0].text == "answered"
+                assert len(server.cursors) - listed <= 2  # one retry, of both pages, at most
+            finally:
+                await asyncio.wait_for(client.close(), 10)
+
+    async def test_a_definition_an_incomplete_listing_did_not_confirm_wins(self):
+        """The server changes ``ok``'s schema, says so, and its page two starts failing: the refresh gets the new
+        definition on page one, which wins over the confirmed one it replaces. Kept, every call failed validation
+        after its tool had run, until a complete listing (review of #373)."""
+        with _status_server(
+            tool_names=("ok", "other"),
+            tool_pages=2,
+            output_schemas={"ok": {"type": "object", "required": ["count"]}},
+            structured_result={"wrong": 1},
+        ) as (server, url):
+            client = MCPServer(transport="http", url=url)
+            try:
+                await asyncio.wait_for(client.resolve(), 10)
+                server.output_schemas["ok"] = {"type": "object"}
+                server.cursor_failure = "error"
+                await client._on_message(
+                    mcp_types.ServerNotification(
+                        mcp_types.ToolListChangedNotification(method="notifications/tools/list_changed")
+                    )
+                )
+                await asyncio.wait_for(client.resolve(), 10)  # incomplete: page one has the new definition
+                assert (await _tool(client, "ok")).structuredContent == {"wrong": 1}
+            finally:
+                await asyncio.wait_for(client.close(), 10)
+
+    async def test_a_tools_list_changed_makes_a_backing_off_tool_due(self):
+        """Page two always fails, so ``ok`` is provisional and its retries back off. The server changes ``ok``'s schema
+        and says so: the next call looks it up again. It validated with the old definition until the back-off ran
+        out, failing a call whose tool had run (review of #373)."""
+        with _status_server(
+            tool_names=("ok", "other"),
+            tool_pages=2,
+            cursor_failure="error",
+            output_schemas={"ok": {"type": "object", "required": ["count"]}},
+            structured_result={"count": 1},
+        ) as (server, url):
+            client = MCPServer(transport="http", url=url, timeout=5)
+            try:
+                await asyncio.wait_for(client.resolve(), 10)  # incomplete: ok provisional, a retry due at once
+                await _tool(client, "ok")  # the retry: incomplete again, the next one backs off
+                server.output_schemas["ok"] = {"type": "object", "required": ["n"]}
+                server.structured_result = {"n": 1}
+                await client._on_message(
+                    mcp_types.ServerNotification(
+                        mcp_types.ToolListChangedNotification(method="notifications/tools/list_changed")
+                    )
+                )
+                assert (await _tool(client, "ok")).structuredContent == {"n": 1}
+            finally:
+                await asyncio.wait_for(client.close(), 10)
+
+    @pytest.mark.parametrize("finish", ["deadline", "replaced"])
+    async def test_a_stale_tool_takes_a_newer_definition(self, monkeypatch, finish):
+        """``ok`` is confirmed, the server announces a change, and an incomplete listing sees ``ok`` unchanged: stale.
+        The server then changes ``ok`` and page two stalls. The retry's page one has the new definition, which applies
+        at the lookup's deadline, and after the stalled lookup is replaced: stale, the old one was kept there, failing
+        every call while page two stalled (review of #373)."""
+        module = sys.modules[MCPServer.__module__]
+        monkeypatch.setattr(module, "_SCHEMA_LOOKUP_TIMEOUT_S", 0.3)
+        with _status_server(
+            tool_names=("ok", "other"),
+            tool_pages=2,
+            output_schemas={"ok": {"type": "object", "required": ["count"]}},
+            structured_result={"wrong": 1},
+        ) as (server, url):
+            client = MCPServer(transport="http", url=url, timeout=5)
+            try:
+                await asyncio.wait_for(client.resolve(), 10)
+                await client._on_message(
+                    mcp_types.ServerNotification(
+                        mcp_types.ToolListChangedNotification(method="notifications/tools/list_changed")
+                    )
+                )
+                server.cursor_failure = "error"
+                await asyncio.wait_for(client.resolve(), 10)  # incomplete, ok unchanged on page one: stale
+                assert client._session._timbal_listed_schemas.entries["ok"].status == "stale"
+                server.output_schemas["ok"] = {"type": "object"}  # the server changes ok
+                server.cursor_failure = "stall"
+                if finish == "replaced":
+                    await _tool(client, "ok")  # its lookup stalls on page two
+                    monkeypatch.setattr(module, "_SCHEMA_LOOKUP_LIFETIME_S", 0)
+                assert (await _tool(client, "ok")).structuredContent == {"wrong": 1}
+            finally:
+                await asyncio.wait_for(client.close(), 10)
+
+    async def test_a_provisional_tool_keeps_what_a_fuller_listing_saw(self):
+        """``ok`` is listed twice, strict on page one and loose on page two (the last applies). An incomplete listing
+        that got both publishes the loose one; a retry that gets page one only does not replace it with the strict
+        one, which failed the call (review of #373)."""
+        loose = {"name": "ok", "inputSchema": {}, "outputSchema": {"type": "object"}}
+        with _status_server(
+            tool_names=("ok", "other"),
+            tool_pages=2,
+            cursor_loop=True,  # page two sends page-2 again: incomplete after both pages
+            output_schemas={"ok": {"type": "object", "required": ["count"]}},
+            extra_cursor_tools=[loose],
+            structured_result={"wrong": 1},
+        ) as (server, url):
+            client = MCPServer(transport="http", url=url, timeout=5)
+            try:
+                await asyncio.wait_for(client.resolve(), 10)
+                server.cursor_loop, server.cursor_failure = False, "error"  # the retry gets page one only
+                assert (await _tool(client, "ok")).structuredContent == {"wrong": 1}
+            finally:
+                await asyncio.wait_for(client.close(), 10)
+
+    async def test_a_tool_no_listing_reached_is_not_relisted_on_every_call(self):
+        """``late`` is on page two, which always fails, on a session no listing has published it on: its calls back
+        off like a provisional tool's, instead of listing every page each (review of #373)."""
+        with _status_server(tool_names=("ok", "late"), tool_pages=2, cursor_failure="error") as (server, url):
+            client = MCPServer(transport="http", url=url, timeout=5)
+            try:
+                await client._connect()
+                for _ in range(5):
+                    assert (await _tool(client, "late")).content[0].text == "answered"
+                assert len(server.cursors) <= 4  # the first lookup and one retry, at most
+            finally:
+                await asyncio.wait_for(client.close(), 10)
+
+    async def test_a_tool_not_yet_published_is_not_validated_with_an_unfinished_listing(self):
+        """``ok`` is listed twice, strict on page one and loose on page two (the last applies). Two lookups fail on
+        page one, so the retry backs off and ``ok`` is unpublished; a ``resolve()`` is out with page two held, its
+        page one in the SDK's cache. A call to ``ok`` during the back-off is not validated with that unfinished page,
+        which failed it (review of #373)."""
+        strict = {"type": "object", "required": ["count"]}
+        loose = {"name": "ok", "inputSchema": {}, "outputSchema": {"type": "object"}}
+        with _status_server(
+            tool_names=("ok", "other"),
+            tool_pages=2,
+            output_schemas={"ok": strict},
+            extra_cursor_tools=[loose],
+            structured_result={"wrong": 1},
+            failing_lists=2,
+        ) as (server, url):
+            client = MCPServer(transport="http", url=url, timeout=5)
+            release = threading.Event()
+            try:
+                await _tool(client, "late")  # its lookup fails on page one: the retry is due at once
+                await _tool(client, "late")  # fails again: the retry backs off
+                server.release_cursor = release
+                refresh = asyncio.create_task(client.resolve())
+                await until(server.cursor_waiting.is_set, 5)
+                assert client._session._tool_output_schemas.get("ok") == strict  # the unfinished page one
+                assert (await _tool(client, "ok")).structuredContent == {"wrong": 1}
+                release.set()
+                await asyncio.wait_for(refresh, 10)
+            finally:
+                release.set()
+                await asyncio.wait_for(client.close(), 10)
+
+    async def test_a_listing_begun_before_a_change_does_not_confirm(self, monkeypatch):
+        """``ok`` is provisional and a lookup is out, page two held. The server changes ``ok`` and says so, then page two
+        is answered: the listing, begun before the change, does not confirm ``ok``'s old definition, so the next call
+        looks ``ok`` up again. Confirmed, every later call failed validation after its tool had run (review of #373)."""
+        module = sys.modules[MCPServer.__module__]
+        monkeypatch.setattr(module, "_SCHEMA_LOOKUP_TIMEOUT_S", 0.3)
+        monkeypatch.setattr(module, "_SCHEMA_RETRY_MIN_S", 0.0)  # every retry due at once
+        with _status_server(
+            tool_names=("ok", "other"),
+            tool_pages=2,
+            output_schemas={"ok": {"type": "object", "required": ["count"]}},
+            structured_result={"count": 1},
+        ) as (server, url):
+            client = MCPServer(transport="http", url=url, timeout=5)
+            release = threading.Event()
+            try:
+                server.cursor_failure = "error"
+                await asyncio.wait_for(client.resolve(), 10)  # incomplete: ok provisional
+                server.cursor_failure, server.release_cursor = None, release
+                assert (await _tool(client, "ok")).structuredContent == {"count": 1}  # its lookup holds on page two
+                await until(server.cursor_waiting.is_set, 5)
+                server.output_schemas["ok"] = {"type": "object", "required": ["n"]}
+                server.structured_result = {"n": 1}
+                await client._on_message(
+                    mcp_types.ServerNotification(
+                        mcp_types.ToolListChangedNotification(method="notifications/tools/list_changed")
+                    )
+                )
+                release.set()
+                entries = client._session._timbal_listed_schemas.entries
+                await until(lambda: entries["ok"].status == "stale", 5)
+                assert (await _tool(client, "ok")).structuredContent == {"n": 1}
+                assert (await _tool(client, "ok")).structuredContent == {"n": 1}
+            finally:
+                release.set()
+                await asyncio.wait_for(client.close(), 10)
+
+    @pytest.mark.parametrize("page_two", ["error", "stall", "stall-replaced"])
+    async def test_a_confirmed_tool_takes_a_newer_definition_a_lookup_saw(self, monkeypatch, page_two):
+        """``ok`` is confirmed; the server changes it and page two starts failing; a lookup (a call to a tool the server
+        does not list) gets the new ``ok`` on page one. It applies whether page two errors, stalls, or the stalled
+        lookup is replaced: stalled, ``ok`` stayed confirmed with its old definition and every call failed validation
+        after its tool had run (review of #373)."""
+        module = sys.modules[MCPServer.__module__]
+        monkeypatch.setattr(module, "_SCHEMA_LOOKUP_TIMEOUT_S", 0.3)
+        with _status_server(
+            tool_names=("ok", "other"),
+            tool_pages=2,
+            output_schemas={"ok": {"type": "object", "required": ["count"]}},
+            structured_result={"wrong": 1},
+        ) as (server, url):
+            client = MCPServer(transport="http", url=url, timeout=5)
+            try:
+                await asyncio.wait_for(client.resolve(), 10)  # complete: ok confirmed
+                server.output_schemas["ok"] = {"type": "object"}
+                server.cursor_failure = "error" if page_two == "error" else "stall"
+                await _tool(client, "late")  # its lookup sees the new ok on page one
+                if page_two == "stall-replaced":
+                    monkeypatch.setattr(module, "_SCHEMA_LOOKUP_LIFETIME_S", 0)
+                    await _tool(client, "late")  # replaces the stalled lookup: its pages become a fallback
+                    monkeypatch.setattr(module, "_SCHEMA_LOOKUP_LIFETIME_S", 60)
+                assert (await _tool(client, "ok")).structuredContent == {"wrong": 1}
+            finally:
+                await asyncio.wait_for(client.close(), 10)
+
+    async def test_retry_uses_the_newly_received_schema_at_its_deadline(self, monkeypatch):
+        monkeypatch.setattr(sys.modules[MCPServer.__module__], "_SCHEMA_LOOKUP_TIMEOUT_S", 0.3)
+        with _status_server(tool_pages=2, cursor_failure="error", structured_result={"wrong": 1}) as (server, url):
+            client = MCPServer(transport="http", url=url)
+            try:
+                await client.resolve()  # only a provisional entry for ok, with no schema
+                server.output_schemas["ok"] = {"type": "object", "required": ["count"]}
+                server.cursor_failure = "stall"
+                with pytest.raises(RuntimeError, match="'count' is a required property"):
+                    await _tool(client, "ok")  # the retry received the new page one before its deadline
+            finally:
+                await client.close()
+
+    @pytest.mark.parametrize("overlap", [False, True], ids=["already-confirmed", "discovery-finishes-later"])
+    async def test_cancelled_lookup_preserves_a_complete_listing(self, monkeypatch, overlap):
+        release = threading.Event()
+        with _status_server(tool_names=("ok", "other"), tool_pages=2, output_schemas={"ok": {"type": "object"}}) as (
+            server,
+            url,
+        ):
+            client = MCPServer(transport="http", url=url)
+            try:
+                server.release_cursor = release if overlap else None
+                discovery = asyncio.create_task(client.resolve())
+                if overlap:
+                    await until(server.cursor_waiting.is_set, 5)
+                else:
+                    await discovery
+
+                server.output_schemas.clear()
+                server.cursor_failure = "stall"
+                first = asyncio.create_task(_tool(client, "late"))
+                await until(lambda: server.cursors.count("page-2") == 2, 5)
+                monkeypatch.setattr(sys.modules[MCPServer.__module__], "_SCHEMA_LOOKUP_LIFETIME_S", 0)
+                server.tool_names, server.tool_pages = ("late",), 1
+                await _tool(client, "late")  # replaces the stalled lookup, whose first page saw ok without a schema
+                await first
+
+                server.tool_names, server.tool_pages = ("ok", "other"), 2
+                server.cursor_failure = None
+                release.set()
+                await discovery
+                pages_before = list(server.cursors)
+                with pytest.raises(RuntimeError, match="did not return structured content"):
+                    await _tool(client, "ok")
+                assert server.cursors == pages_before  # use discovery's confirmed schema without another lookup
+            finally:
+                release.set()
+                await client.close()
+
+    @pytest.mark.parametrize("warm", [False, True], ids=["provisional", "last-confirmed"])
+    async def test_failed_retry_uses_published_schema_after_sdk_cache_eviction(self, warm):
+        with _status_server(tool_names=("ok", "other"), tool_pages=2, output_schemas={"ok": {"type": "object"}}) as (
+            server,
+            url,
+        ):
+            client = MCPServer(transport="http", url=url)
+            try:
+                session = await client._connect()
+                if warm:
+                    await client.resolve()
+                    server.output_schemas.clear()  # page one now has no schema, but page two will fail
+                server.cursor_failure = "error"
+                await _tool(client, "late")  # the partial listing publishes ok as provisional or stale
+
+                session._tool_output_schemas.pop("ok")
+                server.tool_names = ("other", "ok")  # the retry fails before reaching ok
+                pages_before = len(server.cursors)
+                if warm:
+                    # The partial listing's own definition of ok (no schema) is newer than the confirmed one and
+                    # differs from it: it applies (review of #373), so the old schema does not fail the call.
+                    assert (await _tool(client, "ok")).content[0].text == "answered"
+                else:
+                    with pytest.raises(RuntimeError, match="did not return structured content"):
+                        await _tool(client, "ok")
+                assert server.cursors[pages_before:] == [None, "page-2"]
+            finally:
+                await client.close()
+
+    async def test_refresh_keeps_the_last_published_schema_until_the_listing_finishes(self):
+        duplicate = {"name": "ok", "inputSchema": {}, "outputSchema": {"type": "object", "required": ["count"]}}
+        with _status_server(tool_pages=2, extra_cursor_tools=[duplicate], structured_result={"wrong": 1}) as (
+            server,
+            url,
+        ):
+            client = MCPServer(transport="http", url=url)
+            release = threading.Event()
+            try:
+                await client.resolve()
+                await client._on_message(
+                    mcp_types.ServerNotification(
+                        mcp_types.ToolListChangedNotification(method="notifications/tools/list_changed")
+                    )
+                )
+                server.release_cursor = release
+                refresh = asyncio.create_task(client.resolve())
+                try:
+                    await until(lambda: server.cursors.count("page-2") == 2, 5)
+                    # The SDK's first page overwrote the schema with None. The last completed listing still applies.
+                    with pytest.raises(RuntimeError, match="'count' is a required property"):
+                        await _tool(client, "ok", 5)
+                    assert server.cursors == [None, "page-2", None, "page-2"]
+                finally:
+                    release.set()
+                    await refresh
+            finally:
+                await client.close()
+
+    async def test_a_listing_that_never_answers_does_not_turn_the_answer_into_a_timeout(self):
+        """The call's own timeout passes while the listing is out: it returned ``TimeoutError`` for a tool that had
+        run, which a caller may well run again."""
+        with _status_server(stalled_lists=1) as (server, url):
+            client = MCPServer(name="st", transport="http", url=url, timeout=0.3)
+            try:
+                assert (await _tool(client, "ok")).content[0].text == "answered"
+                assert server.calls == ["ok", "tools/list"]
+                assert (await _tool(client, "ok")).content[0].text == "answered"  # the stalled listing still out
+                assert server.pings == 1 and server.calls.count("tools/list") == 1  # checked once, not listed again
+            finally:
+                await client.close()
+            await until(server.dropped.is_set, 5)  # the listing still out is let go of with the session
+
+    @pytest.mark.parametrize("finish", ["complete", "lookup_timeout", "call_timeout", "session_end", "lookup_replaced"])
+    async def test_validation_uses_an_earlier_page_after_sdk_cache_eviction(self, monkeypatch, finish):
+        if finish == "lookup_timeout":
+            monkeypatch.setattr(sys.modules[MCPServer.__module__], "_SCHEMA_LOOKUP_TIMEOUT_S", 0.5)
+        with _status_server(
+            tool_names=("ok", "other", "last"), tool_pages=3, output_schemas={"ok": {"type": "object"}}
+        ) as (server, url):
+            client = MCPServer(transport="http", url=url, timeout=1 if finish == "call_timeout" else 30)
+            try:
+                session = await client._connect()
+                list_tools = session.list_tools
+
+                async def list_with_page_cache(**kwargs):
+                    page = await list_tools(**kwargs)
+                    # Model an SDK cache that retains only the current page. Timbal still has page one's schema.
+                    session._tool_output_schemas = {tool.name: tool.outputSchema for tool in page.tools}
+                    if page.nextCursor == "page-3" and finish != "complete":
+                        server.cursor_failure = "stall"
+                    return page
+
+                monkeypatch.setattr(session, "list_tools", list_with_page_cache)
+                call = asyncio.create_task(_tool(client, "ok"))
+                expected_cursors = [None, "page-2", "page-3"]
+                if finish in ("session_end", "lookup_replaced"):
+                    await until(lambda: "page-3" in server.cursors, 5)
+                    if finish == "session_end":
+                        client._session_task.cancel()
+                    else:
+                        monkeypatch.setattr(sys.modules[MCPServer.__module__], "_SCHEMA_LOOKUP_LIFETIME_S", 0)
+                        server.tool_names, server.tool_pages = ("late",), 1
+                        await _tool(client, "late")
+                        expected_cursors.append(None)
+                with pytest.raises(RuntimeError, match="did not return structured content"):
+                    await call
+                assert server.cursors == expected_cursors
+            finally:
+                await client.close()
+
+    async def test_lookup_timeout_validates_with_a_schema_from_an_earlier_page(self, monkeypatch):
+        monkeypatch.setattr(sys.modules[MCPServer.__module__], "_SCHEMA_LOOKUP_TIMEOUT_S", 0.3)
+        schemas = {"ok": {"type": "object"}}
+        with (
+            _status_server(tool_pages=2, cursor_failure="stall", output_schemas=schemas) as (server, url),
+            structlog.testing.capture_logs() as logs,
+        ):
+            client = MCPServer(name="st", transport="http", url=url, timeout=60)
+            try:
+                with pytest.raises(RuntimeError, match="did not return structured content"):  # validated: text only
+                    await _tool(client, "ok", 5)
+                assert server.cursors == [None, "page-2"]
+                assert not [entry for entry in logs if entry.get("event") == "MCP tool result not validated"]
+            finally:
+                await client.close()
+
+    async def test_call_timeout_validates_with_a_schema_from_an_earlier_page(self):
+        with _status_server(tool_pages=2, cursor_failure="stall", output_schemas={"ok": {"type": "object"}}) as (
+            server,
+            url,
+        ):
+            client = MCPServer(name="st", transport="http", url=url, timeout=1)
+            try:
+                # The tool returns only text. Its schema arrives on page one before page two stalls.
+                with pytest.raises(RuntimeError, match="did not return structured content"):
+                    await _tool(client, "ok")
+                await until(lambda: server.calls.count("tools/list") == 2, 5)  # the lookup goes on to page two
+                assert server.calls == ["ok", "tools/list", "tools/list"]
+            finally:
+                await client.close()
+
+    async def test_a_listing_that_never_answers_holds_the_answer_for_its_own_bound(self, monkeypatch):
+        """With a long call timeout, the listing has a bound of its own (``_SCHEMA_LOOKUP_TIMEOUT_S``), so the result
+        is not held until the call's timeout; the session is checked before the next request."""
+        monkeypatch.setattr(sys.modules[MCPServer.__module__], "_SCHEMA_LOOKUP_TIMEOUT_S", 0.3)
+        with _status_server(stalled_lists=1) as (server, url):
+            client = MCPServer(name="st", transport="http", url=url, timeout=60)
+            try:
+                started = time.monotonic()
+                assert (await _tool(client, "ok", 30)).content[0].text == "answered"
+                assert time.monotonic() - started < 5
+                assert (await _tool(client, "ok")).content[0].text == "answered"
+                assert server.pings == 1 and server.inits == 1  # pinged before it was used again, and kept
+            finally:
+                await client.close()
+
+    async def test_an_unvalidated_result_is_noted_on_the_tool_span(self, monkeypatch):
+        monkeypatch.setattr(sys.modules[MCPServer.__module__], "_SCHEMA_LOOKUP_TIMEOUT_S", 0.3)
+        with _status_server(stalled_lists=1) as (server, url):
+            client = MCPServer(name="st", transport="http", url=url, timeout=60)
+            try:
+                tool = client._make_tool(mcp_types.Tool(name="ok", inputSchema={"type": "object", "properties": {}}))
+                result = await asyncio.wait_for(tool().collect(), 10)
+                assert result.status.code == "success" and result.output == "answered"
+                noted = result.metadata["mcp_unvalidated"]
+                assert noted["tool"] == "ok" and "tools/list" in noted["reason"], noted
+            finally:
+                await client.close()
+
+    async def test_a_tool_on_a_later_page_is_found_once(self):
+        """The listing follows the pages until it finds the tool, whose schema then stays known: listed from the first
+        page alone, a tool on a later page was looked up again on every call, and never validated."""
+        with _status_server(tool_pages=2) as (server, url):
+            client = MCPServer(name="st", transport="http", url=url, timeout=60)
+            try:
+                assert (await _tool(client, "late")).content[0].text == "answered"
+                assert (await _tool(client, "late")).content[0].text == "answered"
+                assert server.calls == ["late", "tools/list", "tools/list", "late"]
+                assert server.cursors == [None, "page-2"]
+            finally:
+                await client.close()
+
+    async def test_one_lookup_lists_every_page_for_the_session(self):
+        """The lookup lists every page, so another tool on a later page is not looked up again."""
+        with _status_server(tool_pages=2) as (server, url):
+            client = MCPServer(name="st", transport="http", url=url, timeout=60)
+            try:
+                assert (await _tool(client, "ok")).content[0].text == "answered"
+                assert (await _tool(client, "late")).content[0].text == "answered"
+                assert server.calls == ["ok", "tools/list", "tools/list", "late"]
+                assert server.cursors == [None, "page-2"]
+            finally:
+                await client.close()
+
+    async def test_a_slow_listing_is_kept_once_it_finishes(self, monkeypatch):
+        """A listing slower than the lookup's bound goes on after the call stopped waiting for it, and its schemas are
+        kept: cut, it was asked again by every call, each waiting out the bound, and never finished (review)."""
+        monkeypatch.setattr(sys.modules[MCPServer.__module__], "_SCHEMA_LOOKUP_TIMEOUT_S", 0.3)
+        with _status_server(first_list_delay=1.0) as (server, url):
+            client = MCPServer(name="st", transport="http", url=url, timeout=60)
+            try:
+                started = time.monotonic()
+                assert (await _tool(client, "ok", 30)).content[0].text == "answered"
+                assert time.monotonic() - started < 1  # not held for the listing
+                await until(lambda: "late" in client._session._tool_output_schemas, 10)
+                assert (await _tool(client, "late")).content[0].text == "answered"
+                assert server.calls == ["ok", "tools/list", "late"] and server.inits == 1
+            finally:
+                await client.close()
+
+    async def test_an_answer_returned_while_the_lookup_is_out_reads_an_abort(self):
+        """A stateless server's question fails the call's ``abort`` while the lookup is out: the answer is returned,
+        and the abort's error read, not left for asyncio to report as never retrieved (review)."""
+        errors = []
+        loop = asyncio.get_running_loop()
+        previous = loop.get_exception_handler()
+        loop.set_exception_handler(lambda _loop, context: errors.append(context))
+        with _status_server(stalled_lists=1) as (server, url):
+            client = MCPServer(name="st", transport="http", url=url, timeout=30)
+            try:
+                await client._connect()
+                call = client._begin_call("ok")
+                calling = asyncio.ensure_future(
+                    client._request(lambda s: s.call_tool("ok", {}), what="tools/call ok", call=call, timeout=20)
+                )
+                await until(lambda: "tools/list" in server.calls, 5)
+                with structlog.testing.capture_logs() as logs:
+                    client._abort_inflight_for_stateless([call], "elicitation")
+                    assert (await asyncio.wait_for(calling, 10)).content[0].text == "answered"
+                reasons = [entry["reason"] for entry in logs if entry.get("event") == "MCP tool result not validated"]
+                assert reasons == ["the call was aborted while tools/list after its answer was out"], reasons
+                client._end_call(call)
+                del call
+                gc.collect()
+                assert not [context for context in errors if "never retrieved" in context.get("message", "")], errors
+            finally:
+                await client.close()
+                loop.set_exception_handler(previous)
+
+    async def test_an_answer_whose_session_ends_while_the_lookup_is_out_is_returned(self):
+        with _status_server(stalled_lists=1) as (server, url), structlog.testing.capture_logs() as logs:
+            client = MCPServer(name="st", transport="http", url=url, timeout=30)
+            try:
+                await client._connect()
+                calling = asyncio.ensure_future(_tool(client, "ok", 20))
+                await until(lambda: "tools/list" in server.calls, 5)
+                client._session_task.cancel()
+                assert (await asyncio.wait_for(calling, 10)).content[0].text == "answered"
+                reasons = [entry["reason"] for entry in logs if entry.get("event") == "MCP tool result not validated"]
+                assert reasons == ["the session ended while tools/list after its answer was out"], reasons
+            finally:
+                await client.close()
+
+
+def _lookups():
+    """The schema lookups still running (``_keep_tool_results``)."""
+    return [task for task in asyncio.all_tasks() if "list_schemas" in repr(task.get_coro())]
+
+
+class TestTheSharedLookup:
+    """One schema lookup per session, shared by the calls that need it (review of #371)."""
+
+    @pytest.mark.parametrize("end", ["close", "reset"])
+    async def test_a_lookup_still_out_ends_with_its_session(self, monkeypatch, end):
+        """The SDK does not fail a request still out as its session tears down: the lookup waited for good, holding
+        the session, its server and the run of the call that began it."""
+        monkeypatch.setattr(sys.modules[MCPServer.__module__], "_SCHEMA_LOOKUP_TIMEOUT_S", 0.2)
+        with _status_server(stalled_lists=1) as (server, url):
+            client = MCPServer(name="st", transport="http", url=url, timeout=30)
+            try:
+                answer = await _tool(client, "ok")
+                assert answer.content[0].text == "answered"
+                saved_answer = weakref.ref(answer)
+                del answer
+                await asyncio.sleep(0)
+                gc.collect()
+                assert len(_lookups()) == 1
+                assert saved_answer() is None  # the running lookup released its caller's request state
+                if end == "close":
+                    await asyncio.wait_for(client.close(), 10)
+                else:
+                    await asyncio.wait_for(client._reset_session(client._session_task), 10)
+                await until(lambda: not _lookups(), 5)
+            finally:
+                await client.close()
+
+    async def test_a_stalled_lookup_is_waited_on_once_and_asked_again_later(self, monkeypatch):
+        """A listing that never answers: the call that began the lookup waits its bound, a call that joins it later
+        does not wait, and once it has been out ``_SCHEMA_LOOKUP_LIFETIME_S`` the next call asks again. Every call
+        waited the bound on the same stalled listing for as long as the session lived (review)."""
+        module = sys.modules[MCPServer.__module__]
+        monkeypatch.setattr(module, "_SCHEMA_LOOKUP_TIMEOUT_S", 0.3)
+        monkeypatch.setattr(module, "_SCHEMA_LOOKUP_LIFETIME_S", 1.0)
+        with _status_server(stalled_lists=1) as (server, url):
+            client = MCPServer(name="st", transport="http", url=url, timeout=30)
+            try:
+                started = time.monotonic()
+                assert (await _tool(client, "ok")).content[0].text == "answered"
+                assert time.monotonic() - started >= 0.3  # began the lookup: waited its bound
+                started = time.monotonic()
+                assert (await _tool(client, "ok")).content[0].text == "answered"
+                assert time.monotonic() - started < 0.3  # joined it: did not wait
+                await asyncio.sleep(1.0)  # past the lookup's lifetime
+                with structlog.testing.capture_logs() as logs:
+                    assert (await _tool(client, "ok")).content[0].text == "answered"  # asks again: answered this time
+                assert server.calls.count("tools/list") == 2
+                assert not [entry for entry in logs if entry.get("event") == "MCP tool result not validated"], logs
+                assert (await _tool(client, "ok")).content[0].text == "answered"  # validated, from the schemas kept
+                assert server.calls.count("tools/list") == 2
+            finally:
+                await client.close()
+
+    async def test_a_schema_a_page_listed_is_used_when_a_later_page_fails(self):
+        with (
+            _status_server(tool_pages=2, cursor_failure="error") as (server, url),
+            structlog.testing.capture_logs() as logs,
+        ):
+            client = MCPServer(name="st", transport="http", url=url, timeout=30)
+            try:
+                assert (await _tool(client, "ok")).content[0].text == "answered"
+                await until(lambda: server.cursors == [None, "page-2"], 5)  # the lookup goes on to page two
+                assert not [entry for entry in logs if entry.get("event") == "MCP tool result not validated"]
+            finally:
+                await client.close()
+
+    async def test_a_call_answered_as_its_session_ends_starts_no_lookup(self):
+        """A call whose tool's answer is handled after its session's teardown began (``stop`` ran): no lookup is begun on
+        the closing session, and the note says why."""
+        from timbal.core.mcp import _keep_tool_results
+
+        listed = []
+
+        class Session:
+            _tool_output_schemas: dict = {}
+
+            async def list_tools(self, **_kwargs):
+                listed.append(True)
+                return mcp_types.ListToolsResult(tools=[])
+
+            async def _validate_tool_result(self, name, result):
+                pass
+
+        session = Session()
+        stop = _keep_tool_results(session)
+        stop()
+        with structlog.testing.capture_logs() as logs:
+            await session._validate_tool_result("ok", object())
+        assert not listed and not _lookups()
+        reasons = [entry["reason"] for entry in logs if entry.get("event") == "MCP tool result not validated"]
+        assert reasons == ["the session ended while tools/list after its answer was out"]
+
+    def test_a_stdio_session_is_not_checked_for_a_slow_listing(self):
+        """A pipe drops nothing, and a server that takes one request at a time cannot answer a ping while it lists:
+        a reset would restart its process (review)."""
+        client = MCPServer(name="st", transport="stdio", command="unused")
+        owner = object()
+        client._session_task = owner
+        client._note_schema_failure(owner, TimeoutError())
+        assert client._pending_session_check is None

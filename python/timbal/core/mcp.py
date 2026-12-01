@@ -13,10 +13,11 @@ import re
 import secrets
 import string
 import threading
+import time
 import types
 import unicodedata
 import weakref
-from collections.abc import Awaitable, Callable, Iterator, Mapping
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Mapping, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from functools import cached_property, partial
@@ -297,6 +298,17 @@ status (at most the request's own ``timeout``)."""
 _RESET_DELETE_TIMEOUT_S = 1.0
 """Maximum grace for HTTP teardown when replacing an unusable session."""
 
+_SCHEMA_LOOKUP_TIMEOUT_S = 10.0
+"""How long the ``tools/list`` sent after a tool's answer, to validate it (``_keep_tool_results``), may take before the
+answer is returned unvalidated (#371)."""
+
+_SCHEMA_LOOKUP_LIFETIME_S = 60.0
+"""How long that lookup may stay out before the next call that needs it asks again (``_keep_tool_results``): a listing
+that never answers is not waited on for the session's whole life."""
+
+_MAX_TOOL_PAGES = 1000
+"""How many ``tools/list`` pages a listing follows at most (``_tool_pages``)."""
+
 
 def _status_error(response: httpx.Response, about: str = "") -> mcp_types.ErrorData:
     """The error ``_fail_unanswered`` sends a request whose POST got an error status, or whose stream carried a server's
@@ -363,7 +375,9 @@ class _RequestState:
     """Diagnostics for one attempt, shared by the SDK caller and its HTTP request handler."""
 
     reply_error: mcp_types.ErrorData | None = None
-    schema_error: McpError | anyio.BrokenResourceError | anyio.ClosedResourceError | None = None
+    schema_error: BaseException | None = None
+    # Kept once a tool answers so its deadline can validate with the available schema without waiting again.
+    answer: tuple[str, Any, Callable[[str, Any], Awaitable[bool]]] | None = None
 
 
 _REQUEST_STATE: contextvars.ContextVar[_RequestState | None] = contextvars.ContextVar(
@@ -500,38 +514,413 @@ def _end_with_callers(session: ClientSession, requests: _Requests | None) -> Non
     requests.waiting = session._response_streams = _Waiters(requests)
 
 
-def _keep_tool_results(session: ClientSession) -> None:
+def _next_cursor(page: Any, seen: set[str]) -> str | None:
+    """The cursor of the ``tools/list`` page after ``page``, ``None`` at the last (#370): a server with more tools than
+    fit a page lists the rest on later pages, which a single request never saw. A cursor sent again ends the listing
+    (the server would be listed forever), as do ``_MAX_TOOL_PAGES`` pages, with a warning; ``seen`` holds the cursors
+    followed so far."""
+    cursor = getattr(page, "nextCursor", None)
+    if not isinstance(cursor, str):
+        return None
+    if cursor in seen:
+        logger.warning("MCP tools/list sent a cursor again", cursor=cursor, pages=len(seen) + 1)
+        return None
+    if len(seen) + 1 >= _MAX_TOOL_PAGES:
+        logger.warning("MCP tools/list has more pages than are followed", pages=len(seen) + 1)
+        return None
+    seen.add(cursor)
+    return cursor
+
+
+class _ToolListSessionChanged(Exception):
+    """A page request would send a cursor on a different session than the one that issued it."""
+
+
+_TOOL_LISTING_IDS = itertools.count(1)
+
+
+_SCHEMA_RETRY_MIN_S = 1.0
+_SCHEMA_RETRY_MAX_S = 60.0
+"""How long after an incomplete listing a provisional schema may be looked up again (``_ToolSchemas``): the first
+retry at once, then twice as long after each incomplete one, from ``_SCHEMA_RETRY_MIN_S`` up to this."""
+
+
+@dataclass(frozen=True, slots=True)
+class _PublishedToolSchema:
+    listing_id: int
+    schema: dict[str, Any] | None
+    status: Literal["confirmed", "stale", "provisional"]
+    seen: tuple[dict[str, Any] | None, ...] = ()  # every definition of the tool its listing saw, in order
+
+
+def _json_equal(left: Any, right: Any) -> bool:
+    """Compare schema values using JSON equality, where booleans are distinct from numbers."""
+    if left is right:
+        return True
+    if isinstance(left, dict) and isinstance(right, dict):
+        return left.keys() == right.keys() and all(_json_equal(value, right[key]) for key, value in left.items())
+    if isinstance(left, (list, tuple)) and isinstance(right, (list, tuple)):
+        return len(left) == len(right) and all(_json_equal(a, b) for a, b in zip(left, right, strict=True))
+    return isinstance(left, bool) == isinstance(right, bool) and left == right
+
+
+def _schema_change(
+    previous: Sequence[dict[str, Any] | None], seen: Sequence[dict[str, Any] | None]
+) -> Literal["unchanged", "changed_prefix", "replacement"]:
+    """Compare occurrences of one tool in page order. Only its last occurrence supplies the output schema."""
+    if _json_equal(previous[: len(seen)], seen):
+        return "unchanged"
+    return "changed_prefix" if len(seen) < len(previous) else "replacement"
+
+
+def _publish_tool_schemas(
+    published: dict[str, _PublishedToolSchema],
+    listing_id: int,
+    definitions: Mapping[str, Sequence[dict[str, Any] | None]],
+    *,
+    complete: bool,
+    changed_at: int = 0,
+) -> None:
+    """Keep the newest listing per tool (an older one finishing later changes nothing). ``definitions``: every
+    definition of each tool the listing saw, in order; the last is the one that applies. A complete listing confirms
+    it, unless it began before the last ``tools/list_changed``: then stale (confirmed, its calls failed validation
+    against the old definition for the rest of the run; review of #373). An incomplete one keeps the published
+    definition when it has seen fewer occurrences of a duplicate. A change to an earlier occurrence makes the
+    retained definition stale so a later lookup can confirm the final occurrence. An unchanged prefix preserves
+    the previous status unless the server has since reported a change. Once the listing reaches the last known
+    occurrence, a changed definition can be used provisionally."""
+    for name, seen_now in definitions.items():
+        seen = tuple(seen_now)
+        if not seen:
+            continue
+        previous = published.get(name)
+        if previous is not None and listing_id < previous.listing_id:
+            continue
+        if complete:  # begun before the last change, its pages may predate it: stale, looked up again
+            status = "stale" if listing_id < changed_at else "confirmed"
+            published[name] = _PublishedToolSchema(listing_id, seen[-1], status, seen)
+            continue
+        if previous is not None:
+            change = _schema_change(previous.seen, seen)
+            if change != "replacement":
+                changed = previous.listing_id < changed_at or change == "changed_prefix"
+                status = "stale" if changed and previous.status == "confirmed" else previous.status
+                published[name] = dataclasses.replace(previous, listing_id=listing_id, status=status)
+                continue
+        published[name] = _PublishedToolSchema(listing_id, seen[-1], "provisional", seen)
+
+
+class _ToolSchemas:
+    """A session's published tool output schemas (``entries``, ``_publish_tool_schemas``), and when a provisional one
+    may be looked up again: an incomplete listing is retried by the next call that needs it, at once the first time,
+    then after ``_SCHEMA_RETRY_MIN_S``, twice as long after each incomplete one, up to ``_SCHEMA_RETRY_MAX_S``; a
+    complete listing ends the back-off. Retried by every call, a listing that never completes was listed again, all
+    its pages, for each of them (review of #373)."""
+
+    __slots__ = ("changed_at", "entries", "retry_at", "retry_delay", "retry_listing_id")
+
+    def __init__(self, entries: dict[str, _PublishedToolSchema]) -> None:
+        self.entries = entries
+        self.retry_at = 0.0
+        self.retry_delay = 0.0
+        self.retry_listing_id = 0
+        self.changed_at = 0  # the listing id the last tools/list_changed came at
+
+    def publish(
+        self, listing_id: int, definitions: Mapping[str, Sequence[dict[str, Any] | None]], *, complete: bool
+    ) -> None:
+        _publish_tool_schemas(self.entries, listing_id, definitions, complete=complete, changed_at=self.changed_at)
+        if listing_id <= self.retry_listing_id:
+            return  # the older listing may fill in missing schemas, but a newer event owns the retry schedule
+        self.retry_listing_id = listing_id
+        now = time.monotonic()
+        if complete:
+            self.retry_at, self.retry_delay = now, 0.0
+        else:
+            self.retry_at = now + self.retry_delay
+            self.retry_delay = min(max(self.retry_delay * 2, _SCHEMA_RETRY_MIN_S), _SCHEMA_RETRY_MAX_S)
+
+    def retry_due(self) -> bool:
+        return time.monotonic() >= self.retry_at
+
+    def changed(self) -> None:
+        """The server said its tools changed (``tools/list_changed``). Calls go on validating with what the listings
+        published until a newer one finishes; an incomplete one cannot confirm again what listings that began before
+        now confirmed (``_publish_tool_schemas``). A retry is due at once: a provisional definition backing off was
+        otherwise used against the changed tool until its back-off ran out, failing calls whose tool had run (review of
+        #373)."""
+        self.changed_at = next(_TOOL_LISTING_IDS)
+        self.retry_listing_id = self.changed_at
+        self.retry_at, self.retry_delay = 0.0, 0.0
+
+
+def _last_tool_page(page: Any) -> bool:
+    return not isinstance(getattr(page, "nextCursor", None), str)
+
+
+def _list_tool_page(session: ClientSession, cursor: str | None) -> Awaitable[mcp_types.ListToolsResult]:
+    if cursor is None:
+        return session.list_tools()
+    return session.list_tools(params=mcp_types.PaginatedRequestParams(cursor=cursor))
+
+
+async def _tool_pages(session: ClientSession) -> AsyncIterator[Any]:
+    """Each page of the server's ``tools/list`` on ``session``, to the last (``_next_cursor``)."""
+    seen: set[str] = set()
+    cursor: str | None = None
+    while True:
+        page = await _list_tool_page(session, cursor)
+        yield page
+        if (cursor := _next_cursor(page, seen)) is None:
+            return
+
+
+async def _list_tools(request: Callable[..., Awaitable[Any]]) -> tuple[list[mcp_types.Tool], bool]:
+    """Every tool the server lists, on every page, each name once (its last entry, as the SDK's schema cache keeps it),
+    and whether the listing is complete. ``request`` is ``MCPServer._request``: each page is a request of its own, with
+    its own timeout and retries, so a later page that fails, however (an error of the server's own such as a cursor it
+    no longer takes, no answer, a status asked again in vain, a lost connection), keeps the pages listed, with a
+    warning, and the listing is incomplete. Listed as one request, a later page's failure lost them all, where a single
+    request had found the first page's tools (review, and Bugbot on #373). The first page's failure fails the listing,
+    as before. Incomplete too when the pages ended early (``_next_cursor``).
+
+    Cursors belong to the session that issued them. If a retry reconnects, start from page one on the new session.
+    A second session change keeps the pages collected during the restart and marks the listing incomplete."""
+    listed_on: ClientSession | None = None
+    listing_id = 0
+
+    def finish(complete: bool) -> tuple[list[mcp_types.Tool], bool]:
+        if isinstance(published := getattr(listed_on, "_timbal_listed_schemas", None), _ToolSchemas):
+            published.publish(listing_id, definitions, complete=complete)
+        return list(tools.values()), complete
+
+    def list_page(session: ClientSession) -> Awaitable[mcp_types.ListToolsResult]:
+        nonlocal listed_on, listing_id
+        if cursor is None:
+            listed_on = session
+            listing_id = next(_TOOL_LISTING_IDS)
+        elif session is not listed_on:
+            raise _ToolListSessionChanged
+        return _list_tool_page(session, cursor)
+
+    restarted = False
+    while True:
+        tools: dict[str, mcp_types.Tool] = {}
+        definitions: dict[str, list[dict[str, Any] | None]] = {}
+        seen: set[str] = set()
+        cursor = None
+        page = await request(list_page, what="tools/list", idempotent=True)
+        while True:
+            for tool in page.tools:
+                tools[tool.name] = tool
+                definitions.setdefault(tool.name, []).append(tool.outputSchema)
+            cursor = _next_cursor(page, seen)
+            if cursor is None:
+                return finish(_last_tool_page(page))
+            try:
+                page = await request(list_page, what="tools/list", idempotent=True)
+            except _ToolListSessionChanged:
+                if restarted:
+                    logger.warning("MCP tools/list changed session again; keeping the pages listed")
+                    return finish(False)
+                restarted = True
+                logger.info("MCP tools/list changed session; listing again from the first page")
+                break
+            except Exception as error:  # a later page's failure: what was listed stands (cancellation goes through)
+                logger.warning("MCP tools/list page failed; keeping the pages listed", error=_describe_error(error))
+                return finish(False)
+
+
+def _note_unvalidated(tool: str, reason: str) -> None:
+    """A tool's result returned without the validation of its structured content the SDK does, which needs the tool's
+    output schema: logged, and noted on the calling tool's span (``metadata.mcp_unvalidated``), where the run's trace
+    shows it."""
+    logger.warning("MCP tool result not validated", tool=tool, reason=reason)
+    context = get_run_context()
+    if context is not None:
+        with contextlib.suppress(RuntimeError):  # no span for this call (the request was made outside a run's tool)
+            context.current_span().metadata["mcp_unvalidated"] = {"tool": tool, "reason": reason}
+
+
+def _read_lookup(task: asyncio.Task) -> None:
+    """A shared schema lookup ended (``_keep_tool_results``): its error is read, which each call waiting on it has
+    reported already."""
+    if not task.cancelled() and (error := task.exception()) is not None:
+        logger.debug("MCP tools/list lookup failed", error=_describe_error(error))
+
+
+def _read_abandoned(future: asyncio.Future) -> None:
+    """A request ``_request`` stopped waiting for ended: its error is read. It was cancelled, but a cancellation that
+    lands as the request finishes can be swallowed on Python 3.11 (``asyncio.wait_for``'s inner task done first)."""
+    if not future.cancelled():
+        future.exception()
+
+
+def _keep_tool_results(session: ClientSession) -> Callable[[], None] | None:
     """A tool's result is not lost to the ``tools/list`` the SDK sends after it. ``call_tool`` lists the server's tools
     once a tool answered, when the tool's output schema is not known on this session (every tool's, on a session opened
     after the one ``resolve()`` listed on), to validate the result's structured content. When that listing failed (an
     error status, a server that no longer knows the session), the call failed after its tool had run: ``_request``
     reported the tool call itself as failed, and after "Session terminated" sent it again on a new session, running the
-    tool twice (review of #344). The listing's failure now leaves the result unvalidated and logged, as the SDK leaves
-    the result of a tool it does not find listed. A validation that fails still fails the call. An SDK without these
-    pieces is left as it is."""
+    tool twice (review of #344). The listing's failure now leaves the result unvalidated and noted
+    (``_note_unvalidated``), as the SDK leaves the result of a tool it does not find listed. So does a listing with no
+    answer within ``_SCHEMA_LOOKUP_TIMEOUT_S``: a stalled one held the answer until the call's own timeout, which then
+    failed a tool that had run (#371); ``_request`` returns the answer too when that timeout comes first
+    (``_RequestState.answer``). The listing follows every page (``_tool_pages``): from the first page alone, a tool
+    listed later was never validated, and looked up again on every call (#370).
+
+    One lookup at a time per session, shared by the calls that need it, waited for with ``asyncio.wait`` so that a call
+    that stops waiting never cuts it: cut, a server whose listing takes longer than the bound never had its schemas
+    cached, and every call paid the bound again (review). The bound counts from the lookup's start, so a call that joins
+    a lookup out longer than that does not wait at all; a lookup that has listed no page for
+    ``_SCHEMA_LOOKUP_LIFETIME_S`` is cancelled by the next call that needs it, which asks again (one that never
+    answers was otherwise waited on by every call while the session lived). Wait for the listing to settle because
+    later pages can replace a schema. An incomplete listing keeps a confirmed definition it saw again unchanged, and
+    publishes one it did not as provisional (``_publish_tool_schemas``); a provisional one, or one an incomplete listing
+    after a ``tools/list_changed`` left stale, is looked up again by the next call that needs it once its retry is due,
+    and used as it is until then (``_ToolSchemas``). The lookup runs in
+    a context of its own (no caller's run pinned) and ends with the session: the returned function cancels it, and the
+    connection calls it as the session ends (the SDK does not fail a request still out as it tears down, so it waited
+    for good, holding the session). A validation that fails still fails the call. An SDK without these pieces is left
+    as it is (``None``)."""
     validate = getattr(session, "_validate_tool_result", None)
     if validate is None or not isinstance(getattr(session, "_tool_output_schemas", None), dict):
-        return
+        return None
+    # The SDK writes each page into its cache immediately. Only publish definitions to callers once discovery
+    # or the shared lookup has finished, so concurrent calls agree on the last occurrence of a tool name.
+    published_schemas = session._timbal_listed_schemas = _ToolSchemas(
+        {
+            name: _PublishedToolSchema(0, schema, "confirmed", (schema,))
+            for name, schema in session._tool_output_schemas.items()
+        }
+    )
+    listed_schemas = published_schemas.entries
+    lookup: asyncio.Task | None = None
+    lookup_id = 0
+    lookup_schemas: dict[str, list[dict[str, Any] | None]] = {}
+    cancelled_schemas: dict[str, _PublishedToolSchema] = {}
+    began = progressed = 0.0  # when the lookup began, and when it last listed a page
+    ended = False  # the session ended (``stop``)
+
+    async def list_schemas(listing_id: int, schemas: dict[str, list[dict[str, Any] | None]]) -> None:
+        nonlocal progressed
+        complete = False
+        try:
+            async with contextlib.aclosing(_tool_pages(session)) as pages:
+                async for page in pages:
+                    progressed = asyncio.get_running_loop().time()
+                    for tool in page.tools:
+                        schemas.setdefault(tool.name, []).append(tool.outputSchema)
+                    complete = _last_tool_page(page)
+        finally:
+            if asyncio.current_task().cancelling():
+                # Keep these pages as fallbacks without changing the order or status of finished listings.
+                _publish_tool_schemas(cancelled_schemas, listing_id, schemas, complete=False)
+            else:
+                published_schemas.publish(listing_id, schemas, complete=complete)
+            schemas.clear()
+
+    async def validate_available(name: str, result: Any) -> bool:
+        """Validate using a known definition, returning False if another listing would be needed. At a deadline,
+        newer pages can supply a replacement once they reach the last known occurrence. Cancelled lookups supply
+        fallbacks only for tools without a confirmed definition."""
+        published = listed_schemas.get(name)
+        best = None if published is None else (published.listing_id, published.seen or (published.schema,))
+        newer = []
+        if (fallback := cancelled_schemas.get(name)) is not None and (
+            published is None or published.status != "confirmed"
+        ):
+            newer.append((fallback.listing_id, fallback.seen))  # fills in for, never overrules, a complete listing
+        if lookup_schemas.get(name):
+            newer.append((lookup_id, tuple(lookup_schemas[name])))
+        for listing, seen in sorted(newer, key=lambda pages: pages[0]):
+            if seen and (best is None or (listing > best[0] and _schema_change(best[1], seen) == "replacement")):
+                best = (listing, seen)
+        if best is not None:
+            # A concurrent listing may have written a provisional entry into the SDK's cache.
+            session._tool_output_schemas[name] = best[1][-1]
+        elif name not in session._tool_output_schemas:
+            return False
+        await validate(name, result)
+        return True
+
+    def shared_lookup() -> tuple[asyncio.Task, float]:
+        nonlocal lookup, lookup_id, lookup_schemas, began, progressed
+        loop = asyncio.get_running_loop()
+        if lookup is not None and not lookup.done() and loop.time() - progressed >= _SCHEMA_LOOKUP_LIFETIME_S:
+            lookup.cancel()  # no page for too long: asked again, now (cancelled is not done yet)
+            lookup = None
+        if lookup is None or lookup.done():
+            lookup_id = next(_TOOL_LISTING_IDS)
+            lookup_schemas = {}
+            lookup = loop.create_task(list_schemas(lookup_id, lookup_schemas), context=contextvars.Context())
+            lookup.add_done_callback(_read_lookup, context=contextvars.Context())
+            began = progressed = loop.time()
+        return lookup, began
+
+    def stop() -> None:
+        nonlocal ended
+        ended = True
+        if lookup is not None and not lookup.done():
+            lookup.cancel()
 
     async def validate_tool_result(name: str, result: Any) -> None:
-        if name not in session._tool_output_schemas:
-            try:
-                await session.list_tools()
-            except (McpError, anyio.BrokenResourceError, anyio.ClosedResourceError) as error:
-                if (state := _REQUEST_STATE.get()) is not None:
-                    state.schema_error = error
-                logger.warning(
-                    "MCP tools/list after a tool's answer failed; its result is not validated",
-                    tool=name,
-                    error=_describe_error(error),
-                )
+        state = _REQUEST_STATE.get()
+        if state is not None:
+            state.answer = (name, result, validate_available)
+        published = listed_schemas.get(name)
+        if ended:
+            if not await validate_available(name, result):
+                _note_unvalidated(name, "the session ended while tools/list after its answer was out")
+            return
+        if published is not None and published.status == "confirmed":
+            seen = lookup_schemas.get(name)
+            if (
+                lookup is None
+                or lookup_id <= published.listing_id
+                or not seen
+                or _schema_change(published.seen, seen) == "unchanged"
+            ):
+                await validate_available(name, result)
                 return
-            if name not in session._tool_output_schemas:
-                logger.warning("MCP tool not listed by the server; its result is not validated", tool=name)
-                return
-        await validate(name, result)
+            # A newer page disagrees. Give this lookup its remaining time to reach the final occurrence.
+            task, started = lookup, began
+        elif not published_schemas.retry_due() and (lookup is None or lookup.done()):
+            # Its retry not due yet (the last listing was incomplete): what the listings gave, now. Also for a tool none
+            # of them published, which was listed again by every call while its page kept failing (review of #373).
+            # Not the SDK's cache, which holds the pages of a listing still out (a later page may replace them).
+            if (published is None and name not in cancelled_schemas) or not await validate_available(name, result):
+                _note_unvalidated(name, "no tools/list reached it; it is listed again once the retry is due")
+            return
+        else:
+            task, started = shared_lookup()
+        remaining = started + _SCHEMA_LOOKUP_TIMEOUT_S - asyncio.get_running_loop().time()
+        # An older active lookup cannot refresh a name already seen by a newer listing.
+        waited = remaining > 0 and not task.done() and (published is None or lookup_id >= published.listing_id)
+        if waited:
+            await asyncio.wait({task}, timeout=remaining)  # the lookup continues after a caller's deadline
+        if await validate_available(name, result):
+            return
+        error: BaseException | None = None
+        if not task.done():
+            out_for = asyncio.get_running_loop().time() - started
+            error = TimeoutError(f"tools/list has not answered for {out_for:.1f}s")
+        elif task.cancelled() and ended:
+            _note_unvalidated(name, "the session ended while tools/list after its answer was out")
+            return
+        elif task.cancelled():
+            error = asyncio.CancelledError("the tools/list was cancelled")
+        else:
+            error = task.exception()
+        if error is None:
+            _note_unvalidated(name, "the server does not list it")
+            return
+        if state is not None and (waited or not isinstance(error, TimeoutError)):
+            state.schema_error = error  # a call that joined a stalled lookup checks nothing more
+        _note_unvalidated(name, f"tools/list after its answer failed: {_describe_error(error)}")
 
     session._validate_tool_result = validate_tool_result
+    return stop
 
 
 _RESPONSE_READ_ERRORS = (httpx.ReadError, httpx.RemoteProtocolError)
@@ -1611,6 +2000,7 @@ class MCPServer(ToolSet):
     _tools_cache: list[Runnable] | None = PrivateAttr(default=None)
     _tools_cache_run_id: str | None = PrivateAttr(default=None)
     _tools_stale: bool = PrivateAttr(default=False)
+    _tools_changes: int = PrivateAttr(default=0)  # tools/list_changed notifications received
     _lock: asyncio.Lock | None = PrivateAttr(default=None)
     _tools_lock: asyncio.Lock | None = PrivateAttr(default=None)
     _inflight: dict[int, _InflightCall] = PrivateAttr(default_factory=dict)
@@ -2103,9 +2493,14 @@ class MCPServer(ToolSet):
             # connect still noted "starting" is in that start, with no shutdown of the process to cut.
             _note_up()
             async with self._client_session(read, write) as session:
-                await self._handshake(session)
-                logger.info("Connected to MCP server via stdio", command=self.command)
-                yield session
+                stop_lookup = _keep_tool_results(session)
+                try:
+                    await self._handshake(session)
+                    logger.info("Connected to MCP server via stdio", command=self.command)
+                    yield session
+                finally:
+                    if stop_lookup is not None:
+                        stop_lookup()
 
     def _http_timeout(self) -> httpx.Timeout:
         """httpx timeouts for the streamable HTTP transport.
@@ -2141,7 +2536,7 @@ class MCPServer(ToolSet):
                     requests = _fail_unanswered(get_session_id)  # before any request goes out
                     async with self._client_session(read, write) as session:
                         _end_with_callers(session, requests)
-                        _keep_tool_results(session)
+                        stop_lookup = _keep_tool_results(session)
                         await self._handshake(session)  # not cut: its answer carries the session id
                         self._get_session_id = get_session_id
                         logger.info("Connected to MCP server via http", url=self.url)
@@ -2158,6 +2553,8 @@ class MCPServer(ToolSet):
                         try:
                             yield session
                         finally:
+                            if stop_lookup is not None:
+                                stop_lookup()
                             if self._http_transport_scope is transport_scope:
                                 self._http_transport_scope = None
 
@@ -2465,14 +2862,22 @@ class MCPServer(ToolSet):
             return True
         return refused
 
-    def _note_schema_failure(
-        self, owner: asyncio.Task | None, error: McpError | anyio.BrokenResourceError | anyio.ClosedResourceError
-    ) -> None:
-        """Return the finished tool's result immediately. Check this session before dispatching another request."""
+    def _note_schema_failure(self, owner: asyncio.Task | None, error: BaseException) -> None:
+        """Return the finished tool's result immediately. Check this session before dispatching another request: reset
+        it for a writer gone or "Session terminated"; ping it first for an error status (not one to try later) or a
+        lookup that got no answer in time (#371). Any other failure of the lookup says nothing of the session."""
         if owner is None or self._session_task is not owner:
             return
-        must_reset = not isinstance(error, McpError) or _is_session_terminated(error)
-        if isinstance(error, McpError) and not must_reset and (_http_status(error) is None or _try_later(error)):
+        if isinstance(error, TimeoutError) and self.transport != "http":
+            return  # a pipe drops nothing: a slow listing says nothing of the session (a ping it cannot answer while
+            # it lists, on a server that takes one request at a time, would restart its process)
+        must_reset = isinstance(error, anyio.BrokenResourceError | anyio.ClosedResourceError) or (
+            isinstance(error, McpError) and _is_session_terminated(error)
+        )
+        ambiguous = isinstance(error, TimeoutError) or (
+            isinstance(error, McpError) and _http_status(error) is not None and not _try_later(error)
+        )
+        if not must_reset and not ambiguous:
             return
         pending = self._pending_session_check
         if pending is None or not pending.must_reset:
@@ -2582,7 +2987,22 @@ class MCPServer(ToolSet):
             finally:
                 if not request.done():
                     request.cancel()
+                    request.add_done_callback(_read_abandoned)
             if request not in done:
+                if state.answer is not None:  # the tool answered; only the lookup to validate it was still out (#371)
+                    tool, answer, validate_available = state.answer
+                    if abort is not None and abort.done() and not abort.cancelled():
+                        abort.exception()  # read: the answer came, whatever the server asked meanwhile
+                    if await validate_available(tool, answer):
+                        return answer
+                    if owner is not None and owner in done:
+                        _note_unvalidated(tool, "the session ended while tools/list after its answer was out")
+                    elif done:
+                        _note_unvalidated(tool, "the call was aborted while tools/list after its answer was out")
+                    else:
+                        _note_unvalidated(tool, "tools/list after its answer did not answer before the call's timeout")
+                        self._note_schema_failure(owner, TimeoutError())
+                    return answer
                 if abort is not None and abort in done:
                     raise abort.exception()  # type: ignore[misc]
                 if not done:
@@ -2668,6 +3088,9 @@ class MCPServer(ToolSet):
             # Never swap tools mid-run: resolve() only refetches once the run id changes.
             with _TOOL_CACHE_LOCK:
                 self._tools_stale = True
+                self._tools_changes += 1
+            if isinstance(schemas := getattr(self._session, "_timbal_listed_schemas", None), _ToolSchemas):
+                schemas.changed()
             logger.info(
                 "MCP server reported tools/list_changed; tool list refreshes on the next run",
                 server=self.name,
@@ -3062,7 +3485,7 @@ class MCPServer(ToolSet):
     async def resolve(self) -> list[Runnable]:
         """See base class.
 
-        Lists the server's tools once and caches them until ``close()``. A
+        Lists the server's tools once, every page of them (``_list_tools``), and caches them until ``close()``. A
         ``tools/list_changed`` notification marks the cache stale, but the refetch
         waits for the next run (different run id) so the tool set stays fixed for
         the whole run (prompt-cache friendly, no mid-run surprises). Tools are
@@ -3071,8 +3494,8 @@ class MCPServer(ToolSet):
         """
         if self.service is not None:
             async with self._project_connection() as server:
-                result = await server._request(lambda session: session.list_tools(), what="tools/list", idempotent=True)
-            return [self._make_tool(tool) for tool in sorted(result.tools, key=lambda tool: tool.name)]
+                listed, _complete = await _list_tools(server._request)
+            return [self._make_tool(tool) for tool in sorted(listed, key=lambda tool: tool.name)]
 
         self._claim("resolve()")  # (before the cache: another loop's resolve() is refused, as its calls would be)
         run_context = get_run_context()
@@ -3085,14 +3508,18 @@ class MCPServer(ToolSet):
                 if (cached := self._cached_tools(run_id)) is not None:
                     return cached
 
-                result = await self._request(lambda session: session.list_tools(), what="tools/list", idempotent=True)
-                mcp_tools = sorted(result.tools, key=lambda t: t.name)
+                with _TOOL_CACHE_LOCK:
+                    changes = self._tools_changes
+                listed, complete = await _list_tools(self._request)
+                mcp_tools = sorted(listed, key=lambda t: t.name)
                 tools: list[Runnable] = [self._make_tool(mcp_tool) for mcp_tool in mcp_tools]
                 logger.info("Resolved MCP tools", server=self.name, tools=[t.name for t in tools])
                 with _TOOL_CACHE_LOCK:
                     self._tools_cache = tools
                     self._tools_cache_run_id = run_id
-                    self._tools_stale = False
+                    # Listed again at the next run when the listing was incomplete, or a tools/list_changed came
+                    # while it was out (its pages may be older than the change): marked fresh, the change was lost.
+                    self._tools_stale = not complete or self._tools_changes != changes
                 return tools
 
     async def close(self) -> None:

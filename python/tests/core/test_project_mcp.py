@@ -55,7 +55,7 @@ def endpoint(monkeypatch):
             requests.append((self.path, token, msg["method"]))
             if self.path not in ("/mcp", "/api/mcp"):
                 return self.reply(404)
-            if token not in ("Bearer alice", "Bearer bob"):
+            if token not in ("Bearer alice", "Bearer bob", "Bearer carol"):
                 return self.reply(401)
             if "id" not in msg:
                 return self.reply(202)
@@ -65,6 +65,12 @@ def endpoint(monkeypatch):
                     "capabilities": {"tools": {}},
                     "serverInfo": {"name": "project", "version": "1"},
                 }
+            elif msg["method"] == "tools/list" and token == "Bearer carol":  # two pages
+                cursor = (msg.get("params") or {}).get("cursor")
+                name = "who" if cursor is None else "when"
+                result = {"tools": [{"name": name, "inputSchema": {"type": "object", "properties": {}}}]}
+                if cursor is None:
+                    result["nextCursor"] = "two"
             elif msg["method"] == "tools/list":
                 result = {
                     "tools": [
@@ -143,3 +149,14 @@ async def test_failed_discovery_does_not_poison_next_caller():
 def test_service_mode_rejects_manual_transport_identity(kwargs):
     with pytest.raises(ValueError, match="service='api'"):
         MCPServer(**({"transport": "http", "service": "api"} | kwargs))
+
+
+@pytest.mark.asyncio
+async def test_discovery_lists_every_page(endpoint):
+    """A project server whose ``tools/list`` is paginated: the tools of every page are offered (#370)."""
+    _, requests = endpoint
+    caller("carol")
+    server = MCPServer(name="crm", transport="http", service="api", connect_timeout=CONNECT_TIMEOUT)
+    tools = await server.resolve()
+    assert [t.name for t in tools] == ["crm__when", "crm__who"]
+    assert [method for _, _, method in requests].count("tools/list") == 2
