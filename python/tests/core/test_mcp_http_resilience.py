@@ -901,7 +901,10 @@ class _StatusHandler(BaseHTTPRequestHandler):
     ``tools/list`` serves the tools in ``server.tool_pages`` pages (``nextCursor`` ``page-2``, …; ``server.cursor_loop``
     sends ``page-2`` again after the last), noting each request's cursor in ``server.cursors``; the first
     ``server.stalled_lists`` listings are never answered, and the first one answered takes ``server.first_list_delay``
-    seconds; ``server.cursor_failure`` fails every request with a cursor: ``"error"`` with a JSON-RPC error, ``"stall"``
+    seconds; ``server.restart_at_cursor`` (session ids) makes such a session unknown when it is asked for a later page
+    after it served the first (answered ``server.unknown_status``), and sessions after ``s1`` list the tools renamed
+    by ``server.renamed``;
+    ``server.cursor_failure`` fails every request with a cursor: ``"error"`` with a JSON-RPC error, ``"stall"``
     with no answer, a status with that status. ``late`` is answered at
     once (the last tool listed).
     ``initialize`` sets ``server.init_started`` and takes ``server.init_delay`` seconds. A ``ping`` on a known session is
@@ -1054,6 +1057,11 @@ class _StatusHandler(BaseHTTPRequestHandler):
                 return self._until_dropped(heartbeat=False)  # never answered
             if server.calls.count("tools/list") == 1:
                 time.sleep(server.first_list_delay)
+            if cursor is not None and session in server.restart_at_cursor and session in server.page_one_on:
+                server.known.discard(session)  # the server restarts as it is asked for a later page
+                return self._send(server.unknown_status, b"unknown session")
+            if cursor is None:
+                server.page_one_on.add(session)
             if cursor is not None and server.cursor_failure == "error":
                 error = {"code": -32602, "message": "Invalid cursor"}
                 return self._json({"jsonrpc": "2.0", "id": body["id"], "error": error})
@@ -1067,6 +1075,8 @@ class _StatusHandler(BaseHTTPRequestHandler):
             size = -(-len(_STATUS_TOOLS) // server.tool_pages)
             page = 0 if cursor is None else int(cursor.removeprefix("page-")) - 1
             names = _STATUS_TOOLS[page * size : (page + 1) * size]
+            if session != "s1":  # the restarted server's version names some tools anew
+                names = tuple(server.renamed.get(name, name) for name in names)
             result = {"tools": [{"name": name, "inputSchema": schema} for name in names]}
             if page + 1 < server.tool_pages:
                 result["nextCursor"] = f"page-{page + 2}"
@@ -1140,6 +1150,7 @@ def _status_server(**settings):
     server.status_headers = {}
     server.tool_pages, server.cursor_loop, server.cursors, server.stalled_lists = 1, False, [], 0
     server.first_list_delay, server.cursor_failure = 0, None
+    server.restart_at_cursor, server.renamed, server.page_one_on = set(), {}, set()
     server.release_first_ping = None
     server.unknown_methods = []
     server.expire_after_tool = server.optional_roots = False
@@ -1809,6 +1820,52 @@ class TestToolPages:
                 assert pages == (2 if failure == 503 else 1)  # a 5xx is asked again once, the page alone
                 await asyncio.wait_for(client.resolve(), 10)  # another run: incomplete, so listed again
                 assert server.cursors.count(None) == 2
+            finally:
+                await client.close()
+
+    @pytest.mark.parametrize("unknown_status", [404, 400])
+    async def test_a_listing_whose_session_changes_starts_again(self, unknown_status):
+        """The server restarts between pages (``404``: "Session terminated"; ``400``: a session it no longer knows), as a
+        version that renamed a tool: the later page, asked again on the new session, is not stitched to the first page
+        of the old one. The listing starts again from the first page, on the new session (Bugbot on #373)."""
+        renamed = {"fail": "fails"}
+        with _status_server(tool_pages=2, restart_at_cursor={"s1"}, unknown_status=unknown_status, renamed=renamed) as (
+            server,
+            url,
+        ):
+            client = MCPServer(name="st", transport="http", url=url, timeout=60)
+            try:
+                tools = await asyncio.wait_for(client.resolve(), 10)
+                names = [renamed.get(name, name) for name in _STATUS_TOOLS]
+                assert [tool.name for tool in tools] == sorted(f"st__{name}" for name in names)
+                assert server.inits == 2 and server.cursors[-2:] == [None, "page-2"]
+            finally:
+                await client.close()
+
+    async def test_a_listing_whose_session_changes_again_keeps_one_sessions_pages(self):
+        """The server restarts between pages again during the listing that started over: the pages listed on one
+        session are kept, incomplete, so the next run lists again."""
+        renamed = {"fail": "fails"}
+        with (
+            _status_server(tool_pages=2, restart_at_cursor={"s1", "s2"}, unknown_status=404, renamed=renamed) as (
+                server,
+                url,
+            ),
+            structlog.testing.capture_logs() as logs,
+        ):
+            client = MCPServer(name="st", transport="http", url=url, timeout=60)
+            try:
+                tools = await asyncio.wait_for(client.resolve(), 10)
+                first_page = [renamed.get(name, name) for name in _STATUS_TOOLS[: len(_STATUS_TOOLS) // 2]]
+                assert [tool.name for tool in tools] == sorted(f"st__{name}" for name in first_page)  # s2's own page
+                assert [
+                    entry
+                    for entry in logs
+                    if entry.get("event") == "MCP tools/list changed session again; keeping the pages listed"
+                ]
+                assert server.inits == 3
+                await asyncio.wait_for(client.resolve(), 10)  # incomplete: listed again
+                assert server.cursors.count(None) == 3
             finally:
                 await client.close()
 

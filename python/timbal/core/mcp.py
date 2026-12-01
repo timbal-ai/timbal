@@ -530,11 +530,18 @@ def _next_cursor(page: Any, seen: set[str]) -> str | None:
     return cursor
 
 
-def _page_request(cursor: str | None) -> Callable[[ClientSession], Awaitable[Any]]:
-    """The ``tools/list`` request for one page: the first asked for as before, with no arguments."""
-    if cursor is None:
-        return lambda session: session.list_tools()
-    return lambda session: session.list_tools(params=mcp_types.PaginatedRequestParams(cursor=cursor))
+def _page_request(cursor: str | None, served: list[Any] | None = None) -> Callable[[ClientSession], Awaitable[Any]]:
+    """The ``tools/list`` request for one page: the first asked for as before, with no arguments. Each session it is
+    sent on (``_request`` may send it again on a new one) is appended to ``served``."""
+
+    def send(session: ClientSession) -> Awaitable[Any]:
+        if served is not None:
+            served.append(session)
+        if cursor is None:
+            return session.list_tools()
+        return session.list_tools(params=mcp_types.PaginatedRequestParams(cursor=cursor))
+
+    return send
 
 
 async def _tool_pages(session: ClientSession) -> AsyncIterator[Any]:
@@ -555,22 +562,39 @@ async def _list_tools(request: Callable[..., Awaitable[Any]]) -> tuple[list[mcp_
     no longer takes, no answer, a status asked again in vain, a lost connection), keeps the pages listed, with a
     warning, and the listing is incomplete. Listed as one request, a later page's failure lost them all, where a single
     request had found the first page's tools (review, and Bugbot on #373). The first page's failure fails the listing,
-    as before. Incomplete too when the pages ended early (``_next_cursor``)."""
-    tools: dict[str, mcp_types.Tool] = {}
-    seen: set[str] = set()
-    page = await request(_page_request(None), what="tools/list", idempotent=True)
+    as before. Incomplete too when the pages ended early (``_next_cursor``).
+
+    Every page comes from one session: a later page that ``_request`` sent again on a new session (the old one was
+    reset: "Session terminated", a lost connection, a session the server no longer knows) was stitched to the first
+    pages of the old one, from a server that may have restarted with other tools, and cached as complete (Bugbot on
+    #373). The listing starts again from the first page on the new session, once; a session that changes again keeps
+    the pages listed on one session, and the listing is incomplete."""
+    restarted = False
     while True:
-        for tool in page.tools:
-            tools[tool.name] = tool
-        cursor = _next_cursor(page, seen)
-        if cursor is None:
-            ended = getattr(page, "nextCursor", None)
-            return list(tools.values()), not (isinstance(ended, str) and ended)
-        try:
-            page = await request(_page_request(cursor), what="tools/list", idempotent=True)
-        except Exception as error:  # a later page's failure: what was listed stands (cancellation goes through)
-            logger.warning("MCP tools/list page failed; keeping the pages listed", error=_describe_error(error))
-            return list(tools.values()), False
+        tools: dict[str, mcp_types.Tool] = {}
+        seen: set[str] = set()
+        served: list[Any] = []
+        page = await request(_page_request(None, served), what="tools/list", idempotent=True)
+        listed_on = served[-1] if served else None
+        while True:
+            for tool in page.tools:
+                tools[tool.name] = tool
+            cursor = _next_cursor(page, seen)
+            if cursor is None:
+                ended = getattr(page, "nextCursor", None)
+                return list(tools.values()), not (isinstance(ended, str) and ended)
+            try:
+                page = await request(_page_request(cursor, served), what="tools/list", idempotent=True)
+            except Exception as error:  # a later page's failure: what was listed stands (cancellation goes through)
+                logger.warning("MCP tools/list page failed; keeping the pages listed", error=_describe_error(error))
+                return list(tools.values()), False
+            if served and served[-1] is not listed_on:  # answered on another session than the pages before it
+                if restarted:
+                    logger.warning("MCP tools/list changed session again; keeping the pages listed")
+                    return list(tools.values()), False
+                restarted = True
+                logger.info("MCP tools/list changed session; listing again from the first page")
+                break
 
 
 def _note_unvalidated(tool: str, reason: str) -> None:
