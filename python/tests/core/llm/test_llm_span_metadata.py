@@ -82,6 +82,19 @@ async def test_fallback_span_names_selected_entry(fail_primary, runtime_override
     assert calls == (["primary", "backup"] if fail_primary else ["primary"])
 
 
+async def test_fallback_discards_previous_models_effort_mapping(provider_streams):
+    calls, failures = provider_streams
+    failures.add("gemini-3.5-flash-lite")
+    agent = Agent(
+        name="agent",
+        model=FallbackModel("google/gemini-3.5-flash-lite", "google/gemini-3.8-flash"),
+        model_params={"reasoning_effort": "none"},
+    )
+    event = await collect_llm(agent)
+    assert calls == ["gemini-3.5-flash-lite", "gemini-3.8-flash"]
+    assert event.metadata == {"type": "LLM", "model_provider": "google", "model_name": "gemini-3.8-flash"}
+
+
 @pytest.mark.usefixtures("provider_streams")
 async def test_concurrent_overrides_do_not_leak_metadata():
     agent = Agent(name="agent", model=FallbackModel("openai/default", "google/backup"), max_tokens=100)

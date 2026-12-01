@@ -5,8 +5,8 @@ changes ``model``, a voice session overrides it per call, a provider reroutes a
 retired id to a newer model. An effort that model doesn't take (``none`` on
 Gemini 3.5 Flash-Lite) then fails every call with a 400.
 
-``models.yaml`` records, per model, the ``reasoning_efforts`` its provider
-accepts (probed by ``scripts/audit_models.py --probe-efforts``) and announced
+``models.yaml`` records the efforts accepted by each API (probed by
+``scripts/probe_reasoning_efforts.py``) and announced
 reroutes (``routes_to``, effective from ``routes_from``). A requested effort
 outside that list is sent as the nearest one the model takes; an empty list
 means the model takes none and the parameter is left out. A model without a
@@ -20,12 +20,18 @@ from __future__ import annotations
 
 import datetime as _dt
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Literal
 
 from ..models import _catalog_entry
 
 #: Effort spellings, lowest to highest. Providers accept different subsets.
 EFFORT_ORDER: tuple[str, ...] = ("none", "minimal", "low", "medium", "high", "xhigh", "max")
+
+EffortAPI = Literal["chat_completions", "responses"]
+EFFORT_FIELDS: dict[EffortAPI, str] = {
+    "chat_completions": "reasoning_efforts",
+    "responses": "responses_reasoning_efforts",
+}
 
 #: A reroute chain longer than this is a catalog loop, not a reroute.
 _MAX_REROUTES = 3
@@ -68,13 +74,16 @@ def served_model(model_id: str, today: _dt.date | None = None) -> str:
     return current
 
 
-def accepted_efforts(model_id: str, today: _dt.date | None = None) -> tuple[str, ...] | None:
+def accepted_efforts(
+    model_id: str, today: _dt.date | None = None, *, api: EffortAPI = "chat_completions"
+) -> tuple[str, ...] | None:
     """Efforts the serving model accepts, or ``None`` when the catalog doesn't know."""
     served = served_model(model_id, today)
     entry = _catalog_entry(served)
-    if entry is None or "reasoning_efforts" not in entry:
+    field = EFFORT_FIELDS[api]
+    if entry is None or field not in entry:
         return None
-    return tuple(str(e) for e in entry.get("reasoning_efforts") or ())
+    return tuple(str(e) for e in entry.get(field) or ())
 
 
 def nearest_effort(asked: str, accepted: tuple[str, ...]) -> str | None:
@@ -94,6 +103,33 @@ def nearest_effort(asked: str, accepted: tuple[str, ...]) -> str | None:
         return asked
     rank = EFFORT_ORDER.index(asked)
     return min(known, key=lambda e: (abs(EFFORT_ORDER.index(e) - rank), EFFORT_ORDER.index(e)))
+
+
+def normalize_responses_params(provider_params: dict[str, Any]) -> dict[str, Any]:
+    """Translate the Chat Completions effort alias without losing user intent.
+
+    Agent model switches can retain this spelling. Responses uses a nested
+    object; sending the alias directly fails in the SDK before an HTTP request.
+    Conflicting spellings are a configuration error, never a silent override.
+    Effort values remain provider/model-owned, including future additions.
+    """
+    params = dict(provider_params)
+    if "reasoning_effort" not in params:
+        return params
+    effort = params.pop("reasoning_effort")
+    if effort is None:
+        return params
+    if not isinstance(effort, str) or not effort.strip():
+        raise ValueError("model_params.reasoning_effort must be a nonempty string")
+    reasoning = params.get("reasoning")
+    if reasoning is not None and not isinstance(reasoning, dict):
+        raise ValueError("model_params.reasoning must be an object when reasoning_effort is supplied")
+    reasoning = dict(reasoning or {})
+    if reasoning.get("effort") is not None and reasoning["effort"] != effort:
+        raise ValueError("Conflicting model_params.reasoning.effort and model_params.reasoning_effort")
+    reasoning["effort"] = effort
+    params["reasoning"] = reasoning
+    return params
 
 
 def requested_effort(provider_params: dict[str, Any]) -> str | None:
@@ -117,8 +153,10 @@ def _with_effort(provider_params: dict[str, Any], effort: str | None) -> dict[st
             params.pop("reasoning_effort")
         else:
             params["reasoning_effort"] = effort
+    nested = params.get("reasoning")
+    if not isinstance(nested, dict) or "effort" not in nested:
         return params
-    reasoning = dict(params.get("reasoning") or {})
+    reasoning = dict(nested)
     if effort is None:
         reasoning.pop("effort", None)
     else:
@@ -131,13 +169,21 @@ def _with_effort(provider_params: dict[str, Any], effort: str | None) -> dict[st
 
 
 def map_reasoning_effort(
-    model_id: str, provider_params: dict[str, Any], today: _dt.date | None = None
+    model_id: str, provider_params: dict[str, Any], today: _dt.date | None = None, *, api: EffortAPI = "chat_completions"
 ) -> tuple[dict[str, Any], EffortChange | None]:
     """``provider_params`` with the effort the serving model takes, and what changed."""
+    if api == "responses":
+        provider_params = normalize_responses_params(provider_params)
+    elif isinstance(provider_params.get("reasoning"), dict) and requested_effort(provider_params) is not None:
+        # Validate matching aliases before translating a retained Responses object.
+        # Chat Completions accepts only the effort; e.g. summary is Responses-only.
+        provider_params = normalize_responses_params(provider_params)
+        provider_params["reasoning_effort"] = provider_params.pop("reasoning")["effort"]
+
     asked = requested_effort(provider_params)
     if asked is None:
         return provider_params, None
-    accepted = accepted_efforts(model_id, today)
+    accepted = accepted_efforts(model_id, today, api=api)
     if accepted is None:
         return provider_params, None
     sent = nearest_effort(asked, accepted)

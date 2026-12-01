@@ -364,7 +364,7 @@ from timbal.core.models import get_context_window
 tokens = get_context_window("anthropic/claude-sonnet-4-6")  # int | None
 ```
 
-Reasoning effort: `models.yaml` records the `reasoning_efforts` each model's provider accepts (probe with `scripts/probe_reasoning_efforts.py --provider <p> --write`) and announced reroutes (`routes_to` from `routes_from`). The router sends the nearest accepted level (`core/llm/effort.py`) and retries once without the effort after a 400 (`reasoning_effort_rejected` in the log means the list needs a fresh probe).
+`models.yaml` records supported effort levels in `reasoning_efforts` for Chat Completions and `responses_reasoning_efforts` for Responses (probe with `scripts/probe_reasoning_efforts.py --api <chat_completions|responses> --provider <p> --write`) and announced reroutes (`routes_to` from `routes_from`). The router sends the nearest accepted level (`core/llm/effort.py`) and retries once without the effort after a 400 (`reasoning_effort_rejected` in the log means the list needs a fresh probe).
 
 ### TestModel — offline testing
 

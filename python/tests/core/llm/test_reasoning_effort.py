@@ -1,6 +1,8 @@
 """Reasoning effort mapped from the catalog before sending, and the one retry after a refusal."""
 
 import datetime as dt
+import inspect
+from copy import deepcopy
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -13,8 +15,9 @@ from timbal.core.llm.effort import (
     served_model,
     without_effort,
 )
-from timbal.state import set_run_context
+from timbal.state import get_run_context, set_call_id, set_run_context
 from timbal.state.context import RunContext
+from timbal.state.tracing.span import Span
 
 DEC_1 = dt.date(2026, 12, 1)
 
@@ -49,7 +52,9 @@ class TestCatalogMapping:
         assert change == EffortChange(asked="none", sent="minimal", served_by="google/gemini-3.5-flash-lite")
 
     def test_responses_spelling_is_mapped_in_place(self):
-        params, change = map_reasoning_effort("openai/gpt-5", {"reasoning": {"effort": "none", "summary": "auto"}})
+        params, change = map_reasoning_effort(
+            "openai/gpt-5", {"reasoning": {"effort": "none", "summary": "auto"}}, api="responses"
+        )
         assert params == {"reasoning": {"effort": "minimal", "summary": "auto"}}
         assert change is not None and change.sent == "minimal"
 
@@ -137,14 +142,19 @@ async def _route(model: str, provider_params: dict, refuse) -> list[dict]:
 
     calls: list[dict] = []
 
-    async def create(**kwargs):
+    from openai.resources.chat.completions import AsyncCompletions
+    from openai.resources.responses import AsyncResponses
+
+    async def create(signature, kwargs):
+        inspect.signature(signature).bind_partial(None, **kwargs)
         calls.append(kwargs)
         if refuse(kwargs):
             raise _BadRequest("Error code: 400")
         return _one_chunk_stream()
 
     client = MagicMock()
-    client.chat.completions.create = create
+    client.chat.completions.create = lambda **kwargs: create(AsyncCompletions.create, kwargs)
+    client.responses.create = lambda **kwargs: create(AsyncResponses.create, kwargs)
     with patch("timbal.core.llm.clients._get_client", return_value=client):
         async for _ in _llm_router(model=model, api_key="key", provider_params=provider_params):
             pass
@@ -175,3 +185,51 @@ class TestRouter:
     async def test_the_retry_happens_once(self):
         with pytest.raises(_BadRequest):
             await _route("google/gemini-99-unknown", {"reasoning_effort": "none"}, lambda _: True)
+
+    @pytest.mark.parametrize("api, expected", [("chat_completions", "xhigh"), ("responses", "max")])
+    async def test_gpt_62_max_depends_on_endpoint(self, monkeypatch, api, expected):
+        monkeypatch.setattr("timbal.core.llm.router.TIMBAL_OPENAI_API", api)
+        calls = await _route("openai/gpt-6.2-astra", {"reasoning": {"effort": "max"}}, lambda _: False)
+        [request] = calls
+        if api == "responses":
+            assert request["reasoning"] == {"effort": expected}
+        else:
+            assert request["reasoning_effort"] == expected
+
+    async def test_responses_without_its_own_list_sends_original_effort(self, monkeypatch):
+        monkeypatch.setattr("timbal.core.llm.router.TIMBAL_OPENAI_API", "responses")
+        calls = await _route("xai/grok-4.6", {"reasoning_effort": "none"}, lambda _: False)
+        assert calls[0]["reasoning"] == {"effort": "none"}
+
+    async def test_nested_effort_after_switch_to_gemini(self):
+        params = {"reasoning": {"effort": "none", "summary": "auto"}}
+        original = deepcopy(params)
+        calls = await _route("google/gemini-3.5-flash-lite", params, lambda _: False)
+        assert calls[0]["reasoning_effort"] == "minimal"
+        assert "reasoning" not in calls[0]
+        assert params == original
+
+    async def test_matching_aliases_are_mapped_and_removed_together(self, monkeypatch):
+        monkeypatch.setattr("timbal.core.llm.router.TIMBAL_OPENAI_API", "responses")
+        params = {"reasoning_effort": "none", "reasoning": {"effort": "none", "summary": "auto"}}
+        original = deepcopy(params)
+        calls = await _route("openai/gpt-5", params, lambda req: "effort" in req["reasoning"])
+        assert [req["reasoning"] for req in calls] == [{"effort": "minimal", "summary": "auto"}, {"summary": "auto"}]
+        assert params == original
+
+    @pytest.mark.parametrize("api", ["chat_completions", "responses"])
+    async def test_alias_conflicts_are_checked_before_mapping(self, monkeypatch, api):
+        monkeypatch.setattr("timbal.core.llm.router.TIMBAL_OPENAI_API", api)
+        params = {"reasoning_effort": "none", "reasoning": {"effort": "minimal"}}
+        with pytest.raises(ValueError, match="Conflicting"):
+            await _route("openai/gpt-5", params, lambda _: False)
+
+    async def test_retry_trace_preserves_original_effort(self):
+        span = Span(path="llm", call_id="llm", t0=0)
+        get_run_context()._trace[span.call_id] = span
+        set_call_id(span.call_id)
+        calls = await _route("google/gemini-3.5-flash-lite", {"reasoning_effort": "none"}, lambda r: "reasoning_effort" in r)
+        assert [req.get("reasoning_effort") for req in calls] == ["minimal", None]
+        assert span.metadata["reasoning_effort"] == {
+            "asked": "none", "sent": None, "served_by": "google/gemini-3.5-flash-lite", "reason": "provider_rejected"
+        }

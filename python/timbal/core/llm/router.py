@@ -13,7 +13,7 @@ from ..attachment_limit import bound_unfittable_attachments
 from ..runnable import Runnable
 from .chat_completions import prepare_chat_completions_request
 from .clients import _get_file_client, _resolve_client
-from .effort import EffortChange, map_reasoning_effort, requested_effort, served_model, without_effort
+from .effort import EffortAPI, EffortChange, map_reasoning_effort, requested_effort, served_model, without_effort
 from .messages import prepare_messages_request
 from .prompt_cache import PROMPT_CACHE_KEY_HEADER, SystemPrompt, session_prompt_cache_key
 from .registry import _PROVIDERS, TIMBAL_OPENAI_API
@@ -30,6 +30,7 @@ def _set_model_metadata(provider: str, model_name: str) -> None:
         return
     span = run_context._trace.get(get_call_id())
     if span is not None:
+        span.metadata.pop("reasoning_effort", None)  # A fallback entry starts a new attempt on this span.
         span.metadata.update(model_provider=provider, model_name=model_name)
 
 
@@ -121,9 +122,14 @@ async def _llm_router(
 
     # model_params outlive the model they were written for (a Studio publish, a
     # per-call override, a provider reroute): send the effort this model takes.
-    provider_params, effort_change = map_reasoning_effort(model, provider_params)
-    if effort_change is not None:
-        _note_effort_change(model, effort_change)
+    api: EffortAPI = (
+        "responses" if provider in ("openai", "xai") and TIMBAL_OPENAI_API == "responses" else "chat_completions"
+    )
+    asked = requested_effort(provider_params)
+    if provider != "anthropic":
+        provider_params, effort_change = map_reasoning_effort(model, provider_params, api=api)
+        if effort_change is not None:
+            _note_effort_change(model, effort_change)
 
     # Anthropic requires max_tokens
     if provider == "anthropic" and not max_tokens:
@@ -189,7 +195,7 @@ async def _llm_router(
     def prepare(params: dict[str, Any]):
         if provider == "anthropic":
             return prepare_messages_request(**request_kwargs, provider_params=params, deferred_tools=deferred_tools)
-        if provider in ("openai", "xai") and TIMBAL_OPENAI_API == "responses":
+        if api == "responses":
             return prepare_responses_request(
                 provider=provider, **request_kwargs, provider_params=params, deferred_tools=deferred_tools
             )
@@ -218,9 +224,8 @@ async def _llm_router(
             yield res_chunk  # type: ignore[return-type]
         return
     except Exception as e:
-        if emitted or fallback is None or getattr(e, "status_code", None) != 400:
+        if emitted or fallback is None or asked is None or getattr(e, "status_code", None) != 400:
             raise
-        asked = requested_effort(provider_params) or ""
         _note_effort_change(
             model,
             EffortChange(asked=asked, sent=None, served_by=served_model(model), reason="provider_rejected"),

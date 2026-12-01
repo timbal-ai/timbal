@@ -185,28 +185,30 @@ def _check_effort_fields(m: dict) -> list[str]:
     """``reasoning_efforts`` / ``routes_to`` / ``routes_from``, which the router maps efforts from."""
     import datetime as dt
 
-    from timbal.core.llm.effort import EFFORT_ORDER
+    from timbal.core.llm.effort import EFFORT_FIELDS, EFFORT_ORDER
 
     errors: list[str] = []
     mid = m["id"]
-    efforts = m.get("reasoning_efforts")
-    if efforts is not None:
+    for field in EFFORT_FIELDS.values():
+        efforts = m.get(field)
+        if efforts is None:
+            continue
         if not isinstance(efforts, list) or not all(isinstance(e, str) for e in efforts):
-            errors.append(f"reasoning_efforts on {mid} must be a list of strings")
+            errors.append(f"{field} on {mid} must be a list of strings")
         else:
             unknown = [e for e in efforts if e not in EFFORT_ORDER]
             if unknown:
-                errors.append(f"reasoning_efforts on {mid} has unknown levels {unknown} (known: {list(EFFORT_ORDER)})")
+                errors.append(f"{field} on {mid} has unknown levels {unknown} (known: {list(EFFORT_ORDER)})")
             if efforts != [e for e in EFFORT_ORDER if e in efforts]:
-                errors.append(f"reasoning_efforts on {mid} must be in EFFORT_ORDER order: {efforts}")
+                errors.append(f"{field} on {mid} must be in EFFORT_ORDER order: {efforts}")
             if "reasoning" not in (m.get("capabilities") or []):
-                errors.append(f"reasoning_efforts on {mid}, which lacks the reasoning capability")
+                errors.append(f"{field} on {mid}, which lacks the reasoning capability")
     since = m.get("routes_from")
-    if since is not None and not isinstance(since, dt.date):
+    if since is not None:
         try:
-            dt.date.fromisoformat(str(since))
-        except ValueError:
-            errors.append(f"routes_from on {mid} is not an ISO date: {since}")
+            dt.date.fromisoformat(since)
+        except (TypeError, ValueError):
+            errors.append(f"routes_from on {mid} must be a quoted ISO date: {since}")
     if since is not None and m.get("routes_to") is None:
         errors.append(f"routes_from on {mid} without routes_to")
     return errors
