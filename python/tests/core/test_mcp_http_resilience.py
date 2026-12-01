@@ -1067,6 +1067,8 @@ class _StatusHandler(BaseHTTPRequestHandler):
                 return self._json({"jsonrpc": "2.0", "id": body["id"], "error": error})
             if cursor is not None and server.cursor_failure == "stall":
                 return self._until_dropped(heartbeat=False)
+            if cursor is not None and server.release_cursor is not None:
+                server.release_cursor.wait(10)
             if cursor is not None and isinstance(server.cursor_failure, int):
                 return self._send(server.cursor_failure, b"page unavailable")
             if server.calls.count("tools/list") <= server.failing_lists:
@@ -1081,6 +1083,8 @@ class _StatusHandler(BaseHTTPRequestHandler):
             for tool in result["tools"]:
                 if tool["name"] in server.output_schemas:
                     tool["outputSchema"] = server.output_schemas[tool["name"]]
+            if cursor is not None:
+                result["tools"].extend(server.extra_cursor_tools)
             if page + 1 < server.tool_pages:
                 result["nextCursor"] = f"page-{page + 2}"
             elif server.cursor_loop and server.tool_pages > 1:
@@ -1089,6 +1093,8 @@ class _StatusHandler(BaseHTTPRequestHandler):
         name = body["params"]["name"]
         server.calls.append(name)
         answer = {"content": [{"type": "text", "text": "answered"}], "isError": False}
+        if server.structured_result is not None:
+            answer["structuredContent"] = server.structured_result
         if name == "fail":
             self._send(server.status, b"it failed", headers=server.status_headers)
             server.failed.set()
@@ -1155,6 +1161,7 @@ def _status_server(**settings):
     server.first_list_delay, server.cursor_failure = 0, None
     server.restart_at_cursor, server.renamed, server.page_one_on = set(), {}, set()
     server.output_schemas = {}
+    server.release_cursor, server.extra_cursor_tools, server.structured_result = None, [], None
     server.release_first_ping = None
     server.unknown_methods = []
     server.expire_after_tool = server.optional_roots = False
@@ -1920,6 +1927,76 @@ class TestTheListingAfterATool:
     session (every tool's, on a session other than the one ``resolve()`` listed on), to validate the result. The tool
     has run by then: how that listing ends must not change the call's outcome (#371)."""
 
+    @pytest.mark.parametrize("required_on_last_page", [True, False])
+    @pytest.mark.parametrize("discovering", [False, True])
+    async def test_duplicate_tool_uses_its_last_schema(self, required_on_last_page, discovering):
+        schema = {"type": "object", "required": ["count"]}
+        duplicate = {"name": "ok", "inputSchema": {}}
+        if required_on_last_page:
+            duplicate["outputSchema"] = schema
+        release = threading.Event()
+        with _status_server(
+            tool_pages=2,
+            output_schemas={} if required_on_last_page else {"ok": schema},
+            extra_cursor_tools=[duplicate],
+            release_cursor=release,
+            structured_result={"wrong": 1},
+        ) as (server, url):
+            client = MCPServer(transport="http", url=url)
+
+            async def check_call():
+                if required_on_last_page:
+                    with pytest.raises(RuntimeError, match="'count' is a required property"):
+                        await _tool(client, "ok")
+                else:
+                    assert (await _tool(client, "ok")).structuredContent == {"wrong": 1}
+
+            try:
+                discovery = asyncio.create_task(client.resolve()) if discovering else None
+                if discovery is not None:
+                    await until(lambda: "page-2" in server.cursors, 5)
+                first = asyncio.create_task(check_call())
+                await until(lambda: "page-2" in server.cursors and "ok" in server.calls, 5)
+                concurrent = asyncio.create_task(check_call())
+                await until(lambda: server.calls.count("ok") == 2, 5)
+                release.set()
+                if discovery is not None:
+                    assert [tool.name for tool in await discovery].count("ok") == 1
+                await asyncio.gather(first, concurrent)
+                await check_call()  # the same payload and definition after the listing is cached
+            finally:
+                release.set()
+                await client.close()
+
+    async def test_refresh_keeps_the_last_published_schema_until_the_listing_finishes(self):
+        duplicate = {"name": "ok", "inputSchema": {}, "outputSchema": {"type": "object", "required": ["count"]}}
+        with _status_server(tool_pages=2, extra_cursor_tools=[duplicate], structured_result={"wrong": 1}) as (
+            server,
+            url,
+        ):
+            client = MCPServer(transport="http", url=url)
+            release = threading.Event()
+            try:
+                await client.resolve()
+                await client._on_message(
+                    mcp_types.ServerNotification(
+                        mcp_types.ToolListChangedNotification(method="notifications/tools/list_changed")
+                    )
+                )
+                server.release_cursor = release
+                refresh = asyncio.create_task(client.resolve())
+                try:
+                    await until(lambda: server.cursors.count("page-2") == 2, 5)
+                    # The SDK's first page overwrote the schema with None. The last completed listing still applies.
+                    with pytest.raises(RuntimeError, match="'count' is a required property"):
+                        await _tool(client, "ok", 5)
+                    assert server.cursors == [None, "page-2", None, "page-2"]
+                finally:
+                    release.set()
+                    await refresh
+            finally:
+                await client.close()
+
     async def test_a_listing_that_never_answers_does_not_turn_the_answer_into_a_timeout(self):
         """The call's own timeout passes while the listing is out: it returned ``TimeoutError`` for a tool that had
         run, which a caller may well run again."""
@@ -1934,9 +2011,8 @@ class TestTheListingAfterATool:
                 await client.close()
             await until(server.dropped.is_set, 5)  # the listing still out is let go of with the session
 
-    async def test_a_call_whose_schema_is_listed_is_validated_without_waiting_for_later_pages(self):
-        """The tool's schema arrives on page one and page two stalls: the call is validated as soon as page one is
-        listed, not after waiting out the lookup's bound (10 s) for the pages that do not concern it."""
+    async def test_lookup_timeout_validates_with_a_schema_from_an_earlier_page(self, monkeypatch):
+        monkeypatch.setattr(sys.modules[MCPServer.__module__], "_SCHEMA_LOOKUP_TIMEOUT_S", 0.3)
         schemas = {"ok": {"type": "object"}}
         with (
             _status_server(tool_pages=2, cursor_failure="stall", output_schemas=schemas) as (server, url),
@@ -1944,11 +2020,9 @@ class TestTheListingAfterATool:
         ):
             client = MCPServer(name="st", transport="http", url=url, timeout=60)
             try:
-                started = time.monotonic()
                 with pytest.raises(RuntimeError, match="did not return structured content"):  # validated: text only
-                    await _tool(client, "ok", 30)
-                assert time.monotonic() - started < 2
-                await until(lambda: server.calls.count("tools/list") == 2, 5)  # the lookup goes on to page two
+                    await _tool(client, "ok", 5)
+                assert server.cursors == [None, "page-2"]
                 assert not [entry for entry in logs if entry.get("event") == "MCP tool result not validated"]
             finally:
                 await client.close()

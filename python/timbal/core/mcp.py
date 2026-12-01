@@ -375,7 +375,8 @@ class _RequestState:
 
     reply_error: mcp_types.ErrorData | None = None
     schema_error: BaseException | None = None
-    answer: tuple[str, Any] | None = None  # (tool, result) once a tool answered: what the call returns (#371)
+    # Kept once a tool answers so its deadline can validate with the available schema without waiting again.
+    answer: tuple[str, Any, Callable[[str, Any], Awaitable[None]]] | None = None
 
 
 _REQUEST_STATE: contextvars.ContextVar[_RequestState | None] = contextvars.ContextVar(
@@ -564,6 +565,12 @@ async def _list_tools(request: Callable[..., Awaitable[Any]]) -> tuple[list[mcp_
     A second session change keeps the pages collected during the restart and marks the listing incomplete."""
     listed_on: ClientSession | None = None
 
+    def finish(complete: bool) -> tuple[list[mcp_types.Tool], bool]:
+        listed = list(tools.values())
+        if (schemas := getattr(listed_on, "_timbal_listed_schemas", None)) is not None:
+            schemas.update((tool.name, tool.outputSchema) for tool in listed)
+        return listed, complete
+
     def list_page(session: ClientSession) -> Awaitable[mcp_types.ListToolsResult]:
         nonlocal listed_on
         if cursor is None:
@@ -584,19 +591,19 @@ async def _list_tools(request: Callable[..., Awaitable[Any]]) -> tuple[list[mcp_
             cursor = _next_cursor(page, seen)
             if cursor is None:
                 ended = getattr(page, "nextCursor", None)
-                return list(tools.values()), not (isinstance(ended, str) and ended)
+                return finish(not (isinstance(ended, str) and ended))
             try:
                 page = await request(list_page, what="tools/list", idempotent=True)
             except _ToolListSessionChanged:
                 if restarted:
                     logger.warning("MCP tools/list changed session again; keeping the pages listed")
-                    return list(tools.values()), False
+                    return finish(False)
                 restarted = True
                 logger.info("MCP tools/list changed session; listing again from the first page")
                 break
             except Exception as error:  # a later page's failure: what was listed stands (cancellation goes through)
                 logger.warning("MCP tools/list page failed; keeping the pages listed", error=_describe_error(error))
-                return list(tools.values()), False
+                return finish(False)
 
 
 def _note_unvalidated(tool: str, reason: str) -> None:
@@ -642,9 +649,8 @@ def _keep_tool_results(session: ClientSession) -> Callable[[], None] | None:
     cached, and every call paid the bound again (review). The bound counts from the lookup's start, so a call that joins
     a lookup out longer than that does not wait at all; a lookup that has listed no page for
     ``_SCHEMA_LOOKUP_LIFETIME_S`` is cancelled by the next call that needs it, which asks again (one that never
-    answers was otherwise waited on by every call while the session lived). A schema a page already listed is used,
-    whatever the rest of the listing does, and a call stops waiting as soon as a page lists its tool
-    (``until_listed``): it waited for the whole listing, the full bound with a later page stalled. The lookup runs in
+    answers was otherwise waited on by every call while the session lived). Wait for the listing to settle because
+    later pages can replace a schema. At a deadline use the latest definition already available. The lookup runs in
     a context of its own (no caller's run pinned) and ends with the session: the returned function cancels it, and the
     connection calls it as the session ends (the SDK does not fail a request still out as it tears down, so it waited
     for good, holding the session). A validation that fails still fails the call. An SDK without these pieces is left
@@ -652,40 +658,38 @@ def _keep_tool_results(session: ClientSession) -> Callable[[], None] | None:
     validate = getattr(session, "_validate_tool_result", None)
     if validate is None or not isinstance(getattr(session, "_tool_output_schemas", None), dict):
         return None
+    # The SDK writes each page into its cache immediately. Only publish definitions to callers once discovery
+    # or the shared lookup has finished, so concurrent calls agree on the last occurrence of a tool name.
+    listed_schemas = session._timbal_listed_schemas = session._tool_output_schemas.copy()
     lookup: asyncio.Task | None = None
     began = progressed = 0.0  # when the lookup began, and when it last listed a page
     ended = False  # the session ended (``stop``)
 
-    paged: asyncio.Future | None = None  # completed as the lookup lists a page, then replaced
-
     async def list_schemas() -> None:
-        nonlocal progressed, paged
-        loop = asyncio.get_running_loop()
-        async with contextlib.aclosing(_tool_pages(session)) as pages:
-            async for _page in pages:  # the SDK keeps each page's schemas
-                progressed = loop.time()
-                listed, paged = paged, loop.create_future()
-                if listed is not None and not listed.done():
-                    listed.set_result(None)
+        nonlocal progressed
+        schemas = {}
+        try:
+            async with contextlib.aclosing(_tool_pages(session)) as pages:
+                async for page in pages:
+                    progressed = asyncio.get_running_loop().time()
+                    schemas.update((tool.name, tool.outputSchema) for tool in page.tools)
+        finally:
+            if not asyncio.current_task().cancelling():  # a replacement lookup owns the next published schemas
+                listed_schemas.update(schemas)
 
-    async def until_listed(task: asyncio.Task, name: str, remaining: float) -> None:
-        """Wait, at most ``remaining`` seconds, until the lookup lists ``name``'s schema or ends: a page the lookup
-        lists wakes the waiters, so a tool on an early page does not wait for the pages after it."""
-        deadline = asyncio.get_running_loop().time() + remaining
-        while name not in session._tool_output_schemas and not task.done():
-            left = deadline - asyncio.get_running_loop().time()
-            if left <= 0 or paged is None:
-                return
-            await asyncio.wait({task, paged}, timeout=left, return_when=asyncio.FIRST_COMPLETED)  # never cuts it
+    async def validate_available(name: str, result: Any) -> None:
+        if name in listed_schemas:
+            # A concurrent listing may have written a provisional entry into the SDK's cache.
+            session._tool_output_schemas[name] = listed_schemas[name]
+        await validate(name, result)
 
     def shared_lookup() -> tuple[asyncio.Task, float]:
-        nonlocal lookup, began, progressed, paged
+        nonlocal lookup, began, progressed
         loop = asyncio.get_running_loop()
         if lookup is not None and not lookup.done() and loop.time() - progressed >= _SCHEMA_LOOKUP_LIFETIME_S:
             lookup.cancel()  # no page for too long: asked again, now (cancelled is not done yet)
             lookup = None
         if lookup is None or lookup.done():
-            paged = loop.create_future()
             lookup = loop.create_task(list_schemas(), context=contextvars.Context())
             lookup.add_done_callback(_read_lookup, context=contextvars.Context())
             began = progressed = loop.time()
@@ -700,16 +704,19 @@ def _keep_tool_results(session: ClientSession) -> Callable[[], None] | None:
     async def validate_tool_result(name: str, result: Any) -> None:
         state = _REQUEST_STATE.get()
         if state is not None:
-            state.answer = (name, result)  # the tool has run: the call returns this, however the lookup ends (#371)
-        if name not in session._tool_output_schemas:
-            if ended:  # its answer came as the session tore down: no lookup on it
-                _note_unvalidated(name, "the session ended while tools/list after its answer was out")
+            state.answer = (name, result, validate_available)
+        if name not in listed_schemas:
+            if ended:  # its answer came as the session tore down: use whatever was listed
+                if name in session._tool_output_schemas:
+                    await validate_available(name, result)
+                else:
+                    _note_unvalidated(name, "the session ended while tools/list after its answer was out")
                 return
             task, started = shared_lookup()
             remaining = started + _SCHEMA_LOOKUP_TIMEOUT_S - asyncio.get_running_loop().time()
             waited = remaining > 0 and not task.done()
             if waited:
-                await until_listed(task, name, remaining)
+                await asyncio.wait({task}, timeout=remaining)  # the lookup continues after a caller's deadline
             if name not in session._tool_output_schemas:  # a page already listed may have it
                 error: BaseException | None = None
                 if not task.done():
@@ -729,7 +736,7 @@ def _keep_tool_results(session: ClientSession) -> Callable[[], None] | None:
                     state.schema_error = error  # a call that joined a stalled lookup checks nothing more
                 _note_unvalidated(name, f"tools/list after its answer failed: {_describe_error(error)}")
                 return
-        await validate(name, result)
+        await validate_available(name, result)
 
     session._validate_tool_result = validate_tool_result
     return stop
@@ -2802,12 +2809,12 @@ class MCPServer(ToolSet):
                     request.add_done_callback(_read_abandoned)
             if request not in done:
                 if state.answer is not None:  # the tool answered; only the lookup to validate it was still out (#371)
-                    tool, answer = state.answer
+                    tool, answer, validate_available = state.answer
                     if abort is not None and abort.done() and not abort.cancelled():
                         abort.exception()  # read: the answer came, whatever the server asked meanwhile
                     if tool in session._tool_output_schemas:
                         # An earlier page supplied the schema while the shared lookup was waiting for a later page.
-                        await session._validate_tool_result(tool, answer)
+                        await validate_available(tool, answer)
                         return answer
                     if owner is not None and owner in done:
                         _note_unvalidated(tool, "the session ended while tools/list after its answer was out")
