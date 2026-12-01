@@ -2058,6 +2058,30 @@ class TestTheListingAfterATool:
             finally:
                 await client.close()
 
+    @pytest.mark.parametrize("warm", [False, True], ids=["provisional", "last-confirmed"])
+    async def test_failed_retry_uses_published_schema_after_sdk_cache_eviction(self, warm):
+        with _status_server(tool_names=("ok", "other"), tool_pages=2, output_schemas={"ok": {"type": "object"}}) as (
+            server,
+            url,
+        ):
+            client = MCPServer(transport="http", url=url)
+            try:
+                session = await client._connect()
+                if warm:
+                    await client.resolve()
+                    server.output_schemas.clear()  # page one now has no schema, but page two will fail
+                server.cursor_failure = "error"
+                await _tool(client, "late")  # the partial listing publishes ok as provisional or stale
+
+                session._tool_output_schemas.pop("ok")
+                server.tool_names = ("other", "ok")  # the retry fails before reaching ok
+                pages_before = len(server.cursors)
+                with pytest.raises(RuntimeError, match="did not return structured content"):
+                    await _tool(client, "ok")
+                assert server.cursors[pages_before:] == [None, "page-2"]
+            finally:
+                await client.close()
+
     async def test_refresh_keeps_the_last_published_schema_until_the_listing_finishes(self):
         duplicate = {"name": "ok", "inputSchema": {}, "outputSchema": {"type": "object", "required": ["count"]}}
         with _status_server(tool_pages=2, extra_cursor_tools=[duplicate], structured_result={"wrong": 1}) as (
@@ -2100,6 +2124,44 @@ class TestTheListingAfterATool:
             finally:
                 await client.close()
             await until(server.dropped.is_set, 5)  # the listing still out is let go of with the session
+
+    @pytest.mark.parametrize("finish", ["complete", "lookup_timeout", "call_timeout", "session_end", "lookup_replaced"])
+    async def test_validation_uses_an_earlier_page_after_sdk_cache_eviction(self, monkeypatch, finish):
+        if finish == "lookup_timeout":
+            monkeypatch.setattr(sys.modules[MCPServer.__module__], "_SCHEMA_LOOKUP_TIMEOUT_S", 0.5)
+        with _status_server(
+            tool_names=("ok", "other", "last"), tool_pages=3, output_schemas={"ok": {"type": "object"}}
+        ) as (server, url):
+            client = MCPServer(transport="http", url=url, timeout=1 if finish == "call_timeout" else 30)
+            try:
+                session = await client._connect()
+                list_tools = session.list_tools
+
+                async def list_with_page_cache(**kwargs):
+                    page = await list_tools(**kwargs)
+                    # Model an SDK cache that retains only the current page. Timbal still has page one's schema.
+                    session._tool_output_schemas = {tool.name: tool.outputSchema for tool in page.tools}
+                    if page.nextCursor == "page-3" and finish != "complete":
+                        server.cursor_failure = "stall"
+                    return page
+
+                monkeypatch.setattr(session, "list_tools", list_with_page_cache)
+                call = asyncio.create_task(_tool(client, "ok"))
+                expected_cursors = [None, "page-2", "page-3"]
+                if finish in ("session_end", "lookup_replaced"):
+                    await until(lambda: "page-3" in server.cursors, 5)
+                    if finish == "session_end":
+                        client._session_task.cancel()
+                    else:
+                        monkeypatch.setattr(sys.modules[MCPServer.__module__], "_SCHEMA_LOOKUP_LIFETIME_S", 0)
+                        server.tool_names, server.tool_pages = ("late",), 1
+                        await _tool(client, "late")
+                        expected_cursors.append(None)
+                with pytest.raises(RuntimeError, match="did not return structured content"):
+                    await call
+                assert server.cursors == expected_cursors
+            finally:
+                await client.close()
 
     async def test_lookup_timeout_validates_with_a_schema_from_an_earlier_page(self, monkeypatch):
         monkeypatch.setattr(sys.modules[MCPServer.__module__], "_SCHEMA_LOOKUP_TIMEOUT_S", 0.3)

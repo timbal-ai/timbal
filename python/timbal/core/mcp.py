@@ -376,7 +376,7 @@ class _RequestState:
     reply_error: mcp_types.ErrorData | None = None
     schema_error: BaseException | None = None
     # Kept once a tool answers so its deadline can validate with the available schema without waiting again.
-    answer: tuple[str, Any, Callable[[str, Any], Awaitable[None]]] | None = None
+    answer: tuple[str, Any, Callable[[str, Any], Awaitable[bool]]] | None = None
 
 
 _REQUEST_STATE: contextvars.ContextVar[_RequestState | None] = contextvars.ContextVar(
@@ -717,11 +717,12 @@ def _keep_tool_results(session: ClientSession) -> Callable[[], None] | None:
                     schemas.update((tool.name, tool.outputSchema) for tool in page.tools)
                     complete = _last_tool_page(page)
         finally:
-            if not asyncio.current_task().cancelling():  # a replacement lookup owns the next published schemas
-                _publish_tool_schemas(listed_schemas, listing_id, schemas.items(), complete=complete)
+            # Cancellation still leaves usable pages. Publication preserves newer definitions for overlapping names.
+            _publish_tool_schemas(listed_schemas, listing_id, schemas.items(), complete=complete)
             schemas.clear()
 
-    async def validate_available(name: str, result: Any) -> None:
+    async def validate_available(name: str, result: Any) -> bool:
+        """Validate using a known tool definition. Return False if validation would require another listing."""
         published = listed_schemas.get(name)
         if name in lookup_schemas and (
             published is None or (published.status == "provisional" and lookup_id > published.listing_id)
@@ -731,7 +732,10 @@ def _keep_tool_results(session: ClientSession) -> Callable[[], None] | None:
         elif published is not None:
             # A concurrent listing may have written a provisional entry into the SDK's cache.
             session._tool_output_schemas[name] = published.schema
+        elif name not in session._tool_output_schemas:
+            return False
         await validate(name, result)
+        return True
 
     def shared_lookup() -> tuple[asyncio.Task, float]:
         nonlocal lookup, lookup_id, lookup_schemas, began, progressed
@@ -758,39 +762,35 @@ def _keep_tool_results(session: ClientSession) -> Callable[[], None] | None:
         if state is not None:
             state.answer = (name, result, validate_available)
         published = listed_schemas.get(name)
-        if published is None or published.status != "confirmed":
-            if ended:  # its answer came as the session tore down: use whatever was listed
-                if name in session._tool_output_schemas:
-                    await validate_available(name, result)
-                else:
-                    _note_unvalidated(name, "the session ended while tools/list after its answer was out")
-                return
-            task, started = shared_lookup()
-            remaining = started + _SCHEMA_LOOKUP_TIMEOUT_S - asyncio.get_running_loop().time()
-            # An older active lookup cannot refresh a name already seen by a newer listing.
-            waited = remaining > 0 and not task.done() and (published is None or lookup_id >= published.listing_id)
-            if waited:
-                await asyncio.wait({task}, timeout=remaining)  # the lookup continues after a caller's deadline
-            if name not in session._tool_output_schemas:  # a page already listed may have it
-                error: BaseException | None = None
-                if not task.done():
-                    out_for = asyncio.get_running_loop().time() - started
-                    error = TimeoutError(f"tools/list has not answered for {out_for:.1f}s")
-                elif task.cancelled() and ended:
-                    _note_unvalidated(name, "the session ended while tools/list after its answer was out")
-                    return
-                elif task.cancelled():
-                    error = asyncio.CancelledError("the tools/list was cancelled")
-                else:
-                    error = task.exception()
-                if error is None:
-                    _note_unvalidated(name, "the server does not list it")
-                    return
-                if state is not None and (waited or not isinstance(error, TimeoutError)):
-                    state.schema_error = error  # a call that joined a stalled lookup checks nothing more
-                _note_unvalidated(name, f"tools/list after its answer failed: {_describe_error(error)}")
-                return
-        await validate_available(name, result)
+        if ended or (published is not None and published.status == "confirmed"):
+            if not await validate_available(name, result):
+                _note_unvalidated(name, "the session ended while tools/list after its answer was out")
+            return
+        task, started = shared_lookup()
+        remaining = started + _SCHEMA_LOOKUP_TIMEOUT_S - asyncio.get_running_loop().time()
+        # An older active lookup cannot refresh a name already seen by a newer listing.
+        waited = remaining > 0 and not task.done() and (published is None or lookup_id >= published.listing_id)
+        if waited:
+            await asyncio.wait({task}, timeout=remaining)  # the lookup continues after a caller's deadline
+        if await validate_available(name, result):
+            return
+        error: BaseException | None = None
+        if not task.done():
+            out_for = asyncio.get_running_loop().time() - started
+            error = TimeoutError(f"tools/list has not answered for {out_for:.1f}s")
+        elif task.cancelled() and ended:
+            _note_unvalidated(name, "the session ended while tools/list after its answer was out")
+            return
+        elif task.cancelled():
+            error = asyncio.CancelledError("the tools/list was cancelled")
+        else:
+            error = task.exception()
+        if error is None:
+            _note_unvalidated(name, "the server does not list it")
+            return
+        if state is not None and (waited or not isinstance(error, TimeoutError)):
+            state.schema_error = error  # a call that joined a stalled lookup checks nothing more
+        _note_unvalidated(name, f"tools/list after its answer failed: {_describe_error(error)}")
 
     session._validate_tool_result = validate_tool_result
     return stop
@@ -2866,9 +2866,7 @@ class MCPServer(ToolSet):
                     tool, answer, validate_available = state.answer
                     if abort is not None and abort.done() and not abort.cancelled():
                         abort.exception()  # read: the answer came, whatever the server asked meanwhile
-                    if tool in session._tool_output_schemas:
-                        # An earlier page supplied the schema while the shared lookup was waiting for a later page.
-                        await validate_available(tool, answer)
+                    if await validate_available(tool, answer):
                         return answer
                     if owner is not None and owner in done:
                         _note_unvalidated(tool, "the session ended while tools/list after its answer was out")
