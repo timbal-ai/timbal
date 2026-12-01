@@ -11,7 +11,15 @@ from pydantic import (
 )
 from pydantic_core import CoreSchema, core_schema
 
-from .content import CustomContent, TextContent, ThinkingContent, ToolResultContent, ToolUseContent, content_factory
+from .content import (
+    CustomContent,
+    HostedImageContent,
+    TextContent,
+    ThinkingContent,
+    ToolResultContent,
+    ToolUseContent,
+    content_factory,
+)
 
 # Shared empty view returned by the ``metadata`` property when unset. Never
 # stored on the instance — MappingProxyType is not deepcopy/pickle-safe, and
@@ -139,7 +147,7 @@ class Message:
         md = self._metadata
         return md is not None and md.get("source") == RUNTIME_SOURCE
 
-    def to_openai_responses_input(self) -> list[dict[str, Any]]:
+    def to_openai_responses_input(self, provider: str | None = None) -> list[dict[str, Any]]:
         """Convert the message to OpenAI's responses api expected input format.
 
         Content order is wire order: a ``message`` item is flushed whenever a top-level
@@ -148,10 +156,16 @@ class Message:
         after every call of the turn. Assistant text also splits into one ``message``
         per ``phase`` (``commentary`` / ``final_answer``) and carries it — GPT-5.4+
         read a dropped phase as "this preamble was the final answer".
+
+        ``provider``: the API the input is for (``openai``, ``xai``), where an
+        item replays differently (a hosted image tool's picture). A picture
+        that replays as a user message goes after the message's other items.
         """
         inputs: list[dict[str, Any]] = []
         message_content: list[dict[str, Any]] = []
         message_phase: str | None = None
+        trailing: list[dict[str, Any]] = []
+        image_reasoning: set[int] = set()
 
         def flush() -> None:
             nonlocal message_content, message_phase
@@ -190,10 +204,24 @@ class Message:
                 else:
                     add_part(item_input, None)
             else:
-                item_input = content_item.to_openai_responses_input(role=self.role)
+                if isinstance(content_item, HostedImageContent) and self.role == "assistant":
+                    kind = "image_generation_call"
+                    item_input = content_item.replay(provider)
+                elif isinstance(content_item, CustomContent):
+                    kind = content_item.value.get("type")
+                    item_input = content_item.to_openai_responses_input(role=self.role, provider=provider)
+                else:
+                    kind = None
+                    item_input = content_item.to_openai_responses_input(role=self.role)
+                if kind == "image_generation_call" and (item_input is None or item_input.get("role") == "user"):
+                    if inputs and not message_content and inputs[-1].get("type") == "reasoning":
+                        image_reasoning.add(len(inputs) - 1)
                 if item_input is None:
                     continue
-                if isinstance(content_item, CustomContent) and item_input.get("type") in CustomContent.OPENAI_ITEMS:
+                if kind in CustomContent.OPENAI_ITEMS:
+                    if item_input.get("role") == "user" and self.role != "user":
+                        trailing.append(item_input)
+                        continue
                     flush()
                     inputs.append(item_input)
                     continue
@@ -208,7 +236,12 @@ class Message:
                 phase = getattr(content_item, "phase", None) if self.role == "assistant" else None
                 add_part(item_input, phase)
         flush()
-        return inputs
+        # A stateless reasoning item needs a following assistant output. Its hosted picture
+        # became a user message; keep the reasoning only if another assistant output follows.
+        for index in sorted(image_reasoning, reverse=True):
+            if index + 1 == len(inputs) or inputs[index + 1].get("type") == "reasoning":
+                del inputs[index]
+        return inputs + trailing
 
     def to_openai_chat_completions_input(
         self,
@@ -240,6 +273,8 @@ class Message:
                 if content_item.thinking and reasoning_as == "reasoning_content":
                     reasoning_parts.append(content_item.thinking)
             else:
+                if self.role == "assistant" and isinstance(content_item, HostedImageContent):
+                    continue
                 openai_input = content_item.to_openai_chat_completions_input()
                 if openai_input is None:
                     continue
@@ -277,6 +312,8 @@ class Message:
         content: list[dict[str, Any]] = []
         interrupted = bool(self.metadata.get("interrupted"))
         for content_item in self.content:
+            if self.role == "assistant" and isinstance(content_item, HostedImageContent):
+                continue
             block = content_item.to_anthropic_input()
             if isinstance(content_item, TextContent) and isinstance(block, dict) and block.get("type") == "text":
                 block = {**block, "text": provider_visible_text(block.get("text", ""), interrupted=interrupted)}

@@ -168,7 +168,49 @@ def _offline_audit(models: list[dict]) -> list[str]:
             errors.append(f"model has both requires_activation and dedicated_only: {mid}")
 
         errors.extend(_check_pricing_fields(m))
+        errors.extend(_check_effort_fields(m))
 
+    ids = {m["id"] for m in models}
+    for m in models:
+        target = m.get("routes_to")
+        if target is not None and target not in ids:
+            errors.append(f"routes_to on {m['id']} names a model not in the catalog: {target}")
+        if target == m["id"]:
+            errors.append(f"routes_to on {m['id']} names itself")
+
+    return errors
+
+
+def _check_effort_fields(m: dict) -> list[str]:
+    """``reasoning_efforts`` / ``routes_to`` / ``routes_from``, which the router maps efforts from."""
+    import datetime as dt
+
+    from timbal.core.llm.effort import EFFORT_FIELDS, EFFORT_ORDER
+
+    errors: list[str] = []
+    mid = m["id"]
+    for field in EFFORT_FIELDS.values():
+        efforts = m.get(field)
+        if efforts is None:
+            continue
+        if not isinstance(efforts, list) or not all(isinstance(e, str) for e in efforts):
+            errors.append(f"{field} on {mid} must be a list of strings")
+        else:
+            unknown = [e for e in efforts if e not in EFFORT_ORDER]
+            if unknown:
+                errors.append(f"{field} on {mid} has unknown levels {unknown} (known: {list(EFFORT_ORDER)})")
+            if efforts != [e for e in EFFORT_ORDER if e in efforts]:
+                errors.append(f"{field} on {mid} must be in EFFORT_ORDER order: {efforts}")
+            if "reasoning" not in (m.get("capabilities") or []):
+                errors.append(f"{field} on {mid}, which lacks the reasoning capability")
+    since = m.get("routes_from")
+    if since is not None:
+        try:
+            dt.date.fromisoformat(since)
+        except (TypeError, ValueError):
+            errors.append(f"routes_from on {mid} must be a quoted ISO date: {since}")
+    if since is not None and m.get("routes_to") is None:
+        errors.append(f"routes_from on {mid} without routes_to")
     return errors
 
 

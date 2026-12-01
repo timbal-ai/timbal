@@ -78,6 +78,7 @@ from ..state.background import (
 from ..types.content import (
     CustomContent,
     FileContent,
+    HostedImageContent,
     TextContent,
     ThinkingContent,
     ToolResultContent,
@@ -89,13 +90,23 @@ from ..types.message import Message
 from ..types.run_status import RunStatus
 from ..utils import coerce_to_dict, dump, invalidate_message_dump_caches
 from .attachment_limit import AttachmentSpills, apply_attachment_limit
+from .fallback_model import FallbackModel
 from .llm import _llm_router
 from .llm.prompt_cache import SystemPrompt
 from .memory_compaction import MemoryCompactor
 from .models import Model, base_usage_metric, get_context_window
 from .peers import _SEND_TO_AGENT_FALLBACKS, SEND_TO_AGENT_NAME, carry_sent_ids, start_batch
 from .runnable import Runnable, RunnableLike
-from .session_scheduler import note_peer_hops, record_delivery
+from .session_scheduler import (
+    MESSAGE_MODEL_ENTRY,
+    PROVIDER_SETTINGS,
+    USE_LLM_DEFAULT,
+    model_provider,
+    note_peer_hops,
+    record_delivery,
+    resolve_message_model_entry,
+    scope_provider_settings,
+)
 from .skill import ReadSkill, Skill
 from .tool import Tool
 from .tool_policy import READ_ONLY_POLICY, ReadOnlyWithin, describe_tool_policy
@@ -403,6 +414,21 @@ def is_call_tool_name(name: Any) -> bool:
     if not name.startswith(_CALL_TOOL_NUMBERED):
         return False
     number = name[len(_CALL_TOOL_NUMBERED) :]
+    return number.isascii() and number.isdigit() and number[0] != "0" and int(number) >= _FIRST_NUMBERED
+
+
+_SEARCH_TOOLS_NUMBERED = f"{SEARCH_TOOLS_NAME}_"
+
+
+def _is_search_tools_name(name: Any) -> bool:
+    """Whether ``name`` can be the ``search_tools`` search's: as :func:`is_call_tool_name` for the dispatcher."""
+    if not isinstance(name, str):
+        return False
+    if name == SEARCH_TOOLS_NAME or name in _SEARCH_TOOLS_FALLBACKS:
+        return True
+    if not name.startswith(_SEARCH_TOOLS_NUMBERED):
+        return False
+    number = name[len(_SEARCH_TOOLS_NUMBERED) :]
     return number.isascii() and number.isdigit() and number[0] != "0" and int(number) >= _FIRST_NUMBERED
 
 
@@ -1006,13 +1032,17 @@ class _CuttableModelEvents:
 
 
 def _cut_answer(message: Any) -> Message | None:
-    """The visible text of an answer a 'now' message cut off, as an assistant message marked interrupted."""
+    """Keep visible text and completed pictures when a 'now' message interrupts the answer."""
     if not isinstance(message, Message):
         return None
-    texts = [TextContent(text=c.text) for c in message.content if isinstance(c, TextContent) and c.text.strip()]
-    if not texts:
+    visible = [
+        c if isinstance(c, HostedImageContent) else TextContent(text=c.text)
+        for c in message.content
+        if isinstance(c, HostedImageContent) or (isinstance(c, TextContent) and c.text.strip())
+    ]
+    if not visible:
         return None
-    return Message(role="assistant", content=texts, stop_reason="interrupted", metadata={"interrupted": "steer_now"})
+    return Message(role="assistant", content=visible, stop_reason="interrupted", metadata={"interrupted": "steer_now"})
 
 
 _NO_NAMES: frozenset[str] = frozenset()
@@ -1030,9 +1060,12 @@ def _has_deferred(tools: list[Any]) -> bool:
 
 
 def _empty_at_limit(message: Any) -> bool:
-    """A final answer the output limit cut off before any visible text."""
+    """A final answer the output limit cut off before any visible text or generated picture."""
     return (
-        isinstance(message, Message) and message.stop_reason in _TRUNCATED_STOPS and not message_text(message).strip()
+        isinstance(message, Message)
+        and message.stop_reason in _TRUNCATED_STOPS
+        and not message_text(message).strip()
+        and not any(isinstance(c, HostedImageContent) for c in message.content)
     )
 
 
@@ -1044,6 +1077,49 @@ def _native_tool_search(model: Any) -> bool:
 
         return TIMBAL_OPENAI_API == "responses"
     return True
+
+
+def _arguments_failed(run_context: Any, event: Any) -> bool:
+    """Whether the call ``event`` ended failed its arguments, before its handler ran: marked on its span where the
+    check failed (``Runnable._stream``). Only then can a retry repeat nothing. Not decided again here: a check can
+    depend on more than the arguments (a ``FilePath`` the handler moved), and a ``ValidationError`` the handler
+    raised itself (parsing a receipt after a write) is the handler's."""
+    span = run_context._trace.get(event.call_id)
+    return getattr(span, "_arguments_invalid", False) is True
+
+
+def _schemas_found(memory: list[Message], own_names: Collection[str] = ()) -> set[str]:
+    """Tools whose schema a ``search_tools`` result in ``memory`` showed the model (``tool_search="dispatch"``)."""
+    search_ids = {
+        c.id
+        for m in memory
+        if m.role == "assistant"
+        for c in m.content
+        # Numbered ones too (_unused_name). Not a tool of the agent's own: the search never takes one's name.
+        if isinstance(c, ToolUseContent) and _is_search_tools_name(c.name) and c.name not in own_names
+    }
+    found: set[str] = set()
+    for m in memory:
+        if m.role != "tool":
+            continue
+        for c in m.content:
+            if not isinstance(c, ToolResultContent) or c.id not in search_ids:
+                continue
+            try:
+                result = json.loads("".join(t.text for t in c.content if isinstance(t, TextContent)))
+            except ValueError:
+                continue
+            # Only entries that show their schema count (the search lists each found tool's anthropic_schema).
+            listed = result.get("found") if isinstance(result, dict) else None
+            if isinstance(listed, list):
+                found.update(
+                    t["name"]
+                    for t in listed
+                    if isinstance(t, dict)
+                    and isinstance(t.get("name"), str)
+                    and isinstance(t.get("input_schema"), dict)
+                )
+    return found
 
 
 def _native_search_finds(message: Message) -> list[str]:
@@ -1730,13 +1806,37 @@ If the file is relevant for the user query, USE the `read_skill` tool to get its
         return AgentContinuation(self, max_idle_secs=max_idle_secs, max_continuations=max_continuations, **kwargs)
 
     async def _resolve_input_params(self, input: dict[str, Any] | None = None) -> dict[str, Any]:
-        """Resolve a callable ``system_prompt`` inside the run, before the trace dump.
+        """Resolve run defaults and a callable ``system_prompt`` before the trace dump.
 
         Voice turns pass a callable so it sees the forked ``RunContext`` (session
         data, ``parent_id``). A string is left as-is. The resolved text is what
         lands on ``span.input``.
         """
+        if input and MESSAGE_MODEL_ENTRY in input and isinstance(chain := input.get("model"), FallbackModel):
+            # A raw replay can resupply a session-owned chain. Its stored reference is the selected name.
+            name = input[MESSAGE_MODEL_ENTRY]
+            selected = chain.select(name)
+            if selected is None:
+                raise ValueError(f"The supplied FallbackModel has no entry for {name!r}.")
+            input = {**input, "model": name, MESSAGE_MODEL_ENTRY: selected}
+        if (
+            input
+            and isinstance(model := input.get("model"), str)
+            and (self._default_fixed_params or self._default_runtime_params)
+        ):
+            # A completed input names its model but omits settings taken from the inner LLM tool.
+            # Scope the defaults again before Runnable can inject or evaluate them on replay.
+            input = dict(input)
+            scope_provider_settings(input, model, self, only_run_defaults=True)
         resolved = await super()._resolve_input_params(input)
+        if input and "model" in input:
+            for key in PROVIDER_SETTINGS:
+                if resolved.get(key) == USE_LLM_DEFAULT:
+                    if model_provider(resolved["model"]) == model_provider(self.model):
+                        del resolved[key]
+                    else:
+                        # The agent's declared provider may have changed since this input was stored.
+                        resolved[key] = None
         prompt = resolved.get("system_prompt")
         if callable(prompt):
             value = prompt()
@@ -2321,7 +2421,7 @@ If the file is relevant for the user query, USE the `read_skill` tool to get its
             return None
         return record
 
-    def _take_steering(self, run_context: Any, current_span: Any) -> list[Any]:
+    async def _take_steering(self, run_context: Any, current_span: Any) -> list[Any]:
         """The messages posted for the running turn (``lane="next"``), settled as delivered to it.
 
         A runtime notice for events, then one user message per message the user
@@ -2362,6 +2462,12 @@ If the file is relevant for the user query, USE the `read_skill` tool to get its
             )
         if not events:
             return []
+        if run_context._before_steering is not None and any(event.options for event in events):
+            try:
+                await run_context._before_steering(events)
+            except BaseException:
+                store.requeue([], events)
+                raise
         current_span.metadata.setdefault("steered_events", []).extend(event.id for event in events)
         record_delivery(run_context, current_span, events)
         messages = []
@@ -4443,6 +4549,7 @@ If the file is relevant for the user query, USE the `read_skill` tool to get its
         tool_call: ToolUseContent,
         tool_span_call_id: str | None,
         tool_span_parent_call_id: str | None,
+        batch_index: int | None = None,
     ) -> tuple[Any, str | None, str | None]:
         """Link tool_call_id, capture the tool span, adopt foreign native events.
 
@@ -4457,6 +4564,8 @@ If the file is relevant for the user query, USE the `read_skill` tool to get its
             if span is not None:
                 span.metadata["tool_call_id"] = tool_call.id
                 if tool_span_call_id is None:
+                    if batch_index is not None:
+                        span.metadata["tool_call_index"] = batch_index
                     return event, span.call_id, span.parent_call_id
                 return event, tool_span_call_id, tool_span_parent_call_id
             # Foreign START (not in this run's trace).
@@ -4546,7 +4655,7 @@ If the file is relevant for the user query, USE the `read_skill` tool to get its
         queue = asyncio.Queue()
         tasks = []
 
-        async def consume_tool(tool_call: ToolUseContent):
+        async def consume_tool(tool_call: ToolUseContent, batch_index: int | None):
             tool_span_call_id: str | None = None
             tool_span_parent_call_id: str | None = None
             try:
@@ -4567,6 +4676,7 @@ If the file is relevant for the user query, USE the `read_skill` tool to get its
                             tool_call,
                             tool_span_call_id,
                             tool_span_parent_call_id,
+                            batch_index,
                         )
                         queue.put_nowait((tool_call, event))
                 finally:
@@ -4584,8 +4694,13 @@ If the file is relevant for the user query, USE the `read_skill` tool to get its
                 queue.put_nowait((tool_call, None))
 
         try:
-            for tc in tool_calls:
-                task = asyncio.create_task(consume_tool(tc), context=contextvars.copy_context())
+            # A provider can reuse an ID within a parallel batch. Keep its dispatch position
+            # on the span as well as in the session record, even if only this child is saved.
+            repeated_ids = len({call.id for call in tool_calls}) < len(tool_calls)
+            for index, tc in enumerate(tool_calls):
+                task = asyncio.create_task(
+                    consume_tool(tc, index if repeated_ids else None), context=contextvars.copy_context()
+                )
                 tasks.append(task)
 
             remaining = len(tool_calls)
@@ -4790,6 +4905,10 @@ If the file is relevant for the user query, USE the `read_skill` tool to get its
                 self._hold_background_compaction(run_context, predecessor.record)
 
         model = kwargs.pop("model", self.model)
+        llm_model = model
+        if MESSAGE_MODEL_ENTRY in kwargs:
+            llm_model = resolve_message_model_entry(self, model, kwargs.pop(MESSAGE_MODEL_ENTRY))
+            model = str(llm_model)  # Tool and context-window selection use the concrete name.
 
         # ? Do we want to allow the user to pass parameterized system prompts
         system_prompt = kwargs.pop("system_prompt", None)
@@ -4900,6 +5019,9 @@ If the file is relevant for the user query, USE the `read_skill` tool to get its
         # Names of tools (resolved for the current iteration) whose results must be pinned
         # against memory compaction. Updated each iteration from the resolved tool list.
         pinned_tool_names: set[str] = set()
+        # Deferred tools this batch calls without the model having seen their schema (called by name or through
+        # call_tool before a search): a validation error of theirs carries the schema, for the retry.
+        schemaless_calls: dict[str, Tool] = {}
         # Per-tool result limits resolved for the current iteration (None = exempt).
         tool_result_limits: dict[str, ToolResultLimit | None] = {}
         # Per-tool guardrail runners (agent-level + tool-local rails) for tool_result checks.
@@ -4979,6 +5101,18 @@ If the file is relevant for the user query, USE the `read_skill` tool to get its
                 denied = True
             elif event.error is not None:
                 content = event.error
+                unseen = schemaless_calls.get(event.path.rsplit(".", 1)[-1])
+                if (
+                    unseen is not None
+                    and isinstance(content, dict)
+                    and content.get("type") == "ValidationError"
+                    and _arguments_failed(run_context, event)
+                ):
+                    content = {
+                        **content,
+                        "hint": "You called this tool without its schema: call it again with these parameters.",
+                        "parameters": unseen.format_params_model_schema(),
+                    }
             elif isinstance(event.output, Message):
                 content = [c for c in event.output.content if isinstance(c, TextContent | FileContent)]
             else:
@@ -5162,7 +5296,7 @@ If the file is relevant for the user query, USE the `read_skill` tool to get its
                 with the answer just given, with the budget and the tools of a new request.
                 """
                 nonlocal steered, steered_user
-                messages = self._take_steering(run_context, current_span)
+                messages = await self._take_steering(run_context, current_span)
                 steered = steered_user = False
                 runner = self._guardrail_runner
                 screen = runner is not None and runner.has_stage(GuardrailStage.INPUT)
@@ -5425,7 +5559,7 @@ If the file is relevant for the user query, USE the `read_skill` tool to get its
                                 _llm_memory_saved = True
                                 if run_context._before_tool_dispatch is not None:
                                     await run_context._before_tool_dispatch(
-                                        self._path, [(tool_use_id, tool.name, tool_input)]
+                                        self._path, [(tool_use_id, tool.name, tool_input)], command=True
                                     )
                                 # Run the tool (raw stream — see _multiplex_tools;
                                 # same pending-cancel detection as the fast path)
@@ -5707,7 +5841,7 @@ If the file is relevant for the user query, USE the `read_skill` tool to get its
                         spills=self._attachment_spills,
                     )
                 active_events = self._llm._stream(
-                    model=model,
+                    model=llm_model,
                     messages=llm_messages,
                     system_prompt=system_prompt,
                     tools=llm_tools,
@@ -6101,6 +6235,22 @@ If the file is relevant for the user query, USE the `read_skill` tool to get its
                 called_unloaded = (
                     [call.name for call in tool_calls if call.name in unloaded_tools] if unloaded_tools else []
                 )
+                # Deferred tools this batch calls without the model having seen their schema (schemaless_calls).
+                # Worked out only where one can be: something unloaded (client), or a dispatch turn with deferrals.
+                if called_unloaded:
+                    schemaless_calls = {t.name: t for t in tools if t.name in called_unloaded}
+                elif may_defer and self.tool_search == "dispatch":
+                    # Dispatch never loads: a deferred tool's schema is only ever in a search result.
+                    called = {self._dispatched(tools, call).name for call in tool_calls}
+                    deferred = [t for t in tools if t.name in called and getattr(t, "defer_loading", False)]
+                    if deferred:
+                        own = {t.name for t in tools if not getattr(t, "_builtin", None)}
+                        shown = _schemas_found(current_span.memory, own)
+                    else:
+                        shown = _NO_NAMES
+                    schemaless_calls = {t.name: t for t in deferred if t.name not in shown}
+                elif schemaless_calls:
+                    schemaless_calls = {}
                 if called_unloaded:
                     await self._load_tools(called_unloaded, current_span)
                 if stores_first and self._acts(

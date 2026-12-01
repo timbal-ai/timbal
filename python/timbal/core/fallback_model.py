@@ -73,11 +73,21 @@ class FallbackModel:
             raise ValueError("FallbackModel requires at least one model.")
 
         self.entries = tuple(entry if isinstance(entry, ModelEntry) else ModelEntry(entry) for entry in models)
+        self._shared_provider = self.entries[0].model.partition("/")[0]
         self.fallback_on = fallback_on
         self.model_name = " -> ".join(entry.model for entry in self.entries)
 
     def __str__(self) -> str:
         return self.entries[0].model
+
+    def select(self, model: str) -> FallbackModel | None:
+        """Pin an exact entry with its routing settings, without trying the rest of the chain."""
+        for entry in self.entries:
+            if entry.model == model:
+                selected = FallbackModel(entry, fallback_on=())
+                selected._shared_provider = self._shared_provider
+                return selected
+        return None
 
     async def route(
         self,
@@ -85,7 +95,6 @@ class FallbackModel:
         **llm_router_kwargs: Any,
     ) -> AsyncGenerator[Any, None]:
         errors: list[tuple[str, BaseException]] = []
-        primary_provider = self.entries[0].model.split("/", 1)[0]
 
         for index, entry in enumerate(self.entries):
             started = False
@@ -101,7 +110,7 @@ class FallbackModel:
                 # The last entry has nowhere to go, so it retries normally.
                 "fail_fast_rate_limit": has_fallback,
             }
-            if entry.model.split("/", 1)[0] != primary_provider:
+            if entry.model.split("/", 1)[0] != self._shared_provider:
                 # Never send the primary provider's credentials or endpoint
                 # to a different provider. Let the router resolve its defaults.
                 kwargs.pop("api_key", None)

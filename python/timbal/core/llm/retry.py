@@ -8,6 +8,7 @@ import structlog
 
 from ...errors import ModelStreamStalled
 from ..provider_errors import provider_error_classes
+from .effort import add_provider_detail
 
 logger = structlog.get_logger("timbal.core.llm")
 
@@ -144,8 +145,11 @@ async def _retry_on_error(
                         error_type = f"server_error_{status_code}"
                 # Don't retry on 4xx errors (client errors like 400, 401, 403, 404)
 
-            # If not retryable, re-raise immediately
+            # If not retryable, re-raise immediately, with the provider's own
+            # explanation when the SDK left it out of the message.
             if not is_retryable:
+                add_provider_detail(e)
+                error_msg = str(e)
                 logger.error(
                     "Non-retryable error from LLM provider", context=context, error_type=error_type, error=error_msg
                 )

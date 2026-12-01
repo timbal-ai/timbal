@@ -12,6 +12,8 @@ from timbal.server.chat import session_store_for
 from timbal.server.http import create_app
 from timbal.state.chat_store import SessionSnapshot, SqliteChatSessionStore, process_owner
 
+from ..conftest import close_sqlite_databases, slow_io_s
+
 AGENT = textwrap.dedent(
     """
     import asyncio, os
@@ -413,18 +415,6 @@ def test_a_trace_store_that_cannot_be_opened_does_not_stop_the_server(tmp_path, 
         assert refused.status_code == 503 and client.get("/chat/sessions").json() == []
 
 
-def _close_database(path):
-    """Close this process's connection to the SQLite file at ``path`` (the write-ahead log is folded into it)."""
-    from pathlib import Path
-
-    from timbal.state.tracing.providers import sqlite as sqlite_module
-
-    resolved = str(Path(path).resolve())
-    with sqlite_module._DATABASES_LOCK:
-        for key in [key for key in sqlite_module._DATABASES if key[0] == resolved]:
-            sqlite_module._DATABASES.pop(key).conn.close()
-
-
 def test_sessions_with_work_are_found_once_the_store_is_back(tmp_path, monkeypatch):
     """Startup could not look, so it keeps looking: a session with a message waiting is brought back when the
     store answers again, without a client asking for it."""
@@ -445,7 +435,7 @@ def test_sessions_with_work_are_found_once_the_store_is_back(tmp_path, monkeypat
     staging.mkdir()
     seeded = SqliteChatSessionStore(staging / "timbal.db")
     asyncio.run(seeded.save(SessionSnapshot(session_id="s1", agent="agent", pending=[message]), expect_version=None))
-    _close_database(staging / "timbal.db")  # Windows does not rename a folder with a file open in it
+    close_sqlite_databases(staging / "timbal.db")  # Windows does not rename a folder with a file open in it
     with TestClient(create_app()) as client:
         sessions = client.app.state.chat_sessions
         assert sessions == {}
@@ -636,7 +626,10 @@ def test_a_session_with_a_collected_message_is_not_reaped(client, monkeypatch):
     """A session collecting a message is not busy, but a turn for it is due: reaping it would leave the
     message acknowledged and never run (nobody asks for the session again)."""
     store = client.app.state.chat_store
-    session_id = client.post("/chat/sessions", json={"collect_window": 1.0}).json()["session_id"]
+    # The window counts from the collected message, and must outlast the rest of the first turn and the reaping:
+    # about five store writes and trace saves, each slowed by the harness (room for eight).
+    window = 1.0 + 8 * slow_io_s()
+    session_id = client.post("/chat/sessions", json={"collect_window": window}).json()["session_id"]
     hang = _hang_file()
     hang.touch()
     client.post(f"/chat/sessions/{session_id}/messages", json={"text": "wait"})
@@ -794,6 +787,12 @@ def _until(condition, what, timeout=10.0):
     raise AssertionError(f"timed out waiting for {what}")
 
 
+def _started(client, session_id, path):
+    """Whether the session's log shows a run's ``path`` (``agent.wait``: that tool) has started."""
+    log = client.get(f"/chat/sessions/{session_id}/log", params={"after": 0}).json()["events"]
+    return any(e["data"].get("type") == "START" and e["data"].get("path") == path for e in log)
+
+
 def test_a_store_that_outlives_traces_that_do_not_is_refused(tmp_path, monkeypatch):
     """Sessions kept across restarts need traces kept across restarts: the conversation, and the question a
     parked session waits on, live in the trace. With process-local traces a restored session has neither."""
@@ -816,17 +815,24 @@ def test_a_store_that_outlives_traces_that_do_not_is_refused(tmp_path, monkeypat
 # -- A session store that hangs (does not fail) -------------------------------------------------------------------
 
 
+def store_bound(base: float) -> float:
+    """``base``, the bound a test gives a session store that answers, with room for what the slow-IO harness adds:
+    one bounded wait covers up to two slowed store calls in a row (a write still out, then its own), counted
+    twice. A store that hangs overruns it all the same."""
+    return base + 4 * slow_io_s()
+
+
 class HungStore:
     """Make the session store hang, not fail: while ``hung`` is set, every store call waits (a stalled network
     mount). The calls go through once it is cleared. A threading event: the app runs on the client's loop."""
 
     CALLS = ("save", "load", "list_ids", "acquire_lease", "release_lease", "delete")
 
-    def __init__(self, monkeypatch, timeout_s="0.3"):
+    def __init__(self, monkeypatch, timeout_s=None):
         import threading
 
         self.hung = threading.Event()
-        monkeypatch.setenv("TIMBAL_CHAT_STORE_TIMEOUT_S", timeout_s)
+        monkeypatch.setenv("TIMBAL_CHAT_STORE_TIMEOUT_S", timeout_s or f"{store_bound(0.3):g}")
         for name in self.CALLS:
             monkeypatch.setattr(SqliteChatSessionStore, name, self._stalled(getattr(SqliteChatSessionStore, name)))
 
@@ -839,7 +845,7 @@ class HungStore:
         return call
 
 
-# Well under a hang, well over the 0.3 s the routes are given here: a slow runner still fits.
+# Well under a hang, well over the bound the routes are given here (store_bound(0.3)): a slow runner still fits.
 PROMPT_S = 8.0
 
 
@@ -919,7 +925,9 @@ def test_an_interrupt_with_a_hung_store_still_cuts_the_turn(client, monkeypatch)
     hang = _hang_file()
     hang.touch()
     client.post(f"/chat/sessions/{session_id}/messages", json={"text": "wait"})
-    _until(lambda: client.get(f"/chat/sessions/{session_id}").json()["busy"], "the turn to run")
+    # Its tool, not just busy: a session is busy from when it takes the message, while it is still storing that
+    # (a slow store makes that long), and a turn cut before it started is another case.
+    _until(lambda: _started(client, session_id, "agent.wait"), "the turn's tool to run")
     store.hung.set()
     interrupted, took = _timed(lambda: client.post(f"/chat/sessions/{session_id}/interrupt"))
     assert interrupted.status_code == 503 and took < PROMPT_S
@@ -1206,10 +1214,11 @@ async def test_a_session_the_store_does_not_answer_for_does_not_hold_up_the_othe
     that one is given up for now (its restore goes on), and the next is brought back."""
     import timbal.server.chat as chat_module
 
-    monkeypatch.setattr(chat_module, "_STARTUP_DISCOVERY_S", 0.2)
+    # The bound must let the store answer for s2 (a restore reads its row), and still cut the wait for s1.
+    monkeypatch.setattr(chat_module, "_STARTUP_DISCOVERY_S", store_bound(0.2))
     monkeypatch.setattr(chat_module, "_DISCOVERY_RETRY_S", (0.02,))
     monkeypatch.setattr(chat_module, "_RESTORE_RETRY_S", 0.05)
-    monkeypatch.setenv("TIMBAL_CHAT_STORE_TIMEOUT_S", "0.2")
+    monkeypatch.setenv("TIMBAL_CHAT_STORE_TIMEOUT_S", f"{store_bound(0.2):g}")
     app, agent, store = _app_restoring_on(tmp_path)
     for session_id in ("s1", "s2"):
         snapshot = SessionSnapshot(session_id=session_id, agent="agent", pending=[{**MESSAGE, "id": session_id}])

@@ -41,14 +41,23 @@ class ToolResultContent(BaseContent):
 
     @override
     def to_openai_chat_completions_input(self, **kwargs: Any) -> dict[str, Any]:
-        """See base class."""
-        # ! For file contents that are not convertible to text, e.g. images:
-        # ! Openai directly ignores contents with type 'image_url'
-        # ! Gemini raises 400 error
+        """See base class.
+
+        Keep the parts in their original order. The Chat Completions request builder moves
+        media into a user message for providers that require text-only tool results.
+        """
+        content: list[dict[str, Any]] = []
+        for item in self.content:
+            part = item.to_openai_chat_completions_input()
+            # A PDF converts to one image per page, an .eml to its attachments and body.
+            if isinstance(part, list):
+                content.extend(part)
+            else:
+                content.append(part)
         return {
             "role": "tool",
             "tool_call_id": self.id,
-            "content": [item.to_openai_chat_completions_input() for item in self.content],
+            "content": content,
         }
 
     @override

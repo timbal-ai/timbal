@@ -11,6 +11,12 @@ from timbal.state import set_run_context
 from timbal.state.config import PlatformAuth, PlatformAuthType, PlatformConfig
 from timbal.state.context import RunContext
 
+# A hang guard, not a timing check. Local discovery connects to `localhost`, and this server listens on 127.0.0.1
+# only: on Windows `localhost` is ::1 first, where a refused connection is reported after about 2 s, so each new
+# connection waits out Happy Eyeballs' 0.25 s before it tries 127.0.0.1, and this HTTP/1.0 server takes a new one
+# per request. The handshake then took about 0.75 s of what was a 2 s budget, which a busy runner went past.
+CONNECT_TIMEOUT = 30
+
 
 def caller(token):
     set_run_context(
@@ -49,7 +55,7 @@ def endpoint(monkeypatch):
             requests.append((self.path, token, msg["method"]))
             if self.path not in ("/mcp", "/api/mcp"):
                 return self.reply(404)
-            if token not in ("Bearer alice", "Bearer bob"):
+            if token not in ("Bearer alice", "Bearer bob", "Bearer carol"):
                 return self.reply(401)
             if "id" not in msg:
                 return self.reply(202)
@@ -59,6 +65,12 @@ def endpoint(monkeypatch):
                     "capabilities": {"tools": {}},
                     "serverInfo": {"name": "project", "version": "1"},
                 }
+            elif msg["method"] == "tools/list" and token == "Bearer carol":  # two pages
+                cursor = (msg.get("params") or {}).get("cursor")
+                name = "who" if cursor is None else "when"
+                result = {"tools": [{"name": name, "inputSchema": {"type": "object", "properties": {}}}]}
+                if cursor is None:
+                    result["nextCursor"] = "two"
             elif msg["method"] == "tools/list":
                 result = {
                     "tools": [
@@ -89,7 +101,7 @@ def endpoint(monkeypatch):
 async def test_local_discovery_and_invocation(endpoint):
     _, requests = endpoint
     caller("alice")
-    server = MCPServer(name="crm", transport="http", service="api", connect_timeout=2)
+    server = MCPServer(name="crm", transport="http", service="api", connect_timeout=CONNECT_TIMEOUT)
     tools = await server.resolve()
     assert [t.name for t in tools] == ["crm__who"]
     assert await tools[0].handler() == "alice"
@@ -103,7 +115,7 @@ async def test_gateway_route_and_concurrent_identity_isolation(endpoint, monkeyp
     monkeypatch.setenv("TIMBAL_PROJECT_ENV_ID", "123")
     monkeypatch.setenv("TIMBAL_PROJECT_ENV_ORIGIN", f"http://127.0.0.1:{port}")
     caller("alice")
-    server = MCPServer(transport="http", service="api", connect_timeout=2)
+    server = MCPServer(transport="http", service="api", connect_timeout=CONNECT_TIMEOUT)
     tool = (await server.resolve())[0]
 
     async def invoke(token):
@@ -119,7 +131,7 @@ async def test_gateway_route_and_concurrent_identity_isolation(endpoint, monkeyp
 @pytest.mark.usefixtures("endpoint")
 async def test_failed_discovery_does_not_poison_next_caller():
     caller("rejected")
-    server = MCPServer(transport="http", service="api", connect_timeout=2)
+    server = MCPServer(transport="http", service="api", connect_timeout=CONNECT_TIMEOUT)
     with pytest.raises(ConnectionError):
         await server.resolve()
     caller("bob")
@@ -137,3 +149,14 @@ async def test_failed_discovery_does_not_poison_next_caller():
 def test_service_mode_rejects_manual_transport_identity(kwargs):
     with pytest.raises(ValueError, match="service='api'"):
         MCPServer(**({"transport": "http", "service": "api"} | kwargs))
+
+
+@pytest.mark.asyncio
+async def test_discovery_lists_every_page(endpoint):
+    """A project server whose ``tools/list`` is paginated: the tools of every page are offered (#370)."""
+    _, requests = endpoint
+    caller("carol")
+    server = MCPServer(name="crm", transport="http", service="api", connect_timeout=CONNECT_TIMEOUT)
+    tools = await server.resolve()
+    assert [t.name for t in tools] == ["crm__when", "crm__who"]
+    assert [method for _, _, method in requests].count("tools/list") == 2

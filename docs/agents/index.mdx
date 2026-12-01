@@ -134,6 +134,10 @@ agent = Agent(
 )
 ```
 
+After a model switch, Timbal accepts either `reasoning_effort` or `reasoning.effort` and sends it in the selected API’s format. For example, Gemini 3.5 Flash Lite maps `none` to `minimal`. Responses keeps other reasoning options such as `summary`. Chat Completions sends only the effort from that object.
+
+The router looks up `reasoning_efforts` for Chat Completions and `responses_reasoning_efforts` for Responses in `models.yaml`, following announced reroutes from their effective date. It sends the nearest accepted level, choosing the lower level for ties. If the endpoint has no list, it sends the requested level. If a provider returns a 400 before output starts, Timbal retries once without the effort and logs `reasoning_effort_rejected`. The LLM span records the original and final effort in `metadata["reasoning_effort"]` when they differ.
+
 Define tools as Python functions - the framework handles schema generation, parameter validation, and execution orchestration.
 
 ## Running Agents

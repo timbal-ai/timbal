@@ -16,6 +16,7 @@ from .session_scheduler import (
     OnBusy,
     SessionBusyError,
     SessionScheduler,
+    apply_message_options,
     take_followup,
 )
 
@@ -324,6 +325,8 @@ class AgentContinuation:
         self.continuations += 1
         self._followup = followup
         kwargs = {key: value for key, value in self._kwargs.items() if key not in _FOLLOWUP_DROPPED_KWARGS}
+        # A user message's options (model=, ...) are the follow-up's, over the stream's own arguments.
+        apply_message_options(kwargs, followup.options, self._agent)
         kwargs["prompt"] = followup.prompt
         kwargs["parent_id"] = context.id
         # The follow-up inherits the finished run's platform config from the ambient context.

@@ -6,6 +6,7 @@ from typing import TYPE_CHECKING, Any
 
 from ...types.message import Message
 from ...utils import transform_schema
+from .effort import normalize_responses_params
 from .prompt_cache import apply_openai_prompt_cache_key, openai_responses_instructions
 
 if TYPE_CHECKING:
@@ -102,33 +103,6 @@ def _drop_stale_loaded_tools(input_items: list[dict[str, Any]], offered: set[str
             input_items[index] = {**item, "tools": kept}
 
 
-def normalize_responses_params(provider_params: dict[str, Any]) -> dict[str, Any]:
-    """Translate the Chat Completions effort alias without losing user intent.
-
-    Agent model switches can retain this spelling. Responses uses a nested
-    object; sending the alias directly fails in the SDK before an HTTP request.
-    Conflicting spellings are a configuration error, never a silent override.
-    Effort values remain provider/model-owned, including future additions.
-    """
-    params = dict(provider_params)
-    if "reasoning_effort" not in params:
-        return params
-    effort = params.pop("reasoning_effort")
-    if effort is None:
-        return params
-    if not isinstance(effort, str) or not effort.strip():
-        raise ValueError("model_params.reasoning_effort must be a nonempty string")
-    reasoning = params.get("reasoning")
-    if reasoning is not None and not isinstance(reasoning, dict):
-        raise ValueError("model_params.reasoning must be an object when reasoning_effort is supplied")
-    reasoning = dict(reasoning or {})
-    if reasoning.get("effort") is not None and reasoning["effort"] != effort:
-        raise ValueError("Conflicting model_params.reasoning.effort and model_params.reasoning_effort")
-    reasoning["effort"] = effort
-    params["reasoning"] = reasoning
-    return params
-
-
 def supports_encrypted_reasoning(model_name: str) -> bool:
     """Whether `include: ["reasoning.encrypted_content"]` should be requested for this model."""
     return bool(_ENCRYPTED_REASONING_MODEL_RE.match((model_name or "").strip()))
@@ -169,6 +143,7 @@ def prepare_responses_request(
         responses_kwargs["instructions"] = instructions
 
     input_items = list(leading_items)
+    pending_images: list[dict[str, Any]] = []
     openai_reasoning = supports_encrypted_reasoning(model_name)
     for message in messages:
         # Grok 4.7 always returns encrypted reasoning without an include flag.
@@ -180,12 +155,21 @@ def prepare_responses_request(
             if model_name == "grok-4.7"
             else openai_reasoning and (not source_model or supports_encrypted_reasoning(source_model))
         )
-        for item in message.to_openai_responses_input():
+        for item in message.to_openai_responses_input(provider=provider):
+            # OpenAI replays hosted images as synthetic user messages. Place them
+            # after any parallel function results, including results in later messages.
+            if message.role == "assistant" and item.get("role") == "user":
+                pending_images.append(item)
+                continue
+            if pending_images and item.get("type") != "function_call_output":
+                input_items.extend(pending_images)
+                pending_images.clear()
             if item.get("type") == "reasoning" and item.get("encrypted_content") and not keep_reasoning:
                 continue
             if not openai_reasoning:
                 item = {k: v for k, v in item.items() if k != "phase"}
             input_items.append(item)
+    input_items.extend(pending_images)
     responses_kwargs["input"] = input_items
 
     if tools:

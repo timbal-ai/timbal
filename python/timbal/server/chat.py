@@ -7,6 +7,11 @@ sessions go in the same file) or ``TIMBAL_CHAT_STORE`` names a store
 does not hold is restored on first use, those with work waiting at startup,
 and shutdown keeps them for the next process. Otherwise a request for a
 session another worker (or an earlier process) held is a 404.
+
+With several workers on one store, a wake for a session another worker serves
+is queued in the store's inbox for that worker (``202 {"queued": "inbox",
+"inbox_id"}``) instead of refused with a 409. Messages, and messages from other
+agents, are still a 409 there.
 """
 
 import asyncio
@@ -15,17 +20,33 @@ import json
 import math
 import os
 import time
-from collections.abc import AsyncGenerator, Collection
+from collections.abc import AsyncGenerator, Callable, Collection
 from pathlib import Path
 from typing import Any
 
 import structlog
 from fastapi import APIRouter, HTTPException, Request
-from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
+from fastapi.responses import HTMLResponse, JSONResponse, Response, StreamingResponse
 
-from ..core.chat_session import SEND_MODES, ChatSession
+from ..core.chat_session import (
+    SEND_MODES,
+    ChatSession,
+    check_wake,
+    served_here,
+    served_here_among,
+)
 from ..state.background import BACKGROUND_LOG_GAPPED
-from ..state.chat_store import ChatSessionStore, SessionLeased, SessionNotStored, SqliteChatSessionStore
+from ..state.chat_store import (
+    MAX_INBOX_ITEM_BYTES,
+    MAX_INBOX_KEY_CHARS,
+    ChatSessionStore,
+    InboxFull,
+    SessionLeased,
+    SessionNotStored,
+    SqliteChatSessionStore,
+    process_owner,
+)
+from ..state.chat_store import _encode as _encode_json
 from ..utils import json_response_carries
 
 logger = structlog.get_logger("timbal.server.chat")
@@ -49,6 +70,12 @@ _DISCOVERY_RETRY_S: tuple[float, ...] = (1.0, 2.0, 5.0, 10.0, 30.0)
 # How often sessions skipped at startup (another process still held them) are tried again. None: every
 # third of the store's lease, as often as a live holder renews it.
 _RESTORE_RETRY_S: float | None = None
+# How often every worker looks for its agent's sessions with inbox items waiting (_sweep_inboxes). None: every
+# third of the store's lease.
+_INBOX_SWEEP_S: float | None = None
+# A watch whose restore of its session fails (the run's trace cannot be read) waits twice as long after each failure,
+# up to this many times its round: every worker watches such a session, and each try takes and lets go of its lease.
+_WATCH_BACKOFF_MAX = 8
 
 
 def _session_ttl() -> float:
@@ -69,6 +96,12 @@ def _store_timeout() -> float | None:
     except ValueError:
         timeout = DEFAULT_STORE_TIMEOUT_S
     return timeout if math.isfinite(timeout) and timeout > 0 else None
+
+
+def _within(timeout: float | None) -> str:
+    """The routes' store bound in a message: none (``TIMBAL_CHAT_STORE_TIMEOUT_S`` 0) when the store's own call timed
+    out."""
+    return f"within {timeout:g} s" if timeout is not None else "in time (the store's own call timed out)"
 
 
 def _sessions(request: Request) -> dict[str, ChatSession]:
@@ -192,7 +225,7 @@ async def _restore(request: Request, session_id: str) -> ChatSession | None:
         raise HTTPException(
             status_code=503,
             detail=f"Chat session {session_id!r} could not be restored: the session store did not answer "
-            f"within {timeout:g} s.",
+            f"{_within(timeout)}.",
             headers=_RETRY,
         ) from e
     except LookupError:
@@ -200,13 +233,356 @@ async def _restore(request: Request, session_id: str) -> ChatSession | None:
     except ValueError as e:
         raise HTTPException(status_code=404, detail=str(e)) from e
     except SessionLeased as e:
-        raise HTTPException(status_code=409, detail=f"Chat session {session_id!r} is served by another process.") from e
+        # Another live process (or another server of this one) holds the lease: the 409, at once, as on main.
+        # Only the wake route, which may queue for the session, reads whose it is (_of_this_agent).
+        raise _HeldElsewhere(session_id) from e
     except Exception as e:
         # The store or the run's trace could not be read: nothing was taken over, the stored state stays.
         logger.error("chat_session_restore_failed", session_id=session_id, error=str(e))
         raise HTTPException(
             status_code=503, detail=f"Chat session {session_id!r} could not be restored: {e}", headers=_RETRY
         ) from e
+
+
+class _HeldElsewhere(HTTPException):
+    """Another live process holds the session's lease: a 409, unless the route queues the request for it
+    (:func:`_queue`; only the wake route does)."""
+
+    def __init__(self, session_id: str) -> None:
+        super().__init__(status_code=409, detail=f"Chat session {session_id!r} is served by another process.")
+
+
+def _idempotency_key(request: Request) -> str | None:
+    """The request's ``Idempotency-Key`` header (the wake route): a wake repeated with it is the same item."""
+    key = request.headers.get("idempotency-key")
+    if key is None:
+        return None
+    if not 1 <= len(key) <= MAX_INBOX_KEY_CHARS:
+        raise HTTPException(status_code=400, detail=f"Idempotency-Key must be 1 to {MAX_INBOX_KEY_CHARS} characters.")
+    return key
+
+
+async def _queue(
+    request: Request,
+    session_id: str,
+    held: _HeldElsewhere | None,
+    kind: str,
+    item: dict[str, Any],
+    *,
+    key: str | None = None,
+) -> JSONResponse:
+    """``item`` (checked as the route checks it) queued in the store's inbox for the process that serves the
+    session: ``202 {"queued": "inbox", "inbox_id", "session_id"}``. That process applies it within moments and
+    stores it before it is acked. A store without an inbox: the ``409`` as before.
+
+    ``key`` (the ``Idempotency-Key`` header): a repeat is the same item, for a day after its ack too. A full inbox
+    is a ``429``. A store that does not answer, or fails: ``503`` without ``Retry-After`` (the route's rule: only
+    when nothing was accepted, and the post may have landed); a retry with the same key is the same item."""
+    store = _store(request)
+    if store is None or not store.supports_inbox:
+        assert held is not None  # (a request this process serves comes here only with a store that has an inbox)
+        raise held
+    found = await _oversized(store, session_id, item, key)
+    if found is not None:
+        return _json({"queued": "inbox", "inbox_id": found, "session_id": session_id}, status_code=202)
+    timeout = _store_timeout()
+    agent = _agent(request)
+    try:
+        # The agent, to a store that takes it (one written before ``agent=`` is not handed it): the post then
+        # checks it in its own write. _restore checked it already, by the snapshot.
+        mine = {"agent": agent.name} if _posts_take_agent(store) else {}
+        posted = store.post_inbox(session_id, kind, item, idempotency_key=key, **mine)
+        inbox_id = await asyncio.wait_for(posted, timeout)
+    except LookupError as e:
+        raise HTTPException(status_code=404, detail=f"No chat session {session_id!r}.") from e
+    except InboxFull as e:
+        raise HTTPException(status_code=429, detail=str(e), headers=_RETRY) from e
+    except (ValueError, TypeError) as e:
+        raise HTTPException(status_code=400, detail=str(e)) from e
+    except Exception as e:
+        hung = isinstance(e, TimeoutError)
+        why = f"The session store did not answer {_within(timeout)}" if hung else f"The session store failed: {e}"
+        logger.error("chat_session_inbox_post_failed", session_id=session_id, kind=kind, error=why)
+        then = (
+            "a retry with the same Idempotency-Key is the same item"
+            if key is not None
+            else "do not resend (an Idempotency-Key makes a retry safe)"
+        )
+        _watch_queued(request.app, agent, store, session_id)  # if it was
+        raise HTTPException(status_code=503, detail=f"{why}. It may have been queued: {then}.") from e
+    _watch_queued(request.app, agent, store, session_id)
+    return _json({"queued": "inbox", "inbox_id": inbox_id, "session_id": session_id}, status_code=202)
+
+
+async def _oversized(store: ChatSessionStore, session_id: str, item: dict[str, Any], key: str | None) -> str | None:
+    """None when ``item`` fits in the inbox. One larger than an item may be (``MAX_INBOX_ITEM_BYTES``: read back whole
+    by the session's owner, up to the inbox's cap of items, bounded as the platform's routes are) is a ``413``, unless
+    ``key`` names an item already accepted: that item's id, whatever this body holds (a key is one item per session,
+    as a post with it finds). ``400`` for an item JSON cannot carry (``_answerable`` refused it first)."""
+    try:
+        size = _queued_size(item)
+    except (TypeError, ValueError, UnicodeEncodeError) as e:
+        raise HTTPException(status_code=400, detail=f"The request cannot be queued: {e}") from e
+    if size <= MAX_INBOX_ITEM_BYTES:
+        return None
+    found = await _bounded(store.find_inbox_key(session_id, key), session_id) if key is not None else None
+    if found is None:
+        raise HTTPException(
+            status_code=413,
+            detail=f"The request is {size} bytes as queued; a queued request holds at most {MAX_INBOX_ITEM_BYTES}.",
+        )
+    return found[0]
+
+
+def _restore_soon(app: Any, agent: Any, store: ChatSessionStore, session_id: str) -> None:
+    """A keyed retry answered from the store needs nothing of the session, and asks for it all the same, as any
+    request does: one nobody serves (its owner died as its turn ran, or let it go) is restored here in the
+    background, so that its dead turn is recovered and what waits is applied, as a request that looked the session
+    up did at once. Best effort, off the retry's answer: a session this worker cannot restore is left to one that can
+    (a watch, the sweep, a start), and is logged. Cancelled at shutdown."""
+    if getattr(app.state, "chat_closing", False):
+        return
+    tasks: set[asyncio.Task] | None = getattr(app.state, "chat_restoring_soon", None)
+    if tasks is None:
+        tasks = app.state.chat_restoring_soon = set()
+
+    async def restore() -> None:
+        try:
+            if not await _held(store, session_id):
+                await asyncio.wait_for(_restore_once(app, agent, store, session_id), _STARTUP_DISCOVERY_S)
+        except (SessionLeased, LookupError):
+            pass  # served elsewhere now, or gone
+        except Exception as e:
+            logger.warning("chat_session_restore_failed", session_id=session_id, error=str(e) or type(e).__name__)
+
+    task = asyncio.get_running_loop().create_task(restore())
+    tasks.add(task)
+    task.add_done_callback(tasks.discard)
+
+
+async def _of_this_agent(request: Request, session_id: str) -> None:
+    """The wake route's check before it queues for a session another worker holds, or answers a key: the stored
+    session is open and this agent's, from its snapshot (a read, no lease), else the ``404``. Several agents can share
+    a store, and the lease is met before whose session it is; a wake queued for another agent's session would be run
+    by that agent. A read that fails or does not answer in the routes' bound is a ``503`` with ``Retry-After``."""
+    snapshot = await _bounded(_store(request).load(session_id), session_id)
+    if snapshot is None or snapshot.closed or snapshot.agent != _agent(request).name:
+        raise HTTPException(status_code=404, detail=f"No chat session {session_id!r}.")
+
+
+def _queued_size(item: dict[str, Any]) -> int:
+    """How many bytes ``item`` takes as the store writes it (its own JSON encoding, UTF-8)."""
+    return len(_encode_json(item).encode("utf-8"))
+
+
+def _posts_take_agent(store: ChatSessionStore) -> bool:
+    """Whether the store's ``post_inbox`` takes ``agent=`` by name (``**kwargs`` may not hand it on)."""
+    import inspect
+
+    try:
+        return "agent" in inspect.signature(store.post_inbox).parameters
+    except (TypeError, ValueError):
+        return False
+
+
+def _watch_queued(app: Any, agent: Any, store: ChatSessionStore, session_id: str, *, posted: bool = True) -> None:
+    """After queuing for a session (or a post that may have landed): the worker that serves it, this one or
+    another, may let it go (idle reaping, a shutdown) before it takes the item, and nothing else would restore the
+    session until a request asked for it or a server started. So this worker watches it (``_watch_inbox``) until
+    nothing waits in its inbox. One per session. ``posted``: a post was answered (counted for a watch reading the
+    inbox empty meanwhile); False for the sweep, which found items waiting and has nothing to count."""
+    if getattr(app.state, "chat_closing", False):
+        return
+    # Made once and kept: a running watch holds these, and one made anew when found empty (``or {}``) was another
+    # dict it never read (a post's count was lost on it).
+    watches: dict[str, asyncio.Task] | None = getattr(app.state, "chat_queued_watch", None)
+    if watches is None:
+        watches = app.state.chat_queued_watch = {}
+    # Counted for the watch that lives: one reading the inbox empty as this post lands looks again before it ends.
+    posts: dict[str, int] | None = getattr(app.state, "chat_queued_posts", None)
+    if posts is None:
+        posts = app.state.chat_queued_posts = {}
+    if posted:
+        posts[session_id] = posts.get(session_id, 0) + 1
+    task = watches.get(session_id)
+    if task is not None and not task.done():
+        return
+    watch = _watch_inbox(app, agent, store, session_id, posts)
+    task = watches[session_id] = asyncio.get_running_loop().create_task(watch)
+    task.add_done_callback(lambda done: _watch_done(watches, posts, session_id, done))
+
+
+async def _watch_inbox(app: Any, agent: Any, store: ChatSessionStore, session_id: str, posts: dict[str, int]) -> None:
+    """Every third of a lease, while items wait in the session's inbox: nothing to do while this process serves the
+    session (its drain takes them) or another live one does (its lease holds); restored here once it is free, which
+    applies them. Ends once nothing waits, whatever other work the session has (a turn, a parked question): its
+    owner's own business, and each round of a restore attempt is a write to the store. Not on a read that a post
+    counted in ``posts`` (:func:`_watch_queued`) came after: that read may be older than the post, which left the
+    session to this watch. A restore that fails (also one this agent cannot make as it is configured, ``ValueError``)
+    is tried again after twice the wait each time, up to ``_WATCH_BACKOFF_MAX`` times its round, by a watch that stays
+    (the sweep would only start it again): every worker watches such a session, and each try is a lease taken and let
+    go."""
+    interval = _RESTORE_RETRY_S if _RESTORE_RETRY_S is not None else max(store.lease_ttl_s / 3, 0.05)
+    backoff, said = 1, None
+    while not getattr(app.state, "chat_closing", False):
+        await asyncio.sleep(interval * backoff)
+        if getattr(app.state, "chat_closing", False):
+            return
+        try:
+            seen = posts.get(session_id, 0)
+            if not await asyncio.wait_for(store.inbox_waiting(session_id), _STARTUP_DISCOVERY_S):
+                if posts.get(session_id, 0) != seen:
+                    continue  # a post answered while it read: looked at again
+                return
+            sessions = _app_sessions(app)
+            current = sessions.get(session_id)
+            if current is not None:
+                if not current.handed_off:
+                    continue  # served here: its drain takes them
+                # Let go or lost, and maybe still closing: a copy made now would be bound to the task store while
+                # this one still holds it (its turn may still run), as _session() waits for too.
+                await asyncio.wait_for(current.wait_closed(), _STARTUP_DISCOVERY_S)
+                if sessions.get(session_id) is current:
+                    sessions.pop(session_id)
+            if await _held(store, session_id):
+                # A live owner serves it: another process (its lease), or another server of this one (which shares
+                # this process's lease owner, so the lease cannot say: its own record does). Its drain takes them.
+                # Looked at, not taken and let go: a write per round. A lease this process holds with no copy here
+                # serving it (a release that did not happen as a copy was let go) holds nothing up.
+                backoff, said = 1, None
+                continue
+            await asyncio.wait_for(_restore_once(app, agent, store, session_id), _STARTUP_DISCOVERY_S)
+            backoff, said = 1, None
+        except SessionLeased:
+            backoff, said = 1, None
+            continue  # another worker serves it
+        except LookupError:
+            return  # gone
+        except Exception as e:  # (a timeout included) looked at again, later each time
+            backoff = min(backoff * 2, max(_WATCH_BACKOFF_MAX, 1))
+            error = str(e) or type(e).__name__
+            if error != said:  # once per cause, not once a round
+                said = error
+                logger.warning("chat_session_inbox_watch_failed", session_id=session_id, error=error)
+
+
+async def _sweep_inboxes(app: Any, agent: Any, store: ChatSessionStore) -> None:
+    """Every third of a lease, in every worker: the agent's sessions with items waiting in their inbox, each watched
+    (:func:`_watch_inbox`) unless this process serves it. The worker that queued an item watches its session only
+    while it lives: one that shut down or died before the item was applied (its owner let the session go first,
+    or it was that owner) left the item to the next request for the session, or the next server to start. Here
+    any running worker of the agent finds it, and restores the session once nobody holds it."""
+    said: str | None = None
+    while not getattr(app.state, "chat_closing", False):
+        interval = _INBOX_SWEEP_S if _INBOX_SWEEP_S is not None else max(store.lease_ttl_s / 3, 0.05)
+        await asyncio.sleep(interval)
+        if getattr(app.state, "chat_closing", False):
+            return
+        try:
+            # A lease this process holds counts only where a copy here serves the session (served_here, below).
+            unheld = store.unheld_sessions_with_items(agent.name, ignoring=process_owner())
+            waiting = await asyncio.wait_for(unheld, _STARTUP_DISCOVERY_S)
+        except Exception as e:
+            error = str(e) or type(e).__name__
+            if error != said:  # once per cause, not once a round for as long as the store is away
+                said = error
+                logger.warning("chat_session_inbox_sweep_failed", error=error)
+            continue
+        sessions = _app_sessions(app)
+        # Served by this server (not a copy let go): its drain takes them.
+        waiting = [sid for sid in waiting if (current := sessions.get(sid)) is None or current.handed_off]
+        try:
+            # Served by another server of this process: the store's file found once for the round, off the loop.
+            served = await asyncio.wait_for(served_here_among(store, waiting), _STARTUP_DISCOVERY_S) if waiting else ()
+        except Exception as e:
+            error = str(e) or type(e).__name__
+            if error != said:
+                said = error
+                logger.warning("chat_session_inbox_sweep_failed", error=error)
+            continue
+        said = None
+        app.state.chat_inbox_sweeps = getattr(app.state, "chat_inbox_sweeps", 0) + 1
+        for session_id in waiting:
+            if session_id not in served:  # (served here, by this server or another of this process: its drain)
+                _watch_queued(app, agent, store, session_id, posted=False)
+
+
+def _watch_done(watches: dict[str, asyncio.Task], posts: dict[str, int], session_id: str, task: asyncio.Task) -> None:
+    if watches.get(session_id) is task:
+        del watches[session_id]
+        posts.pop(session_id, None)  # (a watch that took its place keeps the count)
+    if not task.cancelled():
+        task.exception()  # retrieved (it logs what it meets)
+
+
+async def _apply_queued(session: ChatSession) -> bool:
+    """The wakes other workers queued for the session, applied before the route takes its own
+    (:meth:`ChatSession.apply_queued`), within the routes' store bound. When that cannot be read the wake is not
+    taken (taken, it could be superseded by an older one queued with its ``key``): ``503`` with ``Retry-After``,
+    since nothing of it was accepted. False: the store says another process holds the session now (this copy has
+    let it go), and the route queues the wake for that one, as for any session another worker serves."""
+    timeout = _store_timeout()
+    try:
+        await asyncio.wait_for(session.apply_queued(), timeout)
+    except SessionLeased:
+        return False
+    except Exception as e:
+        hung = isinstance(e, TimeoutError)
+        why = f"not done {_within(timeout)}" if hung else f"the session store failed: {e}"
+        logger.error("chat_session_inbox_read_failed", session_id=session.id, error=why)
+        raise HTTPException(
+            status_code=503,
+            detail=f"What other workers queued for the session could not be applied first ({why}). Nothing was "
+            "accepted: retry.",
+            headers=_RETRY,
+        ) from e
+    # Let go meanwhile (another request found the lease gone, idle reaping): this copy takes nothing more.
+    return not session.handed_off
+
+
+class _LetGo(Exception):
+    """The copy a route was using was let go (another process took the session, or it was closed and kept for the
+    next one) before the wake was stored here: nothing of it is (a copy let go writes nothing more), so the route
+    queues it for whoever serves the session now."""
+
+
+async def _stored_here(request: Request, session: ChatSession, mark: int, undo: Callable[[], bool]) -> None:
+    """:func:`_stored` for a wake the route took itself. :class:`_LetGo` when the copy was let go before the wake
+    was stored, with a store that has an inbox (without one, the ``409`` as before): nothing of it is stored, and
+    the route queues it for whoever serves the session now. Stored before it was let go, it stands; a write that may
+    hold it still out is a ``503`` that says not to resend.
+
+    ``undo`` takes the wake back. Not taken back at once, it is held by a turn that never started (its start waits
+    on the same save): the copy is waited for until it is done closing, which drops what such a turn took, so that
+    it does not come back with a restore in this process next to the queued item. No run starts with it meanwhile:
+    a turn's start is stored first, and that write would have stored the wake too (``stored_since``)."""
+    try:
+        await _stored(session, mark, undo)
+    except HTTPException as e:
+        if e.status_code != 409 or not session.handed_off or not _has_inbox(request):
+            raise
+        if session.stored_since(mark):
+            return  # whoever restores the session has it
+        if session.may_be_stored(mark):
+            raise HTTPException(
+                status_code=503,
+                detail=f"Chat session {session.id!r} moved to another process while this was stored: it may have "
+                "been stored. Do not resend.",
+            ) from e
+        if not undo():
+            try:
+                await asyncio.wait_for(session.wait_closed(), _store_timeout())
+            except TimeoutError:
+                raise _taken_here(session) from e  # still held where this cannot see: it may come back here
+        raise _LetGo from e
+
+
+def _taken_here(session: ChatSession) -> HTTPException:
+    return HTTPException(
+        status_code=503,
+        detail=f"Chat session {session.id!r} moved to another process after this was taken here: it may not "
+        "survive the move. Do not resend.",
+    )
 
 
 def _app_sessions(app: Any) -> dict[str, ChatSession]:
@@ -226,8 +602,9 @@ async def _restore_once(app: Any, agent: Any, store: ChatSessionStore, session_i
         return current
     if getattr(state, "chat_closing", False):
         raise RuntimeError("The server is shutting down.")
-    restoring: dict[str, asyncio.Task] = getattr(state, "chat_restoring", None) or {}
-    state.chat_restoring = restoring
+    restoring: dict[str, asyncio.Task] | None = getattr(state, "chat_restoring", None)
+    if restoring is None:
+        restoring = state.chat_restoring = {}
     task = restoring.get(session_id)
     if task is None:
         task = restoring[session_id] = asyncio.ensure_future(_restore_into(app, agent, store, session_id))
@@ -277,6 +654,9 @@ async def restore_chat_sessions(app: Any) -> list[str]:
     if store is None:
         return []
     _app_sessions(app)  # the map exists from here on, whether or not the store can be read yet
+    if store.supports_inbox:
+        # What a worker queued and then left with nobody watching it (it shut down first) is found by the others.
+        app.state.chat_inbox_sweep = asyncio.get_running_loop().create_task(_sweep_inboxes(app, runnable, store))
     try:
         # Bounded: a store that hangs (a stalled network mount) must not hold the server's start either.
         session_ids = await asyncio.wait_for(store.list_ids(with_work=True), _STARTUP_DISCOVERY_S)
@@ -376,8 +756,12 @@ async def _retry_restores(app: Any, agent: Any, store: ChatSessionStore, session
                 continue
             try:
                 snapshot = await asyncio.wait_for(store.load(session_id), _STARTUP_DISCOVERY_S)
-                if snapshot is None or not snapshot.has_work():
+                if snapshot is None or not (snapshot.has_work() or await _has_items(store, session_id)):
                     waiting.remove(session_id)
+                    continue
+                if await _held(store, session_id):
+                    # A live owner serves it and clears its work: looked at, not taken and let go (two writes a
+                    # round for as long as its work waits), as the inbox watch does.
                     continue
                 # Shielded (_restore_once): given up here, it goes on, and its session is in the map (found
                 # at the top of a later round) once the store answers.
@@ -400,6 +784,25 @@ async def _retry_restores(app: Any, agent: Any, store: ChatSessionStore, session
             else:
                 waiting.remove(session_id)
                 logger.info("chat_session_restored_late", session_id=session_id)
+
+
+async def _has_items(store: ChatSessionStore, session_id: str) -> bool:
+    """Whether items wait in the session's inbox: what ``list_ids(with_work=True)`` counts as work too. Asked of
+    the session's own inbox (nothing but the lease holder may pull), not by listing the store."""
+    if not store.supports_inbox:
+        return False
+    return await asyncio.wait_for(store.inbox_waiting(session_id), _STARTUP_DISCOVERY_S) > 0
+
+
+async def _held(store: ChatSessionStore, session_id: str) -> bool:
+    """Whether a live owner serves the session: another process (its lease), or another server of this one (which
+    shares this process's lease owner, so the lease cannot say: the process's own record does). A read: what looks
+    before it takes a lease (a lease this process holds with no copy here serving it, a release that did not happen
+    as a copy was let go, holds nothing up)."""
+    held = store.lease_held(session_id, ignoring=process_owner())
+    if await asyncio.wait_for(held, _STARTUP_DISCOVERY_S):
+        return True
+    return await asyncio.wait_for(served_here(store, session_id), _STARTUP_DISCOVERY_S)
 
 
 def _agent(request: Request) -> Any:
@@ -439,8 +842,11 @@ async def close_chat_sessions(app: Any) -> None:
     recovered there."""
     app.state.chat_closing = True  # no restore starts from here on
     timeout = _store_timeout()
-    for name in ("chat_discovery", "chat_restore_retry"):
-        task = getattr(app.state, name, None)
+    watches = list((getattr(app.state, "chat_queued_watch", None) or {}).items())
+    names = ("chat_discovery", "chat_restore_retry", "chat_inbox_sweep")
+    named = [(name, getattr(app.state, name, None)) for name in names]
+    named += [("chat_restoring_soon", task) for task in list(getattr(app.state, "chat_restoring_soon", None) or ())]
+    for name, task in named + [(f"chat_queued_watch:{session_id}", task) for session_id, task in watches]:
         if task is not None and not task.done():
             task.cancel()
             # Not `await task`: it may be inside a store call that does not end when it is cancelled.
@@ -517,7 +923,7 @@ async def _stored(session: ChatSession, mark: int, undo: Any = None, *, taken: s
         if session.stored_since(mark):
             return
         hung = isinstance(e, TimeoutError)
-        why = f"The session store did not answer within {timeout:g} s" if hung else str(e)
+        why = f"The session store did not answer {_within(timeout)}" if hung else str(e)
         if hung:
             logger.error("chat_session_store_timeout", session_id=session.id, timeout_s=timeout)
             if session.may_be_stored(mark):
@@ -647,7 +1053,7 @@ async def create_session(request: Request) -> JSONResponse:
     except (SessionNotStored, SessionLeased, TimeoutError) as e:
         if isinstance(e, SessionLeased) or not session.stored_since(mark):
             hung = isinstance(e, TimeoutError)
-            why = f"The session store did not answer within {timeout:g} s" if hung else str(e)
+            why = f"The session store did not answer {_within(timeout)}" if hung else str(e)
             # Never acknowledged: nothing of it stays here. With a store that hangs the close does not wait
             # for it again; a row its first write may still leave is one nobody was given the id of.
             await session.close(store_timeout=0.0 if hung else timeout)
@@ -720,6 +1126,22 @@ async def send_message(request: Request, session_id: str) -> JSONResponse:
     )
 
 
+async def _session_or_held(request: Request, session_id: str) -> tuple[ChatSession | None, _HeldElsewhere | None]:
+    """The session, or None and why when another live process serves it and the store has an inbox (the wake route
+    queues the wake). Without an inbox the ``409`` comes first, before the body is read, as before the inbox."""
+    try:
+        return await _session(request, session_id), None
+    except _HeldElsewhere as error:
+        if not _has_inbox(request):
+            raise
+        return None, error
+
+
+def _has_inbox(request: Request) -> bool:
+    store = _store(request)
+    return store is not None and store.supports_inbox
+
+
 _REJECTED_STATUS = {"not_accepted": 403, "blocked": 403, "closed": 409, "invalid": 422, "unknown": 404}
 
 
@@ -768,6 +1190,19 @@ async def agent_message(request: Request, session_id: str) -> JSONResponse:
     return _json(receipt, status_code=202)
 
 
+async def _bounded(call: Any, session_id: str) -> Any:
+    """A store call a route makes, within the routes' store bound: ``503`` with ``Retry-After`` when it fails
+    (the call this is for, a lookup, changes nothing)."""
+    timeout = _store_timeout()
+    try:
+        return await asyncio.wait_for(call, timeout)
+    except Exception as e:
+        hung = isinstance(e, TimeoutError)
+        why = f"The session store did not answer {_within(timeout)}" if hung else f"The session store failed: {e}"
+        logger.error("chat_session_inbox_read_failed", session_id=session_id, error=why)
+        raise HTTPException(status_code=503, detail=f"{why}. Nothing was accepted: retry.", headers=_RETRY) from e
+
+
 @router.post("/sessions/{session_id}/wake")
 async def wake_session(request: Request, session_id: str) -> JSONResponse:
     """Start a turn for the application: ``{"text", "key"?, "tool_policy"?, "silent_ok"?, "trigger"?}``.
@@ -776,21 +1211,85 @@ async def wake_session(request: Request, session_id: str) -> JSONResponse:
     tool, a list of names only those. The wake runs once the user has nothing
     pending, as a turn of its own, and may stay silent. ``trigger`` (an object)
     is merged into the turn's root ``metadata.trigger`` (a routine fire's ids).
+
+    For a session another worker serves: checked as the session would check it,
+    then queued in the store's inbox for that worker (``202 {"queued": "inbox",
+    "inbox_id", "session_id"}``, :func:`_queue`). With an ``Idempotency-Key`` it
+    goes through the inbox on every worker, the one serving the session too: a
+    retry with the key is the same item (the same ``inbox_id``) whichever worker
+    it reaches, for a day after it was applied, answered from the store before
+    the session is looked up (a retry needs nothing of it). A new keyed wake is
+    checked whole first (a bad key or body is a ``400``, one larger than an item
+    may be a ``413``): the lookup, where nobody holds the session, restores it.
     """
-    session = await _session(request, session_id)
+    key = _idempotency_key(request) if _has_inbox(request) else None
+    if key is not None:
+        body = await _body(request)
+        text, policy, trigger = _wake_fields(body)
+        item = _checked_wake_item(body, text, policy, trigger)
+        here = _sessions(request).get(session_id)
+        if here is not None and here.closed and not here.handed_off:
+            # Being closed and not kept (a DELETE): gone from the moment its close started, as _session answers it,
+            # though the item its key names may still be stored until the close's save drops it.
+            raise HTTPException(status_code=404, detail=f"No chat session {session_id!r}.")
+        elsewhere = here is None or here.handed_off
+        if elsewhere:
+            await _of_this_agent(request, session_id)  # (a session served here is this agent's)
+        store = _store(request)
+        found = await _bounded(store.find_inbox_key(session_id, key), session_id)
+        if found is not None:
+            # A retry: the item it was given, whatever this body holds and whoever serves the session now. Looked
+            # up after the session, restoring it was in the way (a worker that cannot restore it answered 404).
+            inbox_id, acked = found
+            if not acked:
+                _watch_queued(request.app, _agent(request), store, session_id)  # still waiting: watched, as its post
+            if elsewhere:
+                _restore_soon(request.app, _agent(request), store, session_id)
+            return _json({"queued": "inbox", "inbox_id": inbox_id, "session_id": session_id}, status_code=202)
+        await _oversized(store, session_id, item, None)  # a new key: refused before anything is done for it
+        session, held = await _session_or_held(request, session_id)
+        return await _queue(request, session_id, held, "wake", item, key=key)
+    session, held = await _session_or_held(request, session_id)
     body = await _body(request)
-    _answerable(body, "The wake", ("text", "key", "tool_policy", "trigger"))  # (silent_ok: made a bool)
-    text = body.get("text")
-    if not isinstance(text, str):
-        raise HTTPException(status_code=400, detail="'text' must be a string.")
-    if body.get("key") is not None and not isinstance(body["key"], str):
-        raise HTTPException(status_code=400, detail="'key' must be a string or null.")
-    policy = body.get("tool_policy", "read_only")
-    if policy is not None and not (policy == "read_only" or isinstance(policy, list)):
-        raise HTTPException(status_code=400, detail="'tool_policy' must be 'read_only', a list of tool names, or null.")
-    trigger = body.get("trigger")
-    if trigger is not None and not isinstance(trigger, dict):
-        raise HTTPException(status_code=400, detail="'trigger' must be an object.")
+    text, policy, trigger = _wake_fields(body)
+    if session is not None:
+        # A wake queued earlier comes first (of two with the same ``key`` the later one stands); and a copy that
+        # finds its lease gone has let the session go: the wake is queued for the process that holds it now.
+        if await _apply_queued(session):
+            try:
+                return await _wake_here(request, session, body, text, policy, trigger)
+            except _LetGo:
+                pass  # let go meanwhile: queued for whoever serves it now
+        held = _HeldElsewhere(session_id)
+    else:
+        await _of_this_agent(request, session_id)  # another worker's: whose it is, before anything is queued for it
+    return await _queue(request, session_id, held, "wake", _checked_wake_item(body, text, policy, trigger))
+
+
+def _checked_wake_item(body: dict[str, Any], text: Any, policy: Any, trigger: Any) -> dict[str, Any]:
+    """:func:`_wake_item`, or the ``400`` for a wake the session would refuse."""
+    try:
+        return _wake_item(body, text, policy, trigger)
+    except (ValueError, TypeError) as e:
+        raise HTTPException(status_code=400, detail=str(e)) from e
+
+
+def _wake_item(body: dict[str, Any], text: Any, policy: Any, trigger: Any) -> dict[str, Any]:
+    """The wake as the inbox holds it: what :func:`check_wake` took (trimmed text and key, the trigger as JSON gives
+    it back), not the body as it came. Raises what it raises."""
+    text, wake_key, _, trigger = check_wake(text, key=body.get("key"), tool_policy=policy, trigger=trigger)
+    return {
+        "text": text,
+        "key": wake_key,
+        "tool_policy": policy,
+        "silent_ok": bool(body.get("silent_ok", True)),
+        "trigger": trigger,
+    }
+
+
+async def _wake_here(
+    request: Request, session: ChatSession, body: dict[str, Any], text: str, policy: Any, trigger: Any
+) -> JSONResponse:
     try:
         wake_id = session.wake(
             text,
@@ -803,9 +1302,27 @@ async def wake_session(request: Request, session_id: str) -> JSONResponse:
         # TypeError: a trigger a durable session cannot store (the body parser lets NaN through).
         raise HTTPException(status_code=400, detail=str(e)) from e
     except RuntimeError as e:
+        if session.handed_off and _has_inbox(request):
+            raise _LetGo from e  # closed and kept since the route found it: nothing was queued
         raise HTTPException(status_code=409, detail=str(e)) from e
-    await _stored(session, session.mark(), lambda: session.withdraw(wake_id))
+    await _stored_here(request, session, session.mark(), lambda: session.withdraw(wake_id))
     return _json({"wake_id": wake_id, "busy": session.busy}, status_code=202)
+
+
+def _wake_fields(body: dict[str, Any]) -> tuple[str, Any, Any]:
+    _answerable(body, "The wake", ("text", "key", "tool_policy", "trigger"))  # (silent_ok: made a bool)
+    text = body.get("text")
+    if not isinstance(text, str):
+        raise HTTPException(status_code=400, detail="'text' must be a string.")
+    if body.get("key") is not None and not isinstance(body["key"], str):
+        raise HTTPException(status_code=400, detail="'key' must be a string or null.")
+    policy = body.get("tool_policy", "read_only")
+    if policy is not None and not (policy == "read_only" or isinstance(policy, list)):
+        raise HTTPException(status_code=400, detail="'tool_policy' must be 'read_only', a list of tool names, or null.")
+    trigger = body.get("trigger")
+    if trigger is not None and not isinstance(trigger, dict):
+        raise HTTPException(status_code=400, detail="'trigger' must be an object.")
+    return text, policy, trigger
 
 
 @router.post("/sessions/{session_id}/interrupt")
@@ -845,6 +1362,33 @@ async def resume_session(request: Request, session_id: str) -> JSONResponse:
         raise HTTPException(status_code=409, detail=str(e)) from e
     await _stored(session, session.mark(), lambda: session.withdraw_answers(values))
     return _json({"resumed": True}, status_code=202)
+
+
+@router.get("/sessions/{session_id}/log/{seq}/images/{index}")
+async def session_image(request: Request, session_id: str, seq: int, index: int) -> Response:
+    """Serve the picture bytes from a session's live LLM event when its persisted file is local."""
+    from ..types.content import HostedImageContent
+    from ..types.events import OutputEvent
+    from ..types.message import Message
+
+    session = await _session(request, session_id, allow_closed=True)
+    events, cursor, gapped = session.log.read(seq - 1, 1)
+    if seq < 1 or index < 0 or gapped or not events or cursor != seq:
+        raise HTTPException(404)
+    event = events[0]
+    if not isinstance(event, OutputEvent) or not event.path.endswith(".llm") or not isinstance(event.output, Message):
+        raise HTTPException(404)
+    blocks = event.output.content
+    if index >= len(blocks) or not isinstance(blocks[index], HostedImageContent):
+        raise HTTPException(404)
+    file = blocks[index].file
+    if file.__source_scheme__ != "bytes" or file.__content_type__ not in {"image/png", "image/jpeg", "image/webp"}:
+        raise HTTPException(404)
+    position = file.tell()
+    file.seek(0)
+    data = file.read()
+    file.seek(position)
+    return Response(data, media_type=file.__content_type__, headers={"Cache-Control": "private, no-store"})
 
 
 @router.get("/sessions/{session_id}/log")

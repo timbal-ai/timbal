@@ -126,7 +126,11 @@ setTimeout(() => {
   JSON.parse(process.argv[3]).forEach((event, n) => source.onmessage({ data: JSON.stringify(event), lastEventId: String(n + 1) }));
   const cards = byId.timeline.children.filter((node) => node.className.split(" ").includes("tool"));
   // A card's head is: icon, name, state.
-  console.log(JSON.stringify(cards.map((card) => card.children[0].children.slice(1).map((part) => part.textContent))));
+  console.log(JSON.stringify(cards.map((card) => {
+    const labels = card.children[0].children.slice(1).map((part) => part.textContent);
+    const result = card.children[1].children.at(-1);
+    return [...labels, ...result.children.filter((node) => node.tag === "img").map((img) => img.src)];
+  })));
 }, 50);
 """
 
@@ -179,6 +183,40 @@ def _run_events(run_id="r1"):
             "OUTPUT", call, f"agent.{name}", status={"code": "success"}, output="found", t0=0, t1=5
         ),
     }
+
+
+def test_playground_closes_hosted_image_card_and_serves_its_local_picture(client, tmp_path):
+    from timbal.types.content import responses_content
+    from timbal.types.events import OutputEvent
+    from timbal.types.message import Message
+    from timbal.utils import dump
+
+    session_id = open_session(client)
+    session = client.app.state.chat_sessions[session_id]
+    raw = {"id": "ig_1", "type": "image_generation_call", "status": "completed", "result": "iVBORw0KGgo="}
+    output = Message(role="assistant", content=[responses_content(raw)])
+    event = OutputEvent(
+        run_id="r1", call_id="llm1", parent_call_id="root", path="agent.llm",
+        status={"code": "success"}, output=output, t0=0, t1=1,
+    )
+    event._output_dump = client.portal.call(dump, output)
+    client.portal.call(session.log.put_nowait, event)
+    seq = session.log.cursor_end
+    url = f"/chat/sessions/{session_id}/log/{seq}/images/0"
+    shown = client.get(url)
+    assert shown.status_code == 200 and shown.headers["content-type"] == "image/png"
+    assert shown.content == bytes.fromhex("89504e470d0a1a0a")
+    assert client.get(url[:-1] + "1").status_code == 404
+    other = open_session(client)
+    assert client.get(url.replace(session_id, other)).status_code == 404
+
+    e = _run_events()
+    delta = e["llm_calls"]("llm1", "ig_1", "generate_image")
+    delta["item"]["is_server_tool_use"] = True
+    events = [e["turn"], e["root"], e["llm_start"]("llm1"), delta, event.model_dump()]
+    assert _playground_tool_cards(client, tmp_path, events) == [
+        ["generate_image", "done", "http://playground.test/chat/sessions/abc123/log/5/images/0"]
+    ]
 
 
 def test_the_playground_does_not_give_a_cut_calls_card_to_the_next_call(client, tmp_path):

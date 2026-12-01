@@ -150,6 +150,7 @@
   .tool-head .state.bad { color: var(--danger); }
   .tool-head .state.run { color: var(--info); }
   .tool-body { display: none; border-top: 1px solid var(--border); padding: 0.5rem 0.7rem; background: var(--surface-2); }
+  .tool-body img { max-width: 100%; max-height: 70vh; object-fit: contain; }
   .tool.open .tool-body { display: block; }
   .tool-body .k { font-size: 0.625rem; font-weight: 700; text-transform: uppercase; letter-spacing: 0.06em; color: var(--text-muted); margin: 0.3rem 0 0.15rem; }
   pre { font-family: var(--mono); font-size: 0.75rem; white-space: pre-wrap; word-break: break-word; }
@@ -614,7 +615,7 @@
     setStatus();
   }
 
-  function onRunEvent(d) {
+  function onRunEvent(d, seq) {
     const turn = S.turns[d.run_id];
     if (!turn) return;
     if (d.type === "START" && d.parent_call_id === null) { turn.rootCallId = d.call_id; return; }
@@ -677,9 +678,32 @@
       });
       // Anthropic results name their call (tool_use_id); OpenAI's tool_search_output follows its call.
       let openaiSearch = null;
-      content.forEach((c) => {
-        const v = c.type === "custom" ? c.value : null;
+      content.forEach((c, index) => {
+        const v = c.type === "file" ? c.image_generation_call : c.type === "custom" ? c.value : null;
         if (!v) return;
+        if (v.type === "image_generation_call") {
+          const t = toolCard(d.run_id, v.id, "generate_image", {}, true);
+          t.resultLabel.hidden = false;
+          t.result.textContent = "";
+          let src = null;
+          if (typeof c.file === "string") {
+            src = /^(https:\/\/|data:image\/(?:png|jpeg|webp);base64,)/i.test(c.file) ? c.file
+                : api(`/${S.sessionId}/log/${seq}/images/${index}`);
+          } else if (v.result) {
+            const mime = v.result.startsWith("/9j/") ? "jpeg" : v.result.startsWith("UklGR") ? "webp" : "png";
+            src = `data:image/${mime};base64,${v.result}`;
+          }
+          t.state.className = src ? "state ok" : "state bad";
+          t.state.textContent = src ? "done" : (v.status || "no image");
+          if (src) {
+            const img = el("img");
+            img.alt = "Generated image";
+            img.src = src;
+            t.result.appendChild(img);
+            t.card.classList.add("open");
+          }
+          return;
+        }
         if (v.tool_use_id) serverResult(v);
         else if (v.type === "tool_search_call") {
           openaiSearch = v.id;
@@ -846,7 +870,7 @@
       try { d = JSON.parse(msg.data); } catch { return; }
       logItem(msg.lastEventId, d);
       if (d.type === "SESSION") onSession(d);
-      else onRunEvent(d);
+      else onRunEvent(d, msg.lastEventId);
     };
     es.addEventListener("gapped", () => note("some events are no longer in the log (dropped, or the server restarted)", "warn"));
     refreshState();
