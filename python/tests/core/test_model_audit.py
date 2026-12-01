@@ -68,14 +68,20 @@ def test_summary_does_not_count_unverified_models_as_available(audit, capsys):
     assert "unverified, not confirmed available" in output
 
 
-def test_reroute_date_is_serializable_in_model_listing(monkeypatch, capsys):
+def test_google_model_listing_serializes_the_probed_alias(monkeypatch, capsys):
     from timbal.codegen.__main__ import main
 
     monkeypatch.setattr(sys, "argv", ["timbal-codegen", "get-models", "--provider", "google"])
     main()
     models = json.loads(capsys.readouterr().out)["models"]
     flash = next(model for model in models if model["id"] == "google/gemini-2.5-flash")
-    assert flash["routes_from"] == "2026-12-01"
+    assert "none" in flash["reasoning_efforts"] and "xhigh" in flash["reasoning_efforts"]
+
+
+@pytest.mark.parametrize("date_literal, valid", [('"2026-12-01"', True), ("2026-12-01", False)])
+def test_reroute_dates_must_be_json_serializable(audit, date_literal, valid):
+    model = yaml.safe_load(f"id: test/alias\nroutes_to: test/target\nroutes_from: {date_literal}")
+    assert (audit._check_effort_fields(model) == []) is valid
 
 
 async def test_probe_writes_results_only_for_the_endpoint_tested(tmp_path, monkeypatch):

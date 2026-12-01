@@ -72,14 +72,30 @@ class TestCatalogMapping:
         params, change = map_reasoning_effort("google/gemini-3.5-flash-lite", {"temperature": 0})
         assert params == {"temperature": 0} and change is None
 
-    def test_announced_reroute_uses_the_target_from_its_date(self):
-        assert served_model("google/gemini-2.5-flash", dt.date(2026, 11, 30)) == "google/gemini-2.5-flash"
-        assert served_model("google/gemini-2.5-flash", DEC_1) == "google/gemini-3.5-flash-lite"
-        before, change = map_reasoning_effort("google/gemini-2.5-flash", {"reasoning_effort": "none"}, dt.date(2026, 11, 30))
-        assert before == {"reasoning_effort": "none"} and change is None
-        after, change = map_reasoning_effort("google/gemini-2.5-flash", {"reasoning_effort": "none"}, DEC_1)
-        assert after == {"reasoning_effort": "minimal"}
-        assert change is not None and change.served_by == "google/gemini-3.5-flash-lite"
+    def test_announced_reroute_uses_the_target_from_its_date(self, monkeypatch):
+        catalog = {
+            "test/alias": {"reasoning_efforts": ["none"], "routes_to": "test/target", "routes_from": "2026-12-01"},
+            "test/target": {"reasoning_efforts": ["minimal"]},
+        }
+        monkeypatch.setattr("timbal.core.llm.effort._catalog_entry", catalog.get)
+        before_date = dt.date(2026, 11, 30)
+        assert served_model("test/alias", before_date) == "test/alias"
+        assert served_model("test/alias", DEC_1) == "test/target"
+        params = {"reasoning_effort": "none"}
+        assert map_reasoning_effort("test/alias", params, before_date) == (params, None)
+        assert map_reasoning_effort("test/alias", params, DEC_1) == (
+            {"reasoning_effort": "minimal"}, EffortChange(asked="none", sent="minimal", served_by="test/target")
+        )
+
+    @pytest.mark.parametrize("effort", ["none", "xhigh"])
+    def test_gemini_25_flash_accepts_its_own_chat_efforts(self, effort):
+        params = {"reasoning_effort": effort}
+        assert map_reasoning_effort("google/gemini-2.5-flash", params, DEC_1) == (params, None)
+
+    @pytest.mark.parametrize("effort", ["minimal", "max"])
+    def test_grok_47_accepts_responses_effort_extremes(self, effort):
+        params = {"reasoning": {"effort": effort}}
+        assert map_reasoning_effort("xai/grok-4.7", params, api="responses") == (params, None)
 
 
 class TestWithoutEffort:

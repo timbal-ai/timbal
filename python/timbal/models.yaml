@@ -1225,15 +1225,13 @@ models:
   provider: google
   display_name: Gemini 2.5 Flash
   description: Legacy Flash model for multimodal reasoning and tool use; available to previous users.
-  notes: "Shuts down December 1, 2026; requests then route to gemini-3.5-flash-lite (Gemini deprecations page, checked 2026-11-20). Not selectable in AI Studio; API access restricted to existing users since 2026-09-18. Paid Standard text/image/video rates. Audio input is $1 and cached audio $0.10 per 1M tokens, not represented by these text rates."
+  notes: "Google announced a December 1, 2026 reroute to gemini-3.5-flash-lite. A live Chat Completions probe on that date still accepted none and xhigh on the 2.5 alias, so effort mapping uses the alias's own list. Not selectable in AI Studio; API access restricted to existing users since 2026-09-18. Paid Standard text/image/video rates. Audio input is $1 and cached audio $0.10 per 1M tokens, not represented by these text rates."
   input_price: 0.3
   output_price: 2.5
   cached_input_price: 0.03
   context_window: 1048576
   capabilities: [vision, audio, video, tools, reasoning]
   reasoning_efforts: [none, minimal, low, medium, high, xhigh]
-  routes_to: google/gemini-3.5-flash-lite
-  routes_from: "2026-12-01"
 - id: google/gemini-2.5-flash-lite
   provider: google
   display_name: Gemini 2.5 Flash Lite
@@ -1289,7 +1287,7 @@ models:
   provider: xai
   display_name: Grok 4.7
   description: xAI's latest flagship for coding, agentic tasks, and knowledge work with configurable reasoning effort.
-  notes: 'Reasoning efforts: low, medium, high (default), xhigh. No separate text output limit. At >=200K prompt tokens,
+  notes: 'Reasoning efforts include minimal, low, medium, high (default), xhigh and max. No separate text output limit. At >=200K prompt tokens,
     the full request costs $4/$12 per 1M input/output tokens; cached input is $1 (otherwise $0.50).
     Prices are for the global API; the US regional endpoint adds 10%. Batch API is not supported.
     Grok 4.7 Fast is not available on the public API.'
@@ -1305,7 +1303,7 @@ models:
   context_window: 500000
   capabilities: [vision, tools, reasoning]
   reasoning_efforts: [minimal, low, medium, high, xhigh, max]
-  responses_reasoning_efforts: [low, medium, high, xhigh]
+  responses_reasoning_efforts: [minimal, low, medium, high, xhigh, max]
 - id: xai/grok-4.6
   provider: xai
   display_name: Grok 4.6
