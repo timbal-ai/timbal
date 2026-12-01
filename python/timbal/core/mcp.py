@@ -520,7 +520,7 @@ def _next_cursor(page: Any, seen: set[str]) -> str | None:
     (the server would be listed forever), as do ``_MAX_TOOL_PAGES`` pages, with a warning; ``seen`` holds the cursors
     followed so far."""
     cursor = getattr(page, "nextCursor", None)
-    if not isinstance(cursor, str) or not cursor:
+    if not isinstance(cursor, str):
         return None
     if cursor in seen:
         logger.warning("MCP tools/list sent a cursor again", cursor=cursor, pages=len(seen) + 1)
@@ -553,6 +553,26 @@ class _PublishedToolSchema:
     seen: tuple[dict[str, Any] | None, ...] = ()  # every definition of the tool its listing saw, in order
 
 
+def _json_equal(left: Any, right: Any) -> bool:
+    """Compare schema values using JSON equality, where booleans are distinct from numbers."""
+    if left is right:
+        return True
+    if isinstance(left, dict) and isinstance(right, dict):
+        return left.keys() == right.keys() and all(_json_equal(value, right[key]) for key, value in left.items())
+    if isinstance(left, (list, tuple)) and isinstance(right, (list, tuple)):
+        return len(left) == len(right) and all(_json_equal(a, b) for a, b in zip(left, right, strict=True))
+    return isinstance(left, bool) == isinstance(right, bool) and left == right
+
+
+def _schema_change(
+    previous: Sequence[dict[str, Any] | None], seen: Sequence[dict[str, Any] | None]
+) -> Literal["unchanged", "changed_prefix", "replacement"]:
+    """Compare occurrences of one tool in page order. Only its last occurrence supplies the output schema."""
+    if _json_equal(previous[: len(seen)], seen):
+        return "unchanged"
+    return "changed_prefix" if len(seen) < len(previous) else "replacement"
+
+
 def _publish_tool_schemas(
     published: dict[str, _PublishedToolSchema],
     listing_id: int,
@@ -565,14 +585,10 @@ def _publish_tool_schemas(
     definition of each tool the listing saw, in order; the last is the one that applies. A complete listing confirms
     it, unless it began before the last ``tools/list_changed``: then stale (confirmed, its calls failed validation
     against the old definition for the rest of the run; review of #373). An incomplete one keeps the published
-    definition, whatever its status, when all it saw of the tool is what
-    that listing saw, in the same order: a page it missed may hold the rest, the last among them (a tool listed twice;
-    a provisional one was replaced by a listing that saw less of it, review of #373). One
-    that saw a definition that listing did not (the server changed the tool) publishes it, provisional: kept, the
-    superseded definition failed every call's validation after its tool had run, until a complete listing; and an
-    unchanged tool demoted by any incomplete listing was looked up again by its calls (review of #373). Unless the server
-    said its tools changed after that listing began (``changed_at``, a listing id): a page it missed may hold the
-    change, so the definition is kept but stale, used and looked up again when due, until a complete listing."""
+    definition when it has seen fewer occurrences of a duplicate. A change to an earlier occurrence makes the
+    retained definition stale so a later lookup can confirm the final occurrence. An unchanged prefix preserves
+    the previous status unless the server has since reported a change. Once the listing reaches the last known
+    occurrence, a changed definition can be used provisionally."""
     for name, seen_now in definitions.items():
         seen = tuple(seen_now)
         if not seen:
@@ -583,12 +599,15 @@ def _publish_tool_schemas(
         if complete:  # begun before the last change, its pages may predate it: stale, looked up again
             status = "stale" if listing_id < changed_at else "confirmed"
             published[name] = _PublishedToolSchema(listing_id, seen[-1], status, seen)
-        elif previous is not None and previous.seen[: len(seen)] == seen:  # saw nothing that one did not
-            changed = previous.status == "confirmed" and previous.listing_id < changed_at
-            status = "stale" if changed else previous.status
-            published[name] = dataclasses.replace(previous, listing_id=listing_id, status=status)
-        else:
-            published[name] = _PublishedToolSchema(listing_id, seen[-1], "provisional", seen)
+            continue
+        if previous is not None:
+            change = _schema_change(previous.seen, seen)
+            if change != "replacement":
+                changed = previous.listing_id < changed_at or change == "changed_prefix"
+                status = "stale" if changed and previous.status == "confirmed" else previous.status
+                published[name] = dataclasses.replace(previous, listing_id=listing_id, status=status)
+                continue
+        published[name] = _PublishedToolSchema(listing_id, seen[-1], "provisional", seen)
 
 
 class _ToolSchemas:
@@ -598,18 +617,22 @@ class _ToolSchemas:
     complete listing ends the back-off. Retried by every call, a listing that never completes was listed again, all
     its pages, for each of them (review of #373)."""
 
-    __slots__ = ("changed_at", "entries", "retry_at", "retry_delay")
+    __slots__ = ("changed_at", "entries", "retry_at", "retry_delay", "retry_listing_id")
 
     def __init__(self, entries: dict[str, _PublishedToolSchema]) -> None:
         self.entries = entries
         self.retry_at = 0.0
         self.retry_delay = 0.0
+        self.retry_listing_id = 0
         self.changed_at = 0  # the listing id the last tools/list_changed came at
 
     def publish(
         self, listing_id: int, definitions: Mapping[str, Sequence[dict[str, Any] | None]], *, complete: bool
     ) -> None:
         _publish_tool_schemas(self.entries, listing_id, definitions, complete=complete, changed_at=self.changed_at)
+        if listing_id <= self.retry_listing_id:
+            return  # the older listing may fill in missing schemas, but a newer event owns the retry schedule
+        self.retry_listing_id = listing_id
         now = time.monotonic()
         if complete:
             self.retry_at, self.retry_delay = now, 0.0
@@ -627,12 +650,12 @@ class _ToolSchemas:
         otherwise used against the changed tool until its back-off ran out, failing calls whose tool had run (review of
         #373)."""
         self.changed_at = next(_TOOL_LISTING_IDS)
+        self.retry_listing_id = self.changed_at
         self.retry_at, self.retry_delay = 0.0, 0.0
 
 
 def _last_tool_page(page: Any) -> bool:
-    cursor = getattr(page, "nextCursor", None)
-    return not (isinstance(cursor, str) and cursor)
+    return not isinstance(getattr(page, "nextCursor", None), str)
 
 
 def _list_tool_page(session: ClientSession, cursor: str | None) -> Awaitable[mcp_types.ListToolsResult]:
@@ -798,12 +821,9 @@ def _keep_tool_results(session: ClientSession) -> Callable[[], None] | None:
             schemas.clear()
 
     async def validate_available(name: str, result: Any) -> bool:
-        """Validate using a known tool definition. Return False if validation would require another listing. The
-        published one, unless a newer listing's pages saw a definition it did not: the server changed the tool, and
-        those apply, by the rule ``_publish_tool_schemas`` keeps. The running lookup's, whatever the published one's
-        status (a stale or confirmed one beat them, and every call failed against it while a later page stalled; review
-        of #373); a cancelled lookup's, over a stale or provisional one only: what a lookup left when it was given up
-        never overrules a complete listing."""
+        """Validate using a known definition, returning False if another listing would be needed. At a deadline,
+        newer pages can supply a replacement once they reach the last known occurrence. Cancelled lookups supply
+        fallbacks only for tools without a confirmed definition."""
         published = listed_schemas.get(name)
         best = None if published is None else (published.listing_id, published.seen or (published.schema,))
         newer = []
@@ -814,7 +834,7 @@ def _keep_tool_results(session: ClientSession) -> Callable[[], None] | None:
         if lookup_schemas.get(name):
             newer.append((lookup_id, tuple(lookup_schemas[name])))
         for listing, seen in sorted(newer, key=lambda pages: pages[0]):
-            if seen and (best is None or (listing > best[0] and best[1][: len(seen)] != seen)):
+            if seen and (best is None or (listing > best[0] and _schema_change(best[1], seen) == "replacement")):
                 best = (listing, seen)
         if best is not None:
             # A concurrent listing may have written a provisional entry into the SDK's cache.
@@ -849,18 +869,31 @@ def _keep_tool_results(session: ClientSession) -> Callable[[], None] | None:
         if state is not None:
             state.answer = (name, result, validate_available)
         published = listed_schemas.get(name)
-        if ended or (published is not None and published.status == "confirmed"):
+        if ended:
             if not await validate_available(name, result):
                 _note_unvalidated(name, "the session ended while tools/list after its answer was out")
             return
-        if not published_schemas.retry_due() and (lookup is None or lookup.done()):
+        if published is not None and published.status == "confirmed":
+            seen = lookup_schemas.get(name)
+            if (
+                lookup is None
+                or lookup_id <= published.listing_id
+                or not seen
+                or _schema_change(published.seen, seen) == "unchanged"
+            ):
+                await validate_available(name, result)
+                return
+            # A newer page disagrees. Give this lookup its remaining time to reach the final occurrence.
+            task, started = lookup, began
+        elif not published_schemas.retry_due() and (lookup is None or lookup.done()):
             # Its retry not due yet (the last listing was incomplete): what the listings gave, now. Also for a tool none
             # of them published, which was listed again by every call while its page kept failing (review of #373).
             # Not the SDK's cache, which holds the pages of a listing still out (a later page may replace them).
             if (published is None and name not in cancelled_schemas) or not await validate_available(name, result):
                 _note_unvalidated(name, "no tools/list reached it; it is listed again once the retry is due")
             return
-        task, started = shared_lookup()
+        else:
+            task, started = shared_lookup()
         remaining = started + _SCHEMA_LOOKUP_TIMEOUT_S - asyncio.get_running_loop().time()
         # An older active lookup cannot refresh a name already seen by a newer listing.
         waited = remaining > 0 and not task.done() and (published is None or lookup_id >= published.listing_id)
