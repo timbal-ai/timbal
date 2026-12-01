@@ -1075,9 +1075,9 @@ class _StatusHandler(BaseHTTPRequestHandler):
             if server.calls.count("tools/list") <= server.failing_lists:
                 return self._send(server.list_status, b"try again", headers=server.status_headers)
             schema = {"type": "object", "properties": {}}
-            size = -(-len(_STATUS_TOOLS) // server.tool_pages)
+            size = -(-len(server.tool_names) // server.tool_pages)
             page = 0 if cursor is None else int(cursor.removeprefix("page-")) - 1
-            names = _STATUS_TOOLS[page * size : (page + 1) * size]
+            names = server.tool_names[page * size : (page + 1) * size]
             if session != "s1":  # the restarted server's version names some tools anew
                 names = tuple(server.renamed.get(name, name) for name in names)
             result = {"tools": [{"name": name, "inputSchema": schema} for name in names]}
@@ -1159,6 +1159,7 @@ def _status_server(**settings):
     server.ping_started, server.ping_delays, server.ping_status, server.ping_headers = threading.Event(), [], None, {}
     server.status_headers = {}
     server.tool_pages, server.cursor_loop, server.cursors, server.stalled_lists = 1, False, [], 0
+    server.tool_names = _STATUS_TOOLS
     server.first_list_delay, server.cursor_failure = 0, None
     server.restart_at_cursor, server.renamed, server.page_one_on = set(), {}, set()
     server.output_schemas = {}
@@ -2001,6 +2002,59 @@ class TestTheListingAfterATool:
                 listed = len(server.cursors)
                 await _tool(client, "late")
                 assert len(server.cursors) == listed
+            finally:
+                await client.close()
+
+    @pytest.mark.parametrize("discover", [False, True], ids=["validation", "discovery"])
+    @pytest.mark.parametrize("warm", [False, True], ids=["cold", "confirmed"])
+    async def test_incomplete_listing_retries_duplicate_schema(self, discover, warm):
+        duplicate = {"name": "ok", "inputSchema": {}, "outputSchema": {"type": "object", "required": ["count"]}}
+        with _status_server(
+            tool_names=("ok", "other"), tool_pages=2, extra_cursor_tools=[duplicate], structured_result={"wrong": 1}
+        ) as (server, url):
+            client = MCPServer(transport="http", url=url)
+            try:
+                if warm:
+                    await client.resolve()
+                    await client._on_message(
+                        mcp_types.ServerNotification(
+                            mcp_types.ToolListChangedNotification(method="notifications/tools/list_changed")
+                        )
+                    )
+                server.cursor_failure = "error"
+                if discover:
+                    await client.resolve()
+                else:
+                    await _tool(client, "late")  # callable but unlisted, so validation requests the catalog
+
+                if warm:
+                    with pytest.raises(RuntimeError, match="'count' is a required property"):
+                        await _tool(client, "ok")  # keep the confirmed last definition while page two fails
+                else:
+                    assert (await _tool(client, "ok")).structuredContent == {"wrong": 1}
+
+                server.cursor_failure = None
+                pages_before = len(server.cursors)
+                if warm:
+                    server.extra_cursor_tools = []  # the recovered catalog now permits the payload
+                    assert (await _tool(client, "ok")).structuredContent == {"wrong": 1}
+                else:
+                    with pytest.raises(RuntimeError, match="'count' is a required property"):
+                        await _tool(client, "ok")  # only page two requires count
+                assert server.cursors[pages_before:] == [None, "page-2"]
+            finally:
+                await client.close()
+
+    async def test_retry_uses_the_newly_received_schema_at_its_deadline(self, monkeypatch):
+        monkeypatch.setattr(sys.modules[MCPServer.__module__], "_SCHEMA_LOOKUP_TIMEOUT_S", 0.3)
+        with _status_server(tool_pages=2, cursor_failure="error", structured_result={"wrong": 1}) as (server, url):
+            client = MCPServer(transport="http", url=url)
+            try:
+                await client.resolve()  # only a provisional entry for ok, with no schema
+                server.output_schemas["ok"] = {"type": "object", "required": ["count"]}
+                server.cursor_failure = "stall"
+                with pytest.raises(RuntimeError, match="'count' is a required property"):
+                    await _tool(client, "ok")  # the retry received the new page one before its deadline
             finally:
                 await client.close()
 

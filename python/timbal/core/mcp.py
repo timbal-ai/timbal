@@ -542,16 +542,31 @@ _TOOL_LISTING_IDS = itertools.count(1)
 class _PublishedToolSchema:
     listing_id: int
     schema: dict[str, Any] | None
+    status: Literal["confirmed", "stale", "provisional"]
 
 
 def _publish_tool_schemas(
-    published: dict[str, _PublishedToolSchema], listing_id: int, schemas: Iterable[tuple[str, dict[str, Any] | None]]
+    published: dict[str, _PublishedToolSchema],
+    listing_id: int,
+    schemas: Iterable[tuple[str, dict[str, Any] | None]],
+    *,
+    complete: bool,
 ) -> None:
-    """Order overlapping listings by their first request. A partial listing updates only the tools it saw."""
+    """Keep the newest listing per tool. An incomplete listing leaves the name due for another lookup."""
     for name, schema in schemas:
         previous = published.get(name)
-        if previous is None or listing_id >= previous.listing_id:
-            published[name] = _PublishedToolSchema(listing_id, schema)
+        if previous is not None and listing_id < previous.listing_id:
+            continue
+        if not complete and previous is not None and previous.status != "provisional":
+            # A missing page might contain another definition. Keep the last confirmed one for the fallback.
+            published[name] = _PublishedToolSchema(listing_id, previous.schema, "stale")
+        else:
+            published[name] = _PublishedToolSchema(listing_id, schema, "confirmed" if complete else "provisional")
+
+
+def _last_tool_page(page: Any) -> bool:
+    cursor = getattr(page, "nextCursor", None)
+    return not (isinstance(cursor, str) and cursor)
 
 
 def _list_tool_page(session: ClientSession, cursor: str | None) -> Awaitable[mcp_types.ListToolsResult]:
@@ -588,7 +603,9 @@ async def _list_tools(request: Callable[..., Awaitable[Any]]) -> tuple[list[mcp_
     def finish(complete: bool) -> tuple[list[mcp_types.Tool], bool]:
         listed = list(tools.values())
         if (published := getattr(listed_on, "_timbal_listed_schemas", None)) is not None:
-            _publish_tool_schemas(published, listing_id, ((tool.name, tool.outputSchema) for tool in listed))
+            _publish_tool_schemas(
+                published, listing_id, ((tool.name, tool.outputSchema) for tool in listed), complete=complete
+            )
         return listed, complete
 
     def list_page(session: ClientSession) -> Awaitable[mcp_types.ListToolsResult]:
@@ -611,8 +628,7 @@ async def _list_tools(request: Callable[..., Awaitable[Any]]) -> tuple[list[mcp_
                 tools[tool.name] = tool
             cursor = _next_cursor(page, seen)
             if cursor is None:
-                ended = getattr(page, "nextCursor", None)
-                return finish(not (isinstance(ended, str) and ended))
+                return finish(_last_tool_page(page))
             try:
                 page = await request(list_page, what="tools/list", idempotent=True)
             except _ToolListSessionChanged:
@@ -671,7 +687,8 @@ def _keep_tool_results(session: ClientSession) -> Callable[[], None] | None:
     a lookup out longer than that does not wait at all; a lookup that has listed no page for
     ``_SCHEMA_LOOKUP_LIFETIME_S`` is cancelled by the next call that needs it, which asks again (one that never
     answers was otherwise waited on by every call while the session lived). Wait for the listing to settle because
-    later pages can replace a schema. At a deadline use the latest definition already available. The lookup runs in
+    later pages can replace a schema. An incomplete listing keeps the last confirmed definition when available
+    and leaves the name eligible for a retry. The lookup runs in
     a context of its own (no caller's run pinned) and ends with the session: the returned function cancels it, and the
     connection calls it as the session ends (the SDK does not fail a request still out as it tears down, so it waited
     for good, holding the session). A validation that fails still fails the call. An SDK without these pieces is left
@@ -682,39 +699,50 @@ def _keep_tool_results(session: ClientSession) -> Callable[[], None] | None:
     # The SDK writes each page into its cache immediately. Only publish definitions to callers once discovery
     # or the shared lookup has finished, so concurrent calls agree on the last occurrence of a tool name.
     listed_schemas = session._timbal_listed_schemas = {
-        name: _PublishedToolSchema(0, schema) for name, schema in session._tool_output_schemas.items()
+        name: _PublishedToolSchema(0, schema, "confirmed") for name, schema in session._tool_output_schemas.items()
     }
     lookup: asyncio.Task | None = None
+    lookup_id = 0
+    lookup_schemas: dict[str, dict[str, Any] | None] = {}
     began = progressed = 0.0  # when the lookup began, and when it last listed a page
     ended = False  # the session ended (``stop``)
 
-    async def list_schemas() -> None:
+    async def list_schemas(listing_id: int, schemas: dict[str, dict[str, Any] | None]) -> None:
         nonlocal progressed
-        listing_id = next(_TOOL_LISTING_IDS)
-        schemas = {}
+        complete = False
         try:
             async with contextlib.aclosing(_tool_pages(session)) as pages:
                 async for page in pages:
                     progressed = asyncio.get_running_loop().time()
                     schemas.update((tool.name, tool.outputSchema) for tool in page.tools)
+                    complete = _last_tool_page(page)
         finally:
             if not asyncio.current_task().cancelling():  # a replacement lookup owns the next published schemas
-                _publish_tool_schemas(listed_schemas, listing_id, schemas.items())
+                _publish_tool_schemas(listed_schemas, listing_id, schemas.items(), complete=complete)
+            schemas.clear()
 
     async def validate_available(name: str, result: Any) -> None:
-        if (published := listed_schemas.get(name)) is not None:
+        published = listed_schemas.get(name)
+        if name in lookup_schemas and (
+            published is None or (published.status == "provisional" and lookup_id > published.listing_id)
+        ):
+            # At a deadline, prefer a newer page to an earlier provisional definition.
+            session._tool_output_schemas[name] = lookup_schemas[name]
+        elif published is not None:
             # A concurrent listing may have written a provisional entry into the SDK's cache.
             session._tool_output_schemas[name] = published.schema
         await validate(name, result)
 
     def shared_lookup() -> tuple[asyncio.Task, float]:
-        nonlocal lookup, began, progressed
+        nonlocal lookup, lookup_id, lookup_schemas, began, progressed
         loop = asyncio.get_running_loop()
         if lookup is not None and not lookup.done() and loop.time() - progressed >= _SCHEMA_LOOKUP_LIFETIME_S:
             lookup.cancel()  # no page for too long: asked again, now (cancelled is not done yet)
             lookup = None
         if lookup is None or lookup.done():
-            lookup = loop.create_task(list_schemas(), context=contextvars.Context())
+            lookup_id = next(_TOOL_LISTING_IDS)
+            lookup_schemas = {}
+            lookup = loop.create_task(list_schemas(lookup_id, lookup_schemas), context=contextvars.Context())
             lookup.add_done_callback(_read_lookup, context=contextvars.Context())
             began = progressed = loop.time()
         return lookup, began
@@ -729,7 +757,8 @@ def _keep_tool_results(session: ClientSession) -> Callable[[], None] | None:
         state = _REQUEST_STATE.get()
         if state is not None:
             state.answer = (name, result, validate_available)
-        if name not in listed_schemas:
+        published = listed_schemas.get(name)
+        if published is None or published.status != "confirmed":
             if ended:  # its answer came as the session tore down: use whatever was listed
                 if name in session._tool_output_schemas:
                     await validate_available(name, result)
@@ -738,7 +767,8 @@ def _keep_tool_results(session: ClientSession) -> Callable[[], None] | None:
                 return
             task, started = shared_lookup()
             remaining = started + _SCHEMA_LOOKUP_TIMEOUT_S - asyncio.get_running_loop().time()
-            waited = remaining > 0 and not task.done()
+            # An older active lookup cannot refresh a name already seen by a newer listing.
+            waited = remaining > 0 and not task.done() and (published is None or lookup_id >= published.listing_id)
             if waited:
                 await asyncio.wait({task}, timeout=remaining)  # the lookup continues after a caller's deadline
             if name not in session._tool_output_schemas:  # a page already listed may have it
