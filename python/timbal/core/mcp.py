@@ -16,7 +16,7 @@ import threading
 import types
 import unicodedata
 import weakref
-from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Mapping
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Iterator, Mapping
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from functools import cached_property, partial
@@ -535,6 +535,25 @@ class _ToolListSessionChanged(Exception):
     """A page request would send a cursor on a different session than the one that issued it."""
 
 
+_TOOL_LISTING_IDS = itertools.count(1)
+
+
+@dataclass(frozen=True, slots=True)
+class _PublishedToolSchema:
+    listing_id: int
+    schema: dict[str, Any] | None
+
+
+def _publish_tool_schemas(
+    published: dict[str, _PublishedToolSchema], listing_id: int, schemas: Iterable[tuple[str, dict[str, Any] | None]]
+) -> None:
+    """Order overlapping listings by their first request. A partial listing updates only the tools it saw."""
+    for name, schema in schemas:
+        previous = published.get(name)
+        if previous is None or listing_id >= previous.listing_id:
+            published[name] = _PublishedToolSchema(listing_id, schema)
+
+
 def _list_tool_page(session: ClientSession, cursor: str | None) -> Awaitable[mcp_types.ListToolsResult]:
     if cursor is None:
         return session.list_tools()
@@ -564,17 +583,19 @@ async def _list_tools(request: Callable[..., Awaitable[Any]]) -> tuple[list[mcp_
     Cursors belong to the session that issued them. If a retry reconnects, start from page one on the new session.
     A second session change keeps the pages collected during the restart and marks the listing incomplete."""
     listed_on: ClientSession | None = None
+    listing_id = 0
 
     def finish(complete: bool) -> tuple[list[mcp_types.Tool], bool]:
         listed = list(tools.values())
-        if (schemas := getattr(listed_on, "_timbal_listed_schemas", None)) is not None:
-            schemas.update((tool.name, tool.outputSchema) for tool in listed)
+        if (published := getattr(listed_on, "_timbal_listed_schemas", None)) is not None:
+            _publish_tool_schemas(published, listing_id, ((tool.name, tool.outputSchema) for tool in listed))
         return listed, complete
 
     def list_page(session: ClientSession) -> Awaitable[mcp_types.ListToolsResult]:
-        nonlocal listed_on
+        nonlocal listed_on, listing_id
         if cursor is None:
             listed_on = session
+            listing_id = next(_TOOL_LISTING_IDS)
         elif session is not listed_on:
             raise _ToolListSessionChanged
         return _list_tool_page(session, cursor)
@@ -660,13 +681,16 @@ def _keep_tool_results(session: ClientSession) -> Callable[[], None] | None:
         return None
     # The SDK writes each page into its cache immediately. Only publish definitions to callers once discovery
     # or the shared lookup has finished, so concurrent calls agree on the last occurrence of a tool name.
-    listed_schemas = session._timbal_listed_schemas = session._tool_output_schemas.copy()
+    listed_schemas = session._timbal_listed_schemas = {
+        name: _PublishedToolSchema(0, schema) for name, schema in session._tool_output_schemas.items()
+    }
     lookup: asyncio.Task | None = None
     began = progressed = 0.0  # when the lookup began, and when it last listed a page
     ended = False  # the session ended (``stop``)
 
     async def list_schemas() -> None:
         nonlocal progressed
+        listing_id = next(_TOOL_LISTING_IDS)
         schemas = {}
         try:
             async with contextlib.aclosing(_tool_pages(session)) as pages:
@@ -675,12 +699,12 @@ def _keep_tool_results(session: ClientSession) -> Callable[[], None] | None:
                     schemas.update((tool.name, tool.outputSchema) for tool in page.tools)
         finally:
             if not asyncio.current_task().cancelling():  # a replacement lookup owns the next published schemas
-                listed_schemas.update(schemas)
+                _publish_tool_schemas(listed_schemas, listing_id, schemas.items())
 
     async def validate_available(name: str, result: Any) -> None:
-        if name in listed_schemas:
+        if (published := listed_schemas.get(name)) is not None:
             # A concurrent listing may have written a provisional entry into the SDK's cache.
-            session._tool_output_schemas[name] = listed_schemas[name]
+            session._tool_output_schemas[name] = published.schema
         await validate(name, result)
 
     def shared_lookup() -> tuple[asyncio.Task, float]:

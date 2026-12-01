@@ -1068,6 +1068,7 @@ class _StatusHandler(BaseHTTPRequestHandler):
             if cursor is not None and server.cursor_failure == "stall":
                 return self._until_dropped(heartbeat=False)
             if cursor is not None and server.release_cursor is not None:
+                server.cursor_waiting.set()
                 server.release_cursor.wait(10)
             if cursor is not None and isinstance(server.cursor_failure, int):
                 return self._send(server.cursor_failure, b"page unavailable")
@@ -1162,6 +1163,7 @@ def _status_server(**settings):
     server.restart_at_cursor, server.renamed, server.page_one_on = set(), {}, set()
     server.output_schemas = {}
     server.release_cursor, server.extra_cursor_tools, server.structured_result = None, [], None
+    server.cursor_waiting = threading.Event()
     server.release_first_ping = None
     server.unknown_methods = []
     server.expire_after_tool = server.optional_roots = False
@@ -1966,6 +1968,40 @@ class TestTheListingAfterATool:
                 await check_call()  # the same payload and definition after the listing is cached
             finally:
                 release.set()
+                await client.close()
+
+    @pytest.mark.parametrize("older_is_discovery", [False, True], ids=["lookup-first", "discovery-first"])
+    @pytest.mark.parametrize("partial_refresh", [False, True], ids=["complete", "partial"])
+    async def test_older_listing_cannot_replace_a_newer_schema(self, older_is_discovery, partial_refresh):
+        release = threading.Event()
+        with _status_server(tool_pages=2, release_cursor=release, structured_result={"wrong": 1}) as (server, url):
+            client = MCPServer(transport="http", url=url)
+            try:
+                older = asyncio.create_task(client.resolve() if older_is_discovery else _tool(client, "late"))
+                try:
+                    await until(server.cursor_waiting.is_set, 5)
+                    # The older listing already saw ok without a schema. Only the refresh sees the new definition.
+                    server.output_schemas["ok"] = {"type": "object", "required": ["count"]}
+                    if partial_refresh:
+                        server.cursor_failure = "error"
+                    else:
+                        server.tool_pages = 1
+                    if older_is_discovery:
+                        await _tool(client, "late")
+                    else:
+                        await client.resolve()
+                    with pytest.raises(RuntimeError, match="'count' is a required property"):
+                        await _tool(client, "ok")
+                finally:
+                    release.set()
+                    await older
+                with pytest.raises(RuntimeError, match="'count' is a required property"):
+                    await _tool(client, "ok")
+                # Even when the refresh missed late, the older listing can still publish its schema.
+                listed = len(server.cursors)
+                await _tool(client, "late")
+                assert len(server.cursors) == listed
+            finally:
                 await client.close()
 
     async def test_refresh_keeps_the_last_published_schema_until_the_listing_finishes(self):
