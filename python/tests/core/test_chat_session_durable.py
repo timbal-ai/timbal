@@ -1785,6 +1785,312 @@ class TestAStoppedTurnThatDied:
         await restored.close()
 
 
+SECRET = "sk-361-marker-4111"
+
+
+def scrub_secret(value):
+    """A deterministic trace redactor (``TracingProvider._trace_redactor``): ``SECRET`` becomes ``[scrubbed]``, in a
+    copy, wherever it is (as :func:`timbal.guardrails.trace_redactor` walks a value)."""
+    if isinstance(value, str):
+        return value.replace(SECRET, "[scrubbed]")
+    if isinstance(value, dict):
+        return {key: scrub_secret(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [scrub_secret(item) for item in value]
+    if isinstance(value, tuple):
+        return tuple(scrub_secret(item) for item in value)
+    return value
+
+
+@pytest.fixture
+def redacting_db(tmp_path):
+    provider = CrashableSqlite.configured(_path=tmp_path / "timbal.db", crashed=False, _trace_redactor=scrub_secret)
+    return provider, SqliteChatSessionStore(tmp_path / "timbal.db")
+
+
+class Send:
+    """A tool whose argument carries what the model gave it; it waits until released (a test kills the process
+    mid-call)."""
+
+    def __init__(self, *, released=False):
+        self.gate = Gate(released=released)
+        self.received = []
+
+    async def send(self, note: str) -> str:
+        self.received.append(note)
+        await self.gate.work()
+        return "sent"
+
+
+def paying(seen):
+    """A message saying ``pay with`` calls ``lookup``, then ``send`` (or, with ``pay with card``, the gated ``charge``)
+    with ``SECRET`` in its argument; a recovery notice is answered ``recovered``. ``seen`` collects the text of every
+    message the model is given."""
+
+    def handler(messages):
+        seen.extend(message.collect_text() for message in messages)
+        text = last_user_text(messages)
+        if "cut off by a server restart" in text:
+            return "recovered"
+        if "pay with" not in text:
+            return f"echo: {text}"
+        asked = max(index for index, message in enumerate(messages) if message.role == "user")
+        results = [message for message in messages[asked:] if message.role == "tool"]
+        if not results and "card" in text:
+            call = ToolUseContent(id="call-charge", name="charge", input={"card": SECRET})
+        elif not results:
+            call = ToolUseContent(id="call-lookup", name="lookup", input={})
+        elif len(results) == 1 and "card" not in text:
+            call = ToolUseContent(id="call-send", name="send", input={"note": f"pay with {SECRET}"})
+        else:
+            return "done"
+        return Message(role="assistant", content=[call], stop_reason="tool_use")
+
+    return handler
+
+
+def paying_agent(provider, send, seen, *, lookup=lambda: "found", charge=None):
+    tools = [Tool(name="lookup", handler=lookup), Tool(name="send", handler=send.send)]
+    if charge is not None:
+        tools.append(Tool(name="charge", handler=charge, requires_approval=True))
+    return Agent(name="agent", model=TestModel(handler=paying(seen)), tools=tools, tracing_provider=provider)
+
+
+def the_recovery_notice(session):
+    """The notice a restore left for the next turn: the recovery wake's prompt, or the silent event it posted."""
+    if session._wakes and session._wakes[0].kind == chat_session.RECOVERY_KIND:
+        return session._wakes[0].text
+    return next(event.text for event in session.store.pending_events() if event.key == chat_session.RECOVERY_KIND)
+
+
+class TestRecoveryRecordsFollowTraceRedaction:
+    """#361: a tracing provider's ``_trace_redactor`` scrubs what it stores, and a durable session keeps records of the
+    run outside the trace. What it records of what a turn did (the arguments of each call it dispatched, the calls a
+    resume approved) is stored as the trace store would hold it, and every recovery notice is redacted before it is
+    posted, so neither the snapshot nor the notice holds what the trace's redactor scrubs. The live call keeps its
+    arguments, and the input the session may still have to run (the turn's messages) is stored as it was given."""
+
+    async def _held_in_send(self, redacting_db, trace):
+        """``please pay with SECRET``: ``lookup`` runs, then ``send`` gets ``SECRET`` in its argument and is held.
+        ``trace``: ``none`` stores no trace of the run; ``before_the_call`` stores it until ``lookup`` ran, so it
+        shows the run and not the call that follows."""
+        provider, store = redacting_db
+
+        def lookup():
+            provider.crashed = True  # the trace store goes away
+            return "found"
+
+        provider.crashed = trace == "none"
+        send = Send()
+        session = ChatSession(paying_agent(provider, send, [], lookup=lookup), session_store=store)
+        session.send(f"please pay with {SECRET}")
+        await asyncio.wait_for(send.gate.entered.wait(), 30)
+        # The live call has its arguments as the model gave them.
+        assert send.received == [f"pay with {SECRET}"]
+        return provider, store, session
+
+    @pytest.mark.parametrize("on_dead_turn", ["continue", "notify"])
+    @pytest.mark.parametrize("trace", ["none", "before_the_call"])
+    async def test_a_recorded_call_is_stored_and_named_as_its_trace_would_hold_it(
+        self, redacting_db, trace, on_dead_turn
+    ):
+        provider, store, session = await self._held_in_send(redacting_db, trace)
+        stored = await store.load(session.id)
+        (record,) = [call for call in stored.in_flight["dispatched"] if call["name"] == "send"]
+        assert SECRET not in record["input"] and "[scrubbed]" in record["input"]
+        # The turn's input is stored as it was given: a restart may queue it again.
+        assert SECRET in stored.in_flight["events"][0]["text"]
+        await crash(session)
+        provider.crashed = False
+
+        seen, again = [], Send(released=True)
+        restored = await ChatSession.from_store(
+            paying_agent(provider, again, seen), store, session.id, on_dead_turn=on_dead_turn
+        )
+        try:
+            dead = await restored._load_run(stored.in_flight["run_id"])
+            assert (dead is None) == (trace == "none")
+            notice = the_recovery_notice(restored)
+            assert SECRET not in notice
+            assert "send(" in notice and "[scrubbed]" in notice
+            if trace == "none":
+                assert '"please pay with [scrubbed]"' in notice  # its prompt, which no stored run holds
+            if on_dead_turn == "notify":
+                restored.send("hello")  # the notice rides with the next turn
+            await records(restored, "turn_finished", 1, after=after_restore(restored))
+            await until(lambda: not restored.busy and not restored.pending_messages() and not restored._wakes)
+            # The model was given the notice, and nothing the trace's redactor scrubs.
+            assert any("cut off by a server restart" in text and "[scrubbed]" in text for text in seen)
+            assert not [text for text in seen if SECRET in text]
+            assert again.received == []  # nothing was run again
+        finally:
+            await restored.close()
+
+    async def test_a_record_written_before_records_were_redacted_is_redacted_in_the_notice(self, redacting_db):
+        provider, store, session = await self._held_in_send(redacting_db, "none")
+        await crash(session)
+        stored = await store.load(session.id)
+        for call in stored.in_flight["dispatched"]:
+            if call["name"] == "send":
+                call["input"] = _brief({"note": f"pay with {SECRET}"}, 200)  # as main wrote it
+        await store.save(stored, expect_version=stored.version, owner=process_owner())
+        provider.crashed = False
+
+        restored = await ChatSession.from_store(paying_agent(provider, Send(released=True), []), store, session.id)
+        try:
+            notice = the_recovery_notice(restored)
+            assert SECRET not in notice and "send({'note': 'pay with [scrubbed]'})" in notice
+        finally:
+            await restored.close()
+
+    async def test_a_resumes_approved_call_is_stored_and_named_as_its_trace_would_hold_it(self, redacting_db):
+        """The calls a resume approved are recorded with the turn (``in_flight.approved``) from the parked run as this
+        process holds it, unredacted: stored, and named, as the trace store would hold them. The process dies once the
+        resume recorded the call it is about to run, before the call runs."""
+        provider, store = redacting_db
+
+        def charge(card: str) -> str:
+            return f"charged {card[-4:]}"
+
+        session = ChatSession(paying_agent(provider, Send(), [], charge=charge), session_store=store)
+        session.send("pay with card")
+        await records(session, "turn_finished", 1)
+        approval = next(e for e in session.log.peek()[0] if isinstance(e, ApprovalEvent))
+        note_dispatch, recorded = session._note_dispatch, asyncio.Event()
+
+        async def recorded_then_held(*args, **kwargs):
+            await note_dispatch(*args, **kwargs)
+            recorded.set()
+            await asyncio.Event().wait()
+
+        session._note_dispatch = recorded_then_held
+        provider.crashed = True  # the resume leaves no trace
+        session.resume({approval.approval_id: True})
+        await asyncio.wait_for(recorded.wait(), 30)
+        stored = await store.load(session.id)
+        assert stored.in_flight["approved"] and SECRET not in str(stored.in_flight["approved"])
+        assert "[scrubbed]" in str(stored.in_flight["approved"])
+        assert stored.in_flight["dispatched"] and SECRET not in str(stored.in_flight["dispatched"])
+        await crash(session)
+        provider.crashed = False
+
+        restored = await ChatSession.from_store(
+            paying_agent(provider, Send(released=True), [], charge=charge), store, session.id
+        )
+        try:
+            notice = the_recovery_notice(restored)
+            assert SECRET not in notice and "[scrubbed]" in notice
+            # The approved call and the recorded one read alike once redacted: listed once (_after_approved).
+            assert notice.count("charge(") == 1
+        finally:
+            await restored.close()
+
+    async def test_a_stopped_turns_message_is_named_as_its_trace_would_hold_it(self, redacting_db):
+        """A turn its user stopped before it recorded a call is not run again: the next turn is told what it was
+        answering, quoted from the snapshot, redacted as the trace store would hold it."""
+        provider, store = redacting_db
+        session = ChatSession(paying_agent(provider, Send(), []), session_store=store)
+        about_to_dispatch = asyncio.Event()
+
+        async def held(_in_flight, _context, _agent_path, _calls):
+            about_to_dispatch.set()
+            await asyncio.Event().wait()
+
+        session._note_dispatch = held
+        session.send(f"please pay with {SECRET}")
+        await asyncio.wait_for(about_to_dispatch.wait(), 30)
+        session.send("never mind", mode="interrupt", defer_cut=True)
+        await session.flush()
+        await crash(session)
+        provider.crashed = False
+
+        seen = []
+        restored = await ChatSession.from_store(paying_agent(provider, Send(released=True), seen), store, session.id)
+        try:
+            await records(restored, "turn_finished", 1, after=after_restore(restored))
+            await until(lambda: not restored.busy and not restored.pending_messages())
+            assert any("stopped that turn" in text and '"please pay with [scrubbed]"' in text for text in seen)
+            assert not [text for text in seen if SECRET in text]
+        finally:
+            await restored.close()
+
+    async def test_a_redactor_that_fails_records_nothing_and_breaks_nothing(self, tmp_path):
+        """A redactor that raises withholds the value (a trace save it fails stores nothing either): the call still
+        runs with its arguments, and the restore still names it."""
+
+        def broken(value):
+            if isinstance(value, dict) and value.get("note"):
+                raise RuntimeError("redactor bug")
+            return scrub_secret(value)
+
+        provider = CrashableSqlite.configured(_path=tmp_path / "timbal.db", crashed=False, _trace_redactor=broken)
+        store = SqliteChatSessionStore(tmp_path / "timbal.db")
+        provider, store, session = await self._held_in_send((provider, store), "none")
+        stored = await store.load(session.id)
+        (record,) = [call for call in stored.in_flight["dispatched"] if call["name"] == "send"]
+        assert record["input"] == chat_session._NOT_RECORDED
+        await crash(session)
+        provider.crashed = False
+
+        restored = await ChatSession.from_store(paying_agent(provider, Send(released=True), []), store, session.id)
+        try:
+            notice = the_recovery_notice(restored)
+            assert SECRET not in notice and f"send({chat_session._NOT_RECORDED})" in notice
+        finally:
+            await restored.close()
+
+    async def test_a_redactor_that_scrubs_in_place_leaves_the_live_call_its_arguments(self, tmp_path):
+        """The record is made from the arguments the call is about to run with: the redactor gets a copy of them."""
+
+        def in_place(value):
+            if isinstance(value, dict) and "note" in value:  # a send call's arguments, rewritten where they are
+                value["note"] = scrub_secret(value["note"])
+                return value
+            return scrub_secret(value)
+
+        provider = CrashableSqlite.configured(_path=tmp_path / "timbal.db", crashed=False, _trace_redactor=in_place)
+        store = SqliteChatSessionStore(tmp_path / "timbal.db")
+        # The call is held once it has its arguments; _held_in_send checks they are the model's, unredacted.
+        provider, store, session = await self._held_in_send((provider, store), "none")
+        stored = await store.load(session.id)
+        (record,) = [call for call in stored.in_flight["dispatched"] if call["name"] == "send"]
+        assert SECRET not in record["input"] and "[scrubbed]" in record["input"]
+        await crash(session)
+
+    async def test_a_redactor_that_gives_back_no_text_for_a_text_does_not_stop_the_restore(self, redacting_db):
+        """A notice is put together from text: a value the redactor gives back as something else is left out, a quote
+        and a call's line alike (joined with the others, the line failed every restore)."""
+        provider, store, session = await self._held_in_send(redacting_db, "none")
+        await crash(session)
+        stored = await store.load(session.id)
+        for call in stored.in_flight["dispatched"]:
+            if call["name"] == "send":
+                call["input"] = _brief({"note": f"pay with {SECRET}"}, 200)  # as main wrote it
+        await store.save(stored, expect_version=stored.version, owner=process_owner())
+        provider.crashed = False
+
+        def no_text(value):
+            return 0 if isinstance(value, str) and SECRET in value else scrub_secret(value)
+
+        unruly = CrashableSqlite.configured(_path=provider._path, crashed=False, _trace_redactor=no_text)
+        restored = await ChatSession.from_store(paying_agent(unruly, Send(released=True), []), store, session.id)
+        try:
+            notice = the_recovery_notice(restored)
+            assert SECRET not in notice and "send(" not in notice
+            assert f'"{chat_session._NOT_RECORDED}"' in notice  # the prompt it was answering
+            assert f"lookup({{}}); {chat_session._NOT_RECORDED}." in notice  # the send call's line
+        finally:
+            await restored.close()
+
+    def test_a_notice_label_is_redacted_too(self):
+        """A label can name the agent that sent a message."""
+        label = f'a message from agent "{SECRET}"'
+        assert chat_session._redacted_quotes(scrub_secret, [(label, "hi"), (None, SECRET)]) == [
+            ('a message from agent "[scrubbed]"', "hi"),
+            (None, "[scrubbed]"),
+        ]
+
+
 class TestAParkedRunThatIsGone:
     """The snapshot says the session waits for an answer, and the run that asked is not in the trace store
     (traces kept apart from the sessions and rotated, a platform run that is a 404). Nothing can answer it:

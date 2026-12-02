@@ -860,6 +860,71 @@ def _brief(value: Any, limit: int = 160) -> str:
     return text if len(text) <= limit else text[: limit - 1] + "…"
 
 
+# What a record holds in place of a value its redactor failed on: a trace save it fails stores nothing either.
+_NOT_RECORDED = "(not recorded: the trace redactor failed)"
+
+
+def _redactor(provider: Any) -> Callable[[Any], Any] | None:
+    """The redactor ``provider`` applies to what it stores (``TracingProvider._trace_redactor``), if it has one."""
+    redact = getattr(provider, "_trace_redactor", None)
+    return redact if callable(redact) else None
+
+
+def _redacted(redact: Callable[[Any], Any] | None, value: Any) -> Any:
+    """``value`` as the trace store would hold it (#361). The session's records of what a turn did (the tool calls it
+    dispatched, the calls a resume approved) and the recovery notices built from them hold no more than its trace.
+    The redactor gets a copy: ``value`` can be the arguments the call is about to run with, which a redactor that
+    scrubs in place would otherwise rewrite."""
+    if redact is None:
+        return value
+    try:
+        return redact(copy.deepcopy(value))
+    except Exception as e:
+        logger.warning("chat_session_redaction_failed", error=f"{type(e).__name__}: {e}")
+        return _NOT_RECORDED
+
+
+def _redacted_text(redact: Callable[[Any], Any] | None, text: str) -> str:
+    """A notice's text redacted. A redactor that gives back something else than text for it leaves ``_NOT_RECORDED``:
+    the notice is put together from text, and failing there would fail every restore."""
+    redacted = _redacted(redact, text)
+    return redacted if isinstance(redacted, str) else _NOT_RECORDED
+
+
+def _redacted_quotes(
+    redact: Callable[[Any], Any] | None, items: list[tuple[str | None, str | None]]
+) -> list[tuple[str | None, str | None]]:
+    """A notice's ``(label, text)`` items (:meth:`ChatSession._named_for_recovery`) redacted, labels too (a label can
+    name the agent that sent a message)."""
+    if redact is None:
+        return items
+    return [
+        (
+            label if label is None else _redacted_text(redact, label),
+            text if text is None else _redacted_text(redact, text),
+        )
+        for label, text in items
+    ]
+
+
+def _redacted_notice(redact: Callable[[Any], Any] | None, notice: dict[str, Any]) -> dict[str, Any]:
+    """A recovery notice's parts (:func:`_recovery_notice`) redacted before they are put together, so a notice fitted
+    to a session event is fitted on what it says. The records were redacted when they were written, and the trace
+    was redacted as it was stored. This pass also covers what neither was: a message quoted from the snapshot, a
+    wake's text, and records written before #361."""
+    if redact is None:
+        return notice
+    redacted = {
+        **notice,
+        "completed": [_redacted_text(redact, line) for line in notice["completed"]],
+        "unconfirmed": [_redacted_text(redact, line) for line in notice["unconfirmed"]],
+    }
+    for key in ("asked", "taken"):
+        if key in notice:
+            redacted[key] = _redacted_quotes(redact, notice[key])
+    return redacted
+
+
 def _blocks(message: Any, kind: str) -> list[dict[str, Any]]:
     content = message.get("content") if isinstance(message, dict) else None
     return [block for block in content or [] if isinstance(block, dict) and block.get("type") == kind]
@@ -3376,7 +3441,7 @@ class ChatSession:
                 # value its tools understand, storable or not.
                 in_flight["resume"] = _dump_resume(resume) if self._session_store is not None else {}
                 in_flight["answer_format"] = ANSWER_FORMAT
-                in_flight["approved"] = self._approved_calls(resume)
+                in_flight["approved"] = self._approved_calls(resume, _redactor(context._tracing_provider))
             # Stored from now, not from the turn's first event: what it took (messages, a wake, answers) is no
             # longer pending, and a restart before that event would lose it. A turn that never started is put
             # back by recovery (nothing of it stored), or here, below, if this process sees it end first.
@@ -3679,8 +3744,17 @@ class ChatSession:
         source = "command_after" if command else "asked_by"
         model_call = _latest_model_call(context)
         repeated_ids = len(calls) > 1 and len({call_id for call_id, _, _ in calls}) < len(calls)
+        # The arguments as the trace store would hold them: the record outlives the run in the session store, which
+        # must not keep what the trace's redactor scrubs. Redacted whole, before they are cut short, so the cut
+        # cannot split a value the redactor would have recognised.
+        redact = _redactor(context._tracing_provider)
         for index, (call_id, name, arguments) in enumerate(calls):
-            record = {"id": call_id, "name": name, "input": _brief(arguments, 200), source: model_call}
+            record = {
+                "id": call_id,
+                "name": name,
+                "input": _brief(_redacted(redact, arguments), 200),
+                source: model_call,
+            }
             if repeated_ids:
                 record["batch_index"] = index
             recorded.append(record)
@@ -4283,15 +4357,16 @@ class ChatSession:
                 # (Stored as closed, a row that could not be deleted is never restored.)
                 self.close_error = e
 
-    def _approved_calls(self, values: dict[str, Any]) -> list[str]:
-        """The gated calls a resume lets run, as the recovery notice names them."""
+    def _approved_calls(self, values: dict[str, Any], redact: Callable[[Any], Any] | None = None) -> list[str]:
+        """The gated calls a resume lets run, as the recovery notice names them, with their input as the trace store
+        would hold it (``redact``: this record is stored with the turn, :meth:`_note_dispatch`)."""
         if self._last_context is None:
             return []
         calls = []
         for approval in self._last_context.pending_approvals():
             if _approves(values.get(approval["approval_id"])):
                 name = approval.get("path", "?").rsplit(".", 1)[-1]
-                calls.append(f"{name}({_brief(approval.get('input'), 80)})")
+                calls.append(f"{name}({_brief(_redacted(redact, approval.get('input')), 80)})")
         return calls
 
     def _abandon_question(self, reason: str) -> None:
@@ -4341,6 +4416,8 @@ class ChatSession:
             asked = self._named_for_recovery(events, as_sent=as_sent)
             if wake is not None and wake.get("text"):
                 asked.append((None, wake["text"]))
+            # Quoted from the snapshot, as the trace store would hold them (#361).
+            asked = _redacted_quotes(self._storage_redactor(), asked)
             self._store.post_event(_stopped_notice(asked), key=RECOVERY_KIND, announce="silent")
 
     def _requeue_kept_events(self, dead_run_id: str | None) -> None:
@@ -4453,6 +4530,11 @@ class ChatSession:
             else:
                 named.extend(_named_messages([event], as_sent))
         return named
+
+    def _storage_redactor(self) -> Callable[[Any], Any] | None:
+        """The redactor of the tracing provider this session's runs store with, resolved as a run resolves it
+        (``TRACING_UNSET``: auto-detected). A recovery notice quotes no more than that store would hold (#361)."""
+        return _redactor(RunContext(tracing_provider=self._agent.tracing_provider)._tracing_provider)
 
     def _quotes_as_sent(self) -> bool:
         """Whether a user's message nothing recorded may be quoted as it was sent: the agent has no input guardrail
@@ -4644,6 +4726,7 @@ class ChatSession:
             }
         if self.on_dead_turn == "drop":
             return "dropped"
+        notice = _redacted_notice(self._storage_redactor(), notice)
         if self.on_dead_turn == "notify":
             # Rides with the next turn: it does not start one. A session event holds MAX_SESSION_EVENT_CHARS
             # (past it, post_event raised and failed every restore): the quotes are cut short to fit, never what

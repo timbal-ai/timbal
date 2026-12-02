@@ -272,6 +272,14 @@ The redactor runs inside the provider's `put()` on **copies** of every span — 
 Resumed sessions load memory from stored traces, so chained turns see the redacted history. That is usually exactly what you want for compliance — the raw text exists only inside the run that produced it.
 </Note>
 
+A durable `ChatSession` (`session_store=`, or `TIMBAL_CHAT_STORE` on the server) also stores its own state, separate from the traces. The redactor covers part of that state:
+
+- **Redacted:** what the session records of what a turn did, so it can recover the turn after a crash. That is each tool call's arguments and the calls a resume approved. A recovery notice is redacted too, including the messages it quotes, before the next turn sees it. The live call still runs with its arguments as given.
+- **Stored as given:** work the session may still have to run. That is queued messages and events, wakes, answers to a pending question, and the running turn's own messages. Redacting them would change what runs. Each one is kept until the turn that takes it has ended.
+- **Also stored as given:** the last turn's prompt, which a resume sends again. It stays in the row until the next turn replaces it.
+
+Closing the session deletes its row. A close that keeps the session for a restore leaves the row in place: a server shutdown, idle reaping, or another process taking the session over. Protect the session store the way you protect any store of user input.
+
 ## Testing rails without an agent
 
 ```python
