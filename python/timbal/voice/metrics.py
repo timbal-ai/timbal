@@ -35,7 +35,7 @@ class TurnMetrics(BaseModel):
     speech_end_source: Literal["vad", "partial"] | None = None
     """What stamped the end of speech: the local Silero VAD's last speech frame
     (``vad``), or — without a local VAD — the STT's last interim transcript
-    (``partial``), a later and coarser stand-in."""
+    that changed the words (``partial``), a later and coarser stand-in."""
     eou_to_llm_first_token_ms: float | None = None
     """Committed transcript -> first LLM text delta."""
     eou_to_tts_first_byte_ms: float | None = None

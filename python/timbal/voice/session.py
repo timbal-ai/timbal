@@ -1741,6 +1741,7 @@ class VoiceSession:
         self._dropped_commit_text = ""
         self._partials_since_last_commit: int = 0
         self._last_partial_at: float = 0.0
+        self._partial_words_at: float = 0.0
         # Latest non-empty STT partial text — fed to the VAD endpointer's
         # optional text_score so a mid-thought hedge can bump the delay even
         # before the provider commits.
@@ -4174,7 +4175,12 @@ class VoiceSession:
                             self._latest_partial_text = text
                         else:
                             self._consumed_utterance = ""
-                            self._last_partial_at = self._event_stamp()
+                            stamp = self._event_stamp()
+                            if self._last_partial_at <= self._last_commit_at or _spoken_words(text) != _spoken_words(
+                                self._latest_partial_text
+                            ):
+                                self._partial_words_at = stamp
+                            self._last_partial_at = stamp
                             self._latest_partial_text = text
                         if self._eou_predictor is not None:
                             self._eou_predictor.note_partial(text)
@@ -4988,10 +4994,13 @@ class VoiceSession:
         """The user's ASR wait: last speech → this committed transcript, in ms.
 
         End of speech comes from the local Silero VAD when it is running (its
-        last speech frame); without one, the STT's last interim transcript is
-        the coarser stand-in — it already includes some provider latency, so
-        the number reads low. ``None`` when there is nothing to measure from,
-        or the gap is not a plausible latency (a stale stamp from a previous
+        last speech frame); without one, the STT's last interim transcript that
+        changed the words is the coarser stand-in — it already includes some
+        provider latency, so the number reads low. Not the last interim
+        transcript received: Deepgram Flux repeats an unchanged one while it
+        waits out the end of turn, which hid that whole wait (about a second)
+        from the number. ``None`` when there is nothing to measure from, or the
+        gap is not a plausible latency (a stale stamp from a previous
         utterance).
         """
         speech_end: float | None = None
@@ -5001,7 +5010,7 @@ class VoiceSession:
             speech_end = last_speech_at()
             source = "vad"
         if speech_end is None and self._last_partial_at > self._last_commit_at:
-            speech_end, source = self._last_partial_at, "partial"
+            speech_end, source = self._partial_words_at, "partial"
         if speech_end is None:
             return None
         gap = transcript_at - speech_end
@@ -9448,6 +9457,10 @@ def _outside_links(text: str, ends: list[int]) -> list[int]:
             continue
         kept.append(end)
     return kept
+
+
+def _spoken_words(text: str) -> list[str]:
+    return re.findall(r"\w+", text.casefold())
 
 
 def _sentence_boundary_ends(text: str) -> list[int]:

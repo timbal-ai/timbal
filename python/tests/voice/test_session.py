@@ -1136,6 +1136,34 @@ class TestTurnMetrics:
         assert m.speech_end_to_transcript_ms is not None
         assert 150 <= m.speech_end_to_transcript_ms <= 600
 
+    async def test_a_repeated_partial_does_not_move_the_end_of_speech(self) -> None:
+        """Deepgram Flux keeps sending the unchanged transcript while it decides the turn is over.
+        Stamping end of speech on those repeats hid that wait from the number."""
+        stt = DelayedMockSTT()
+        agent = Agent(name="t", model=TestModel(responses=["Hi!"]), tools=[])
+        session = VoiceSession(agent=agent, stt=stt, tts=MockTTS(), turn_detector="heuristic")
+
+        async def drive() -> None:
+            await asyncio.sleep(0.05)
+            await stt.inject(TranscriptEvent(type="partial", text="hola"))
+            await asyncio.sleep(0.05)
+            await stt.inject(TranscriptEvent(type="partial", text="Hola, qué tal"))
+            for _ in range(4):  # the end-of-turn wait: same words, new punctuation at most
+                await asyncio.sleep(0.1)
+                await stt.inject(TranscriptEvent(type="partial", text="Hola, ¿qué tal?"))
+            await asyncio.sleep(0.05)
+            await stt.inject(TranscriptEvent(type="committed", text="Hola, ¿qué tal?"))
+            await asyncio.sleep(0.3)
+            await stt.finish()
+
+        driver = asyncio.create_task(drive())
+        events = await _collect_events(session)
+        await driver
+        m = next(e for e in events if isinstance(e, TurnMetricsEvent)).metrics
+        assert m.speech_end_source == "partial"
+        assert m.speech_end_to_transcript_ms is not None
+        assert 400 <= m.speech_end_to_transcript_ms <= 900
+
     async def test_ignored_commits_do_not_steal_the_pending_asr_latency(self) -> None:
         """A noise commit the detector IGNOREs (mid-HOLD, say) must not overwrite
         the measurement of the utterance that will actually open the turn."""
