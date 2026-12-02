@@ -1243,6 +1243,41 @@ class TestRestore:
         assert again.calls == 0  # the tool was not run a second time
         await restored.close()
 
+    @pytest.mark.parametrize("copy_location", ["snapshot", "task_store"])
+    @pytest.mark.parametrize("policy", ["continue", "notify", "drop"])
+    async def test_untraced_recovery_consumes_a_duplicate_of_the_input_it_reports(self, db, copy_location, policy):
+        provider, store = db
+        first = Gate()
+        session = ChatSession(make_agent(provider, first), session_store=store)
+        await one_turn(session, "hello")
+        provider.crashed = True
+        sent = session.send("start")
+        await asyncio.wait_for(first.entered.wait(), 30)
+        later = session.send("next", mode="followup")
+        await crash(session)
+        saved = await store.load(session.id)
+        assert not saved.in_flight.get("stopped") and saved.in_flight["dispatched"]
+        (taken,) = saved.in_flight["events"]
+        assert taken["id"] == sent.id
+        # Both durable and same-process queues can hold a second copy of the same event ID.
+        held = None
+        if copy_location == "snapshot":
+            saved.pending.insert(0, taken)
+            await store.save(saved, expect_version=saved.version, owner=process_owner())
+        else:
+            held = session.store.restore_event(taken)
+        provider.crashed = False
+        again = Gate(released=True)
+        restored = await ChatSession.from_store(make_agent(provider, again), store, session.id, on_dead_turn=policy)
+        try:
+            assert [event["event_id"] for event in restored.pending_messages()] == [later.id]
+            if held is not None:
+                assert (held.state, held.run_id) == ("delivered", saved.in_flight["run_id"])
+            await until(lambda: not restored.busy and not restored.pending_messages() and not restored._wakes)
+            assert again.calls == 0
+        finally:
+            await restored.close()
+
     @pytest.mark.parametrize("stop", ["only_its_message_stored", "only_stored_with_the_turn"])
     async def test_a_turn_its_user_stopped_that_left_no_trace_is_not_told_to_go_on(self, db, stop):
         """As above, and the user had stopped the turn (its stop message stored, or only the stop stored with the
@@ -4134,8 +4169,10 @@ class TestSteeredMessages:
         finally:
             await restored.close()
 
-    @pytest.mark.parametrize("trace", ["none", "before_delivery", "after_delivery"])
-    async def test_a_stop_during_the_steering_write_preserves_only_the_undelivered_batch(self, db, trace):
+    @pytest.mark.parametrize(
+        ("trace", "interrupt"), [("none", True), ("before_delivery", True), ("after_delivery", True), ("none", False)]
+    )
+    async def test_recovery_during_the_steering_write_preserves_only_the_undelivered_batch(self, db, trace, interrupt):
         provider, store = db
         provider.crashed = trace == "none"
         first, second = Gate(), Gate()
@@ -4157,7 +4194,7 @@ class TestSteeredMessages:
         two = session.send("also two", mode="steer", options={"max_tokens": 25})
         first.release.set()
         await asyncio.wait_for(writing.wait(), 30)
-        stop = session.send("never mind", mode="interrupt", defer_cut=True)
+        later = session.send("next", mode="interrupt" if interrupt else "followup", defer_cut=True)
         await session.flush()
         assert one.state == two.state == "pending"
         stale = await store.load(session.id)
@@ -4179,7 +4216,7 @@ class TestSteeredMessages:
         )
         try:
             pending = {event.id: event.options for event in restored.store.pending_events()}
-            expected = {stop.id: None}
+            expected = {later.id: None}
             if trace != "after_delivery":
                 expected.update({one.id: None, two.id: {"max_tokens": 25}})
             assert pending == expected

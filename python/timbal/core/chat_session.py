@@ -4489,8 +4489,10 @@ class ChatSession:
         # never acted on again.
         stopped = bool(in_flight.get("stopped")) or _interrupts_waiting(pending, in_flight)
         shown = _shown_events(root) if root is not None else set()
-        if stopped and "steering_from" in in_flight:
-            # These events were written ahead of delivery. A newer trace can prove which ones the turn took.
+        dispatched = in_flight.get("dispatched")
+        if "steering_from" in in_flight and (stopped or (root is None and dispatched)):
+            # These paths consume the turn's input. Return a batch still awaiting delivery to the queue first;
+            # a trace newer than the snapshot can prove the turn took it.
             start = in_flight["steering_from"]
             delivered = shown.union((root.metadata or {}).get("steered_events") or ()) if root is not None else shown
             batch = events[start:]
@@ -4514,7 +4516,6 @@ class ChatSession:
             # written: what its memory shows is not pending any more.
             self._shown_events.update(shown)
             return "finished"
-        dispatched = in_flight.get("dispatched")
         calls = [call for call in dispatched if isinstance(call, dict)] if isinstance(dispatched, list) else []
         resumed = in_flight.get("resume") is not None
         # With no screened text, a stopped turn's notice may quote the original only if both agents allow it.
@@ -4561,8 +4562,8 @@ class ChatSession:
             self._root_at(None, in_flight)
             # As the turn had them (_named_for_recovery). A wake is the application's own prompt: as it is.
             asked = self._named_for_recovery(events, as_sent=as_sent)
-            if stopped:
-                self._shown_events.update(event.get("id") for event in events)
+            # A pending or process-local copy of an input this turn took must settle to the same run.
+            self._shown_events.update(event["id"] for event in events)
             wake_text = (in_flight.get("wake") or {}).get("text")
             if wake_text:
                 asked.append((None, wake_text))
