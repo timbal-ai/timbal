@@ -869,6 +869,25 @@ def _outcome(span: Any) -> str:
     return _brief(span.error.get("message") if isinstance(span.error, dict) else span.output)
 
 
+def _stood_in(result: Mapping[str, Any]) -> bool:
+    """Whether a call's result in memory is the runtime's stand-in for an outcome nobody saw, not the tool's own: the
+    ``[Interrupted]`` result of a call a ``now`` message cut (``DEFAULT_STEERED_TOOL_RESULT``, given as the cut lands,
+    before the call's task is over: it may have done some of its work, all of it or none), or of a call a cut batch left
+    with no result (``INTERRUPTED_TOOL_RESULT``). Told by its text, the runtime's own, which nothing rewrites (tool
+    result guardrails and limits apply to results that succeeded). A tool whose own output is that very text is taken
+    for a stand-in too: listed as a call that may have run, which the model checks before it redoes."""
+    from .agent import DEFAULT_STEERED_TOOL_RESULT, INTERRUPTED_TOOL_RESULT
+
+    content = result.get("content")
+    if isinstance(content, str):
+        text = content
+    elif any(not isinstance(block, dict) or block.get("type") != "text" for block in content or []):
+        return False  # a file or anything else besides text: the tool's
+    else:
+        text = "".join(block.get("text") or "" for block in content or [])
+    return text in (DEFAULT_STEERED_TOOL_RESULT, INTERRUPTED_TOOL_RESULT)
+
+
 _UNKNOWN_BATCH = object()  # a call whose model call is not known (a record from before records said, or not stored)
 
 
@@ -1051,6 +1070,10 @@ def _tool_calls(
       (:func:`_batch_results`). Before the first model call, the results after the last assistant message of what it
       was given answer the calls run before it. Elsewhere (a compaction rewrote the history, oversized attachments
       went to the model as stand-ins, the memory was stored before that call) a batch's calls are read from their spans.
+    - A result that is the runtime's ``[Interrupted]`` stand-in (:func:`_stood_in`: a call a ``now`` message cut, which
+      gets it as the cut lands, before its task is over and its span ends) is not an outcome: the call's span says how
+      it ended. A cut span has no outcome, so the call is listed as one that may have run; one whose tool had returned
+      before the cancel landed is listed with what it returned.
 
     An outcome read from a span (the memory lacks the call's result) is the tool's own output, which a
     ``tool_result`` guardrail may have rewritten for the model: ``withheld`` says where one does (:func:`_span_outcome`).
@@ -1160,7 +1183,7 @@ def _tool_calls(
     completed, unconfirmed = [], []
     for call in calls:
         label = f"{call.name}({_brief(call.args, 80)})"
-        if call.result is not None:
+        if call.result is not None and not _stood_in(call.result):
             text = " ".join(b.get("text", "") for b in _blocks(call.result, "text")) or "done"
             completed.append(f"{label} → {_brief(text)}")
         elif call.span is not None and (outcome := _span_outcome(call.span, withheld, inside=inside)) is not None:

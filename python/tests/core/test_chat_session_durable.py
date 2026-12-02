@@ -3,6 +3,7 @@
 import asyncio
 import copy
 import inspect
+import json
 import os
 import time
 from typing import Any
@@ -5896,6 +5897,142 @@ class TestFoundByTheCrashSweeps:
         await asyncio.sleep(0.1)
         assert not restored.parked and restored.state().get("pending_approvals") is None
         assert charge.gate.calls == 0  # nothing is left to approve, and the gated tool never ran
+        await restored.close()
+
+    @pytest.mark.parametrize("its_span", ["stored ended", "still open", "returned before the cut"])
+    async def test_a_call_a_now_message_cut_is_not_reported_as_completed(self, tmp_path, monkeypatch, its_span):
+        """A ``now`` message cancels the batch's interruptible call (``lookup``), which gets an ``[Interrupted]``
+        result in memory at once, before its task is over. That result is the runtime's stand-in, not the tool's
+        outcome: the call was stopped where it stood and may have done some of its work, all of it or none. Read
+        as an outcome, the recovery notice listed it as completed (``cut_now`` in the crash-point sweeps, which
+        caught it when a save landed between the stand-in and the end of the call's span: ``still open``). Its span
+        says how it ended: cut, it may have run; ``returned before the cut`` (the cancel landed in the save at the
+        end of a call whose tool had returned), it ran, and is listed with what it returned."""
+        import timbal.core.agent as agent_module
+
+        monkeypatch.setattr(agent_module, "NOW_COALESCE_SECS", 0.005)
+
+        class HoldsTheLookupsEnd(CrashableSqlite):
+            """In ``returned before the cut``: the save at the end of ``lookup``'s call waits there, where the cut
+            cancels it. The call's span has ended (the tool returned) and nothing of it is queued for the batch."""
+
+            held: asyncio.Event | None = None
+
+            @classmethod
+            async def _store(cls, run_context):
+                spans = run_context._trace.get_path("agent.lookup")
+                if cls.held is not None and not cls.held.is_set() and spans and spans[0].t1 is not None:
+                    cls.held.set()
+                    await asyncio.Event().wait()
+                await super()._store(run_context)
+
+        returned = its_span == "returned before the cut"
+        provider = HoldsTheLookupsEnd.configured(
+            _path=tmp_path / "timbal.db", crashed=False, held=asyncio.Event() if returned else None
+        )
+        store = SqliteChatSessionStore(tmp_path / "timbal.db")
+        ship, note = Gate(), Gate()
+        entered, cut, hold = asyncio.Event(), asyncio.Event(), asyncio.Event()
+        if its_span == "stored ended":
+            hold.set()
+
+        async def lookup() -> str:
+            entered.set()
+            if returned:
+                return "found"
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                cut.set()
+                await hold.wait()  # its span ends once this is over
+                raise
+            return "found"
+
+        async def noted() -> str:
+            await note.work()
+            return "noted"
+
+        def model(messages):
+            if "cut off by a server restart" in last_user_text(messages):
+                return "recovered"
+            if any(message.role == "tool" for message in messages):
+                return "done"
+            return Message(
+                role="assistant",
+                content=[
+                    ToolUseContent(id="call-ship", name="ship", input={}),
+                    ToolUseContent(id="call-lookup", name="lookup", input={}),
+                    ToolUseContent(id="call-note", name="note", input={}),
+                ],
+                stop_reason="tool_use",
+            )
+
+        def agent(ship_gate, note_handler, lookup_handler):
+            return Agent(
+                name="agent",
+                model=TestModel(handler=model),
+                tools=[
+                    Tool(name="ship", handler=ship_gate.work),  # acts: a 'now' message lets it run to its end
+                    Tool(name="lookup", handler=lookup_handler, read_only=True),  # reads: a 'now' message cuts it
+                    Tool(name="note", handler=note_handler),
+                ],
+                tracing_provider=provider,
+            )
+
+        def results(context):
+            root = context.root_span()
+            messages = root._memory_dump if isinstance(getattr(root, "_memory_dump", None), list) else root.memory
+            return {
+                block.get("id"): block
+                for message in messages
+                for block in message.get("content") or []
+                if isinstance(block, dict) and block.get("type") == "tool_result"
+            }
+
+        def started():
+            paths = {event.path for event in session.log.peek()[0] if getattr(event, "type", None) == "START"}
+            return paths >= {"agent.ship", "agent.lookup", "agent.note"}
+
+        session = ChatSession(agent(ship, noted, lookup), session_store=store)
+        session.send("go")
+        await asyncio.wait_for(asyncio.gather(entered.wait(), ship.entered.wait(), note.entered.wait()), 30)
+        if returned:
+            await asyncio.wait_for(provider.held.wait(), 30)  # `lookup` returned, its end is being saved
+        await until(started)  # the batch has taken each call's start: a cut answers `lookup` at once
+        context = session._turn_context
+        session.send("also", mode="now")
+        if not returned:
+            await asyncio.wait_for(cut.wait(), 30)
+        await until(lambda: "call-lookup" in results(context))  # the stand-in, in memory
+        lookup_span = context._trace.get_path("agent.lookup")[0]
+        if its_span != "still open":
+            await until(lambda: lookup_span.t1 is not None)
+        note.release.set()  # its span's end is saved: the run's memory with the stand-in, as it is now
+        await until(lambda: "call-note" in results(context))
+        assert (lookup_span.t1 is None) == (its_span == "still open")
+        await crash(session)  # with `ship` running
+        provider.crashed = False
+
+        stored = await session._load_run(context.id)
+        (stored_lookup,) = stored._trace.get_path("agent.lookup")
+        assert (stored_lookup.t1 is None) == (its_span == "still open")
+        assert ((stored_lookup.status or {}).get("code") == "success") == returned
+        assert "[Interrupted]" in json.dumps(results(stored)["call-lookup"])
+
+        async def never() -> str:
+            raise AssertionError("a recovery turn ran a tool")
+
+        restored = await ChatSession.from_store(agent(Gate(released=True), never, never), store, session.id)
+        notice = restored._wakes[0].text
+        completed = next(line for line in notice.splitlines() if line.startswith("Completed before the restart: "))
+        unconfirmed = next(line for line in notice.splitlines() if line.startswith("Started but not confirmed"))
+        assert "note({}) → noted" in completed and "[Interrupted]" not in completed and "ship" not in completed
+        assert "ship({})" in unconfirmed
+        if returned:
+            assert "lookup({}) → found" in completed and "lookup" not in unconfirmed
+        else:
+            assert "lookup({})" in unconfirmed and "lookup" not in completed
+        await records(restored, "turn_finished", 1, after=after_restore(restored))
         await restored.close()
 
 

@@ -30,7 +30,8 @@ process would restore it, driven until it is idle, and checked:
   in between (``from_the_inbox_acked_apart``); a retry of its key through another worker, after the recovery, is
   the same item; and nothing is left waiting in the inbox;
 - **a notice speaks of its own turn**: the calls a recovery notice lists as completed are, tool by tool, no more
-  than its dead run's ended tool spans, each with the result its own tool gave, never an earlier turn's; and every
+  than its dead run's ended tool spans, each with the result its own tool gave, never an earlier turn's, nor the
+  runtime's ``[Interrupted]`` stand-in for a call a ``now`` message cut (``cut_now``); and every
   call its dead run's model calls asked for is named (``two_turns``, ``two_turns_same_id``, ``two_turns_same_tool``,
   ``two_steps_same_id``, ``resumed_then_same_id``: issue #358).
 
@@ -1100,6 +1101,9 @@ async def notices_speak_of_their_own_turn(session, label):
             for entry in completed:
                 name = entry.split("(", 1)[0]
                 result = entry.rsplit(" → ", 1)[-1]
+                # The runtime's stand-in for a call a 'now' message cut (or one a cut batch left unanswered) is not an
+                # outcome: that call may have run, or not (``cut_now``).
+                assert not result.startswith("[Interrupted]"), f"{label}: a cut call is listed as completed: {entry!r}"
                 if result.endswith(" done") and result[: -len(" done")].isidentifier():
                     assert result == f"{name} done", f"{label}: the notice gives {entry!r} another call's result"
         run_id = context.parent_id
