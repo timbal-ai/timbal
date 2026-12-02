@@ -107,6 +107,16 @@ _RECOVERY_ADVICE = (
     "Continue where you left off. Do not repeat completed actions. Before redoing one that is not confirmed, "
     "check whether it already happened, or ask the user."
 )
+# What a notice tells the next turn instead when its user had stopped the dead turn: live, the stop cut it, and nothing
+# acted on its input again.
+_STOPPED_ADVICE = (
+    "The user stopped that turn {when}. Do not act on it: answer what they send next, and ask before doing any of it."
+)
+# Added to it where calls of the turn are listed (some may have run).
+_STOPPED_REDO_ADVICE = (
+    "If they still want it done, do not repeat completed actions, and before redoing one that is not confirmed, "
+    "check whether it already happened."
+)
 _AGENT_MESSAGES_KEPT = 512
 # A pull of the store's inbox (work other processes queued for the session) waits this long for an item (a long
 # poll), and this long before trying again after a pull, a save or an ack that failed.
@@ -1286,13 +1296,16 @@ def _recovery_notice(
     taken: list[tuple[str | None, str | None]] | None = None,
     untraced: bool = False,
     answered: bool = False,
+    stopped: bool = False,
     limit: int | None = None,
 ) -> str:
     """``asked``: what the dead turn was answering, when no stored run holds it (the model cannot read it in
     the history), each a text or a ``(label, text)``. ``taken``: what it took while it ran and acted on, which no
-    stored run shows, as ``(label, text)``. Both as :meth:`ChatSession._named_for_recovery` names them. ``untraced``:
-    nothing of the turn itself was stored, only what the session recorded. ``answered``: it was acting on the user's
-    answer to a parked question, which is closed now. ``limit``: at most that many characters (a notice posted as a
+    stored run shows, as ``(label, text)`` (with ``stopped``, also what it took and had not acted on yet). Both as
+    :meth:`ChatSession._named_for_recovery` names them. ``untraced``: nothing of the turn itself was stored, only what
+    the session recorded. ``answered``: it was acting on the user's answer to a parked question, which is closed now.
+    ``stopped``: its user had stopped it, so the next turn is told not to act on it instead of to continue it (its last
+    line, which a fitted notice keeps whole). ``limit``: at most that many characters (a notice posted as a
     session event): the quotes are cut short first, then fewer of the completed calls are listed, and fewer of those
     that may have run last (the next turn may have tools: those are the calls it must not repeat blind)."""
     items = [(None, item) if isinstance(item, str) else item for item in asked or ()]
@@ -1300,7 +1313,7 @@ def _recovery_notice(
     ran = bool(completed or unconfirmed)
     notice = ""
     for chars in (500, 200, 80, 30, 1):
-        notice = _notice_lines(completed, unconfirmed, items, taken, untraced, answered, chars, ran)
+        notice = _notice_lines(completed, unconfirmed, items, taken, untraced, answered, chars, ran, stopped=stopped)
         if limit is None or len(notice) <= limit:
             return notice
 
@@ -1311,7 +1324,15 @@ def _recovery_notice(
     # searched on its own, the higher first.
     def with_entries(keep: int) -> str:
         return _notice_lines(
-            completed, unconfirmed, _cut_quotes(items, keep), _cut_quotes(taken, keep), untraced, answered, 30, ran
+            completed,
+            unconfirmed,
+            _cut_quotes(items, keep),
+            _cut_quotes(taken, keep),
+            untraced,
+            answered,
+            30,
+            ran,
+            stopped=stopped,
         )
 
     longest, shorter = max(len(items), len(taken)), min(len(items), len(taken))
@@ -1330,7 +1351,9 @@ def _recovery_notice(
             key: _and_more(calls, len(completed if key == "completed" else unconfirmed))
             for key, calls in listed.items()
         }
-        return _notice_lines(listed["completed"], listed["unconfirmed"], items, taken, untraced, answered, 1, ran)
+        return _notice_lines(
+            listed["completed"], listed["unconfirmed"], items, taken, untraced, answered, 1, ran, stopped=stopped
+        )
 
     for kind in ("completed", "unconfirmed"):
         if not shown[kind] or len(notice) <= limit:
@@ -1377,6 +1400,8 @@ def _notice_lines(
     answered: bool,
     chars: int,
     ran: bool,
+    *,
+    stopped: bool = False,
 ) -> str:
     lines = [_RECOVERY_HEADER]
     if asked:
@@ -1399,7 +1424,11 @@ def _notice_lines(
         lines.append("The rest of that turn was not recorded before the restart.")
     elif not ran:
         lines.append("No tool call had run yet.")
-    lines.append(_RECOVERY_ADVICE)
+    if stopped:
+        advice = _STOPPED_ADVICE.format(when="before the restart")
+        lines.append(f"{advice} {_STOPPED_REDO_ADVICE}" if ran else advice)
+    else:
+        lines.append(_RECOVERY_ADVICE)
     return "\n".join(lines)
 
 
@@ -1433,10 +1462,7 @@ def _stopped_notice(asked: list[tuple[str | None, str | None]], *, live: bool = 
     when they do not fit together (JSON escapes a character outside ASCII as six), and items that still do not
     fit are counted instead of named."""
     header = _STOPPED_HEADER if live else _RECOVERY_HEADER
-    footer = (
-        f"The user stopped that turn {'before it started' if live else 'before the restart'}. Do not act on "
-        "it: answer what they send next, and ask before doing any of it."
-    )
+    footer = _STOPPED_ADVICE.format(when="before it started" if live else "before the restart")
 
     def notice(parts: list[str]) -> str:
         if not asked:
@@ -4483,11 +4509,12 @@ class ChatSession:
             self._scheduler.head = in_flight.get("parent_id")
             self._root_at(None, in_flight)
             wake = in_flight.get("wake")
-            if stopped and not resumed and (events or wake is not None):
+            if stopped and (events or wake is not None):
                 # Not run again. Messages run after the stop would be acted on as the user's latest words (the
                 # interrupting message goes first, and they would follow it): the gated tool asked for again and
                 # approved. A wake (an application's turn) would redo what its user stopped. Kept in the
-                # conversation instead, as something the user stopped.
+                # conversation instead, as something the user stopped. A resume starts with neither: what it
+                # holds was steered into it (#360), and goes the same way.
                 self._drop_stopped(events, wake, run_id)
             else:
                 # Pending messages may have arrived after the turn bound its options. They can still
@@ -4513,6 +4540,10 @@ class ChatSession:
             self._root_at(None, in_flight)
             # As the turn had them (_named_for_recovery). A wake is the application's own prompt: as it is.
             asked = self._named_for_recovery(events, as_sent=self._quotes_as_sent())
+            # Named, so not run again: a copy the snapshot also lists as pending (a steered message stored with
+            # the turn before it was delivered, _store_steering) is not queued, and a receipt this process still
+            # holds settles delivered to the dead run (_requeue_kept_events).
+            self._shown_events.update(event.get("id") for event in events)
             wake_text = (in_flight.get("wake") or {}).get("text")
             if wake_text:
                 asked.append((None, wake_text))
@@ -4530,6 +4561,7 @@ class ChatSession:
                 "asked": asked,
                 "untraced": True,
                 "answered": resumed,
+                "stopped": stopped,
             }
         else:
             self._scheduler.head = run_id
@@ -4540,18 +4572,27 @@ class ChatSession:
             # unless the turn recorded a tool call after taking it. That call came from a model call that read
             # it and may have run, and queued again the message would run it again: the recovery turn is told
             # about it instead (no stored run holds it), as the turn had it. Its id joins _shown_events, so no
-            # copy is queued.
+            # copy is queued, and the receipt it still has in this process settles delivered to this run
+            # (_requeue_kept_events).
             self._shown_events = _shown_events(root)
             unshown = [event for event in events if event.get("steered") and event.get("id") not in self._shown_events]
-            acted_on = [event for event in unshown if _acted_on(event, in_flight)]
-            self._restore_events([event for event in unshown if event not in acted_on])
-            self._shown_events.update(event.get("id") for event in acted_on)
+            if stopped:
+                # Its user stopped it. Live, the stop cut the turn with all of them in its memory, and nothing acted
+                # on them again; queued behind the stop, one would be taken for the user's latest words and acted
+                # on. None goes back in the queue: the next turn is told about them with what the turn did, as
+                # something the user stopped, as for a stopped turn that had run no tool call (_drop_stopped).
+                taken = unshown
+            else:
+                taken = [event for event in unshown if _acted_on(event, in_flight)]
+                self._restore_events([event for event in unshown if event not in taken])
+            self._shown_events.update(event.get("id") for event in taken)
             # Calls the session recorded and the trace does not show (saved before them) are unconfirmed.
             completed, unconfirmed = _tool_calls(context, calls, withheld=self._outcome_withheld)
             notice = {
                 "completed": completed,
                 "unconfirmed": unconfirmed,
-                "taken": self._named_for_recovery(acted_on, as_sent=self._quotes_as_sent()),
+                "taken": self._named_for_recovery(taken, as_sent=self._quotes_as_sent()),
+                "stopped": stopped,
             }
         if self.on_dead_turn == "drop":
             return "dropped"
