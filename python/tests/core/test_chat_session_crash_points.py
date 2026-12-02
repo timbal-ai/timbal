@@ -7,10 +7,13 @@ process would restore it, driven until it is idle, and checked:
 
 - **at most once**: no tool with a side effect ran twice, across the dead process and the new one;
 - **nothing acknowledged is lost**: a message, wake or answer whose ``flush()`` returned is in the
-  conversation, or is named in a recovery notice;
+  conversation, or is named in a recovery notice. Where an input guardrail could have changed a message and nothing
+  recorded what it left (``steered_then_interrupted_guarded``), the notice names it without its text: it is then
+  accounted for by its id and its delivery, to a run that a notice reports on and that names such a message;
 - **nothing is answered twice**: no session event appears in the history more than once;
 - **a stop holds**: once an interrupt is acknowledged against a question the session waits on (or is about
-  to), the tool behind that question never runs, whatever is approved afterwards;
+  to), the tool behind that question never runs, whatever is approved afterwards; and a message a turn had taken
+  before an acknowledged interrupt stopped it never starts another turn (issue #360);
 - **nothing said is forgotten**: while the process lives, every answer of a turn the session reported as
   finished is in the stored conversation (after a crash an unsaved answer is gone, and recovery says so);
 - **it settles**: the restored session becomes idle (answering what it still waits for), with nothing left
@@ -50,6 +53,7 @@ from timbal.core import chat_session
 from timbal.core.agent import _is_pause
 from timbal.core.chat_session import ChatSession
 from timbal.core.test_model import TestModel
+from timbal.guardrails import guardrail
 from timbal.state import background, get_run_context, set_call_id, set_parent_call_id, set_run_context, suspend
 from timbal.state.chat_store import InboxFull, SessionNotStored, SqliteChatSessionStore
 from timbal.state.tracing.providers import SqliteTracingProvider
@@ -66,6 +70,9 @@ pytestmark = pytest.mark.usefixtures("loop_watchdog")
 
 SIDE_EFFECTS = ("work", "ship", "charge", "doit", "dig")
 RECOVERY = "cut off by a server restart"
+# How a recovery notice names a user's message whose text an input guardrail could have changed, where nothing
+# recorded what it left (ChatSession._named_for_recovery).
+HIDDEN = "a message of the user's that is not shown here"
 # A turn its user stopped before it started: its input is named to the next turn in a silent notice, kept
 # pending until a turn takes it (it starts none).
 STOPPED = "stopped before it started"
@@ -418,11 +425,13 @@ def child_model(messages):
 class _Ledger:
     """Where the tools of the one agent count their runs: swapped for every run of a sweep. ``runs``: what each
     turn ran on (the model it was given, None for the agent's own), what started it and the run it continues;
-    ``chosen``: the options every message was sent with, by event id."""
+    ``chosen``: the options every message was sent with, by event id; ``steered``: the root agent's span metadata of
+    each turn, whose ``steered_events`` are the messages steered into it, in whatever process it ran."""
 
     calls: collections.Counter = collections.Counter()
     runs: dict[str, tuple[str | None, dict, str | None]] = {}
     chosen: dict[str, dict | None] = {}
+    steered: dict[str, dict] = {}
 
 
 class _ModelsAgent(Agent):
@@ -432,6 +441,7 @@ class _ModelsAgent(Agent):
     async def handler(self, **kwargs):
         context = get_run_context()
         chosen = kwargs.get("model")
+        _Ledger.steered[context.id] = context.current_span().metadata
         _Ledger.runs[context.id] = (
             chosen if isinstance(chosen, str) else None,
             dict(context.trigger or {}),
@@ -443,7 +453,12 @@ class _ModelsAgent(Agent):
             yield event
 
 
-def _build_agent():
+def screen(text):
+    """What the input guardrail of the guarded agent leaves of a message."""
+    return text.replace("4111-1111", "[card]")
+
+
+def _build_agent(*, guarded=False):
     def counted(name, *, pause=0.003):
         async def handler() -> str:
             _Ledger.calls[name] += 1  # the side effect lands here, whatever happens to the process next
@@ -474,26 +489,37 @@ def _build_agent():
             ),
         ],
         tracing_provider=FaultySqlite,
+        guardrails=[
+            guardrail(
+                lambda text: screen(text) if screen(text) != text else True,
+                stages=["input"],
+                action="redact",
+                name="cards",
+            )
+        ]
+        if guarded
+        else None,
     )
 
 
-_AGENT: Agent | None = None
+_AGENTS: dict[bool, Agent] = {}
 
 
-def make_agent(provider, calls):
-    """The agent of every run. Built once (building its tools costs more than a whole run) and pointed at
-    this run's trace store and ledger: the runs of a sweep come one after the other."""
-    global _AGENT
-    if _AGENT is None:
-        _AGENT = _build_agent()
+def make_agent(provider, calls, *, guarded=False):
+    """The agent of every run (``guarded``: with an input guardrail, for the scenarios in ``GUARDED``). Built once
+    (building its tools costs more than a whole run) and pointed at this run's trace store and ledger: the runs of a
+    sweep come one after the other."""
+    if guarded not in _AGENTS:
+        _AGENTS[guarded] = _build_agent(guarded=guarded)
+    agent = _AGENTS[guarded]
     if _Ledger.calls is not calls:  # a new run of the sweep (its restores keep the same ledger)
-        _Ledger.runs, _Ledger.chosen = {}, {}
+        _Ledger.runs, _Ledger.chosen, _Ledger.steered = {}, {}, {}
     _Ledger.calls = calls
-    _AGENT.tracing_provider = provider
-    for tool in _AGENT.tools:
+    agent.tracing_provider = provider
+    for tool in agent.tools:
         if isinstance(tool, Agent):
             tool.tracing_provider = provider
-    return _AGENT
+    return agent
 
 
 # -- Driving a session ---------------------------------------------------------------
@@ -505,6 +531,9 @@ class Client:
     def __init__(self, session, fault, calls, path=None):
         self.session, self.fault, self.calls, self.path = session, fault, calls, path
         self.acked: dict[str, str] = {}  # event id -> text
+        self.receipts: dict = {}  # event id -> the SessionEvent send() returned (its delivery, in this process)
+        # The acknowledged interrupting messages: each with the messages already taken by a turn when it was sent.
+        self.stops: list[tuple[str, set[str]]] = []
         self.acked_wakes: list[str] = []
         self.acked_posts: dict[str, str] = {}  # inbox item id -> text (posted by another worker)
         self.keyed_posts: dict[str, tuple[str, dict]] = {}  # Idempotency-Key -> (inbox item id, the wake posted)
@@ -531,11 +560,15 @@ class Client:
         if not self._alive():
             return False
         with contextlib.suppress(RuntimeError):  # closed under us
+            taken = {event_id for event_id, receipt in self.receipts.items() if receipt.state == "delivered"}
             event = self.session.send(text, mode=mode, defer_cut=True, options=options)
             _Ledger.chosen[event.id] = options  # (acknowledged or not: a message stored may still be answered)
+            self.receipts[event.id] = event
             mark = self.session.mark()
             if await self.stored() or (self._alive() and self.session.stored_since(mark)):
                 self.acked[event.id] = text
+                if mode == "interrupt":
+                    self.stops.append((event.id, taken))
                 self.session.cut_for(event, mode)
                 return True
             if self._alive():
@@ -736,14 +769,29 @@ async def interrupted(c):
     await c.settle()
 
 
-async def steered_then_interrupted(c):
+async def steered_then_interrupted(c, also="also"):
     """A message steered into the running turn, then the turn stopped (whether the turn took it first is up to the
-    timing). A restart neither loses it nor answers it twice. (Where it goes when the stopped turn took it and its
-    stored run does not show it is not checked here: ``TestSteeredMessages`` pins that, a known gap.)"""
+    timing). A restart neither loses it nor answers it twice, and once the stop is acknowledged, a message the
+    stopped turn took never starts another turn: where its stored run does not show it, it is named to the next
+    turn as something the user stopped (issue #360)."""
     await c.send("work")
     if await c.until(lambda: c.calls["work"] or c.at_rest()):
-        await c.send("also", mode="steer")
+        await c.send(also, mode="steer")
         await c.send("stop", mode="interrupt")
+    await c.settle()
+
+
+async def steered_then_interrupted_guarded(c):
+    """As ``steered_then_interrupted``, on an agent whose input guardrail rewrites the steered message, and the stop
+    sent once the turn has taken it (issue #360's order: the turn takes the message, then its user stops it). A
+    notice names it as that guardrail left it (``screened``, recorded with a call made after it), or, with nothing
+    recorded, without its text, and the check accounts for it by its id and delivery instead (``HIDDEN``)."""
+    await c.send("work")
+    if await c.until(lambda: c.calls["work"] or c.at_rest()):
+        sent = await c.send("also 4111-1111", mode="steer")
+        also = next(reversed(c.receipts.values()))
+        if sent and await c.until(lambda: also.state == "delivered" or c.at_rest()):
+            await c.send("stop", mode="interrupt")
     await c.settle()
 
 
@@ -909,6 +957,8 @@ async def chosen_models(c):
 
 # Scenarios whose snapshots load as ones written before ``root_run_id`` existed.
 LEGACY_SNAPSHOTS = {"rooted_legacy"}
+# Scenarios whose agent has an input guardrail (``make_agent(guarded=True)``).
+GUARDED = {"steered_then_interrupted_guarded"}
 # Scenarios whose store acks inbox items after the save that stored them, with a call of its own.
 ACKS_APART = {"from_the_inbox_acked_apart"}
 
@@ -925,6 +975,7 @@ SCENARIOS = {
     "woken": woken,
     "interrupted": interrupted,
     "steered_then_interrupted": steered_then_interrupted,
+    "steered_then_interrupted_guarded": steered_then_interrupted_guarded,
     "interrupted_as_it_ends": interrupted_as_it_ends,
     "cut_now": cut_now,
     "batch": batch,
@@ -1054,6 +1105,48 @@ async def notices_speak_of_their_own_turn(session, label):
         run_id = context.parent_id
 
 
+async def recovery_notices(session):
+    """The prompt of each recovery turn of the thread, by the dead run it reports on (``trigger.dead_run_id``)."""
+    told, run_id = {}, session.head
+    while run_id is not None:
+        context = await session._load_run(run_id)
+        root = context.root_span() if context is not None else None
+        if root is None:
+            break
+        trigger = (root.metadata or {}).get("trigger") or {}
+        prompt = root.input.get("prompt") if isinstance(root.input, dict) else None
+        if trigger.get("kind") == "recovery" and isinstance(prompt, dict):
+            told[trigger.get("dead_run_id")] = texts(prompt)
+        run_id = context.parent_id
+    return told
+
+
+def stopped_turn_took_and_ran_again(client, label):
+    """A message a turn had taken (its receipt delivered to that run) when the user sent an interrupt that was then
+    acknowledged is never taken by another turn (issue #360), neither starting one nor steered into one (the stop's
+    own turn steers in a steered message queued behind it): live, the stop cut the turn with it in its memory, and
+    nothing acted on it again. The write that acknowledged the stop stored the turn with it. (A turn that takes it
+    after the stop was sent may die before any write says so: stored as still queued, it is run as one the turn
+    had not taken, which is what a stop that cut the turn first does live.) Each run's trigger names the messages
+    that started it, and its span the messages steered into it, across every process of the scenario
+    (``_Ledger``)."""
+    for _stop_id, taken in client.stops:
+        for event_id in taken & client.acked.keys():
+            took = client.receipts[event_id].run_id
+            again = [
+                run_id
+                for run_id, (_, trigger, _) in _Ledger.runs.items()
+                if run_id != took
+                and (
+                    event_id in (trigger.get("event_ids") or ())
+                    or event_id in (_Ledger.steered.get(run_id, {}).get("steered_events") or ())
+                )
+            ]
+            assert not again, (
+                f"{label}: {client.acked[event_id]!r}, taken by a turn its user then stopped, was taken again"
+            )
+
+
 async def stalled(fault, session) -> None:
     """A session that lost its lease stopped without writing, for another process to restore: what a server
     does with it (it restores a handed-off session on its next request). After a ``"stall"`` fault it must
@@ -1092,10 +1185,10 @@ async def run_once(tmp_path, scenario, durability, *faults):
     path = tmp_path / DATABASE
     faults = list(faults) or [Fault()]
     fault = faults.pop(0)
-    legacy, acks_apart = scenario in LEGACY_SNAPSHOTS, scenario in ACKS_APART
+    legacy, acks_apart, guarded = scenario in LEGACY_SNAPSHOTS, scenario in ACKS_APART, scenario in GUARDED
     provider = FaultySqlite.configured(_path=path, fault=fault, durability=durability)
     store = faulty_store(path, fault, legacy=legacy, acks_apart=acks_apart)
-    session = ChatSession(make_agent(provider, calls), session_store=store, collect_window=0.0)
+    session = ChatSession(make_agent(provider, calls, guarded=guarded), session_store=store, collect_window=0.0)
     fault.session = session
     client = Client(session, fault, calls, path)
     await SCENARIOS[scenario](client)
@@ -1109,12 +1202,13 @@ async def run_once(tmp_path, scenario, durability, *faults):
             await fault.closing
             forget(session)
         acked, acked_wakes, must_not_run = client.acked, client.acked_wakes, client.must_not_run
+        receipts, stops = client.receipts, client.stops
         acked_posts, keyed_posts = client.acked_posts, client.keyed_posts
         fault = faults.pop(0) if faults else Fault()
         provider = FaultySqlite.configured(_path=path, fault=fault, durability=durability)
         store = faulty_store(path, fault, legacy=legacy, acks_apart=acks_apart)
         try:
-            session = await ChatSession.from_store(make_agent(provider, calls), store, session.id)
+            session = await ChatSession.from_store(make_agent(provider, calls, guarded=guarded), store, session.id)
         except LookupError:
             # It died before the session itself was stored: nothing can have been acknowledged.
             assert not acked and not acked_wakes and not acked_posts, "acknowledged, but the session was never stored"
@@ -1122,6 +1216,7 @@ async def run_once(tmp_path, scenario, durability, *faults):
         fault.session = session
         client = Client(session, fault, calls, path)
         client.acked, client.acked_wakes, client.must_not_run = acked, acked_wakes, must_not_run
+        client.receipts, client.stops = receipts, stops
         client.acked_posts, client.keyed_posts = acked_posts, keyed_posts
         await client.settle()
         await stalled(fault, session)
@@ -1136,6 +1231,7 @@ async def run_once(tmp_path, scenario, durability, *faults):
         "before": before,
         "path": path,
         "legacy": legacy,
+        "guarded": guarded,
     }
 
 
@@ -1164,8 +1260,25 @@ async def _check(result, label):
     taken = collections.Counter(
         event_id for m in memory for event_id in (m.get("metadata") or {}).get("event_ids") or []
     )
+    told, unnamed = await recovery_notices(session), 0
     for event_id, text in client.acked.items():
-        assert taken[event_id] or f'"{text}"' in notices, f"{label}: acknowledged message {text!r} was lost"
+        screened = screen(text) if result["guarded"] else text
+        if screened != text:
+            assert text not in notices, f"{label}: a recovery notice quoted an unscreened message"
+        if taken[event_id] or f'"{screened}"' in notices:
+            continue
+        # Named without its text: accounted for by its id and its delivery. Delivered to a run that a recovery notice
+        # reports on, the notice for that run names it (a stopped turn's silent notice says no run: any of them), and
+        # each such label names one message. (A message a turn took before it started has no delivery: none of these
+        # scenarios hides one, so this does not account for it yet.)
+        receipt = client.receipts.get(event_id)
+        assert result["guarded"] and receipt is not None and receipt.state == "delivered", (
+            f"{label}: acknowledged message {text!r} was lost"
+        )
+        assert HIDDEN in told.get(receipt.run_id, notices), f"{label}: acknowledged message {text!r} was lost"
+        unnamed += 1
+    assert unnamed <= notices.count(HIDDEN), f"{label}: {unnamed} messages named by {notices.count(HIDDEN)} labels"
+    stopped_turn_took_and_ran_again(client, label)
     for text in client.acked_wakes:
         assert any(text in texts(m) for m in memory) or f'"{text}"' in notices, (
             f"{label}: acknowledged wake {text!r} was lost"
@@ -1388,7 +1501,8 @@ async def test_a_takeover_at_any_write_is_never_written_over(tmp_path, scenario)
         path = tmp_path / DATABASE
         provider = FaultySqlite.configured(_path=path, fault=fault, durability="sync")
         store = faulty_store(path, fault, acks_apart=scenario in ACKS_APART)
-        session = ChatSession(make_agent(provider, calls), session_store=store, collect_window=0.0)
+        agent = make_agent(provider, calls, guarded=scenario in GUARDED)
+        session = ChatSession(agent, session_store=store, collect_window=0.0)
         fault.session = session
         label = f"{scenario}/taken before write {at + 1}"
         try:

@@ -14,7 +14,7 @@ from timbal.core.chat_session import ChatSession, _brief
 from timbal.core.test_model import TestModel
 from timbal.guardrails import Verdict, guardrail
 from timbal.state import RunContext, set_call_id, set_parent_call_id, set_run_context
-from timbal.state.background import forget_idle_background_store
+from timbal.state.background import SessionEvent, forget_idle_background_store
 from timbal.state.chat_store import (
     InMemoryChatSessionStore,
     SessionLeased,
@@ -198,6 +198,15 @@ async def worker_stopped(session):
     if worker is not None:
         worker.cancel()
         await asyncio.gather(worker, return_exceptions=True)
+
+
+def _memory_texts(context):
+    """The text of each message of a stored run's memory."""
+    texts = []
+    for message in context.root_span().memory:
+        blocks = message.get("content") or []
+        texts.append("".join(b.get("text") or "" for b in blocks if isinstance(b, dict)))
+    return texts
 
 
 def root_outputs(session):
@@ -1234,6 +1243,78 @@ class TestRestore:
         assert again.calls == 0  # the tool was not run a second time
         await restored.close()
 
+    @pytest.mark.parametrize("copy_location", ["snapshot", "task_store"])
+    @pytest.mark.parametrize("policy", ["continue", "notify", "drop"])
+    async def test_untraced_recovery_consumes_a_duplicate_of_the_input_it_reports(self, db, copy_location, policy):
+        provider, store = db
+        first = Gate()
+        session = ChatSession(make_agent(provider, first), session_store=store)
+        await one_turn(session, "hello")
+        provider.crashed = True
+        sent = session.send("start")
+        await asyncio.wait_for(first.entered.wait(), 30)
+        later = session.send("next", mode="followup")
+        await crash(session)
+        saved = await store.load(session.id)
+        assert not saved.in_flight.get("stopped") and saved.in_flight["dispatched"]
+        (taken,) = saved.in_flight["events"]
+        assert taken["id"] == sent.id
+        # Both durable and same-process queues can hold a second copy of the same event ID.
+        held = None
+        if copy_location == "snapshot":
+            saved.pending.insert(0, taken)
+            await store.save(saved, expect_version=saved.version, owner=process_owner())
+        else:
+            held = session.store.restore_event(taken)
+        provider.crashed = False
+        again = Gate(released=True)
+        restored = await ChatSession.from_store(make_agent(provider, again), store, session.id, on_dead_turn=policy)
+        try:
+            assert [event["event_id"] for event in restored.pending_messages()] == [later.id]
+            if held is not None:
+                assert (held.state, held.run_id) == ("delivered", saved.in_flight["run_id"])
+            await until(lambda: not restored.busy and not restored.pending_messages() and not restored._wakes)
+            assert again.calls == 0
+        finally:
+            await restored.close()
+
+    @pytest.mark.parametrize("stop", ["only_its_message_stored", "only_stored_with_the_turn"])
+    async def test_a_turn_its_user_stopped_that_left_no_trace_is_not_told_to_go_on(self, db, stop):
+        """As above, and the user had stopped the turn (its stop message stored, or only the stop stored with the
+        turn, ``interrupt()``'s): the recovery turn is told the user stopped it, not to continue where it left off,
+        and the stop's own turn comes after it."""
+        from timbal.core.chat_session import _RECOVERY_ADVICE, _STOPPED_ADVICE, _STOPPED_REDO_ADVICE
+
+        provider, store = db
+        provider.crashed = True  # no trace of the dead turn ever lands
+        gate = Gate()
+        session = ChatSession(make_agent(provider, gate), session_store=store)
+        session.send("start")
+        await asyncio.wait_for(gate.entered.wait(), 30)
+        if stop == "only_its_message_stored":
+            session.send("never mind", mode="interrupt", defer_cut=True)
+        else:
+            session._in_flight["stopped"] = True
+            session._persist()
+        await session.flush()
+        await crash(session)
+        provider.crashed = False
+
+        again = Gate(released=True)
+        restored = await ChatSession.from_store(make_agent(provider, again), store, session.id)
+        if stop == "only_stored_with_the_turn":
+            restored.send("never mind")
+        notice = restored._wakes[0].text
+        assert 'It was answering: "start".' in notice and "not recorded before the restart" in notice
+        advice = _STOPPED_ADVICE.format(when="before the restart")
+        assert notice.endswith(f"\n{advice} {_STOPPED_REDO_ADVICE}")  # a call of it may have run
+        assert _RECOVERY_ADVICE not in notice
+        started = await records(restored, "turn_started", 2, after=restored.log.forgotten_through)
+        assert [s["trigger"]["kind"] for s in started] == ["recovery", "user_message"]
+        await until(lambda: not restored.busy and not restored.pending_messages() and not restored._wakes)
+        assert again.calls == 0
+        await restored.close()
+
     async def test_a_turn_that_died_before_asking_for_a_tool_is_queued_again(self, db):
         provider, store = db
         provider.crashed = True  # no trace of the dead turn ever lands
@@ -1577,6 +1658,45 @@ class TestAStoppedTurnThatDied:
         await until(lambda: not restored.busy and not restored.pending_messages())
         assert not restored.parked and charge.gate.calls == 0
         assert root_outputs(restored)[-1].output.collect_text() == "echo: never mind"
+        await restored.close()
+
+    async def test_a_message_steered_into_a_stopped_resume_is_not_run_again(self, db):
+        """As above, and the resume had taken a steered message before any of its calls was recorded (a resume whose
+        pending calls all come back without running steers at its next step, issue #360's review). Queued again, it
+        would run behind the stop and ask for the charge again; it is named to the next turn as something the user
+        stopped instead."""
+        provider, store = db
+        charge = Charge(released=True)
+        session, approval = await parked(provider, store, charge)
+        about_to_dispatch = asyncio.Event()
+
+        async def held(_in_flight, _context, _agent_path, _calls):
+            about_to_dispatch.set()
+            await asyncio.Event().wait()
+
+        session._note_dispatch = held
+        session.resume({approval.approval_id: True})
+        await asyncio.wait_for(about_to_dispatch.wait(), 30)
+        steered = SessionEvent("pay", key=None, source="user", mode="steer")
+        session._in_flight["events"].append({**steered.to_dict(), "steered": True, "dispatched_before": 0})
+        session.send("never mind", mode="interrupt", defer_cut=True)
+        await session.flush()
+        stored = await store.load(session.id)
+        assert stored.in_flight["resume"] and not stored.in_flight.get("dispatched")
+        await crash(session)
+        provider.crashed = False
+        restored = await ChatSession.from_store(gated_agent(provider, charge), store, session.id)
+        assert steered.id not in [p["event_id"] for p in restored.state()["pending"]], "queued behind the stop"
+        started = await records(restored, "turn_started", 2, after=after_restore(restored))
+        await until(lambda: not restored.busy and not restored.pending_messages())
+        assert not restored.parked and charge.gate.calls == 0, "the steered message asked for the charge again"
+        assert not any(steered.id in (s["trigger"].get("event_ids") or []) for s in started)
+        outputs = root_outputs(restored)
+        assert outputs[-1].output.collect_text() == "echo: never mind"
+        run = await restored._load_run(outputs[-1].run_id)
+        assert not any(steered.id in (m.get("metadata") or {}).get("event_ids", []) for m in run.root_span().memory)
+        notice = next(text for text in _memory_texts(run) if "stopped that turn" in text)
+        assert 'It was answering: "pay".' in notice
         await restored.close()
 
     async def test_long_messages_it_was_answering_still_fit_its_notice(self, db):
@@ -2178,7 +2298,7 @@ class TestStoredWithTheSession:
             gate.release.set()
 
 
-def steering_agent(provider, first, second):
+def steering_agent(provider, first, second, guardrails=None):
     """``start`` calls ``first``; a message steered in after it calls ``second``."""
 
     def model(messages):
@@ -2199,6 +2319,7 @@ def steering_agent(provider, first, second):
         model=TestModel(handler=model),
         tools=[Tool(name="first", handler=first.work), Tool(name="second", handler=second.work)],
         tracing_provider=provider,
+        guardrails=guardrails,
     )
 
 
@@ -3137,6 +3258,25 @@ def test_a_notice_too_long_for_a_session_event_keeps_the_calls_that_may_have_run
     assert _recovery_notice(completed[:2], ["charge()"]) == _recovery_notice(completed[:2], ["charge()"], limit=4_000)
 
 
+def test_a_notice_for_a_turn_its_user_stopped_says_not_to_act_on_it():
+    """Its last line tells the next turn the user stopped it, instead of to continue it (issue #360), and a notice
+    fitted to a session event keeps that line whole."""
+    from timbal.core.chat_session import _RECOVERY_ADVICE, _STOPPED_ADVICE, _STOPPED_REDO_ADVICE, _recovery_notice
+
+    stopped = _STOPPED_ADVICE.format(when="before the restart")
+    ran = f"{stopped} {_STOPPED_REDO_ADVICE}"  # where calls are listed: one may have run, or be asked for again
+    taken = [(None, "also")]
+    notice = _recovery_notice(["first({}) → done"], [], taken=taken, stopped=True)
+    assert notice.endswith("\n" + ran) and _RECOVERY_ADVICE not in notice
+    assert '(the calls below may be for them): "also".' in notice
+    completed = [f"lookup({{'page': {i}}}) → " + "y" * 230 for i in range(20)]
+    fitted = _recovery_notice(completed, ["charge({})"], taken=[(None, "x" * 3000)], stopped=True, limit=4_000)
+    assert len(fitted) <= 4_000 and fitted.endswith("\n" + ran)
+    assert "Started but not confirmed (each may or may not have run): charge({})." in fitted
+    assert _recovery_notice([], [], asked=["pay"], untraced=True, stopped=True).endswith("\n" + stopped)
+    assert _recovery_notice(["first({}) → done"], [], taken=taken).endswith("\n" + _RECOVERY_ADVICE)
+
+
 def test_a_notice_posted_as_a_session_event_keeps_its_first_and_last_lines():
     """A recovery notice posted as a session event (on_dead_turn="notify", a stopped turn's notice) is cut to the
     event's cap between its first line (what it is) and its last (what to do)."""
@@ -3907,23 +4047,25 @@ class TestSteeredMessages:
         assert messages == [start.id, sent.id]
         await session.close()
 
-    @pytest.mark.xfail(
-        strict=True,
-        reason="Known gap: _recover's traced-but-cut branch ignores in_flight.stopped and queues the message again "
-        "behind the stop. The fix names it in a recovery notice instead, which has to quote it as the guardrails "
-        "left it (the screening of what recovery notices quote is being reworked): fixed on top of that.",
-    )
-    @pytest.mark.parametrize("stop", ["only_its_message_stored", "stored_with_the_turn"])
-    @pytest.mark.parametrize("on_dead_turn", ["continue", "notify"])
-    async def test_one_steered_into_a_turn_its_user_stopped_is_not_queued_again(self, db, stop, on_dead_turn):
+    @pytest.mark.parametrize("rails", ["none", "input", "removed", "legacy"])
+    @pytest.mark.parametrize("stop", ["only_its_message_stored", "stored_with_the_turn", "only_stored_with_the_turn"])
+    @pytest.mark.parametrize("on_dead_turn", ["continue", "notify", "drop"])
+    async def test_one_steered_into_a_turn_its_user_stopped_is_not_queued_again(self, db, stop, on_dead_turn, rails):
         """The turn has run a tool and taken a steered message; the user stops it before it records a call for
         that message, and the process dies with the trace store away (the stored run shows neither). Live, the
-        stop cut the turn with the message in its memory, and nothing acted on it again. Restored, it should not
-        be queued behind the stop either, where it would read as the user's latest words: the next turn should
-        be told about it as something the user stopped, as for a stopped turn that had run no tool call."""
+        stop cut the turn with the message in its memory, and nothing acted on it again. Restored, it is not
+        queued behind the stop either, where it would read as the user's latest words: the next turn is told
+        about it as something the user stopped, as for a stopped turn that had run no tool call (issue #360).
+        With input guardrails and nothing recorded of what they left of it, it is named without its text: it is
+        accounted for by its id (no turn takes it) and its delivery (to the dead run). ``only_stored_with_the_turn``:
+        the stop is ``interrupt()``'s (``POST .../interrupt``), with no message of its own; the user writes again
+        after the restore. ``drop``: no notice at all, as for a stopped turn that had run no tool call."""
         provider, store = db
         first = Gate()
-        session = ChatSession(steering_agent(provider, first, Gate(released=True)), session_store=store)
+        guardrails = card_rails("input") if rails != "none" else None
+        session = ChatSession(
+            steering_agent(provider, first, Gate(released=True), guardrails=guardrails), session_store=store
+        )
         about_to_dispatch, record = asyncio.Event(), session._note_dispatch
 
         async def held(in_flight, context, agent_path, calls):
@@ -3936,36 +4078,189 @@ class TestSteeredMessages:
         session.send("start also")
         await asyncio.wait_for(first.entered.wait(), 30)
         provider.crashed = True  # what is stored of the run from here on never lands
-        also = session.send("also", mode="steer")
+        also = session.send("also 4111-1111", mode="steer")
         first.release.set()
         await asyncio.wait_for(about_to_dispatch.wait(), 30)  # it took the steered message, and is acting on it
-        session.send("never mind", mode="interrupt", defer_cut=True)
-        if stop == "stored_with_the_turn":
+        if stop != "only_stored_with_the_turn":
+            session.send("never mind", mode="interrupt", defer_cut=True)
+        if stop != "only_its_message_stored":
             session._in_flight["stopped"] = True  # the cut reached the turn; the process died before it ended
             session._persist()
         await session.flush()
         stored = await store.load(session.id)
+        dead_run_id = stored.in_flight["run_id"]
         assert [call["name"] for call in stored.in_flight["dispatched"]] == ["first"]
         assert [(e["id"], e.get("steered", False)) for e in stored.in_flight["events"]][1:] == [(also.id, True)]
+        assert "screened" not in stored.in_flight["events"][1]  # no call after it recorded what the rails left
+        await crash(session)
+        if rails == "legacy":
+            stored = await store.load(session.id)
+            stored.in_flight.pop("quote_as_sent", None)
+            await store.save(stored, expect_version=stored.version, owner=process_owner())
+        provider.crashed = False
+
+        second = Gate(released=True)
+        agent = steering_agent(
+            provider, Gate(released=True), second, guardrails=guardrails if rails == "input" else None
+        )
+        restored = await ChatSession.from_store(agent, store, session.id, on_dead_turn=on_dead_turn)
+        assert also.id not in [p["event_id"] for p in restored.state()["pending"]], "queued behind the stop"
+        if stop == "only_stored_with_the_turn":
+            restored.send("never mind")
+        started = await records(restored, "turn_started", 2 if on_dead_turn == "continue" else 1, after=0)
+        await until(lambda: not restored.busy and not restored.pending_messages() and not restored._wakes)
+        assert not any(also.id in (s["trigger"].get("event_ids") or []) for s in started)
+        assert (also.state, also.run_id) == ("delivered", dead_run_id)  # delivered to the run the user stopped
+        assert second.calls == 0
+        outputs = root_outputs(restored)
+        assert outputs[-1].output.collect_text() == "echo: never mind"
+        # Not lost: a turn read it, named as what the user stopped, never as something to go on with.
+        memory = []
+        for output in outputs:
+            memory += _memory_texts(await restored._load_run(output.run_id))
+        if on_dead_turn == "drop":
+            assert not any("cut off by a server restart" in text for text in memory)
+            await restored.close()
+            return
+        notice = next(text for text in memory if "stopped that turn before the restart" in text)
+        assert "Continue where you left off" not in notice
+        assert "Started but not confirmed (each may or may not have run): first({})." in notice  # its end not stored
+        if rails != "none":
+            assert "a message of the user's that is not shown here" in notice and "4111" not in notice
+        else:
+            assert '"also 4111-1111"' in notice
+        if on_dead_turn == "continue":
+            assert started[0]["trigger"] == {"kind": "recovery", "dead_run_id": dead_run_id, "cut": "crash"}
+        await restored.close()
+
+    async def test_an_interrupt_already_queued_when_a_resume_starts_does_not_stop_its_later_message(self, db):
+        provider, store = db
+        charge = Charge()
+        session, approval = await parked(provider, store, charge)
+        session.resume({approval.approval_id: True})
+        stop = session.send("never mind", mode="interrupt")
+        await asyncio.wait_for(charge.gate.entered.wait(), 30)
+        # The trace store last saw the resume while its approved tool was running.
+        await provider._store(session._turn_context)
+        provider.crashed = True
+        later = session.send("a new question", mode="steer")
+        # Freeze the turn after delivery, before it can finish and clear in_flight.
+        agent = session._agent
+        take_steering = agent._take_steering
+        delivered = asyncio.Event()
+
+        async def hold_after_delivery(context, span):
+            messages = await take_steering(context, span)
+            if later.state == "delivered":
+                delivered.set()
+                await asyncio.Event().wait()
+            return messages
+
+        agent._take_steering = hold_after_delivery
+        charge.gate.release.set()
+        await asyncio.wait_for(delivered.wait(), 30)
+        await crash(session)
+        provider.crashed = False
+        restored = await ChatSession.from_store(gated_agent(provider, charge), store, session.id, on_dead_turn="drop")
+        try:
+            assert {event.id for event in restored.store.pending_events()} == {stop.id, later.id}
+            await until(lambda: not restored.busy and not restored.pending_messages())
+            assert charge.gate.calls == 1
+        finally:
+            await restored.close()
+
+    @pytest.mark.parametrize(
+        ("trace", "interrupt"), [("none", True), ("before_delivery", True), ("after_delivery", True), ("none", False)]
+    )
+    async def test_recovery_during_the_steering_write_preserves_only_the_undelivered_batch(self, db, trace, interrupt):
+        provider, store = db
+        provider.crashed = trace == "none"
+        first, second = Gate(), Gate()
+        session = ChatSession(steering_agent(provider, first, second), session_store=store)
+        writing, release = asyncio.Event(), asyncio.Event()
+        write_ahead = session._write_ahead
+
+        async def hold_steering_write(mark, *, wait=False):
+            await write_ahead(mark, wait=wait)
+            if any(e.get("steered") for e in session._in_flight["events"]):
+                writing.set()
+                await release.wait()
+
+        session._write_ahead = hold_steering_write
+        session.send("start")
+        await asyncio.wait_for(first.entered.wait(), 30)
+        provider.crashed = True
+        one = session.send("also one", mode="steer")
+        two = session.send("also two", mode="steer", options={"max_tokens": 25})
+        first.release.set()
+        await asyncio.wait_for(writing.wait(), 30)
+        later = session.send("next", mode="interrupt" if interrupt else "followup", defer_cut=True)
+        await session.flush()
+        assert one.state == two.state == "pending"
+        stale = await store.load(session.id)
+        if trace == "after_delivery":
+            provider.crashed = False
+            release.set()
+            await asyncio.wait_for(second.entered.wait(), 30)
+            assert one.state == two.state == "delivered"
+        await crash(session)
+        if trace == "after_delivery":
+            # The trace write landed, but the session store's last write was the pending delivery.
+            latest = await store.load(session.id)
+            await store.save(stale, expect_version=latest.version, owner=process_owner())
+        # Restore from disk as a different process, without the receipts returned by cancellation.
+        session.store.drain_events(settle=False)
+        provider.crashed = False
+        restored = await ChatSession.from_store(
+            steering_agent(provider, Gate(released=True), Gate(released=True)), store, session.id, on_dead_turn="drop"
+        )
+        try:
+            pending = {event.id: event.options for event in restored.store.pending_events()}
+            expected = {later.id: None}
+            if trace != "after_delivery":
+                expected.update({one.id: None, two.id: {"max_tokens": 25}})
+            assert pending == expected
+        finally:
+            await restored.close()
+
+    async def test_one_steered_into_a_turn_that_was_not_stopped_is_still_queued_again(self, db):
+        """The guard of the test above: the same turn, cut by the restart with no stop sent, puts the message it
+        had not acted on back in the queue, and a turn answers it."""
+        from timbal.core.chat_session import _RECOVERY_ADVICE
+
+        provider, store = db
+        first = Gate()
+        session = ChatSession(steering_agent(provider, first, Gate(released=True)), session_store=store)
+        about_to_dispatch, record = asyncio.Event(), session._note_dispatch
+
+        async def held(in_flight, context, agent_path, calls):
+            if any(name == "second" for _, name, _ in calls):
+                about_to_dispatch.set()
+                await asyncio.Event().wait()
+            await record(in_flight, context, agent_path, calls)
+
+        session._note_dispatch = held
+        session.send("start also")
+        await asyncio.wait_for(first.entered.wait(), 30)
+        provider.crashed = True
+        also = session.send("also", mode="steer")
+        first.release.set()
+        await asyncio.wait_for(about_to_dispatch.wait(), 30)
+        await session.flush()
         await crash(session)
         provider.crashed = False
 
         second = Gate(released=True)
-        agent = steering_agent(provider, Gate(released=True), second)
-        restored = await ChatSession.from_store(agent, store, session.id, on_dead_turn=on_dead_turn)
-        assert also.id not in [p["event_id"] for p in restored.state()["pending"]], "queued behind the stop"
-        started = await records(restored, "turn_started", 2 if on_dead_turn == "continue" else 1, after=0)
+        restored = await ChatSession.from_store(
+            steering_agent(provider, Gate(released=True), second), store, session.id
+        )
+        assert also.id in [p["event_id"] for p in restored.state()["pending"]]
+        notice = restored._wakes[0].text
+        assert notice.endswith("\n" + _RECOVERY_ADVICE) and "stopped that turn" not in notice
+        started = await records(restored, "turn_started", 2, after=0)
+        assert [s["trigger"]["kind"] for s in started] == ["recovery", "user_message"]
+        assert also.id in started[1]["trigger"]["event_ids"]
         await until(lambda: not restored.busy and not restored.pending_messages() and not restored._wakes)
-        assert not any(also.id in (s["trigger"].get("event_ids") or []) for s in started)
-        assert second.calls == 0
-        outputs = root_outputs(restored)
-        assert outputs[-1].output.collect_text() == "echo: never mind"
-        # Not lost: a turn read it, named as what the user stopped.
-        memory = []
-        for output in outputs:
-            memory += [str(m.get("content")) for m in (await restored._load_run(output.run_id)).root_span().memory]
-        notice = next(text for text in memory if "stopped that turn" in text)
-        assert '"also"' in notice
         await restored.close()
 
     async def test_an_app_event_steered_in_stays_with_the_turn_too(self, db):
