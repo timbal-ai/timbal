@@ -3212,8 +3212,12 @@ class VoiceSession:
         if was_active and truncate_completed and self._idle_record is not None:
             self._truncate_idle_prompt()
         self._is_speaking = False
+        dropped_audio = 0
         if was_active:
             self.playback.on_interrupted()
+            # With the clear, not after the awaits below: the transport keeps reading events meanwhile, and
+            # audio still queued would go out after its clear and fade, at full volume.
+            dropped_audio = self._drop_queued_audio_output()
             # The queued audio is dropped, so it does not play until its estimate.
             self._last_assistant_active_at = min(self._last_assistant_active_at, time.monotonic())
             self._audio_plays_until = min(self._audio_plays_until, time.monotonic())
@@ -3239,7 +3243,8 @@ class VoiceSession:
         # AudioOutput frames sit in ``_event_queue``. Drop them *before*
         # SessionInterrupted so the client is not still scheduling backlog PCM
         # for seconds after a barge-in.
-        dropped_audio = self._drop_queued_audio_output() if was_active else 0
+        if was_active:
+            dropped_audio += self._drop_queued_audio_output()
         if was_active and self._turn_finalized_ok and truncate_completed and self._last_interruption_heard_text is None:
             # The turn completed (AgentTextDone emitted, full reply committed to
             # transcript/memory) but buffered audio was still playing: rewrite the

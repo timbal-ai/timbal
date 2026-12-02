@@ -193,6 +193,45 @@ class TestLkPacedSourcePusher:
         assert src.played_bytes == 0
         assert fake.clears >= 1
 
+    async def test_flush_during_capture_with_fade_does_not_stack_a_second_lead(self) -> None:
+        """A fade leaves libwebrtc's queue in place. Restarting the pacing clock there queued a
+        second lead behind it, so the next reply counted as played before the caller heard it."""
+        loud = array("h", [10_000] * (_FRAME_BYTES // 2)).tobytes()
+        reply = b"\x05\x06" * (_FRAME_BYTES // 2)
+        src, fake = _source(fade_secs=0.04)
+        plays: list[tuple[float, bytes]] = []  # when libwebrtc starts playing each frame, at line rate
+        frozen: list[int] = []
+
+        async def capture_frame(frame: SimpleNamespace) -> None:
+            now = time.monotonic()
+            start = max(plays[-1][0] + 0.02, now) if plays else now
+            plays.append((start, frame.data))
+            if not frozen and sum(data == loud for _, data in plays) == 3:
+                src.flush()
+                frozen.append(src.played_bytes)
+                src.write(reply * 20)
+
+        fake.capture_frame = capture_frame  # type: ignore[method-assign]
+        await src.start()
+        await asyncio.sleep(0.1)
+        src.write(loud * 10)
+        ahead = 0
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline:
+            await asyncio.sleep(0.005)
+            if not frozen:
+                continue
+            now = time.monotonic()
+            heard = sum(
+                int(min(max((now - start) / 0.02, 0.0), 1.0) * _FRAME_BYTES) for start, data in plays if data == reply
+            )
+            if heard >= 15 * _FRAME_BYTES:
+                break
+            ahead = max(ahead, src.played_bytes - frozen[0] - heard)
+        await src.aclose()
+        assert frozen
+        assert ahead < _FRAME_BYTES
+
 
 class TestLkPacedPlaybackTracker:
     def test_position_is_native_truth(self) -> None:

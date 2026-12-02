@@ -76,6 +76,7 @@ class LkPacedSource:
         self._frame_factory = frame_factory
         self._fade_secs = fade_secs
         self._fade = bytearray()
+        self._queue_cleared = False
         self._source = (
             source
             if source is not None
@@ -125,7 +126,8 @@ class LkPacedSource:
         self._fade = bytearray(fade_out(self._buf, self._sr, self._fade_secs))
         self._buf.clear()
         clear = getattr(self._source, "clear_queue", None)
-        if clear is not None and self._fade_secs <= 0:
+        self._queue_cleared = clear is not None and self._fade_secs <= 0
+        if self._queue_cleared:
             clear()
         self._played_frozen = self._played_bytes_now()
         self._emitted_bytes = self._played_frozen
@@ -191,10 +193,14 @@ class LkPacedSource:
             await self._source.capture_frame(self._make_frame(chunk))
             if self._gen != gen:
                 # flushed during capture: this frame is past the freeze (and
-                # with no fade, clear_queue dropped it).
-                next_at = self._clock()
-                continue
-            if real_bytes:
+                # with no fade, clear_queue dropped it). Only an emptied queue
+                # is refilled from now: one a fade left in place still holds its
+                # lead, and restarting the clock would queue a second lead behind
+                # it, so every later frame would count as played that much early.
+                if self._queue_cleared:
+                    next_at = self._clock()
+                    continue
+            elif real_bytes:
                 if self._started_at is None:
                     self._started_at = self._clock()
                 self._emitted_bytes += real_bytes

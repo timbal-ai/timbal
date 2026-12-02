@@ -1483,6 +1483,29 @@ class TestInterruptionTruncation:
         assert len(remaining) == 1
         assert isinstance(remaining[0], AgentTextDone)
 
+    async def test_interrupt_drops_queued_audio_as_the_line_is_cleared(self) -> None:
+        """The transport keeps reading events while interrupt() waits for its TTS tasks to stop. Audio
+        still queued then would go out after the transport's clear and fade, at full volume."""
+        agent = Agent(name="t", model=TestModel(responses=["ok"]), tools=[])
+        session = VoiceSession(agent=agent, stt=MockSTT(), tts=MockTTS(), turn_detector="heuristic")
+        await session._emit(AudioOutput(data=b"\x00" * 64))
+        await session._emit(AudioOutput(data=b"\x01" * 64))
+        queued_while_stopping: list[int] = []
+
+        async def tts() -> None:
+            try:
+                await asyncio.sleep(10)
+            finally:
+                queue = list(session._event_queue._queue)  # type: ignore[attr-defined]
+                queued_while_stopping.append(sum(isinstance(e, AudioOutput) for e in queue))
+
+        task = asyncio.create_task(tts())
+        await asyncio.sleep(0)
+        session._tts_tasks.add(task)
+        session._is_speaking = True
+        await session.interrupt()
+        assert queued_while_stopping == [0]
+
     async def test_completed_turn_barge_in_resaves_serialized_trace(self) -> None:
         """Regression: interrupt() after AgentTextDone must re-persist the
         truncated memory. Serializing providers already saved the full reply in
