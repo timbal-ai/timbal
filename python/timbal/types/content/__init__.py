@@ -55,6 +55,7 @@ def content_factory(value: Any) -> BaseContent:
                 id=value.get("id"),
                 # TODO Change this
                 content=[content_factory(item) for item in tool_result_content],
+                interrupted=value.get("interrupted"),
                 pinned=value.get("pinned", False),
                 offload_handle=value.get("offload_handle"),
                 delivered=value.get("delivered"),

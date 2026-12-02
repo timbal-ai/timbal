@@ -14,7 +14,7 @@ import threading
 import time
 import weakref
 from collections import OrderedDict, deque
-from collections.abc import AsyncIterator, Callable, Collection, Iterator, Mapping
+from collections.abc import AsyncIterator, Callable, Collection, Mapping
 from contextlib import aclosing
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any, Literal
@@ -870,12 +870,10 @@ def _outcome(span: Any) -> str:
 
 
 def _stood_in(result: Mapping[str, Any]) -> bool:
-    """Whether a call's result in memory is the runtime's stand-in for an outcome nobody saw, not the tool's own: the
-    ``[Interrupted]`` result of a call a ``now`` message cut (``DEFAULT_STEERED_TOOL_RESULT``, given as the cut lands,
-    before the call's task is over: it may have done some of its work, all of it or none), or of a call a cut batch left
-    with no result (``INTERRUPTED_TOOL_RESULT``). Told by its text, the runtime's own, which nothing rewrites (tool
-    result guardrails and limits apply to results that succeeded). A tool whose own output is that very text is taken
-    for a stand-in too: listed as a call that may have run, which the model checks before it redoes."""
+    """A synthetic result carries its origin through trace redaction. Older records only have their text."""
+    if isinstance(interrupted := result.get("interrupted"), bool):
+        return interrupted
+
     from .agent import DEFAULT_STEERED_TOOL_RESULT, INTERRUPTED_TOOL_RESULT
 
     content = result.get("content")
@@ -1072,8 +1070,8 @@ def _tool_calls(
       went to the model as stand-ins, the memory was stored before that call) a batch's calls are read from their spans.
     - A result that is the runtime's ``[Interrupted]`` stand-in (:func:`_stood_in`: a call a ``now`` message cut, which
       gets it as the cut lands, before its task is over and its span ends) is not an outcome: the call's span says how
-      it ended. A cut span has no outcome, so the call is listed as one that may have run; one whose tool had returned
-      before the cancel landed is listed with what it returned.
+      it ended. A cut span leaves the call unconfirmed. A successful span confirms the call, and its output can be
+      quoted when the original call recorded that its result was unguarded and the restoring agent permits it.
 
     An outcome read from a span (the memory lacks the call's result) is the tool's own output, which a
     ``tool_result`` guardrail may have rewritten for the model: ``withheld`` says where one does (:func:`_span_outcome`).
@@ -1186,7 +1184,11 @@ def _tool_calls(
         if call.result is not None and not _stood_in(call.result):
             text = " ".join(b.get("text", "") for b in _blocks(call.result, "text")) or "done"
             completed.append(f"{label} → {_brief(text)}")
-        elif call.span is not None and (outcome := _span_outcome(call.span, withheld, inside=inside)) is not None:
+            continue
+        outcome = None
+        if call.span is not None:
+            outcome = _span_outcome(call.span, withheld, inside=inside, interrupted=call.result is not None)
+        if outcome is not None:
             completed.append(f"{label} → {outcome}")
         else:
             unconfirmed.append(label)
@@ -1276,7 +1278,11 @@ def _span_stopped(span: Any, *, inside: Mapping[str, list[Any]]) -> str | None:
 
 
 def _span_outcome(
-    span: Any, withheld: Callable[[Any], str | None] | None, *, inside: Mapping[str, list[Any]]
+    span: Any,
+    withheld: Callable[[Any], str | None] | None,
+    *,
+    inside: Mapping[str, list[Any]],
+    interrupted: bool = False,
 ) -> str | None:
     """A call's outcome read from its span, for a call whose result the stored memory lacks; None where it did not end
     with an outcome: :func:`_tool_calls` then lists it with the calls that are not confirmed, which the model checks
@@ -1296,6 +1302,11 @@ def _span_outcome(
         return "exited early"
     if status.get("code") not in (None, "success", "error"):
         return None
+    if status.get("code") != "error" and not isinstance(span.error, dict):
+        guarded = span.metadata.get("tool_result_guarded")
+        if guarded is True or (interrupted and guarded is not False):
+            # A placeholder has no screened output. A legacy span cannot establish the original tool's policy.
+            return _RESULT_WITHHELD
     instead = withheld(span) if withheld is not None else None
     if instead is not None:
         return instead
@@ -4452,45 +4463,39 @@ class ChatSession:
         return not _enforces(getattr(self._agent, "_guardrail_runner", None), GuardrailStage.INPUT)
 
     def _outcome_withheld(self, span: Any) -> str | None:
-        """What a recovery notice says of a finished tool span instead of quoting its output (:func:`_span_outcome`),
-        or None to quote it: where an enforcing ``tool_result`` guardrail of the tool reads its results, the turn had a
-        result as that guardrail left it, which the span does not hold. An error is quoted whole: those guardrails read
-        results only, and the turn had it so. (A call cut, denied or left waiting never gets here: it is listed as not
-        confirmed, :func:`_span_outcome`.) Read from how the agent restoring the session is set up, not the
-        one the turn ran with; no rail runs."""
-        from ..guardrails.types import GuardrailStage
+        """Check the restoring agent's possible tool bindings before quoting a successful span's raw output.
 
-        if isinstance(span.error, dict) or (_status_dict(span.status) or {}).get("code") not in (None, "success"):
-            return None
-        runners = self._result_runners(span.path.rsplit(".", 1)[-1])
-        return _RESULT_WITHHELD if any(_enforces(runner, GuardrailStage.TOOL_RESULT) for runner in runners) else None
-
-    def _result_runners(self, tool_name: str) -> Iterator[Any]:
-        """Yield the guardrail runners that could have applied, in the agent's tool registration order.
-
-        A skill offers its tools only while active. Recovery cannot infer from the span's name whether it
-        ran the skill's tool or a later binding. The first matching static tool rules out all later bindings.
-        For a dynamic tool set, only the agent's guardrails are known without resolving it.
+        A skill can be inactive. A static match ends the search. Recovery never resolves a dynamic tool set.
+        The original binding's policy, when recorded, is already enforced by :func:`_span_outcome`.
         """
+        from ..guardrails.types import GuardrailStage
         from .runnable import Runnable
         from .skill import Skill
         from .tool_set import ToolSet
 
+        if isinstance(span.error, dict) or (_status_dict(span.status) or {}).get("code") not in (None, "success"):
+            return None
+        original_guarded = span.metadata.get("tool_result_guarded")
         agent = self._agent
+        tool_name = span.path.rsplit(".", 1)[-1]
+        stage = GuardrailStage.TOOL_RESULT
         for each in agent.tools:
             if isinstance(each, Skill):
                 match = next((tool for tool in each.tools if tool.name == tool_name), None)
-                if match is not None:
-                    yield match._resolve_guardrail_runner(agent._guardrail_runner)
+                if match is not None and _enforces(match._resolve_guardrail_runner(agent._guardrail_runner), stage):
+                    return _RESULT_WITHHELD
             elif isinstance(each, ToolSet):
-                yield agent._guardrail_runner
+                # A legacy span cannot tell which tool or result guardrails the set supplied.
+                if original_guarded is not False or _enforces(agent._guardrail_runner, stage):
+                    return _RESULT_WITHHELD
             elif isinstance(each, Runnable) and each.name == tool_name:
-                yield each._resolve_guardrail_runner(agent._guardrail_runner)
-                return
+                runner = each._resolve_guardrail_runner(agent._guardrail_runner)
+                return _RESULT_WITHHELD if _enforces(runner, stage) else None
         # The built-in reader is registered last and reads back an already screened result.
         read_offloaded = getattr(agent, "_read_offloaded", None)
-        if read_offloaded is None or read_offloaded.name != tool_name:
-            yield agent._guardrail_runner
+        if read_offloaded is not None and read_offloaded.name == tool_name:
+            return None
+        return _RESULT_WITHHELD if _enforces(agent._guardrail_runner, stage) else None
 
     async def _recover(
         self,

@@ -552,6 +552,7 @@ def compact_tool_results(
                                 ToolResultContent(
                                     id=c.id,
                                     content=[TextContent(text=placeholder)],
+                                    interrupted=c.interrupted,
                                     offload_handle=c.offload_handle,
                                 )
                             )

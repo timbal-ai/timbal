@@ -685,6 +685,11 @@ def _waiting_ids(paused_calls: Any, pending: Sequence[Any]) -> set[str]:
     return ids
 
 
+def _record_result_policy(span: Any, runner: Any) -> None:
+    """Keep the original binding's policy before the tool can return or its end save can be interrupted."""
+    span.metadata["tool_result_guarded"] = runner is not None and runner.has_enforcing_stage(GuardrailStage.TOOL_RESULT)
+
+
 def _binding(tool: Any, providers: Mapping[int, str]) -> str:
     """Whose ``tool`` is: one of the agent's own (its kind, set where the agent builds it), one of a tool set's
     (``"tool@<provider>"``, :func:`_provider_key`; ``providers``, from the step's resolution), or one the
@@ -2039,6 +2044,7 @@ If the file is relevant for the user query, USE the `read_skill` tool to get its
                                     "type": "tool_result",
                                     "id": content.id,
                                     "content": "ERROR: There was an unexpected error executing the tool.",
+                                    "interrupted": True,
                                 }
                             ],
                         }
@@ -2064,7 +2070,14 @@ If the file is relevant for the user query, USE the `read_skill` tool to get its
                 Message.validate(
                     {
                         "role": "tool",
-                        "content": [{"type": "tool_result", "id": call.id, "content": INTERRUPTED_TOOL_RESULT}],
+                        "content": [
+                            {
+                                "type": "tool_result",
+                                "id": call.id,
+                                "content": INTERRUPTED_TOOL_RESULT,
+                                "interrupted": True,
+                            }
+                        ],
                     }
                 )
                 for call in unanswered
@@ -4549,6 +4562,7 @@ If the file is relevant for the user query, USE the `read_skill` tool to get its
         tool_call: ToolUseContent,
         tool_span_call_id: str | None,
         tool_span_parent_call_id: str | None,
+        result_runners: Mapping[str, Any],
         batch_index: int | None = None,
     ) -> tuple[Any, str | None, str | None]:
         """Link tool_call_id, capture the tool span, adopt foreign native events.
@@ -4564,6 +4578,7 @@ If the file is relevant for the user query, USE the `read_skill` tool to get its
             if span is not None:
                 span.metadata["tool_call_id"] = tool_call.id
                 if tool_span_call_id is None:
+                    _record_result_policy(span, result_runners.get(tool_call.name))
                     if batch_index is not None:
                         span.metadata["tool_call_index"] = batch_index
                     return event, span.call_id, span.parent_call_id
@@ -4602,7 +4617,11 @@ If the file is relevant for the user query, USE the `read_skill` tool to get its
         return event
 
     async def _multiplex_tools(
-        self, tools: list[Tool], tool_calls: list[ToolUseContent], cut: asyncio.Event | None = None
+        self,
+        tools: list[Tool],
+        tool_calls: list[ToolUseContent],
+        result_runners: Mapping[str, Any],
+        cut: asyncio.Event | None = None,
     ) -> AsyncGenerator[Any, None]:
         """Execute multiple tool calls concurrently and multiplex their events.
 
@@ -4640,6 +4659,7 @@ If the file is relevant for the user query, USE the `read_skill` tool to get its
                         tool_call,
                         tool_span_call_id,
                         tool_span_parent_call_id,
+                        result_runners,
                     )
                     yield tool_call, event
             except (asyncio.CancelledError, GeneratorExit, InterruptError):
@@ -4676,6 +4696,7 @@ If the file is relevant for the user query, USE the `read_skill` tool to get its
                             tool_call,
                             tool_span_call_id,
                             tool_span_parent_call_id,
+                            result_runners,
                             batch_index,
                         )
                         queue.put_nowait((tool_call, event))
@@ -5151,7 +5172,13 @@ If the file is relevant for the user query, USE the `read_skill` tool to get its
             # compaction never strips this durable context. The tool name is the final path
             # segment of its OutputEvent.
             pinned = tool_name in pinned_tool_names
-            result = {"type": "tool_result", "id": tool_call_id, "content": content, "pinned": pinned}
+            result = {
+                "type": "tool_result",
+                "id": tool_call_id,
+                "content": content,
+                "pinned": pinned,
+                "interrupted": status_code == "cancelled" and reason == "steered",
+            }
             if (
                 delivering
                 and tool_name == send_name
@@ -5570,6 +5597,10 @@ If the file is relevant for the user query, USE the `read_skill` tool to get its
                                 async for event in active_events:
                                     if _cmd_task is not None and _cmd_task.cancelling():
                                         raise asyncio.CancelledError
+                                    if event.type == "START" and event.path == tool._path:
+                                        span = run_context._trace.get(event.call_id)
+                                        if span is not None:
+                                            _record_result_policy(span, tool_guardrail_runners.get(tool.name))
                                     await _process_tool_event(event, tool_use_id, append_to_messages=False)
                                     for pending_event in pending_guardrail_events:
                                         yield pending_event
@@ -5720,7 +5751,9 @@ If the file is relevant for the user query, USE the `read_skill` tool to get its
                         await run_context._before_tool_dispatch(
                             self._path, [(call.id, call.name, call.input) for call in tool_calls]
                         )
-                    active_events = self._multiplex_tools(tools, tool_calls, cut=cut) if tool_calls else None
+                    active_events = (
+                        self._multiplex_tools(tools, tool_calls, tool_guardrail_runners, cut=cut) if tool_calls else None
+                    )
                     if delivering and len(tool_calls) > 1:
                         send_order = self._order_sends(current_span, tools, tool_calls, send_name)
                         if send_order is not None:
@@ -6271,7 +6304,7 @@ If the file is relevant for the user query, USE the `read_skill` tool to get its
                     await run_context._before_tool_dispatch(
                         self._path, [(call.id, call.name, call.input) for call in tool_calls]
                     )
-                active_events = self._multiplex_tools(tools, tool_calls, cut=cut)
+                active_events = self._multiplex_tools(tools, tool_calls, tool_guardrail_runners, cut=cut)
                 if delivering and len(tool_calls) > 1:
                     send_order = self._order_sends(current_span, tools, tool_calls, send_name)
                     if send_order is not None:
