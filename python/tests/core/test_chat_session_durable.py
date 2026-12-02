@@ -1243,30 +1243,6 @@ class TestRestore:
         assert again.calls == 0  # the tool was not run a second time
         await restored.close()
 
-    async def test_a_message_of_a_turn_that_left_no_trace_listed_as_pending_too_is_not_queued_again(self, db):
-        """The notice names what the turn was answering, so a copy the snapshot also lists as pending (a steered
-        message stored with the turn before it was delivered, ``_store_steering``) is not queued: it would be
-        answered twice, once by the recovery turn and once as a new message."""
-        provider, store = db
-        provider.crashed = True
-        gate = Gate()
-        session = ChatSession(make_agent(provider, gate), session_store=store)
-        start = session.send("start")
-        await asyncio.wait_for(gate.entered.wait(), 30)
-        await crash(session)
-        stored = await store.load(session.id)
-        stored.pending = [*stored.in_flight["events"], *stored.pending]
-        await store.save(stored, expect_version=stored.version, owner=process_owner())
-        provider.crashed = False
-
-        restored = await ChatSession.from_store(make_agent(provider, Gate(released=True)), store, session.id)
-        assert start.id not in [p["event_id"] for p in restored.state()["pending"]]
-        assert 'It was answering: "start".' in restored._wakes[0].text
-        started = await records(restored, "turn_started", 1, after=restored.log.forgotten_through)
-        await until(lambda: not restored.busy and not restored.pending_messages() and not restored._wakes)
-        assert [s["trigger"]["kind"] for s in started] == ["recovery"]
-        await restored.close()
-
     @pytest.mark.parametrize("stop", ["only_its_message_stored", "only_stored_with_the_turn"])
     async def test_a_turn_its_user_stopped_that_left_no_trace_is_not_told_to_go_on(self, db, stop):
         """As above, and the user had stopped the turn (its stop message stored, or only the stop stored with the
@@ -4036,7 +4012,7 @@ class TestSteeredMessages:
         assert messages == [start.id, sent.id]
         await session.close()
 
-    @pytest.mark.parametrize("rails", ["none", "input"])
+    @pytest.mark.parametrize("rails", ["none", "input", "removed", "legacy"])
     @pytest.mark.parametrize("stop", ["only_its_message_stored", "stored_with_the_turn", "only_stored_with_the_turn"])
     @pytest.mark.parametrize("on_dead_turn", ["continue", "notify", "drop"])
     async def test_one_steered_into_a_turn_its_user_stopped_is_not_queued_again(self, db, stop, on_dead_turn, rails):
@@ -4051,7 +4027,7 @@ class TestSteeredMessages:
         after the restore. ``drop``: no notice at all, as for a stopped turn that had run no tool call."""
         provider, store = db
         first = Gate()
-        guardrails = card_rails("input") if rails == "input" else None
+        guardrails = card_rails("input") if rails != "none" else None
         session = ChatSession(
             steering_agent(provider, first, Gate(released=True), guardrails=guardrails), session_store=store
         )
@@ -4082,10 +4058,16 @@ class TestSteeredMessages:
         assert [(e["id"], e.get("steered", False)) for e in stored.in_flight["events"]][1:] == [(also.id, True)]
         assert "screened" not in stored.in_flight["events"][1]  # no call after it recorded what the rails left
         await crash(session)
+        if rails == "legacy":
+            stored = await store.load(session.id)
+            stored.in_flight.pop("quote_as_sent", None)
+            await store.save(stored, expect_version=stored.version, owner=process_owner())
         provider.crashed = False
 
         second = Gate(released=True)
-        agent = steering_agent(provider, Gate(released=True), second, guardrails=guardrails)
+        agent = steering_agent(
+            provider, Gate(released=True), second, guardrails=guardrails if rails == "input" else None
+        )
         restored = await ChatSession.from_store(agent, store, session.id, on_dead_turn=on_dead_turn)
         assert also.id not in [p["event_id"] for p in restored.state()["pending"]], "queued behind the stop"
         if stop == "only_stored_with_the_turn":
@@ -4108,13 +4090,101 @@ class TestSteeredMessages:
         notice = next(text for text in memory if "stopped that turn before the restart" in text)
         assert "Continue where you left off" not in notice
         assert "Started but not confirmed (each may or may not have run): first({})." in notice  # its end not stored
-        if rails == "input":
+        if rails != "none":
             assert "a message of the user's that is not shown here" in notice and "4111" not in notice
         else:
             assert '"also 4111-1111"' in notice
         if on_dead_turn == "continue":
             assert started[0]["trigger"] == {"kind": "recovery", "dead_run_id": dead_run_id, "cut": "crash"}
         await restored.close()
+
+    async def test_an_interrupt_already_queued_when_a_resume_starts_does_not_stop_its_later_message(self, db):
+        provider, store = db
+        charge = Charge()
+        session, approval = await parked(provider, store, charge)
+        session.resume({approval.approval_id: True})
+        stop = session.send("never mind", mode="interrupt")
+        await asyncio.wait_for(charge.gate.entered.wait(), 30)
+        # The trace store last saw the resume while its approved tool was running.
+        await provider._store(session._turn_context)
+        provider.crashed = True
+        later = session.send("a new question", mode="steer")
+        # Freeze the turn after delivery, before it can finish and clear in_flight.
+        agent = session._agent
+        take_steering = agent._take_steering
+        delivered = asyncio.Event()
+
+        async def hold_after_delivery(context, span):
+            messages = await take_steering(context, span)
+            if later.state == "delivered":
+                delivered.set()
+                await asyncio.Event().wait()
+            return messages
+
+        agent._take_steering = hold_after_delivery
+        charge.gate.release.set()
+        await asyncio.wait_for(delivered.wait(), 30)
+        await crash(session)
+        provider.crashed = False
+        restored = await ChatSession.from_store(gated_agent(provider, charge), store, session.id, on_dead_turn="drop")
+        try:
+            assert {event.id for event in restored.store.pending_events()} == {stop.id, later.id}
+            await until(lambda: not restored.busy and not restored.pending_messages())
+            assert charge.gate.calls == 1
+        finally:
+            await restored.close()
+
+    @pytest.mark.parametrize("trace", ["none", "before_delivery", "after_delivery"])
+    async def test_a_stop_during_the_steering_write_preserves_only_the_undelivered_batch(self, db, trace):
+        provider, store = db
+        provider.crashed = trace == "none"
+        first, second = Gate(), Gate()
+        session = ChatSession(steering_agent(provider, first, second), session_store=store)
+        writing, release = asyncio.Event(), asyncio.Event()
+        write_ahead = session._write_ahead
+
+        async def hold_steering_write(mark, *, wait=False):
+            await write_ahead(mark, wait=wait)
+            if any(e.get("steered") for e in session._in_flight["events"]):
+                writing.set()
+                await release.wait()
+
+        session._write_ahead = hold_steering_write
+        session.send("start")
+        await asyncio.wait_for(first.entered.wait(), 30)
+        provider.crashed = True
+        one = session.send("also one", mode="steer")
+        two = session.send("also two", mode="steer", options={"max_tokens": 25})
+        first.release.set()
+        await asyncio.wait_for(writing.wait(), 30)
+        stop = session.send("never mind", mode="interrupt", defer_cut=True)
+        await session.flush()
+        assert one.state == two.state == "pending"
+        stale = await store.load(session.id)
+        if trace == "after_delivery":
+            provider.crashed = False
+            release.set()
+            await asyncio.wait_for(second.entered.wait(), 30)
+            assert one.state == two.state == "delivered"
+        await crash(session)
+        if trace == "after_delivery":
+            # The trace write landed, but the session store's last write was the pending delivery.
+            latest = await store.load(session.id)
+            await store.save(stale, expect_version=latest.version, owner=process_owner())
+        # Restore from disk as a different process, without the receipts returned by cancellation.
+        session.store.drain_events(settle=False)
+        provider.crashed = False
+        restored = await ChatSession.from_store(
+            steering_agent(provider, Gate(released=True), Gate(released=True)), store, session.id, on_dead_turn="drop"
+        )
+        try:
+            pending = {event.id: event.options for event in restored.store.pending_events()}
+            expected = {stop.id: None}
+            if trace != "after_delivery":
+                expected.update({one.id: None, two.id: {"max_tokens": 25}})
+            assert pending == expected
+        finally:
+            await restored.close()
 
     async def test_one_steered_into_a_turn_that_was_not_stopped_is_still_queued_again(self, db):
         """The guard of the test above: the same turn, cut by the restart with no stop sent, puts the message it

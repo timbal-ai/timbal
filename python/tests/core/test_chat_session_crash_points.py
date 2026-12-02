@@ -1262,10 +1262,11 @@ async def _check(result, label):
     )
     told, unnamed = await recovery_notices(session), 0
     for event_id, text in client.acked.items():
-        if taken[event_id] or f'"{text}"' in notices:
+        screened = screen(text) if result["guarded"] else text
+        if screened != text:
+            assert text not in notices, f"{label}: a recovery notice quoted an unscreened message"
+        if taken[event_id] or f'"{screened}"' in notices:
             continue
-        if result["guarded"] and f'"{screen(text)}"' in notices:
-            continue  # quoted as the guardrail left it (recorded with a call the turn made after taking it)
         # Named without its text: accounted for by its id and its delivery. Delivered to a run that a recovery notice
         # reports on, the notice for that run names it (a stopped turn's silent notice says no run: any of them), and
         # each such label names one message. (A message a turn took before it started has no delivery: none of these
