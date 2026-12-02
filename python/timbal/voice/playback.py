@@ -22,13 +22,39 @@ calls this interface; how the position is known is the transport's business:
 
 All positions are in **bytes on the played axis**: audio that was discarded on
 interruption (emitted but never played) is not counted.
+
+A barge-in does not stop the voice dead: the transports play the next
+:data:`INTERRUPT_FADE_SECS` of the cut reply faded to silence
+(:func:`fade_out`), the way a person trails off when someone talks over them.
+That tail is not on the played axis either.
 """
 
 from __future__ import annotations
 
+import math
 import time
 from abc import ABC, abstractmethod
+from array import array
 from collections.abc import Callable, Sequence
+
+INTERRUPT_FADE_SECS = 0.1
+"""How long a cut reply takes to fall silent. A hard stop mid-word clicks and
+sounds like a dropped line; ``0`` brings it back."""
+
+
+def fade_out(pcm: bytes | bytearray, sample_rate: int, secs: float = INTERRUPT_FADE_SECS) -> bytes:
+    """The first ``secs`` of ``pcm`` (PCM16 mono) going from full volume to silence.
+
+    A raised-cosine ramp: no step at either end. Shorter audio fades over what
+    there is.
+    """
+    n = min(len(pcm) // 2, int(sample_rate * secs))
+    if n <= 0:
+        return b""
+    samples = array("h", bytes(pcm[: n * 2]))
+    for i in range(n):
+        samples[i] = int(samples[i] * 0.5 * (1.0 + math.cos(math.pi * (i + 1) / n)))
+    return samples.tobytes()
 
 
 class PlaybackTracker(ABC):

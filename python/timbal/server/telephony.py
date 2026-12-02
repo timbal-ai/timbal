@@ -592,6 +592,7 @@ async def serve_media_ws(
         from ..voice.telephony import (
             TELEPHONY_SAMPLE_RATE,
             ULAW_SILENCE,
+            LinePosition,
             PcmResampler,
             TelephonyPlaybackTracker,
             ulaw_decode,
@@ -669,20 +670,27 @@ async def serve_media_ws(
     ignored_marks: set[str] = set()
     clear_tasks: set[asyncio.Task] = set()
     out_ulaw = bytearray()  # downlink batch buffer (see _MIN_MEDIA_BYTES)
+    line = LinePosition()
 
     def _on_clear() -> None:
         # Called by the session (same loop) at barge-in, before it resumes
         # listening — schedule the provider-side buffer drop right away.
         ignored_marks.update(pending_marks)
         pending_marks.clear()
+        fade = line.cut(bytes(out_ulaw))
         out_ulaw.clear()
         if down_resampler is not None:
             # The FIR delay line still holds a tail of the interrupted reply;
             # without a reset it would leak into the next turn's audio.
             down_resampler.reset()
-        task = asyncio.get_running_loop().create_task(_send_frame(dialect.clear_frame(stream_id)))
+        task = asyncio.get_running_loop().create_task(_clear_and_fade(fade))
         clear_tasks.add(task)
         task.add_done_callback(clear_tasks.discard)
+
+    async def _clear_and_fade(fade: bytes) -> None:
+        await _send_frame(dialect.clear_frame(stream_id))
+        if fade:
+            await _send_media(fade + ULAW_SILENCE * max(0, _MIN_MEDIA_BYTES - len(fade)))
 
     tracker = TelephonyPlaybackTracker(bytes_per_second=session_rate * 2, on_clear=_on_clear)
     session, meta = build_voice_session(
@@ -720,14 +728,11 @@ async def serve_media_ws(
     up_resampler = PcmResampler(line_rate, session_rate) if line_rate != session_rate else None
     down_resampler = PcmResampler(session_rate, TELEPHONY_SAMPLE_RATE) if session_rate != TELEPHONY_SAMPLE_RATE else None
 
-    sent_ulaw_bytes = 0
-
     async def _send_media(payload: bytes) -> None:
-        nonlocal sent_ulaw_bytes
-        await _send_frame(dialect.media_frame(stream_id, base64.b64encode(payload).decode("ascii")))
-        sent_ulaw_bytes += len(payload)
-        name = str(sent_ulaw_bytes)
+        line.on_sent(payload)
+        name = str(line.sent)
         pending_marks.add(name)
+        await _send_frame(dialect.media_frame(stream_id, base64.b64encode(payload).decode("ascii")))
         await _send_frame(dialect.mark_frame(stream_id, name))
 
     async def _push_downlink(pcm: bytes) -> None:
@@ -778,10 +783,11 @@ async def serve_media_ws(
                         continue
                     pending_marks.discard(name)
                     try:
-                        played_ms = int(name) / (TELEPHONY_SAMPLE_RATE / 1000)
+                        offset = int(name)
                     except ValueError:
                         continue
-                    session.playback.on_playback_ack(played_ms)
+                    line.acked(offset)
+                    session.playback.on_playback_ack(offset / (TELEPHONY_SAMPLE_RATE / 1000))
                 elif event == "stop":
                     logger.info("telephony_call_stopped", provider=dialect.name, call_id=info.get("call_id"))
                     break
