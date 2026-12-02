@@ -3,6 +3,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from .. import redacted_calls
 from ..span import Span
 from ..trace import Trace
 
@@ -53,7 +54,12 @@ def _redacted_trace(trace: Trace, redact: Callable[[Any], Any]) -> Trace:
         )
         for attr in _SPAN_DUMP_ATTRS:
             if hasattr(span, attr):
-                setattr(copied, attr, redact(getattr(span, attr)))
+                value = redact(getattr(span, attr))
+                if attr == "_memory_dump":
+                    # A waiting call stored with arguments the redactor changed is not run on them by the
+                    # resume: the copy says which, and this process keeps them as made (see redacted_calls).
+                    value = redacted_calls.mark(span, value)
+                setattr(copied, attr, value)
         # Session chaining reads ``span.memory`` from stored traces (see
         # Agent.resolve_memory). Point it at the redacted dump so in-memory and
         # durable providers resume with the same (redacted) history.
@@ -206,7 +212,11 @@ class TracingProvider(ABC):
     memory dumps, error, metadata) before ``_store()`` and before exporters fire.
     Attach via ``configured(_trace_redactor=timbal.guardrails.trace_redactor(...))``.
     Runs on span copies — the live run is never mutated. Note that resumed sessions
-    load memory from stored traces, so chained turns see the redacted history."""
+    load memory from stored traces, so chained turns see the redacted history. A turn
+    left waiting on calls whose arguments it changed is the exception: the stored copy
+    marks them, and this process keeps them as made, in memory only, so a resume here
+    runs them as made and one anywhere else does not run them
+    (:mod:`timbal.state.tracing.redacted_calls`)."""
 
     durability: str | None = None
     """``"sync"``: every save is awaited. ``"buffered"``: a save while the run is still going is stored in

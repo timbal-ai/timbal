@@ -272,6 +272,16 @@ The redactor runs inside the provider's `put()` on **copies** of every span — 
 Resumed sessions load memory from stored traces, so chained turns see the redacted history. That is usually exactly what you want for compliance — the raw text exists only inside the run that produced it.
 </Note>
 
+### Paused calls with redacted arguments
+
+A turn that pauses (an approval, an `ask_user` question, a slash command that asks) is continued by a run that reads the waiting tool calls back from the trace and runs them. When the redactor changed a waiting call's arguments, what is stored is the placeholder (`card="[REDACTED]"`), and running the call on it would not be the call the person approved. So:
+
+- The stored copy of the message that holds the calls says which of them were changed (`metadata.redacted_inputs`), and the process that paused the turn keeps those calls as they were made, **in memory only** (never stored, never exported; the latest 1,024 paused turns).
+- A resume **in that process** runs them as made: the same approval id, the same claim (a second resume of the turn still stops at `approval_already_claimed`). A slash command runs again from the arguments it was made with, not from the stored, redacted message.
+- A resume **anywhere else** (another worker, after a restart) has nothing to give them back from, so those calls are **not run**: each gets an error result (`reason="arguments_redacted"`) telling the model the values were redacted and to ask the user for them again, and is listed in the agent span's `metadata.calls_not_resumed` with `arguments_redacted: true`. An approval or answer given for it is not used. The waiting calls the redactor did not change run as usual.
+
+If such turns must resume on any worker, keep the arguments of tools that wait (gated tools, questions) out of what the redactor changes.
+
 ## Testing rails without an agent
 
 ```python
@@ -327,4 +337,4 @@ Order matters. Every rail is checked against the text as of **its position in th
 
 - `model_output` rails judge the **final** assistant message. For intermediate tool-calling text, opt into the `model_step` stage (every step) or rely on the `tool_args` / `tool_result` edges and in-flight scrubbing.
 - `retry` verdicts regenerate final responses only; a `retry` fired mid-plan (on a tool-calling step) coerces to block rather than corrupting the tool loop.
-- `trace_redactor` accepts deterministic rails only, and redacted traces are what resumed sessions load as history.
+- `trace_redactor` accepts deterministic rails only, and redacted traces are what resumed sessions load as history. A paused call whose arguments it changed resumes only in the process that paused it; elsewhere it is not run ([above](#paused-calls-with-redacted-arguments)).
