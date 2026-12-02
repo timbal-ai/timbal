@@ -75,6 +75,7 @@ from ..state.background import (
     format_session_notice,
     format_user_message,
 )
+from ..state.tracing import redacted_calls
 from ..types.content import (
     CustomContent,
     FileContent,
@@ -1933,6 +1934,87 @@ If the file is relevant for the user query, USE the `read_skill` tool to get its
         return []
 
     @staticmethod
+    def _last_assistant_at(memory: list[Message]) -> int | None:
+        """Where the most recent assistant message is (the one :meth:`_find_pending_tool_uses` reads), or None."""
+        return next((i for i in range(len(memory) - 1, -1, -1) if memory[i].role == "assistant"), None)
+
+    @staticmethod
+    def _restore_redacted_inputs(memory: list[Message], made_by: Any) -> None:
+        """Give the calls a trace redactor changed in storage back the arguments they were made with, where this
+        process kept them (``redacted_calls``): the most recent assistant message of ``memory`` (a paused turn's
+        history, or a caller's copy of it) says which (``metadata.redacted_inputs``), and ``made_by`` is the call
+        id of the agent span that stored it, a paused one. Without this, a resume ran the waiting calls on the
+        placeholders the store holds: an approval keyed by their arguments was asked again, and then ran on them.
+
+        The message is replaced, never edited in place (it may be the store's own, or the caller's). It says which
+        calls could not be given back (still ``redacted_inputs``: not run, see :meth:`_redacted_waiting`), and a
+        slash command's call says that it was (``restored_inputs``: the command runs again from it, not from the
+        user's message, which is the stored one; see :meth:`_restored_command_input`). A call is given back only
+        from a record of the same message (as many calls).
+        """
+        at = Agent._last_assistant_at(memory)
+        if at is None:
+            return
+        message = memory[at]
+        marked = redacted_calls.places(message.metadata.get(redacted_calls.REDACTED_INPUTS))
+        if not marked:
+            return
+        kept = redacted_calls.held(made_by) or {}
+        content = list(message.content)
+        calls = [i for i, block in enumerate(content) if isinstance(block, ToolUseContent)]
+        restored = set()
+        for place in marked:
+            record = kept.get(place)
+            if record is None or place >= len(calls) or record.get("calls") != len(calls):
+                continue
+            made = record.get("input")
+            if (
+                not isinstance(made, dict)
+                or not isinstance(record.get("id"), str)
+                or not isinstance(record.get("name"), str)
+            ):
+                continue
+            content[calls[place]] = content[calls[place]].model_copy(
+                update={"id": record["id"], "name": record["name"], "input": copy.deepcopy(made)}
+            )
+            restored.add(place)
+        if not restored:
+            return
+        metadata = {key: value for key, value in message.metadata.items() if key != redacted_calls.REDACTED_INPUTS}
+        if marked - restored:
+            metadata[redacted_calls.REDACTED_INPUTS] = sorted(marked - restored)
+        if metadata.get("kind") == _COMMAND_CALL:
+            # Taken back out of memory before it is stored again (_reopen_command): no trace of it in the history.
+            metadata[redacted_calls.RESTORED_INPUTS] = sorted(restored)
+        memory[at] = Message(
+            role=message.role, content=content, stop_reason=message.stop_reason, metadata=metadata or None
+        )
+
+    @staticmethod
+    def _redacted_waiting(memory: list[Message]) -> set[int]:
+        """The calls of the most recent assistant message (their ``id()``) that hold arguments a trace redactor
+        changed in storage, and that this process could not give back (:meth:`_restore_redacted_inputs`): a
+        resume does not run them on the placeholders (:meth:`_redacted_call_event`)."""
+        at = Agent._last_assistant_at(memory)
+        if at is None:
+            return set()
+        marked = redacted_calls.places(memory[at].metadata.get(redacted_calls.REDACTED_INPUTS))
+        if not marked:
+            return set()
+        calls = [block for block in memory[at].content if isinstance(block, ToolUseContent)]
+        return {id(calls[place]) for place in marked if place < len(calls)}
+
+    @staticmethod
+    def _restored_command_input(reopened: tuple[Message, Any] | None) -> dict[str, Any] | None:
+        """The arguments of a slash command's call taken back out (:meth:`_reopen_command`) when this process gave
+        them back (:meth:`_restore_redacted_inputs`), or None: the command runs from them, since the user's message
+        it would be parsed from is the stored one, and its arguments the redactor's placeholders."""
+        if reopened is None or 0 not in redacted_calls.places(reopened[0].metadata.get(redacted_calls.RESTORED_INPUTS)):
+            return None
+        call = reopened[0].content[0] if reopened[0].content else None
+        return copy.deepcopy(call.input) if isinstance(call, ToolUseContent) else None
+
+    @staticmethod
     def _reopen_command(current_span: Any) -> tuple[Message, Any] | None:
         """A turn that continues one in which a slash command paused: take the command's call back out of the
         history, so that it ends with the user's message and the command runs again from it. Returns the
@@ -2120,6 +2202,10 @@ If the file is relevant for the user query, USE the `read_skill` tool to get its
                     return {"unverified": True} if run_context._resume_values else None
                 paused_span = self._own_span(parent_trace)
                 paused_calls = _paused_record(paused_span)
+                if paused_span is not None and _is_pause(paused_span.status):
+                    # A caller's copy of the stored history holds the redactor's placeholders where the paused
+                    # turn's did (its calls say so): given back here as made, where this process kept them.
+                    self._restore_redacted_inputs(loaded, paused_span.call_id)
                 if paused_span is not None and _is_pause(paused_span.status) and run_context._peer is not None:
                     # As on the resume below: a send cut before its answer came back keeps its id.
                     carry_sent_ids(
@@ -2161,6 +2247,10 @@ If the file is relevant for the user query, USE the `read_skill` tool to get its
         # NOT inject synthetic "tool failed" results for them.
         is_resume = _is_pause(previous_span.status)
         paused_calls = _paused_record(previous_span)
+        if is_resume and source is not None:
+            # The waiting calls are run with their stored arguments: where a trace redactor changed them, given
+            # back as made where this process kept them (the rest are not run, see _redacted_waiting).
+            self._restore_redacted_inputs(memory, source.call_id)
         if is_resume and previous_span.metadata:
             # delivery="tool": the turn goes on in this run. What it sent before the pause still counts (a
             # draft is no longer its only answer), and so does an end_turn asked for in the paused batch.
@@ -4544,6 +4634,33 @@ If the file is relevant for the user query, USE the `read_skill` tool to get its
             metadata={"tool_not_found": True, "requested_tool": tool_call.name, "made_for": None},
         )
 
+    def _redacted_call_event(self, tool_call: ToolUseContent) -> OutputEvent:
+        """The result of a waiting call stored with arguments a trace redactor changed, that this process does not
+        hold as made (:meth:`_restore_redacted_inputs`: the turn paused in another process, or before a restart):
+        not run. Its stored arguments are placeholders, and an answer given for the call is not an answer for a
+        call on them (approved, the tool would have charged ``[REDACTED]``)."""
+        logger.warning(
+            "A waiting call's arguments were redacted when its turn was stored, and this process does not hold them "
+            "as made; the call was not run. Resume a turn in the process that paused it, or keep the arguments of "
+            "calls that wait (an approval, a question) out of what the trace redactor changes.",
+            agent_path=self._path,
+            tool=tool_call.name,
+            tool_call_id=tool_call.id,
+        )
+        message = (
+            f"The arguments of this call of '{tool_call.name}' were redacted when the conversation was stored, and the "
+            "ones it was made with are not available any more, so it was not run (an approval or an answer given for "
+            "it was not used): run on the stored placeholders, it would not be the call that was asked for. If it is "
+            "still needed, ask the user for the redacted values."
+        )
+        return self._synthetic_event(
+            tool_call.name,
+            RunStatus(code="error", reason="arguments_redacted", message=message),
+            input=tool_call.input,
+            error=message,
+            metadata={"arguments_redacted": True, "requested_tool": tool_call.name},
+        )
+
     def _resolve_tool_for_call(self, tools: list[Tool], tool_call: ToolUseContent) -> Tool | None:
         """Find the tool for a call, logging when the LLM asked for an unknown one."""
         tool = self._tool_for_call(tools, tool_call)
@@ -5546,16 +5663,23 @@ If the file is relevant for the user query, USE the `read_skill` tool to get its
                                     and self._still_bound(
                                         paused_calls, reopened[0].content[0].id, commands[command], providers
                                     )
+                                    # Arguments a trace redactor changed in storage, that this process does not
+                                    # hold as made: it goes back as the pending call it was stored as, which the
+                                    # check below answers as not run.
+                                    and not self._redacted_waiting([reopened[0]])
                                 )
                             ):
                                 tool = commands[command]
-                                tool_input = {}
+                                # A command run again with the arguments this process kept for it: the user's
+                                # message is the stored one, and its arguments the redactor's placeholders.
+                                restored_input = self._restored_command_input(reopened)
+                                tool_input = restored_input if restored_input is not None else {}
                                 # NOTE: do not name this loop variable `i` — it would shadow
                                 # the agent-loop iteration counter in the enclosing scope.
                                 for arg_idx, field_name in enumerate(tool.params_model.model_fields.keys()):
                                     # Params model preserves the ordering of the fields as they appear in the signature
                                     # We grab as many arguments as we can. If there are too few arguments, we'll let the tool params model validator give a better error
-                                    if arg_idx >= len(args):
+                                    if restored_input is not None or arg_idx >= len(args):
                                         break
                                     tool_input[field_name] = args[arg_idx]
                                 # Craft a fake tool_use so we can keep this interaction in the agent memory
@@ -5692,19 +5816,30 @@ If the file is relevant for the user query, USE the `read_skill` tool to get its
                     lost_claim: OutputEvent | None = None
                     bindings = paused_calls.get("bindings") if paused_calls is not None else None
                     unverified = paused_calls is not None and paused_calls.get("unverified") is True
-                    if unverified or (isinstance(bindings, dict) and bindings):
+                    checked = unverified or (isinstance(bindings, dict) and bool(bindings))
+                    # Calls stored with arguments a trace redactor changed, that this process could not give back
+                    # (resolve_memory): run, they would be calls on the placeholders, not the ones made.
+                    redacted = self._redacted_waiting(current_span.memory)
+                    if checked or redacted:
                         # Each call runs only on the tool it was made for (_note_pause). One whose tool is gone
                         # (a name another tool has now, or none) is answered as such and not run: the answer
                         # the caller gave for it is not handed to another tool. Nor does one nothing says the
                         # answers were for: the run it continues could not be read, or has no record of it.
+                        # Nor one whose arguments are the redactor's placeholders.
                         unbound = [
                             call
                             for call in tool_calls
-                            if unverified
-                            or call.id not in bindings
-                            or self._call_binding(tools, providers, call) != bindings[call.id]
+                            if id(call) in redacted
+                            or (
+                                checked
+                                and (
+                                    unverified
+                                    or call.id not in bindings
+                                    or self._call_binding(tools, providers, call) != bindings[call.id]
+                                )
+                            )
                         ]
-                        waiting_on = paused_calls.get("waiting_on")
+                        waiting_on = paused_calls.get("waiting_on") if paused_calls is not None else None
                         unbound_ids = {call.id for call in unbound}
                         refused_answers = (
                             self._answers_of_refused(
@@ -5728,16 +5863,19 @@ If the file is relevant for the user query, USE the `read_skill` tool to get its
                         if unbound:
                             self._retire_answers(run_context, refused_answers)
                         for call in unbound:
-                            made_for = None if unverified else bindings.get(call.id)
-                            event = (
-                                self._unverified_call_event(call)
-                                if unverified or call.id not in bindings
-                                else self._unbound_call_event(call, made_for)
-                            )
+                            made_for = bindings.get(call.id) if checked and not unverified else None
+                            entry = {"tool_call_id": call.id, "tool": call.name, "made_for": made_for}
+                            if id(call) in redacted:
+                                event = self._redacted_call_event(call)
+                                entry["arguments_redacted"] = True
+                            elif unverified or call.id not in bindings:
+                                event = self._unverified_call_event(call)
+                            else:
+                                event = self._unbound_call_event(call, made_for)
                             # A new list each time: the span's metadata starts as a copy of the agent's own.
                             current_span.metadata["calls_not_resumed"] = [
                                 *(current_span.metadata.get("calls_not_resumed") or ()),
-                                {"tool_call_id": call.id, "tool": call.name, "made_for": made_for},
+                                entry,
                             ]
                             await _process_tool_event(event, call.id, append_to_messages=True)
                             for pending_event in pending_guardrail_events:

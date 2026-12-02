@@ -7908,3 +7908,93 @@ class TestOneCopyPerProcess:
             await session.close()
 
         asyncio.run(serve())
+
+
+class TestARedactedWaitingCall:
+    """A turn parked on a call whose arguments the trace provider's ``_trace_redactor`` changes. The resume read the
+    call back from the redacted store: the approval id no longer matched, the gate asked again about the
+    placeholder, and approved there, ``charge`` ran with ``card="[REDACTED]"``."""
+
+    CARD = "4111-1111-SECRET"
+
+    def _agent(self, provider, made):
+        card = self.CARD
+
+        def model(messages):
+            last = messages[-1]
+            if last.role == "tool":
+                return "result: " + "".join(c.text for block in last.content for c in block.content if c.type == "text")
+            return Message(
+                role="assistant",
+                content=[ToolUseContent(id=f"call-{len(messages)}", name="charge", input={"card": card})],
+                stop_reason="tool_use",
+            )
+
+        def charge(card: str) -> str:
+            made.append(card)
+            return f"charged {card}"
+
+        return Agent(
+            name="agent",
+            model=TestModel(handler=model),
+            tools=[Tool(name="charge", handler=charge, requires_approval=True)],
+            tracing_provider=provider,
+        )
+
+    def _provider(self, tmp_path):
+        from timbal.guardrails import KeywordGuard, trace_redactor
+
+        return CrashableSqlite.configured(
+            _path=tmp_path / "timbal.db",
+            crashed=False,
+            _trace_redactor=trace_redactor(KeywordGuard(banned=[self.CARD], action="redact")),
+        )
+
+    async def test_the_approved_call_runs_once_as_made(self, tmp_path):
+        provider, store = self._provider(tmp_path), SqliteChatSessionStore(tmp_path / "timbal.db")
+        made: list[str] = []
+        session = ChatSession(self._agent(provider, made), session_store=store)
+        session.send("pay")
+        await records(session, "turn_finished", 1)
+        (asked,) = [e for e in session.log.peek()[0] if isinstance(e, ApprovalEvent)]
+        assert session.parked and asked.input == {"card": self.CARD}
+
+        after = session.log.cursor_end
+        session.resume({asked.approval_id: True})
+        (finished,) = await records(session, "turn_finished", 1, after=after)
+        await until(lambda: not session.busy)
+
+        assert [e for e in session.log.peek()[0] if isinstance(e, ApprovalEvent)] == [asked], "not asked again"
+        assert made == [self.CARD]
+        assert finished["status"]["code"] == "success" and not session.parked
+        assert root_outputs(session)[-1].output.collect_text() == f"result: charged {self.CARD}"
+        await session.close()
+        assert self.CARD.encode() not in (tmp_path / "timbal.db").read_bytes()
+
+    async def test_after_a_restart_it_is_not_run_on_its_placeholder(self, tmp_path, monkeypatch):
+        """The process that paused the turn kept its arguments in memory: a restored session has only the store's."""
+        from collections import OrderedDict
+
+        from timbal.state.tracing import redacted_calls
+
+        provider, store = self._provider(tmp_path), SqliteChatSessionStore(tmp_path / "timbal.db")
+        made: list[str] = []
+        session = ChatSession(self._agent(provider, made), session_store=store)
+        session.send("pay")
+        await records(session, "turn_finished", 1)
+        (asked,) = [e for e in session.log.peek()[0] if isinstance(e, ApprovalEvent)]
+        await session.close(keep=True)
+        monkeypatch.setattr(redacted_calls, "_HELD", OrderedDict())  # a new process
+
+        restored = await ChatSession.from_store(self._agent(provider, made), store, session.id)
+        assert restored.parked
+        restored.resume({asked.approval_id: True})
+        (finished,) = await records(restored, "turn_finished", 1, after=after_restore(restored))
+        await until(lambda: not restored.busy)
+
+        assert made == [], "neither the card nor the placeholder is charged"
+        assert not [e for e in restored.log.peek(after_restore(restored))[0] if isinstance(e, ApprovalEvent)]
+        assert finished["status"]["code"] == "success" and not restored.parked
+        assert "redacted" in root_outputs(restored)[-1].output.collect_text()
+        await restored.close()
+        assert self.CARD.encode() not in (tmp_path / "timbal.db").read_bytes()
