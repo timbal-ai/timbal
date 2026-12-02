@@ -1149,12 +1149,31 @@ class VoiceConfig(BaseModel):
 
     Plain strings, at most 100, with no Nova keyword weights (``term:0.15``).
     Set on the agent. A caller hello cannot set it, and it is not taken from
-    the caller's words or from an unheard reply. Deepgram Flux and Nova-3
+    the caller's words or from an unheard reply, unless ``keyterms_from_call``
+    adds the caller's words for that call. Deepgram Flux and Nova-3
     and ElevenLabs Scribe accept them when the socket connects. Scribe takes
     at most 50, of 20 characters each. Flux can
     replace the whole list on the open socket. Empty leaves recognition
     unchanged. This does not rewrite a transcript and does not promise the
     words will be recognized.
+    """
+    keyterms_from_call: bool = False
+    """Add what the caller has said to the transcriber's vocabulary, for that call.
+
+    Off by default. A transcriber hears each phrase on its own, so a word it
+    wrote correctly a minute ago can come back as a more common one. With this
+    on, after every caller turn that gets a reply the session sends the
+    transcriber ``keyterms`` plus the caller's words so far: those of four
+    letters or more, without the commonest Spanish and English ones, the
+    latest first when they do not all fit in the 100. ``keyterms`` are never
+    dropped for them. Nothing is taken from the agent's replies.
+
+    Deepgram Flux only, the one transcriber that takes a new list on an open
+    socket. With any other the option does nothing and the session logs
+    ``voice_call_keyterms_unavailable`` once. A word the transcriber got wrong
+    is added as it was written, next to the right one if the caller's other
+    turns had it. It does not rewrite a transcript and does not promise the
+    words will be recognized. Server-only: a caller hello cannot set it.
     """
     stt_languages: list[str] | None = None
     """Expected transcription languages for Deepgram ``flux-general-multi``.
@@ -1396,6 +1415,12 @@ class VoiceConfig(BaseModel):
         if keyterms_extra_conflict(self.keyterms, extra):
             raise ValueError(
                 "Set vocabulary on keyterms. Do not also set keyterm, keyterms, keywords, or hotwords in stt_extra."
+            )
+        if self.keyterms_from_call and any(key in extra for key in _VOCAB_EXTRA_KEYS):
+            # The first list sent on the open socket would replace the stt_extra one.
+            raise ValueError(
+                "keyterms_from_call replaces the transcriber's vocabulary during the call. "
+                "Set vocabulary on keyterms, not keyterm, keyterms, keywords, or hotwords in stt_extra."
             )
         if self.keyterms and model.startswith("nova-2"):
             raise ValueError("Nova-2 does not accept keyterms. Use nova-3, or leave keyterms unset.")

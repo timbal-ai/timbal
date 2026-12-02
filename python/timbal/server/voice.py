@@ -1403,6 +1403,9 @@ def build_voice_session(
     if merged.entity_patience:
         session_kwargs["entity_patience"] = True
     session_kwargs["entity_patience_secs"] = merged.entity_patience_secs
+    # Server-side only: not in the hello allowlist, so this is the agent's.
+    if merged.keyterms_from_call:
+        session_kwargs["keyterms_from_call"] = True
     if merged.turn_timeout_fallback is not None:
         # "" disables the spoken apology; None means "VoiceSession default".
         session_kwargs["turn_timeout_fallback"] = str(merged.turn_timeout_fallback)

@@ -78,6 +78,7 @@ from ..utils import dump
 from .adaptive_tempo import CallerPace
 from .audio_tags import AudioTagPolicy, audio_tags_note
 from .backchannel import Backchanneler, prepare_clip
+from .call_terms import CallTerms
 from .config import (
     DEFAULT_GREETING_SYSTEM_PROMPT,
     DEFAULT_USER_IDLE_SYSTEM_PROMPT,
@@ -1174,6 +1175,7 @@ class VoiceSession:
         hold_unfinished_secs: float | None = None,
         entity_patience: bool = False,
         entity_patience_secs: float = 2.5,
+        keyterms_from_call: bool = False,
         tool_beat_secs: float | None = None,
         max_tts_pause_secs: float | None = None,
         tts_quiet_dbfs: float = -45.0,
@@ -1243,6 +1245,14 @@ class VoiceSession:
         if not math.isfinite(entity_patience_secs) or entity_patience_secs <= 0:
             raise ValueError("entity_patience_secs must be finite and > 0")
         self.entity_patience_secs = float(entity_patience_secs)
+        # Opt-in. Off → the transcriber keeps the list it connected with.
+        self._call_terms: CallTerms | None = CallTerms() if keyterms_from_call else None
+        # The application's own phrases: the agent's, or the last ``set_keyterms``.
+        # ``audio_input.keyterms`` is what the transcriber has, which with
+        # ``keyterms_from_call`` is these plus words of the call.
+        self._keyterms_base: list[str] | None = None
+        self._keyterms_lock = asyncio.Lock()
+        self._call_terms_task: asyncio.Task[None] | None = None
         self._entity_kind: str | None = None
         self._flux_patience_sent = False
         self._flux_eager_dirty = False
@@ -2724,25 +2734,78 @@ class VoiceSession:
         On Flux, True means the ``Configure`` was sent or queued, not that
         Flux confirmed it. There is no voice-agent handoff: the next call builds a new session
         from that agent's own ``keyterms``.
+
+        With ``keyterms_from_call`` the list replaces the agent's phrases
+        only. The words taken from the call so far stay after it, as many as
+        fit in the limit.
         """
         from .config import validate_keyterms
 
         terms = validate_keyterms(keyterms)
-        update = getattr(self.stt, "update_keyterms", None)
-        if update is None:
-            raise ValueError("This speech provider cannot replace vocabulary on an open connection.")
-        result = update(terms)
-        if not inspect.isawaitable(result):
-            raise ValueError("This speech provider cannot replace vocabulary on an open connection.")
-        applied = bool(await result)
-        if not applied:
-            raise ValueError(
-                "This speech connection cannot replace vocabulary. "
-                "Deepgram Flux can. Nova and Scribe take keyterms only when the socket connects."
-            )
-        self.audio_input = self.audio_input.model_copy(update={"keyterms": list(terms)})
-        logger.info("voice_keyterms_set", count=len(terms))
+        async with self._keyterms_lock:
+            sent = self._call_terms.merged(terms) if self._call_terms is not None else terms
+            update = getattr(self.stt, "update_keyterms", None)
+            if update is None:
+                raise ValueError("This speech provider cannot replace vocabulary on an open connection.")
+            result = update(sent)
+            if not inspect.isawaitable(result):
+                raise ValueError("This speech provider cannot replace vocabulary on an open connection.")
+            applied = bool(await result)
+            if not applied:
+                raise ValueError(
+                    "This speech connection cannot replace vocabulary. "
+                    "Deepgram Flux can. Nova and Scribe take keyterms only when the socket connects."
+                )
+            self._keyterms_base = list(terms)
+            self.audio_input = self.audio_input.model_copy(update={"keyterms": list(sent)})
+        logger.info("voice_keyterms_set", count=len(terms), from_call=len(sent) - len(terms))
         return True
+
+    def _learn_call_terms(self, text: str) -> None:
+        """Add the caller's words to what the transcriber listens for (``keyterms_from_call``)."""
+        terms = self._call_terms
+        if terms is None:
+            return
+        if getattr(type(self.stt), "update_keyterms", None) in (None, SpeechToText.update_keyterms):
+            # Nova, Scribe, OpenAI, Munsit: terms go in when the socket connects.
+            logger.warning(
+                "voice_call_keyterms_unavailable",
+                reason="this speech provider cannot replace vocabulary on an open connection",
+                **_trace_debug_fields(),
+            )
+            self._call_terms = None
+            return
+        terms.note(text)
+        task = self._call_terms_task
+        if task is None or task.done():
+            # Not awaited: the reply does not wait for the transcriber's socket.
+            self._call_terms_task = self._spawn_session_task(self._send_call_terms(), name="call-keyterms")
+
+    async def _send_call_terms(self) -> None:
+        """Send the agent's phrases plus the call's words, until what was sent is what there is."""
+        try:
+            while not self._closed and self._call_terms is not None:
+                async with self._keyterms_lock:
+                    if self._keyterms_base is None:
+                        self._keyterms_base = list(self.audio_input.keyterms or [])
+                    wanted = self._call_terms.merged(self._keyterms_base)
+                    if wanted == list(self.audio_input.keyterms or []):
+                        return
+                    if not await self.stt.update_keyterms(wanted):
+                        # No open socket right now. The next caller turn sends the list again.
+                        logger.info("voice_call_keyterms_not_sent", count=len(wanted), **_trace_debug_fields())
+                        return
+                    self.audio_input = self.audio_input.model_copy(update={"keyterms": list(wanted)})
+                    logger.info(
+                        "voice_call_keyterms_set",
+                        count=len(wanted),
+                        from_call=len(wanted) - len(self._keyterms_base),
+                        **_trace_debug_fields(),
+                    )
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:  # noqa: BLE001 — a vocabulary update must not drop the call
+            logger.warning("voice_call_keyterms_failed", error=str(e), **_trace_debug_fields())
 
     def _flux_multi_live(self) -> bool:
         """True when this session's transcriber is Flux multilingual.
@@ -3247,6 +3310,8 @@ class VoiceSession:
         self._keep_deferred_transcript()
         if self._deferred_turn_task is not None and not self._deferred_turn_task.done():
             self._deferred_turn_task.cancel()
+        if self._call_terms_task is not None and not self._call_terms_task.done():
+            self._call_terms_task.cancel()
         self._stop_event_watch()
         self._stop_end_call()
         # A non-interruptible opener is deliberately outside ``_tts_tasks``, so
@@ -8405,6 +8470,7 @@ class VoiceSession:
     def _note_caller_utterance(self, text: str, *, grown: bool = False) -> None:
         """The caller said ``text`` and it gets a reply. ``grown``: it is the last utterance, longer."""
         self._note_caller_pace(text)
+        self._learn_call_terms(text)
         if self._mic_activity is not None:
             self._utterance_speech_mark = self._mic_activity.speech_secs
         chan = self._backchanneler
