@@ -113,7 +113,7 @@ _NO_DEPENDENCIES: tuple[dict, dict] = ({}, {})
 
 @functools.lru_cache(maxsize=256)
 def _file_dependencies(
-    path: str, _version: tuple[int, ...]
+    path: str, _version: tuple[Any, ...]
 ) -> tuple[dict[str, tuple[tuple[int, tuple[str, ...]], ...]], dict[int, tuple[str, ...]]]:
     """The step dependencies of every function in a source file, by name (with
     the line of each definition), and of every lambda, by line. Read once while
@@ -141,13 +141,23 @@ def _file_dependencies(
     return {name: tuple(found) for name, found in functions.items()}, lambdas
 
 
-def _file_version(path: str) -> tuple[int, ...]:
+# Whether `st_ctime_ns` is the time of the file's last change. It is on POSIX;
+# on Windows it is the time the file was created.
+_CTIME_IS_CHANGE_TIME = os.name != "nt"
+
+
+def _file_version(path: str) -> tuple[Any, ...]:
     """What tells one version of a file from another: the file it is (device and
-    inode: a path a release switch points at another file), its size, and its
-    change times (`st_ctime_ns` moves on any rewrite, even one that keeps the
-    mtime)."""
+    inode, the file index on Windows: a path a release switch points at another
+    file), its size and mtime, and what shows a rewrite that keeps those: on
+    POSIX its change time, which moves on any rewrite; on Windows, which keeps
+    no change time, a digest of its text."""
     stat = os.stat(path)
-    return (stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
+    version = (stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns)
+    if _CTIME_IS_CHANGE_TIME:
+        return (*version, stat.st_ctime_ns)
+    with open(path, "rb") as f:
+        return (*version, hashlib.blake2b(f.read(), digest_size=16).digest())
 
 
 # A function's step dependencies, by its code object and name: the closures one

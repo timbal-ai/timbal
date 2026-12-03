@@ -9,6 +9,7 @@ import os
 import sys
 import time
 
+import pytest
 from timbal import Tool
 from timbal.core import runnable
 
@@ -191,6 +192,7 @@ def handler():
 """
 
 
+@pytest.mark.skipif(os.name == "nt", reason="a directory symlink needs a privilege on Windows")
 def test_a_file_a_release_switch_points_to_is_read_again(tmp_path):
     # Same size and modification time: only the file is another.
     one, two = tmp_path / "release_1", tmp_path / "release_2"
@@ -210,18 +212,40 @@ def test_a_file_a_release_switch_points_to_is_read_again(tmp_path):
     assert runnable._step_dependencies(second.handler) == ["step2"]
 
 
-def test_a_rewrite_that_keeps_the_modification_time_is_read_again(tmp_path, monkeypatch):
+def test_a_file_replaced_at_its_path_is_read_again(tmp_path, monkeypatch):
+    # Another file moved over the path, with the same size and modification time.
+    monkeypatch.setattr(sys, "dont_write_bytecode", True)
+    path, fresh = tmp_path / "replaced.py", tmp_path / "replaced.new"
+    path.write_text(HANDLER.format(step="step1"))
+    before = os.stat(path)
+    first = load_path(path, "replaced_one")
+    assert runnable._step_dependencies(first.handler) == ["step1"]
+    fresh.write_text(HANDLER.format(step="step2"))
+    os.utime(fresh, ns=(before.st_atime_ns, before.st_mtime_ns))
+    os.replace(fresh, path)
+    second = load_path(path, "replaced_two")
+    assert runnable._step_dependencies(second.handler) == ["step2"]
+
+
+@pytest.mark.parametrize("ctime_is_change_time", [True, False], ids=["change-time", "text-digest"])
+def test_a_rewrite_that_keeps_the_modification_time_is_read_again(tmp_path, monkeypatch, ctime_is_change_time):
+    # POSIX tells such a rewrite by the change time; Windows, which keeps none
+    # (its `st_ctime` is the creation time), by the text.
+    if ctime_is_change_time and os.name == "nt":
+        pytest.skip("st_ctime is the creation time on Windows")
+    monkeypatch.setattr(runnable, "_CTIME_IS_CHANGE_TIME", ctime_is_change_time)
     monkeypatch.setattr(sys, "dont_write_bytecode", True)
     path = tmp_path / "rewritten.py"
     path.write_text(HANDLER.format(step="step1"))
     before = os.stat(path)
     first = load_path(path, "rewritten_one")
     assert runnable._step_dependencies(first.handler) == ["step1"]
-    time.sleep(0.05)  # past the file system's clock tick, so the change time moves
+    time.sleep(0.05)  # past the file system's clock tick, so a change time moves
     path.write_text(HANDLER.format(step="step2"))
     os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns))
     after = os.stat(path)
     assert (after.st_ino, after.st_size, after.st_mtime_ns) == (before.st_ino, before.st_size, before.st_mtime_ns)
-    assert after.st_ctime_ns != before.st_ctime_ns
+    if ctime_is_change_time:
+        assert after.st_ctime_ns != before.st_ctime_ns
     second = load_path(path, "rewritten_two")
     assert runnable._step_dependencies(second.handler) == ["step2"]
