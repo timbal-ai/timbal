@@ -113,11 +113,11 @@ _NO_DEPENDENCIES: tuple[dict, dict] = ({}, {})
 
 @functools.lru_cache(maxsize=256)
 def _file_dependencies(
-    path: str, _mtime_ns: int, _size: int
+    path: str, _version: tuple[int, ...]
 ) -> tuple[dict[str, tuple[tuple[int, tuple[str, ...]], ...]], dict[int, tuple[str, ...]]]:
     """The step dependencies of every function in a source file, by name (with
     the line of each definition), and of every lambda, by line. Read once while
-    the file stays as it was (`_mtime_ns` and `_size` are the cache's key): a
+    the file stays as it was (`_version`, `_file_version`: the cache's key): a
     module's tools are built one after another, and each would parse the whole
     file again. Only what was found is kept, since a big module's tree runs to
     tens of MB.
@@ -141,11 +141,44 @@ def _file_dependencies(
     return {name: tuple(found) for name, found in functions.items()}, lambdas
 
 
-# A function's step dependencies, by its code and name: the closures one `def`
-# makes (a tool built for each request) share its code, so each definition is
-# looked up once. A wrapper (`__wrapped__`) is not kept: which definition its
-# lookup lands on depends on the function it wraps, which its code does not say.
-_STEP_DEPENDENCIES: weakref.WeakKeyDictionary[CodeType, dict[str, tuple[str, ...]]] = weakref.WeakKeyDictionary()
+def _file_version(path: str) -> tuple[int, ...]:
+    """What tells one version of a file from another: the file it is (device and
+    inode: a path a release switch points at another file), its size, and its
+    change times (`st_ctime_ns` moves on any rewrite, even one that keeps the
+    mtime)."""
+    stat = os.stat(path)
+    return (stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
+
+
+# A function's step dependencies, by its code object and name: the closures one
+# `def` makes (a tool built for each request) share that object, so each
+# definition is looked up once. Keyed by the object's identity, never by
+# equality: two code objects compare equal when two files hold the same body at
+# the same line, and their defaults or decorators, which are not in the code,
+# may read different steps. A wrapper (`__wrapped__`) is not kept: which
+# definition its lookup lands on depends on the function it wraps, which its
+# code does not say. An entry goes with its code object.
+_STEP_DEPENDENCIES: dict[int, tuple[weakref.ref[CodeType], dict[str, tuple[str, ...]]]] = {}
+
+
+def _kept_dependencies(code: CodeType) -> dict[str, tuple[str, ...]] | None:
+    held = _STEP_DEPENDENCIES.get(id(code))
+    return held[1] if held is not None and held[0]() is code else None
+
+
+def _keep_dependencies(code: CodeType, name: str, dependencies: tuple[str, ...]) -> None:
+    kept = _kept_dependencies(code)
+    if kept is None:
+        key = id(code)
+
+        def forget(ref: weakref.ref[CodeType]) -> None:
+            # Only this code object's entry: a new one may hold its id by now.
+            if _STEP_DEPENDENCIES.get(key, (None,))[0] is ref:
+                del _STEP_DEPENDENCIES[key]
+
+        kept = {}
+        _STEP_DEPENDENCIES[key] = (weakref.ref(code, forget), kept)
+    kept[name] = dependencies
 
 
 def _step_dependencies(fn: Any) -> list[str]:
@@ -153,7 +186,7 @@ def _step_dependencies(fn: Any) -> list[str]:
     code, name = getattr(fn, "__code__", None), getattr(fn, "__name__", None)
     kept = isinstance(code, CodeType) and isinstance(name, str) and not hasattr(fn, "__wrapped__")
     if kept:
-        found = _STEP_DEPENDENCIES.get(code, {}).get(name)
+        found = (_kept_dependencies(code) or {}).get(name)
         if found is not None:
             return list(found)
     try:
@@ -163,8 +196,7 @@ def _step_dependencies(fn: Any) -> list[str]:
     if not source_file or source_file == "<string>":
         return []
     try:
-        stat = os.stat(source_file)
-        functions, lambdas = _file_dependencies(source_file, stat.st_mtime_ns, stat.st_size)
+        functions, lambdas = _file_dependencies(source_file, _file_version(source_file))
         candidates = functions.get(fn.__name__, ())
         if len(candidates) == 1:
             dependencies = candidates[0][1]
@@ -182,7 +214,7 @@ def _step_dependencies(fn: Any) -> list[str]:
         _get_logger().debug("Could not determine step dependencies for runtime callable.")
         return []
     if kept:
-        _STEP_DEPENDENCIES.setdefault(code, {})[name] = tuple(dependencies)
+        _keep_dependencies(code, name, tuple(dependencies))
     return list(dependencies)
 
 

@@ -3,7 +3,11 @@ its source once per definition and source file, so tools built for every request
 do not parse their module again."""
 
 import ast
+import gc
 import importlib.util
+import os
+import sys
+import time
 
 from timbal import Tool
 from timbal.core import runnable
@@ -43,13 +47,17 @@ def factory():
 """
 
 
-def load(tmp_path, name: str, source: str):
-    path = tmp_path / f"{name}.py"
-    path.write_text(source, encoding="utf-8")
+def load_path(path, name: str):
     spec = importlib.util.spec_from_file_location(name, path)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
+
+
+def load(tmp_path, name: str, source: str):
+    path = tmp_path / f"{name}.py"
+    path.write_text(source, encoding="utf-8")
+    return load_path(path, name)
 
 
 def test_it_reads_what_each_function_reads(tmp_path):
@@ -142,3 +150,78 @@ def test_tools_built_for_each_request_parse_their_module_once(tmp_path, monkeypa
     tools.append(Tool(name="one", handler=steps.reads_one))
     assert [tool._dependencies for tool in tools] == [["lam"], ["lam"], ["lam"], ["fetch"]]
     assert parsed == [1]
+
+
+WHEN = """
+from timbal.state import get_run_context
+
+
+def ready(read=lambda: get_run_context().step_span("{step}").output):
+    return read()
+"""
+
+
+def test_equal_code_in_two_files_is_read_for_each(tmp_path):
+    # The same body at the same line in two files: equal code objects (a code
+    # object's equality leaves out its file), whose defaults read other steps.
+    first = load(tmp_path, "when_a", WHEN.format(step="fetch_a"))
+    second = load(tmp_path, "when_b", WHEN.format(step="fetch_b"))
+    assert first.ready.__code__ == second.ready.__code__ and first.ready.__code__ is not second.ready.__code__
+    assert runnable._step_dependencies(first.ready) == ["fetch_a"]
+    assert runnable._step_dependencies(second.ready) == ["fetch_b"]
+    assert runnable._step_dependencies(first.ready) == ["fetch_a"]
+
+
+def test_an_entry_goes_with_its_code(tmp_path):
+    module = load(tmp_path, "when_gone", WHEN.format(step="gone"))
+    assert runnable._step_dependencies(module.ready) == ["gone"]
+    key = id(module.ready.__code__)
+    assert key in runnable._STEP_DEPENDENCIES
+    del module
+    gc.collect()
+    assert key not in runnable._STEP_DEPENDENCIES
+
+
+HANDLER = """
+from timbal.state import get_run_context
+
+
+def handler():
+    return get_run_context().step_span("{step}").output
+"""
+
+
+def test_a_file_a_release_switch_points_to_is_read_again(tmp_path):
+    # Same size and modification time: only the file is another.
+    one, two = tmp_path / "release_1", tmp_path / "release_2"
+    one.mkdir()
+    two.mkdir()
+    (one / "handlers.py").write_text(HANDLER.format(step="step1"))
+    (two / "handlers.py").write_text(HANDLER.format(step="step2"))
+    before = os.stat(one / "handlers.py")
+    os.utime(two / "handlers.py", ns=(before.st_atime_ns, before.st_mtime_ns))
+    current = tmp_path / "current"
+    current.symlink_to(one)
+    first = load_path(current / "handlers.py", "release_one")
+    assert runnable._step_dependencies(first.handler) == ["step1"]
+    current.unlink()
+    current.symlink_to(two)
+    second = load_path(current / "handlers.py", "release_two")
+    assert runnable._step_dependencies(second.handler) == ["step2"]
+
+
+def test_a_rewrite_that_keeps_the_modification_time_is_read_again(tmp_path, monkeypatch):
+    monkeypatch.setattr(sys, "dont_write_bytecode", True)
+    path = tmp_path / "rewritten.py"
+    path.write_text(HANDLER.format(step="step1"))
+    before = os.stat(path)
+    first = load_path(path, "rewritten_one")
+    assert runnable._step_dependencies(first.handler) == ["step1"]
+    time.sleep(0.05)  # past the file system's clock tick, so the change time moves
+    path.write_text(HANDLER.format(step="step2"))
+    os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns))
+    after = os.stat(path)
+    assert (after.st_ino, after.st_size, after.st_mtime_ns) == (before.st_ino, before.st_size, before.st_mtime_ns)
+    assert after.st_ctime_ns != before.st_ctime_ns
+    second = load_path(path, "rewritten_two")
+    assert runnable._step_dependencies(second.handler) == ["step2"]
