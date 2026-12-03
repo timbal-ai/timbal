@@ -2409,17 +2409,20 @@ class TestRecoveryRecordsFollowTraceRedaction:
             ("a message from another agent (text not shown here)", None),
         ]
 
-    def test_a_redactor_s_error_is_logged_without_its_message(self):
+    def test_a_redactor_s_error_is_logged_without_its_message(self, monkeypatch):
         """An exception's message can quote the value the redactor failed on: the warning names its class alone."""
 
         def raising(value):
             raise ValueError(f"cannot redact {value!r}")
 
-        with structlog.testing.capture_logs() as logs:
-            assert chat_session._redacted(raising, {"card": SECRET}) is chat_session._NOT_RECORDED
-        (entry,) = [entry for entry in logs if entry["event"] == "chat_session_redaction_failed"]
-        assert entry["error"] == "ValueError"
-        assert SECRET not in repr(logs)
+        logger = structlog.testing.CapturingLogger()
+        monkeypatch.setattr(chat_session, "logger", logger)
+        assert chat_session._redacted(raising, {"card": SECRET}) is chat_session._NOT_RECORDED
+
+        (warning,) = logger.calls
+        assert warning.method_name == "warning"
+        assert warning.args == ("chat_session_redaction_failed",)
+        assert warning.kwargs == {"error": "ValueError"}
 
     def test_a_notice_label_is_redacted_too(self):
         """A label can name the agent that sent a message."""
