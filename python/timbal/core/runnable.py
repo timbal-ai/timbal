@@ -1,13 +1,14 @@
 import ast
 import asyncio
+import collections
 import contextlib
 import contextvars
-import functools
 import hashlib
 import inspect
 import json
 import logging
 import os
+import threading
 import time
 import traceback
 import unicodedata
@@ -110,23 +111,91 @@ def _visited(node: Any) -> tuple[str, ...]:
 # A file with no step dependencies anywhere in it.
 _NO_DEPENDENCIES: tuple[dict, dict] = ({}, {})
 
+# Whether `st_ctime_ns` is the time of the file's last change. It is on POSIX;
+# on Windows it is the time the file was created.
+_CTIME_IS_CHANGE_TIME = os.name != "nt"
 
-@functools.lru_cache(maxsize=256)
-def _file_dependencies(
-    path: str, _version: tuple[Any, ...]
-) -> tuple[dict[str, tuple[tuple[int, tuple[str, ...]], ...]], dict[int, tuple[str, ...]]]:
+_FileDependencies = tuple[dict[str, tuple[tuple[int, tuple[str, ...]], ...]], dict[int, tuple[str, ...]]]
+
+# What each version of a source file reads, by path and version (`_version_of`):
+# at most `_FILE_CACHE_SIZE` of them, the least recently used going first.
+_FILE_DEPENDENCIES: collections.OrderedDict[tuple[str, tuple[Any, ...]], _FileDependencies] = collections.OrderedDict()
+_FILE_CACHE_SIZE = 256
+_FILE_CACHE_LOCK = threading.Lock()
+
+
+def _version_of(stat: os.stat_result, data: bytes | None) -> tuple[Any, ...]:
+    """What tells one version of a file from another: the file it is (device and
+    inode, the file index on Windows: a path a release switch points at another
+    file), its size and mtime, and what shows a rewrite that keeps those: on
+    POSIX its change time, which moves on any rewrite; on Windows, which keeps
+    no change time, a digest of its text (`data`, the bytes read)."""
+    version = (stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns)
+    if _CTIME_IS_CHANGE_TIME:
+        return (*version, stat.st_ctime_ns)
+    return (*version, hashlib.blake2b(data or b"", digest_size=16).digest())
+
+
+def _cached_file(key: tuple[str, tuple[Any, ...]]) -> _FileDependencies | None:
+    with _FILE_CACHE_LOCK:
+        found = _FILE_DEPENDENCIES.get(key)
+        if found is not None:
+            _FILE_DEPENDENCIES.move_to_end(key)
+        return found
+
+
+def _cache_file(key: tuple[str, tuple[Any, ...]], found: _FileDependencies) -> None:
+    with _FILE_CACHE_LOCK:
+        _FILE_DEPENDENCIES[key] = found
+        _FILE_DEPENDENCIES.move_to_end(key)
+        while len(_FILE_DEPENDENCIES) > _FILE_CACHE_SIZE:
+            _FILE_DEPENDENCIES.popitem(last=False)
+
+
+def _file_dependencies(path: str) -> tuple[_FileDependencies, bool]:
     """The step dependencies of every function in a source file, by name (with
-    the line of each definition), and of every lambda, by line. Read once while
-    the file stays as it was (`_version`, `_file_version`: the cache's key): a
-    module's tools are built one after another, and each would parse the whole
-    file again. Only what was found is kept, since a big module's tree runs to
-    tens of MB.
+    the line of each definition), and of every lambda, by line. Read once per
+    version of the file: a module's tools are built one after another, and each
+    would parse the whole file again. Only what was found is kept, since a big
+    module's tree runs to tens of MB.
+
+    Kept under the version of the file that was read: the one opened, unchanged
+    from before the read to after it. Never under a version the path showed a
+    moment earlier: a release switch between that look and the read would keep
+    one release's steps under the other's key. On POSIX the version `stat`
+    shows finds what was kept without opening the file; on Windows the digest
+    needs the text, so the file is read every time.
+
+    Also whether the path showed that one file throughout (settled): what was
+    read while it moved to another is not kept for the function either."""
+    looked = None
+    if _CTIME_IS_CHANGE_TIME:
+        looked = _version_of(os.stat(path), None)
+        found = _cached_file((path, looked))
+        if found is not None:
+            return found, True
+    with open(path, "rb") as f:
+        before = os.fstat(f.fileno())
+        data = f.read()
+        after = os.fstat(f.fileno())
+    key = (path, _version_of(before, data))
+    unchanged = _version_of(after, data) == key[1]
+    found = _cached_file(key)
+    if found is None:
+        found = _read_dependencies(data)
+        if unchanged:
+            _cache_file(key, found)
+    return found, unchanged and looked in (None, key[1])
+
+
+def _read_dependencies(data: bytes) -> _FileDependencies:
+    """What a source file's functions and lambdas read, from its bytes.
 
     The analyzer finds a dependency only at a `.step_span(...)` call, so a file
     whose text never names `step_span` has none and is not parsed. Its text is
     read as Python reads identifiers (NFKC), which folds look-alikes into ASCII."""
-    with open(path, encoding="utf-8") as f:
-        source = f.read()
+    # As `open(path, encoding="utf-8")` reads it: universal newlines.
+    source = data.decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")
     names = source if source.isascii() else unicodedata.normalize("NFKC", source)
     if "step_span" not in names:
         return _NO_DEPENDENCIES
@@ -141,25 +210,6 @@ def _file_dependencies(
     return {name: tuple(found) for name, found in functions.items()}, lambdas
 
 
-# Whether `st_ctime_ns` is the time of the file's last change. It is on POSIX;
-# on Windows it is the time the file was created.
-_CTIME_IS_CHANGE_TIME = os.name != "nt"
-
-
-def _file_version(path: str) -> tuple[Any, ...]:
-    """What tells one version of a file from another: the file it is (device and
-    inode, the file index on Windows: a path a release switch points at another
-    file), its size and mtime, and what shows a rewrite that keeps those: on
-    POSIX its change time, which moves on any rewrite; on Windows, which keeps
-    no change time, a digest of its text."""
-    stat = os.stat(path)
-    version = (stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns)
-    if _CTIME_IS_CHANGE_TIME:
-        return (*version, stat.st_ctime_ns)
-    with open(path, "rb") as f:
-        return (*version, hashlib.blake2b(f.read(), digest_size=16).digest())
-
-
 # A function's step dependencies, by its code object and name: the closures one
 # `def` makes (a tool built for each request) share that object, so each
 # definition is looked up once. Keyed by the object's identity, never by
@@ -168,27 +218,37 @@ def _file_version(path: str) -> tuple[Any, ...]:
 # may read different steps. A wrapper (`__wrapped__`) is not kept: which
 # definition its lookup lands on depends on the function it wraps, which its
 # code does not say. An entry goes with its code object.
-_STEP_DEPENDENCIES: dict[int, tuple[weakref.ref[CodeType], dict[str, tuple[str, ...]]]] = {}
+class _CodeEntry(weakref.ref):
+    """A code object's entry: a weak reference to it, its id (`slot`) and what
+    its functions were found to read, by name (`kept`)."""
+
+    __slots__ = ("kept", "slot")
+
+    def __init__(self, code: CodeType, callback: Callable[[Any], None] | None = None) -> None:
+        super().__init__(code, callback)
+        self.slot = id(code)
+        self.kept: dict[str, tuple[str, ...]] = {}
+
+
+def _forget(entry: _CodeEntry) -> None:
+    # Only this code object's entry: a new one may hold its id by now.
+    if _STEP_DEPENDENCIES.get(entry.slot) is entry:
+        del _STEP_DEPENDENCIES[entry.slot]
+
+
+_STEP_DEPENDENCIES: dict[int, _CodeEntry] = {}
 
 
 def _kept_dependencies(code: CodeType) -> dict[str, tuple[str, ...]] | None:
-    held = _STEP_DEPENDENCIES.get(id(code))
-    return held[1] if held is not None and held[0]() is code else None
+    entry = _STEP_DEPENDENCIES.get(id(code))
+    return entry.kept if entry is not None and entry() is code else None
 
 
 def _keep_dependencies(code: CodeType, name: str, dependencies: tuple[str, ...]) -> None:
-    kept = _kept_dependencies(code)
-    if kept is None:
-        key = id(code)
-
-        def forget(ref: weakref.ref[CodeType]) -> None:
-            # Only this code object's entry: a new one may hold its id by now.
-            if _STEP_DEPENDENCIES.get(key, (None,))[0] is ref:
-                del _STEP_DEPENDENCIES[key]
-
-        kept = {}
-        _STEP_DEPENDENCIES[key] = (weakref.ref(code, forget), kept)
-    kept[name] = dependencies
+    entry = _STEP_DEPENDENCIES.get(id(code))
+    if entry is None or entry() is not code:
+        entry = _STEP_DEPENDENCIES[id(code)] = _CodeEntry(code, _forget)
+    entry.kept[name] = dependencies
 
 
 def _step_dependencies(fn: Any) -> list[str]:
@@ -206,7 +266,7 @@ def _step_dependencies(fn: Any) -> list[str]:
     if not source_file or source_file == "<string>":
         return []
     try:
-        functions, lambdas = _file_dependencies(source_file, _file_version(source_file))
+        (functions, lambdas), settled = _file_dependencies(source_file)
         candidates = functions.get(fn.__name__, ())
         if len(candidates) == 1:
             dependencies = candidates[0][1]
@@ -223,7 +283,7 @@ def _step_dependencies(fn: Any) -> list[str]:
     except Exception:
         _get_logger().debug("Could not determine step dependencies for runtime callable.")
         return []
-    if kept:
+    if kept and settled:
         _keep_dependencies(code, name, tuple(dependencies))
     return list(dependencies)
 

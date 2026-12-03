@@ -8,6 +8,7 @@ import importlib.util
 import os
 import sys
 import time
+import types
 
 import pytest
 from timbal import Tool
@@ -82,7 +83,7 @@ def test_the_closures_of_one_definition_read_its_source_once(tmp_path):
     # Gone from disk, and from the per-file cache: the next closure of the
     # same definition is answered from its code, without the source.
     (tmp_path / "steps_once.py").unlink()
-    runnable._file_dependencies.cache_clear()
+    runnable._FILE_DEPENDENCIES.clear()
     again = steps.factory()[0]
     assert again is not first and again.__code__ is first.__code__
     assert runnable._step_dependencies(again) == ["second"]
@@ -249,3 +250,62 @@ def test_a_rewrite_that_keeps_the_modification_time_is_read_again(tmp_path, monk
         assert after.st_ctime_ns != before.st_ctime_ns
     second = load_path(path, "rewritten_two")
     assert runnable._step_dependencies(second.handler) == ["step2"]
+
+
+@pytest.mark.skipif(os.name == "nt", reason="a directory symlink needs a privilege on Windows")
+def test_a_release_switch_between_the_look_and_the_read_keeps_nothing_under_the_old_release(tmp_path, monkeypatch):
+    # The path is looked at (release one), then switched, then read (release
+    # two): what was read is kept under release two's version only, so after a
+    # rollback release one's handlers read their own step again.
+    monkeypatch.setattr(sys, "dont_write_bytecode", True)
+    one, two = tmp_path / "release_1", tmp_path / "release_2"
+    one.mkdir()
+    two.mkdir()
+    (one / "handlers.py").write_text(HANDLER.format(step="from_1"))
+    (two / "handlers.py").write_text(HANDLER.format(step="from_2"))
+    current = tmp_path / "current"
+    current.symlink_to(one)
+    first = load_path(current / "handlers.py", "switching_one")
+
+    def switching_open(path, *args, **kwargs):
+        if os.readlink(current) == str(one):
+            current.unlink()
+            current.symlink_to(two)
+        return open(path, *args, **kwargs)
+
+    monkeypatch.setattr(runnable, "open", switching_open, raising=False)
+    assert runnable._step_dependencies(first.handler) == ["from_2"]  # what the path held when read, as before
+    monkeypatch.delattr(runnable, "open")
+    current.unlink()
+    current.symlink_to(one)
+    # Nor kept for the handler whose build raced the switch: it reads again.
+    assert runnable._step_dependencies(first.handler) == ["from_1"]
+    again = load_path(current / "handlers.py", "switching_again")
+    assert runnable._step_dependencies(again.handler) == ["from_1"]
+
+
+def test_a_file_that_changes_while_it_is_read_is_not_kept(tmp_path, monkeypatch):
+    path = tmp_path / "moving.py"
+    path.write_text(HANDLER.format(step="step1"))
+    module = load_path(path, "moving")
+    real_fstat, looks = os.fstat, []
+
+    def fstat(fd):
+        stat = real_fstat(fd)
+        looks.append(stat)
+        if len(looks) % 2:
+            return stat
+        # The look after the read: the file was rewritten meanwhile.
+        return types.SimpleNamespace(
+            st_dev=stat.st_dev,
+            st_ino=stat.st_ino,
+            st_size=stat.st_size,
+            st_mtime_ns=stat.st_mtime_ns + 1,
+            st_ctime_ns=stat.st_ctime_ns + 1,
+        )
+
+    monkeypatch.setattr(runnable.os, "fstat", fstat)
+    runnable._FILE_DEPENDENCIES.clear()
+    assert runnable._step_dependencies(module.handler) == ["step1"]
+    assert len(looks) == 2
+    assert not any(path_kept == str(path) for path_kept, _ in runnable._FILE_DEPENDENCIES)
