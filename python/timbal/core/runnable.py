@@ -2,6 +2,7 @@ import ast
 import asyncio
 import contextlib
 import contextvars
+import functools
 import hashlib
 import inspect
 import json
@@ -9,10 +10,12 @@ import logging
 import os
 import time
 import traceback
+import unicodedata
+import weakref
 from abc import ABC, abstractmethod
 from collections.abc import AsyncGenerator, Callable, Coroutine
 from functools import cached_property
-from types import MappingProxyType
+from types import CodeType, MappingProxyType
 from typing import Any, Literal
 
 from pydantic import (
@@ -91,6 +94,96 @@ def _get_logger():
 
 
 _stdlib_events_logger = logging.getLogger("timbal.core.runnable")
+
+
+def _visited(node: Any) -> tuple[str, ...]:
+    """The step dependencies one function or lambda node reads; none if it cannot be read."""
+    try:
+        analyzer = RunContextDependencyAnalyzer()
+        analyzer.visit(node)
+        return tuple(analyzer.dependencies)
+    except Exception:  # noqa: BLE001 - as before: a callable whose source cannot be read reads no steps
+        _get_logger().debug("Could not determine step dependencies for runtime callable.")
+        return ()
+
+
+# A file with no step dependencies anywhere in it.
+_NO_DEPENDENCIES: tuple[dict, dict] = ({}, {})
+
+
+@functools.lru_cache(maxsize=256)
+def _file_dependencies(
+    path: str, _mtime_ns: int, _size: int
+) -> tuple[dict[str, tuple[tuple[int, tuple[str, ...]], ...]], dict[int, tuple[str, ...]]]:
+    """The step dependencies of every function in a source file, by name (with
+    the line of each definition), and of every lambda, by line. Read once while
+    the file stays as it was (`_mtime_ns` and `_size` are the cache's key): a
+    module's tools are built one after another, and each would parse the whole
+    file again. Only what was found is kept, since a big module's tree runs to
+    tens of MB.
+
+    The analyzer finds a dependency only at a `.step_span(...)` call, so a file
+    whose text never names `step_span` has none and is not parsed. Its text is
+    read as Python reads identifiers (NFKC), which folds look-alikes into ASCII."""
+    with open(path, encoding="utf-8") as f:
+        source = f.read()
+    names = source if source.isascii() else unicodedata.normalize("NFKC", source)
+    if "step_span" not in names:
+        return _NO_DEPENDENCIES
+    tree = ast.parse(source)
+    functions: dict[str, list[tuple[int, tuple[str, ...]]]] = {}
+    lambdas: dict[int, tuple[str, ...]] = {}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef):
+            functions.setdefault(node.name, []).append((node.lineno, _visited(node)))
+        elif isinstance(node, ast.Lambda) and node.lineno not in lambdas:
+            lambdas[node.lineno] = _visited(node)
+    return {name: tuple(found) for name, found in functions.items()}, lambdas
+
+
+# A function's step dependencies, by its code and name: the closures one `def`
+# makes (a tool built for each request) share its code, so each definition is
+# looked up once. A wrapper (`__wrapped__`) is not kept: which definition its
+# lookup lands on depends on the function it wraps, which its code does not say.
+_STEP_DEPENDENCIES: weakref.WeakKeyDictionary[CodeType, dict[str, tuple[str, ...]]] = weakref.WeakKeyDictionary()
+
+
+def _step_dependencies(fn: Any) -> list[str]:
+    """The sibling steps `fn` reads (`get_run_context().step_span(...)`), from its source."""
+    code, name = getattr(fn, "__code__", None), getattr(fn, "__name__", None)
+    kept = isinstance(code, CodeType) and isinstance(name, str) and not hasattr(fn, "__wrapped__")
+    if kept:
+        found = _STEP_DEPENDENCIES.get(code, {}).get(name)
+        if found is not None:
+            return list(found)
+    try:
+        source_file = inspect.getsourcefile(fn)
+    except TypeError:
+        source_file = None
+    if not source_file or source_file == "<string>":
+        return []
+    try:
+        stat = os.stat(source_file)
+        functions, lambdas = _file_dependencies(source_file, stat.st_mtime_ns, stat.st_size)
+        candidates = functions.get(fn.__name__, ())
+        if len(candidates) == 1:
+            dependencies = candidates[0][1]
+        elif len(candidates) > 1:
+            # Narrow by source line range when multiple definitions share the same name.
+            source_lines, start_line = inspect.getsourcelines(fn)
+            dependencies = next(
+                (found for line, found in candidates if start_line <= line <= start_line + len(source_lines)),
+                candidates[0][1],
+            )
+        else:
+            # Fallback for lambdas: match by first line number.
+            dependencies = lambdas.get(fn.__code__.co_firstlineno, ())
+    except Exception:
+        _get_logger().debug("Could not determine step dependencies for runtime callable.")
+        return []
+    if kept:
+        _STEP_DEPENDENCIES.setdefault(code, {})[name] = tuple(dependencies)
+    return list(dependencies)
 
 
 def _events_logging_enabled() -> bool:
@@ -586,49 +679,7 @@ class Runnable(ABC, BaseModel):
             if required_params:
                 raise ValueError(f"Callable must not have any required parameters, got required: {required_params}")
 
-        dependencies = []
-        try:
-            source_file = inspect.getsourcefile(fn)
-        except TypeError:
-            source_file = None
-        if source_file and source_file != "<string>":
-            try:
-                with open(source_file, encoding="utf-8") as f:
-                    full_file_source = f.read()
-
-                tree = ast.parse(full_file_source)
-                func_name = fn.__name__
-
-                # Collect all named function nodes matching func_name in one pass.
-                candidates = [
-                    node
-                    for node in ast.walk(tree)
-                    if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef) and node.name == func_name
-                ]
-
-                if len(candidates) == 1:
-                    target_node = candidates[0]
-                elif len(candidates) > 1:
-                    # Narrow by source line range when multiple definitions share the same name.
-                    source_lines, start_line = inspect.getsourcelines(fn)
-                    target_node = next(
-                        (n for n in candidates if start_line <= n.lineno <= start_line + len(source_lines)),
-                        candidates[0],
-                    )
-                else:
-                    # Fallback for lambdas: match by first line number.
-                    first_line = fn.__code__.co_firstlineno
-                    target_node = next(
-                        (n for n in ast.walk(tree) if isinstance(n, ast.Lambda) and n.lineno == first_line),
-                        None,
-                    )
-
-                if target_node:
-                    analyzer = RunContextDependencyAnalyzer()
-                    analyzer.visit(target_node)
-                    dependencies = analyzer.dependencies
-            except Exception:
-                _get_logger().debug("Could not determine step dependencies for runtime callable.")
+        dependencies = _step_dependencies(fn)
 
         return {
             "is_coroutine": is_coroutine,

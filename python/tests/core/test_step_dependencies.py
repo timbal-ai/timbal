@@ -1,0 +1,144 @@
+"""The step dependencies of a callable (`runnable._step_dependencies`): read from
+its source once per definition and source file, so tools built for every request
+do not parse their module again."""
+
+import ast
+import importlib.util
+
+from timbal import Tool
+from timbal.core import runnable
+
+STEPS = """
+from timbal.state import get_run_context
+import timbal.state as state
+
+
+def reads_one():
+    ctx = get_run_context()
+    return ctx.step_span("fetch").output
+
+
+def reads_two():
+    return get_run_context().step_span("a").output + get_run_context().step_span("b").output
+
+
+def reads_module():
+    return state.get_run_context().step_span("m").output
+
+
+def same_name():
+    return get_run_context().step_span("first").output
+
+
+def factory():
+    def same_name():
+        return get_run_context().step_span("second").output
+
+    def reads_nothing():
+        return 1
+
+    reads_lam = lambda: get_run_context().step_span("lam").output  # noqa: E731
+    reads_none = lambda: 2  # noqa: E731
+    return same_name, reads_nothing, reads_lam, reads_none
+"""
+
+
+def load(tmp_path, name: str, source: str):
+    path = tmp_path / f"{name}.py"
+    path.write_text(source, encoding="utf-8")
+    spec = importlib.util.spec_from_file_location(name, path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_it_reads_what_each_function_reads(tmp_path):
+    steps = load(tmp_path, "steps_read", STEPS)
+    same_name, reads_nothing, reads_lam, reads_none = steps.factory()
+    assert runnable._step_dependencies(steps.reads_one) == ["fetch"]
+    assert runnable._step_dependencies(steps.reads_two) == ["a", "b"]
+    assert runnable._step_dependencies(steps.reads_module) == ["m"]
+    # Two definitions of one name: each its own.
+    assert runnable._step_dependencies(steps.same_name) == ["first"]
+    assert runnable._step_dependencies(same_name) == ["second"]
+    assert runnable._step_dependencies(reads_nothing) == []
+    assert runnable._step_dependencies(reads_lam) == ["lam"]
+    assert runnable._step_dependencies(reads_none) == []
+
+
+def test_the_closures_of_one_definition_read_its_source_once(tmp_path):
+    steps = load(tmp_path, "steps_once", STEPS)
+    first = steps.factory()[0]
+    assert runnable._step_dependencies(first) == ["second"]
+    # Gone from disk, and from the per-file cache: the next closure of the
+    # same definition is answered from its code, without the source.
+    (tmp_path / "steps_once.py").unlink()
+    runnable._file_dependencies.cache_clear()
+    again = steps.factory()[0]
+    assert again is not first and again.__code__ is first.__code__
+    assert runnable._step_dependencies(again) == ["second"]
+    # A copy each time: the caller's list is its own.
+    runnable._step_dependencies(again).append("mutated")
+    assert runnable._step_dependencies(again) == ["second"]
+
+
+def test_a_file_that_never_names_step_span_is_not_parsed(tmp_path, monkeypatch):
+    plain = load(
+        tmp_path, "plain_tools", 'async def lookup(query: str) -> str:\n    """Café — not ASCII."""\n    return query\n'
+    )
+    parsed = []
+    real_parse = ast.parse
+    monkeypatch.setattr(runnable.ast, "parse", lambda source, *a, **k: parsed.append(1) or real_parse(source, *a, **k))
+    tool = Tool(name="lookup", handler=plain.lookup)
+    assert tool._dependencies == [] and parsed == []
+
+
+def test_a_look_alike_name_is_read_as_python_reads_it(tmp_path):
+    # Python folds identifiers with NFKC: full-width letters name `step_span`.
+    source = 'from timbal.state import get_run_context\n\n\ndef wide():\n    return get_run_context().ｓｔｅｐ_ｓｐａｎ("w")\n'
+    wide = load(tmp_path, "wide_steps", source)
+    assert runnable._step_dependencies(wide.wide) == ["w"]
+
+
+def test_a_changed_file_is_read_again(tmp_path):
+    before = load(tmp_path, "changing", STEPS)
+    assert runnable._step_dependencies(before.reads_one) == ["fetch"]
+    after = load(tmp_path, "changing", STEPS.replace('step_span("fetch")', 'step_span("fetched_again")'))
+    assert runnable._step_dependencies(after.reads_one) == ["fetched_again"]
+
+
+def test_wrappers_that_share_their_code_are_read_for_what_they_wrap(tmp_path):
+    source = (
+        STEPS
+        + """
+
+import functools
+
+
+def wrapped(fn):
+    @functools.wraps(fn)
+    def wrapper(*args, **kwargs):
+        return fn(*args, **kwargs)
+
+    return wrapper
+
+
+wrapped_one = wrapped(reads_one)
+wrapped_module = wrapped(reads_module)
+"""
+    )
+    steps = load(tmp_path, "steps_wrapped", source)
+    assert steps.wrapped_one.__code__ is steps.wrapped_module.__code__
+    assert runnable._step_dependencies(steps.wrapped_one) == ["fetch"]
+    assert runnable._step_dependencies(steps.wrapped_module) == ["m"]
+
+
+def test_tools_built_for_each_request_parse_their_module_once(tmp_path, monkeypatch):
+    steps = load(tmp_path, "steps_tools", STEPS)
+    parsed = []
+    real_parse = ast.parse
+    monkeypatch.setattr(runnable.ast, "parse", lambda source, *a, **k: parsed.append(1) or real_parse(source, *a, **k))
+    tools = [Tool(name=f"lam_{turn}", handler=steps.factory()[2]) for turn in range(3)]
+    tools.append(Tool(name="one", handler=steps.reads_one))
+    assert [tool._dependencies for tool in tools] == [["lam"], ["lam"], ["lam"], ["fetch"]]
+    assert parsed == [1]
