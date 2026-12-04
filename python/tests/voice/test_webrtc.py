@@ -11,6 +11,7 @@ from __future__ import annotations
 import asyncio
 import fractions
 import time
+from array import array
 
 import pytest
 
@@ -66,7 +67,7 @@ class TestPcmQueueTrack:
         assert (f1.pts, f2.pts, f3.pts) == (0, step, 2 * step)
 
     async def test_flush_drops_unsent_audio_and_freezes_played_axis(self) -> None:
-        track = PcmQueueTrack(sample_rate=_SR)
+        track = PcmQueueTrack(sample_rate=_SR, fade_secs=0)
         track.write(b"\x01\x02" * (_FRAME_BYTES // 2) * 3)
         await track.recv()
         assert track.played_bytes == _FRAME_BYTES
@@ -76,6 +77,33 @@ class TestPcmQueueTrack:
         assert track.played_bytes == _FRAME_BYTES  # dropped audio was never heard
         frame = await track.recv()  # back to silence, still paced
         assert bytes(frame.planes[0])[:_FRAME_BYTES] == b"\x00" * _FRAME_BYTES
+
+    async def test_flush_trails_off_instead_of_stopping_dead(self) -> None:
+        loud = array("h", [10_000] * (_FRAME_BYTES // 2)).tobytes()
+        track = PcmQueueTrack(sample_rate=_SR, fade_secs=0.04)  # two frames of fade
+        track.write(loud * 5)
+        await track.recv()
+        assert track.flush() == 4 * _FRAME_BYTES
+        assert track.buffered_bytes == 0
+        tail = [array("h", bytes((await track.recv()).planes[0])[:_FRAME_BYTES]) for _ in range(3)]
+        assert tail[0][0] > 9_000  # picks up where the voice was
+        assert tail[0][0] > tail[0][-1] > tail[1][0] > tail[1][-1] >= 0
+        assert max(tail[1]) < 5_000
+        assert set(tail[2]) == {0}  # then silence: the rest of the cut reply is gone
+        assert track.played_bytes == _FRAME_BYTES  # the fade was never "heard" either
+
+    async def test_audio_written_after_a_flush_follows_the_fade(self) -> None:
+        loud = array("h", [10_000] * (_FRAME_BYTES // 2)).tobytes()
+        track = PcmQueueTrack(sample_rate=_SR, fade_secs=0.02)
+        track.write(loud * 3)
+        await track.recv()
+        track.flush()
+        track.write(b"\x01\x02" * (_FRAME_BYTES // 2))  # the next reply
+        faded = array("h", bytes((await track.recv()).planes[0])[:_FRAME_BYTES])
+        assert faded[0] > 9_000 and faded[-1] == 0
+        nxt = await track.recv()
+        assert bytes(nxt.planes[0])[:_FRAME_BYTES] == b"\x01\x02" * (_FRAME_BYTES // 2)
+        assert track.played_bytes == 2 * _FRAME_BYTES
 
     async def test_stopped_track_raises_media_stream_error(self) -> None:
         track = PcmQueueTrack(sample_rate=_SR)
@@ -104,7 +132,7 @@ class TestPacedPlaybackTracker:
         assert tracker.played_bytes == _FRAME_BYTES
 
     async def test_interruption_flushes_the_queue(self) -> None:
-        track = PcmQueueTrack(sample_rate=_SR)
+        track = PcmQueueTrack(sample_rate=_SR)  # the fade tail is not "playing"
         tracker = PacedPlaybackTracker(track)
         track.write(b"\x01\x02" * _FRAME_BYTES * 4)
         await track.recv()
