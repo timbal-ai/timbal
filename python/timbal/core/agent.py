@@ -768,6 +768,124 @@ def _is_pause(status: Any) -> bool:
     return code == "cancelled" and reason in _PAUSE_REASONS
 
 
+def _interrupted_result(call_id: str) -> Message:
+    return Message.validate(
+        {
+            "role": "tool",
+            "content": [
+                {"type": "tool_result", "id": call_id, "content": INTERRUPTED_TOOL_RESULT, "interrupted": True}
+            ],
+        }
+    )
+
+
+def _answer_turn(turn: list[Message], calls: list[str], report: dict[str, list[str]]) -> list[Message]:
+    """The user turn after an assistant turn with ``calls`` (none before the first one), opening with their
+    results: the ones it holds, in the order it holds them, then an interrupted result for each call it has
+    none for, one result per tool message. ``turn`` itself when it already opens so."""
+    lead: list[str] = []
+    late = False
+    opened = True
+    for message in turn:
+        for c in message.content:
+            if isinstance(c, ToolResultContent):
+                if opened:
+                    lead.append(c.id)
+                else:
+                    late = True
+            elif not (isinstance(c, TextContent) and c.text == ""):  # an empty text block is never sent
+                opened = False
+    if not late and len(lead) == len(set(lead)) and set(lead) == set(calls):
+        return turn
+    found: dict[str, tuple[ToolResultContent, Message]] = {}
+    for message in turn:
+        for c in message.content:
+            if isinstance(c, ToolResultContent) and c.id in calls and c.id not in found:
+                found[c.id] = (c, message)
+    head: list[Message] = []
+    for call_id, (result, message) in found.items():
+        if call_id not in lead:
+            report["moved"].append(call_id)
+        # A message that holds only this result is kept as it is (its metadata too).
+        alone = len(message.content) == 1 and message.content[0] is result
+        head.append(message if alone else Message(role="tool", content=[result]))
+    for call_id in calls:
+        if call_id not in found:
+            report["answered"].append(call_id)
+            head.append(_interrupted_result(call_id))
+    kept_whole = {id(m) for m in head}
+    rest: list[Message] = []
+    for message in turn:
+        if id(message) in kept_whole:
+            continue
+        content = []
+        for c in message.content:
+            if not isinstance(c, ToolResultContent):
+                content.append(c)
+            elif found.get(c.id, (None,))[0] is not c:
+                report["dropped"].append(c.id)
+        if len(content) == len(message.content):
+            rest.append(message)
+        elif any(not (isinstance(c, TextContent) and c.text == "") for c in content):
+            rest.append(
+                Message(
+                    role=message.role,
+                    content=content,
+                    stop_reason=message.stop_reason,
+                    metadata=dict(message.metadata) if message.metadata else None,
+                )
+            )
+    return head + rest
+
+
+def _answer_every_call(memory: list[Message]) -> dict[str, list[str]] | None:
+    """Make every call in ``memory`` answered at the head of the user turn right after it, in place.
+
+    Providers take a call only when its result comes right after it: consecutive user and tool messages
+    are one turn for Anthropic, and the turn's results come before anything else in it. A turn cut while a
+    batch ran stores some of the batch's calls without a result; versions that answered only a last
+    message's calls ran the others again after the next prompt, which put their results behind the user's
+    text, and every later request was refused ("tool_use ids were found without tool_result blocks
+    immediately after"). So, anywhere in the history: a call's own result moves up when the turn after it
+    holds one, a call with none gets ``INTERRUPTED_TOOL_RESULT``, and a result that no call right before it
+    asked for (or a second one for a call) is dropped, as a provider would refuse it too. A history that is
+    already valid is left as it is, message for message. Returns what changed (call ids under ``answered``,
+    ``moved`` and ``dropped``), or None when nothing did.
+    """
+    report: dict[str, list[str]] = {"answered": [], "moved": [], "dropped": []}
+    rebuilt: list[Message] = []
+    calls: list[str] = []
+    changed = False
+    start = 0
+    while start < len(memory):
+        asks = memory[start].role == "assistant"
+        end = start + 1
+        while end < len(memory) and (memory[end].role == "assistant") == asks:
+            end += 1
+        turn = memory[start:end]
+        if asks:
+            rebuilt.extend(turn)
+            calls = [
+                c.id
+                for message in turn
+                for c in message.content
+                if isinstance(c, ToolUseContent) and not c.is_server_tool_use
+            ]
+        else:
+            answered = _answer_turn(turn, calls, report)
+            changed = changed or answered is not turn
+            rebuilt.extend(answered)
+            calls = []
+        start = end
+    if calls:
+        rebuilt.extend(_answer_turn([], calls, report))
+        changed = True
+    if not changed:
+        return None
+    memory[:] = rebuilt
+    return report
+
+
 def _content_chars(c: TextContent | ToolUseContent | ToolResultContent) -> int:
     if isinstance(c, TextContent):
         return len(c.text)
@@ -1996,7 +2114,8 @@ If the file is relevant for the user query, USE the `read_skill` tool to get its
         Mutates memory in-place. Every tool_use the LLM emitted must have a corresponding
         tool_result before the next LLM call, otherwise the API rejects the request.
         Server tool_use (e.g. web_search) gets an inline error block; regular tool_use
-        gets a new tool-role message appended.
+        gets a new tool-role message appended. Then every call anywhere in the history is
+        answered at the head of the user turn after it (``_answer_every_call``).
         """
         if not memory:
             # A voice CONTINUE merge can pop every entry of a one-turn memory
@@ -2050,38 +2169,15 @@ If the file is relevant for the user query, USE the `read_skill` tool to get its
                         }
                     )
                 )
-        # A batch cut when only some of its calls had a result (a "now" cut answers the calls still running
-        # and waits for the ones finishing; results of a resumed batch are recorded one by one): the tool_use
-        # message is not the last one, and the rest of its calls have nothing. Left so, this turn would take
-        # them for calls waiting to be run (_find_pending_tool_uses) and run them, a second time for one that
-        # had finished when the cut came. They are answered here, next to the results that were recorded.
-        unanswered = self._find_pending_tool_uses(memory)
-        if unanswered:
-            asked = max(
-                i
-                for i, message in enumerate(memory)
-                if message.role == "assistant" and any(c is unanswered[0] for c in message.content)
-            )
-            after = asked + 1
-            while after < len(memory) and memory[after].role == "tool":
-                after += 1
-            # One message per call, as results are recorded: Chat Completions sends one result per tool message.
-            memory[after:after] = [
-                Message.validate(
-                    {
-                        "role": "tool",
-                        "content": [
-                            {
-                                "type": "tool_result",
-                                "id": call.id,
-                                "content": INTERRUPTED_TOOL_RESULT,
-                                "interrupted": True,
-                            }
-                        ],
-                    }
-                )
-                for call in unanswered
-            ]
+        # Every other call, anywhere in the history. A batch cut when only some of its calls had a result (a
+        # "now" cut answers the calls still running and waits for the ones finishing; results of a resumed batch
+        # are recorded one by one) leaves the rest with nothing: this turn would take them for calls waiting to
+        # be run (_find_pending_tool_uses) and run them after its prompt, a second time for one that had finished
+        # when the cut came. They are answered here, next to the results that were recorded. A history an
+        # earlier version stored that way holds such results behind a prompt: they are moved up to their call.
+        repaired = _answer_every_call(memory)
+        if repaired is not None:
+            logger.warning("Answered tool calls the history left without a result.", path=self._path, **repaired)
 
     async def resolve_memory(self) -> dict[str, Any] | None:
         """Resolve conversation memory from previous agent trace.
