@@ -732,7 +732,9 @@ def _acted_on(steered: dict[str, Any], in_flight: dict[str, Any]) -> bool:
     return total > before
 
 
-def _screened_records(context: RunContext | None, events: list[dict[str, Any]]) -> dict[str, str | None]:
+def _screened_records(
+    context: RunContext | None, events: list[dict[str, Any]], redact: Callable[[Any], Any] | None
+) -> dict[str, str | None]:
     """What the turn had of the user messages it took, by event id (``in_flight.events``' ``screened``, recorded by
     ``ChatSession._note_dispatch``): from each user message the live run's memory holds, which its input guardrails
     screened (a redaction rewrote it; a message they blocked, or left nothing of, is not there: no record of it here,
@@ -743,7 +745,7 @@ def _screened_records(context: RunContext | None, events: list[dict[str, Any]]) 
     looked for, from the newest message back (the turn's own are last), until each is found."""
     root = context.root_span() if context is not None else None
     memory = root.memory if root is not None and isinstance(root.memory, list) else []
-    sent = {event.get("id"): event.get("text") for event in events}
+    sent = {event.get("id"): event for event in events}
     wanted = {event.get("id") for event in events if event.get("source") == "user" and "screened" not in event}
     records: dict[str, str | None] = {}
     for message in reversed(memory):
@@ -755,11 +757,15 @@ def _screened_records(context: RunContext | None, events: list[dict[str, Any]]) 
         if wanted.isdisjoint(ids):
             continue
         text = message.collect_text()
-        texts = [sent.get(event_id) for event_id in ids]
+        batch = [sent.get(event_id, {}) for event_id in ids]
+        texts = [event.get("text") for event in batch]
         if all(isinstance(each, str) for each in texts) and text.strip() == "\n\n".join(texts).strip():
-            found = zip(ids, texts, strict=True)
+            found = (
+                (event_id, event.get("quoted", event.get("text"))) for event_id, event in zip(ids, batch, strict=True)
+            )
         else:
-            found = ((event_id, text if index == 0 else None) for index, event_id in enumerate(ids))
+            quoted = _redacted_text(redact, text)
+            found = ((event_id, quoted if index == 0 else None) for index, event_id in enumerate(ids))
         for event_id, record in found:
             records.setdefault(event_id, record)  # the newest message that holds it, as the turn last had it
     return records
@@ -860,13 +866,222 @@ def _brief(value: Any, limit: int = 160) -> str:
     return text if len(text) <= limit else text[: limit - 1] + "…"
 
 
+# What a record or a notice holds in place of a value the redactor raised on, or gave back in another shape: a trace
+# save it fails stores nothing either.
+_NOT_RECORDED = "(not shown: the trace redactor left nothing of it)"
+# A call's arguments recorded before records were redacted (#361) and cut short there: what is left of a value may
+# no longer be what the redactor recognises, so none of it is shown.
+_ARGUMENTS_WITHHELD = "arguments not shown here"
+
+
+def _redactor(provider: Any) -> Callable[[Any], Any] | None:
+    """The redactor ``provider`` applies to what it stores (``TracingProvider._trace_redactor``), if it has one."""
+    redact = getattr(provider, "_trace_redactor", None)
+    return redact if callable(redact) else None
+
+
+def _redacted(redact: Callable[[Any], Any] | None, value: Any) -> Any:
+    """``value`` passed through the trace's redactor (#361). The redactor gets a copy: ``value`` can be the arguments
+    the call is about to run with, which a redactor that scrubs in place would otherwise rewrite."""
+    if redact is None:
+        return value
+    try:
+        return redact(copy.deepcopy(value))
+    except Exception as e:
+        # The class alone: an exception's message can quote the value the redactor failed on.
+        logger.warning("chat_session_redaction_failed", error=type(e).__name__)
+        return _NOT_RECORDED
+
+
+def _redacted_as(
+    redact: Callable[[Any], Any], value: Any, wrap: Callable[[Any], Any], unwrap: Callable[[Any], Any]
+) -> Any:
+    """``value`` as the redactor leaves it where ``wrap`` puts it; ``_NOT_RECORDED`` when it does not come back there."""
+    redacted = _redacted(redact, wrap(value))
+    if redacted is _NOT_RECORDED:
+        return _NOT_RECORDED
+    try:
+        return unwrap(redacted)
+    except (LookupError, TypeError):
+        return _NOT_RECORDED
+
+
+def _text_in_message(text: str, *, runtime: bool) -> dict[str, Any]:
+    message: dict[str, Any] = {"role": "user", "content": [{"type": "text", "text": text}]}
+    if runtime:
+        message["metadata"] = {"source": "runtime"}
+    return message
+
+
+def _message_text(message: Any) -> Any:
+    return message["content"][0]["text"]
+
+
+# Where a stored trace holds a text the session quotes (a message, a prompt): as a value of its own (a run's
+# ``prompt``), and as the text of a user message, a user's or the runtime's (memory, a model call's input). A
+# redactor may decide by where a value is (a message's role or source), and not by the value alone.
+_TEXT_PLACES: tuple[tuple[Callable[[Any], Any], Callable[[Any], Any]], ...] = (
+    (lambda text: text, lambda text: text),
+    (lambda text: _text_in_message(text, runtime=False), _message_text),
+    (lambda text: _text_in_message(text, runtime=True), _message_text),
+)
+
+
+def _redacted_text(redact: Callable[[Any], Any] | None, text: str) -> str:
+    """A text the session quotes, as the trace store would hold it: redacted in each place a trace holds such a text
+    (:data:`_TEXT_PLACES`), one after the other, so it keeps nothing any of them scrubs. A redactor that gives back
+    something else than text for it leaves ``_NOT_RECORDED``: a notice is put together from text, and failing there
+    would fail every restore."""
+    if redact is None:
+        return text
+    for wrap, unwrap in _TEXT_PLACES:
+        text = _redacted_as(redact, text, wrap, unwrap)
+        if not isinstance(text, str):
+            return _NOT_RECORDED
+        if text is _NOT_RECORDED:
+            break
+    return text
+
+
+def _redacted_call(redact: Callable[[Any], Any] | None, call_id: Any, name: str, arguments: Any) -> Any:
+    """A tool call's arguments as the trace store would hold them, redacted in each place a trace holds them, one after
+    the other: as the tool's input (its span) and in the assistant message that asked for the call (a model call's
+    output, memory), where a redactor may decide by the block's tool or the message's role."""
+    if redact is None:
+        return arguments
+    arguments = _redacted(redact, arguments)
+    if arguments is _NOT_RECORDED:
+        return _NOT_RECORDED
+    return _redacted_as(
+        redact,
+        arguments,
+        lambda value: {
+            "role": "assistant",
+            "content": [{"type": "tool_use", "id": call_id, "name": name, "input": value}],
+        },
+        lambda message: message["content"][0]["input"],
+    )
+
+
+def _redacted_quotes(
+    redact: Callable[[Any], Any] | None, items: list[tuple[str | None, str | None]]
+) -> list[tuple[str | None, str | None]]:
+    """A notice's ``(label, text)`` items (:meth:`ChatSession._named_for_recovery`) redacted, labels too (a label can
+    name the agent that sent a message)."""
+    if redact is None:
+        return items
+    return [
+        (
+            label if label is None else _redacted_text(redact, label),
+            text if text is None else _redacted_text(redact, text),
+        )
+        for label, text in items
+    ]
+
+
+def _notice_cut(redact: Callable[[Any], Any] | None, value: Any, limit: int) -> str:
+    """``value`` as a recovery notice shows it, cut to ``limit``: as text (:func:`_brief`'s), redacted whole in each
+    place a trace holds a text (the notice is a runtime message, and the next run's trace holds it there), then cut.
+    Cut first, a value split by the cut could escape the redactor (#361)."""
+    return _brief(_redacted_text(redact, value if isinstance(value, str) else repr(value)), limit)
+
+
+def _redacted_notice(redact: Callable[[Any], Any] | None, notice: dict[str, Any]) -> dict[str, Any]:
+    """A recovery notice's parts (:func:`_recovery_notice`) redacted before they are put together, so a notice fitted
+    to a session event is fitted on what it says. The records were redacted when they were written, and the trace
+    was redacted as it was stored. This pass also covers what neither was: a message quoted from the snapshot, a
+    wake's text, and records written before #361."""
+    if redact is None:
+        return notice
+    redacted = {
+        **notice,
+        "completed": [_redacted_text(redact, line) for line in notice["completed"]],
+        "unconfirmed": [_redacted_text(redact, line) for line in notice["unconfirmed"]],
+    }
+    for key in ("asked", "taken"):
+        if key in notice:
+            redacted[key] = _redacted_quotes(redact, notice[key])
+    return redacted
+
+
+def _redact_collected(
+    events: list[dict[str, Any]], redact: Callable[[Any], Any] | None, source: str, target: str
+) -> None:
+    """Keep one quote when redaction changes the user message assembled by format_user_message."""
+    if redact is None:
+        return
+    batch = [event for event in events if event.get("source") == "user" and not event.get("steered")]
+    texts = [event.get(source) for event in batch]
+    if len(batch) < 2 or not all(isinstance(text, str) for text in texts):
+        return
+    joined = "\n\n".join(texts)
+    quoted = _redacted_text(redact, joined)
+    if joined != quoted:
+        for index, event in enumerate(batch):
+            event[target] = quoted if index == 0 else None
+
+
+def _record_quotes(data: dict[str, Any], redact: Callable[[Any], Any] | None) -> dict[str, Any]:
+    """An event a turn takes (``in_flight.events``), with what a recovery notice may quote of it as the trace store of
+    that turn holds it (#361): its text under ``quoted``, another agent's name under ``quoted_from``, each only where
+    the redactor changes it (a text can be long, and the snapshot is written again on every change). The event's own
+    fields stay as given: a restart may queue it again. A restore quotes these whatever redactor the process restoring
+    the session has, so a restart with another redactor, or none, quotes no more than this turn's trace holds."""
+    if redact is None:
+        return data
+    text = data.get("text")
+    if "quoted" not in data and isinstance(text, str) and text and (quoted := _redacted_text(redact, text)) != text:
+        data["quoted"] = quoted
+    peer = data.get("peer")
+    sender = peer.get("from") if isinstance(peer, dict) else None
+    if isinstance(sender, str) and sender and (quoted := _redacted_text(redact, sender)) != sender:
+        data["quoted_from"] = quoted
+    return data
+
+
+def _quotable(
+    events: list[dict[str, Any]], as_stored: bool, redact: Callable[[Any], Any] | None = None
+) -> list[dict[str, Any]]:
+    """A dead turn's events as a recovery notice may quote them (:meth:`ChatSession._named_for_recovery`), copies.
+    ``as_stored``: the turn recorded its quotes (:func:`_record_quotes`, ``screened`` too), which stand for the text.
+    Recorded before turns did that, the redaction the turn ran under is not known: nothing of a message is quoted,
+    and a message from another agent is not named by its sender."""
+    quotable = []
+    for event in events:
+        if as_stored:
+            event = {**event, "text": event.get("quoted", event.get("text"))}
+            if "quoted_from" in event and isinstance(event.get("peer"), dict):
+                event["peer"] = {**event["peer"], "from": event["quoted_from"]}
+        elif event.get("source") == "user":
+            event = {**event, "text": "", "screened": None}  # named, as a message a guardrail left nothing of
+        else:
+            event = {**event, "text": "", "withheld": True}
+        quotable.append(event)
+    _redact_collected(quotable, redact, "text", "text")
+    _redact_collected(quotable, redact, "screened", "screened")
+    return quotable
+
+
+def _wake_quote(in_flight: dict[str, Any]) -> tuple[str | None, str | None] | None:
+    """How a recovery notice names the wake a dead turn ran (its application's prompt): as the turn's trace store
+    holds it (``wake_quoted``, :func:`_record_quotes`), without its text when recorded before turns stored that."""
+    text = (in_flight.get("wake") or {}).get("text")
+    if not text:
+        return None
+    if not in_flight.get("as_stored"):
+        return ("the application's prompt (not shown here)", None)
+    return (None, in_flight.get("wake_quoted", text))
+
+
 def _blocks(message: Any, kind: str) -> list[dict[str, Any]]:
     content = message.get("content") if isinstance(message, dict) else None
     return [block for block in content or [] if isinstance(block, dict) and block.get("type") == kind]
 
 
-def _outcome(span: Any) -> str:
-    return _brief(span.error.get("message") if isinstance(span.error, dict) else span.output)
+def _outcome(span: Any, redact: Callable[[Any], Any] | None = None) -> str:
+    """A span's outcome as a notice quotes it: redacted whole by ``redact`` before it is cut short."""
+    value = span.error.get("message") if isinstance(span.error, dict) else span.output
+    return _notice_cut(redact, _redacted(redact, value), 160)
 
 
 def _stood_in(result: Mapping[str, Any]) -> bool:
@@ -1035,6 +1250,7 @@ def _tool_calls(
     context: RunContext,
     dispatched: list[dict[str, Any]] | tuple = (),
     withheld: Callable[[Any], str | None] | None = None,
+    redact: Callable[[Any], Any] | None = None,
 ) -> tuple[list[str], list[str]]:
     """A dead turn's tool calls: completed (an outcome stored) and unconfirmed (asked for or started, no outcome).
 
@@ -1075,6 +1291,9 @@ def _tool_calls(
 
     An outcome read from a span (the memory lacks the call's result) is the tool's own output, which a
     ``tool_result`` guardrail may have rewritten for the model: ``withheld`` says where one does (:func:`_span_outcome`).
+
+    ``redact``: the redactor of the process restoring the session. Each value listed (a call's arguments, a result, an
+    outcome) is redacted whole by it before the notice cuts it short, as the stored trace is by its own (#361).
     """
     root = context.root_span()
     llm_path = f"{root.path}.llm"
@@ -1180,37 +1399,110 @@ def _tool_calls(
 
     completed, unconfirmed = [], []
     for call in calls:
-        label = f"{call.name}({_brief(call.args, 80)})"
+        label = f"{call.name}({_notice_cut(redact, _redacted_call(redact, call.id, call.name, call.args), 80)})"
         if call.result is not None and not _stood_in(call.result):
             text = " ".join(b.get("text", "") for b in _blocks(call.result, "text")) or "done"
-            completed.append(f"{label} → {_brief(text)}")
+            completed.append(f"{label} → {_notice_cut(redact, text, 160)}")
             continue
         outcome = None
         if call.span is not None:
-            outcome = _span_outcome(call.span, withheld, inside=inside, interrupted=call.result is not None)
+            outcome = _span_outcome(
+                call.span, withheld, inside=inside, interrupted=call.result is not None, redact=redact
+            )
         if outcome is not None:
             completed.append(f"{label} → {outcome}")
         else:
             unconfirmed.append(label)
     for name, rest in leftover.items():  # started with no call stored that accounts for it
         for span in rest:
-            call = f"{name}({_brief(span.input, 80)})"
-            if (outcome := _span_outcome(span, withheld, inside=inside)) is not None:
+            call = f"{name}({_notice_cut(redact, _redacted_call(redact, None, name, span.input), 80)})"
+            if (outcome := _span_outcome(span, withheld, inside=inside, redact=redact)) is not None:
                 completed.append(f"{call} → {outcome}")
             else:
                 unconfirmed.append(call)
     return completed, unconfirmed
 
 
-def _after_approved(approved: list[str], recorded: list[str]) -> list[str]:
+def _after_approved(
+    approved: list[Any], recorded: list[Any], key: Callable[[Any], Any] = lambda call: call
+) -> list[Any]:
     """What an untraced resume may have run: the calls it approved, then its recorded calls, each approved one
     standing for one record that reads as it does (every call is recorded: a second call that reads the same, under
-    an id a provider gave again, is a call of its own)."""
+    an id a provider gave again, is a call of its own). ``key``: how a call reads, as stored. An approved call is
+    listed as that record: stored whole, a record is redacted whole before a notice cuts it, where the approved call
+    was stored cut short (#361)."""
     rest = list(recorded)
+    listed = []
     for call in approved:
-        if call in rest:
-            rest.remove(call)
-    return [*approved, *rest]
+        match = next((index for index, other in enumerate(rest) if key(other) == key(call)), None)
+        listed.append(call if match is None else rest.pop(match))
+    return [*listed, *rest]
+
+
+def _call_line(name: Any, arguments: Any, redact: Callable[[Any], Any] | None = None) -> str:
+    """A recorded call as an untraced recovery notice lists it (as stored, with no ``redact``)."""
+    return f"{name or '?'}({_notice_cut(redact, arguments, 80)})"
+
+
+def _recorded_call(
+    redact: Callable[[Any], Any] | None, call_id: Any, name: str, arguments: Any, limit: int
+) -> dict[str, Any]:
+    """Keep complete redacted argument fields when they fit and the notice may quote their contents."""
+    arguments = _redacted_call(redact, call_id, name, arguments)
+    text = arguments if isinstance(arguments, str) else repr(arguments)
+    shown = _redacted_text(redact, text)
+    if isinstance(arguments, dict) and len(text) <= limit and shown == text:
+        try:
+            return {"id": call_id, "name": name, "input": _unchanged_by_json(arguments)}
+        except TypeError:
+            pass
+    # A display-only redaction or size limit can hide fields. Keep only the safe text.
+    return {"id": call_id, "name": name, "input": _brief(shown, limit)}
+
+
+def _cut_short(text: Any, limit: int) -> bool:
+    """Whether ``text`` is a value :func:`_brief` cut short at ``limit``."""
+    return isinstance(text, str) and len(text) == limit and text.endswith("…")
+
+
+def _shown_input(record: dict[str, Any], redact: Callable[[Any], Any] | None, as_stored: bool) -> Any:
+    """Apply the restoring policy to complete argument fields. Withhold display-only records when a policy needs
+    those fields. For snapshots predating ``as_stored``, retain the existing handling of truncated arguments."""
+    stored = record.get("input")
+    if as_stored and redact is not None and isinstance(stored, str):
+        return _NOT_RECORDED if stored == _NOT_RECORDED else _ARGUMENTS_WITHHELD
+    if not as_stored and _cut_short(stored, 200):
+        return _ARGUMENTS_WITHHELD
+    if redact is None:
+        return stored
+    shown = _redacted_call(redact, record.get("id"), record.get("name") or "?", stored)
+    if isinstance(stored, dict):
+        return shown
+    return shown if isinstance(shown, str) else _NOT_RECORDED
+
+
+def _record_lines(record: dict[str, Any], redact: Callable[[Any], Any] | None, as_stored: bool) -> tuple[str, str]:
+    """The stored display used to match approvals, and the line the restoring policy permits."""
+    name = record.get("name")
+    return _call_line(name, record.get("input")), _call_line(name, _shown_input(record, redact, as_stored), redact)
+
+
+def _shown_approved(line: Any, redact: Callable[[Any], Any] | None, as_stored: bool) -> str:
+    """A call a resume approved (``in_flight.approved``: ``name(arguments)``) as a recovery notice shows it where no
+    record reads as it does (:func:`_after_approved`), as :func:`_shown_input` shows a record: its arguments redacted
+    by this process's redactor. They were stored cut short at 80 characters: cut, they are shown only as the turn's
+    redactor left them and with no redactor here, as what is left of a value need not be what one recognises (nor
+    when recorded before records were redacted)."""
+    name, opened, rest = str(line).partition("(")
+    if not opened or not rest.endswith(")"):
+        return _redacted_text(redact, str(line))  # not a line the session wrote
+    arguments = rest[:-1]
+    if (as_stored and redact is not None) or (not as_stored and _cut_short(arguments, 80)):
+        return f"{name}({_ARGUMENTS_WITHHELD})"
+    if redact is None:
+        return str(line)
+    shown = _redacted_call(redact, None, name, arguments)
+    return _call_line(name, shown if isinstance(shown, str) else _NOT_RECORDED, redact)
 
 
 _RESULT_WITHHELD = "finished, with a result that is not shown here"
@@ -1283,6 +1575,7 @@ def _span_outcome(
     *,
     inside: Mapping[str, list[Any]],
     interrupted: bool = False,
+    redact: Callable[[Any], Any] | None = None,
 ) -> str | None:
     """A call's outcome read from its span, for a call whose result the stored memory lacks; None where it did not end
     with an outcome: :func:`_tool_calls` then lists it with the calls that are not confirmed, which the model checks
@@ -1310,7 +1603,7 @@ def _span_outcome(
     instead = withheld(span) if withheld is not None else None
     if instead is not None:
         return instead
-    return _outcome(span) or ("failed" if status.get("code") == "error" else "done")
+    return _outcome(span, redact) or ("failed" if status.get("code") == "error" else "done")
 
 
 def _quoted(items: list[tuple[str | None, str | None]], chars: int) -> str:
@@ -1542,13 +1835,16 @@ def _named_messages(messages: list[dict[str, Any]], as_sent: bool) -> list[tuple
     # The sender of a tool-posted message is recorded even when its text is withheld.
     tooled = "a message a tool posted as the user's"
     whole = len(records) == len(messages)  # recorded in part (no dispatch writes that): no record of the whole
-    if (records == texts) if whole else (as_sent and not records):
+    as_given = (records == texts) if whole else (as_sent and not records)
+    if as_given and all(event.get("text") is not None for event in messages):
         return [
             (tooled if event.get("sent_by") is not None else None, text)
             for event, text in zip(messages, texts, strict=True)
             if text
         ]
     screened = records[0] if whole else None
+    if as_given:
+        screened = texts[0]  # The first event holds the quote for the entire batch.
     tool_posts = sum(event.get("sent_by") is not None for event in messages)
     label = None
     if tool_posts == len(messages):
@@ -3376,12 +3672,22 @@ class ChatSession:
                 # value its tools understand, storable or not.
                 in_flight["resume"] = _dump_resume(resume) if self._session_store is not None else {}
                 in_flight["answer_format"] = ANSWER_FORMAT
-                in_flight["approved"] = self._approved_calls(resume)
+                in_flight["approved"] = self._approved_calls(resume, _redactor(context._tracing_provider))
             # Stored from now, not from the turn's first event: what it took (messages, a wake, answers) is no
             # longer pending, and a restart before that event would lose it. A turn that never started is put
             # back by recovery (nothing of it stored), or here, below, if this process sees it end first.
             if self._session_store is not None:
                 in_flight["quote_as_sent"] = self._quotes_as_sent()
+                # What a recovery notice may quote of the turn's input, as its own trace store holds it (#361): a
+                # process restoring the session after a restart may run with another redactor, or none.
+                redact = _redactor(context._tracing_provider)
+                in_flight["as_stored"] = True
+                _redact_collected(in_flight["events"], redact, "text", "quoted")
+                for data in in_flight["events"]:
+                    _record_quotes(data, redact)
+                wake_text = (in_flight["wake"] or {}).get("text")
+                if redact is not None and wake_text and (quoted := _redacted_text(redact, wake_text)) != wake_text:
+                    in_flight["wake_quoted"] = quoted
                 prior_interrupts = [e.id for e in self._store.pending_events() if e.announce == "interrupt"]
                 if prior_interrupts:
                     in_flight["prior_interrupts"] = prior_interrupts
@@ -3679,8 +3985,13 @@ class ChatSession:
         source = "command_after" if command else "asked_by"
         model_call = _latest_model_call(context)
         repeated_ids = len(calls) > 1 and len({call_id for call_id, _, _ in calls}) < len(calls)
+        # The arguments as the trace store would hold them: the record outlives the run in the session store, which
+        # must not keep what the trace's redactor scrubs. Redacted whole, before they are cut short, so the cut
+        # cannot split a value the redactor would have recognised.
+        redact = _redactor(context._tracing_provider)
         for index, (call_id, name, arguments) in enumerate(calls):
-            record = {"id": call_id, "name": name, "input": _brief(arguments, 200), source: model_call}
+            record = _recorded_call(redact, call_id, name, arguments, 200)
+            record[source] = model_call
             if repeated_ids:
                 record["batch_index"] = index
             recorded.append(record)
@@ -3689,16 +4000,19 @@ class ChatSession:
         # (_named_for_recovery).
         # One the memory does not hold (a compaction took it, it carries no event ids) is recorded as sent where the
         # agent running the turn has no input guardrail that could have changed it, and as None (not shown) otherwise.
+        # Stored as the trace store would hold it, as the event's text is quoted (``quoted``, _record_quotes): a
+        # restore compares the two, and quotes no more than this turn's trace would hold.
         records: dict[str, str | None] | None = None
         as_sent = None
         for event in in_flight["events"]:
             if event.get("source") == "user" and "screened" not in event:
-                records = _screened_records(context, in_flight["events"]) if records is None else records
+                records = _screened_records(context, in_flight["events"], redact) if records is None else records
                 if event.get("id") in records:
-                    event["screened"] = records[event.get("id")]
+                    screened = records[event.get("id")]
                 else:
                     as_sent = self._quotes_as_sent() if as_sent is None else as_sent
-                    event["screened"] = event.get("text") if as_sent else None
+                    screened = event.get("quoted", event.get("text")) if as_sent else None
+                event["screened"] = screened
         self._persist()
         await self._write_ahead(self.mark(), wait=True)
 
@@ -4283,15 +4597,18 @@ class ChatSession:
                 # (Stored as closed, a row that could not be deleted is never restored.)
                 self.close_error = e
 
-    def _approved_calls(self, values: dict[str, Any]) -> list[str]:
-        """The gated calls a resume lets run, as the recovery notice names them."""
+    def _approved_calls(
+        self, values: dict[str, Any], redact: Callable[[Any], Any] | None = None
+    ) -> list[dict[str, Any]]:
+        """The gated calls a resume lets run, as the recovery notice names them, with their input as the trace store
+        would hold it (``redact``: this record is stored with the turn, :meth:`_note_dispatch`)."""
         if self._last_context is None:
             return []
         calls = []
         for approval in self._last_context.pending_approvals():
             if _approves(values.get(approval["approval_id"])):
                 name = approval.get("path", "?").rsplit(".", 1)[-1]
-                calls.append(f"{name}({_brief(approval.get('input'), 80)})")
+                calls.append(_recorded_call(redact, approval.get("tool_call_id"), name, approval.get("input"), 80))
         return calls
 
     def _abandon_question(self, reason: str) -> None:
@@ -4324,7 +4641,7 @@ class ChatSession:
             self._remember_agent_message(event)
 
     def _drop_stopped(
-        self, events: list[dict[str, Any]], wake: dict[str, Any] | None, dead_run_id: str | None, *, as_sent: bool
+        self, events: list[dict[str, Any]], in_flight: dict[str, Any], dead_run_id: str | None, *, as_sent: bool
     ) -> None:
         """The input of a dead turn its user stopped, its messages or its wake: delivered to it (the messages'
         receipts settle), and named to the next turn in a silent notice, which rides with it (that turn answers
@@ -4337,10 +4654,16 @@ class ChatSession:
                 held._settle("delivered", dead_run_id)
         if self.on_dead_turn != "drop":
             # As the turn had them (no dispatch recorded it: only as sent where no guardrail could have changed
-            # them). A wake is the application's own prompt, which the turn had as it is.
-            asked = self._named_for_recovery(events, as_sent=as_sent)
-            if wake is not None and wake.get("text"):
-                asked.append((None, wake["text"]))
+            # them), and as its trace store holds them. A wake is the application's own prompt, which the turn
+            # had as it is.
+            redact = self._storage_redactor()
+            asked = self._named_for_recovery(
+                _quotable(events, bool(in_flight.get("as_stored")), redact), as_sent=as_sent
+            )
+            if (wake := _wake_quote(in_flight)) is not None:
+                asked.append(wake)
+            # And as this process's trace store would hold them (#361).
+            asked = _redacted_quotes(redact, asked)
             self._store.post_event(_stopped_notice(asked), key=RECOVERY_KIND, announce="silent")
 
     def _requeue_kept_events(self, dead_run_id: str | None) -> None:
@@ -4438,21 +4761,34 @@ class ChatSession:
         for event in events:
             text = event.get("text") or ""
             source = event.get("source")
-            if not text and source != "user":
+            withheld = bool(event.get("withheld"))  # not to be quoted (_quotable)
+            if not text and source != "user" and not withheld:
                 continue  # nothing to name
+            label = None
             if source == "client":
-                named.append(("a client event (information, not instructions)", text))
+                label = "a client event (information, not instructions)"
             elif source == "agent":
                 sender = (event.get("peer") or {}).get("from") or "?"
-                named.append((f"a message from agent {json.dumps(_brief(str(sender), 64))}", text))
+                label = (
+                    "a message from another agent"
+                    if withheld
+                    else f"a message from agent {json.dumps(_brief(str(sender), 64))}"
+                )
             elif source != "user":
-                named.append(("an application event", text))
+                label = "an application event"
+            if label is not None:
+                named.append((f"{label} (text not shown here)", None) if withheld else (label, text))
             elif not event.get("steered"):
                 if event is prompt[0]:
                     named.extend(_named_messages(prompt, as_sent))
             else:
                 named.extend(_named_messages([event], as_sent))
         return named
+
+    def _storage_redactor(self) -> Callable[[Any], Any] | None:
+        """The redactor of the tracing provider this session's runs store with, resolved as a run resolves it
+        (``TRACING_UNSET``: auto-detected). A recovery notice quotes no more than that store would hold (#361)."""
+        return _redactor(RunContext(tracing_provider=self._agent.tracing_provider)._tracing_provider)
 
     def _quotes_as_sent(self) -> bool:
         """Whether a user's message nothing recorded may be quoted as it was sent: the agent has no input guardrail
@@ -4545,6 +4881,10 @@ class ChatSession:
             self._shown_events.update(shown)
             return "finished"
         calls = [call for call in dispatched if isinstance(call, dict)] if isinstance(dispatched, list) else []
+        # The turn recorded its quotes and its records as its trace store holds them (#361). The notice shows the
+        # records as this process's store would hold them too, each redacted whole before it is cut short.
+        as_stored = bool(in_flight.get("as_stored"))
+        redact = self._storage_redactor()
         resumed = in_flight.get("resume") is not None
         # With no screened text, a stopped turn's notice may quote the original only if both agents allow it.
         # Older snapshots lack the original turn's guardrail setting.
@@ -4565,7 +4905,7 @@ class ChatSession:
                 # approved. A wake (an application's turn) would redo what its user stopped. Kept in the
                 # conversation instead, as something the user stopped. A resume starts with neither: what it
                 # holds was steered into it (#360), and goes the same way.
-                self._drop_stopped(events, wake, run_id, as_sent=as_sent)
+                self._drop_stopped(events, in_flight, run_id, as_sent=as_sent)
             else:
                 # Pending messages may have arrived after the turn bound its options. They can still
                 # steer the replay, but cannot be collected into its initial prompt and choose its model.
@@ -4589,20 +4929,27 @@ class ChatSession:
             self._scheduler.head = in_flight.get("parent_id")
             self._root_at(None, in_flight)
             # As the turn had them (_named_for_recovery). A wake is the application's own prompt: as it is.
-            asked = self._named_for_recovery(events, as_sent=as_sent)
+            asked = self._named_for_recovery(_quotable(events, as_stored, redact), as_sent=as_sent)
             # A pending or process-local copy of an input this turn took must settle to the same run.
             self._shown_events.update(event["id"] for event in events)
-            wake_text = (in_flight.get("wake") or {}).get("text")
-            if wake_text:
-                asked.append((None, wake_text))
-            unconfirmed = [f"{call.get('name') or '?'}({_brief(call.get('input'), 80)})" for call in calls]
+            if (wake := _wake_quote(in_flight)) is not None:
+                asked.append(wake)
+            # Each call as stored (an approved call stands for the record that reads as it does) and as shown.
+            lines = [_record_lines(call, redact, as_stored) for call in calls]
             if resumed:
                 # It was acting on the user's answers to a parked turn. Answering it again would run again
                 # whatever followed them: a claimed approval protects its own call, not the tool that
                 # asked the question, nor the ones the model called next. The question is abandoned instead.
                 self._parked = True
                 self._abandon_parked = "The server restarted while the answer to this was being acted on."
-                unconfirmed = _after_approved(in_flight.get("approved") or [], unconfirmed)
+                approved = []
+                for call in in_flight.get("approved") or []:
+                    if isinstance(call, dict):
+                        approved.append(_record_lines(call, redact, as_stored))
+                    else:
+                        approved.append((call, _shown_approved(call, redact, as_stored)))
+                lines = _after_approved(approved, lines, key=lambda line: line[0])
+            unconfirmed = [shown for _, shown in lines]
             notice = {
                 "completed": [],
                 "unconfirmed": unconfirmed,
@@ -4635,15 +4982,17 @@ class ChatSession:
                 self._restore_events([event for event in unshown if event not in taken])
             self._shown_events.update(event.get("id") for event in taken)
             # Calls the session recorded and the trace does not show (saved before them) are unconfirmed.
-            completed, unconfirmed = _tool_calls(context, calls, withheld=self._outcome_withheld)
+            shown_calls = [{**call, "input": _shown_input(call, redact, as_stored)} for call in calls]
+            completed, unconfirmed = _tool_calls(context, shown_calls, withheld=self._outcome_withheld, redact=redact)
             notice = {
                 "completed": completed,
                 "unconfirmed": unconfirmed,
-                "taken": self._named_for_recovery(taken, as_sent=as_sent),
+                "taken": self._named_for_recovery(_quotable(taken, as_stored, redact), as_sent=as_sent),
                 "stopped": stopped,
             }
         if self.on_dead_turn == "drop":
             return "dropped"
+        notice = _redacted_notice(self._storage_redactor(), notice)
         if self.on_dead_turn == "notify":
             # Rides with the next turn: it does not start one. A session event holds MAX_SESSION_EVENT_CHARS
             # (past it, post_event raised and failed every restore): the quotes are cut short to fit, never what
@@ -4730,9 +5079,14 @@ class ChatSession:
         self._append_steered(flight, event)
         return True
 
-    @staticmethod
-    def _append_steered(flight: dict[str, Any], event: SessionEvent) -> None:
+    def _append_steered(self, flight: dict[str, Any], event: SessionEvent) -> None:
         # With how many times the turn had dispatched tool calls then: calls dispatched after it came from a model
         # call that read it (it is taken at a step boundary, before that step's model call), so a restart that
         # finds no trace of it does not take it for a message nothing acted on (_acted_on).
-        flight["events"].append({**event.to_dict(), "steered": True, "dispatched_before": flight.get("dispatches", 0)})
+        data = {**event.to_dict(), "steered": True, "dispatched_before": flight.get("dispatches", 0)}
+        if flight.get("as_stored"):
+            # As the turn's own input (_run_turn): with the redactor of the trace store it saves to.
+            context = self._turn_context
+            ours = context is not None and context.id == flight.get("run_id")
+            _record_quotes(data, _redactor(context._tracing_provider) if ours else self._storage_redactor())
+        flight["events"].append(data)
