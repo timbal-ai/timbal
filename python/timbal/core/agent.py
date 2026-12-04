@@ -14,6 +14,7 @@ import threading
 import time
 import traceback
 import weakref
+from collections import Counter, defaultdict
 from collections.abc import AsyncGenerator, Awaitable, Callable, Collection, Coroutine, Mapping, Sequence
 from dataclasses import dataclass, field
 from functools import cached_property, partial
@@ -779,109 +780,134 @@ def _interrupted_result(call_id: str) -> Message:
     )
 
 
-def _answer_turn(turn: list[Message], calls: list[str], report: dict[str, list[str]]) -> list[Message]:
-    """The user turn after an assistant turn with ``calls`` (none before the first one), opening with their
-    results: the ones it holds, in the order it holds them, then an interrupted result for each call it has
-    none for, one result per tool message. ``turn`` itself when it already opens so."""
-    lead: list[str] = []
-    late = False
-    opened = True
-    for message in turn:
+def _tool_results_paired(messages: list[Message]) -> bool:
+    """Fast path for histories already valid on both wire formats."""
+    pending: dict[str, int] = {}
+    for message in messages:
+        if message.role == "assistant":
+            if pending and message.without_empty_text_blocks() is not None:
+                return False
+            for c in message.content:
+                if isinstance(c, ToolUseContent) and not c.is_server_tool_use:
+                    pending[c.id] = pending.get(c.id, 0) + 1
+            continue
+        # Empty text is stripped before replay. Chat Completions sends only the first result of a
+        # message, so a result alongside any other surviving block must be split out.
+        if len(message.content) > 1:
+            message = message.without_empty_text_blocks()
+            if message is None:
+                continue
         for c in message.content:
             if isinstance(c, ToolResultContent):
-                if opened:
-                    lead.append(c.id)
+                count = pending.get(c.id, 0)
+                if not count or len(message.content) > 1:
+                    return False
+                if count == 1:
+                    del pending[c.id]
                 else:
-                    late = True
-            elif not (isinstance(c, TextContent) and c.text == ""):  # an empty text block is never sent
-                opened = False
-    if not late and len(lead) == len(set(lead)) and set(lead) == set(calls):
-        return turn
-    found: dict[str, tuple[ToolResultContent, Message]] = {}
-    for message in turn:
-        for c in message.content:
-            if isinstance(c, ToolResultContent) and c.id in calls and c.id not in found:
-                found[c.id] = (c, message)
-    head: list[Message] = []
-    for call_id, (result, message) in found.items():
-        if call_id not in lead:
-            report["moved"].append(call_id)
-        # A message that holds only this result is kept as it is (its metadata too).
-        alone = len(message.content) == 1 and message.content[0] is result
-        head.append(message if alone else Message(role="tool", content=[result]))
-    for call_id in calls:
-        if call_id not in found:
-            report["answered"].append(call_id)
-            head.append(_interrupted_result(call_id))
-    kept_whole = {id(m) for m in head}
+                    pending[c.id] = count - 1
+            elif pending and not (isinstance(c, TextContent) and c.text == ""):
+                return False
+    return not pending
+
+
+def _answer_turn(assistants: list[Message], replies: list[Message], report: dict[str, list[str]]) -> list[Message]:
+    """Pair the results after a run of adjacent assistant messages with the individual messages that asked."""
+    batches = [
+        [c.id for c in message.content if isinstance(c, ToolUseContent) and not c.is_server_tool_use]
+        for message in assistants
+    ]
+    remaining = Counter(call_id for batch in batches for call_id in batch)
+    # Keep each receipt's position: parallel calls can finish in any order, including calls sharing an ID.
+    receipts: dict[str, list[tuple[int, Message, bool]]] = defaultdict(list)
     rest: list[Message] = []
-    for message in turn:
-        if id(message) in kept_whole:
-            continue
-        content = []
+    position = 0
+    after_content = False
+    for message in replies:
+        other = []
+        # A mixed message's metadata belongs to the text/files we keep in the conversation.
+        result_metadata = message.metadata or None
+        if result_metadata and any(not isinstance(c, ToolResultContent) for c in message.content):
+            result_metadata = None
         for c in message.content:
             if not isinstance(c, ToolResultContent):
-                content.append(c)
-            elif found.get(c.id, (None,))[0] is not c:
+                other.append(c)
+                after_content = True
+                continue
+            if remaining[c.id] == 0:
                 report["dropped"].append(c.id)
-        if len(content) == len(message.content):
+                continue
+            remaining[c.id] -= 1
+            single = len(message.content) == 1
+            receipt = message if single else Message(role="tool", content=[c], metadata=result_metadata)
+            moved = after_content or not single
+            receipts[c.id].append((position, receipt, moved))
+            position += 1
+        if len(other) == len(message.content):
             rest.append(message)
-        elif any(not (isinstance(c, TextContent) and c.text == "") for c in content):
+        elif other:
+            # Once its results are split off, the remaining text/files form a user message on both APIs.
             rest.append(
                 Message(
-                    role=message.role,
-                    content=content,
+                    role="user" if message.role == "tool" else message.role,
+                    content=other,
                     stop_reason=message.stop_reason,
-                    metadata=dict(message.metadata) if message.metadata else None,
+                    metadata=message.metadata or None,
                 )
             )
-    return head + rest
+    answers: list[list[Message]] = [[] for _ in batches]
+    # If adjacent assistant messages reuse an ID and only one result follows, keep it with the closest
+    # call. Consume from the end so that when both have results their recorded order is preserved.
+    for index in reversed(range(len(batches))):
+        recorded = []
+        missing = []
+        for call_id in batches[index]:
+            if receipts[call_id]:
+                recorded.append(receipts[call_id].pop())
+            else:
+                missing.append(call_id)
+        for _, receipt, moved in sorted(recorded, key=lambda item: item[0]):
+            if moved or index < len(batches) - 1:
+                report["moved"].append(receipt.content[0].id)
+            answers[index].append(receipt)
+        report["answered"].extend(missing)
+        answers[index].extend(_interrupted_result(call_id) for call_id in missing)
+
+    rebuilt = []
+    for assistant, results in zip(assistants, answers, strict=True):
+        rebuilt.append(assistant)
+        rebuilt.extend(results)
+    return rebuilt + rest
 
 
 def _answer_every_call(memory: list[Message]) -> dict[str, list[str]] | None:
-    """Make every call in ``memory`` answered at the head of the user turn right after it, in place.
+    """Repair loaded history in place, keeping valid histories and their messages intact.
 
-    Providers take a call only when its result comes right after it: consecutive user and tool messages
-    are one turn for Anthropic, and the turn's results come before anything else in it. A turn cut while a
-    batch ran stores some of the batch's calls without a result; versions that answered only a last
-    message's calls ran the others again after the next prompt, which put their results behind the user's
-    text, and every later request was refused ("tool_use ids were found without tool_result blocks
-    immediately after"). So, anywhere in the history: a call's own result moves up when the turn after it
-    holds one, a call with none gets ``INTERRUPTED_TOOL_RESULT``, and a result that no call right before it
-    asked for (or a second one for a call) is dropped, as a provider would refuse it too. A history that is
-    already valid is left as it is, message for message. Returns what changed (call ids under ``answered``,
-    ``moved`` and ``dropped``), or None when nothing did.
+    Anthropic merges adjacent assistant messages and adjacent user/tool messages. Chat Completions
+    requires a separate result immediately after the assistant message that issued each batch of calls.
+    Within each batch keep recorded results in their original order, then fill missing occurrences.
     """
+    if _tool_results_paired(memory):
+        return None
+    # Empty messages are discarded by resolve_memory. They cannot separate a call from a recorded result.
+    visible = [cleaned for message in memory if (cleaned := message.without_empty_text_blocks()) is not None]
     report: dict[str, list[str]] = {"answered": [], "moved": [], "dropped": []}
     rebuilt: list[Message] = []
-    calls: list[str] = []
-    changed = False
+    copied = 0
     start = 0
-    while start < len(memory):
-        asks = memory[start].role == "assistant"
-        end = start + 1
-        while end < len(memory) and (memory[end].role == "assistant") == asks:
+    while start < len(visible):
+        split = start
+        while split < len(visible) and visible[split].role == "assistant":
+            split += 1
+        end = split
+        while end < len(visible) and visible[end].role != "assistant":
             end += 1
-        turn = memory[start:end]
-        if asks:
-            rebuilt.extend(turn)
-            calls = [
-                c.id
-                for message in turn
-                for c in message.content
-                if isinstance(c, ToolUseContent) and not c.is_server_tool_use
-            ]
-        else:
-            answered = _answer_turn(turn, calls, report)
-            changed = changed or answered is not turn
-            rebuilt.extend(answered)
-            calls = []
+        if not _tool_results_paired(visible[start:end]):
+            rebuilt.extend(visible[copied:start])
+            rebuilt.extend(_answer_turn(visible[start:split], visible[split:end], report))
+            copied = end
         start = end
-    if calls:
-        rebuilt.extend(_answer_turn([], calls, report))
-        changed = True
-    if not changed:
-        return None
+    rebuilt.extend(visible[copied:])
     memory[:] = rebuilt
     return report
 
