@@ -391,3 +391,176 @@ class TestTheTurnThatLoadsIt:
         assert not ran
         ((at, answer),) = results(sent, CUT)
         assert sent[at - 1].content[0].id == "read-1" and is_interrupted(answer)
+
+
+async def _run_turn(agent, prompt="go", parent_id=None):
+    context = RunContext(parent_id=parent_id, tracing_provider=InMemoryTracingProvider)
+    set_run_context(context)
+    output = await agent(prompt=prompt).collect()
+    set_run_context(None)
+    assert output.status.code == "success", output.error
+    return context, output
+
+
+def _root(context):
+    return context.root_span()
+
+
+class TestTheMeasurementAfterARepair:
+    """A repair of the loaded history keeps the context measurement's boundary in place.
+
+    On ``main`` these are in ``test_background_compaction.py``, which this line does not have."""
+
+    async def test_repair_after_measured_history_keeps_the_unmeasured_tail(self, monkeypatch):
+        agent = Agent(
+            name="agent", model=TestModel(), tracing_provider=InMemoryTracingProvider, memory_compaction=lambda m: m
+        )
+        first, _ = await _run_turn(agent)
+        _root(first).memory = [
+            Message.validate(""),
+            Message.validate("measured"),
+            Message.validate("not yet measured"),
+            Message(role="tool", content=[ToolResultContent(id="orphan", content=[])]),
+        ]
+        _root(first).metadata["context_measurement"] = {"usage": {"test/model:input_text_tokens": 10}, "messages": 2}
+        tails = []
+
+        async def check_measurement(_self, span, *, measurement, tail=None):
+            if measurement is not None:
+                messages = [*span.memory, *(tail or [])]
+                tails.append([m.collect_text() for m in messages[measurement["messages"] :]])
+
+        monkeypatch.setattr(Agent, "_maybe_compact_memory", check_measurement)
+        await _run_turn(agent, prompt="next", parent_id=first.id)
+        assert tails[0] == ["not yet measured", "next"]
+
+    @pytest.mark.parametrize(
+        ("history", "measured", "tail"),
+        [
+            # Two results in one message (Anthropic takes it): split inside the measured part.
+            (
+                ["q1", ("call", "x", "y"), ("results", "rx", "ry"), ("say", "answer"), "q2", ("say", "unmeasured")],
+                5,
+                ["unmeasured", "next"],
+            ),
+            # A second result for one call, dropped inside the measured part: q2 was never measured.
+            (
+                [
+                    "q1",
+                    ("call", "x"),
+                    ("results", "rx"),
+                    ("results", "rx"),
+                    ("say", "answer"),
+                    "q2",
+                    ("say", "unmeasured"),
+                ],
+                5,
+                ["q2", "unmeasured", "next"],
+            ),
+            # A result added inside the measured part is estimated, and what follows it is estimated again.
+            (["q1", ("call", "x"), "q2", ("say", "unmeasured")], 3, ["interrupted", "q2", "unmeasured", "next"]),
+        ],
+        ids=["split", "dropped", "added"],
+    )
+    async def test_a_repair_inside_the_measured_history_keeps_its_boundary(self, monkeypatch, history, measured, tail):
+        """The measurement covers the first ``measured`` messages as stored: a repair that moves, splits, drops or
+        adds messages there must neither estimate a covered message again nor skip one it never covered."""
+        agent = Agent(
+            name="agent", model=TestModel(), tracing_provider=InMemoryTracingProvider, memory_compaction=lambda m: m
+        )
+
+        def message(item):
+            if isinstance(item, str):
+                return Message.validate(item)
+            kind, *values = item
+            if kind == "call":
+                return Message(role="assistant", content=[ToolUseContent(id=v, name="t", input={}) for v in values])
+            if kind == "results":
+                ids = iter(["x", "y"])
+                return Message(
+                    role="tool",
+                    content=[ToolResultContent(id=next(ids), content=[TextContent(text=v)]) for v in values],
+                )
+            return Message(role="assistant", content=[TextContent(text=values[0])])
+
+        def label(message):
+            for c in message.content:
+                if isinstance(c, ToolResultContent):
+                    text = c.content[0].text
+                    return "interrupted" if text == INTERRUPTED_TOOL_RESULT else text
+            return message.collect_text()
+
+        first, _ = await _run_turn(agent)
+        _root(first).memory = [message(item) for item in history]
+        _root(first).metadata["context_measurement"] = {
+            "usage": {"test/model:input_text_tokens": 10},
+            "messages": measured,
+        }
+        tails = []
+
+        async def check_measurement(_self, span, *, measurement, tail=None):
+            if measurement is not None:
+                messages = [*span.memory, *(tail or [])]
+                tails.append([label(m) for m in messages[measurement["messages"] :]])
+
+        monkeypatch.setattr(Agent, "_maybe_compact_memory", check_measurement)
+        await _run_turn(agent, prompt="next", parent_id=first.id)
+        assert tails[0] == tail
+
+    @pytest.mark.parametrize(
+        ("api", "usage_key", "expected_tail"),
+        [
+            ("chat_completions", "openai/model:input_text_tokens", ["newly visible", "next"]),
+            ("responses", "openai/model:input_text_tokens", ["next"]),
+            ("messages", "anthropic/model:input_tokens", ["next"]),
+            # Old traces can distinguish native Anthropic from a Chat Completions proxy serving Claude.
+            (None, "anthropic/model:input_tokens", ["next"]),
+            (None, "anthropic/model:input_text_tokens", ["newly visible", "next"]),
+            (None, "openai/model:input_text_tokens", ["newly visible", "next"]),
+        ],
+    )
+    async def test_split_result_respects_the_api_that_measured_it(self, monkeypatch, api, usage_key, expected_tail):
+        agent = Agent(
+            name="agent", model=TestModel(), tracing_provider=InMemoryTracingProvider, memory_compaction=lambda m: m
+        )
+        first, _ = await _run_turn(agent)
+        result = ToolResultContent(id="x", content=[TextContent(text="ok")])
+        mixed = Message(role="user", content=[TextContent(text="newly visible"), result])
+        assert mixed.to_openai_chat_completions_input() == result.to_openai_chat_completions_input()
+        parent = _root(first)
+        parent.memory = [Message(role="assistant", content=[ToolUseContent(id="x", name="t", input={})]), mixed]
+        measurement = {"usage": {usage_key: 10}, "messages": 2}
+        if api is not None:
+            measurement["model_api"] = api
+        parent.metadata["context_measurement"] = measurement
+        assert await self._estimated_tail(agent, first, monkeypatch) == expected_tail
+        assert measurement["messages"] == 2
+
+    async def test_repair_keeps_an_unmeasured_occurrence_of_the_same_message(self, monkeypatch):
+        agent = Agent(
+            name="agent", model=TestModel(), tracing_provider=InMemoryTracingProvider, memory_compaction=lambda m: m
+        )
+        first, _ = await _run_turn(agent)
+        shared = Message.validate("reused prompt")
+        parent = _root(first)
+        parent.memory = [
+            Message(role="assistant", content=[ToolUseContent(id=i, name="t", input={}) for i in ("x", "y")]),
+            Message(role="tool", content=[ToolResultContent(id=i, content=[]) for i in ("x", "y")]),
+            shared,
+            shared,
+        ]
+        parent.metadata["context_measurement"] = {"usage": {"anthropic/model:input_tokens": 10}, "messages": 3}
+        assert await self._estimated_tail(agent, first, monkeypatch) == ["reused prompt", "next"]
+
+    @staticmethod
+    async def _estimated_tail(agent, first, monkeypatch):
+        tails = []
+
+        async def capture(_self, span, *, measurement, tail=None):
+            if measurement is not None:
+                messages = [*span.memory, *(tail or [])]
+                tails.append([m.collect_text() for m in messages[measurement["messages"] :]])
+
+        monkeypatch.setattr(Agent, "_maybe_compact_memory", capture)
+        await _run_turn(agent, prompt="next", parent_id=first.id)
+        return tails[0]

@@ -14,6 +14,7 @@ from timbal.types.events import OutputEvent
 @pytest.fixture
 def provider_streams(monkeypatch):
     """Keep real routing/fallback/retry logic; replace provider network calls."""
+    monkeypatch.setattr(router, "TIMBAL_OPENAI_API", "responses")
     calls = []
     failures = set()
 
@@ -44,6 +45,7 @@ async def collect_llm(agent, **kwargs):
     trace = InMemoryTracingProvider._storage[event.run_id]
     # Both the streamed output event and persisted trace must carry the labels.
     assert trace[event.call_id].metadata == event.metadata
+    assert trace[event.parent_call_id].metadata["context_measurement"]["model_api"] == event.metadata["model_api"]
     return event
 
 
@@ -55,14 +57,31 @@ async def test_runtime_override_updates_span(configured, provider_streams):
 
     event = await collect_llm(agent, model="anthropic/override")
 
-    assert event.metadata == {"type": "LLM", "model_provider": "anthropic", "model_name": "override"}
+    assert event.metadata == {
+        "type": "LLM",
+        "model_provider": "anthropic",
+        "model_name": "override",
+        "model_api": "messages",
+    }
     assert event.output.collect_text() == "override"
     assert calls == ["override"]
     assert agent._llm.metadata == configured_metadata
 
     # A later run without an override must go back to the configured primary.
     event = await collect_llm(agent)
-    assert event.metadata == {"type": "LLM", "model_provider": "openai", "model_name": "default"}
+    assert event.metadata == {
+        "type": "LLM",
+        "model_provider": "openai",
+        "model_name": "default",
+        "model_api": "responses",
+    }
+
+
+@pytest.mark.usefixtures("provider_streams")
+async def test_openai_chat_completions_measurement_records_the_request_api(monkeypatch):
+    monkeypatch.setattr(router, "TIMBAL_OPENAI_API", "chat_completions")
+    event = await collect_llm(Agent(name="agent", model="openai/default"))
+    assert event.metadata["model_api"] == "chat_completions"
 
 
 @pytest.mark.parametrize("fail_primary", [False, True])
@@ -77,7 +96,8 @@ async def test_fallback_span_names_selected_entry(fail_primary, runtime_override
     event = await collect_llm(agent, **({"model": chain} if runtime_override else {}))
 
     provider, name = ("google", "backup") if fail_primary else ("openai", "primary")
-    assert event.metadata == {"type": "LLM", "model_provider": provider, "model_name": name}
+    api = "chat_completions" if fail_primary else "responses"
+    assert event.metadata == {"type": "LLM", "model_provider": provider, "model_name": name, "model_api": api}
     assert event.output.collect_text() == name
     assert calls == (["primary", "backup"] if fail_primary else ["primary"])
 
@@ -92,7 +112,8 @@ async def test_concurrent_overrides_do_not_leak_metadata():
 
     for event, model in zip(events, models, strict=True):
         provider, name = model.split("/", 1)
-        assert event.metadata == {"type": "LLM", "model_provider": provider, "model_name": name}
+        api = {"anthropic": "messages", "google": "chat_completions", "openai": "responses"}[provider]
+        assert event.metadata == {"type": "LLM", "model_provider": provider, "model_name": name, "model_api": api}
     assert agent._llm.metadata == configured_metadata
 
 
@@ -101,7 +122,7 @@ async def test_test_model_override_updates_span():
 
     event = await collect_llm(agent, model=TestModel(responses=["offline"]))
 
-    assert event.metadata == {"type": "LLM", "model_provider": "test", "model_name": "model"}
+    assert event.metadata == {"type": "LLM", "model_provider": "test", "model_name": "model", "model_api": "in_process"}
     assert event.output.collect_text() == "offline"
 
 
@@ -116,7 +137,12 @@ async def test_failed_fallback_span_names_last_attempt(provider_streams):
     trace = InMemoryTracingProvider._storage[events[-1].run_id]
     span = trace.get_path(agent._llm._path)[0]
     assert span.error is not None
-    assert span.metadata == {"type": "LLM", "model_provider": "google", "model_name": "backup"}
+    assert span.metadata == {
+        "type": "LLM",
+        "model_provider": "google",
+        "model_name": "backup",
+        "model_api": "chat_completions",
+    }
 
 
 @pytest.mark.usefixtures("provider_streams")

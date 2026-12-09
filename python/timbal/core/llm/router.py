@@ -18,14 +18,14 @@ from .responses import prepare_responses_request
 from .retry import _retry_on_error
 
 
-def _set_model_metadata(provider: str, model_name: str) -> None:
+def _set_model_metadata(provider: str, model_name: str, model_api: str) -> None:
     """Label only the active call; direct router calls may have no span."""
     run_context = get_run_context()
     if run_context is None:
         return
     span = run_context._trace.get(get_call_id())
     if span is not None:
-        span.metadata.update(model_provider=provider, model_name=model_name)
+        span.metadata.update(model_provider=provider, model_name=model_name, model_api=model_api)
 
 
 async def _llm_router(
@@ -78,7 +78,7 @@ async def _llm_router(
 
     # TestModel short-circuit — delegates to model.stream() with no network call.
     if hasattr(model, "stream"):
-        _set_model_metadata(getattr(model, "provider", "test"), getattr(model, "model_name", "model"))
+        _set_model_metadata(getattr(model, "provider", "test"), getattr(model, "model_name", "model"), "in_process")
         async for chunk in model.stream(messages=messages, output_model=output_model):
             yield chunk  # type: ignore[return-type]
         return
@@ -88,10 +88,15 @@ async def _llm_router(
 
     set_billing_id(model)
     provider, model_name = model.split("/", 1)
-    # FallbackModel re-enters this router for each concrete entry. Updating the
-    # span here records the serving model (or the last attempted model on error)
-    # without mutating the shared Tool metadata or another concurrent run.
-    _set_model_metadata(provider, model_name)
+    # The API this request goes out on, as dispatched below. Fallbacks re-enter here: keep the actual request
+    # API even if a proxy relabels the serving model.
+    if provider == "anthropic":
+        model_api = "messages"
+    elif provider in ("openai", "xai") and TIMBAL_OPENAI_API == "responses":
+        model_api = "responses"
+    else:
+        model_api = "chat_completions"
+    _set_model_metadata(provider, model_name, model_api)
 
     config = _PROVIDERS.get(provider)
     if config is None:
