@@ -936,6 +936,29 @@ def _answer_every_call(memory: list[Message]) -> dict[str, list[str]] | None:
     return report
 
 
+def _measured_boundary(memory: list[Message], stored: list[Message], measured: int) -> int:
+    """How many messages of ``memory`` a context measurement still covers, once the loaded history was repaired.
+
+    The measurement covered ``stored[:measured]``, the history as loaded. A repair (``_answer_every_call``) can
+    move, split or drop messages there, and add a result no call had: the old count would then cut the history
+    in the wrong place, estimating covered messages again or skipping ones it never covered. Messages are
+    covered while everything they hold was in the covered part (a result moved or split out keeps its content);
+    the first one holding anything else (an added result, a message from after the covered part) ends it, so
+    the estimate can only come out high.
+    """
+    first = next(
+        (i for i, (now, was) in enumerate(zip(memory, stored, strict=False)) if now is not was),
+        min(len(memory), len(stored)),
+    )
+    if first >= measured:
+        return measured
+    covered = {id(c) for message in stored[first:measured] for c in message.content}
+    end = first
+    while end < len(memory) and all(id(c) in covered for c in memory[end].content):
+        end += 1
+    return end
+
+
 def _content_chars(c: TextContent | ToolUseContent | ToolResultContent) -> int:
     if isinstance(c, TextContent):
         return len(c.text)
@@ -2295,7 +2318,7 @@ If the file is relevant for the user query, USE the `read_skill` tool to get its
         if previous_span is None:
             current_span.memory = [prompt]
             return
-        memory, source = await self._previous_memory(run_context, parent_trace, previous_span)
+        memory, source, loaded = await self._previous_memory(run_context, parent_trace, previous_span)
 
         # On approval-required resume the gated tool_uses will be re-executed
         # by the agent loop (see _find_pending_tool_uses), so we must NOT
@@ -2393,8 +2416,9 @@ If the file is relevant for the user query, USE the `read_skill` tool to get its
                     prepared_by=run_context.parent_id,
                 )
             if measurement is not None:
-                # Sanitizing above may drop a message the measurement covered.
-                covered = memory[: measurement["messages"]]
+                # A repair of the loaded history may have moved, split or added messages inside what the
+                # measurement covered. Sanitizing above may drop a message the measurement covered.
+                covered = memory[: _measured_boundary(memory, loaded, measurement["messages"])]
                 kept = sum(1 for m in covered if m.without_empty_text_blocks() is not None)
                 measurement = {**measurement, "messages": kept}
             memory_before = current_span.memory
@@ -2411,15 +2435,19 @@ If the file is relevant for the user query, USE the `read_skill` tool to get its
                 }
         return paused_calls
 
-    async def _previous_memory(self, run_context: Any, trace: Any, span: Any) -> tuple[list[Message], Any]:
-        """The messages the previous turn left, and the span they were read from.
+    async def _previous_memory(
+        self, run_context: Any, trace: Any, span: Any
+    ) -> tuple[list[Message], Any, list[Message]]:
+        """The messages the previous turn left, the span they were read from, and its messages as loaded.
 
         A turn that ended before it assembled its memory (cancelled while resolving its system
         prompt or loading the turn before it, say) stored none. It stands for what it would have
         held: the turn before it, continued with its prompt by the same rules as
         ``resolve_memory``. Such turns are followed back through ``Trace.parent_id``, at most
         ``_MAX_TURNS_WITHOUT_MEMORY`` of them. The returned span is None when no stored memory
-        was reached: the conversation started there, or the chain could not be followed.
+        was reached: the conversation started there, or the chain could not be followed. The
+        messages as loaded (before a repair or a rebuilt turn's prompt) are what that span's context
+        measurement counted (``_measured_boundary``).
         """
         skipped: list[Any] = []
         source = span
@@ -2453,11 +2481,13 @@ If the file is relevant for the user query, USE the `read_skill` tool to get its
                     source = self._own_span(trace)
 
         memory = [Message.validate(m) for m in source.memory] if source is not None else []
+        loaded = list(memory)
         status = source.status if source is not None else None
         for turn in reversed(skipped):
             override = self._turn_messages(turn.input)
             if override is not None:
                 memory = override
+                loaded = list(memory)  # the measurement is read against the caller's messages, as before
             elif not _is_pause(status):
                 self._synthesize_missing_tool_results(memory)
                 if isinstance(turn.input, dict):
@@ -2471,7 +2501,7 @@ If the file is relevant for the user query, USE the `read_skill` tool to get its
                 turns_rebuilt=len(skipped),
                 found_stored_memory=source is not None,
             )
-        return memory, source
+        return memory, source, loaded
 
     def _own_span(self, trace: Any) -> Any:
         """This agent's span in a stored run; None when it has none, or several."""

@@ -569,6 +569,79 @@ class TestNextTurn:
         await run(agent, prompt="next", parent_id=first.id)
         assert tails[0] == ["not yet measured", "next"]
 
+    @pytest.mark.parametrize(
+        ("history", "measured", "tail"),
+        [
+            # Two results in one message (Anthropic takes it): split inside the measured part.
+            (
+                ["q1", ("call", "x", "y"), ("results", "rx", "ry"), ("say", "answer"), "q2", ("say", "unmeasured")],
+                5,
+                ["unmeasured", "next"],
+            ),
+            # A second result for one call, dropped inside the measured part: q2 was never measured.
+            (
+                [
+                    "q1",
+                    ("call", "x"),
+                    ("results", "rx"),
+                    ("results", "rx"),
+                    ("say", "answer"),
+                    "q2",
+                    ("say", "unmeasured"),
+                ],
+                5,
+                ["q2", "unmeasured", "next"],
+            ),
+            # A result added inside the measured part is estimated, and what follows it is estimated again.
+            (["q1", ("call", "x"), "q2", ("say", "unmeasured")], 3, ["interrupted", "q2", "unmeasured", "next"]),
+        ],
+        ids=["split", "dropped", "added"],
+    )
+    async def test_a_repair_inside_the_measured_history_keeps_its_boundary(self, monkeypatch, history, measured, tail):
+        """The measurement covers the first ``measured`` messages as stored: a repair that moves, splits, drops or
+        adds messages there must neither estimate a covered message again nor skip one it never covered."""
+        agent = Agent(
+            name="agent", model=TestModel(), tracing_provider=InMemoryTracingProvider, memory_compaction=lambda m: m
+        )
+
+        def message(item):
+            if isinstance(item, str):
+                return Message.validate(item)
+            kind, *values = item
+            if kind == "call":
+                return Message(role="assistant", content=[ToolUseContent(id=v, name="t", input={}) for v in values])
+            if kind == "results":
+                ids = iter(["x", "y"])
+                return Message(
+                    role="tool",
+                    content=[ToolResultContent(id=next(ids), content=[TextContent(text=v)]) for v in values],
+                )
+            return Message(role="assistant", content=[TextContent(text=values[0])])
+
+        def label(message):
+            for c in message.content:
+                if isinstance(c, ToolResultContent):
+                    text = c.content[0].text
+                    return "interrupted" if text == agent_module.INTERRUPTED_TOOL_RESULT else text
+            return message.collect_text()
+
+        first, _ = await run(agent)
+        root(first).memory = [message(item) for item in history]
+        root(first).metadata["context_measurement"] = {
+            "usage": {"test/model:input_text_tokens": 10},
+            "messages": measured,
+        }
+        tails = []
+
+        async def check_measurement(_self, span, *, measurement, tail=None):
+            if measurement is not None:
+                messages = [*span.memory, *(tail or [])]
+                tails.append([label(m) for m in messages[measurement["messages"] :]])
+
+        monkeypatch.setattr(Agent, "_maybe_compact_memory", check_measurement)
+        await run(agent, prompt="next", parent_id=first.id)
+        assert tails[0] == tail
+
     async def test_a_turn_that_ends_past_the_ratio_hands_its_compaction_to_the_next(self):
         summarizer = Summarizer(released=False)
         agent = make_agent(summarizer, steps=2, memory_compaction_prepare_ratio=0.3)  # 6 messages at the end
