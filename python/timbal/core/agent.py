@@ -815,20 +815,23 @@ def _first_unpaired(messages: list[Message], start: int = 0) -> int:
     return batch if pending else len(messages)
 
 
-def _answer_turn(assistants: list[Message], replies: list[Message], report: dict[str, list[str]]) -> list[Message]:
-    """Pair the results after a run of adjacent assistant messages with the individual messages that asked."""
+def _answer_turn(
+    assistants: list[Message], replies: list[Message], report: dict[str, list[str]], *, first_result_only: bool
+) -> list[tuple[int | None, Message]]:
+    """Pair results with their calls. Keep the source position within the turn for each piece that was sent."""
     batches = [
         [c.id for c in message.content if isinstance(c, ToolUseContent) and not c.is_server_tool_use]
         for message in assistants
     ]
     remaining = Counter(call_id for batch in batches for call_id in batch)
     # Keep each receipt's position: parallel calls can finish in any order, including calls sharing an ID.
-    receipts: dict[str, list[tuple[int, Message, bool]]] = defaultdict(list)
-    rest: list[Message] = []
+    receipts: dict[str, list[tuple[int, int | None, Message, bool]]] = defaultdict(list)
+    rest: list[tuple[int | None, Message]] = []
     position = 0
     after_content = False
-    for message in replies:
+    for source, message in enumerate(replies, start=len(assistants)):
         other = []
+        saw_result = False
         # A mixed message's metadata belongs to the text/files we keep in the conversation.
         result_metadata = message.metadata or None
         if result_metadata and any(not isinstance(c, ToolResultContent) for c in message.content):
@@ -838,6 +841,9 @@ def _answer_turn(assistants: list[Message], replies: list[Message], report: dict
                 other.append(c)
                 after_content = True
                 continue
+            # Chat Completions serializes only the first result in a mixed message, even if repair drops it.
+            origin = None if first_result_only and saw_result else source
+            saw_result = True
             if remaining[c.id] == 0:
                 report["dropped"].append(c.id)
                 continue
@@ -845,21 +851,20 @@ def _answer_turn(assistants: list[Message], replies: list[Message], report: dict
             single = len(message.content) == 1
             receipt = message if single else Message(role="tool", content=[c], metadata=result_metadata)
             moved = after_content or not single
-            receipts[c.id].append((position, receipt, moved))
+            receipts[c.id].append((position, origin, receipt, moved))
             position += 1
         if len(other) == len(message.content):
-            rest.append(message)
+            rest.append((source, message))
         elif other:
             # Once its results are split off, the remaining text/files form a user message on both APIs.
-            rest.append(
-                Message(
-                    role="user" if message.role == "tool" else message.role,
-                    content=other,
-                    stop_reason=message.stop_reason,
-                    metadata=message.metadata or None,
-                )
+            remainder = Message(
+                role="user" if message.role == "tool" else message.role,
+                content=other,
+                stop_reason=message.stop_reason,
+                metadata=message.metadata or None,
             )
-    answers: list[list[Message]] = [[] for _ in batches]
+            rest.append((None if first_result_only else source, remainder))
+    answers: list[list[tuple[int | None, Message]]] = [[] for _ in batches]
     # If adjacent assistant messages reuse an ID and only one result follows, keep it with the closest
     # call. Consume from the end so that when both have results their recorded order is preserved.
     for index in reversed(range(len(batches))):
@@ -870,26 +875,27 @@ def _answer_turn(assistants: list[Message], replies: list[Message], report: dict
                 recorded.append(receipts[call_id].pop())
             else:
                 missing.append(call_id)
-        for _, receipt, moved in sorted(recorded, key=lambda item: item[0]):
+        for _, origin, receipt, moved in sorted(recorded, key=lambda item: item[0]):
             if moved or index < len(batches) - 1:
                 report["moved"].append(receipt.content[0].id)
-            answers[index].append(receipt)
+            answers[index].append((origin, receipt))
         report["answered"].extend(missing)
-        answers[index].extend(_interrupted_result(call_id) for call_id in missing)
+        answers[index].extend((None, _interrupted_result(call_id)) for call_id in missing)
 
     rebuilt = []
-    for assistant, results in zip(assistants, answers, strict=True):
-        rebuilt.append(assistant)
+    for source, (assistant, results) in enumerate(zip(assistants, answers, strict=True)):
+        rebuilt.append((source, assistant))
         rebuilt.extend(results)
     return rebuilt + rest
 
 
-def _answer_every_call(memory: list[Message]) -> dict[str, list[str]] | None:
+def _answer_every_call(memory: list[Message], measurement: dict | None = None) -> dict[str, list[str]] | None:
     """Repair loaded history in place, keeping valid histories and their messages intact.
 
     Anthropic merges adjacent assistant messages and adjacent user/tool messages. Chat Completions
     requires a separate result immediately after the assistant message that issued each batch of calls.
     Within each batch keep recorded results in their original order, then fill missing occurrences.
+    Move the measurement boundary with those results, stopping at the first piece the model never saw.
     """
     first = _first_unpaired(memory)
     if first == len(memory):
@@ -908,8 +914,10 @@ def _answer_every_call(memory: list[Message]) -> dict[str, list[str]] | None:
             if cleaned is not message:
                 originals[id(cleaned)] = message
     report: dict[str, list[str]] = {"answered": [], "moved": [], "dropped": []}
-    rebuilt: list[Message] = []
-    copied = 0
+    # Only the repaired suffix needs provenance. Positions distinguish repeated uses of the same Message.
+    rebuilt: list[tuple[int | None, Message]] = []
+    copied = first
+    first_result_only = measurement is not None and _first_result_only(measurement)
     start = 0
     while start < len(visible):
         split = start
@@ -921,19 +929,43 @@ def _answer_every_call(memory: list[Message]) -> dict[str, list[str]] | None:
         else:
             while end < len(visible) and visible[end].role != "assistant":
                 end += 1
-        repaired = _answer_turn(visible[start:split], visible[split:end], report)
+        repaired = _answer_turn(visible[start:split], visible[split:end], report, first_result_only=first_result_only)
         # Leave the common suffix in the original list, including any invisible messages in its gaps.
         last = end - 1
-        while last > start and repaired and repaired[-1] is visible[last]:
+        while last > start and repaired and repaired[-1][0] == last - start and repaired[-1][1] is visible[last]:
             repaired.pop()
             last -= 1
-        rebuilt.extend(memory[copied : positions[start]])
-        rebuilt.extend(originals.get(id(message), message) for message in repaired)
+        rebuilt.extend(enumerate(memory[copied : positions[start]], start=copied))
+        rebuilt.extend(
+            (positions[start + source] if source is not None else None, originals.get(id(message), message))
+            for source, message in repaired
+        )
         copied = positions[last] + 1
         start = _first_unpaired(visible, end)
-    rebuilt.extend(memory[copied:])
-    memory[:] = rebuilt
+    memory[first:copied] = [message for _, message in rebuilt]
+    if measurement is not None and first < measurement["messages"]:
+        measured = measurement["messages"]
+        # The suffix from `copied` onward stayed in place after the repaired region.
+        unchanged_covered = max(0, measured - copied)
+        measurement["messages"] = next(
+            (i for i, (source, _) in enumerate(rebuilt, start=first) if source is None or source >= measured),
+            first + len(rebuilt) + unchanged_covered,
+        )
     return report
+
+
+def _first_result_only(measurement: dict) -> bool:
+    """Whether a measured request could have omitted siblings of its first tool result."""
+    if "model_api" in measurement:
+        return measurement["model_api"] not in {"messages", "responses", "in_process"}
+    # Older measurements lack the request API. Native Anthropic uses input_tokens/output_tokens;
+    # Chat Completions (including timbal/auto routed to Claude) uses input_text_tokens/output_text_tokens.
+    usage = measurement["usage"]
+    return not any(
+        key.startswith("test/model:")
+        or (key.startswith("anthropic/") and _usage_unit(key) in {"input_tokens", "output_tokens"})
+        for key in usage
+    )
 
 
 def _content_chars(c: TextContent | ToolUseContent | ToolResultContent) -> int:
@@ -2158,7 +2190,7 @@ If the file is relevant for the user query, USE the `read_skill` tool to get its
         if _left_waiting(current_span):
             current_span.memory[command_at:] = [Message.validate(command_call)]
 
-    def _synthesize_missing_tool_results(self, memory: list[Message]) -> None:
+    def _synthesize_missing_tool_results(self, memory: list[Message], measurement: dict | None = None) -> None:
         """Append synthetic error results for any tool_use blocks that were interrupted.
 
         Mutates memory in-place. Every tool_use the LLM emitted must have a corresponding
@@ -2175,7 +2207,10 @@ If the file is relevant for the user query, USE the `read_skill` tool to get its
         # Iterate in reverse: if any non-tool_use content follows a server_tool_use,
         # the LLM already continued past it — no synthetic result needed.
         has_followup_after_server_tool_use = False
-        for content in memory[-1].content[::-1]:
+        last = len(memory) - 1
+        assistant = memory[last]
+        inline_errors = []
+        for content in reversed(assistant.content):
             if content.type != "tool_use":
                 has_followup_after_server_tool_use = True
                 continue
@@ -2188,7 +2223,7 @@ If the file is relevant for the user query, USE the `read_skill` tool to get its
                         if content.name.startswith("tool_search_tool")
                         else ("web_search_tool_result")
                     )
-                    memory[-1].content.append(
+                    inline_errors.append(
                         CustomContent(
                             value={
                                 "type": kind,
@@ -2219,13 +2254,23 @@ If the file is relevant for the user query, USE the `read_skill` tool to get its
                         }
                     )
                 )
+        if inline_errors:
+            # The loaded message may also be held by the parent trace or a background handoff.
+            memory[last] = Message(
+                role=assistant.role,
+                content=[*assistant.content, *inline_errors],
+                stop_reason=assistant.stop_reason,
+                metadata=assistant.metadata,
+            )
+            if measurement is not None:
+                measurement["messages"] = min(measurement["messages"], last)
         # Every other call, anywhere in the history. A batch cut when only some of its calls had a result (a
         # "now" cut answers the calls still running and waits for the ones finishing; results of a resumed batch
         # are recorded one by one) leaves the rest with nothing: this turn would take them for calls waiting to
         # be run (_find_pending_tool_uses) and run them after its prompt, a second time for one that had finished
         # when the cut came. They are answered here, next to the results that were recorded. A history an
         # earlier version stored that way holds such results behind a prompt: they are moved up to their call.
-        repaired = _answer_every_call(memory)
+        repaired = _answer_every_call(memory, measurement)
         if repaired is not None:
             logger.warning("Answered tool calls the history left without a result.", path=self._path, **repaired)
 
@@ -2295,7 +2340,7 @@ If the file is relevant for the user query, USE the `read_skill` tool to get its
         if previous_span is None:
             current_span.memory = [prompt]
             return
-        memory, source = await self._previous_memory(run_context, parent_trace, previous_span)
+        memory, source, measurement = await self._previous_memory(run_context, parent_trace, previous_span)
 
         # On approval-required resume the gated tool_uses will be re-executed
         # by the agent loop (see _find_pending_tool_uses), so we must NOT
@@ -2336,7 +2381,7 @@ If the file is relevant for the user query, USE the `read_skill` tool to get its
                 run_context, source, memory, self._span_model(current_span), [prompt]
             )
         if not is_resume:
-            self._synthesize_missing_tool_results(memory)
+            self._synthesize_missing_tool_results(memory, measurement)
         # On resume we are continuing the paused turn, not opening a new user turn.
         # The pending tool_uses get re-executed by the agent loop and their
         # tool_results must come *immediately* after the assistant tool_use message
@@ -2371,7 +2416,6 @@ If the file is relevant for the user query, USE the `read_skill` tool to get its
         if self.memory_compaction is not None:
             # A rebuilt turn never reached the model; the turn its messages came from did.
             previous_metadata = (source.metadata or {}) if source is not None else {}
-            measurement = previous_metadata.get("context_measurement")
             if (
                 source is not None
                 and "context_measurement" not in previous_metadata
@@ -2393,7 +2437,7 @@ If the file is relevant for the user query, USE the `read_skill` tool to get its
                     prepared_by=run_context.parent_id,
                 )
             if measurement is not None:
-                # Sanitizing above may drop a message the measurement covered.
+                # Repairs have shifted the boundary. Sanitizing may still drop empty messages before it.
                 covered = memory[: measurement["messages"]]
                 kept = sum(1 for m in covered if m.without_empty_text_blocks() is not None)
                 measurement = {**measurement, "messages": kept}
@@ -2411,8 +2455,10 @@ If the file is relevant for the user query, USE the `read_skill` tool to get its
                 }
         return paused_calls
 
-    async def _previous_memory(self, run_context: Any, trace: Any, span: Any) -> tuple[list[Message], Any]:
-        """The messages the previous turn left, and the span they were read from.
+    async def _previous_memory(
+        self, run_context: Any, trace: Any, span: Any
+    ) -> tuple[list[Message], Any, dict | None]:
+        """The messages the previous turn left, the span they came from, and its measurement adjusted for repairs.
 
         A turn that ended before it assembled its memory (cancelled while resolving its system
         prompt or loading the turn before it, say) stored none. It stands for what it would have
@@ -2453,13 +2499,20 @@ If the file is relevant for the user query, USE the `read_skill` tool to get its
                     source = self._own_span(trace)
 
         memory = [Message.validate(m) for m in source.memory] if source is not None else []
+        measurement = None
+        if source is not None and self.memory_compaction is not None:
+            stored = (source.metadata or {}).get("context_measurement")
+            if stored is not None:
+                # A child adjusts its own boundary. Other turns can still resume the same parent.
+                measurement = {**stored, "messages": min(len(memory), stored["messages"])}
         status = source.status if source is not None else None
         for turn in reversed(skipped):
             override = self._turn_messages(turn.input)
             if override is not None:
                 memory = override
+                measurement = None
             elif not _is_pause(status):
-                self._synthesize_missing_tool_results(memory)
+                self._synthesize_missing_tool_results(memory, measurement)
                 if isinstance(turn.input, dict):
                     memory.append(self._turn_prompt(turn.input))
             status = turn.status
@@ -2471,7 +2524,7 @@ If the file is relevant for the user query, USE the `read_skill` tool to get its
                 turns_rebuilt=len(skipped),
                 found_stored_memory=source is not None,
             )
-        return memory, source
+        return memory, source, measurement
 
     def _own_span(self, trace: Any) -> Any:
         """This agent's span in a stored run; None when it has none, or several."""
@@ -2707,10 +2760,13 @@ If the file is relevant for the user query, USE the `read_skill` tool to get its
             current_span.memory = [*head, *tail]
 
     @staticmethod
-    def _record_context_measurement(current_span: Any, usage: dict | None, messages: int) -> None:
+    def _record_context_measurement(current_span: Any, event: OutputEvent, messages: int) -> None:
         """Keep the usage of an LLM call that measured context tokens with the messages it covered."""
-        if _has_context_token_usage(usage):
-            current_span.metadata["context_measurement"] = {"usage": dict(usage), "messages": messages}
+        if _has_context_token_usage(event.usage):
+            measurement = {"usage": dict(event.usage), "messages": messages}
+            if model_api := event.metadata.get("model_api"):
+                measurement["model_api"] = model_api
+            current_span.metadata["context_measurement"] = measurement
 
     async def _compact_on_resume(self, current_span: Any, *, measurement: dict | None) -> None:
         """Resume-turn compaction. Only acts when there's a genuine trailing unresolved
@@ -6110,7 +6166,7 @@ If the file is relevant for the user query, USE the `read_skill` tool to get its
                             )
                             _llm_memory_saved = True
                             last_llm_usage = event.usage
-                            self._record_context_measurement(current_span, event.usage, sent)
+                            self._record_context_measurement(current_span, event, sent)
                             buffered_events.clear()
                             i += 1
                             need_retry = True
@@ -6160,7 +6216,7 @@ If the file is relevant for the user query, USE the `read_skill` tool to get its
                                     await _append_memory(event.output)
                                     _llm_memory_saved = True
                                     last_llm_usage = event.usage
-                                    self._record_context_measurement(current_span, event.usage, sent + 1)
+                                    self._record_context_measurement(current_span, event, sent + 1)
                                     feedback = g_verdict.feedback or (
                                         f"Your response was rejected by guardrail '{g_rail.name}'. "
                                         "Rewrite it to comply."
@@ -6217,7 +6273,7 @@ If the file is relevant for the user query, USE the `read_skill` tool to get its
                         last_output, last_output_stored = event.output, await _append_memory(event.output)
                         _llm_memory_saved = True
                         last_llm_usage = event.usage
-                        self._record_context_measurement(current_span, event.usage, sent + 1)
+                        self._record_context_measurement(current_span, event, sent + 1)
 
                         # An answer the output limit cut off before any text is retried with a larger
                         # budget below; validating it would spend a correction round on nothing.

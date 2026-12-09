@@ -23,7 +23,7 @@ from .retry import _retry_on_error
 logger = structlog.get_logger("timbal.core.llm")
 
 
-def _set_model_metadata(provider: str, model_name: str) -> None:
+def _set_model_metadata(provider: str, model_name: str, model_api: str) -> None:
     """Label only the active call; direct router calls may have no span."""
     run_context = get_run_context()
     if run_context is None:
@@ -31,7 +31,7 @@ def _set_model_metadata(provider: str, model_name: str) -> None:
     span = run_context._trace.get(get_call_id())
     if span is not None:
         span.metadata.pop("reasoning_effort", None)  # A fallback entry starts a new attempt on this span.
-        span.metadata.update(model_provider=provider, model_name=model_name)
+        span.metadata.update(model_provider=provider, model_name=model_name, model_api=model_api)
 
 
 def _note_effort_change(model: str, change: EffortChange, error: str | None = None) -> None:
@@ -101,7 +101,7 @@ async def _llm_router(
 
     # TestModel short-circuit — delegates to model.stream() with no network call.
     if hasattr(model, "stream"):
-        _set_model_metadata(getattr(model, "provider", "test"), getattr(model, "model_name", "model"))
+        _set_model_metadata(getattr(model, "provider", "test"), getattr(model, "model_name", "model"), "in_process")
         async for chunk in model.stream(messages=messages, output_model=output_model):
             yield chunk  # type: ignore[return-type]
         return
@@ -111,10 +111,11 @@ async def _llm_router(
 
     set_billing_id(model)
     provider, model_name = model.split("/", 1)
-    # FallbackModel re-enters this router for each concrete entry. Updating the
-    # span here records the serving model (or the last attempted model on error)
-    # without mutating the shared Tool metadata or another concurrent run.
-    _set_model_metadata(provider, model_name)
+    api: EffortAPI = (
+        "responses" if provider in ("openai", "xai") and TIMBAL_OPENAI_API == "responses" else "chat_completions"
+    )
+    # Fallbacks re-enter here. Keep the actual request API even if a proxy relabels the serving model.
+    _set_model_metadata(provider, model_name, "messages" if provider == "anthropic" else api)
 
     config = _PROVIDERS.get(provider)
     if config is None:
@@ -122,9 +123,6 @@ async def _llm_router(
 
     # model_params outlive the model they were written for (a Studio publish, a
     # per-call override, a provider reroute): send the effort this model takes.
-    api: EffortAPI = (
-        "responses" if provider in ("openai", "xai") and TIMBAL_OPENAI_API == "responses" else "chat_completions"
-    )
     asked = requested_effort(provider_params)
     if provider != "anthropic":
         provider_params, effort_change = map_reasoning_effort(model, provider_params, api=api)
