@@ -5,6 +5,7 @@ import inspect
 import json
 import time
 import traceback
+from collections import Counter, defaultdict
 from collections.abc import AsyncGenerator, Awaitable, Callable, Coroutine, Sequence
 from dataclasses import dataclass
 from functools import cached_property
@@ -124,6 +125,12 @@ _PAUSE_REASONS = frozenset({"approval_required", "input_required"})
 # Consecutive turns that stored no memory (see Agent._previous_memory) a turn reaches back through.
 _MAX_TURNS_WITHOUT_MEMORY = 8
 
+# For a call of an interrupted batch that has no result at all: nobody saw how it ended.
+INTERRUPTED_TOOL_RESULT = (
+    "[Interrupted] The turn was cut before this call's result was recorded. It may have run: "
+    "check before running it again."
+)
+
 
 def _is_pause(status: Any) -> bool:
     """Whether a turn ended paused for approval or input, so the next one resumes it."""
@@ -134,6 +141,171 @@ def _is_pause(status: Any) -> bool:
     else:
         return False
     return code == "cancelled" and reason in _PAUSE_REASONS
+
+
+def _interrupted_result(call_id: str) -> Message:
+    return Message.validate(
+        {
+            "role": "tool",
+            "content": [{"type": "tool_result", "id": call_id, "content": INTERRUPTED_TOOL_RESULT}],
+        }
+    )
+
+
+def _first_unpaired(messages: list[Message], start: int = 0) -> int:
+    """Index of the first batch or stray result needing repair, or the end of a valid history."""
+    pending: dict[str, int] = {}
+    batch = start
+    for index in range(start, len(messages)):
+        message = messages[index]
+        if message.role == "assistant":
+            if pending and message.without_empty_text_blocks() is not None:
+                return batch
+            if not pending:
+                batch = index
+            for c in message.content:
+                if isinstance(c, ToolUseContent) and not c.is_server_tool_use:
+                    pending[c.id] = pending.get(c.id, 0) + 1
+            continue
+        # Empty text is stripped before replay. Chat Completions sends only the first result of a
+        # message, so a result alongside any other surviving block must be split out.
+        if len(message.content) > 1:
+            message = message.without_empty_text_blocks()
+            if message is None:
+                continue
+        for c in message.content:
+            if isinstance(c, ToolResultContent):
+                count = pending.get(c.id, 0)
+                if not count or len(message.content) > 1:
+                    return batch if pending else index
+                if count == 1:
+                    del pending[c.id]
+                else:
+                    pending[c.id] = count - 1
+            elif pending and not (isinstance(c, TextContent) and c.text == ""):
+                return batch
+    return batch if pending else len(messages)
+
+
+def _answer_turn(assistants: list[Message], replies: list[Message], report: dict[str, list[str]]) -> list[Message]:
+    """Pair the results after a run of adjacent assistant messages with the individual messages that asked."""
+    batches = [
+        [c.id for c in message.content if isinstance(c, ToolUseContent) and not c.is_server_tool_use]
+        for message in assistants
+    ]
+    remaining = Counter(call_id for batch in batches for call_id in batch)
+    # Keep each receipt's position: parallel calls can finish in any order, including calls sharing an ID.
+    receipts: dict[str, list[tuple[int, Message, bool]]] = defaultdict(list)
+    rest: list[Message] = []
+    position = 0
+    after_content = False
+    for message in replies:
+        other = []
+        # A mixed message's metadata belongs to the text/files we keep in the conversation.
+        result_metadata = message.metadata or None
+        if result_metadata and any(not isinstance(c, ToolResultContent) for c in message.content):
+            result_metadata = None
+        for c in message.content:
+            if not isinstance(c, ToolResultContent):
+                other.append(c)
+                after_content = True
+                continue
+            if remaining[c.id] == 0:
+                report["dropped"].append(c.id)
+                continue
+            remaining[c.id] -= 1
+            single = len(message.content) == 1
+            receipt = message if single else Message(role="tool", content=[c], metadata=result_metadata)
+            moved = after_content or not single
+            receipts[c.id].append((position, receipt, moved))
+            position += 1
+        if len(other) == len(message.content):
+            rest.append(message)
+        elif other:
+            # Once its results are split off, the remaining text/files form a user message on both APIs.
+            rest.append(
+                Message(
+                    role="user" if message.role == "tool" else message.role,
+                    content=other,
+                    stop_reason=message.stop_reason,
+                    metadata=message.metadata or None,
+                )
+            )
+    answers: list[list[Message]] = [[] for _ in batches]
+    # If adjacent assistant messages reuse an ID and only one result follows, keep it with the closest
+    # call. Consume from the end so that when both have results their recorded order is preserved.
+    for index in reversed(range(len(batches))):
+        recorded = []
+        missing = []
+        for call_id in batches[index]:
+            if receipts[call_id]:
+                recorded.append(receipts[call_id].pop())
+            else:
+                missing.append(call_id)
+        for _, receipt, moved in sorted(recorded, key=lambda item: item[0]):
+            if moved or index < len(batches) - 1:
+                report["moved"].append(receipt.content[0].id)
+            answers[index].append(receipt)
+        report["answered"].extend(missing)
+        answers[index].extend(_interrupted_result(call_id) for call_id in missing)
+
+    rebuilt = []
+    for assistant, results in zip(assistants, answers, strict=True):
+        rebuilt.append(assistant)
+        rebuilt.extend(results)
+    return rebuilt + rest
+
+
+def _answer_every_call(memory: list[Message]) -> dict[str, list[str]] | None:
+    """Repair loaded history in place, keeping valid histories and their messages intact.
+
+    Anthropic merges adjacent assistant messages and adjacent user/tool messages. Chat Completions
+    requires a separate result immediately after the assistant message that issued each batch of calls.
+    Within each batch keep recorded results in their original order, then fill missing occurrences.
+    """
+    first = _first_unpaired(memory)
+    if first == len(memory):
+        return None
+    # Group by what providers see, but apply each repair to the stored messages. resolve_memory
+    # needs their original positions for token measurements and their identities for compaction.
+    visible: list[Message] = []
+    positions: list[int] = []
+    originals: dict[int, Message] = {}
+    for position in range(first, len(memory)):
+        message = memory[position]
+        cleaned = message.without_empty_text_blocks()
+        if cleaned is not None:
+            visible.append(cleaned)
+            positions.append(position)
+            if cleaned is not message:
+                originals[id(cleaned)] = message
+    report: dict[str, list[str]] = {"answered": [], "moved": [], "dropped": []}
+    rebuilt: list[Message] = []
+    copied = 0
+    start = 0
+    while start < len(visible):
+        split = start
+        while split < len(visible) and visible[split].role == "assistant":
+            split += 1
+        end = split
+        if split == start:
+            end += 1  # With no pending batch, only this message's stray results need dropping.
+        else:
+            while end < len(visible) and visible[end].role != "assistant":
+                end += 1
+        repaired = _answer_turn(visible[start:split], visible[split:end], report)
+        # Leave the common suffix in the original list, including any invisible messages in its gaps.
+        last = end - 1
+        while last > start and repaired and repaired[-1] is visible[last]:
+            repaired.pop()
+            last -= 1
+        rebuilt.extend(memory[copied : positions[start]])
+        rebuilt.extend(originals.get(id(message), message) for message in repaired)
+        copied = positions[last] + 1
+        start = _first_unpaired(visible, end)
+    rebuilt.extend(memory[copied:])
+    memory[:] = rebuilt
+    return report
 
 
 def _content_chars(c: TextContent | ToolUseContent | ToolResultContent) -> int:
@@ -814,7 +986,8 @@ If the file is relevant for the user query, USE the `read_skill` tool to get its
         Mutates memory in-place. Every tool_use the LLM emitted must have a corresponding
         tool_result before the next LLM call, otherwise the API rejects the request.
         Server tool_use (e.g. web_search) gets an inline error block; regular tool_use
-        gets a new tool-role message appended.
+        gets a new tool-role message appended. Then every call anywhere in the history is
+        answered at the head of the user turn after it (``_answer_every_call``).
         """
         if not memory:
             # A voice CONTINUE merge can pop every entry of a one-turn memory
@@ -862,6 +1035,15 @@ If the file is relevant for the user query, USE the `read_skill` tool to get its
                         }
                     )
                 )
+        # Every other call, anywhere in the history. A batch cut when only some of its calls had a result (a
+        # stop, a timeout or a restart while it ran: results are recorded one by one) leaves the rest with
+        # nothing: this turn would take them for calls waiting to be run (_find_pending_tool_uses) and run them
+        # after its prompt, a second time for one that had finished when the cut came. They are answered here,
+        # next to the results that were recorded. A history an earlier version stored that way holds such
+        # results behind a prompt: they are moved up to their call.
+        repaired = _answer_every_call(memory)
+        if repaired is not None:
+            logger.warning("Answered tool calls the history left without a result.", path=self._path, **repaired)
 
     async def resolve_memory(self) -> None:
         """Resolve conversation memory from previous agent trace."""
