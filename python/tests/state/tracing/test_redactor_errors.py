@@ -6,7 +6,9 @@ flush), so ``put()`` hands them an error that names the redactor's exception cla
 """
 
 import asyncio
+import copy
 import logging
+import pickle
 import time
 import traceback
 
@@ -39,7 +41,7 @@ def failing_redactor(value):
     return value
 
 
-def make_storage(**config):
+def make_storage(redactor=failing_redactor, **config):
     class Storage(TracingProvider):
         stored: list[str] = []
 
@@ -52,7 +54,7 @@ def make_storage(**config):
             cls.stored.append(run_context.id)
 
     Storage.stored = []
-    return Storage.configured(_trace_redactor=failing_redactor, **config)
+    return Storage.configured(_trace_redactor=redactor, **config)
 
 
 @pytest.fixture
@@ -129,6 +131,34 @@ async def test_the_error_put_raises_names_the_class_and_carries_nothing_of_the_m
     assert MARKER not in repr(error)
     assert MARKER not in "".join(traceback.format_exception(error))
     assert storage.stored == []  # fail closed: no unredacted copy stored instead
+
+
+async def test_put_preserves_trace_iteration_errors():
+    def add_child_during_copy(value):
+        # Add a span between iterator steps, as a second thread can do during a save.
+        if "child" not in run_context._trace:
+            run_context._trace["child"] = Span(path="worker.child", call_id="child", parent_call_id="root", t0=1)
+        return value
+
+    storage = make_storage(redactor=add_child_during_copy)
+    run_context = RunContext(tracing_provider=storage)
+    run_context._trace["root"] = Span(path="worker", call_id="root", t0=0)
+
+    with pytest.raises(RuntimeError, match="dictionary changed size during iteration"):
+        await storage.put(run_context)
+    assert storage.stored == []
+
+
+@pytest.mark.parametrize(
+    "round_trip", [copy.copy, lambda error: pickle.loads(pickle.dumps(error))], ids=["copy", "pickle"]
+)
+def test_redaction_error_round_trip(round_trip):
+    error = TraceRedactionError(ValueError)
+    restored = round_trip(error)
+
+    assert type(restored) is TraceRedactionError
+    assert restored.error_type is ValueError
+    assert str(restored) == str(error)
 
 
 async def test_a_sync_save_fails_closed_and_logs_nothing_of_the_redactors_message(logged, caplog):

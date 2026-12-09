@@ -78,16 +78,22 @@ class TraceRedactionError(RuntimeError):
             "(its message is not shown: it may quote the value being redacted)."
         )
 
+    def __reduce__(self) -> tuple:
+        return type(self), (self.error_type,), self.__dict__
+
 
 def _redacted_or_refused(trace: Trace, redact: Callable[[Any], Any]) -> Trace:
     """``_redacted_trace``, or a :class:`TraceRedactionError` when the redactor raises."""
-    try:
-        return _redacted_trace(trace, redact)
-    except Exception as error:
-        error_type = type(error)
-    # Raised outside the handler, so the redactor's exception is neither this one's __cause__ nor its
-    # __context__ (``from None`` only hides the context): nothing that walks the chain reaches its message.
-    raise TraceRedactionError(error_type)
+
+    def redact_value(value: Any) -> Any:
+        try:
+            return redact(value)
+        except Exception as error:
+            error_type = type(error)
+        # Raise outside the handler to keep the redactor's message out of the exception chain.
+        raise TraceRedactionError(error_type)
+
+    return _redacted_trace(trace, redact_value)
 
 
 class Exporter(ABC):
