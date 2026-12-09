@@ -642,6 +642,64 @@ class TestNextTurn:
         await run(agent, prompt="next", parent_id=first.id)
         assert tails[0] == tail
 
+    @pytest.mark.parametrize(
+        ("api", "usage_key", "expected_tail"),
+        [
+            ("chat_completions", "openai/model:input_text_tokens", ["newly visible", "next"]),
+            ("responses", "openai/model:input_text_tokens", ["next"]),
+            ("messages", "anthropic/model:input_tokens", ["next"]),
+            # Old traces can distinguish native Anthropic from a Chat Completions proxy serving Claude.
+            (None, "anthropic/model:input_tokens", ["next"]),
+            (None, "anthropic/model:input_text_tokens", ["newly visible", "next"]),
+            (None, "openai/model:input_text_tokens", ["newly visible", "next"]),
+        ],
+    )
+    async def test_split_result_respects_the_api_that_measured_it(self, monkeypatch, api, usage_key, expected_tail):
+        agent = Agent(
+            name="agent", model=TestModel(), tracing_provider=InMemoryTracingProvider, memory_compaction=lambda m: m
+        )
+        first, _ = await run(agent)
+        result = ToolResultContent(id="x", content=[TextContent(text="ok")])
+        mixed = Message(role="user", content=[TextContent(text="newly visible"), result])
+        assert mixed.to_openai_chat_completions_input() == result.to_openai_chat_completions_input()
+        parent = root(first)
+        parent.memory = [Message(role="assistant", content=[ToolUseContent(id="x", name="t", input={})]), mixed]
+        measurement = {"usage": {usage_key: 10}, "messages": 2}
+        if api is not None:
+            measurement["model_api"] = api
+        parent.metadata["context_measurement"] = measurement
+        assert await self._estimated_tail(agent, first, monkeypatch) == expected_tail
+        assert measurement["messages"] == 2
+
+    async def test_repair_keeps_an_unmeasured_occurrence_of_the_same_message(self, monkeypatch):
+        agent = Agent(
+            name="agent", model=TestModel(), tracing_provider=InMemoryTracingProvider, memory_compaction=lambda m: m
+        )
+        first, _ = await run(agent)
+        shared = Message.validate("reused prompt")
+        parent = root(first)
+        parent.memory = [
+            Message(role="assistant", content=[ToolUseContent(id=i, name="t", input={}) for i in ("x", "y")]),
+            Message(role="tool", content=[ToolResultContent(id=i, content=[]) for i in ("x", "y")]),
+            shared,
+            shared,
+        ]
+        parent.metadata["context_measurement"] = {"usage": {"anthropic/model:input_tokens": 10}, "messages": 3}
+        assert await self._estimated_tail(agent, first, monkeypatch) == ["reused prompt", "next"]
+
+    @staticmethod
+    async def _estimated_tail(agent, first, monkeypatch):
+        tails = []
+
+        async def capture(_self, span, *, measurement, tail=None):
+            if measurement is not None:
+                messages = [*span.memory, *(tail or [])]
+                tails.append([m.collect_text() for m in messages[measurement["messages"] :]])
+
+        monkeypatch.setattr(Agent, "_maybe_compact_memory", capture)
+        await run(agent, prompt="next", parent_id=first.id)
+        return tails[0]
+
     async def test_a_turn_that_ends_past_the_ratio_hands_its_compaction_to_the_next(self):
         summarizer = Summarizer(released=False)
         agent = make_agent(summarizer, steps=2, memory_compaction_prepare_ratio=0.3)  # 6 messages at the end
