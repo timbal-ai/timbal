@@ -780,13 +780,17 @@ def _interrupted_result(call_id: str) -> Message:
     )
 
 
-def _tool_results_paired(messages: list[Message]) -> bool:
-    """Fast path for histories already valid on both wire formats."""
+def _first_unpaired(messages: list[Message], start: int = 0) -> int:
+    """Index of the first batch or stray result needing repair, or the end of a valid history."""
     pending: dict[str, int] = {}
-    for message in messages:
+    batch = start
+    for index in range(start, len(messages)):
+        message = messages[index]
         if message.role == "assistant":
             if pending and message.without_empty_text_blocks() is not None:
-                return False
+                return batch
+            if not pending:
+                batch = index
             for c in message.content:
                 if isinstance(c, ToolUseContent) and not c.is_server_tool_use:
                     pending[c.id] = pending.get(c.id, 0) + 1
@@ -801,14 +805,14 @@ def _tool_results_paired(messages: list[Message]) -> bool:
             if isinstance(c, ToolResultContent):
                 count = pending.get(c.id, 0)
                 if not count or len(message.content) > 1:
-                    return False
+                    return batch if pending else index
                 if count == 1:
                     del pending[c.id]
                 else:
                     pending[c.id] = count - 1
             elif pending and not (isinstance(c, TextContent) and c.text == ""):
-                return False
-    return not pending
+                return batch
+    return batch if pending else len(messages)
 
 
 def _answer_turn(assistants: list[Message], replies: list[Message], report: dict[str, list[str]]) -> list[Message]:
@@ -887,10 +891,22 @@ def _answer_every_call(memory: list[Message]) -> dict[str, list[str]] | None:
     requires a separate result immediately after the assistant message that issued each batch of calls.
     Within each batch keep recorded results in their original order, then fill missing occurrences.
     """
-    if _tool_results_paired(memory):
+    first = _first_unpaired(memory)
+    if first == len(memory):
         return None
-    # Empty messages are discarded by resolve_memory. They cannot separate a call from a recorded result.
-    visible = [cleaned for message in memory if (cleaned := message.without_empty_text_blocks()) is not None]
+    # Group by what providers see, but apply each repair to the stored messages. resolve_memory
+    # needs their original positions for token measurements and their identities for compaction.
+    visible: list[Message] = []
+    positions: list[int] = []
+    originals: dict[int, Message] = {}
+    for position in range(first, len(memory)):
+        message = memory[position]
+        cleaned = message.without_empty_text_blocks()
+        if cleaned is not None:
+            visible.append(cleaned)
+            positions.append(position)
+            if cleaned is not message:
+                originals[id(cleaned)] = message
     report: dict[str, list[str]] = {"answered": [], "moved": [], "dropped": []}
     rebuilt: list[Message] = []
     copied = 0
@@ -900,14 +916,22 @@ def _answer_every_call(memory: list[Message]) -> dict[str, list[str]] | None:
         while split < len(visible) and visible[split].role == "assistant":
             split += 1
         end = split
-        while end < len(visible) and visible[end].role != "assistant":
-            end += 1
-        if not _tool_results_paired(visible[start:end]):
-            rebuilt.extend(visible[copied:start])
-            rebuilt.extend(_answer_turn(visible[start:split], visible[split:end], report))
-            copied = end
-        start = end
-    rebuilt.extend(visible[copied:])
+        if split == start:
+            end += 1  # With no pending batch, only this message's stray results need dropping.
+        else:
+            while end < len(visible) and visible[end].role != "assistant":
+                end += 1
+        repaired = _answer_turn(visible[start:split], visible[split:end], report)
+        # Leave the common suffix in the original list, including any invisible messages in its gaps.
+        last = end - 1
+        while last > start and repaired and repaired[-1] is visible[last]:
+            repaired.pop()
+            last -= 1
+        rebuilt.extend(memory[copied : positions[start]])
+        rebuilt.extend(originals.get(id(message), message) for message in repaired)
+        copied = positions[last] + 1
+        start = _first_unpaired(visible, end)
+    rebuilt.extend(memory[copied:])
     memory[:] = rebuilt
     return report
 

@@ -266,6 +266,33 @@ class TestAnswerEveryCall:
         assert all(m is v for m, v in zip(memory, valid, strict=True))
         assert _answer_every_call([]) is None
 
+    def test_partial_repair_preserves_the_original_messages_around_it(self):
+        prefix = [
+            user(""),
+            Message(role="user", content=[TextContent(text="old prompt"), TextContent(text="")]),
+            assistant(("old", "read")),
+            Message(role="tool", content=[TextContent(text=""), *result("old").content]),
+            user(""),
+        ]
+        suffix = [
+            assistant(text="done"),
+            Message(role="user", content=[TextContent(text=""), TextContent(text="next prompt")]),
+            user(""),
+        ]
+        call, prompt, receipt = assistant(("late", "build")), user("status?"), result("late", "built")
+        memory = [*prefix, call, prompt, receipt, *suffix]
+        assert _answer_every_call(memory) == {"answered": [], "moved": ["late"], "dropped": []}
+        assert memory == [*prefix, call, receipt, prompt, *suffix]  # the original Message instances
+        assert _answer_every_call(memory) is None
+
+    def test_inserting_a_missing_result_preserves_the_following_assistant_messages(self):
+        call = assistant(("cut", "build"))
+        tail = [assistant(text="first"), user(""), assistant(text="second")]
+        memory = [call, *tail]
+        assert _answer_every_call(memory) == {"answered": ["cut"], "moved": [], "dropped": []}
+        assert memory[0] is call and memory[1].content[0].interrupted
+        assert memory[2:] == tail
+
 
 PROVIDERS = ["in_memory", "jsonl", "sqlite"]
 
