@@ -16,6 +16,8 @@ class ToolResultContent(BaseContent):
     type: Literal["tool_result"] = "tool_result"
     id: str
     content: list[TextContent | FileContent]
+    interrupted: bool | None = None
+    """Whether this is a runtime placeholder for a missing outcome. Older traces lack this flag."""
     pinned: bool = False
     """When True, memory compaction must never drop or truncate this result (nor orphan its
     paired tool_use). Used to keep durable context — e.g. loaded skill documentation — alive

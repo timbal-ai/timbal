@@ -63,6 +63,39 @@ def _redacted_trace(trace: Trace, redact: Callable[[Any], Any]) -> Trace:
     return out
 
 
+class TraceRedactionError(RuntimeError):
+    """A provider's ``_trace_redactor`` raised, so nothing was stored or exported.
+
+    It names only the class of the redactor's exception (``error_type``). The message is left out: a
+    redactor that fails on a value can quote it (``ValueError(f"cannot scrub {text}")``), and the save's
+    failure is logged.
+    """
+
+    def __init__(self, error_type: type[BaseException]) -> None:
+        self.error_type = error_type
+        super().__init__(
+            f"The trace redactor raised {error_type.__name__}, so nothing was stored "
+            "(its message is not shown: it may quote the value being redacted)."
+        )
+
+    def __reduce__(self) -> tuple:
+        return type(self), (self.error_type,), self.__dict__
+
+
+def _redacted_or_refused(trace: Trace, redact: Callable[[Any], Any]) -> Trace:
+    """``_redacted_trace``, or a :class:`TraceRedactionError` when the redactor raises."""
+
+    def redact_value(value: Any) -> Any:
+        try:
+            return redact(value)
+        except Exception as error:
+            error_type = type(error)
+        # Raise outside the handler to keep the redactor's message out of the exception chain.
+        raise TraceRedactionError(error_type)
+
+    return _redacted_trace(trace, redact_value)
+
+
 class Exporter(ABC):
     """Abstract base class for trace exporters.
 
@@ -320,12 +353,16 @@ class TracingProvider(ABC):
         Calls ``_store()`` first, then calls each exporter in ``_exporters``
         in order. Exporter exceptions are silenced so they never break a run.
 
+        A ``_trace_redactor`` that raises fails the save before anything is stored or
+        exported, with a :class:`TraceRedactionError` that does not carry its message.
+
         Args:
             run_context: The current run context. Persist ``run_context._trace``
                          keyed by ``run_context.id``.
         """
         if cls._trace_redactor is not None:
-            run_context = _RedactedRunContextView(run_context, _redacted_trace(run_context._trace, cls._trace_redactor))
+            trace = _redacted_or_refused(run_context._trace, cls._trace_redactor)
+            run_context = _RedactedRunContextView(run_context, trace)
         await cls._store(run_context)
         for exporter in cls._exporters:
             try:

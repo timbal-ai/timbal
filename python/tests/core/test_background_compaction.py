@@ -10,7 +10,7 @@ from timbal.core.test_model import TestModel
 from timbal.state import set_call_id, set_parent_call_id, set_run_context
 from timbal.state.context import RunContext
 from timbal.state.tracing.providers import InMemoryTracingProvider
-from timbal.types.content import TextContent, ToolUseContent
+from timbal.types.content import TextContent, ToolResultContent, ToolUseContent
 from timbal.types.message import Message
 
 SUMMARY = "[summary]"
@@ -546,6 +546,29 @@ class TestTheLoopAndTheTurnAreNotHeld:
 
 
 class TestNextTurn:
+    async def test_repair_after_measured_history_keeps_the_unmeasured_tail(self, monkeypatch):
+        agent = Agent(
+            name="agent", model=TestModel(), tracing_provider=InMemoryTracingProvider, memory_compaction=lambda m: m
+        )
+        first, _ = await run(agent)
+        root(first).memory = [
+            Message.validate(""),
+            Message.validate("measured"),
+            Message.validate("not yet measured"),
+            Message(role="tool", content=[ToolResultContent(id="orphan", content=[])]),
+        ]
+        root(first).metadata["context_measurement"] = {"usage": {"test/model:input_text_tokens": 10}, "messages": 2}
+        tails = []
+
+        async def check_measurement(_self, span, *, measurement, tail=None):
+            if measurement is not None:
+                messages = [*span.memory, *(tail or [])]
+                tails.append([m.collect_text() for m in messages[measurement["messages"] :]])
+
+        monkeypatch.setattr(Agent, "_maybe_compact_memory", check_measurement)
+        await run(agent, prompt="next", parent_id=first.id)
+        assert tails[0] == ["not yet measured", "next"]
+
     async def test_a_turn_that_ends_past_the_ratio_hands_its_compaction_to_the_next(self):
         summarizer = Summarizer(released=False)
         agent = make_agent(summarizer, steps=2, memory_compaction_prepare_ratio=0.3)  # 6 messages at the end
@@ -648,11 +671,17 @@ class TestNextTurn:
         assert root(second).memory[0].collect_text() == SUMMARY  # waited, and took it
 
     @pytest.mark.parametrize(
-        "prompt",
-        ["go", Message(role="user", content=[TextContent(text=""), TextContent(text="go")])],
-        ids=["a plain prompt", "a prompt with an empty text block"],
+        "prompt, repair_tail",
+        [
+            ("go", False),
+            (Message(role="user", content=[TextContent(text=""), TextContent(text="go")]), False),
+            (Message(role="user", content=[TextContent(text=""), TextContent(text="go")]), True),
+        ],
+        ids=["plain prompt", "empty text block", "empty text block and a later repair"],
     )
-    async def test_a_turn_crossing_the_hard_ratio_takes_the_one_before_instead_of_compacting_inline(self, prompt):
+    async def test_a_turn_crossing_the_hard_ratio_takes_the_one_before_instead_of_compacting_inline(
+        self, prompt, repair_tail
+    ):
         """Turn two starts below the hard ratio, so it does not wait; its tool results then take it past. It takes
         the compaction turn one is still preparing, not a second one of the same history next to it. Also when
         loading the history cleaned a message of it (a prompt stored with an empty text block): the turn then
@@ -683,6 +712,9 @@ class TestNextTurn:
             max_iter=30,
         )
         first, _ = await run(agent, prompt=prompt)  # 6 messages: past the prepare ratio, held at the summarizer
+        if repair_tail:
+            # A stray result after the prefix already being compacted must not invalidate that handoff.
+            root(first).memory.append(Message(role="tool", content=[ToolResultContent(id="orphan", content=[])]))
         asyncio.get_running_loop().call_later(0.3, release.set)
         second, output = await run(agent, prompt="more", parent_id=first.id)  # 7, then 15 after four tool results
         assert peak == 1 and sizes[0] == 6
