@@ -626,6 +626,54 @@ class TestTheMemoryAPauseStores:
         assert out.status.code == "success"
         assert ran == ["K"]
 
+    @pytest.mark.parametrize("store", ["sqlite", "jsonl"])
+    async def test_a_compactor_that_trims_in_place_and_asks(self, store, tmp_path):
+        """A compactor trims a message in place, then asks the user something, while a resume compacts: the pause
+        stores no memory, and the run that answers compacts the memory of the run it continues again, not what the
+        compactor had made of it (trimmed twice, the model lost two lines). Not on in-memory tracing, which keeps
+        the message objects themselves: an edit in place reaches the run this one continues there too."""
+        from timbal.state import suspend
+
+        provider = tracing(store, tmp_path)
+        asking, seen = [], []
+
+        def trims_and_asks(memory):
+            if asking:
+                for content in memory[0].content:
+                    if isinstance(content, TextContent):
+                        content.text = content.text.split("\n", 1)[1]
+                suspend({"question": "Trimmed the first line. Go on?"})
+                asking.clear()
+            return memory
+
+        answers = iter([binding.call("lookup", key="K"), "done"])
+
+        def model(messages):
+            seen.append(" ".join(message.collect_text() for message in messages))
+            return next(answers)
+
+        tool = Tool(name="lookup", handler=lambda key: f"found {key}", requires_approval=True)
+        agent = Agent(
+            name="bot",
+            model=TestModel(handler=model),
+            tools=[tool],
+            memory_compaction=trims_and_asks,
+            memory_compaction_ratio=0,
+            tracing_provider=provider,
+        )
+        fresh(provider=provider)
+        events, first = await binding.run(agent, prompt="first line\nsecond line\nthird line")
+        approval = next(e for e in events if isinstance(e, ApprovalEvent))
+        asking.append(True)
+        fresh(first.run_id, provider=provider)
+        events, second = await binding.run(agent, resume={approval.approval_id: True})
+        question = next(e for e in events if isinstance(e, InteractionEvent))
+        fresh(second.run_id, provider=provider)
+        _, out = await binding.run(agent, resume={approval.approval_id: True, question.interaction_id: "yes"})
+        assert out.status.code == "success"
+        assert "second line" in seen[-1]
+        assert "first line" not in seen[-1]
+
     @pytest.mark.parametrize("store", ["memory", "sqlite", "jsonl"])
     async def test_a_compactor_that_fails_between_steps(self, store, tmp_path):
         """A compactor fails between two steps of a turn, while the step's call and its result are out of the memory

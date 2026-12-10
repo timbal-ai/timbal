@@ -2002,6 +2002,67 @@ class TestOwnerRoundTwo:
         assert out.status.code == "success"
         assert len({r["message_id"] for r in received}) == 1
 
+    async def test_a_compactor_that_asks_on_a_resume_reads_no_more_in_a_directory(self):
+        """A compactor asks the user something while a resume compacts its memory: in a directory the question goes
+        out after the one read of the paused run that resolving the memory made, as outside one (review of #388:
+        the pause read it again to match send ids to the memory, and with a slow store the turn timed out before
+        the question was shown)."""
+        from timbal.state import suspend
+        from timbal.types.events import InteractionEvent
+
+        class Counting(InMemoryTracingProvider):
+            reads = 0
+
+            @classmethod
+            async def get(cls, run_context):
+                Counting.reads += 1
+                return await super().get(run_context)
+
+        async def reads(in_a_directory: bool) -> int:
+            asking = []
+
+            def asks(memory):
+                if asking:
+                    suspend({"question": "Compact the history?"})
+                return memory
+
+            pay = Message(
+                role="assistant", content=[ToolUseContent(id="t-pay", name="pay", input={})], stop_reason="tool_use"
+            )
+            alice = Agent(
+                name="alice",
+                model=TestModel(responses=[pay, "done"]),
+                tools=[Tool(name="pay", handler=lambda: "paid", requires_approval=True)],
+                memory_compaction=asks,
+                memory_compaction_ratio=0,
+                tracing_provider=Counting,
+            )
+            membership = None
+            if in_a_directory:
+                directory = AgentDirectory()
+                directory.add_remote("bob", RemotePeer(url="https://bots.example", session_id="s"))
+                membership = directory.join(ChatSession(alice), "alice")
+
+            def begin(parent_id=None):
+                context = RunContext(parent_id=parent_id, tracing_provider=Counting)
+                context._peer = membership
+                set_run_context(context)
+                set_call_id(None)
+                set_parent_call_id(None)
+                return context
+
+            context = begin()
+            events = [e async for e in alice(prompt="go")]
+            approval = next(e for e in events if isinstance(e, ApprovalEvent))
+            asking.append(True)
+            begin(context.id)
+            Counting.reads = 0
+            events = [e async for e in alice(prompt="go", resume={approval.approval_id: True})]
+            assert any(isinstance(e, InteractionEvent) for e in events)
+            return Counting.reads
+
+        assert await reads(in_a_directory=True) == await reads(in_a_directory=False)
+
     def test_a_recipient_loop_that_closes_before_running_the_receive_settles_the_sender(self, caplog):
         """[P2] The hand-over succeeded while the recipient's loop was stopping, and the loop closed before its next
         callbacks: the receive never started, and the sender waited for good."""

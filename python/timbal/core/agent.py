@@ -2455,10 +2455,19 @@ If the file is relevant for the user query, USE the `read_skill` tool to get its
                 kept = sum(1 for m in covered if m.without_empty_text_blocks() is not None)
                 measurement = {**measurement, "messages": kept}
             memory_before = current_span.memory
-            if not is_resume:
-                await self._maybe_compact_memory(current_span, measurement=measurement)
-            else:
-                await self._compact_on_resume(current_span, measurement=measurement)
+            try:
+                if not is_resume:
+                    await self._maybe_compact_memory(current_span, measurement=measurement)
+                else:
+                    await self._compact_on_resume(current_span, measurement=measurement)
+            except BaseException:
+                # A compactor that leaves (a question it asks, a gate, a failure, a cancellation): the turn is cut
+                # before its memory is assembled and stores none, as a turn cut earlier does, on every provider. The
+                # run that answers it, or the next turn, resolves it again from the run this one continues (the ids
+                # of its sends were carried above, for that memory), never from what the compactor had made of it:
+                # in place, a compactor that trims would trim twice. Nothing is read for the pause either.
+                current_span.memory = None
+                raise
             if measurement is not None:
                 # Compaction keeps the usage as an upper bound and shifts the boundary by what it removed.
                 removed = len(memory_before) - len(current_span.memory)
