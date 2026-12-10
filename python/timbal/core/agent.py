@@ -49,6 +49,7 @@ from ..errors import (
     ModelOutputTruncated,
     PauseRequired,
     RunCancelled,
+    Suspend,
     bail,
 )
 from ..guardrails.apply import (
@@ -5213,12 +5214,11 @@ If the file is relevant for the user query, USE the `read_skill` tool to get its
 
         try:
             await self.resolve_memory()
-        except BaseException:
-            # An override that leaves after super() (a question it asks): the ids of the turn's sends, for the calls
-            # that wait in the memory it leaves, which the run that resumes this one replays as the same messages.
-            read = getattr(current_span, "_parent_read", _PARENT_NOT_READ)
-            if read is not _PARENT_NOT_READ and read is not _PARENT_UNREADABLE and current_span.parent_call_id is None:
-                self._carry_sent_ids(current_span, read, current_span.memory)
+        except (Suspend, PauseRequired):
+            # An override that pauses after super() (a question it asks): the ids of the turn's sends, carried for the
+            # calls that wait in the memory it leaves, as the handler would have, which the run that resumes this one
+            # replays as the same messages. Only for a pause: a turn that fails or is cancelled is not resumed.
+            await self._paused_calls(run_context, current_span)
             raise
         # Not its return value: an override that does not hand it on would turn a resume's checks off (#386).
         paused_calls = await self._paused_calls(run_context, current_span)

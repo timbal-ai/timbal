@@ -1846,14 +1846,16 @@ class TestOwnerRoundTwo:
         await alice(messages=partial, resume={approval.approval_id: True}).collect()
         assert len(received) == 2 and received[0]["message_id"] == received[1]["message_id"]
 
-    @pytest.mark.parametrize("via", ["memory", "messages", "put_back"])
+    @pytest.mark.parametrize("via", ["memory", "messages", "put_back", "put_back_unread", "pre_hook"])
     async def test_a_send_keeps_its_id_past_a_pause_in_an_override(self, monkeypatch, via):
         """The resume's override of ``resolve_memory`` asks the user something after ``super()``: the run pauses
         before the handler starts. The ids are carried as the memory is resolved (from the paused run the agent
-        reads, or the one a caller's ``messages=`` history continues), and again for the memory the override leaves
-        (``put_back``: the caller's history holds only part of the batch, the override puts the send back), so the
-        run that answers the question still replays the send under its id (review of #388: carried only by the
-        handler, the send went out twice)."""
+        reads, or the one a caller's ``messages=`` history continues), and again, as the handler does, for the
+        memory the run pauses with, reading the paused run if nothing was read of it yet: ``put_back``, the
+        caller's history holds only part of the batch and the override puts the send back; ``put_back_unread``,
+        no call waits in it at all; ``pre_hook``, the application's pre-hook set the memory. So the run that
+        answers the question still replays the send under its id (review of #388 and Cursor Bugbot: carried only
+        by the handler, or only from what resolution read, the send went out twice)."""
         from timbal.state import suspend
         from timbal.types.events import InteractionEvent
 
@@ -1861,7 +1863,7 @@ class TestOwnerRoundTwo:
         remote_bob(monkeypatch, received, answer)
         send = ToolUseContent(id="t-send", name="send_to_agent", input={"to": "bob", "message": "refund order 7"})
         pay = ToolUseContent(id="t-pay", name="pay", input={})
-        asking, whole = [], []
+        asking, whole, preset = [], [], []
 
         class AsksFirst(Agent):
             async def resolve_memory(self):
@@ -1871,10 +1873,15 @@ class TestOwnerRoundTwo:
                 if asking:
                     suspend({"question": "Go on?"})
 
+        def from_the_app():
+            if preset:
+                get_run_context().current_span().memory = list(preset)
+
         alice = AsksFirst(
             name="alice",
             model=TestModel(responses=[Message(role="assistant", content=[send, pay], stop_reason="tool_use"), "done"]),
             tools=[Tool(name="pay", handler=lambda: "paid", requires_approval=True)],
+            pre_hook=from_the_app,
             tracing_provider=InMemoryTracingProvider,
         )
         directory = AgentDirectory()
@@ -1898,8 +1905,14 @@ class TestOwnerRoundTwo:
         elif via == "put_back":
             whole[:] = history
             kwargs = {"messages": [*history[:-1], Message(role="assistant", content=[pay], stop_reason="tool_use")]}
+        elif via == "put_back_unread":
+            whole[:] = history
+            kwargs = {"messages": [*history[:-1], Message(role="assistant", content=[TextContent(text="one moment")])]}
+        elif via == "pre_hook":
+            preset[:] = history
         events = [e async for e in alice(resume={approval.approval_id: True}, **kwargs)]
         whole.clear()
+        preset.clear()
         question = next(e for e in events if isinstance(e, InteractionEvent))
         assert len(received) == 1
         fresh(second.id, peer=membership)
