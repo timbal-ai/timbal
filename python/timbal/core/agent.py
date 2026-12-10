@@ -15,7 +15,7 @@ import time
 import traceback
 import weakref
 from collections import Counter, defaultdict
-from collections.abc import AsyncGenerator, Awaitable, Callable, Collection, Coroutine, Mapping, Sequence
+from collections.abc import AsyncGenerator, Awaitable, Callable, Collection, Coroutine, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from functools import cached_property, partial
 from pathlib import Path
@@ -1040,40 +1040,54 @@ def _measured_after_compaction(before: list[Message], measured: int, compacted: 
     """Keep the original unmeasured tail in the estimate, including copies moved ahead of an appended note."""
     unmeasured = before[measured:]
     end = max(0, len(compacted) - len(unmeasured))
-    if not unmeasured or not end:
+    if not unmeasured or not end or before == compacted:
         return end
     waiting = {id(message) for message in unmeasured}
     end = next((i for i in range(end) if id(compacted[i]) in waiting), end)
-    tail_blocks = [block for message in unmeasured for block in _tool_blocks(message)]
-    remaining = Counter((block.type, block.id) for block in tail_blocks)
-    if not remaining or not end:
+    tail_blocks = [pair for message in unmeasured for pair in _context_block_keys(message)]
+    if not tail_blocks or not end:
         return end
 
-    # Compactors may rebuild both the message and its blocks. A call id is only unique within a batch.
-    # For ids used on both sides of the boundary, reserve the latest occurrences for the unmeasured tail.
-    # Scan even beyond end: a protected result there already accounts for one of those occurrences.
-    measured_blocks = defaultdict(set)
+    # Match surviving blocks by identity first. For rebuilt blocks, text can repeat and tool IDs can be reused
+    # across turns. Keep a count on both sides so a copy added after the prompt cannot advance the measurement.
+    tail_left = Counter(key for key, _ in tail_blocks)
+    tail_ids = {block_id for _, block_id in tail_blocks}
+    measured_left = Counter()
+    measured_ids = set()
     for message in before[:measured]:
-        for block in _tool_blocks(message):
-            key = (block.type, block.id)
-            if key in remaining:
-                measured_blocks[key].add(id(block))
-    waiting_blocks = {id(block) for block in tail_blocks}
-    for i in range(len(compacted) - 1, -1, -1):
-        for block in _tool_blocks(compacted[i]):
-            key = (block.type, block.id)
-            if key not in remaining:
+        for key, block_id in _context_block_keys(message):
+            if key in tail_left:
+                measured_left[key] += 1
+                measured_ids.add(block_id)
+    rebuilt = defaultdict(list)
+    for i, message in enumerate(compacted):
+        for key, block_id in _context_block_keys(message):
+            if key not in tail_left:
                 continue
-            if key in measured_blocks and id(block) not in waiting_blocks:
-                if id(block) in measured_blocks[key] or remaining[key] <= 0:
-                    continue
-            end = min(end, i)
-            remaining[key] -= 1
+            if key not in measured_left or (block_id in tail_ids and block_id not in measured_ids):
+                tail_left[key] -= 1
+                end = min(end, i)
+            elif block_id in measured_ids and block_id not in tail_ids and measured_left[key] > 0:
+                measured_left[key] -= 1
+            else:
+                rebuilt[key].append(i)
+
+    for key, indices in rebuilt.items():
+        # In history order, only the earliest copies can use the remaining measured occurrences. Reserve enough
+        # copies for the original unmeasured occurrences, even if compaction removed some earlier messages.
+        covered = max(0, min(measured_left[key], len(indices) - tail_left[key]))
+        if covered < len(indices):
+            end = min(end, indices[covered])
     return end
 
 
-def _tool_blocks(message: Message) -> list[ToolUseContent | ToolResultContent]:
-    return [block for block in message.content if isinstance(block, (ToolUseContent, ToolResultContent))]
+def _context_block_keys(message: Message) -> Iterator[tuple[tuple[str, ...], int]]:
+    """Content counted by the context estimator, with a key that survives rebuilding the block."""
+    for block in message.content:
+        if isinstance(block, TextContent):
+            yield (block.type, message.role, block.text), id(block)
+        elif isinstance(block, (ToolUseContent, ToolResultContent)):
+            yield (block.type, block.id), id(block)
 
 
 def _has_context_token_usage(usage: dict | None) -> bool:

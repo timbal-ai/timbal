@@ -2292,7 +2292,9 @@ class TestContextWindowTriggering:
         InMemoryTracingProvider._storage.clear()
 
     @pytest.mark.asyncio
-    @pytest.mark.parametrize("how", ["append", "drop-and-append", "prepend", "summary"])
+    @pytest.mark.parametrize(
+        "how", ["append", "drop-and-append", "prepend", "summary", "copy-prompt", "copy-prompt-and-blocks"]
+    )
     async def test_compactor_note_keeps_an_unmeasured_prompt_in_the_retry_estimate(
         self, how, monkeypatch, tmp_path
     ) -> None:
@@ -2318,6 +2320,14 @@ class TestContextWindowTriggering:
                 return memory
             if how == "drop-and-append":
                 memory.pop(0)
+            if how in {"copy-prompt", "copy-prompt-and-blocks"}:
+                prompt = memory[-1]
+                content = (
+                    [block.model_copy(deep=True) for block in prompt.content]
+                    if how.endswith("blocks")
+                    else prompt.content
+                )
+                memory[-1] = Message(role=prompt.role, content=content, metadata={"normalized": True})
             memory.append(_msg_user("Compaction note"))
             return memory
 
@@ -2352,7 +2362,15 @@ class TestContextWindowTriggering:
         assert compactions == 2
         # Where the long prompt is in the compacted history: Hello, ok, prompt, note | ok, prompt, note | note,
         # Hello, ok, prompt | summary, ok, prompt.
-        assert measurement["messages"] == {"append": 2, "drop-and-append": 1, "prepend": 3, "summary": 2}[how]
+        assert measurement["messages"] == {"drop-and-append": 1, "prepend": 3}.get(how, 2)
+
+    def test_repeated_text_in_rebuilt_messages_preserves_the_measured_prefix(self) -> None:
+        from timbal.core.agent import _measured_after_compaction
+
+        before = [_msg_user("again"), _msg_assistant_text("again"), _msg_user("again")]
+        # The first exchange was measured. The compactor copies all messages and appends the prompt a second time.
+        compacted = [_msg_user("again"), _msg_assistant_text("again"), _msg_user("again"), _msg_user("again")]
+        assert _measured_after_compaction(before, 2, compacted) == 2
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
