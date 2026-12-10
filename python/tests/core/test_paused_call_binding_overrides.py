@@ -21,7 +21,7 @@ from timbal.state.context import RunContext
 from timbal.state.tracing.providers import InMemoryTracingProvider
 from timbal.state.tracing.span import Span
 from timbal.types.content import TextContent
-from timbal.types.events import ApprovalEvent
+from timbal.types.events import ApprovalEvent, InteractionEvent
 from timbal.types.message import Message
 
 from . import test_paused_call_binding as binding
@@ -453,3 +453,138 @@ class TestTheSpanLetsGoOfTheRunItContinues:
             assert out.status.code == ("error" if leaves == "fails" else "cancelled")
             spans.append(binding.memory_of(out)[1])
         assert [spans_held(span) for span in spans] == [[], [], []]
+
+
+def tracing(store: str, tmp_path):
+    if store == "sqlite":
+        from timbal.state.tracing.providers import SqliteTracingProvider
+
+        return SqliteTracingProvider.configured(_path=tmp_path / "traces.db")
+    if store == "jsonl":
+        from timbal.state.tracing.providers import JsonlTracingProvider
+
+        return JsonlTracingProvider.configured(_path=tmp_path / "traces.jsonl")
+    return InMemoryTracingProvider
+
+
+class TestTheMemoryAPauseStores:
+    """What a turn that an override of ``resolve_memory`` pauses (a question it asks after ``super()``) stores of the
+    memory it pauses with, for the run that answers it (review of #388)."""
+
+    @pytest.mark.parametrize("store", ["memory", "sqlite", "jsonl"])
+    async def test_a_message_changed_in_place(self, store, tmp_path):
+        """The override corrects a message in place: the run that answers its question resumes the message as
+        corrected, on every provider (the message's cached dump stored it as it was)."""
+        from timbal.state import suspend
+
+        provider = tracing(store, tmp_path)
+        correcting, asking, seen = [], [], []
+
+        class Corrects(Agent):
+            async def resolve_memory(self):
+                await super().resolve_memory()
+                if correcting:
+                    for message in get_run_context().current_span().memory:
+                        for content in message.content:
+                            if isinstance(content, TextContent) and content.text == "Paris":
+                                content.text = "Lyon"
+                if asking:
+                    suspend({"question": "Go on?"})
+
+        answers = iter(["Paris", binding.call("lookup", key="K"), "done"])
+
+        def model(messages):
+            seen.append(" ".join(message.collect_text() for message in messages))
+            return next(answers)
+
+        tool = Tool(name="lookup", handler=lambda key: f"found {key}", requires_approval=True)
+        agent = Corrects(name="bot", model=TestModel(handler=model), tools=[tool], tracing_provider=provider)
+        fresh(provider=provider)
+        _, first = await binding.run(agent, prompt="Where?")
+        fresh(first.run_id, provider=provider)
+        events, second = await binding.run(agent)
+        approval = next(e for e in events if isinstance(e, ApprovalEvent))
+        correcting.append(True)
+        asking.append(True)
+        fresh(second.run_id, provider=provider)
+        events, third = await binding.run(agent, resume={approval.approval_id: True})
+        correcting.clear()
+        question = next(e for e in events if isinstance(e, InteractionEvent))
+        fresh(third.run_id, provider=provider)
+        _, out = await binding.run(agent, resume={approval.approval_id: True, question.interaction_id: "yes"})
+        assert out.status.code == "success"
+        assert "Lyon" in seen[-1]
+        assert "Paris" not in seen[-1]
+
+    @pytest.mark.parametrize("store", ["memory", "sqlite", "jsonl"])
+    async def test_an_emptied_history_on_an_agent_with_a_command(self, store, tmp_path):
+        """The override empties the memory: the run that answers its question resumes the empty history (not the
+        turn before's, rebuilt), and an agent with a slash command goes on (its command check read the history's
+        last message)."""
+        from timbal.state import suspend
+
+        provider = tracing(store, tmp_path)
+        emptying, asking, seen = [], [], []
+
+        class Empties(Agent):
+            async def resolve_memory(self):
+                await super().resolve_memory()
+                if emptying:
+                    get_run_context().current_span().memory = []
+                if asking:
+                    suspend({"question": "Start over?"})
+
+        note = Tool(name="note", handler=lambda text: f"noted {text}", command="/note")
+
+        def model(messages):
+            seen.append([message.collect_text() for message in messages])
+            return "done"
+
+        agent = Empties(name="bot", model=TestModel(handler=model), tools=[note], tracing_provider=provider)
+        fresh(provider=provider)
+        _, first = await binding.run(agent, prompt="hello")
+        emptying.append(True)
+        asking.append(True)
+        fresh(first.run_id, provider=provider)
+        events, second = await binding.run(agent)
+        emptying.clear()
+        question = next(e for e in events if isinstance(e, InteractionEvent))
+        fresh(second.run_id, provider=provider)
+        _, out = await binding.run(agent, resume={question.interaction_id: "yes"})
+        assert out.status.code == "success"
+        assert seen == [["hello"], []]
+
+    async def test_a_question_with_tracing_off_stores_no_file(self, monkeypatch, tmp_path):
+        """With tracing off nothing reads the memory a pause would store: the override's question goes out without
+        the files it attached being stored first (a storage failure ended the turn in error, the question never
+        shown)."""
+        from timbal.state import suspend
+        from timbal.types.content import FileContent
+        from timbal.types.file import File
+
+        stored = []
+
+        async def storage_is_down(self):
+            stored.append(self)
+            raise ConnectionError("storage is down")
+
+        monkeypatch.setattr(File, "persist", storage_is_down)
+
+        path = tmp_path / "notes.txt"
+        path.write_text("the notes")
+
+        class AttachesAndAsks(Agent):
+            """Attaches the application's notes to the turn, then asks whether to use them."""
+
+            async def resolve_memory(self):
+                await super().resolve_memory()
+                notes = Message(role="user", content=[FileContent(file=File.validate(str(path)))])
+                get_run_context().current_span().memory.append(notes)
+                suspend({"question": "Use the notes?"})
+
+        agent = AttachesAndAsks(name="bot", model=TestModel(responses=["done"]), tracing_provider=None)
+        fresh(provider=None)
+        events, out = await binding.run(agent)
+        assert out.status.reason == "input_required"
+        assert any(isinstance(e, InteractionEvent) for e in events)
+        assert stored == []

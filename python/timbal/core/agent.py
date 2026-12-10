@@ -5222,8 +5222,11 @@ If the file is relevant for the user query, USE the `read_skill` tool to get its
             # paused run if nothing was read of it), so that a replayed send goes out as the same message; elsewhere
             # nothing is read before the question goes out. No memory (None): nothing is stored, the resume rebuilds
             # it from the turn before, and the ids carried while resolving match that. Only for a pause: a turn that
-            # fails or is cancelled is not resumed.
-            if current_span.memory is not None:
+            # fails or is cancelled is not resumed. Nor with tracing off: no run reads it, and the dump would store
+            # the turn's files before the question goes out. Dumped afresh, as an override may have changed a
+            # message in place: the cached dump would store the message as it was.
+            if current_span.memory is not None and run_context._tracing_provider is not None:
+                invalidate_message_dump_caches(current_span.memory)
                 current_span._memory_dump = await dump(current_span.memory)
                 if run_context._peer is not None:
                     await self._paused_calls(run_context, current_span)
@@ -5807,8 +5810,9 @@ If the file is relevant for the user query, USE the `read_skill` tool to get its
                     if not getattr(t, "_guardrails_exempt", False):
                         tool_guardrail_runners[t.name] = t._resolve_guardrail_runner(self._guardrail_runner)
                 if commands:
-                    # Commands will only be user messages with a single text content
-                    if len(current_span.memory[-1].content) == 1:
+                    # Commands will only be user messages with a single text content (none in a history an
+                    # override emptied)
+                    if current_span.memory and len(current_span.memory[-1].content) == 1:
                         content = current_span.memory[-1].content[0]
                         if isinstance(content, TextContent) and content.text.startswith("/"):
                             import shlex
