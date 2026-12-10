@@ -1036,21 +1036,34 @@ def _left_as_given(memory: list[Message] | None, given: list[Message], messages:
     return all(a is b for a, b in zip(memory, messages, strict=True))
 
 
-def _measured_after_compaction(unmeasured: list[Message], compacted: list[Message]) -> int:
-    """How many messages of ``compacted`` a context measurement still covers once a compactor ran over the history it
-    measured, its usage kept as an upper bound. ``unmeasured`` is what came after the measured call (the prompt, a
-    turn's calls and results): taken to end the history, as many as before, unless the compactor kept one of them
-    ahead of that, as it was: then the measurement ends there. Messages it kept, dropped or replaced, and a summary
-    or a note it put ahead of them, stand for measured ones it took out; one it added after them is not measured.
-    Never past where they would end: a compactor copies the tool results it keeps, and one ahead of the prompt it
-    kept as it was must still be estimated."""
+def _measured_after_compaction(before: list[Message], measured: int, compacted: list[Message]) -> int:
+    """How many messages of ``compacted`` a context measurement that covered ``before[:measured]`` still covers once
+    a compactor turned ``before`` into ``compacted``, its usage kept as an upper bound. What came after the measured
+    call (the prompt, a turn's calls and results) is taken to end the history, as many as before, unless the
+    compactor kept one of them ahead of that: then the measurement ends there. Kept is as it was, or a copy holding
+    one of its tool calls or results (by id: the strategies copy the tool messages they keep, and a note added after
+    the prompt would pull a copy ahead of it into the measured messages), an id the measured messages hold too
+    excepted (ids reused across turns: it would stop at the measured one). Messages it kept, dropped or replaced,
+    and a summary or a note it put ahead of them, stand for measured ones it took out; one it added after them is
+    not measured."""
+    unmeasured = before[measured:]
     end = max(0, len(compacted) - len(unmeasured))
     if unmeasured:
         waiting = {id(message) for message in unmeasured}
+        calls = {key for message in unmeasured for key in _tool_blocks(message)}
+        if calls:
+            calls.difference_update(key for message in before[:measured] for key in _tool_blocks(message))
         for i in range(end):
-            if id(compacted[i]) in waiting:
+            message = compacted[i]
+            if id(message) in waiting or (calls and not calls.isdisjoint(_tool_blocks(message))):
                 return i
     return end
+
+
+def _tool_blocks(message: Message) -> set[tuple[str, str]]:
+    """The tool calls and results ``message`` holds, as ``(type, id)``: a call and its result share the id."""
+    tool_blocks = (ToolUseContent, ToolResultContent)
+    return {(block.type, block.id) for block in message.content if isinstance(block, tool_blocks)}
 
 
 def _has_context_token_usage(usage: dict | None) -> bool:
@@ -2504,10 +2517,9 @@ If the file is relevant for the user query, USE the `read_skill` tool to get its
             raise
         if memory_before is not None and measurement is not None:
             # Compaction keeps the usage as an upper bound, and the boundary where the messages it did not cover are.
-            unmeasured = memory_before[measurement["messages"] :]
             current_span.metadata["context_measurement"] = {
                 **measurement,
-                "messages": _measured_after_compaction(unmeasured, current_span.memory),
+                "messages": _measured_after_compaction(memory_before, measurement["messages"], current_span.memory),
             }
         return read
 
@@ -6167,14 +6179,19 @@ If the file is relevant for the user query, USE the `read_skill` tool to get its
                 # context tokens, plus an estimate of the messages appended after it.
                 if self.memory_compaction is not None and last_llm_usage is not None:
                     mem_before = current_span.memory
+                    measured = current_span.metadata.get("context_measurement")
+                    # The history as the measurement saw it, before compaction (a compactor may change the list it is
+                    # given in place): what it does not cover is the batch compaction protects, and more after a call
+                    # that reported no usage, which the compactor sees (and may copy).
+                    before = list(mem_before) if measured is not None else None
                     prepared = await self._compaction_boundary(current_span, run_context, prepared)
                     if current_span.memory is not mem_before:
                         # Compaction rewrote memory out of lockstep with the dump; rebuild it.
                         current_span._memory_dump = await dump(current_span.memory)
-                        measured = current_span.metadata.get("context_measurement")
                         if measured is not None:
-                            removed = len(mem_before) - len(current_span.memory)
-                            measured["messages"] = max(0, measured["messages"] - removed)
+                            measured["messages"] = _measured_after_compaction(
+                                before, measured["messages"], current_span.memory
+                            )
                         if sections_state is not None:
                             # The pin is right only with the update notes in the history: once a compaction
                             # took one, the calls left in this turn get the current sections pinned.

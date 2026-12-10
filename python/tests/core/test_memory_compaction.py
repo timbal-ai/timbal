@@ -2356,13 +2356,16 @@ class TestContextWindowTriggering:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("strategy", ["keep_last_n_messages", "keep_last_n_turns", "compact_tool_results"])
+    @pytest.mark.parametrize("then", ["", "a_note"])
     async def test_a_copied_tool_result_ahead_of_the_prompt_stays_estimated(
-        self, strategy, monkeypatch, tmp_path
+        self, strategy, then, monkeypatch, tmp_path
     ) -> None:
         """A turn ends after its tool batch, before a call measured it (the provider fails): the next turn's prompt
         follows a tool result no measurement covers. The built-in strategies copy the tool results they keep, and
         the prompt, kept as it was, is no longer the first message after the measured ones: the result is still
-        estimated, and the turn after compacts it (review of #388: the boundary went to the prompt)."""
+        estimated, and the turn after compacts it (review of #388: the boundary went to the prompt). So with a
+        compactor after the strategy that adds a note after the prompt (Cursor Bugbot on #388: counting from the end
+        then took the copy for a measured message)."""
         from timbal.core.agent import Agent
         from timbal.core.memory_compaction import compact_tool_results, keep_last_n_messages, keep_last_n_turns
         from timbal.core.tool import Tool
@@ -2378,11 +2381,13 @@ class TestContextWindowTriggering:
             "compact_tool_results": lambda: compact_tool_results(keep_last_n=1, replacement="[gone]"),
         }[strategy]()
         compactions = 0
+        noting = False
 
         def compact(memory):
             nonlocal compactions
             compactions += 1
-            return inner(memory)
+            memory = inner(memory)
+            return [*memory, _msg_user("Compaction note")] if noting else memory
 
         script = iter(
             [
@@ -2412,14 +2417,125 @@ class TestContextWindowTriggering:
         assert (await agent(prompt="A").collect()).status.code == "error"
         second = RunContext(parent_id=first.id, tracing_provider=provider)
         set_run_context(second)
+        noting = bool(then)
         assert (await agent(prompt="B").collect()).status.code == "error"
+        noting = False
         span = second._trace.get_path(agent._path)[0]
-        assert [message.role for message in span.memory] == ["user", "assistant", "tool", "user"]
+        assert [message.role for message in span.memory] == ["user", "assistant", "tool", "user"] + (
+            ["user"] if then else []
+        )
         assert span.metadata["context_measurement"]["messages"] == 2  # the tool result is not measured
         compacted = compactions
         set_run_context(RunContext(parent_id=second.id, tracing_provider=provider))
         assert (await agent(prompt="C").collect()).status.code == "success"
         assert compactions > compacted
+
+    @pytest.mark.asyncio
+    async def test_a_copied_tool_result_after_a_call_without_usage_stays_estimated_mid_turn(self, monkeypatch) -> None:
+        """Between steps, after a call that reported no usage: the measurement does not cover the tool result before
+        the batch compaction protects, so the compactor sees it. A strategy copies it and a note follows it: the
+        copy is still estimated (counted from the end, it was taken for a measured message)."""
+        from timbal.core.agent import Agent
+        from timbal.core.memory_compaction import keep_last_n_messages
+        from timbal.core.tool import Tool
+        from timbal.state import set_run_context
+        from timbal.state.context import RunContext
+        from timbal.state.tracing.providers import InMemoryTracingProvider
+
+        monkeypatch.setattr("timbal.core.agent.get_context_window", lambda _model: 10_000)
+        plan = {"n": 0}
+        armed = False
+        inner = keep_last_n_messages(10)
+
+        def compact(memory):
+            return [*inner(memory), _msg_user("Compaction note")] if armed else memory
+
+        def model(_messages):
+            nonlocal armed
+            plan["n"] += 1
+            if plan["n"] == 1:
+                return Message(role="assistant", content=[ToolUseContent(id="f1", name="fetch", input={})])
+            if plan["n"] == 2:
+                armed = True  # the boundary after this call's batch compacts
+                return Message(role="assistant", content=[ToolUseContent(id="p1", name="ping", input={})])
+            return "done"
+
+        real_update_usage = RunContext.update_usage
+
+        def update_usage(self, key, value):
+            if plan["n"] < 2:  # only the first call reports usage
+                real_update_usage(self, key, value)
+
+        monkeypatch.setattr(RunContext, "update_usage", update_usage)
+        agent = Agent(
+            name="bot",
+            model=TestModel(handler=model),
+            tools=[Tool(name="fetch", handler=lambda: "x" * 40_000), Tool(name="ping", handler=lambda: "pong")],
+            memory_compaction=compact,
+            memory_compaction_ratio=0.75,
+        )
+        context = RunContext(tracing_provider=InMemoryTracingProvider)
+        set_run_context(context)
+        assert (await agent(prompt="Go").collect()).status.code == "success"
+        span = context._trace.get_path(agent._path)[0]
+        boundary = span.metadata["context_measurement"]["messages"]
+        assert [message.role for message in span.memory[:5]] == ["user", "assistant", "tool", "user", "assistant"]
+        assert span.memory[boundary].role == "tool"  # the copied result of fetch, not the note after it
+        assert span.memory[boundary].content[0].id == "f1"
+
+    @pytest.mark.asyncio
+    async def test_a_tool_call_id_used_again_moves_no_boundary(self, monkeypatch) -> None:
+        """The turn before called a tool with the id this turn's call uses too (ids reused across turns: a script, a
+        history that reuses them). Its result, measured and copied by the strategy, is not taken for the unmeasured
+        one: the boundary stays where the batch compaction protects starts (review of #388)."""
+        from timbal.core.agent import Agent
+        from timbal.core.memory_compaction import compact_tool_results
+        from timbal.core.tool import Tool
+        from timbal.state import set_run_context
+        from timbal.state.context import RunContext
+        from timbal.state.tracing.providers import InMemoryTracingProvider
+
+        monkeypatch.setattr("timbal.core.agent.get_context_window", lambda _model: 10_000)
+        state = {"turn": 1, "n": 0}
+        armed = False
+        inner = compact_tool_results(replacement="[gone]")
+
+        def compact(memory):
+            return inner(memory) if armed else memory
+
+        def model(_messages):
+            nonlocal armed
+            state["n"] += 1
+            if state["n"] == 1:
+                armed = state["turn"] == 2  # the boundary after this turn's batch compacts
+                return Message(role="assistant", content=[ToolUseContent(id="call_1", name="fetch", input={})])
+            return "done"
+
+        real_update_usage = RunContext.update_usage
+
+        def update_usage(self, key, value):
+            if state["turn"] == 1 or state["n"] < 2:  # the boundary set by compaction stays to the end
+                real_update_usage(self, key, value)
+
+        monkeypatch.setattr(RunContext, "update_usage", update_usage)
+        agent = Agent(
+            name="bot",
+            model=TestModel(handler=model),
+            tools=[Tool(name="fetch", handler=lambda: "r" * 400)],
+            memory_compaction=compact,
+            memory_compaction_ratio=0,
+        )
+        first = RunContext(tracing_provider=InMemoryTracingProvider)
+        set_run_context(first)
+        assert (await agent(prompt="A").collect()).status.code == "success"
+        state.update(turn=2, n=0)
+        second = RunContext(parent_id=first.id, tracing_provider=InMemoryTracingProvider)
+        set_run_context(second)
+        assert (await agent(prompt="y" * 24_000).collect()).status.code == "success"
+        span = second._trace.get_path(agent._path)[0]
+        roles = ["user", "assistant", "tool", "assistant"] * 2  # each turn: prompt, call_1, its result, done
+        assert [message.role for message in span.memory] == roles
+        assert span.metadata["context_measurement"]["messages"] == 6  # this turn's result, not the turn before's
 
     @pytest.mark.asyncio
     async def test_call_without_usage_keeps_the_boundary_of_the_last_measurement(self, monkeypatch) -> None:
