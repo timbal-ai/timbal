@@ -2292,6 +2292,59 @@ class TestContextWindowTriggering:
         InMemoryTracingProvider._storage.clear()
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("drop_first", [False, True], ids=["append", "drop-and-append"])
+    async def test_compactor_note_keeps_an_unmeasured_prompt_in_the_retry_estimate(
+        self, drop_first, monkeypatch, tmp_path
+    ) -> None:
+        from timbal.core.agent import Agent
+        from timbal.state import set_run_context
+        from timbal.state.context import RunContext
+        from timbal.state.tracing.providers import SqliteTracingProvider
+
+        monkeypatch.setattr("timbal.core.agent.get_context_window", lambda _model: 1_000)
+        provider = SqliteTracingProvider.configured(_path=tmp_path / "traces.db")
+        compactions = 0
+
+        def compact(memory):
+            nonlocal compactions
+            compactions += 1
+            if drop_first:
+                memory.pop(0)
+            memory.append(_msg_user("Compaction note"))
+            return memory
+
+        responses = iter(["ok", RuntimeError("model unavailable"), "done"])
+
+        def model(_messages):
+            response = next(responses)
+            if isinstance(response, RuntimeError):
+                raise response
+            return response
+
+        agent = Agent(
+            name="bot",
+            model=TestModel(handler=model),
+            memory_compaction=compact,
+            memory_compaction_ratio=0.75,
+            tracing_provider=provider,
+        )
+        first = RunContext(tracing_provider=provider)
+        set_run_context(first)
+        assert (await agent(prompt="Hello").collect()).status.code == "success"
+        assert compactions == 0
+
+        failed = RunContext(parent_id=first.id, tracing_provider=provider)
+        set_run_context(failed)
+        assert (await agent(prompt="x" * 8_000).collect()).status.code == "error"
+        assert compactions == 1
+        measurement = failed._trace.get_path(agent._path)[0].metadata["context_measurement"]
+
+        set_run_context(RunContext(parent_id=failed.id, tracing_provider=provider))
+        assert (await agent(prompt="Retry").collect()).status.code == "success"
+        assert compactions == 2
+        assert measurement["messages"] == (1 if drop_first else 2)
+
+    @pytest.mark.asyncio
     async def test_call_without_usage_keeps_the_boundary_of_the_last_measurement(self, monkeypatch) -> None:
         """After a completed call that reports no usage, what came after the last measured call still counts."""
         from timbal.core.agent import Agent

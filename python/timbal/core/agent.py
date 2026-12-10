@@ -2469,20 +2469,25 @@ If the file is relevant for the user query, USE the `read_skill` tool to get its
             # against that read, without reading the paused run again (a read that failed then would refuse calls
             # already approved). The memory is the history as assembled, before a compactor ran (its messages: one
             # it changed in place stays changed), and a later turn on in-memory tracing resumes it. A compactor's
-            # question is marked for the handler, which takes the memory away as the question leaves the turn
-            # (Agent.handler: a pause before the memory was assembled stores none).
+            # question carries that list so the handler can tell whether an override replaced it before re-raising.
             current_span._parent_read = read
             if memory_before is not None:
                 current_span.memory = memory_before
                 if isinstance(error, (Suspend, PauseRequired)):
-                    error._memory_unassembled = True
+                    error._memory_unassembled = current_span.memory
             raise
         if memory_before is not None and measurement is not None:
-            # Compaction keeps the usage as an upper bound and shifts the boundary by what it removed.
-            removed = len(memory_before) - len(current_span.memory)
+            # Retain usage as an upper bound. Only a leading sequence of previously measured messages is
+            # covered. A compactor can both drop measured messages and add new ones in the same pass.
+            measured_prefix = 0
+            for i in range(measurement["messages"]):
+                if measured_prefix == len(current_span.memory):
+                    break
+                if current_span.memory[measured_prefix] is memory_before[i]:
+                    measured_prefix += 1
             current_span.metadata["context_measurement"] = {
                 **measurement,
-                "messages": max(0, measurement["messages"] - removed),
+                "messages": measured_prefix,
             }
         return read
 
@@ -5249,12 +5254,10 @@ If the file is relevant for the user query, USE the `read_skill` tool to get its
             # fails or is cancelled is not resumed. Nor with tracing off: no run reads it, and the dump would store
             # the turn's files before the question goes out. Dumped afresh, as an override may have changed a
             # message in place: the cached dump would store the message as it was.
-            if getattr(pause, "_memory_unassembled", False):
-                # A compactor's question, while the agent assembled the memory (_resolve_memory): the turn stores
-                # none, as a turn cut before then, on every provider. The run that answers resolves the memory again
-                # from the run this one continues (the ids of its sends were carried for that memory), never from what
-                # the compactor had made of it: in place, one that trims would trim twice where a resume compacts
-                # again (ahead of its waiting calls; a new turn's question is not asked again).
+            unfinished = getattr(pause, "_memory_unassembled", None)
+            if unfinished is not None and current_span.memory is unfinished:
+                # Rebuild interrupted compaction from the parent so an in-place trim doesn't run twice.
+                # An override can supply its own history before re-raising, including an empty list.
                 current_span.memory = None
             if current_span.memory is not None and run_context._tracing_provider is not None:
                 invalidate_message_dump_caches(current_span.memory)

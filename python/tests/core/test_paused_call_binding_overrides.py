@@ -471,6 +471,54 @@ class TestTheMemoryAPauseStores:
     """What a turn that pauses while it resolves its memory (a question an override asks after ``super()``, or a
     compactor) stores of the memory it pauses with, and what the run that answers it does with it (review of #388)."""
 
+    @pytest.mark.parametrize("store", ["memory", "sqlite"])
+    @pytest.mark.parametrize("brief", [["Replacement trip brief"], []], ids=["brief", "empty"])
+    async def test_override_replaces_history_before_reraising_a_compactor_pause(self, store, brief, tmp_path):
+        from timbal.errors import Suspend
+        from timbal.state import suspend
+
+        provider = tracing(store, tmp_path)
+        asking = False
+        seen = []
+
+        def compact(memory):
+            if asking:
+                suspend({"question": "Use the replacement history?"})
+            return memory
+
+        class ReplacesOnPause(Agent):
+            async def resolve_memory(self):
+                try:
+                    await super().resolve_memory()
+                except Suspend:
+                    get_run_context().current_span().memory = [
+                        Message(role="user", content=[TextContent(text=text)]) for text in brief
+                    ]
+                    raise
+
+        def model(messages):
+            seen.append([message.collect_text() for message in messages])
+            return "done"
+
+        agent = ReplacesOnPause(
+            name="bot",
+            model=TestModel(handler=model),
+            memory_compaction=compact,
+            memory_compaction_ratio=0,
+            tracing_provider=provider,
+        )
+        fresh(provider=provider)
+        _, first = await binding.run(agent, prompt="Original trip brief")
+        asking = True
+        fresh(first.run_id, provider=provider)
+        events, paused = await binding.run(agent, prompt="Change the brief")
+        question = next(e for e in events if isinstance(e, InteractionEvent))
+        asking = False
+        fresh(paused.run_id, provider=provider)
+        _, resumed = await binding.run(agent, resume={question.interaction_id: "yes"})
+        assert resumed.status.code == "success"
+        assert seen == [["Original trip brief"], brief]
+
     @pytest.mark.parametrize("store", ["memory", "sqlite", "jsonl"])
     async def test_a_message_changed_in_place(self, store, tmp_path):
         """The override corrects a message in place: the run that answers its question resumes the message as
