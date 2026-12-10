@@ -468,8 +468,8 @@ def tracing(store: str, tmp_path):
 
 
 class TestTheMemoryAPauseStores:
-    """What a turn that an override of ``resolve_memory`` pauses (a question it asks after ``super()``) stores of the
-    memory it pauses with, for the run that answers it (review of #388)."""
+    """What a turn that pauses while it resolves its memory (a question an override asks after ``super()``, or a
+    compactor) stores of the memory it pauses with, and what the run that answers it does with it (review of #388)."""
 
     @pytest.mark.parametrize("store", ["memory", "sqlite", "jsonl"])
     async def test_a_message_changed_in_place(self, store, tmp_path):
@@ -588,3 +588,170 @@ class TestTheMemoryAPauseStores:
         assert out.status.reason == "input_required"
         assert any(isinstance(e, InteractionEvent) for e in events)
         assert stored == []
+
+    @pytest.mark.parametrize("store", ["memory", "sqlite", "jsonl"])
+    async def test_a_compactor_that_asks_on_a_resume(self, store, tmp_path):
+        """A compactor asks the user something while a resume compacts the history ahead of its waiting call: the
+        pause stores the history with that call, and the run that answers runs it (the call was taken out of the
+        memory while the compactor ran, and the pause stored what was left)."""
+        from timbal.state import suspend
+
+        provider = tracing(store, tmp_path)
+        asking, ran = [], []
+
+        def asks_first(memory):
+            if asking:
+                suspend({"question": "Compact the history?"})
+            return memory
+
+        answers = iter([binding.call("lookup", key="K"), "done"])
+        tool = Tool(name="lookup", handler=lambda key: ran.append(key) or f"found {key}", requires_approval=True)
+        agent = Agent(
+            name="bot",
+            model=TestModel(handler=lambda _messages: next(answers)),
+            tools=[tool],
+            memory_compaction=asks_first,
+            memory_compaction_ratio=0,
+            tracing_provider=provider,
+        )
+        fresh(provider=provider)
+        events, first = await binding.run(agent)
+        approval = next(e for e in events if isinstance(e, ApprovalEvent))
+        asking.append(True)
+        fresh(first.run_id, provider=provider)
+        events, second = await binding.run(agent, resume={approval.approval_id: True})
+        question = next(e for e in events if isinstance(e, InteractionEvent))
+        fresh(second.run_id, provider=provider)
+        _, out = await binding.run(agent, resume={approval.approval_id: True, question.interaction_id: "yes"})
+        assert out.status.code == "success"
+        assert ran == ["K"]
+
+    @pytest.mark.parametrize("store", ["memory", "sqlite", "jsonl"])
+    async def test_a_compactor_that_fails_between_steps(self, store, tmp_path):
+        """A compactor fails between two steps of a turn, while the step's call and its result are out of the memory
+        (protected from it): the turn keeps them, and the next turn's model sees them (in-memory tracing lost them)."""
+        from timbal.types.content import ToolUseContent
+
+        provider = tracing(store, tmp_path)
+        failing, seen = [True], []
+
+        def fails_once(memory):
+            # Not on the turn's first compaction (no tool result yet), nor after the first step (its batch is the
+            # protected tail): after the second, with the first step's result in what it is given.
+            if failing and any(message.role == "tool" for message in memory):
+                failing.clear()
+                raise RuntimeError("the summarizer is down")
+            return memory
+
+        def lookup(key):
+            return Message(role="assistant", content=[ToolUseContent(id=f"c-{key}", name="lookup", input={"key": key})])
+
+        answers = iter([lookup("A"), lookup("B"), "after"])
+
+        def model(messages):
+            seen.append(list(messages))
+            return next(answers)
+
+        agent = Agent(
+            name="bot",
+            model=TestModel(handler=model),
+            tools=[Tool(name="lookup", handler=lambda key: f"found {key}")],
+            memory_compaction=fails_once,
+            memory_compaction_ratio=0,
+            tracing_provider=provider,
+        )
+        fresh(provider=provider)
+        _, first = await binding.run(agent)
+        assert first.status.code == "error"
+        fresh(first.run_id, provider=provider)
+        _, out = await binding.run(agent, prompt="next")
+        assert out.status.code == "success"
+        assert binding.results(seen[-1]) == ["found A", "found B"]
+
+    @pytest.mark.parametrize("store", ["memory", "sqlite", "jsonl"])
+    @pytest.mark.parametrize("answer", ["cut_at_the_limit", "on_a_turn_that_may_stay_silent"])
+    async def test_an_empty_answer_after_an_emptied_history(self, store, answer, tmp_path):
+        """The override empties the memory and asks; in the run that answers it the model answers with no text,
+        which is not stored. Cut at the output limit, it is asked again with a larger budget; on a turn that may stay
+        silent, the turn ends. Neither reads the message before the answer, which an emptied history does not
+        have."""
+        from timbal.core.chat_session import SILENT_REPLY
+        from timbal.state import suspend
+
+        provider = tracing(store, tmp_path)
+        emptying, asking = [], []
+
+        class Empties(Agent):
+            async def resolve_memory(self):
+                await super().resolve_memory()
+                if emptying:
+                    get_run_context().current_span().memory = []
+                if asking:
+                    suspend({"question": "Start over?"})
+
+        cut = answer == "cut_at_the_limit"
+        empty = Message(
+            role="assistant", content=[TextContent(text="")], stop_reason="max_tokens" if cut else "end_turn"
+        )
+        answers = iter(["hi", empty, "done"])
+        agent = Empties(
+            name="bot",
+            model=TestModel(handler=lambda _messages: next(answers)),
+            max_tokens=50,
+            tracing_provider=provider,
+        )
+        fresh(provider=provider)
+        _, first = await binding.run(agent, prompt="hello")
+        emptying.append(True)
+        asking.append(True)
+        fresh(first.run_id, provider=provider)
+        events, second = await binding.run(agent)
+        emptying.clear()
+        question = next(e for e in events if isinstance(e, InteractionEvent))
+        fresh(second.run_id, provider=provider)
+        if not cut:
+            get_run_context()._silence_token = SILENT_REPLY
+        _, out = await binding.run(agent, resume={question.interaction_id: "yes"})
+        assert out.status.code == "success"
+        metadata = binding.memory_of(out)[1].metadata
+        if cut:
+            assert metadata["max_tokens_retry"] == {"from": 50, "to": 200}
+            assert out.output.collect_text() == "done"
+        else:
+            assert "silent" not in metadata  # an empty answer is not the silence token
+
+    @pytest.mark.parametrize("how", ["callers_history", "stored_by_a_pause"])
+    async def test_an_assistant_message_runs_no_command(self, how, tmp_path):
+        """The history's last message is the assistant's, its text a command's: no command runs, only a user's
+        message runs one. A caller's history (``messages=``), or the memory an override stored as it asked
+        something."""
+        from timbal.state import suspend
+
+        provider = tracing("sqlite", tmp_path)
+        noting, noted = [], []
+        note_text = Message(role="assistant", content=[TextContent(text="/note pay the invoice")])
+
+        class Notes(Agent):
+            async def resolve_memory(self):
+                await super().resolve_memory()
+                if noting:
+                    get_run_context().current_span().memory.append(note_text)
+                    suspend({"question": "Go on?"})
+
+        note = Tool(name="note", handler=lambda text: noted.append(text) or f"noted {text}", command="/note")
+        agent = Notes(name="bot", model=TestModel(responses=["done"]), tools=[note], tracing_provider=provider)
+        fresh(provider=provider)
+        if how == "callers_history":
+            hello = Message(role="user", content=[TextContent(text="hello")])
+            _, out = await binding.run(agent, prompt=None, messages=[hello, note_text])
+        else:
+            _, first = await binding.run(agent, prompt="hello")
+            noting.append(True)
+            fresh(first.run_id, provider=provider)
+            events, second = await binding.run(agent)
+            noting.clear()
+            question = next(e for e in events if isinstance(e, InteractionEvent))
+            fresh(second.run_id, provider=provider)
+            _, out = await binding.run(agent, resume={question.interaction_id: "yes"})
+        assert out.status.code == "success"
+        assert noted == []

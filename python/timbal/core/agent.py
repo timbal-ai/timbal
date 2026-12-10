@@ -2797,7 +2797,13 @@ If the file is relevant for the user query, USE the `read_skill` tool to get its
 
         head_slice = memory[:split]
         current_span.memory = head_slice
-        await self._maybe_compact_memory(current_span, measurement=measurement, tail=tail)
+        try:
+            await self._maybe_compact_memory(current_span, measurement=measurement, tail=tail)
+        except BaseException:
+            # A compactor that leaves (a question it asks, a gate, a failure): the memory as it was, the tail
+            # with its waiting calls included, for the pause that stores it and the run that resumes it.
+            current_span.memory = memory
+            raise
         if current_span.memory is head_slice:
             # Below the ratio — nothing compacted. Restore the original memory object so the
             # caller's identity check sees no change (no needless dump rebuild).
@@ -5811,8 +5817,12 @@ If the file is relevant for the user query, USE the `read_skill` tool to get its
                         tool_guardrail_runners[t.name] = t._resolve_guardrail_runner(self._guardrail_runner)
                 if commands:
                     # Commands will only be user messages with a single text content (none in a history an
-                    # override emptied)
-                    if current_span.memory and len(current_span.memory[-1].content) == 1:
+                    # override emptied; never a message of the assistant's, whatever its text)
+                    if (
+                        current_span.memory
+                        and current_span.memory[-1].role == "user"
+                        and len(current_span.memory[-1].content) == 1
+                    ):
                         content = current_span.memory[-1].content[0]
                         if isinstance(content, TextContent) and content.text.startswith("/"):
                             import shlex
@@ -6486,13 +6496,20 @@ If the file is relevant for the user query, USE the `read_skill` tool to get its
                     withhold_tools = withheld
                     continue  # output_model validation failed — retry with error feedback
 
-                tool_calls = [
-                    content
-                    for content in current_span.memory[-1].content
-                    if isinstance(content, ToolUseContent) and not content.is_server_tool_use
-                ]
-                if deferred_tools:
-                    found = _native_search_finds(current_span.memory[-1])
+                # The step's reply as stored. An empty one was not stored (_append_memory): it has no calls and no
+                # search results, and the message before it is not it (nor is there one in an emptied history).
+                stored_reply = current_span.memory[-1] if last_output_stored else None
+                tool_calls = (
+                    [
+                        content
+                        for content in stored_reply.content
+                        if isinstance(content, ToolUseContent) and not content.is_server_tool_use
+                    ]
+                    if stored_reply is not None
+                    else []
+                )
+                if deferred_tools and stored_reply is not None:
+                    found = _native_search_finds(stored_reply)
                     if found:
                         _record_tool_search(current_span, "native", found)
 
@@ -6539,6 +6556,7 @@ If the file is relevant for the user query, USE the `read_skill` tool to get its
                     if (
                         token is not None
                         and current_span.parent_call_id is None
+                        and last_output_stored
                         and message_text(current_span.memory[-1]).strip() == token
                     ):
                         current_span.metadata["silent"] = True
