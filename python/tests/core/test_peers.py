@@ -1919,6 +1919,89 @@ class TestOwnerRoundTwo:
         await alice(prompt="go", resume={approval.approval_id: True, question.interaction_id: "yes"}).collect()
         assert len(received) == 2 and received[0]["message_id"] == received[1]["message_id"]
 
+    @pytest.mark.parametrize("store", ["memory", "sqlite"])
+    @pytest.mark.parametrize("edit", ["takes_out", "empties", "unsets"])
+    async def test_a_send_an_override_edits_before_a_pause_goes_out_under_one_id(
+        self, monkeypatch, tmp_path, store, edit
+    ):
+        """The resume's override changes the memory, then asks the user something: the run pauses before the
+        handler stores its memory. A memory it pauses with (``takes_out``: the cut send taken out of the batch;
+        ``empties``: none) is stored, with the send ids matched to it, so the run that answers the question resumes
+        that memory whether the provider keeps live spans or serializes them. No memory (``unsets``) stores none:
+        the resume rebuilds it from the turn before, and the ids carried while resolving still match it. Either way
+        the peer never gets the message under a second id (review of #388: on SQLite the memory was rebuilt from
+        the turn before, the send was waiting again, and its id had been dropped)."""
+        from timbal.state import suspend
+        from timbal.state.tracing.providers import SqliteTracingProvider
+        from timbal.types.events import InteractionEvent
+
+        provider = (
+            SqliteTracingProvider.configured(_path=tmp_path / "traces.db")
+            if store == "sqlite"
+            else InMemoryTracingProvider
+        )
+
+        def begin(parent_id=None):
+            context = RunContext(parent_id=parent_id, tracing_provider=provider)
+            context._peer = membership
+            set_run_context(context)
+            set_call_id(None)
+            set_parent_call_id(None)
+            return context
+
+        received, answer = [], asyncio.Event()
+        remote_bob(monkeypatch, received, answer)
+        send = ToolUseContent(id="t-send", name="send_to_agent", input={"to": "bob", "message": "refund order 7"})
+        pay = ToolUseContent(id="t-pay", name="pay", input={})
+        asking, taking_out = [], []
+
+        class TakesItOut(Agent):
+            async def resolve_memory(self):
+                await super().resolve_memory()
+                span = get_run_context().current_span()
+                if taking_out and edit == "takes_out":
+                    span.memory = [*span.memory[:-1], Message(role="assistant", content=[pay], stop_reason="tool_use")]
+                elif taking_out:
+                    span.memory = [] if edit == "empties" else None
+                if asking:
+                    suspend({"question": "Go on?"})
+
+        batch = Message(role="assistant", content=[send, pay], stop_reason="tool_use")
+        asked: list = []  # the model sends once: from an emptied memory it would make the send again, a new message
+
+        def model(_messages):
+            asked.append(True)
+            return batch if len(asked) == 1 else "done"
+
+        alice = TakesItOut(
+            name="alice",
+            model=TestModel(handler=model),
+            tools=[Tool(name="pay", handler=lambda: "paid", requires_approval=True)],
+            tracing_provider=provider,
+        )
+        directory = AgentDirectory()
+        directory.add_remote("bob", RemotePeer(url="https://bots.example", session_id="s"))
+        membership = directory.join(ChatSession(alice), "alice")
+        context = begin()
+        stream = alice(prompt="go")
+        async for event in stream:
+            if isinstance(event, ApprovalEvent):
+                approval = event
+                await until(lambda: received)
+                break
+        await stream.aclose()
+        answer.set()
+        asking.append(True)
+        taking_out.append(True)
+        second = begin(context.id)
+        events = [e async for e in alice(prompt="go", resume={approval.approval_id: True})]
+        taking_out.clear()
+        question = next(e for e in events if isinstance(e, InteractionEvent))
+        begin(second.id)
+        out = await alice(prompt="go", resume={approval.approval_id: True, question.interaction_id: "yes"}).collect()
+        assert out.status.code == "success"
+        assert len({r["message_id"] for r in received}) == 1
+
     def test_a_recipient_loop_that_closes_before_running_the_receive_settles_the_sender(self, caplog):
         """[P2] The hand-over succeeded while the recipient's loop was stopping, and the loop closed before its next
         callbacks: the receive never started, and the sender waited for good."""

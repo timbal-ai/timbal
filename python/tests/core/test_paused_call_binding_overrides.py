@@ -162,6 +162,47 @@ class TestTheRecordIsReadOnce:
         extra = 1 if override in READ_AGAIN else 0
         assert await reads(override, resume=True, legacy=True) == (expected + extra, ["K"])
 
+    async def test_a_pause_in_an_override_reads_nothing_more_outside_a_directory(self):
+        """An override that asks the user something after ``super()``, on memory a pre-hook set (nothing read of
+        the paused run): outside an agent directory there are no send ids to carry on the way out, so the paused run
+        is not read before the question goes out, whether calls wait in that memory or not (review of #388: it
+        was, and with a slow store the turn's timeout ran out before the question was shown)."""
+        from timbal.state import suspend
+
+        async def reads(waiting: bool) -> int:
+            store, asking = [], []
+
+            def from_the_app():
+                if store:
+                    get_run_context().current_span().memory = list(store)
+
+            class AsksAfterIt(Agent):
+                async def resolve_memory(self):
+                    await super().resolve_memory()
+                    if asking:
+                        suspend({"question": "Go on?"})
+
+            tool = Tool(name="lookup", handler=lambda key: f"found {key}", requires_approval=True)
+            model = TestModel(responses=[binding.call("lookup", key="K"), "done", "must not be requested"])
+            agent = AsksAfterIt(
+                name="bot", model=model, tools=[tool], pre_hook=from_the_app, tracing_provider=CountingProvider
+            )
+            fresh()
+            events, first = await binding.run(agent)
+            approval = next(e for e in events if isinstance(e, ApprovalEvent))
+            history = binding.memory_of(first)[0]
+            store[:] = (
+                history if waiting else [*history[:-1], Message(role="assistant", content=[TextContent(text="ok")])]
+            )
+            asking.append(True)
+            fresh(first.run_id)
+            CountingProvider.reads = 0
+            _, out = await binding.run(agent, resume={approval.approval_id: True})
+            assert out.status.reason == "input_required"
+            return CountingProvider.reads
+
+        assert await reads(waiting=True) == await reads(waiting=False)
+
     @pytest.mark.parametrize("override", [*OVERRIDES, AppendsANote], ids=lambda cls: cls.__name__)
     async def test_a_new_turn(self, override):
         expected, _ = await reads(Agent, resume=False)

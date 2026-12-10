@@ -5215,10 +5215,18 @@ If the file is relevant for the user query, USE the `read_skill` tool to get its
         try:
             await self.resolve_memory()
         except (Suspend, PauseRequired):
-            # An override that pauses after super() (a question it asks): the ids of the turn's sends, carried for the
-            # calls that wait in the memory it leaves, as the handler would have, which the run that resumes this one
-            # replays as the same messages. Only for a pause: a turn that fails or is cancelled is not resumed.
-            await self._paused_calls(run_context, current_span)
+            # An override that pauses after super() (a question it asks). The run that answers it resumes the memory
+            # it pauses with: stored here, as further down for a turn that goes on (a provider that serializes spans
+            # would otherwise rebuild it from the turn before, with calls the override took out waiting again). In
+            # an agent directory, with the ids of the turn's sends matched to it (_paused_calls, which reads the
+            # paused run if nothing was read of it), so that a replayed send goes out as the same message; elsewhere
+            # nothing is read before the question goes out. No memory (None): nothing is stored, the resume rebuilds
+            # it from the turn before, and the ids carried while resolving match that. Only for a pause: a turn that
+            # fails or is cancelled is not resumed.
+            if current_span.memory is not None:
+                current_span._memory_dump = await dump(current_span.memory)
+                if run_context._peer is not None:
+                    await self._paused_calls(run_context, current_span)
             raise
         # Not its return value: an override that does not hand it on would turn a resume's checks off (#386).
         paused_calls = await self._paused_calls(run_context, current_span)
