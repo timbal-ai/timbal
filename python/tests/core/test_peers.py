@@ -14,7 +14,7 @@ from timbal.core.peers import SEND_TO_AGENT_NAME, AgentDirectory, PeerRejected, 
 from timbal.core.test_model import TestModel
 from timbal.core.tool_set import ToolSet
 from timbal.guardrails import Verdict, guardrail
-from timbal.state import set_call_id, set_parent_call_id, set_run_context
+from timbal.state import get_run_context, set_call_id, set_parent_call_id, set_run_context
 from timbal.state.chat_store import InMemoryChatSessionStore
 from timbal.state.context import RunContext
 from timbal.state.tracing.providers import InMemoryTracingProvider
@@ -1803,6 +1803,107 @@ class TestOwnerRoundTwo:
         history = list(next(s for s in context._trace.values() if s.parent_call_id is None).memory)
         fresh(context.id, peer=membership)
         await alice(messages=history, resume={approval.approval_id: True}).collect()
+        assert len(received) == 2 and received[0]["message_id"] == received[1]["message_id"]
+
+    async def test_a_send_an_override_puts_back_in_the_batch_keeps_its_id(self, monkeypatch):
+        """The caller's history holds only part of the paused batch, and an override of ``resolve_memory`` puts the
+        cut send back: the ids were carried for the calls waiting in the memory as it was resolved, not as it ends
+        up, so the send ran again under a new id and the peer took it twice (review of #388)."""
+        received, answer = [], asyncio.Event()
+        remote_bob(monkeypatch, received, answer)
+        send = ToolUseContent(id="t-send", name="send_to_agent", input={"to": "bob", "message": "refund order 7"})
+        pay = ToolUseContent(id="t-pay", name="pay", input={})
+        whole: list = []
+
+        class PutsTheBatchBack(Agent):
+            async def resolve_memory(self):
+                await super().resolve_memory()
+                if whole:
+                    get_run_context().current_span().memory = list(whole)
+
+        alice = PutsTheBatchBack(
+            name="alice",
+            model=TestModel(responses=[Message(role="assistant", content=[send, pay], stop_reason="tool_use"), "done"]),
+            tools=[Tool(name="pay", handler=lambda: "paid", requires_approval=True)],
+            tracing_provider=InMemoryTracingProvider,
+        )
+        directory = AgentDirectory()
+        directory.add_remote("bob", RemotePeer(url="https://bots.example", session_id="s"))
+        membership = directory.join(ChatSession(alice), "alice")
+        context = fresh(peer=membership)
+        stream = alice(prompt="go")
+        async for event in stream:
+            if isinstance(event, ApprovalEvent):
+                approval = event
+                await until(lambda: received)
+                break
+        await stream.aclose()
+        answer.set()
+        history = list(next(s for s in context._trace.values() if s.parent_call_id is None).memory)
+        whole[:] = history
+        partial = [*history[:-1], Message(role="assistant", content=[pay], stop_reason="tool_use")]
+        fresh(context.id, peer=membership)
+        await alice(messages=partial, resume={approval.approval_id: True}).collect()
+        assert len(received) == 2 and received[0]["message_id"] == received[1]["message_id"]
+
+    @pytest.mark.parametrize("via", ["memory", "messages", "put_back"])
+    async def test_a_send_keeps_its_id_past_a_pause_in_an_override(self, monkeypatch, via):
+        """The resume's override of ``resolve_memory`` asks the user something after ``super()``: the run pauses
+        before the handler starts. The ids are carried as the memory is resolved (from the paused run the agent
+        reads, or the one a caller's ``messages=`` history continues), and again for the memory the override leaves
+        (``put_back``: the caller's history holds only part of the batch, the override puts the send back), so the
+        run that answers the question still replays the send under its id (review of #388: carried only by the
+        handler, the send went out twice)."""
+        from timbal.state import suspend
+        from timbal.types.events import InteractionEvent
+
+        received, answer = [], asyncio.Event()
+        remote_bob(monkeypatch, received, answer)
+        send = ToolUseContent(id="t-send", name="send_to_agent", input={"to": "bob", "message": "refund order 7"})
+        pay = ToolUseContent(id="t-pay", name="pay", input={})
+        asking, whole = [], []
+
+        class AsksFirst(Agent):
+            async def resolve_memory(self):
+                await super().resolve_memory()
+                if whole:
+                    get_run_context().current_span().memory = list(whole)
+                if asking:
+                    suspend({"question": "Go on?"})
+
+        alice = AsksFirst(
+            name="alice",
+            model=TestModel(responses=[Message(role="assistant", content=[send, pay], stop_reason="tool_use"), "done"]),
+            tools=[Tool(name="pay", handler=lambda: "paid", requires_approval=True)],
+            tracing_provider=InMemoryTracingProvider,
+        )
+        directory = AgentDirectory()
+        directory.add_remote("bob", RemotePeer(url="https://bots.example", session_id="s"))
+        membership = directory.join(ChatSession(alice), "alice")
+        context = fresh(peer=membership)
+        stream = alice(prompt="go")
+        async for event in stream:
+            if isinstance(event, ApprovalEvent):
+                approval = event
+                await until(lambda: received)
+                break
+        await stream.aclose()
+        answer.set()
+        asking.append(True)
+        history = list(next(s for s in context._trace.values() if s.parent_call_id is None).memory)
+        second = fresh(context.id, peer=membership)
+        kwargs = {"prompt": "go"}
+        if via == "messages":
+            kwargs = {"messages": history}
+        elif via == "put_back":
+            whole[:] = history
+            kwargs = {"messages": [*history[:-1], Message(role="assistant", content=[pay], stop_reason="tool_use")]}
+        events = [e async for e in alice(resume={approval.approval_id: True}, **kwargs)]
+        whole.clear()
+        question = next(e for e in events if isinstance(e, InteractionEvent))
+        assert len(received) == 1
+        fresh(second.id, peer=membership)
+        await alice(prompt="go", resume={approval.approval_id: True, question.interaction_id: "yes"}).collect()
         assert len(received) == 2 and received[0]["message_id"] == received[1]["message_id"]
 
     def test_a_recipient_loop_that_closes_before_running_the_receive_settles_the_sender(self, caplog):

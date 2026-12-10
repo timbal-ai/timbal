@@ -44,10 +44,10 @@ class Span(SlotModel):
         # Set (True) only when the call's arguments failed its parameters, before the handler ran (Runnable._stream).
         # Never dumped; unset otherwise.
         "_arguments_invalid",
-        # Agent.resolve_memory, once it has resolved the memory: the record of the paused turn this call resumes
-        # (``paused_calls``, None for none) for the agent's handler, with what it read of the paused run and the
-        # memory it was taken for (the list, its length and last message). Never dumped; unset otherwise.
-        "_paused_calls",
+        # Agent.resolve_memory, once it has resolved the memory: what it read of the run this call continues (the
+        # paused turn's record and send ids, never its span: agent._read_of) or a sentinel, for the agent's handler
+        # (Agent._paused_calls). Never dumped; unset otherwise.
+        "_parent_read",
     )
 
     _FIELDS = (

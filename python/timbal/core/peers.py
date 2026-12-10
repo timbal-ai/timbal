@@ -30,7 +30,7 @@ import json
 import os
 import re
 import threading
-from collections.abc import Callable, Collection
+from collections.abc import Callable, Collection, Mapping
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Literal
 from urllib.parse import quote
@@ -389,17 +389,22 @@ def _sent_message_id(run_context: Any, sent: dict[str, Any]) -> str:
     return message_id
 
 
-def carry_sent_ids(current_span: Any, paused_span: Any, waiting: Collection[str]) -> None:
-    """For a run that resumes ``paused_span``: the ids its sends to agents used (or that it carried itself and did
-    not use, a pause before the replay ran), for the calls this run replays (``waiting``: tool call ids, the calls
-    still waiting in its memory that the pause recorded), each for its replay (``_sent_message_id``). For those
-    calls only: an id carried for a call that is not replayed would go to a later call that matches it."""
-    if not waiting:
-        return
-    carried, _ = _sent_record(paused_span)
+def sent_ids(paused_span: Any) -> dict[str, Any]:
+    """The ids a paused span's sends to agents used (or that it carried itself and did not use, a pause before the
+    replay ran), by call: what a run that resumes it carries (:func:`carry_sent_ids`). Read once, so that the run
+    need not keep the span."""
+    return _sent_record(paused_span)[0]
+
+
+def carry_sent_ids(current_span: Any, carried: Mapping[str, Any], waiting: Collection[str]) -> None:
+    """For a run that resumes a paused span: the ids its sends to agents used (``carried``, :func:`sent_ids`), for
+    the calls this run replays (``waiting``: tool call ids, the calls still waiting in its memory that the pause
+    recorded), each for its replay (``_sent_message_id``). For those calls only: an id carried for a call that is
+    not replayed would go to a later call that matches it. Carried again for other calls (memory changed after it
+    was resolved), the record is replaced."""
     # (The key is the tool call id, then ":" and a hash with no ":" in it: an id may have one, as Kimi's do.)
-    ids = {key: value for key, value in carried.items() if key.rsplit(":", 1)[0] in waiting}
-    if ids:
+    ids = {key: value for key, value in carried.items() if key.rsplit(":", 1)[0] in waiting} if waiting else {}
+    if ids or any(_sent_record(current_span)):
         _write_sent(current_span, ids, sorted(ids))
 
 

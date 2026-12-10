@@ -96,7 +96,7 @@ from .llm import _llm_router
 from .llm.prompt_cache import SystemPrompt
 from .memory_compaction import MemoryCompactor
 from .models import Model, base_usage_metric, get_context_window
-from .peers import _SEND_TO_AGENT_FALLBACKS, SEND_TO_AGENT_NAME, carry_sent_ids, start_batch
+from .peers import _SEND_TO_AGENT_FALLBACKS, SEND_TO_AGENT_NAME, carry_sent_ids, sent_ids, start_batch
 from .runnable import Runnable, RunnableLike
 from .session_scheduler import (
     MESSAGE_MODEL_ENTRY,
@@ -653,10 +653,12 @@ def _join(head: list, tail: list) -> list:
 _CARD_TYPES = frozenset({"APPROVAL", "INTERACTION"})
 # Agent span metadata: what a paused turn leaves for the run that resumes it (Agent._note_pause).
 _PAUSED_CALLS_KEY = "paused_calls"
-# What resolving a turn's memory read of the run it continues, besides that run's agent span (None for none):
-# nothing (no read was needed), or a read that failed. Kept with the record (Agent._paused_calls).
+# What resolving a turn's memory read of the run it continues, besides what it read there (_read_of): nothing (no
+# read was needed), or a read that failed. Kept on the span for the handler (Span._parent_read).
 _PARENT_NOT_READ = object()
 _PARENT_UNREADABLE = object()
+# What the handler needs of a run whose agent span did not pause, or that has none (_read_of).
+_NOTHING_PAUSED = (None, None)
 # In the provider of a tool of two sets that are alike: what follows is their layout (Agent._tell_alike_sets_apart).
 _LAYOUT = "~"
 
@@ -750,6 +752,16 @@ def _paused_record(span: Any) -> dict[str, Any] | None:
         return None
     record = span.metadata.get(_PAUSED_CALLS_KEY)
     return record if isinstance(record, dict) and record.get("call_id") == span.call_id else None
+
+
+def _read_of(span: Any, peers: bool) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+    """What a turn's handler needs of the agent span of the run the turn continues (``span``, None for none): the
+    record a paused turn left (:func:`_paused_record`, None for none) and, in a directory (``peers``), the ids its
+    sends to agents used (``peers.sent_ids``). Never the span itself: kept on the turn's span (``Span._parent_read``),
+    it would keep the turn before it alive, and that one the turn before it."""
+    if span is None or not _is_pause(span.status):
+        return _NOTHING_PAUSED
+    return _paused_record(span), (sent_ids(span) if peers else None)
 
 
 def _left_waiting(current_span: Any) -> bool:
@@ -2283,53 +2295,52 @@ If the file is relevant for the user query, USE the `read_skill` tool to get its
 
         An override that adjusts the memory calls this first (``await super().resolve_memory()``); there is
         nothing to return. What a resumed turn needs from the turn it continues (the ``paused_calls`` record, see
-        :meth:`_note_pause`) is kept on the span for the handler, with the memory it was taken for. Memory this did
-        not resolve (an override that does not call it, memory set before it, or put in its place after it) is
-        checked as a caller's history is: an override cannot turn off the checks a resume makes on the calls it
-        replays.
+        :meth:`_note_pause`) the handler takes from the memory as it is when this returns, and from what this read
+        of that run, kept on the span until then: an override may change the memory in any way (in place, or put
+        other memory in its place), or not call this at all, and the calls that wait in it are still checked
+        against the paused run, which is not read a second time.
         """
         run_context = get_run_context()
         assert run_context is not None, "Run context not found"
         current_span = run_context.current_span()
         # Memory that is there already (set before this call, or by an earlier one) is not resolved here.
         resolving = not current_span.memory
-        paused_calls, parent = await self._resolve_memory(run_context, current_span)
+        parent = await self._resolve_memory(run_context, current_span)
         if resolving:
-            memory = current_span.memory
-            last = memory[-1] if memory else None
-            current_span._paused_calls = (paused_calls, parent, memory, len(memory or ()), last)
+            current_span._parent_read = parent
 
-    async def _resolve_memory(self, run_context: Any, current_span: Any) -> tuple[dict[str, Any] | None, Any]:
-        """The work of :meth:`resolve_memory`. Returns the record a paused turn left for the run that resumes it
-        (``paused_calls``, see :meth:`_note_pause`) when this run resumes one, else None, and what it read of the
-        run this one continues: the agent's span there (None for none), ``_PARENT_UNREADABLE`` or
-        ``_PARENT_NOT_READ``. The record is read from the paused parent only: a span starts with the agent's own
-        metadata, and a key of that name there is the application's.
+    async def _resolve_memory(self, run_context: Any, current_span: Any) -> Any:
+        """The work of :meth:`resolve_memory`. Returns what it read of the run this one continues: what the handler
+        needs of the agent's span there (:func:`_read_of`), ``_PARENT_UNREADABLE`` or ``_PARENT_NOT_READ``.
         """
         # Distinguish new runs with no measurement (e.g. a failed first call)
         # from legacy traces that predate this metadata entirely.
         current_span.metadata.setdefault("context_measurement", None)
         if current_span.memory:
-            return None, _PARENT_NOT_READ
+            return _PARENT_NOT_READ
         prompt = self._turn_prompt(current_span.input)
 
         # Subagents have isolated context
         if current_span.parent_call_id is not None:
             current_span.memory = [prompt]
-            return None, _PARENT_NOT_READ
+            return _PARENT_NOT_READ
 
-        # User can override the message list
+        # User can override the message list. Read from the paused parent when its last calls wait (and checked
+        # again by the handler, _paused_calls, for the memory as it is then).
         loaded = self._turn_messages(current_span.input)
         if loaded is not None:
             current_span.memory = loaded
-            return await self._check_history(run_context, current_span, loaded)
+            _, read = await self._check_history(run_context, loaded)
+            if read is not _PARENT_NOT_READ and read is not _PARENT_UNREADABLE:
+                self._carry_sent_ids(current_span, read, loaded)
+            return read
 
         # Memory stays unset until it holds the previous turns: a turn cancelled while loading
         # them must store no memory, which the next turn rebuilds (see _previous_memory), rather
         # than its prompt alone, which the next turn would take for the whole conversation.
         if not run_context.parent_id:
             current_span.memory = [prompt]
-            return None, _PARENT_NOT_READ
+            return _PARENT_NOT_READ
         parent_trace = await run_context._get_parent_trace()
         if parent_trace is None:
             logger.error(
@@ -2339,12 +2350,12 @@ If the file is relevant for the user query, USE the `read_skill` tool to get its
             )
             run_context.update_usage("memory:parent_missing", 1)
             current_span.memory = [prompt]
-            return None, _PARENT_UNREADABLE
+            return _PARENT_UNREADABLE
 
         previous_span = self._own_span(parent_trace)
         if previous_span is None:
             current_span.memory = [prompt]
-            return None, None
+            return _NOTHING_PAUSED
         memory, source, measurement = await self._previous_memory(run_context, parent_trace, previous_span)
 
         # On approval-required resume the gated tool_uses will be re-executed
@@ -2356,7 +2367,7 @@ If the file is relevant for the user query, USE the `read_skill` tool to get its
         # re-executed by the agent loop (see _find_pending_tool_uses), so we must
         # NOT inject synthetic "tool failed" results for them.
         is_resume = _is_pause(previous_span.status)
-        paused_calls = _paused_record(previous_span)
+        read = _read_of(previous_span, run_context._peer is not None) if is_resume else _NOTHING_PAUSED
         if is_resume and previous_span.metadata:
             # delivery="tool": the turn goes on in this run. What it sent before the pause still counts (a
             # draft is no longer its only answer), and so does an end_turn asked for in the paused batch.
@@ -2368,13 +2379,9 @@ If the file is relevant for the user query, USE the `read_skill` tool to get its
                 current_span.metadata["end_turn"] = True
                 if paused.get("silent"):
                     current_span.metadata["silent"] = True  # it ended its turn by staying silent
-            # The ids the turn's sends to other agents used: a send cut before its answer came back runs again in
-            # this run, and must send the same message (peers._sent_message_id). Only in a directory, the one place
-            # the send is offered: elsewhere the record would only take the place of the agent's own key.
-            if run_context._peer is not None:
-                carry_sent_ids(
-                    current_span, previous_span, _waiting_ids(paused_calls, self._find_pending_tool_uses(memory))
-                )
+            # For the memory as resolved here, and again by the handler for the memory as it is then (an override
+            # may change it): a turn that pauses in between (an override that asks a question) keeps them.
+            self._carry_sent_ids(current_span, read, memory)
         prepared = None
         if (
             self.memory_compaction is not None
@@ -2458,7 +2465,7 @@ If the file is relevant for the user query, USE the `read_skill` tool to get its
                     **measurement,
                     "messages": max(0, measurement["messages"] - removed),
                 }
-        return paused_calls, previous_span
+        return read
 
     async def _previous_memory(
         self, run_context: Any, trace: Any, span: Any
@@ -2532,53 +2539,53 @@ If the file is relevant for the user query, USE the `read_skill` tool to get its
         return memory, source, measurement
 
     async def _paused_calls(self, run_context: Any, current_span: Any) -> dict[str, Any] | None:
-        """The record of the turn this run resumes (``paused_calls``, :meth:`_note_pause`), for the handler: the one
-        :meth:`resolve_memory` kept, never what an override of it returns. Memory it did not resolve (an override
-        that does not call it, memory set before it) is checked as a caller's history is, and so is memory put in
-        place of the memory it resolved without a record (by an override, after it): the waiting calls of a history
-        the paused run cannot vouch for are not run on the answers given."""
-        kept = getattr(current_span, "_paused_calls", None)
-        parent = _PARENT_NOT_READ
-        if kept is not None:
-            paused_calls, parent, memory, length, last = kept
-            if paused_calls is not None:
-                # The paused run's own record: its bindings check whatever calls the memory now holds.
-                return paused_calls
-            now = current_span.memory
-            if now is memory and (len(now) == length and now[-1] is last if now else not length):
-                return None
+        """The record of the turn this run resumes (``paused_calls``, :meth:`_note_pause`), for the handler, once
+        the memory is resolved: never what an override of :meth:`resolve_memory` returns, and never taken from the
+        memory as it was resolved. A paused run that was read gives its record (None for none), whatever the memory
+        holds now: its bindings check the calls that wait in it. Where nothing was read of it, or nothing could be,
+        the memory as it is now is checked as a caller's history is (:meth:`_check_history`)."""
+        read = getattr(current_span, "_parent_read", _PARENT_NOT_READ)
         if current_span.parent_call_id is not None:
             return None  # A subagent's memory is its own call's (resolve_memory): it resumes nothing.
-        # What resolving the memory read of the paused run, if it read it: not read a second time.
-        paused_calls, _ = await self._check_history(run_context, current_span, current_span.memory, parent)
-        return paused_calls
+        if read is _PARENT_NOT_READ or read is _PARENT_UNREADABLE:
+            paused_calls, read = await self._check_history(run_context, current_span.memory, read)
+            if read is _PARENT_NOT_READ or read is _PARENT_UNREADABLE:
+                return paused_calls
+        self._carry_sent_ids(current_span, read, current_span.memory)
+        return read[0]
+
+    def _carry_sent_ids(self, current_span: Any, read: tuple, memory: list[Message] | None) -> None:
+        """The ids the paused turn's sends to other agents used (``read``, :func:`_read_of`), for the calls that wait
+        in ``memory``, those the replay runs: a send cut before its answer came back runs again in this run, and must
+        send the same message (peers._sent_message_id). Only in a directory, the one place the send is offered:
+        elsewhere the record would only take the place of the agent's own key."""
+        paused_calls, carried = read
+        if carried:
+            carry_sent_ids(current_span, carried, _waiting_ids(paused_calls, self._find_pending_tool_uses(memory)))
 
     async def _check_history(
-        self, run_context: Any, current_span: Any, memory: list[Message] | None, parent: Any = _PARENT_NOT_READ
+        self, run_context: Any, memory: list[Message] | None, read: Any = _PARENT_NOT_READ
     ) -> tuple[dict[str, Any] | None, Any]:
-        """The record of the paused turn a history the agent did not build itself continues (a caller's
-        ``messages=``, or memory an override of :meth:`resolve_memory` put in place), when its last calls still
-        wait: what they were made for is the paused parent's. Returns it with what was read of that run (see
-        :meth:`_resolve_memory`); ``parent`` is what was read already, if anything: it is not read again.
+        """The record of the paused turn a memory the agent did not load from that turn's run continues (a caller's
+        ``messages=``, as it is resolved; memory an override or a pre-hook set; memory whose run could not be read):
+        when its last calls still wait, what they were made for is the paused parent's. Returns it with what was read
+        of that run (see :meth:`_resolve_memory`); ``read`` is what was read already, if anything: it is not read
+        again.
 
         A parent that cannot be read (not stored, a storage error, tracing off) says nothing: with answers given
         (a resume), the calls are not run on them. With none, the caller's calls run as they always did (a gated
         one asks). One that was read and has no record (an earlier version's) replays by name."""
-        if not run_context.parent_id:
-            return None, parent
-        waiting = self._find_pending_tool_uses(memory)
-        if not waiting:
-            return None, parent
-        if parent is _PARENT_NOT_READ:
+        if not run_context.parent_id or not self._find_pending_tool_uses(memory):
+            return None, read
+        if read is _PARENT_NOT_READ:
             parent_trace = await run_context._get_parent_trace()
-            parent = _PARENT_UNREADABLE if parent_trace is None else self._own_span(parent_trace)
-        if parent is _PARENT_UNREADABLE:
-            return ({"unverified": True} if run_context._resume_values else None), parent
-        paused_calls = _paused_record(parent)
-        if parent is not None and _is_pause(parent.status) and run_context._peer is not None:
-            # As on a resume of the memory the agent loads: a send cut before its answer came back keeps its id.
-            carry_sent_ids(current_span, parent, _waiting_ids(paused_calls, waiting))
-        return paused_calls, parent
+            if parent_trace is None:
+                read = _PARENT_UNREADABLE
+            else:
+                read = _read_of(self._own_span(parent_trace), run_context._peer is not None)
+        if read is _PARENT_UNREADABLE:
+            return ({"unverified": True} if run_context._resume_values else None), read
+        return read[0], read
 
     def _own_span(self, trace: Any) -> Any:
         """This agent's span in a stored run; None when it has none, or several."""
@@ -5204,7 +5211,15 @@ If the file is relevant for the user query, USE the `read_skill` tool to get its
                 del kwargs["delivery"]
                 delivering = False
 
-        await self.resolve_memory()
+        try:
+            await self.resolve_memory()
+        except BaseException:
+            # An override that leaves after super() (a question it asks): the ids of the turn's sends, for the calls
+            # that wait in the memory it leaves, which the run that resumes this one replays as the same messages.
+            read = getattr(current_span, "_parent_read", _PARENT_NOT_READ)
+            if read is not _PARENT_NOT_READ and read is not _PARENT_UNREADABLE and current_span.parent_call_id is None:
+                self._carry_sent_ids(current_span, read, current_span.memory)
+            raise
         # Not its return value: an override that does not hand it on would turn a resume's checks off (#386).
         paused_calls = await self._paused_calls(run_context, current_span)
         # Session BG caps (concurrent / depth) before tools can spawn this turn.

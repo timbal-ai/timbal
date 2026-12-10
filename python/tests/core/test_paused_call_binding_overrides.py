@@ -11,12 +11,15 @@ does one of the things an application's might. Memory the agent did not resolve 
 of what it resolved, is checked as a caller's history (``messages=``) is.
 """
 
+import gc
+
 import pytest
 from timbal import Agent, Tool
 from timbal.core.test_model import TestModel
 from timbal.state import get_run_context, set_call_id, set_parent_call_id, set_run_context
 from timbal.state.context import RunContext
 from timbal.state.tracing.providers import InMemoryTracingProvider
+from timbal.state.tracing.span import Span
 from timbal.types.content import TextContent
 from timbal.types.events import ApprovalEvent
 from timbal.types.message import Message
@@ -266,3 +269,146 @@ class TestTheApplicationsCopyOfThePausedTurn:
         expected = CountingProvider.reads
         await resume_with_the_apps_copy(make_agent, readable=readable, other_provider=False)
         assert CountingProvider.reads == expected
+
+
+# The paused turn's assistant message, as the application keeps it (for an override that puts it back in place).
+HELD: list = []
+
+
+class PutsTheCallBackInPlace(Agent):
+    """Edits the memory the agent resolved in place, keeping the list, its length and its last message: that last
+    message becomes the paused turn's call again."""
+
+    async def resolve_memory(self):
+        await super().resolve_memory()
+        if HELD:
+            last = get_run_context().current_span().memory[-1]
+            last.role, last.content, last.stop_reason = "assistant", list(HELD[0].content), "tool_use"
+
+
+async def resume_after_an_edit_in_place(*, history: bool, readable: bool, other_provider: bool) -> tuple:
+    """As :func:`resume_with_the_apps_copy`, with the agent's memory edited in place (``PutsTheCallBackInPlace``):
+    ``history``, the caller passes the paused turn's history with its call taken out of the last message (no call
+    waits in it); else the agent resolves the memory itself."""
+    catalog, other = binding.Catalog(), binding.OtherCatalog()
+    ran_first, ran_second = [], []
+    first = Tool(name="lookup", handler=lambda key: ran_first.append(key) or "first", requires_approval=True)
+    second = Tool(name="lookup", handler=lambda key: ran_second.append(key) or "second", requires_approval=True)
+    catalog.offered[:] = [first]
+    model = TestModel(responses=[binding.call("lookup", key="K"), "done", "must not be requested"])
+    agent = PutsTheCallBackInPlace(name="bot", model=model, tools=[catalog, other], tracing_provider=CountingProvider)
+    HELD.clear()
+    fresh()
+    events, parked = await binding.run(agent)
+    approval = next(e for e in events if isinstance(e, ApprovalEvent))
+    memory, _ = binding.memory_of(parked)
+    HELD.append(memory[-1])
+    if other_provider:
+        catalog.offered.clear()
+        other.offered[:] = [second]
+    fresh(parked.run_id if readable else "a-run-nobody-stored")
+    kwargs = {"resume": {approval.approval_id: True}}
+    if history:
+        kwargs["messages"] = [*memory[:-1], Message(role="assistant", content=[TextContent(text="one moment")])]
+    try:
+        _, out = await binding.run(agent, **kwargs)
+    finally:
+        HELD.clear()
+    return ran_first, ran_second, binding.results(binding.memory_of(out)[0])
+
+
+class TestAnEditInPlace:
+    """Memory an override edits in place (the same list, as long, ending in the same message) is checked as the
+    memory it holds now: whether a call waits in it is not read from the memory as it was resolved (review of
+    #388). Calls that wait only after the edit are checked against the paused run, read once."""
+
+    async def test_a_call_put_back_in_a_callers_history_does_not_run_on_another_providers_tool(self):
+        ran_first, ran_second, results = await resume_after_an_edit_in_place(
+            history=True, readable=True, other_provider=True
+        )
+        assert ran_first == ran_second == []
+        assert any("this call was made for" in r for r in results)
+
+    async def test_a_call_put_back_in_a_callers_history_runs_on_the_tool_it_was_made_for(self):
+        ran_first, ran_second, _ = await resume_after_an_edit_in_place(
+            history=True, readable=True, other_provider=False
+        )
+        assert (ran_first, ran_second) == (["K"], [])
+
+    @pytest.mark.parametrize("history", [True, False], ids=["callers_history", "resolved"])
+    async def test_a_paused_run_that_cannot_be_read_vouches_for_nothing(self, history):
+        ran_first, ran_second, results = await resume_after_an_edit_in_place(
+            history=history, readable=False, other_provider=True
+        )
+        assert ran_first == ran_second == []
+        assert any("could not be checked" in r for r in results)
+
+
+def spans_held(span) -> list:
+    """The other spans ``span`` keeps alive through what it holds: its attributes, and the tuples, lists, dicts and
+    sets in them."""
+    seen, held, todo = {id(span)}, [], [span]
+    while todo:
+        for ref in gc.get_referents(todo.pop()):
+            if id(ref) in seen:
+                continue
+            seen.add(id(ref))
+            if isinstance(ref, Span):
+                held.append(ref)
+            if isinstance(ref, tuple | list | dict | set | Span):
+                todo.append(ref)
+    return held
+
+
+class TestTheSpanLetsGoOfTheRunItContinues:
+    """What resolving the memory read of the run a turn continues (its agent span there) is let go once the handler
+    has read it: a span kept after its run does not keep every earlier turn's span with it (review of #388)."""
+
+    @pytest.mark.parametrize("agent_cls", [Agent, *OVERRIDES], ids=lambda cls: cls.__name__)
+    @pytest.mark.parametrize("resume", [True, False], ids=["resume", "new_turn"])
+    async def test_after_the_turn(self, agent_cls, resume):
+        tool = Tool(name="lookup", handler=lambda key: f"found {key}", requires_approval=resume)
+        model = TestModel(responses=[binding.call("lookup", key="K"), "done", "next", "more", "must not be requested"])
+        agent = agent_cls(name="bot", model=model, tools=[tool], tracing_provider=CountingProvider)
+        fresh()
+        events, out = await binding.run(agent)
+        spans = []
+        for turn in range(3):
+            fresh(out.run_id)
+            if resume and turn == 0:
+                approval = next(e for e in events if isinstance(e, ApprovalEvent))
+                events, out = await binding.run(agent, resume={approval.approval_id: True})
+            else:
+                events, out = await binding.run(agent, prompt=f"turn {turn}")
+            assert out.status.code == "success"
+            spans.append(binding.memory_of(out)[1])
+        assert [spans_held(span) for span in spans] == [[], [], []]
+
+    @pytest.mark.parametrize("leaves", ["fails", "pauses"])
+    async def test_when_an_override_leaves_after_it(self, leaves):
+        """An override that fails, or asks the user something, after ``super().resolve_memory()``: the turn ends
+        before the handler reads what was kept. The span holds what the handler needs of the run it continues, never
+        that run's span (review of #388: such turns, one after the other, kept the whole chain)."""
+        from timbal.state import suspend
+
+        leaving: list = []
+
+        class LeavesAfterIt(Agent):
+            async def resolve_memory(self):
+                await super().resolve_memory()
+                if leaving:
+                    if leaves == "fails":
+                        raise RuntimeError("the application's store is down")
+                    suspend({"question": "Go on?"})
+
+        agent = LeavesAfterIt(name="bot", model=TestModel(responses=["one"]), tracing_provider=CountingProvider)
+        fresh()
+        _, out = await binding.run(agent)
+        leaving.append(True)
+        spans = []
+        for turn in range(3):
+            fresh(out.run_id)
+            _, out = await binding.run(agent, prompt=f"turn {turn}")
+            assert out.status.code == ("error" if leaves == "fails" else "cancelled")
+            spans.append(binding.memory_of(out)[1])
+        assert [spans_held(span) for span in spans] == [[], [], []]
