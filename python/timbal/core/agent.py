@@ -2454,19 +2454,21 @@ If the file is relevant for the user query, USE the `read_skill` tool to get its
                 covered = memory[: measurement["messages"]]
                 kept = sum(1 for m in covered if m.without_empty_text_blocks() is not None)
                 measurement = {**measurement, "messages": kept}
-            memory_before = current_span.memory
+            # A copy: a compactor may take messages out of the list it is given in place before it leaves.
+            memory_before = list(current_span.memory)
             try:
                 if not is_resume:
                     await self._maybe_compact_memory(current_span, measurement=measurement)
                 else:
                     await self._compact_on_resume(current_span, measurement=measurement)
-            except BaseException:
-                # A compactor that leaves (a question it asks, a gate, a failure, a cancellation): the turn is cut
-                # before its memory is assembled and stores none, as a turn cut earlier does, on every provider. The
-                # run that answers it, or the next turn, resolves it again from the run this one continues (the ids
-                # of its sends were carried above, for that memory), never from what the compactor had made of it:
-                # in place, a compactor that trims would trim twice. Nothing is read for the pause either.
-                current_span.memory = None
+            except BaseException as error:
+                # A compactor that leaves (a question, a gate, a failure, a cancellation): the history as assembled,
+                # before it ran (its messages: one it changed in place stays changed). An override may catch it and go
+                # on with that history, and a later turn on in-memory tracing resumes it. A question is marked for the handler, which takes the memory away as the
+                # question leaves the turn (Agent.handler: a pause before the memory was assembled stores none).
+                current_span.memory = memory_before
+                if isinstance(error, (Suspend, PauseRequired)):
+                    error._memory_unassembled = True
                 raise
             if measurement is not None:
                 # Compaction keeps the usage as an upper bound and shifts the boundary by what it removed.
@@ -5229,7 +5231,7 @@ If the file is relevant for the user query, USE the `read_skill` tool to get its
 
         try:
             await self.resolve_memory()
-        except (Suspend, PauseRequired):
+        except (Suspend, PauseRequired) as pause:
             # An override that pauses after super() (a question it asks). The run that answers it resumes the memory
             # it pauses with: stored here, as further down for a turn that goes on (a provider that serializes spans
             # would otherwise rebuild it from the turn before, with calls the override took out waiting again). In
@@ -5240,6 +5242,13 @@ If the file is relevant for the user query, USE the `read_skill` tool to get its
             # fails or is cancelled is not resumed. Nor with tracing off: no run reads it, and the dump would store
             # the turn's files before the question goes out. Dumped afresh, as an override may have changed a
             # message in place: the cached dump would store the message as it was.
+            if getattr(pause, "_memory_unassembled", False):
+                # A compactor's question, while the agent assembled the memory (_resolve_memory): the turn stores
+                # none, as a turn cut before then, on every provider. The run that answers resolves the memory again
+                # from the run this one continues (the ids of its sends were carried for that memory), never from what
+                # the compactor had made of it: in place, one that trims would trim twice where a resume compacts
+                # again (ahead of its waiting calls; a new turn's question is not asked again).
+                current_span.memory = None
             if current_span.memory is not None and run_context._tracing_provider is not None:
                 invalidate_message_dump_caches(current_span.memory)
                 current_span._memory_dump = await dump(current_span.memory)

@@ -803,3 +803,225 @@ class TestTheMemoryAPauseStores:
             _, out = await binding.run(agent, resume={question.interaction_id: "yes"})
         assert out.status.code == "success"
         assert noted == []
+
+
+class TestACompactorThatFails:
+    """A compactor that fails while the turn resolves its memory leaves the history as it was assembled before it
+    ran, and so does one whose question an override catches: only a question that leaves the turn takes the memory
+    away with it (review of #388)."""
+
+    @pytest.mark.parametrize("store", ["memory", "sqlite"])
+    async def test_an_override_that_swallows_its_question_goes_on_with_the_history(self, store, tmp_path):
+        """The override catches every exception out of ``super()``, the compactor's question included, and goes
+        on: the model is sent the whole conversation (the memory was cleared for the pause that never left)."""
+        from timbal.state import suspend
+
+        provider = tracing(store, tmp_path)
+        asking, seen = [], []
+
+        def asks(memory):
+            if asking:
+                suspend({"question": "Summarize the history first?"})
+            return memory
+
+        class CatchesEverything(Agent):
+            async def resolve_memory(self):
+                try:
+                    await super().resolve_memory()
+                except Exception:
+                    pass  # not compacted this turn
+
+        answers = iter(["Paris", "noted"])
+
+        def model(messages):
+            seen.append(" | ".join(message.collect_text() for message in messages))
+            return next(answers)
+
+        agent = CatchesEverything(
+            name="bot",
+            model=TestModel(handler=model),
+            memory_compaction=asks,
+            memory_compaction_ratio=0,
+            tracing_provider=provider,
+        )
+        fresh(provider=provider)
+        _, first = await binding.run(agent, prompt="Where?")
+        asking.append(True)
+        fresh(first.run_id, provider=provider)
+        _, out = await binding.run(agent, prompt="next")
+        assert out.status.code == "success"
+        assert seen[-1] == "Where? | Paris | next"
+
+    @pytest.mark.parametrize("store", ["memory", "sqlite"])
+    async def test_one_that_took_messages_out_in_place(self, store, tmp_path):
+        """The compactor takes the first message out of the list it is given, then fails, and the override goes on:
+        the model is sent the history as it was assembled (the list was put back with the message missing)."""
+        provider = tracing(store, tmp_path)
+        failing, seen = [], []
+
+        def drops_then_fails(memory):
+            if failing:
+                del memory[0]
+                raise ConnectionError("the summarizer is down")
+            return memory
+
+        class GoesOnWithout(Agent):
+            async def resolve_memory(self):
+                try:
+                    await super().resolve_memory()
+                except ConnectionError:
+                    pass  # not compacted this turn
+
+        answers = iter(["Paris", "noted"])
+
+        def model(messages):
+            seen.append(" | ".join(message.collect_text() for message in messages))
+            return next(answers)
+
+        agent = GoesOnWithout(
+            name="bot",
+            model=TestModel(handler=model),
+            memory_compaction=drops_then_fails,
+            memory_compaction_ratio=0,
+            tracing_provider=provider,
+        )
+        fresh(provider=provider)
+        _, first = await binding.run(agent, prompt="Where?")
+        failing.append(True)
+        fresh(first.run_id, provider=provider)
+        _, out = await binding.run(agent, prompt="next")
+        assert out.status.code == "success"
+        assert seen[-1] == "Where? | Paris | next"
+
+    @pytest.mark.parametrize("store", ["memory", "sqlite"])
+    @pytest.mark.parametrize("handled", [True, False], ids=["handled", "not_handled"])
+    async def test_on_a_resume(self, store, handled, tmp_path):
+        """The compactor fails as a resume compacts ahead of the approved call. Handled by the override, the turn
+        goes on and runs the call once. Not handled, the turn fails without running it, and the next turn is sent
+        the call answered as interrupted (in-memory tracing dropped the call from the history)."""
+        provider = tracing(store, tmp_path)
+        failing, ran, seen = [], [], []
+
+        def summarizes(memory):
+            if failing:
+                raise ConnectionError("the summarizer is down")
+            return memory
+
+        class Handles(Agent):
+            async def resolve_memory(self):
+                try:
+                    await super().resolve_memory()
+                except ConnectionError:
+                    if not handled:
+                        raise
+
+        answers = iter([binding.call("lookup", key="K"), "done"])
+
+        def model(messages):
+            seen.append(list(messages))
+            return next(answers)
+
+        tool = Tool(name="lookup", handler=lambda key: ran.append(key) or f"found {key}", requires_approval=True)
+        agent = Handles(
+            name="bot",
+            model=TestModel(handler=model),
+            tools=[tool],
+            memory_compaction=summarizes,
+            memory_compaction_ratio=0,
+            tracing_provider=provider,
+        )
+        fresh(provider=provider)
+        events, first = await binding.run(agent)
+        approval = next(e for e in events if isinstance(e, ApprovalEvent))
+        failing.append(True)
+        fresh(first.run_id, provider=provider)
+        _, out = await binding.run(agent, resume={approval.approval_id: True})
+        if handled:
+            assert out.status.code == "success"
+            assert ran == ["K"]
+            return
+        assert out.status.code == "error"
+        failing.clear()
+        fresh(out.run_id, provider=provider)
+        _, out = await binding.run(agent, prompt="next")
+        assert out.status.code == "success"
+        assert ran == []
+        assert len(binding.results(seen[-1])) == 1  # the call is answered, not dropped
+
+    @pytest.mark.parametrize("store", ["memory", "sqlite", "jsonl"])
+    async def test_an_override_that_handles_it_goes_on_with_the_history(self, store, tmp_path):
+        """The override catches the compactor's error and goes on: the model is sent the whole conversation (the
+        memory was cleared, and the handler failed before calling it)."""
+        provider = tracing(store, tmp_path)
+        failing, seen = [], []
+
+        def summarizes(memory):
+            if failing:
+                raise ConnectionError("the summarizer is down")
+            return memory
+
+        class GoesOnWithout(Agent):
+            async def resolve_memory(self):
+                try:
+                    await super().resolve_memory()
+                except ConnectionError:
+                    pass  # not compacted this turn
+
+        answers = iter(["Paris", "noted"])
+
+        def model(messages):
+            seen.append(" | ".join(message.collect_text() for message in messages))
+            return next(answers)
+
+        agent = GoesOnWithout(
+            name="bot",
+            model=TestModel(handler=model),
+            memory_compaction=summarizes,
+            memory_compaction_ratio=0,
+            tracing_provider=provider,
+        )
+        fresh(provider=provider)
+        _, first = await binding.run(agent, prompt="Where?")
+        failing.append(True)
+        fresh(first.run_id, provider=provider)
+        _, out = await binding.run(agent, prompt="next")
+        assert out.status.code == "success"
+        assert seen[-1] == "Where? | Paris | next"
+
+    async def test_the_history_outlives_the_turns_it_fails(self):
+        """Nine turns fail one after the other while the summarizer is down, more than a history is rebuilt across
+        (``_previous_memory``): on in-memory tracing each keeps the history it assembled, and the turn after the
+        outage is sent the conversation from its start."""
+        failing, seen = [], []
+
+        def summarizes(memory):
+            if failing:
+                raise ConnectionError("the summarizer is down")
+            return memory
+
+        answers = iter(["Paris", "back"])
+
+        def model(messages):
+            seen.append(" | ".join(message.collect_text() for message in messages))
+            return next(answers)
+
+        agent = Agent(
+            name="bot",
+            model=TestModel(handler=model),
+            memory_compaction=summarizes,
+            memory_compaction_ratio=0,
+            tracing_provider=InMemoryTracingProvider,
+        )
+        fresh(provider=InMemoryTracingProvider)
+        _, out = await binding.run(agent, prompt="Where?")
+        failing.append(True)
+        for attempt in range(9):
+            fresh(out.run_id, provider=InMemoryTracingProvider)
+            _, out = await binding.run(agent, prompt=f"try {attempt}")
+            assert out.status.code == "error"
+        failing.clear()
+        fresh(out.run_id, provider=InMemoryTracingProvider)
+        _, out = await binding.run(agent, prompt="again")
+        assert out.status.code == "success"
+        assert seen[-1].startswith("Where? | Paris | try 0")
+        assert seen[-1].endswith("try 8 | again")
