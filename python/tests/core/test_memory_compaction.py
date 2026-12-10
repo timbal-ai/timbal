@@ -2293,7 +2293,7 @@ class TestContextWindowTriggering:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
-        "how", ["append", "drop-and-append", "prepend", "summary", "copy-prompt", "copy-prompt-and-blocks"]
+        "how", ["append", "drop-and-append", "prepend", "summary", "copy-prompt", "copy-prompt-and-blocks", "truncate"]
     )
     async def test_compactor_note_keeps_an_unmeasured_prompt_in_the_retry_estimate(
         self, how, monkeypatch, tmp_path
@@ -2320,6 +2320,8 @@ class TestContextWindowTriggering:
                 return memory
             if how == "drop-and-append":
                 memory.pop(0)
+            if how == "truncate":
+                memory[-1] = _msg_user(memory[-1].collect_text()[:3_500])
             if how in {"copy-prompt", "copy-prompt-and-blocks"}:
                 prompt = memory[-1]
                 content = (
@@ -2371,6 +2373,24 @@ class TestContextWindowTriggering:
         # The first exchange was measured. The compactor copies all messages and appends the prompt a second time.
         compacted = [_msg_user("again"), _msg_assistant_text("again"), _msg_user("again"), _msg_user("again")]
         assert _measured_after_compaction(before, 2, compacted) == 2
+
+    @pytest.mark.parametrize("copy_history", [False, True], ids=["retained", "rebuilt"])
+    def test_rewritten_prompt_before_another_unmeasured_message(self, copy_history) -> None:
+        from timbal.core.agent import _measured_after_compaction
+
+        before = [_msg_user("Hello"), _msg_assistant_text("ok"), _msg_user("Long prompt"), _msg_user("More details")]
+        history = [_msg_user("Hello"), _msg_assistant_text("ok")] if copy_history else before[:2]
+        compacted = [*history, _msg_user("Shorter"), before[-1], _msg_user("Truncated")]
+        assert _measured_after_compaction(before, 2, compacted) == 2
+
+    @pytest.mark.parametrize("keep", ["none", "last", "summary-and-last"])
+    def test_rewritten_prompt_after_dropping_measured_history(self, keep) -> None:
+        from timbal.core.agent import _measured_after_compaction
+
+        before = [_msg_user("Hello"), _msg_assistant_text("ok"), _msg_user("Long prompt")]
+        history = {"none": [], "last": [before[1]], "summary-and-last": [_msg_user("Summary"), before[1]]}[keep]
+        compacted = [*history, _msg_user("Shorter"), _msg_user("Truncated")]
+        assert _measured_after_compaction(before, 2, compacted) == len(history)
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(

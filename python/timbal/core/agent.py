@@ -1051,7 +1051,9 @@ def _measured_after_compaction(before: list[Message], measured: int, compacted: 
       call id). A key the measured messages hold too (text said twice, an id reused across turns) is settled by
       counting: blocks that are measured objects use up measured occurrences, and of the copies left, in history
       order, the earliest stand for measured occurrences and the rest for unmeasured ones, as many as there were.
-      That reservation holds when the compactor dropped some of them too, so it can over-count, never under-count.
+
+    If a counted tail block is missing, it may have been rewritten (for example a truncated prompt) anywhere
+    before the last note. In that case, include only history we can trace to the measured side of the boundary.
 
     Blocks without a key (thinking, files, custom content) are estimated at nothing, so they cannot move the
     boundary. A summary or note the compactor put ahead of the boundary stands for measured messages it took out;
@@ -1099,7 +1101,31 @@ def _measured_after_compaction(before: list[Message], measured: int, compacted: 
         covered = max(0, min(measured_left[key], len(indices) - tail_left[key]))
         if covered < len(indices):
             end = min(end, indices[covered])
+            tail_left[key] -= len(indices) - covered
+    if any(count > 0 for count in tail_left.values()):
+        return _retained_measured_prefix(before[:measured], compacted, end)
     return end
+
+
+def _retained_measured_prefix(measured: list[Message], compacted: list[Message], end: int) -> int:
+    """Find the measured prefix when a tail block was dropped or rewritten and its new position is unknown."""
+    # A retained measured message anchors the boundary even when a summary precedes it. Use its first occurrence
+    # so an appended duplicate cannot pull an intervening rewrite into the measurement.
+    positions = {id(compacted[i]): i for i in reversed(range(end))}
+    covered = 0
+    for original in measured:
+        if covered == end:
+            break
+        position = positions.get(id(original))
+        if position is not None and position >= covered:
+            covered = position + 1
+        else:
+            # A strategy may rebuild the measured messages too. Credit exact copies in order, without skipping
+            # over unknown output to reach a copy: that output could be the rewritten prompt.
+            candidate = compacted[covered]
+            if candidate.role == original.role and candidate.content == original.content:
+                covered += 1
+    return covered
 
 
 def _context_block_keys(message: Message) -> Iterator[tuple[tuple[str, ...], int]]:
