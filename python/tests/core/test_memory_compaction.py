@@ -2355,10 +2355,16 @@ class TestContextWindowTriggering:
         assert measurement["messages"] == {"append": 2, "drop-and-append": 1, "prepend": 3, "summary": 2}[how]
 
     @pytest.mark.asyncio
-    @pytest.mark.parametrize("strategy", ["keep_last_n_messages", "keep_last_n_turns", "compact_tool_results"])
-    @pytest.mark.parametrize("then", ["", "a_note"])
+    @pytest.mark.parametrize(
+        "strategy", ["keep_last_n_messages", "keep_last_n_turns", "compact_tool_results", "copy_blocks"]
+    )
+    @pytest.mark.parametrize(
+        ("then", "reuse_id"),
+        [("", False), ("a_note", False), ("a_note", True)],
+        ids=["no-note", "note", "note-with-reused-id"],
+    )
     async def test_a_copied_tool_result_ahead_of_the_prompt_stays_estimated(
-        self, strategy, then, monkeypatch, tmp_path
+        self, strategy, then, reuse_id, monkeypatch, tmp_path
     ) -> None:
         """A turn ends after its tool batch, before a call measured it (the provider fails): the next turn's prompt
         follows a tool result no measurement covers. The built-in strategies copy the tool results they keep, and
@@ -2375,11 +2381,21 @@ class TestContextWindowTriggering:
 
         monkeypatch.setattr("timbal.core.agent.get_context_window", lambda _model: 10_000)
         provider = SqliteTracingProvider.configured(_path=tmp_path / "traces.db")
+
+        def copy_blocks(memory):
+            return [
+                Message(role=m.role, content=[block.model_copy(deep=True) for block in m.content])
+                if m.role in {"tool", "assistant"}
+                else m
+                for m in memory
+            ]
+
         inner = {
-            "keep_last_n_messages": lambda: keep_last_n_messages(10),
-            "keep_last_n_turns": lambda: keep_last_n_turns(5),
-            "compact_tool_results": lambda: compact_tool_results(keep_last_n=1, replacement="[gone]"),
-        }[strategy]()
+            "keep_last_n_messages": keep_last_n_messages(10),
+            "keep_last_n_turns": keep_last_n_turns(5),
+            "compact_tool_results": compact_tool_results(keep_last_n=1, replacement="[gone]"),
+            "copy_blocks": copy_blocks,
+        }[strategy]
         compactions = 0
         noting = False
 
@@ -2389,14 +2405,15 @@ class TestContextWindowTriggering:
             memory = inner(memory)
             return [*memory, _msg_user("Compaction note")] if noting else memory
 
+        def fetch_call():
+            return Message(role="assistant", content=[ToolUseContent(id="f1", name="fetch", input={})])
+
+        # A previous successful turn can measure a different result with the same tool-call id.
+        prior_responses = [fetch_call(), "done"] if reuse_id else []
         script = iter(
-            [
-                Message(role="assistant", content=[ToolUseContent(id="f1", name="fetch", input={})]),
-                RuntimeError("provider down"),  # after the tool result
-                RuntimeError("provider down"),  # after the next turn compacted
-                "done",
-            ]
+            [*prior_responses, fetch_call(), RuntimeError("provider down"), RuntimeError("provider down"), "done"]
         )
+        results = iter((["short"] if reuse_id else []) + ["x" * 40_000])  # the unmeasured result fills the window
 
         def model(_messages):
             response = next(script)
@@ -2407,12 +2424,18 @@ class TestContextWindowTriggering:
         agent = Agent(
             name="bot",
             model=TestModel(handler=model),
-            tools=[Tool(name="fetch", handler=lambda: "x" * 40_000)],  # ~10k tokens: the whole window
+            tools=[Tool(name="fetch", handler=lambda: next(results))],
             memory_compaction=compact,
             memory_compaction_ratio=0.75,
             tracing_provider=provider,
         )
-        first = RunContext(tracing_provider=provider)
+        parent_id = None
+        if reuse_id:
+            prior = RunContext(tracing_provider=provider)
+            set_run_context(prior)
+            assert (await agent(prompt="Earlier turn").collect()).status.code == "success"
+            parent_id = prior.id
+        first = RunContext(parent_id=parent_id, tracing_provider=provider)
         set_run_context(first)
         assert (await agent(prompt="A").collect()).status.code == "error"
         second = RunContext(parent_id=first.id, tracing_provider=provider)
@@ -2421,10 +2444,11 @@ class TestContextWindowTriggering:
         assert (await agent(prompt="B").collect()).status.code == "error"
         noting = False
         span = second._trace.get_path(agent._path)[0]
-        assert [message.role for message in span.memory] == ["user", "assistant", "tool", "user"] + (
+        earlier = ["user", "assistant", "tool", "assistant"] if reuse_id else []
+        assert [message.role for message in span.memory] == [*earlier, "user", "assistant", "tool", "user"] + (
             ["user"] if then else []
         )
-        assert span.metadata["context_measurement"]["messages"] == 2  # the tool result is not measured
+        assert span.metadata["context_measurement"]["messages"] == len(earlier) + 2
         compacted = compactions
         set_run_context(RunContext(parent_id=second.id, tracing_provider=provider))
         assert (await agent(prompt="C").collect()).status.code == "success"

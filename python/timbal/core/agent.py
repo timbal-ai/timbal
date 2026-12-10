@@ -1037,33 +1037,43 @@ def _left_as_given(memory: list[Message] | None, given: list[Message], messages:
 
 
 def _measured_after_compaction(before: list[Message], measured: int, compacted: list[Message]) -> int:
-    """How many messages of ``compacted`` a context measurement that covered ``before[:measured]`` still covers once
-    a compactor turned ``before`` into ``compacted``, its usage kept as an upper bound. What came after the measured
-    call (the prompt, a turn's calls and results) is taken to end the history, as many as before, unless the
-    compactor kept one of them ahead of that: then the measurement ends there. Kept is as it was, or a copy holding
-    one of its tool calls or results (by id: the strategies copy the tool messages they keep, and a note added after
-    the prompt would pull a copy ahead of it into the measured messages), an id the measured messages hold too
-    excepted (ids reused across turns: it would stop at the measured one). Messages it kept, dropped or replaced,
-    and a summary or a note it put ahead of them, stand for measured ones it took out; one it added after them is
-    not measured."""
+    """Keep the original unmeasured tail in the estimate, including copies moved ahead of an appended note."""
     unmeasured = before[measured:]
     end = max(0, len(compacted) - len(unmeasured))
-    if unmeasured:
-        waiting = {id(message) for message in unmeasured}
-        calls = {key for message in unmeasured for key in _tool_blocks(message)}
-        if calls:
-            calls.difference_update(key for message in before[:measured] for key in _tool_blocks(message))
-        for i in range(end):
-            message = compacted[i]
-            if id(message) in waiting or (calls and not calls.isdisjoint(_tool_blocks(message))):
-                return i
+    if not unmeasured or not end:
+        return end
+    waiting = {id(message) for message in unmeasured}
+    end = next((i for i in range(end) if id(compacted[i]) in waiting), end)
+    tail_blocks = [block for message in unmeasured for block in _tool_blocks(message)]
+    remaining = Counter((block.type, block.id) for block in tail_blocks)
+    if not remaining or not end:
+        return end
+
+    # Compactors may rebuild both the message and its blocks. A call id is only unique within a batch.
+    # For ids used on both sides of the boundary, reserve the latest occurrences for the unmeasured tail.
+    # Scan even beyond end: a protected result there already accounts for one of those occurrences.
+    measured_blocks = defaultdict(set)
+    for message in before[:measured]:
+        for block in _tool_blocks(message):
+            key = (block.type, block.id)
+            if key in remaining:
+                measured_blocks[key].add(id(block))
+    waiting_blocks = {id(block) for block in tail_blocks}
+    for i in range(len(compacted) - 1, -1, -1):
+        for block in _tool_blocks(compacted[i]):
+            key = (block.type, block.id)
+            if key not in remaining:
+                continue
+            if key in measured_blocks and id(block) not in waiting_blocks:
+                if id(block) in measured_blocks[key] or remaining[key] <= 0:
+                    continue
+            end = min(end, i)
+            remaining[key] -= 1
     return end
 
 
-def _tool_blocks(message: Message) -> set[tuple[str, str]]:
-    """The tool calls and results ``message`` holds, as ``(type, id)``: a call and its result share the id."""
-    tool_blocks = (ToolUseContent, ToolResultContent)
-    return {(block.type, block.id) for block in message.content if isinstance(block, tool_blocks)}
+def _tool_blocks(message: Message) -> list[ToolUseContent | ToolResultContent]:
+    return [block for block in message.content if isinstance(block, (ToolUseContent, ToolResultContent))]
 
 
 def _has_context_token_usage(usage: dict | None) -> bool:
