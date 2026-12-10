@@ -473,7 +473,11 @@ class TestTheMemoryAPauseStores:
 
     @pytest.mark.parametrize("store", ["memory", "sqlite"])
     @pytest.mark.parametrize("brief", [["Replacement trip brief"], []], ids=["brief", "empty"])
-    async def test_override_replaces_history_before_reraising_a_compactor_pause(self, store, brief, tmp_path):
+    @pytest.mark.parametrize("how", ["assigned", "in_place"])
+    async def test_override_replaces_history_before_reraising_a_compactor_pause(self, store, brief, how, tmp_path):
+        """An override catches the compactor's question, puts other history in its place (a new list, or the same
+        list refilled), and re-raises: the run that answers goes on with that history, as on main. Only a history
+        the override left as it was given back is taken away for the pause."""
         from timbal.errors import Suspend
         from timbal.state import suspend
 
@@ -491,9 +495,12 @@ class TestTheMemoryAPauseStores:
                 try:
                     await super().resolve_memory()
                 except Suspend:
-                    get_run_context().current_span().memory = [
-                        Message(role="user", content=[TextContent(text=text)]) for text in brief
-                    ]
+                    span = get_run_context().current_span()
+                    replacement = [Message(role="user", content=[TextContent(text=text)]) for text in brief]
+                    if how == "in_place":
+                        span.memory[:] = replacement
+                    else:
+                        span.memory = replacement
                     raise
 
         def model(messages):

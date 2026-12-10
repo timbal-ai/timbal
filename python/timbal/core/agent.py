@@ -1028,6 +1028,31 @@ def _is_context_output_unit(key: str) -> bool:
     return unit.startswith("output") and "token" in unit
 
 
+def _left_as_given(memory: list[Message] | None, given: list[Message], messages: tuple[Message, ...]) -> bool:
+    """Whether ``memory`` is still the list ``given`` back, holding the same ``messages`` in the same order: no
+    override put other history in its place (another list, or that one refilled)."""
+    if memory is not given or len(memory) != len(messages):
+        return False
+    return all(a is b for a, b in zip(memory, messages, strict=True))
+
+
+def _measured_after_compaction(unmeasured: list[Message], compacted: list[Message]) -> int:
+    """How many messages of ``compacted`` a context measurement still covers once a compactor ran over the history it
+    measured, its usage kept as an upper bound. ``unmeasured`` is what came after the measured call (the prompt, a
+    turn's calls and results): taken to end the history, as many as before, unless the compactor kept one of them
+    ahead of that, as it was: then the measurement ends there. Messages it kept, dropped or replaced, and a summary
+    or a note it put ahead of them, stand for measured ones it took out; one it added after them is not measured.
+    Never past where they would end: a compactor copies the tool results it keeps, and one ahead of the prompt it
+    kept as it was must still be estimated."""
+    end = max(0, len(compacted) - len(unmeasured))
+    if unmeasured:
+        waiting = {id(message) for message in unmeasured}
+        for i in range(end):
+            if id(compacted[i]) in waiting:
+                return i
+    return end
+
+
 def _has_context_token_usage(usage: dict | None) -> bool:
     return any(v and (_is_context_input_unit(k) or _is_context_output_unit(k)) for k, v in (usage or {}).items())
 
@@ -2469,25 +2494,20 @@ If the file is relevant for the user query, USE the `read_skill` tool to get its
             # against that read, without reading the paused run again (a read that failed then would refuse calls
             # already approved). The memory is the history as assembled, before a compactor ran (its messages: one
             # it changed in place stays changed), and a later turn on in-memory tracing resumes it. A compactor's
-            # question carries that list so the handler can tell whether an override replaced it before re-raising.
+            # question carries that list and its messages, so the handler can tell whether an override put other
+            # history in its place (another list, or this one refilled) before re-raising.
             current_span._parent_read = read
             if memory_before is not None:
                 current_span.memory = memory_before
                 if isinstance(error, (Suspend, PauseRequired)):
-                    error._memory_unassembled = current_span.memory
+                    error._memory_unassembled = (memory_before, tuple(memory_before))
             raise
         if memory_before is not None and measurement is not None:
-            # Retain usage as an upper bound. Only a leading sequence of previously measured messages is
-            # covered. A compactor can both drop measured messages and add new ones in the same pass.
-            measured_prefix = 0
-            for i in range(measurement["messages"]):
-                if measured_prefix == len(current_span.memory):
-                    break
-                if current_span.memory[measured_prefix] is memory_before[i]:
-                    measured_prefix += 1
+            # Compaction keeps the usage as an upper bound, and the boundary where the messages it did not cover are.
+            unmeasured = memory_before[measurement["messages"] :]
             current_span.metadata["context_measurement"] = {
                 **measurement,
-                "messages": measured_prefix,
+                "messages": _measured_after_compaction(unmeasured, current_span.memory),
             }
         return read
 
@@ -5255,7 +5275,7 @@ If the file is relevant for the user query, USE the `read_skill` tool to get its
             # the turn's files before the question goes out. Dumped afresh, as an override may have changed a
             # message in place: the cached dump would store the message as it was.
             unfinished = getattr(pause, "_memory_unassembled", None)
-            if unfinished is not None and current_span.memory is unfinished:
+            if unfinished is not None and _left_as_given(current_span.memory, *unfinished):
                 # Rebuild interrupted compaction from the parent so an in-place trim doesn't run twice.
                 # An override can supply its own history before re-raising, including an empty list.
                 current_span.memory = None

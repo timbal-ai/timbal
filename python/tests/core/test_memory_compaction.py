@@ -2292,10 +2292,13 @@ class TestContextWindowTriggering:
         InMemoryTracingProvider._storage.clear()
 
     @pytest.mark.asyncio
-    @pytest.mark.parametrize("drop_first", [False, True], ids=["append", "drop-and-append"])
+    @pytest.mark.parametrize("how", ["append", "drop-and-append", "prepend", "summary"])
     async def test_compactor_note_keeps_an_unmeasured_prompt_in_the_retry_estimate(
-        self, drop_first, monkeypatch, tmp_path
+        self, how, monkeypatch, tmp_path
     ) -> None:
+        """Wherever a compactor puts its note, the measured messages end where the prompt it did not cover is: a
+        note after the prompt is not measured, and one ahead of the kept messages (a summary, in place or returned
+        as a new list) stands for the ones it took out (Cursor Bugbot on #388: a leading note measured nothing)."""
         from timbal.core.agent import Agent
         from timbal.state import set_run_context
         from timbal.state.context import RunContext
@@ -2308,7 +2311,12 @@ class TestContextWindowTriggering:
         def compact(memory):
             nonlocal compactions
             compactions += 1
-            if drop_first:
+            if how == "summary":
+                return [_msg_user("Summary of the earlier conversation"), *memory[1:]]
+            if how == "prepend":
+                memory.insert(0, _msg_user("Compaction note"))
+                return memory
+            if how == "drop-and-append":
                 memory.pop(0)
             memory.append(_msg_user("Compaction note"))
             return memory
@@ -2342,7 +2350,76 @@ class TestContextWindowTriggering:
         set_run_context(RunContext(parent_id=failed.id, tracing_provider=provider))
         assert (await agent(prompt="Retry").collect()).status.code == "success"
         assert compactions == 2
-        assert measurement["messages"] == (1 if drop_first else 2)
+        # Where the long prompt is in the compacted history: Hello, ok, prompt, note | ok, prompt, note | note,
+        # Hello, ok, prompt | summary, ok, prompt.
+        assert measurement["messages"] == {"append": 2, "drop-and-append": 1, "prepend": 3, "summary": 2}[how]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("strategy", ["keep_last_n_messages", "keep_last_n_turns", "compact_tool_results"])
+    async def test_a_copied_tool_result_ahead_of_the_prompt_stays_estimated(
+        self, strategy, monkeypatch, tmp_path
+    ) -> None:
+        """A turn ends after its tool batch, before a call measured it (the provider fails): the next turn's prompt
+        follows a tool result no measurement covers. The built-in strategies copy the tool results they keep, and
+        the prompt, kept as it was, is no longer the first message after the measured ones: the result is still
+        estimated, and the turn after compacts it (review of #388: the boundary went to the prompt)."""
+        from timbal.core.agent import Agent
+        from timbal.core.memory_compaction import compact_tool_results, keep_last_n_messages, keep_last_n_turns
+        from timbal.core.tool import Tool
+        from timbal.state import set_run_context
+        from timbal.state.context import RunContext
+        from timbal.state.tracing.providers import SqliteTracingProvider
+
+        monkeypatch.setattr("timbal.core.agent.get_context_window", lambda _model: 10_000)
+        provider = SqliteTracingProvider.configured(_path=tmp_path / "traces.db")
+        inner = {
+            "keep_last_n_messages": lambda: keep_last_n_messages(10),
+            "keep_last_n_turns": lambda: keep_last_n_turns(5),
+            "compact_tool_results": lambda: compact_tool_results(keep_last_n=1, replacement="[gone]"),
+        }[strategy]()
+        compactions = 0
+
+        def compact(memory):
+            nonlocal compactions
+            compactions += 1
+            return inner(memory)
+
+        script = iter(
+            [
+                Message(role="assistant", content=[ToolUseContent(id="f1", name="fetch", input={})]),
+                RuntimeError("provider down"),  # after the tool result
+                RuntimeError("provider down"),  # after the next turn compacted
+                "done",
+            ]
+        )
+
+        def model(_messages):
+            response = next(script)
+            if isinstance(response, Exception):
+                raise response
+            return response
+
+        agent = Agent(
+            name="bot",
+            model=TestModel(handler=model),
+            tools=[Tool(name="fetch", handler=lambda: "x" * 40_000)],  # ~10k tokens: the whole window
+            memory_compaction=compact,
+            memory_compaction_ratio=0.75,
+            tracing_provider=provider,
+        )
+        first = RunContext(tracing_provider=provider)
+        set_run_context(first)
+        assert (await agent(prompt="A").collect()).status.code == "error"
+        second = RunContext(parent_id=first.id, tracing_provider=provider)
+        set_run_context(second)
+        assert (await agent(prompt="B").collect()).status.code == "error"
+        span = second._trace.get_path(agent._path)[0]
+        assert [message.role for message in span.memory] == ["user", "assistant", "tool", "user"]
+        assert span.metadata["context_measurement"]["messages"] == 2  # the tool result is not measured
+        compacted = compactions
+        set_run_context(RunContext(parent_id=second.id, tracing_provider=provider))
+        assert (await agent(prompt="C").collect()).status.code == "success"
+        assert compactions > compacted
 
     @pytest.mark.asyncio
     async def test_call_without_usage_keeps_the_boundary_of_the_last_measurement(self, monkeypatch) -> None:
