@@ -893,6 +893,62 @@ class TestACompactorThatFails:
         assert out.status.code == "success"
         assert seen[-1] == "Where? | Paris | next"
 
+    @pytest.mark.parametrize("where", ["compaction", "dump"])
+    async def test_handled_on_a_resume_reads_the_paused_run_no_more(self, where, monkeypatch):
+        """The compactor, or the dump of the history ahead of it, fails as a resume assembles its memory, after the
+        paused run was read, and the override goes on: the approved call is checked against that read. The store is
+        away by then, and a second read, coming back with nothing, refused the call as unverified (Cursor Bugbot on
+        #388)."""
+        import timbal.core.agent as agent_module
+
+        away, failing, ran = [], [], []
+        dump = agent_module.dump
+
+        async def dump_that_fails(value, *args, **kwargs):
+            if failing and where == "dump" and not away:
+                away.append(True)
+                raise ConnectionError("the file store is down")
+            return await dump(value, *args, **kwargs)
+
+        monkeypatch.setattr(agent_module, "dump", dump_that_fails)
+
+        class GoesAway(InMemoryTracingProvider):
+            @classmethod
+            async def get(cls, run_context):
+                return None if away else await super().get(run_context)
+
+        def summarizes(memory):
+            if failing and where == "compaction":
+                away.append(True)
+                raise ConnectionError("the summarizer is down")
+            return memory
+
+        class GoesOnWithout(Agent):
+            async def resolve_memory(self):
+                try:
+                    await super().resolve_memory()
+                except ConnectionError:
+                    pass  # not compacted this turn
+
+        tool = Tool(name="lookup", handler=lambda key: ran.append(key) or f"found {key}", requires_approval=True)
+        agent = GoesOnWithout(
+            name="bot",
+            model=TestModel(responses=[binding.call("lookup", key="K"), "done"]),
+            tools=[tool],
+            memory_compaction=summarizes,
+            memory_compaction_ratio=0,
+            tracing_provider=GoesAway,
+        )
+        fresh(provider=GoesAway)
+        events, first = await binding.run(agent)
+        approval = next(e for e in events if isinstance(e, ApprovalEvent))
+        failing.append(True)
+        fresh(first.run_id, provider=GoesAway)
+        _, out = await binding.run(agent, resume={approval.approval_id: True})
+        assert away  # it failed where it should
+        assert out.status.code == "success"
+        assert ran == ["K"]
+
     @pytest.mark.parametrize("store", ["memory", "sqlite"])
     @pytest.mark.parametrize("handled", [True, False], ids=["handled", "not_handled"])
     async def test_on_a_resume(self, store, handled, tmp_path):

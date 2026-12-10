@@ -2422,61 +2422,68 @@ If the file is relevant for the user query, USE the `read_skill` tool to get its
                 [images.get(id(message)) for message in loaded],
             )
 
-        # Re-dump prior turns so stored memory matches sanitized messages (no empty text blocks).
-        current_span._prev_memory_dump = await dump(merged[:-1])
+        memory_before = None
+        try:
+            # Re-dump prior turns so stored memory matches sanitized messages (no empty text blocks).
+            current_span._prev_memory_dump = await dump(merged[:-1])
 
-        # Apply memory compaction if configured and context window utilization warrants it.
-        if self.memory_compaction is not None:
-            # A rebuilt turn never reached the model; the turn its messages came from did.
-            previous_metadata = (source.metadata or {}) if source is not None else {}
-            if (
-                source is not None
-                and "context_measurement" not in previous_metadata
-                and _has_context_token_usage(source.usage)
-            ):
-                # Legacy traces have recorded usage but no reliable request boundary.
-                # Keep the run total as a conservative baseline and estimate all memory:
-                # file tokens must not disappear, nor may unmeasured tool results be skipped.
-                # The next measured LLM call replaces this deliberately high estimate.
-                measurement = {"usage": dict(source.usage), "messages": 0}
-            if prepared is not None:
-                # The turn before compacted this history for it: its measurement covers the history before that.
-                measurement = None
-                self._record_compaction(
-                    current_span,
-                    prepared.get("utilization"),
-                    prepared.get("steps") or [],
-                    background=True,
-                    prepared_by=run_context.parent_id,
-                )
-            if measurement is not None:
-                # Repairs have shifted the boundary. Sanitizing may still drop empty messages before it.
-                covered = memory[: measurement["messages"]]
-                kept = sum(1 for m in covered if m.without_empty_text_blocks() is not None)
-                measurement = {**measurement, "messages": kept}
-            # A copy: a compactor may take messages out of the list it is given in place before it leaves.
-            memory_before = list(current_span.memory)
-            try:
+            # Apply memory compaction if configured and context window utilization warrants it.
+            if self.memory_compaction is not None:
+                # A rebuilt turn never reached the model; the turn its messages came from did.
+                previous_metadata = (source.metadata or {}) if source is not None else {}
+                if (
+                    source is not None
+                    and "context_measurement" not in previous_metadata
+                    and _has_context_token_usage(source.usage)
+                ):
+                    # Legacy traces have recorded usage but no reliable request boundary.
+                    # Keep the run total as a conservative baseline and estimate all memory:
+                    # file tokens must not disappear, nor may unmeasured tool results be skipped.
+                    # The next measured LLM call replaces this deliberately high estimate.
+                    measurement = {"usage": dict(source.usage), "messages": 0}
+                if prepared is not None:
+                    # The turn before compacted this history for it: its measurement covers the history before that.
+                    measurement = None
+                    self._record_compaction(
+                        current_span,
+                        prepared.get("utilization"),
+                        prepared.get("steps") or [],
+                        background=True,
+                        prepared_by=run_context.parent_id,
+                    )
+                if measurement is not None:
+                    # Repairs have shifted the boundary. Sanitizing may still drop empty messages before it.
+                    covered = memory[: measurement["messages"]]
+                    kept = sum(1 for m in covered if m.without_empty_text_blocks() is not None)
+                    measurement = {**measurement, "messages": kept}
+                # A copy: a compactor may take messages out of the list it is given in place before it leaves.
+                memory_before = list(current_span.memory)
                 if not is_resume:
                     await self._maybe_compact_memory(current_span, measurement=measurement)
                 else:
                     await self._compact_on_resume(current_span, measurement=measurement)
-            except BaseException as error:
-                # A compactor that leaves (a question, a gate, a failure, a cancellation): the history as assembled,
-                # before it ran (its messages: one it changed in place stays changed). An override may catch it and go
-                # on with that history, and a later turn on in-memory tracing resumes it. A question is marked for the handler, which takes the memory away as the
-                # question leaves the turn (Agent.handler: a pause before the memory was assembled stores none).
+        except BaseException as error:
+            # The dump or a compactor leaves (a failure, a cancellation; a compactor's question, a gate). What was
+            # read of the run this one continues is kept for the handler, as resolve_memory keeps it when this
+            # returns: an override may catch the error and go on, and its turn then checks the calls that wait
+            # against that read, without reading the paused run again (a read that failed then would refuse calls
+            # already approved). The memory is the history as assembled, before a compactor ran (its messages: one
+            # it changed in place stays changed), and a later turn on in-memory tracing resumes it. A compactor's
+            # question is marked for the handler, which takes the memory away as the question leaves the turn
+            # (Agent.handler: a pause before the memory was assembled stores none).
+            current_span._parent_read = read
+            if memory_before is not None:
                 current_span.memory = memory_before
                 if isinstance(error, (Suspend, PauseRequired)):
                     error._memory_unassembled = True
-                raise
-            if measurement is not None:
-                # Compaction keeps the usage as an upper bound and shifts the boundary by what it removed.
-                removed = len(memory_before) - len(current_span.memory)
-                current_span.metadata["context_measurement"] = {
-                    **measurement,
-                    "messages": max(0, measurement["messages"] - removed),
-                }
+            raise
+        if memory_before is not None and measurement is not None:
+            # Compaction keeps the usage as an upper bound and shifts the boundary by what it removed.
+            removed = len(memory_before) - len(current_span.memory)
+            current_span.metadata["context_measurement"] = {
+                **measurement,
+                "messages": max(0, measurement["messages"] - removed),
+            }
         return read
 
     async def _previous_memory(
