@@ -1037,10 +1037,29 @@ def _left_as_given(memory: list[Message] | None, given: list[Message], messages:
 
 
 def _measured_after_compaction(before: list[Message], measured: int, compacted: list[Message]) -> int:
-    """Keep the original unmeasured tail in the estimate, including copies moved ahead of an appended note."""
+    """Where a context measurement ends once a compactor turned ``before`` into ``compacted``: how many leading
+    messages of ``compacted`` its usage still covers, as an upper bound (``Agent._context_utilization`` estimates
+    the rest). The measurement covered ``before[:measured]``. Whatever ``compacted`` holds of ``before[measured:]``
+    (the prompt, the calls and results no measured call saw) must be at or after the returned index, or the estimate
+    leaves it out and the context window can overflow; measured content put after it is only counted twice.
+
+    Assumes the compactor keeps, in order, the messages it keeps. The unmeasured messages are taken to end the
+    history, as many as before, unless one of them is found ahead of that, which moves the boundary to it:
+
+    - kept as the same object;
+    - or copied, found by its blocks (``_context_block_keys``: text by role and text, tool calls and results by
+      call id). A key the measured messages hold too (text said twice, an id reused across turns) is settled by
+      counting: blocks that are measured objects use up measured occurrences, and of the copies left, in history
+      order, the earliest stand for measured occurrences and the rest for unmeasured ones, as many as there were.
+      That reservation holds when the compactor dropped some of them too, so it can over-count, never under-count.
+
+    Blocks without a key (thinking, files, custom content) are estimated at nothing, so they cannot move the
+    boundary. A summary or note the compactor put ahead of the boundary stands for measured messages it took out;
+    one put after it is estimated.
+    """
     unmeasured = before[measured:]
     end = max(0, len(compacted) - len(unmeasured))
-    if not unmeasured or not end or before == compacted:
+    if not unmeasured or not end or before == compacted:  # Message has no __eq__: the same objects, in order
         return end
     waiting = {id(message) for message in unmeasured}
     end = next((i for i in range(end) if id(compacted[i]) in waiting), end)
@@ -1050,24 +1069,26 @@ def _measured_after_compaction(before: list[Message], measured: int, compacted: 
 
     # Match surviving blocks by identity first. For rebuilt blocks, text can repeat and tool IDs can be reused
     # across turns. Keep a count on both sides so a copy added after the prompt cannot advance the measurement.
+    # ``*_objs`` hold ``id(block)``, the block object's identity (all blocks stay alive for the call), never the
+    # tool-call id ``block.id``, which is part of the key.
     tail_left = Counter(key for key, _ in tail_blocks)
-    tail_ids = {block_id for _, block_id in tail_blocks}
+    tail_objs = {block_ref for _, block_ref in tail_blocks}
     measured_left = Counter()
-    measured_ids = set()
+    measured_objs = set()
     for message in before[:measured]:
-        for key, block_id in _context_block_keys(message):
+        for key, block_ref in _context_block_keys(message):
             if key in tail_left:
                 measured_left[key] += 1
-                measured_ids.add(block_id)
+                measured_objs.add(block_ref)
     rebuilt = defaultdict(list)
     for i, message in enumerate(compacted):
-        for key, block_id in _context_block_keys(message):
+        for key, block_ref in _context_block_keys(message):
             if key not in tail_left:
                 continue
-            if key not in measured_left or (block_id in tail_ids and block_id not in measured_ids):
+            if key not in measured_left or (block_ref in tail_objs and block_ref not in measured_objs):
                 tail_left[key] -= 1
                 end = min(end, i)
-            elif block_id in measured_ids and block_id not in tail_ids and measured_left[key] > 0:
+            elif block_ref in measured_objs and block_ref not in tail_objs and measured_left[key] > 0:
                 measured_left[key] -= 1
             else:
                 rebuilt[key].append(i)
@@ -1082,7 +1103,9 @@ def _measured_after_compaction(before: list[Message], measured: int, compacted: 
 
 
 def _context_block_keys(message: Message) -> Iterator[tuple[tuple[str, ...], int]]:
-    """Content counted by the context estimator, with a key that survives rebuilding the block."""
+    """The blocks of ``message`` the context estimate counts (``_content_chars``), each as ``(key, id(block))``: a key
+    a copy of the block shares (text by role and text, a tool call or result by type and call id), and the identity
+    of the block object itself."""
     for block in message.content:
         if isinstance(block, TextContent):
             yield (block.type, message.role, block.text), id(block)
