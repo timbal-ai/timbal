@@ -2583,7 +2583,15 @@ class VoiceSession:
         return stamp
 
     def _end_call_output_busy(self) -> bool:
-        """The goodbye, or another turn, is still going out. Not caller audio."""
+        """The goodbye, or another turn, is still going out, or a caller commit is still being decided.
+
+        Not fresh caller audio: :meth:`_end_call_busy` adds that.
+        """
+        # A commit in the turn detector, or held for more words, is what the
+        # caller said: "Alright, wait" may still be on its way. Teardown waits
+        # for its decision, committed hangup or not.
+        if self._caller_commit_undecided():
+            return True
         # commit_hangup already played the farewell and returned. The model
         # often says "Goodbye." again after "Ending the call." Waiting on this
         # turn would play that second line and hold the disconnect for it.
@@ -2594,8 +2602,10 @@ class VoiceSession:
             return True
         if self._greeting_speaking or self._idle_prompt_speaking or self._greeting_pending_bytes() > 0:
             return True
-        if self._greeting_task is not None and not self._greeting_task.done():
-            return True
+        return self._greeting_task is not None and not self._greeting_task.done()
+
+    def _caller_commit_undecided(self) -> bool:
+        """A caller commit the session has not decided on: in the turn detector, or held for more words."""
         return self._held_user_text is not None or self._commits_in_flight > 0
 
     def _end_call_busy(self, commit_at: float) -> bool:

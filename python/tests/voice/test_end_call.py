@@ -1956,6 +1956,52 @@ class TestCommittedHangupEndsTheTurn:
         await session._maybe_start_speculative(prefix, source="eager_eot")
         assert session.speculative_generations_started == 0
 
+    @pytest.mark.parametrize(
+        ("final", "hangs_up"),
+        [
+            # The partial was an ack; the final the turn detector is still deciding on takes the goodbye back.
+            ("Alright, wait, one more thing.", False),
+            # The same wait for a final that only answers the goodbye: the call then ends.
+            ("Alright. Alright. Thanks.", True),
+        ],
+    )
+    async def test_a_commit_in_the_turn_detector_holds_a_committed_hangup(self, final: str, hangs_up: bool) -> None:
+        entered = asyncio.Event()
+        release = asyncio.Event()
+
+        class GatedDetector(HeuristicTurnDetector):
+            async def on_committed(self, text: str, state: TurnState) -> CommitDecision:
+                if text == final:
+                    entered.set()
+                    await release.wait()
+                return await super().on_committed(text, state)
+
+        model = _Model(_tool_only(), "Sure, what else?")
+        session, stt, _tts = _session(
+            model, tools=[Tool(name="end_call", handler=_committing_end_call)], hangup_grace_secs=0.05
+        )
+        session.turn_detector = GatedDetector()
+        hangup = _Hangup(session)
+        events: list[VoiceSessionEvent] = []
+        call = await _call(session, events)
+        await stt.inject(TranscriptEvent(type="committed", text="Bye."))
+        await _until(lambda: session._hangup_committed and session._end_call_task is not None)
+        await stt.inject(TranscriptEvent(type="partial", text="Alright"))
+        await stt.inject(TranscriptEvent(type="committed", text=final))
+        await asyncio.wait_for(entered.wait(), timeout=2.0)
+        await hangup.held("hung up while the caller's commit was still in the turn detector")
+
+        release.set()
+        if hangs_up:
+            await asyncio.wait_for(call, timeout=3.0)
+            assert session.closed
+            assert len(model.calls) == 1
+            return
+        await _until(lambda: "Sure, what else?" in _texts(events))
+        await hangup.dropped()
+        await stt.finish()
+        await asyncio.wait_for(call, timeout=3.0)
+
     async def test_a_retract_after_the_commit_continues_from_the_tool_result(self) -> None:
         model = _Model(_tool_only(), "Sure, what else?")
         session, stt, _tts = _session(
