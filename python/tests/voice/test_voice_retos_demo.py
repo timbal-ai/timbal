@@ -228,24 +228,26 @@ class TestPasarAPersonaEnUnaLlamada:
         await stt.inject(_committed(self.PETICION))
         await _until(lambda: self.PASO in _texts(events) and not session._is_speaking)
         await _until(lambda: not session._active_turn_user_text)
-        return session, stt, tracker, model, events, call
+        outcome = session._transfer_outcome
+        assert outcome is not None, "pasar_a_persona no pidió la transferencia"
+        return session, stt, tracker, model, events, call, outcome
 
     async def test_un_vale_que_la_sesion_descarta_no_deja_la_llamada_abierta(self) -> None:
         """«Vale» a "te paso con una compañera" es escuchar, no pedir otra cosa: la llamada se pasa igual."""
-        session, stt, tracker, model, _events, call = await self._llamada()
+        session, stt, tracker, model, _events, call, outcome = await self._llamada()
         await stt.inject(_committed("Vale."))
         await _until(lambda: session._dropped_commit_text == "Vale.")
         tracker.playing = False
         await asyncio.wait_for(call, timeout=5.0)
-        assert session.closed
+        assert session.closed and outcome.result() == "transferred"
         assert len(model.calls) == 2, "el modelo tuvo que hablar otra vez para colgar"
 
     async def test_una_peticion_nueva_se_queda_con_el_agente(self) -> None:
-        session, stt, tracker, _model, events, call = await self._llamada("Claro, dime.")
+        session, stt, tracker, _model, events, call, outcome = await self._llamada("Claro, dime.")
         await stt.inject(_committed("Espera, antes dime cuánto debo."))
         await _until(lambda: "Claro, dime." in _texts(events))
         tracker.playing = False
-        await asyncio.sleep(session.END_CALL_TAIL_SECS + 0.5)
+        assert await asyncio.wait_for(outcome, timeout=5.0) == "cancelled"
         assert not session.closed
         await stt.finish()
         await asyncio.wait_for(call, timeout=3.0)
