@@ -199,6 +199,7 @@ Rules:
 - `expires_at` on the resolution bounds the grant too; an expired grant is ignored and the gate asks again.
 - A key you set (`approval_grant_key`, a decision's `grant_key`) is used as given: every tool that resolves to it shares one grant, whichever tool set it comes from.
 - A tool set's grant holds while the tool set is the same one. A tool set whose identity changes, such as an MCP server whose headers carry a rotated token, asks again once. So does a tool set's tool remembered before grants were bound to their tool.
+- A project MCP server's grant (`MCPServer(service="api")`) also follows the endpoint and the caller's credential, as its approvals do. It approves later calls made under the same credential, and a call made under another credential, a refreshed token of the same account included, asks again once.
 - `scope="call"` is the default and is what a bare `True` means. Other scopes (a user across sessions, an org) may be added later; they will be additive.
 
 ## Redacting approval input
