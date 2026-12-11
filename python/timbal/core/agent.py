@@ -210,12 +210,17 @@ def _render_sections(sections: dict[str, str]) -> str | None:
     return "\n\n".join(texts) or None
 
 
-def _render_pinned(sections: dict[str, str], key: str) -> str:
-    """A root agent's pinned prompt: each section named, so an update can say which one it replaces."""
+def _render_pinned(sections: dict[str, str], key: str) -> SystemPrompt:
+    """A root agent's pinned prompt: each section named, so an update can say which one it replaces.
+
+    The sections are the static prefix and the note with the pin's key the dynamic suffix. The key is new for
+    every pin, so in the prefix it would make each session's prompt its own: sessions whose sections are the
+    same (an agent's first turns) would never share a cached prefix. As one string (``as_text``) it is the
+    sections, then the note."""
     blocks = [
         f'<section name="{html.escape(name, quote=True)}">\n{text}\n</section>' for name, text in sections.items()
     ]
-    return "\n\n".join([*blocks, _SECTIONS_PREAMBLE.format(key=key)])
+    return SystemPrompt(static="\n\n".join(blocks), dynamic=_SECTIONS_PREAMBLE.format(key=key))
 
 
 def _section_digest(text: str) -> str:
@@ -3889,11 +3894,13 @@ If the file is relevant for the user query, USE the `read_skill` tool to get its
         return self._pin(sections, current_span, run_context)
 
     @staticmethod
-    def _sections_prompt(state: dict, send_name: str | None) -> str:
-        """The system prompt of a pin, with the delivery note when the turn has named its send tool."""
+    def _sections_prompt(state: dict, send_name: str | None) -> SystemPrompt:
+        """The system prompt of a pin, with the delivery note when the turn has named its send tool: in the
+        static prefix, where ``_with_send_tool`` puts it on the turn's first call."""
         prompt = _render_pinned(state["pinned"], state["key"])
         if send_name is not None:
-            prompt = f"{prompt}\n\n{DEFAULT_DELIVERY_NOTE.format(tool=send_name)}"
+            note = DEFAULT_DELIVERY_NOTE.format(tool=send_name)
+            prompt = prompt.model_copy(update={"static": f"{prompt.static}\n\n{note}" if prompt.static else note})
         return prompt
 
     def _send_tool_name(self, names: Collection[str] | None = None) -> str:
@@ -6272,8 +6279,8 @@ If the file is relevant for the user query, USE the `read_skill` tool to get its
                             if repinned is not None:
                                 sections_state = repinned
                                 system_prompt = self._sections_prompt(repinned, send_name)
-                                # Rebuilt as text from the pin: a call keeps its per-turn facts (caller, clock,
-                                # reply language) for the rest of the turn too.
+                                # Rebuilt from the pin: a call keeps its per-turn facts (caller, clock, reply
+                                # language) for the rest of the turn too, after the pin's key note.
                                 if CURRENT_VOICE_SESSION.get() is not None:
                                     system_prompt = self._voice_system_prompt(system_prompt)
 
