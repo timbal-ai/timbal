@@ -48,6 +48,10 @@ class Span(SlotModel):
         # what it read of the run this call continues (the paused turn's record and send ids, never its span:
         # agent._read_of) or a sentinel, for the agent's handler (Agent._paused_calls). Never dumped; unset otherwise.
         "_parent_read",
+        # Agent.resolve_memory / Agent._check_history: the paused record of the span whose stored history this call
+        # continues (agent._paused_record), for what its store did to the calls that wait (state/waiting_calls.py),
+        # also when the calls are bound by another turn's record. Never dumped; unset otherwise.
+        "_history_record",
         # Whose tool this call runs on, when the agent that called it says so (Agent._prepare_multiplex_event, at
         # the call's START): a tool set's provider (``"tool@<provider>"``) or a tool of the agent's own (its kind).
         # Folded into the call's approval and question ids (state._call_bindings), so an answer given for one tool
