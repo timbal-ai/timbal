@@ -61,7 +61,7 @@ from ..guardrails.apply import (
 )
 from ..guardrails.presets import build_guardrail_runner, coerce_rail, default_safety
 from ..guardrails.types import GuardrailContext, GuardrailStage, Verdict
-from ..state import _VOLATILE_PROVIDER_PREFIX, emit, get_run_context
+from ..state import _VOLATILE_PROVIDER_PREFIX, emit, get_run_context, waiting_calls
 from ..state.background import (
     CANCEL_BACKGROUND_TASK_DESCRIPTION,
     DEFAULT_BG_LOG_MAX_BYTES,
@@ -658,7 +658,7 @@ def _join(head: list, tail: list) -> list:
 # The events a turn pauses on (an approval, a question): see Agent._note_pause.
 _CARD_TYPES = frozenset({"APPROVAL", "INTERACTION"})
 # Agent span metadata: what a paused turn leaves for the run that resumes it (Agent._note_pause).
-_PAUSED_CALLS_KEY = "paused_calls"
+_PAUSED_CALLS_KEY = waiting_calls.PAUSED_CALLS_KEY
 # What resolving a turn's memory read of the run it continues, besides what it read there (_read_of): nothing (no
 # read was needed), or a read that failed. Kept on the span for the handler (Span._parent_read).
 _PARENT_NOT_READ = object()
@@ -696,6 +696,17 @@ def _waiting_ids(paused_calls: Any, pending: Sequence[Any]) -> set[str]:
     if isinstance(bindings, dict) and bindings:
         ids &= set(bindings)
     return ids
+
+
+def _answered_after_last_assistant(memory: Sequence[Message] | None) -> set[str]:
+    """The ids of the tool results after the last assistant message of a history: the calls of its last batch that
+    have a result (Agent._note_pause holds the others)."""
+    answered: set[str] = set()
+    for message in reversed(memory or ()):
+        if message.role == "assistant":
+            break
+        answered.update(block.id for block in message.content if isinstance(block, ToolResultContent))
+    return answered
 
 
 def _record_result_policy(span: Any, runner: Any) -> None:
@@ -4922,6 +4933,18 @@ If the file is relevant for the user query, USE the `read_skill` tool to get its
             current_span.metadata[_PAUSED_CALLS_KEY]["reapproval"] = [
                 call.id for call in calls if (replay := providers.reapproval.get(call.id)) and not replay.approved
             ]
+        run_context = get_run_context()
+        if (
+            current_span.parent_call_id is None
+            and run_context is not None
+            and run_context._tracing_provider is not None
+        ):
+            # The calls that wait, as made, in this process only: where a store's redactor changes their arguments,
+            # the resume gives them back here and runs none of them elsewhere (state/waiting_calls.py). Not those
+            # of the batch that have a result already, and not a subagent's (it resumes nothing: its caller's call
+            # to it is the one that waits). Nothing resumes with tracing off.
+            answered = _answered_after_last_assistant(current_span.memory)
+            waiting_calls.hold(current_span.call_id, [call for call in calls if call.id not in answered])
 
     def _unbound_call_event(self, tool_call: ToolUseContent, binding: str | None) -> OutputEvent:
         """The result of a waiting call whose tool is gone at the resume (:meth:`_note_pause`): not run. A
@@ -5030,6 +5053,57 @@ If the file is relevant for the user query, USE the `read_skill` tool to get its
             error=message,
             metadata={"tool_not_found": True, "requested_tool": tool_call.name, "made_for": None},
         )
+
+    def _redacted_call_event(self, tool_call: ToolUseContent, binding: str | None) -> OutputEvent:
+        """The result of a waiting call whose arguments the store holds redacted, and that this process cannot give
+        back as made (another process, a fork, a turn pushed out of what it holds; an id or a name the redactor
+        changed): not run on the placeholder (state/waiting_calls.py)."""
+        message = (
+            f"The arguments of this call of '{tool_call.name}' were redacted where the paused turn was stored and "
+            "cannot be given back here, so the call was not run (an approval or an answer given for it was not "
+            "used): ask the user for the values again if it is still needed."
+        )
+        return self._synthetic_event(
+            tool_call.name,
+            RunStatus(code="error", reason="arguments_redacted", message=message),
+            input=tool_call.input,
+            error=message,
+            metadata={"arguments_redacted": True, "requested_tool": tool_call.name, "made_for": binding},
+        )
+
+    @staticmethod
+    async def _put_as_made(
+        current_span: Any, tool_calls: list[ToolUseContent], as_made: Mapping[int, ToolUseContent]
+    ) -> list[ToolUseContent]:
+        """The waiting calls with their arguments as made (``as_made``, by the identity of the stored call), in the
+        turn's history too (a new message in place of the batch's, and its dump): what the run stores is redacted
+        again, and a pause of it holds the calls as made again."""
+        memory = current_span.memory
+        at = next((i for i in range(len(memory) - 1, -1, -1) if memory[i].role == "assistant"), None)
+        if at is not None and any(id(block) in as_made for block in memory[at].content):
+            batch = memory[at]
+            memory[at] = Message(
+                role=batch.role,
+                content=[as_made.get(id(block), block) for block in batch.content],
+                stop_reason=batch.stop_reason,
+                metadata=dict(batch.metadata) if batch.metadata else None,
+            )
+            dumped = current_span._memory_dump
+            if isinstance(dumped, list) and len(dumped) == len(memory):
+                current_span._memory_dump = [*dumped[:at], await dump(memory[at]), *dumped[at + 1 :]]
+            else:
+                current_span._memory_dump = await dump(memory)
+        return [as_made.get(id(call), call) for call in tool_calls]
+
+    @staticmethod
+    def _recorded_command_input(paused_calls: Any, call: ToolUseContent) -> dict[str, Any] | None:
+        """The input a slash command's call taken back out (:meth:`_reopen_command`) runs again with: the one it was
+        recorded with, never parsed again from the stored text (a redactor may change the text and not the call),
+        as made where the store changed it and this process holds it (state/waiting_calls.py). None where it cannot
+        be given back: the call goes back as the pending call it was stored as, which the resume does not run."""
+        section = waiting_calls.stored_as(paused_calls)
+        given = call.input if section is None else waiting_calls.as_made(section, call.id, call.name, call.input)
+        return dict(given) if isinstance(given, dict) else None
 
     def _resolve_tool_for_call(self, tools: list[Tool], tool_call: ToolUseContent) -> Tool | None:
         """Find the tool for a call, logging when the LLM asked for an unknown one."""
@@ -6080,31 +6154,36 @@ If the file is relevant for the user query, USE the `read_skill` tool to get its
                         if isinstance(content, TextContent) and content.text.startswith("/"):
                             import shlex
 
-                            args = shlex.split(content.text)
-                            command = args[0].strip("/")
+                            try:
+                                args = shlex.split(content.text)
+                            except ValueError:
+                                if reopened is None:
+                                    raise
+                                args = []  # Stored text that no longer parses (a redactor's placeholder): no command.
+                            command = args[0].strip("/") if args else None
                             args = args[1:]
+                            # A call taken back out is run again only by the command of the tool it names, on the
+                            # provider it was made for (_note_pause), and with the input it was recorded with, never
+                            # parsed again from the stored text (_recorded_command_input). Else it goes back as the
+                            # pending call it was stored as, which the check below answers as such.
+                            recorded = None
+                            if reopened is not None and command in commands:
+                                reopened_call = reopened[0].content[0]
+                                if commands[command].name == reopened_call.name and self._still_bound(
+                                    paused_calls, reopened_call.id, commands[command], providers
+                                ):
+                                    recorded = self._recorded_command_input(paused_calls, reopened_call)
                             # If no command is found, we'll simply let the message pass through the LLM
-                            # (A call taken back out is run again only by the command of the tool it names.)
-                            if command in commands and (
-                                reopened is None
-                                or (
-                                    commands[command].name == reopened[0].content[0].name
-                                    # The provider it was made for (_note_pause): else it goes back as the
-                                    # pending call it was stored as, which the check below answers as such.
-                                    and self._still_bound(
-                                        paused_calls, reopened[0].content[0].id, commands[command], providers
-                                    )
-                                )
-                            ):
+                            if command in commands and (reopened is None or recorded is not None):
                                 tool = commands[command]
-                                tool_input = {}
+                                tool_input = recorded if recorded is not None else {}
                                 # NOTE: do not name this loop variable `i` — it would shadow
                                 # the agent-loop iteration counter in the enclosing scope.
                                 for arg_idx, field_name in enumerate(tool.params_model.model_fields.keys()):
                                     # Params model preserves the ordering of the fields as they appear in the signature
                                     # We grab as many arguments as we can. If there are too few arguments, we'll let the tool params model validator give a better error
-                                    if arg_idx >= len(args):
-                                        break
+                                    if recorded is not None or arg_idx >= len(args):
+                                        break  # (a call taken back out has its input already)
                                     tool_input[field_name] = args[arg_idx]
                                 # Craft a fake tool_use so we can keep this interaction in the agent memory
                                 tool_use_id = uuid7(as_type="hex")
@@ -6250,33 +6329,54 @@ If the file is relevant for the user query, USE the `read_skill` tool to get its
                     lost_claim: OutputEvent | None = None
                     bindings = paused_calls.get("bindings") if paused_calls is not None else None
                     unverified = paused_calls is not None and paused_calls.get("unverified") is True
-                    if unverified or (isinstance(bindings, dict) and bindings):
+                    # What the store holds of the calls that wait (state/waiting_calls.py): a call its redactor
+                    # changed runs as made where this process holds it (``as_made``, by the stored call), and
+                    # nowhere else (``redacted``). Checked first: the binding below is the call's as made.
+                    section = waiting_calls.stored_as(paused_calls) if not unverified else None
+                    as_made: dict[int, ToolUseContent] = {}
+                    redacted: dict[int, ToolUseContent] = {}
+                    if section is not None:
+                        for call in tool_calls:
+                            given = waiting_calls.as_made(section, call.id, call.name, call.input)
+                            if given is None:
+                                redacted[id(call)] = call
+                            elif given is not call.input:
+                                as_made[id(call)] = call.model_copy(update={"input": given})
+                    if unverified or (isinstance(bindings, dict) and bindings) or redacted:
                         # Each call runs only on the tool it was made for (_note_pause). One whose tool is gone
                         # (a name another tool has now, or none) is answered as such and not run: the answer
                         # the caller gave for it is not handed to another tool. Nor does one nothing says the
                         # answers were for: the run it continues could not be read, or has no record of it.
-                        unbound = [
-                            call
+                        checked = unverified or (isinstance(bindings, dict) and bindings)
+                        unbound = {
+                            id(call): call
                             for call in tool_calls
-                            if unverified
-                            or not _matches_binding(
-                                self._call_binding(tools, providers, call), paused_calls, call.id, providers
+                            if id(call) not in redacted
+                            and checked
+                            and (
+                                unverified
+                                or not _matches_binding(
+                                    self._call_binding(tools, providers, as_made.get(id(call), call)),
+                                    paused_calls,
+                                    call.id,
+                                    providers,
+                                )
                             )
-                        ]
+                        }
+                        refused = [call for call in tool_calls if id(call) in redacted or id(call) in unbound]
                         waiting_on = paused_calls.get("waiting_on")
-                        unbound_ids = {call.id for call in unbound}
                         refused_answers = (
                             self._answers_of_refused(
                                 run_context,
                                 waiting_on,
-                                unbound,
-                                [call for call in tool_calls if call.id not in unbound_ids],
+                                refused,
+                                [call for call in tool_calls if id(call) not in redacted and id(call) not in unbound],
                             )
-                            if unbound
+                            if refused
                             else set()
                         )
                         stop = (
-                            self._stop_answer(run_context, _card_ids(waiting_on) | refused_answers) if unbound else None
+                            self._stop_answer(run_context, _card_ids(waiting_on) | refused_answers) if refused else None
                         )
                         if stop is not None:
                             # The caller said stop (a Cancel, by any of the ids the turn waits on, or one that
@@ -6284,28 +6384,34 @@ If the file is relevant for the user query, USE the `read_skill` tool to get its
                             # said it for cannot run: nothing of the batch runs, as a Cancel at the gate it
                             # answers would have ended the run there.
                             raise RunCancelled(stop or "Run cancelled by user.")
-                        if unbound:
+                        if refused:
                             self._retire_answers(run_context, refused_answers)
-                        for call in unbound:
-                            made_for = None if unverified else bindings.get(call.id)
-                            event = (
-                                self._unverified_call_event(call)
-                                if unverified or call.id not in bindings
-                                else self._unbound_call_event(call, made_for)
-                            )
+                        for call in refused:
+                            made_for = bindings.get(call.id) if not unverified and isinstance(bindings, dict) else None
+                            entry = {"tool_call_id": call.id, "tool": call.name, "made_for": made_for}
+                            if id(call) in redacted:
+                                event = self._redacted_call_event(call, made_for)
+                                entry["arguments_redacted"] = True
+                            elif unverified or call.id not in bindings:
+                                event = self._unverified_call_event(call)
+                            else:
+                                event = self._unbound_call_event(call, made_for)
                             # A new list each time: the span's metadata starts as a copy of the agent's own.
                             current_span.metadata["calls_not_resumed"] = [
                                 *(current_span.metadata.get("calls_not_resumed") or ()),
-                                {"tool_call_id": call.id, "tool": call.name, "made_for": made_for},
+                                entry,
                             ]
                             await _process_tool_event(event, call.id, append_to_messages=True)
                             for pending_event in pending_guardrail_events:
                                 yield pending_event
                             pending_guardrail_events.clear()
                             yield event
-                        if unbound:
-                            unbound_ids = {call.id for call in unbound}
-                            tool_calls = [call for call in tool_calls if call.id not in unbound_ids]
+                        if refused:
+                            tool_calls = [
+                                call for call in tool_calls if id(call) not in redacted and id(call) not in unbound
+                            ]
+                    if as_made:
+                        tool_calls = await self._put_as_made(current_span, tool_calls, as_made)
                     if run_context._before_tool_dispatch is not None and tool_calls:
                         await run_context._before_tool_dispatch(
                             self._path, [(call.id, call.name, call.input) for call in tool_calls]

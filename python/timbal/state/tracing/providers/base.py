@@ -3,6 +3,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from ...waiting_calls import mark_stored
 from ..span import Span
 from ..trace import Trace
 
@@ -66,6 +67,9 @@ def _redacted_trace(trace: Trace, redact: Callable[[Any], Any]) -> Trace:
         # durable providers resume with the same (redacted) history.
         if hasattr(copied, "_memory_dump"):
             copied.memory = copied._memory_dump
+        # A paused turn's record says which of its waiting calls this copy no longer holds as made, by id: the run
+        # that resumes it gives those back where this process holds them, and runs none of them elsewhere.
+        mark_stored(span, copied)
         out[call_id] = copied
     return out
 

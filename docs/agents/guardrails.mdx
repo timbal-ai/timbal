@@ -272,6 +272,18 @@ The redactor runs inside the provider's `put()` on **copies** of every span — 
 Resumed sessions load memory from stored traces, so chained turns see the redacted history. That is usually exactly what you want for compliance — the raw text exists only inside the run that produced it.
 </Note>
 
+### Paused calls with redacted arguments
+
+A turn can pause with tool calls still waiting: an approval card, a `suspend()` question, a slash command that asks. The run that resumes it reads those calls back from the trace store, where the redactor has already replaced their arguments with placeholders. Run as stored, an approved `charge(card="4111…")` would come back as `charge(card="[REDACTED]")`: the person would be asked again about the placeholder, and approving it would charge the placeholder.
+
+So the agent keeps the waiting calls exactly as the model made them, **in the memory of the process that paused the turn**, and never stores them. The turn's stored `metadata.paused_calls` record says which calls the store no longer holds as made, by id only (`as_stored = {made_in, intact, changed, lost}`). A pause nothing redacted adds nothing to the record.
+
+- **A resume in the same process** gives each changed call its arguments back before checking it. It reaches the same approval, with the same claim and the same "don't ask again" key, and runs once as approved. A slash command runs again from its recorded call, never from the stored text of the user's message.
+- **A resume in any other process** (another worker, a restart, a forked child, or a turn pushed out of the latest 1,024 the process keeps) cannot get the arguments back. The changed call is not run, neither as stored nor by asking again. The model gets an error result (`status.reason = "arguments_redacted"`) and can ask the user for the values again. The call is listed in the agent span's `metadata.calls_not_resumed` with `arguments_redacted: true`, and a `Cancel` given for it ends the run.
+- **A call the store holds as made** runs as stored, wherever the resume runs.
+
+A redactor that changes a waiting call's id or tool name leaves no way to tell which call it was, so such a call is never run. If paused turns must resume on any worker, keep the arguments of approval-gated tools and of questions out of what the redactor masks.
+
 A durable `ChatSession` (`session_store=`, or `TIMBAL_CHAT_STORE` on the server) also stores its own state, separate from the traces. The redactor covers part of that state:
 
 - **Redacted:** what the session records of what a turn did, so it can recover the turn after a crash. That is each tool call's arguments and the calls a resume approved. A recovery notice is redacted too, including the messages it quotes, before the next turn sees it. Each value is redacted as plain text, as the text of a user or runtime message, and, for tool arguments, as the tool call the model made. So a redactor that decides by a message's role, or by the tool call a value belongs to, applies here as it does in the trace. When several user messages form one prompt, recovery applies redaction to the joined text, so a match can span messages. Tool arguments keep their field names and values when the redacted object fits in the record (200 characters for a dispatch, 80 for an approval). If only display text can be stored, a restarting worker with a redactor withholds those arguments from the notice. The live call still runs with its arguments as given.
@@ -338,3 +350,4 @@ Order matters. Every rail is checked against the text as of **its position in th
 - `model_output` rails judge the **final** assistant message. For intermediate tool-calling text, opt into the `model_step` stage (every step) or rely on the `tool_args` / `tool_result` edges and in-flight scrubbing.
 - `retry` verdicts regenerate final responses only; a `retry` fired mid-plan (on a tool-calling step) coerces to block rather than corrupting the tool loop.
 - `trace_redactor` accepts deterministic rails only, and redacted traces are what resumed sessions load as history.
+- A paused call whose arguments the redactor changed resumes only in the process that paused it. Elsewhere it is refused, never run on its placeholder (see [Paused calls with redacted arguments](#paused-calls-with-redacted-arguments)).
