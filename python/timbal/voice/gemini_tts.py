@@ -326,13 +326,15 @@ class _GeminiTTSStream(TTSStream):
         self._first_text_at: float | None = None
         self._ended = False
         self._aborted = False
+        # A take failed. ``audio()`` raises when it gets to it, so nothing after it is ever played.
+        self._failed = False
         self._audio_done = False
         self._played = 0
         self._progress = asyncio.Event()
 
     def _launch(self, text: str) -> None:
         text = " ".join(text.split())  # one line: a reply's line breaks are not part of what is said
-        if not text:
+        if not text or self._failed:
             return
         out: asyncio.Queue[bytes | Exception | None] = asyncio.Queue()
         self._queues.append(out)
@@ -354,6 +356,7 @@ class _GeminiTTSStream(TTSStream):
             except asyncio.CancelledError:
                 raise
             except Exception as exc:  # noqa: BLE001 - handed to audio(), which raises it in the consumer's task
+                self._take_failed(out)
                 out.put_nowait(exc)
             finally:
                 out.put_nowait(None)
@@ -362,6 +365,13 @@ class _GeminiTTSStream(TTSStream):
 
         self._generating += 1
         self._tasks.append(asyncio.create_task(run()))
+
+    def _take_failed(self, out: asyncio.Queue[bytes | Exception | None]) -> None:
+        """Ask for nothing more, and cancel the takes asked for after ``out``: none of them would be played."""
+        self._failed = True
+        self._stop_hold()
+        for task in self._tasks[self._queues.index(out) + 1 :]:
+            task.cancel()
 
     def _launch_ready(self) -> None:
         """Request the sentences that are complete, unless a request is still generating.
@@ -378,7 +388,7 @@ class _GeminiTTSStream(TTSStream):
             self._launch(ready)
 
     async def feed(self, text: str) -> None:
-        if self._ended or self._aborted or not text:
+        if self._ended or self._aborted or self._failed or not text:
             return
         # The session feeds a reply in segments it has already cut where speech can break. What is complete
         # goes in one request, as it came: cutting it again at each sentence, or at a comma, gave every piece a
