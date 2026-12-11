@@ -1361,6 +1361,49 @@ class TestHangupCutsToolBeats:
         assert session.closed
         assert tts.synthesized_texts == ["Goodbye."]
 
+    async def test_a_hangup_the_gate_refuses_keeps_its_beat(self) -> None:
+        # The caller only said "Thanks.": commit_hangup refuses, so the turn does not end the call and the step after
+        # the tool waits its beat. Naming the tool end_call ended the beat before its handler ran.
+        beat = 0.5
+        said: dict[str, float] = {}
+        results: list[bool] = []
+
+        class TimedTTS(MockTTS):
+            async def synthesize(self, text):
+                said.setdefault("next" if "anything else" in text else "first", time.monotonic())
+                async for chunk in super().synthesize(text):
+                    yield chunk
+
+        async def end_call() -> str:
+            session = current_voice_session()
+            assert session is not None
+            ok = await session.commit_hangup()
+            results.append(ok)
+            return "Ending the call." if ok else "The caller did not say goodbye. Do not hang up."
+
+        first = Message(
+            role="assistant",
+            content=[TextContent(text="Glad I could help."), ToolUseContent(id="c1", name="end_call", input={})],
+            stop_reason="tool_use",
+        )
+        session, stt, _tts = _session(
+            _Model(first, "Is there anything else I can do?"),
+            tts=TimedTTS(),
+            tools=[Tool(name="end_call", handler=end_call)],
+            tool_beat_secs=beat,
+            hangup_grace_secs=0.05,
+        )
+        events: list[VoiceSessionEvent] = []
+        call = await _call(session, events)
+        await stt.inject(TranscriptEvent(type="committed", text="Thanks."))
+        await _until(lambda: "next" in said)
+        assert results == [False]
+        assert said["next"] - said["first"] >= beat - COARSE_TICK
+        assert not session._turn_call_ending.is_set()
+        assert not session.closed
+        await stt.finish()
+        await asyncio.wait_for(call, timeout=3.0)
+
     @pytest.mark.parametrize("filler_tools", [None, ["other"]])
     async def test_a_tool_that_is_not_a_hangup_keeps_its_beat(self, filler_tools: list[str] | None) -> None:
         # Guard: the beat before the result stays, also for a tool left out of ``filler.tools`` (its filler is
@@ -1988,6 +2031,29 @@ class TestHangupEventSequences:
         assert await session.commit_hangup() is True
         elapsed = time.monotonic() - started
         assert 0.2 < elapsed < 0.7
+
+    async def test_a_hangup_the_caller_retracts_no_longer_ends_the_turn(self) -> None:
+        # commit_hangup passed the gate, so the turn was ending the call; the caller's "wait" takes that back, and a
+        # later tool in the turn keeps its beat.
+        session, _stt, _tts = _session(_Model(), hangup_grace_secs=0.3)
+        session._last_commit_at = time.monotonic()
+
+        async def retract() -> None:
+            await _until(lambda: session._turn_call_ending.is_set())
+            session._latest_partial_text = "Wait"
+            session._last_partial_at = time.monotonic()
+
+        retracting = asyncio.create_task(retract())
+        assert await session.commit_hangup() is False
+        await asyncio.wait_for(retracting, timeout=2.0)
+        assert not session._turn_call_ending.is_set()
+
+    async def test_a_committed_hangup_ends_the_turn(self) -> None:
+        # Guard: a hangup that goes through ends the turn.
+        session, _stt, _tts = _session(_Model(), hangup_grace_secs=0.05)
+        session._last_commit_at = time.monotonic()
+        assert await session.commit_hangup() is True
+        assert session._turn_call_ending.is_set()
 
     async def test_retract_in_the_last_moment_of_grace_still_cancels(self) -> None:
         session, _stt, _tts = _session(_Model(), hangup_grace_secs=0.3)

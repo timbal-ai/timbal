@@ -2062,8 +2062,8 @@ class VoiceSession:
         # caller's original "bye" must not hang up again at the end of the turn.
         self._hangup_retracted = False
         self._hangup_filler_blocked = False
-        # Set once this turn ends the call (a hangup tool, commit_hangup, end_call, transfer_call): a tool
-        # beat waiting ends.
+        # Set once this turn ends the call (commit_hangup past its gate, end_call, transfer_call): a tool beat
+        # waiting ends. A fresh one when commit_hangup is taken back.
         self._turn_call_ending = asyncio.Event()
         self._hangup_farewell_text = ""
         self._hangup_ignored_text = ""
@@ -2737,7 +2737,20 @@ class VoiceSession:
         self._hangup_attempted = True
         self._hangup_open = True
         self._block_hangup_filler()
-        self._turn_call_ending.set()
+        ending = self._turn_call_ending
+        ending.set()
+        committed = await self._commit_hangup_past_gate()
+        if not committed and self._turn_call_ending is ending and not self._call_ending_task_live():
+            # Taken back: the turn goes on, and its next tool waits its beat again.
+            self._turn_call_ending = asyncio.Event()
+        return committed
+
+    def _call_ending_task_live(self) -> bool:
+        """A teardown or transfer this turn started elsewhere (``end_call``, ``transfer_call``) is under way."""
+        return self._end_call_task is not None and not self._end_call_task.done()
+
+    async def _commit_hangup_past_gate(self) -> bool:
+        """``commit_hangup`` once the caller's words end the call: the farewell, the window, the teardown."""
         baseline = self._last_commit_at
         await self._ensure_hangup_farewell()
         if self._closed:
@@ -7612,9 +7625,6 @@ class VoiceSession:
             self._turn_tool_seen_at = time.monotonic()
             self._turn_tool_seen.set()
         listed = self.filler is None or self.filler.tools is None or tool_name in self.filler.tools
-        if _is_hangup_tool_name(tool_name):
-            # Before the handler runs: no beat holds the goodbye it is about to wait on.
-            self._turn_call_ending.set()
         if _is_hangup_tool_name(tool_name) or not listed or self._hangup_filler_blocked:
             # Named hangup tools block before the handler runs, so a zero
             # soft-timeout cannot speak "One moment." ahead of commit_hangup.
