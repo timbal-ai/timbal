@@ -137,12 +137,34 @@ def held(made_in: str | None, call_id: str, occurrence: int, name: str) -> dict 
     return copy.deepcopy(entry[1])
 
 
-def release(made_in: str | None) -> None:
-    """Drop what is held of a paused turn: a resume gave it back and ran it. A turn that pauses again holds what
-    still waits under its own span."""
-    if isinstance(made_in, str):
-        with _LOCK:
+def release(made_in: str | None, places: Iterable[tuple[str, int]] | None = None) -> None:
+    """Drop what is held of a paused turn's calls a resume gave back and ran: those at ``places`` (``(call id,
+    occurrence)``), or all of them. A call of the turn not among them still waits in it (a partial resume asked about
+    it again), and a resume of the turn gives it back; the turn goes once nothing of it is held. A turn that pauses
+    again holds what still waits under its own span."""
+    global _held_bytes
+    if not isinstance(made_in, str):
+        return
+    with _LOCK:
+        if places is None:
             _drop(made_in)
+            return
+        turn = _HELD.get(made_in)
+        if turn is None:
+            return
+        size, entry = turn
+        for call_id, occurrence in places:
+            entries = entry.get(call_id)
+            if entries is None or not 0 <= occurrence < len(entries) or entries[occurrence] is None:
+                continue
+            freed = len(_canonical(entries[occurrence][1]) or "")
+            entries[occurrence] = None
+            size -= freed
+            _held_bytes -= freed
+        if any(made is not None for entries in entry.values() for made in entries):
+            _HELD[made_in] = (size, entry)
+        else:
+            _HELD.pop(made_in)  # its bytes are counted out above
 
 
 def _canonical(value: Any) -> str | None:

@@ -2834,7 +2834,7 @@ If the file is relevant for the user query, USE the `read_skill` tool to get its
                 parent_span = self._own_span(parent_trace)
                 read = _read_of(parent_span, run_context._peer is not None)
                 if span is not None:
-                    span._history_record = _history_of(parent_span)
+                    span._history_record = _history_of(parent_span, read[0] if isinstance(read, tuple) else None)
         if read is _PARENT_UNREADABLE:
             return ({"unverified": True} if run_context._resume_values else None), read
         return read[0], read
@@ -5168,7 +5168,7 @@ If the file is relevant for the user query, USE the `read_skill` tool to get its
         Returns whether this run answered any of them."""
         present = {call.id for call in self._find_pending_tool_uses(current_span.memory)}
         if reopened is not None:
-            present.add(reopened[0].content[0].id)
+            present.add(getattr(reopened[0].content[0], "id", None))
         lost = {call_id: cards for call_id, cards in as_stored.waiting_on.items() if call_id not in present}
         if not lost:
             return False
@@ -5179,10 +5179,14 @@ If the file is relevant for the user query, USE the `read_skill` tool to get its
         ]
         if not answered:
             return False
-        for call_id in lost:
-            if await self._claim_or_unreadable(run_context, lost, call_id) is False:
+        acted_on = set(answered)
+        for call_id, cards in lost.items():
+            won = await self._claim_or_unreadable(run_context, lost, call_id)
+            if won is False:
                 raise RunCancelled(_CLAIMED_ELSEWHERE, reason="approval_already_claimed")
-        stop = self._stop_answer(run_context, answered)
+            if won is not True:
+                acted_on -= _card_ids({call_id: cards})  # not claimed: not acted on, as at its gate
+        stop = self._stop_answer(run_context, acted_on)
         if stop is not None:
             raise RunCancelled(stop or "Run cancelled by user.")
         self._retire_answers(run_context, answered)
@@ -5213,13 +5217,13 @@ If the file is relevant for the user query, USE the `read_skill` tool to get its
 
     @classmethod
     async def _claim_or_unreadable(cls, run_context: Any, waiting_on: Any, call_id: str) -> bool | Exception:
-        """:meth:`_claim_answers`, with the approval state that cannot be read given back instead of raised: the
-        call it is for fails as at its gate (not run, not claimed), and the turn goes on."""
-        from ..errors import ApprovalStateUnreadable
-
+        """:meth:`_claim_answers`, with a claim that could not be made given back instead of raised (the state of
+        the run continued cannot be read, ``ApprovalStateUnreadable``, or the provider's claim failed): its answers
+        are not acted on and the call it is for is not run, as at its gate, where such a failure fails the call
+        alone, and the turn goes on."""
         try:
             return await cls._claim_answers(run_context, waiting_on, call_id)
-        except ApprovalStateUnreadable as e:
+        except Exception as e:
             return e
 
     def _claimed_elsewhere_event(self, tool_call: ToolUseContent) -> OutputEvent:
@@ -5233,11 +5237,14 @@ If the file is relevant for the user query, USE the `read_skill` tool to get its
         )
 
     def _unreadable_claim_event(self, tool_call: ToolUseContent, error: Exception) -> OutputEvent:
-        """The result of a waiting call whose approval could not be claimed because the state of the run continued
-        could not be read: not run, as at its gate (``ApprovalStateUnreadable``); the turn goes on."""
+        """The result of a waiting call whose answers could not be claimed (the state of the run continued cannot be
+        read, or the claim failed): not run, as at its gate; the turn goes on."""
+        from ..errors import ApprovalStateUnreadable
+
+        reason = "approval_state_unreadable" if isinstance(error, ApprovalStateUnreadable) else "approval_claim_failed"
         return self._synthetic_event(
             tool_call.name,
-            RunStatus(code="error", reason="approval_state_unreadable", message=str(error)),
+            RunStatus(code="error", reason=reason, message=str(error)),
             input=tool_call.input,
             error={"type": type(error).__name__, "message": str(error)},
             metadata={"requested_tool": tool_call.name},
@@ -5245,7 +5252,7 @@ If the file is relevant for the user query, USE the `read_skill` tool to get its
 
     @staticmethod
     def _recorded_command_input(
-        run_context: Any, as_stored: _AsStored | None, call: ToolUseContent
+        as_stored: _AsStored | None, turn_answered: bool, call: ToolUseContent
     ) -> tuple[dict[str, Any] | None, str | None]:
         """The input a slash command's call taken back out (:meth:`_reopen_command`) runs again with: the one it was
         recorded with, never parsed again from the stored text (a redactor may change the text and not the call),
@@ -5259,7 +5266,7 @@ If the file is relevant for the user query, USE the `read_skill` tool to get its
         )
         if how == "given":
             return (dict(call.input) if isinstance(call.input, dict) else None), None
-        if how == "changed" and Agent._answers_the_turn(run_context, as_stored):
+        if how == "changed" and turn_answered:
             made = waiting_calls.held(as_stored.made_in, call.id, 0, call.name)
             if made is not None:
                 return made, as_stored.made_in
@@ -6224,6 +6231,9 @@ If the file is relevant for the user query, USE the `read_skill` tool to get its
         providers: Mapping[int, str] = _NO_PROVIDERS
         # Whether this resume answered calls the stored history lost: dealt with before the first step (_not_stored).
         lost_answered = False
+        # Whether this run answers the paused turn, read before any answer is retired: only such a resume is given back
+        # what a store changed (state/waiting_calls.py).
+        turn_answered = as_stored is not None and self._answers_the_turn(run_context, as_stored)
         try:
             if as_stored is not None:
                 lost_answered = await self._not_stored(run_context, current_span, as_stored, reopened)
@@ -6348,7 +6358,7 @@ If the file is relevant for the user query, USE the `read_skill` tool to get its
                                             and self._still_bound(paused_calls, reopened_call.id, candidate, providers)
                                         ):
                                             tool_input, release_after = self._recorded_command_input(
-                                                run_context, as_stored, reopened_call
+                                                as_stored, turn_answered, reopened_call
                                             )
                                             command = name if tool_input is not None else None
                                             break
@@ -6535,10 +6545,15 @@ If the file is relevant for the user query, USE the `read_skill` tool to get its
                     as_made: dict[int, ToolUseContent] = {}
                     redacted: dict[int, str] = {}
                     claimed: dict[int, ToolUseContent] = {}
+                    # Where each call given back is held (by the stored call): released once it ran. One not run
+                    # (claimed elsewhere, a claim that could not be made, its tool gone) or asked about again (by
+                    # its id: a dispatch runs as another object) keeps it, for a resume of the turn to answer.
+                    held_at: dict[int, tuple[str, int]] = {}
+                    released: list[tuple[str, int]] = []
+                    asked_again: set[str] = set()
                     if as_stored is not None and not unverified:
                         # Given back only to a resume that answers the turn: one that merely continues it (a new
                         # prompt, no answer) is shown nothing of what the store kept out, and runs none of it.
-                        answered = self._answers_the_turn(run_context, as_stored)
                         occurrences: dict[str, int] = {}
                         for call in tool_calls:
                             occurrence = occurrences[call.id] = occurrences.get(call.id, -1) + 1
@@ -6549,13 +6564,14 @@ If the file is relevant for the user query, USE the `read_skill` tool to get its
                                 continue
                             made = (
                                 waiting_calls.held(as_stored.made_in, call.id, occurrence, call.name)
-                                if how == "changed" and answered
+                                if how == "changed" and turn_answered
                                 else None
                             )
                             if made is None:
                                 redacted[id(call)] = how
                             else:
                                 as_made[id(call)] = call.model_copy(update={"input": made})
+                                held_at[id(call)] = (call.id, occurrence)
                     if unverified or (isinstance(bindings, dict) and bindings) or redacted or as_made:
                         # Each call runs only on the tool it was made for (_note_pause). One whose tool is gone
                         # (a name another tool has now, or none) is answered as such and not run: the answer
@@ -6587,8 +6603,11 @@ If the file is relevant for the user query, USE the `read_skill` tool to get its
                         # gates claim them, before anything else is decided on them (a Cancel included): one refused
                         # here is answered all the same (a run elsewhere that would run it as made then stops at the
                         # claim), and one another run claimed is not given back, nor refused: this run stops, as at
-                        # a gate it lost. One whose claim cannot be read fails as at its gate, and is not run.
-                        unreadable: dict[int, tuple[ToolUseContent, Exception]] = {}
+                        # a gate it lost. One whose claim could not be made (the state of the run continued cannot
+                        # be read, or the claim failed) is decided on as at its gate: its answers are not acted on
+                        # (a Cancel of it ends nothing, an approval runs nothing), and a call that would have been
+                        # given back fails, not run.
+                        unclaimed: dict[int, tuple[ToolUseContent, Exception]] = {}
                         for call in tool_calls:
                             if id(call) not in redacted and id(call) not in as_made:
                                 continue
@@ -6596,10 +6615,17 @@ If the file is relevant for the user query, USE the `read_skill` tool to get its
                             if won is False:
                                 claimed[id(call)] = call
                                 as_made.pop(id(call), None)
-                            elif won is not True and id(call) in as_made:
-                                unreadable[id(call)] = (call, won)
-                                as_made.pop(id(call), None)
+                            elif won is not True:
+                                unclaimed[id(call)] = (call, won)
+                        unreadable = {
+                            key: pair for key, pair in unclaimed.items() if as_made.pop(key, None) is not None
+                        }
                         refused = [call for call in refused if id(call) not in claimed]
+                        not_acted_on = (
+                            _card_ids({call.id: waiting_on.get(call.id) for call, _ in unclaimed.values()})
+                            if isinstance(waiting_on, Mapping)
+                            else set()
+                        )
                         refused_answers = (
                             self._answers_of_refused(
                                 run_context,
@@ -6618,7 +6644,7 @@ If the file is relevant for the user query, USE the `read_skill` tool to get its
                             else set()
                         )
                         stop = (
-                            self._stop_answer(run_context, _card_ids(waiting_on) | refused_answers)
+                            self._stop_answer(run_context, (_card_ids(waiting_on) | refused_answers) - not_acted_on)
                             if refused or unreadable or claimed
                             else None
                         )
@@ -6631,8 +6657,8 @@ If the file is relevant for the user query, USE the `read_skill` tool to get its
                             if claimed:
                                 raise RunCancelled(_CLAIMED_ELSEWHERE, reason="approval_already_claimed")
                             raise RunCancelled(stop or "Run cancelled by user.")
-                        if refused_answers:
-                            self._retire_answers(run_context, refused_answers)
+                        if refused_answers or not_acted_on:
+                            self._retire_answers(run_context, refused_answers | not_acted_on)
                         for call, error in unreadable.values():
                             event = self._unreadable_claim_event(call, error)
                             await _process_tool_event(event, call.id, append_to_messages=True)
@@ -6683,6 +6709,7 @@ If the file is relevant for the user query, USE the `read_skill` tool to get its
                                 and id(call) not in unreadable
                             ]
                     if as_made:
+                        released = [held_at[id(call)] for call in tool_calls if id(call) in as_made]
                         tool_calls = await self._put_as_made(current_span, tool_calls, as_made)
                     if run_context._before_tool_dispatch is not None and tool_calls:
                         await run_context._before_tool_dispatch(
@@ -6705,6 +6732,7 @@ If the file is relevant for the user query, USE the `read_skill` tool to get its
                         if event.type in _CARD_TYPES:
                             # Before the card goes out (see the batch's loop below).
                             cards.setdefault(tool_call.id, []).append(_card_id(event))
+                            asked_again.add(tool_call.id)
                             self._note_pause(current_span, tools, providers, tool_calls, send_name, cards)
                         yield event
                         if (
@@ -6729,10 +6757,16 @@ If the file is relevant for the user query, USE the `read_skill` tool to get its
                     if send_order is not None:
                         self._send_orders.pop(current_span.call_id, None)
                         send_order = None
-                    if as_made and lost_claim is None:
+                    if released:
                         # Given back as made and run: a later resume of the turn stops at the claim or is refused,
-                        # and is shown nothing of what the store kept out. One that pauses again holds what waits.
-                        waiting_calls.release(as_stored.made_in)
+                        # and is shown nothing of what the store kept out. Only those: a call this batch asked about
+                        # again still waits in the turn this one resumes (a resume of that turn answers it), and
+                        # this turn holds it as well.
+                        waiting_calls.release(
+                            as_stored.made_in, [place for place in released if place[0] not in asked_again]
+                        )
+                    # What the stores did is the first batch's: a later step's calls are the model's own.
+                    as_stored = None
                     if lost_claim is not None:
                         raise RunCancelled(lost_claim.status.message or "", reason=lost_claim.status.reason)
                     if first_pending is not None:

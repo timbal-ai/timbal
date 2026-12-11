@@ -1583,6 +1583,63 @@ class TestARecordCarriedOntoALaterPause:
 
         assert _approvals(resumed) == [] and charges.made == [CARD]
 
+    @pytest.mark.parametrize("given", ["as_made", "edited"])
+    @pytest.mark.parametrize("elsewhere", [False, True], ids=["here", "elsewhere"])
+    @pytest.mark.parametrize("kind", KINDS)
+    async def test_a_callers_own_history_after_it(self, kind, elsewhere, given, tmp_path, monkeypatch):
+        """The turn that paused again says its record is its parent's (``from_parent``); a caller then answers both
+        with a history of its own (``messages=``): its call is not the stored placeholder, and runs as given, through
+        the usual checks (review: the stored history was read from the turn in between, which holds none, so the
+        caller's call was taken for the store's: refused elsewhere, swapped for the held input here)."""
+        loaded: list[Message] = []
+        asking: list[str] = []
+
+        def from_the_app():
+            if loaded:
+                get_run_context().current_span().memory = list(loaded)
+
+        class AsksAfterIt(Agent):
+            async def resolve_memory(self):
+                await super().resolve_memory()
+                for question in asking:
+                    suspend({"question": question})
+
+        provider = _provider(kind, tmp_path)
+        charges = _Charges()
+        agent = AsksAfterIt(
+            name="agent",
+            model=_answering_model(_charge_call()),
+            tools=[charges.tool()],
+            tracing_provider=provider,
+            pre_hook=from_the_app,
+        )
+        first, asked = await _pause(agent)
+        loaded.extend(_history(await _stored_span(provider, _final(first).run_id)))
+        asking.append("Go on?")
+        _again()
+        second = await _run(agent, prompt="pay", parent_id=_final(first).run_id, resume={asked.approval_id: True})
+        (question,) = [event for event in second if isinstance(event, InteractionEvent)]
+        assert (await _stored_span(provider, _final(second).run_id)).metadata["paused_calls"].get("from_parent")
+        loaded.clear()
+        if elsewhere:
+            _elsewhere(monkeypatch)
+        _again()
+
+        card = CARD if given == "as_made" else "5555-OTHER"
+        own = [Message(role="user", content=[TextContent(text="pay")]), _charge_call(card=card)]
+        third = await _run(
+            agent,
+            messages=own,
+            parent_id=_final(second).run_id,
+            resume={asked.approval_id: True, question.interaction_id: "yes"},
+        )
+
+        assert _refused(third) == []
+        if given == "as_made":
+            assert charges.made == [CARD]
+        else:  # another call than the one approved: asked about, never run on the held input
+            assert CARD not in charges.made
+
 
 def _dropping(key: str):
     """A redactor that drops every value under ``key`` (``paused_calls``: the record; ``as_stored``: its section)."""
@@ -1823,6 +1880,105 @@ class TestAnApprovalStateThatCannotBeRead:
         result = next(e for e in resumed if isinstance(e, OutputEvent) and e.path == "agent.charge")
         assert result.status.reason == ("arguments_redacted" if elsewhere else "approval_state_unreadable")
         assert not _shows(resumed)
+
+    @pytest.mark.parametrize("redacted", [True, False], ids=["redacted", "unredacted"])
+    @pytest.mark.parametrize("kind", CLAIMING)
+    async def test_a_cancel_given_then_is_not_acted_on(self, kind, redacted, tmp_path, monkeypatch):
+        """As at the gate it answers, where nothing is redacted: a ``Cancel`` whose claim cannot be made ends nothing
+        and is used up; a later resume that approves the card, the state readable again, runs the call once (review:
+        the ``Cancel`` ended the run unclaimed, and the later approval ran the call after it)."""
+        charges = _Charges()
+        agent = _agent(_provider(kind, tmp_path, redactor=... if redacted else None), charges)
+        first, asked = await _pause(agent)
+        parent = _final(first).run_id
+        readable = RunContext._left_waiting
+
+        async def unreadable(*_):
+            raise ApprovalStateUnreadable("store away")
+
+        monkeypatch.setattr(RunContext, "_left_waiting", unreadable)
+        _again()
+        cancelled = await _run(agent, prompt="pay", parent_id=parent, resume={asked.approval_id: Cancel(reason="no")})
+        assert _final(cancelled).status.code == "success" and charges.made == []
+
+        monkeypatch.setattr(RunContext, "_left_waiting", readable)
+        _again()
+        approved = await _run(agent, prompt="pay", parent_id=parent, resume={asked.approval_id: True})
+        assert _final(approved).status.code == "success"
+        assert charges.made == [CARD]
+
+    @pytest.mark.parametrize("elsewhere", [False, True], ids=["here", "elsewhere"])
+    @pytest.mark.parametrize("redacted", [True, False], ids=["redacted", "unredacted"])
+    @pytest.mark.parametrize("kind", CLAIMING)
+    async def test_a_claim_that_fails_fails_the_call_alone(self, kind, redacted, elsewhere, tmp_path, monkeypatch):
+        """The provider's claim fails (a locked file, a platform error): as at the gate, the call fails, not the run
+        (review: anything but ``ApprovalStateUnreadable`` escaped the run)."""
+        charges = _Charges()
+        provider = _provider(kind, tmp_path, redactor=... if redacted else None)
+        agent = _agent(provider, charges)
+        first, asked = await _pause(agent)
+        if elsewhere:
+            _elsewhere(monkeypatch)
+
+        async def broken(*_args, **_kwargs):
+            raise RuntimeError("database is locked")
+
+        monkeypatch.setattr(provider, "claim_approval", classmethod(broken))
+        _again()
+        resumed = await _run(agent, prompt="pay", parent_id=_final(first).run_id, resume={asked.approval_id: True})
+        assert _final(resumed).status.code == "success", _final(resumed).error
+        assert charges.made == []
+        assert not redacted or not _shows(resumed)
+
+
+class TestAPartialResume:
+    """A resume answers one of a turn's two changed calls: it runs that one as made and asks again about the other,
+    which then waits in both turns. Only the call that ran stops being held (review: the whole turn was let go of,
+    and a resume of the first turn that answered the second call refused it)."""
+
+    @pytest.mark.parametrize("kind", KINDS)
+    async def test_the_call_asked_again_is_still_held(self, kind, tmp_path):
+        charges = _Charges()
+        both = Message(
+            role="assistant",
+            content=[
+                ToolUseContent(id="call-a", name="charge", input={"card": CARD}),
+                ToolUseContent(id="call-b", name="charge", input={"card": CARD + "-2"}),
+            ],
+            stop_reason="tool_use",
+        )
+        agent = _agent(_provider(kind, tmp_path), charges, model=_answering_model(both))
+        first = await _run(agent, prompt="pay")
+        asked = {event.input["card"]: event.approval_id for event in _approvals(first)}
+        parent = _final(first).run_id
+
+        _again()
+        partly = await _run(agent, prompt="pay", parent_id=parent, resume={asked[CARD]: True})
+        assert charges.made == [CARD]
+        assert [event.input["card"] for event in _approvals(partly)] == [CARD + "-2"]
+
+        _again()
+        through_the_first = await _run(agent, prompt="pay", parent_id=parent, resume={asked[CARD + "-2"]: True})
+        assert charges.made == [CARD, CARD + "-2"]
+        assert not [event for event in _refused(through_the_first) if event.status.reason != "arguments_redacted"]
+
+    def test_release_lets_go_of_the_calls_that_ran(self, monkeypatch):
+        monkeypatch.setattr(waiting_calls, "_HELD", OrderedDict())
+        monkeypatch.setattr(waiting_calls, "_held_bytes", 0)
+        waiting_calls.hold(
+            "turn",
+            [
+                ToolUseContent(id="a", name="charge", input={"card": "1"}),
+                ToolUseContent(id="b", name="charge", input={"card": "2"}),
+            ],
+        )
+        whole = waiting_calls._held_bytes
+        waiting_calls.release("turn", [("a", 0), ("missing", 0), ("b", 3)])
+        assert waiting_calls.held("turn", "a", 0, "charge") is None
+        assert waiting_calls.held("turn", "b", 0, "charge") == {"card": "2"}
+        assert 0 < waiting_calls._held_bytes < whole
+        waiting_calls.release("turn", [("b", 0)])
+        assert waiting_calls._held_bytes == 0 and not waiting_calls._HELD
 
 
 class TestAQuestionBeforeTheToolLoop:
