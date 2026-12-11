@@ -138,15 +138,16 @@ class TestAHeldReplyIsSilence:
             await _until(lambda: len(drive.audio()) > heard)
         assert [e.text for e in session.transcript if e.role == "user"] == ["I need a table", "Okay."]
 
+    @pytest.mark.parametrize("ignore_backchannels", [False, True])
     @pytest.mark.parametrize("speculate", [False, True])
     async def test_a_quick_okay_answering_a_question_is_a_turn(
-        self, monkeypatch: pytest.MonkeyPatch, speculate: bool
+        self, monkeypatch: pytest.MonkeyPatch, speculate: bool, ignore_backchannels: bool
     ) -> None:
         """People answer a yes/no question well inside the backchannel window. A reply started on the answer is
         held, so the caller hears silence: it is not the assistant speaking over them."""
         clock = _fake_clock(monkeypatch)
         session, stt, _tts, model = _session(["Shall I book it?", "Booked.", "Fallback."], speculative=speculate)
-        session.turn_detector.ignore_backchannels = True
+        session.turn_detector.ignore_backchannels = ignore_backchannels
         session._stale_partial_commit_secs = 60.0
         async with _Drive(session, stt) as drive:
             heard = await _heard_reply(session, stt, drive, "I need a table")
@@ -160,15 +161,16 @@ class TestAHeldReplyIsSilence:
         assert [e.text for e in session.transcript if e.role == "user"] == ["I need a table", "Okay."]
         assert "Booked." in drive.assistant_text()
 
+    @pytest.mark.parametrize("ignore_backchannels", [False, True])
     @pytest.mark.parametrize("speculate", [False, True])
     async def test_a_quick_okay_after_a_statement_is_dropped_with_the_reply_started_on_it(
-        self, monkeypatch: pytest.MonkeyPatch, speculate: bool
+        self, monkeypatch: pytest.MonkeyPatch, speculate: bool, ignore_backchannels: bool
     ) -> None:
-        """The same «okay» after a statement is a backchannel. A reply started on it is dropped too: left held, it
-        keeps the line busy until something else settles it."""
+        """The same «okay» after a statement is a backchannel, whether the detector drops it or the session does,
+        and whether or not a reply was started on it: a turn does not depend on speculation. The reply goes too."""
         clock = _fake_clock(monkeypatch)
         session, stt, _tts, model = _session(["It is booked.", "Unheard reply.", "Fallback."], speculative=speculate)
-        session.turn_detector.ignore_backchannels = True
+        session.turn_detector.ignore_backchannels = ignore_backchannels
         session._stale_partial_commit_secs = 60.0
         async with _Drive(session, stt) as drive:
             heard = await _heard_reply(session, stt, drive, "I need a table")
@@ -209,14 +211,16 @@ class TestAHeldReplyIsSilence:
         assert [e.text for e in session.transcript if e.role == "user"] == ["I need a table", "Okay."]
         assert "Booked." in drive.assistant_text() and model.call_count == 2
 
+    @pytest.mark.parametrize("ignore_backchannels", [False, True])
     async def test_an_ack_whose_reply_started_while_the_detector_decided_is_dropped_with_it(
-        self, monkeypatch: pytest.MonkeyPatch
+        self, monkeypatch: pytest.MonkeyPatch, ignore_backchannels: bool
     ) -> None:
-        """The same race after a statement: the session drops «okay» as a backchannel, and the reply started on it
-        goes too. Left held, it would keep the line busy until something else settled it."""
+        """The same race after a statement: «okay» is dropped as a backchannel (by the detector, or by the session),
+        and the reply started on it goes too. Left held, it would keep the line busy until something else settled
+        it: a hangup or a transfer waits on it."""
         clock = _fake_clock(monkeypatch)
         session, stt, _tts, model = _session(["It is booked.", "Unheard reply.", "Fallback."])
-        session.turn_detector.ignore_backchannels = False  # the session drops it, not the detector
+        session.turn_detector.ignore_backchannels = ignore_backchannels
         session._stale_partial_commit_secs = 60.0
         async with _Drive(session, stt) as drive:
             heard = await _heard_reply(session, stt, drive, "I need a table")

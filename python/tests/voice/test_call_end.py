@@ -620,6 +620,45 @@ class TestTransferCall:
         assert session._transfer_to is None and session._transfer_request is None
         await asyncio.wait_for(call, timeout=3.0)
 
+    @pytest.mark.parametrize("ignore_backchannels", [False, True])
+    async def test_an_acknowledgement_with_a_reply_started_on_it_does_not_hold_the_transfer(
+        self, ignore_backchannels: bool
+    ) -> None:
+        """Smart Turn starts a reply on «vale» while the detector decides its final. The acknowledgement is dropped,
+        and the held reply with it: left, it keeps the line busy and the transfer waits out its 20 s cap."""
+        from .test_speculative_settling import _gate_decisions
+
+        tracker, line = FakePlaybackTracker(), _Line()
+        session, stt, _tts = _session(
+            _transfers_with(HANDOFF, "Unheard reply.", "Fallback."),
+            tools=[transfer],
+            tracker=tracker,
+            ignore_backchannels=ignore_backchannels,
+            speculative_generation=True,
+        )
+        session.call_transferer = line.transfer
+        events: list[VoiceSessionEvent] = []
+        call = await _call(session, events)
+
+        tracker.playing = True
+        await stt.inject(TranscriptEvent(type="committed", text="Quiero hablar con una persona."))
+        await _turn_over(session, events, HANDOFF)
+        outcome = _outcome(session)
+        await stt.inject(TranscriptEvent(type="partial", text="vale"))
+        await _until(lambda: session._latest_partial_text == "vale")
+        tracker.playing = False
+        deciding, release = _gate_decisions(session)
+        await stt.inject(TranscriptEvent(type="committed", text="Vale."))
+        await asyncio.wait_for(deciding.wait(), timeout=5.0)
+        await session._maybe_start_speculative("vale", source="smart_turn")
+        await _until(lambda: session._speculative_attempt is not None and session._is_speaking)
+        release.set()
+
+        assert await asyncio.wait_for(outcome, timeout=5.0) == "transferred"
+        assert line.dialled == [NUMBER]
+        assert "Unheard reply." not in _texts(events)
+        await asyncio.wait_for(call, timeout=3.0)
+
     async def test_a_call_that_cannot_be_transferred_says_so(self) -> None:
         session, _stt, _tts = _session(_Model())
         call = await _call(session, [])

@@ -5230,6 +5230,15 @@ class VoiceSession:
         async with self._user_turn_lock:
             await self._discard_speculative_held(reason=reason)
 
+    async def _discard_speculative_on(self, text: str, *, reason: str) -> None:
+        """``text`` starts no turn: an unconfirmed reply started on its words goes with it.
+
+        Nothing else would confirm or discard it, and held it keeps the line busy (a hangup or a transfer
+        waits on it). Whether an utterance is a turn does not depend on whether a reply was started on it.
+        """
+        if self._speculative_matches(text):
+            await self._discard_speculative(reason=reason)
+
     def _abandon_speculative_attempt(self, *, reason: str) -> None:
         """Drop an unconfirmed attempt without waiting for its task.
 
@@ -5601,7 +5610,11 @@ class VoiceSession:
                     "refinement",
                     "early_duplicate",
                 )
-                if not noise:
+                if not noise and self._pure_ack_keeps_the_reply(candidate):
+                    # Without the attempt the session drops this «okay» as a backchannel (below), and the attempt
+                    # does not make it a turn: dropped here the same way, its reply goes with it.
+                    decision = CommitDecision(action=CommitAction.IGNORE, text=candidate, reason="backchannel")
+                elif not noise:
                     # Measured above the detector await; a successful confirm
                     # returns here and skips the later assignment.
                     self._pending_stt_latency = stt_latency
@@ -5664,13 +5677,17 @@ class VoiceSession:
                 reason=decision.reason,
                 text_preview=text[:160],
             )
+            settles_attempt = decision.reason not in (
+                "refinement",
+                "early_duplicate",
+                "speculative_confirm_superseded",
+            ) and not (self._held_user_text is not None and self._speculative_matches(self._held_user_text))
             if (
-                pending_attempt is not None
+                settles_attempt
+                and pending_attempt is not None
                 and self._speculative_attempt is pending_attempt
                 and not pending_attempt.settled
-                and decision.reason not in ("refinement", "early_duplicate", "speculative_confirm_superseded")
                 and _closes_utterance(decision.text or text, pending_attempt.text, pending_attempt.source)
-                and not (self._held_user_text is not None and self._speculative_matches(self._held_user_text))
             ):
                 # The attempt's own final (``_closes_utterance``) was dropped (backchannel, echo, noise,
                 # hesitation): it is not a turn, and nothing else would confirm or discard the attempt, which
@@ -5678,6 +5695,9 @@ class VoiceSession:
                 # "okay") leaves the attempt to its own. A hold on the same words still settles it when it
                 # expires.
                 await self._discard_speculative(reason=decision.reason or "ignored")
+            elif settles_attempt and self._speculative_attempt is not pending_attempt:
+                # One started while the detector decided (Smart Turn on this same pause): its own words only.
+                await self._discard_speculative_on(decision.text or text, reason=decision.reason or "ignored")
             # Timer was cancelled at the top of this method; re-arm so a noise/
             # hesitation commit mid-hold does not freeze the fragment forever.
             if self._held_user_text is not None and (self._hold_task is None or self._hold_task.done()):
@@ -5771,6 +5791,7 @@ class VoiceSession:
                 action=decision.action.value,
                 text_preview=final_text[:160],
             )
+            await self._discard_speculative_on(final_text, reason="hangup_ack")
             self._settle_consumed_commit(final_text)
             return
 
@@ -5782,10 +5803,7 @@ class VoiceSession:
         # has closed.
         if false_interrupt_followup(final_text) and self._pure_ack_keeps_the_reply(final_text):
             logger.info("stt_backchannel_ignored", text_preview=final_text[:80])
-            if self._speculative_matches(final_text):
-                # A reply started on these words (Smart Turn, while the detector decided): nothing else would
-                # confirm or discard it, and held it keeps the line busy.
-                await self._discard_speculative(reason="backchannel")
+            await self._discard_speculative_on(final_text, reason="backchannel")
             self._settle_consumed_commit(final_text)
             return
 
