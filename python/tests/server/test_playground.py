@@ -11,6 +11,7 @@ import sys
 from pathlib import Path
 
 import pytest
+from timbal.server import playground
 from timbal.server.playground import ChildServer, livekit_creds, mint_livekit_jwt
 
 ROOT = Path(__file__).resolve().parents[3]
@@ -404,9 +405,10 @@ class TestSpawnLoadsLaunchDotenv(_Spawner):
         assert captured["stderr"] is subprocess.STDOUT
 
 
-def _venv(folder: Path, layout: tuple[str, ...] = ("bin", "python")) -> Path:
-    """A ``.venv`` in ``folder`` with an interpreter file where ``layout`` puts it."""
-    python = folder.joinpath(".venv", *layout)
+def _venv(folder: Path, layout: tuple[str, ...] | None = None) -> Path:
+    """A ``.venv`` in ``folder`` with an interpreter file where ``layout`` puts it (default: where this platform's
+    virtual environments keep it, ``Scripts/python.exe`` on Windows)."""
+    python = folder.joinpath(".venv", *(layout or playground._VENV_PYTHON))
     python.parent.mkdir(parents=True)
     python.write_text("", encoding="utf-8")
     return python
@@ -470,10 +472,13 @@ class TestSpawnRunsTheAgentsEnvironment(_Spawner):
         """A venv's ``python`` is a link to the base interpreter, which run by the link target sees no venv."""
         monkeypatch.chdir(tmp_path)
         agent = self._agent(tmp_path)
-        python = agent.parent / ".venv" / "bin" / "python"
+        python = agent.parent.joinpath(".venv", *playground._VENV_PYTHON)
         python.parent.mkdir(parents=True)
-        python.symlink_to(sys.executable)
-        assert self._spawn(monkeypatch, agent)["cmd"][0] == str(python.parent.resolve() / "python")
+        try:
+            python.symlink_to(sys.executable)
+        except OSError as error:  # Windows without the symlink privilege
+            pytest.skip(f"cannot create a symlink here: {error}")
+        assert self._spawn(monkeypatch, agent)["cmd"][0] == str(python.parent.resolve() / python.name)
 
     def test_a_windows_venv_runs_its_scripts_interpreter(self, tmp_path, monkeypatch) -> None:
         monkeypatch.chdir(tmp_path)
