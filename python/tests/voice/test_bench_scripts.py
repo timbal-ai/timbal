@@ -13,6 +13,7 @@ from pathlib import Path
 from types import ModuleType
 
 import pytest
+from timbal.core.speculative_gate import SpeculativeGate, install_speculative_gate, reset_speculative_gate
 
 BENCH = Path(__file__).resolve().parents[3] / "benchmarks" / "voice"
 
@@ -34,6 +35,11 @@ def dictation() -> ModuleType:
 @pytest.fixture(scope="module")
 def support() -> ModuleType:
     return _load("simulate_support")
+
+
+@pytest.fixture(scope="module")
+def validate() -> ModuleType:
+    return _load("validate_263")
 
 
 def _metric(ms: float) -> dict[str, float]:
@@ -134,3 +140,41 @@ class TestSupportScenarios:
             support.task_failures({"playback acks": cancelled, "scenario script": None}, started=True, finished=True)
             == []
         )
+
+
+class TestValidate263:
+    async def test_only_a_handler_started_before_confirmation_escapes(self, validate: ModuleType) -> None:
+        calls, note_account = validate._effects()
+        gate = SpeculativeGate()
+        token = install_speculative_gate(gate)
+        try:
+            assert await note_account("one") == "held"
+            gate.confirm()
+            assert await note_account("two") == "noted two"
+        finally:
+            reset_speculative_gate(token)
+        assert await note_account("three") == "noted three"
+        assert [call["before_confirmation"] for call in calls] == [True, False, False]
+
+    def test_recall_digits_needs_whole_words_and_every_five(self, validate: ModuleType) -> None:
+        assert validate.recall_digits("four one five five five five oh one nine nine") == 1.0
+        assert validate.recall_digits("four one five five five oh one nine nine") == 0.9
+        assert validate.recall_digits("four phone five five five five oh nine nine") == 0.8
+
+    def test_an_unwritable_artifact_dir_keeps_the_report(
+        self, validate: ModuleType, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        blocker = tmp_path / "file"
+        blocker.write_text("x")
+        monkeypatch.setattr(validate, "ARTIFACT_DIR", blocker / "artifacts")
+        out = tmp_path / "out"
+        out.mkdir()
+        (out / "index.json").write_text("{}")
+        report: dict = {}
+        validate._publish(report, out, "index.json")
+        assert "artifact_dir" not in report
+        assert report["artifact_error"]
+        monkeypatch.setattr(validate, "ARTIFACT_DIR", tmp_path / "artifacts")
+        validate._publish(report, out, "index.json")
+        assert (tmp_path / "artifacts" / "out" / "index.json").exists()
+        assert report["artifact_dir"] == str(tmp_path / "artifacts" / "out")
