@@ -1116,6 +1116,24 @@ class TestHangupUtterance:
         assert _hangup_utterance_kind(text) == kind
 
     @pytest.mark.parametrize(
+        ("text", "answers"),
+        [
+            ("Alright.", True),
+            ("Bye.", True),
+            # A final that is still a partial of an ack answers the goodbye the same way.
+            ("Al", True),
+            ("Oka", True),
+            ("vale gracias ad", True),
+            ("Wait.", False),
+            ("No.", False),
+            ("What's my order?", False),
+            ("", False),
+        ],
+    )
+    def test_what_answers_a_farewell(self, text: str, answers: bool) -> None:
+        assert voice_session_module._answers_farewell(text) is answers
+
+    @pytest.mark.parametrize(
         "text",
         [
             # "para" is "for" in a sentence, "stop" and "actually" everyday words: each kept the call up.
@@ -1306,6 +1324,71 @@ class TestHangupFillerAndRearm:
         assert "Goodbye." in tts.synthesized_texts
         last_users = [m.collect_text() for call_messages in model.calls for m in call_messages if m.role == "user"]
         assert all("Alright" not in text for text in last_users)
+
+    @pytest.mark.parametrize("prefix", ["Al", "Alri", "Oka"])
+    async def test_a_final_unfinished_ack_does_not_start_a_turn_while_hanging_up(self, prefix: str) -> None:
+        # The hangup wait reads a final "Al" as no retract, so the turn running commit_hangup must not be cut for a
+        # new turn on it either.
+        results: list[bool] = []
+
+        async def end_call() -> str:
+            session = current_voice_session()
+            assert session is not None
+            ok = await session.commit_hangup()
+            results.append(ok)
+            return "Ending the call." if ok else "The caller spoke again. Do not hang up. Keep helping."
+
+        model = _Model(_tool_only(), "Still here.")
+        session, stt, tts = _session(model, tools=[end_call], tracker=FakePlaybackTracker(), hangup_grace_secs=1.5)
+        events: list[VoiceSessionEvent] = []
+        call = await _call(session, events)
+        await stt.inject(TranscriptEvent(type="committed", text="Please hang up."))
+        await _until(lambda: session._hangup_open)
+        # Past the window where a two-word commit right after the last is dropped as a trailing crumb: the detector
+        # takes this one as a turn.
+        crumb = HeuristicTurnDetector.TRAILING_CRUMB_WINDOW_SECS
+        await _until(lambda: session._turn_state().seconds_since_last_commit > crumb)
+        assert session._hangup_open and not session.closed
+        await stt.inject(TranscriptEvent(type="committed", text=prefix))
+        await asyncio.wait_for(call, timeout=3.0)
+        assert session.closed
+        assert results == [True]
+        assert len(model.calls) == 1
+        assert "Still here." not in tts.synthesized_texts
+
+    async def test_a_held_unfinished_ack_that_expires_does_not_start_a_turn_while_hanging_up(self) -> None:
+        held = asyncio.Event()
+
+        class HoldingDetector(HeuristicTurnDetector):
+            async def on_committed(self, text: str, state: TurnState) -> CommitDecision:
+                if text == "Oka":
+                    held.set()
+                    return CommitDecision(action=CommitAction.HOLD, text=text, reason="test", hold_timeout_secs=0.1)
+                return await super().on_committed(text, state)
+
+        results: list[bool] = []
+
+        async def end_call() -> str:
+            session = current_voice_session()
+            assert session is not None
+            ok = await session.commit_hangup()
+            results.append(ok)
+            return "Ending the call." if ok else "The caller spoke again. Do not hang up. Keep helping."
+
+        model = _Model(_tool_only(), "Still here.")
+        session, stt, tts = _session(model, tools=[end_call], tracker=FakePlaybackTracker(), hangup_grace_secs=1.5)
+        session.turn_detector = HoldingDetector()
+        events: list[VoiceSessionEvent] = []
+        call = await _call(session, events)
+        await stt.inject(TranscriptEvent(type="committed", text="Please hang up."))
+        await _until(lambda: session._hangup_open)
+        await stt.inject(TranscriptEvent(type="committed", text="Oka"))
+        await asyncio.wait_for(held.wait(), timeout=2.0)
+        await asyncio.wait_for(call, timeout=4.0)
+        assert session.closed
+        assert results == [True]
+        assert len(model.calls) == 1
+        assert "Still here." not in tts.synthesized_texts
 
     async def test_cancel_then_retract_stays_up_and_a_later_goodbye_rearms(self) -> None:
         async def end_call() -> str:
@@ -1865,6 +1948,13 @@ class TestCommittedHangupEndsTheTurn:
         await session._maybe_start_speculative("Espera, una cosa más.", source="eager_eot")
         assert session.speculative_generations_started == 1
         await session._discard_speculative(reason="test")
+
+    @pytest.mark.parametrize("prefix", ["Al", "Alri", "Oka"])
+    async def test_an_unfinished_ack_does_not_start_a_speculative_reply_while_hanging_up(self, prefix: str) -> None:
+        session, _stt, _tts = _session(_Model(), speculative_generation=True)
+        session._hangup_open = True
+        await session._maybe_start_speculative(prefix, source="eager_eot")
+        assert session.speculative_generations_started == 0
 
     async def test_a_retract_after_the_commit_continues_from_the_tool_result(self) -> None:
         model = _Model(_tool_only(), "Sure, what else?")

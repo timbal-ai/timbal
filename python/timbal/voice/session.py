@@ -1036,6 +1036,17 @@ def _hangup_utterance_kind(text: str) -> str:
     return "retract"
 
 
+def _answers_farewell(text: str) -> bool:
+    """While a hangup is open, ``text`` is the caller answering the goodbye, not taking it back.
+
+    An acknowledgement, another goodbye, or a partial of one ("Al", "Alri", "Oka"). A final that is
+    such a partial counts the same: it is what the caller said, and nothing in it asks for more.
+    One rule for every place that reads the caller during a hangup: the hangup wait, the turn a
+    commit or an expired hold would start, a speculative reply.
+    """
+    return bool(text.strip()) and _hangup_utterance_kind(text) != "retract"
+
+
 def _acks_then_growing(norm: str) -> bool:
     """Acknowledgements, then a partial still growing into one ("vale gracias ad")."""
     words = norm.split()
@@ -2385,14 +2396,11 @@ class VoiceSession:
         text = self._hangup_intrusion_text(commit_at)
         if text is None:
             return False
-        kind = _hangup_utterance_kind(text) if text.strip() else "retract"
         # "Al" / "All" / "Alri" are Flux partials of "Alright.", not a retract.
         # The next partial either finishes the ack or diverges ("wait", "what").
-        if kind == "pending":
-            return False
-        if kind == "retract":
+        if not _answers_farewell(text):
             return True
-        if text != self._hangup_ignored_text:
+        if text != self._hangup_ignored_text and _hangup_utterance_kind(text) != "pending":
             self._hangup_ignored_text = text
             logger.info("end_call_caller_ack", phase="commit_hangup", text_preview=text[:80])
         return False
@@ -2535,9 +2543,10 @@ class VoiceSession:
         if self._end_call_task is not None and not self._end_call_task.done():
             return
         kind = _hangup_utterance_kind(user_text) if user_text.strip() else ""
-        if kind == "retract":
+        if not kind or kind == "retract":
             return
-        if kind != "goodbye" and not (kind == "ack" and self._hangup_open):
+        if kind != "goodbye" and not self._hangup_open:
+            # An ack, or a partial of one, answers only a hangup still open.
             return
         self._hangup_open = False
         if not _is_hangup_goodbye(_normalize_spoken(assistant_text)) and not self._turn_reply_spoken():
@@ -2603,7 +2612,7 @@ class VoiceSession:
         if partial_fresh:
             # An ack still forming ("Al" → "Alright.") must not pin teardown
             # for the stranded-partial window. A real retract still does.
-            if not (self._hangup_committed and _hangup_utterance_kind(partial) in ("ack", "goodbye", "pending")):
+            if not (self._hangup_committed and _answers_farewell(partial)):
                 return True
         if self._endpointer is not None:
             speech_secs = self._endpointer.speech_secs_in_window(self.HOLD_VAD_SPEECH_WINDOW_SECS)
@@ -4710,6 +4719,11 @@ class VoiceSession:
                     # or the uninterruptible reply to deliver it.
                     self._defer_held_user_speech(held)
                     return
+                if self._hangup_open and _answers_farewell(held):
+                    # As on the commit path: an answer to the goodbye, not a turn.
+                    logger.info("end_call_caller_ack", action="hold_expired", text_preview=held[:160])
+                    self._settle_consumed_commit(held)
+                    return
                 with self._scheduler.holding():
                     if self._speculative_matches(held):
                         await self._confirm_speculative(held, vad_endpointed=False)
@@ -5222,7 +5236,7 @@ class VoiceSession:
         if self._speech_too_long_to_speculate():
             logger.info("speculative_skipped", reason="max_speech_duration", text_preview=text[:80])
             return
-        if self._hangup_open and _hangup_utterance_kind(text) in ("ack", "goodbye"):
+        if self._hangup_open and _answers_farewell(text):
             # The commit path drops this as an answer to the farewell. A confirmed
             # attempt would skip that check and start a turn on it.
             logger.info("speculative_skipped", reason="hangup_ack", text_preview=text[:80])
@@ -5781,6 +5795,24 @@ class VoiceSession:
             **_trace_debug_fields(),
         )
 
+        # "Alright." / "bye" while a hangup is open answers the farewell. Starting
+        # a turn here is how the model used to say "Goodbye." and never call the
+        # tool again. So is a final "Al": the hangup wait reads it as no retract.
+        # Holding it would be no better: a hold interrupts the turn that runs
+        # commit_hangup, and its expiry starts a turn. A retract ("wait") still
+        # falls through and cancels the hangup.
+        if self._hangup_open and _answers_farewell(final_text):
+            logger.info(
+                "end_call_caller_ack",
+                action=decision.action.value,
+                text_preview=final_text[:160],
+            )
+            if self._speculative_attempt is not None:
+                # Not a turn, so no attempt is confirmed by it either.
+                await self._discard_speculative(reason="hangup_ack")
+            self._settle_consumed_commit(final_text)
+            return
+
         if decision.action is CommitAction.HOLD:
             # A speculative reply on this same text stays held. The expiry
             # confirms it; resumed speech discards it. Interrupting here would
@@ -5836,18 +5868,6 @@ class VoiceSession:
             self._held_user_text = None
             self._hold_armed_timeout_secs = None
             self._defer_user_speech(self._carried_commit_text(text, final_text))
-            return
-
-        # "Alright." / "bye" while a hangup is open answers the farewell. Starting
-        # a turn here is how the model used to say "Goodbye." and never call the
-        # tool again. A retract ("wait") still falls through and cancels it.
-        if self._hangup_open and _hangup_utterance_kind(final_text) in ("ack", "goodbye"):
-            logger.info(
-                "end_call_caller_ack",
-                action=decision.action.value,
-                text_preview=final_text[:160],
-            )
-            self._settle_consumed_commit(final_text)
             return
 
         # A pure "Yeah." / "Yeah. Okay." while the reply or its resumed tail is
