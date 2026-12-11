@@ -3079,3 +3079,165 @@ class TestCommittedHangupEndsTheTurn:
         assert history[-1].role == "user" and "One more thing" in history[-1].collect_text()
         await stt.finish()
         await asyncio.wait_for(call, timeout=3.0)
+
+
+class _Speaking:
+    """Local VAD hearing the caller while ``speaking``, on the session's clock: no partials, no final yet."""
+
+    def __init__(self) -> None:
+        self.speaking = True
+        self.ended_at: float | None = None
+
+    def stop(self) -> None:
+        self.speaking = False
+        self.ended_at = _session_now()
+
+    def last_speech_at(self) -> float | None:
+        return _session_now() if self.speaking else self.ended_at
+
+    def speech_secs_in_window(self, window_secs: float) -> float:
+        if self.speaking:
+            return window_secs
+        return 0.4 if self.ended_at is not None and _session_now() - window_secs <= self.ended_at else 0.0
+
+    def push(self, chunk: bytes) -> None:
+        pass
+
+    def notify_committed(self) -> None:
+        pass
+
+    async def close(self) -> None:
+        pass
+
+
+class TestAReplyLeftWhileTheCallEnds:
+    """A committed hangup's teardown waits, Smart Turn starts a reply on the caller's partial, and the session drops
+    the final as an answer to the goodbye. ``_closes_utterance`` does not tie that final to the reply, so the reply
+    is left to its own utterance. It may hold the teardown while that utterance goes on (partials, VAD speech, its
+    own final), and a short bound past the last of them: with nothing more, the final was this one respelled."""
+
+    # What the reply started on the partial says, never heard; and what the turn on the request's final says.
+    UNHEARD = "Unheard reply."
+    REPLY = "Claro, dígame."
+
+    async def _left(self, attempt: str, final: str, *, dropped_as: str | None = None):
+        from .test_speculative_settling import _gate_decisions
+
+        tracker = FakePlaybackTracker()
+        session, stt, _tts = _session(
+            _Model(_tool_only(), self.UNHEARD, self.REPLY),
+            tools=[Tool(name="end_call", handler=_committing_end_call)],
+            tracker=tracker,
+            hangup_grace_secs=0.2,
+            speculative_generation=True,
+        )
+        # Down from 20 s: a teardown that waits it out fails sooner.
+        session.END_CALL_MAX_WAIT_SECS = 8.0
+        events: list[VoiceSessionEvent] = []
+        call = await _call(session, events)
+        await stt.inject(TranscriptEvent(type="committed", text="Vale, gracias, adiós."))
+        await _until(lambda: session._hangup_committed and session._end_call_task is not None)
+        # The goodbye still plays (the teardown waits for it) until the turn that said it is over.
+        tracker.playing = True
+        await _until(lambda: not session._is_speaking and not session._active_turn_user_text)
+        if dropped_as is not None:
+
+            async def drop(text: str, _state: TurnState) -> CommitDecision:
+                return CommitDecision(action=CommitAction.IGNORE, text=text, reason=dropped_as)
+
+            session.turn_detector.on_committed = drop  # type: ignore[method-assign]
+        # The final is in the turn detector (the teardown waits for its decision) while Smart Turn starts a reply
+        # on the partial before it.
+        deciding, release = _gate_decisions(session)
+        await stt.inject(TranscriptEvent(type="committed", text=final))
+        await asyncio.wait_for(deciding.wait(), timeout=5.0)
+        tracker.playing = False
+        await session._maybe_start_speculative(attempt, source="smart_turn")
+        await _until(lambda: session._speculative_attempt is not None and session._is_speaking)
+        return session, stt, events, call, release
+
+    @pytest.mark.parametrize(
+        ("attempt", "final"),
+        [
+            # Respelled past what ``_closes_utterance`` catches: the reply held the teardown to its cap.
+            ("okay but", "Okay, bye."),
+            ("thanks but", "Thanks, bye."),
+            ("o k by", "Okay, bye."),
+            # Caught: the reply goes with the goodbye at once.
+            ("si a dios", "Sí, adiós."),
+        ],
+    )
+    async def test_a_reply_on_the_goodbye_respelled_lets_the_call_end(self, attempt: str, final: str) -> None:
+        session, _stt, events, call, release = await self._left(attempt, final)
+        started = time.monotonic()
+        release.set()
+        await asyncio.wait_for(call, timeout=10.0)
+        assert session.closed
+        # The bound and the playback tail, not the 8 s cap.
+        assert time.monotonic() - started < 5.0
+        assert self.UNHEARD not in _texts(events)
+
+    @pytest.mark.parametrize("reason", ["early_duplicate", "refinement"])
+    async def test_a_reply_left_by_a_twin_of_the_last_commit_lets_the_call_end(self, reason: str) -> None:
+        # The detector drops the final as a twin of the caller's goodbye, which settles nothing about the reply.
+        session, _stt, events, call, release = await self._left("si a dios", "Sí, adiós.", dropped_as=reason)
+        started = time.monotonic()
+        release.set()
+        await asyncio.wait_for(call, timeout=10.0)
+        assert session.closed
+        assert time.monotonic() - started < 5.0
+        assert self.UNHEARD not in _texts(events)
+
+    async def test_a_late_goodbye_leaves_the_request_its_reply_was_started_on(self) -> None:
+        # «okay so» was the start of a request; «Vale, adiós.» the final of the goodbye before it, arriving late. The
+        # request's own final comes 0.8 s later: the call is still up, and it is a turn.
+        session, stt, events, call, release = await self._left("okay so", "Vale, adiós.")
+        release.set()
+        await _until(lambda: not session._caller_commit_undecided())
+        dropped = time.monotonic()
+        await _until(lambda: time.monotonic() - dropped >= 0.8)
+        assert not session.closed
+        await stt.inject(TranscriptEvent(type="committed", text="Okay so one more thing."))
+        await _until(lambda: self.REPLY in _texts(events))
+        assert any(e.role == "user" and e.text == "Okay so one more thing." for e in session.transcript)
+        assert not session.closed
+        await stt.finish()
+        await asyncio.wait_for(call, timeout=10.0)
+
+    async def test_a_reply_on_a_respelled_goodbye_keeps_the_call_while_the_request_goes_on(self) -> None:
+        # The words were "Okay, but…": partials go on past the bound, then the final is a request.
+        session, stt, events, call, release = await self._left("okay but", "Okay, bye.")
+        release.set()
+        await _until(lambda: not session._caller_commit_undecided())
+        for partial in ("okay but one", "okay but one more", "okay but one more thing"):
+            heard = time.monotonic()
+            await stt.inject(TranscriptEvent(type="partial", text=partial))
+            await _until(lambda heard=heard: time.monotonic() - heard >= 0.6)
+        assert not session.closed
+        await stt.inject(TranscriptEvent(type="committed", text="Okay, but one more thing."))
+        await _until(lambda: self.REPLY in _texts(events))
+        assert not session.closed
+        await stt.finish()
+        await asyncio.wait_for(call, timeout=10.0)
+
+    async def test_a_reply_keeps_the_call_while_the_caller_is_heard_without_words(self) -> None:
+        # The transcriber lags: local VAD hears the caller past the bound, and the final comes 1.5 s after the
+        # speech ends, within the bound. Had the speech not counted, the reply would have gone at the bound, and
+        # the call about 1 s after the speech (VAD window, playback tail), before that final.
+        session, stt, events, call, release = await self._left("okay but", "Okay, bye.")
+        vad = _Speaking()
+        session._endpointer = vad  # type: ignore[assignment]
+        session.CALL_ENDING_LEFT_REPLY_SECS = 2.0  # 0.5 s either side of that final
+        release.set()
+        await _until(lambda: not session._caller_commit_undecided())
+        dropped = _session_now()
+        await _until(lambda: _session_now() - dropped >= 2.5, timeout=10.0)
+        vad.stop()
+        await _until(lambda: _session_now() - vad.ended_at >= 1.5, timeout=10.0)
+        assert not session.closed
+        await stt.inject(TranscriptEvent(type="committed", text="Okay, but one more thing."))
+        await _until(lambda: self.REPLY in _texts(events))
+        assert not session.closed
+        session._endpointer = None
+        await stt.finish()
+        await asyncio.wait_for(call, timeout=10.0)

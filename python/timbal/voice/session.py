@@ -1898,6 +1898,8 @@ class VoiceSession:
         self.speculative_generations_discarded = 0
         self._speculative_attempts = 0
         self._speculative_attempt: SpeculativeAttempt | None = None
+        # An attempt a dropped commit left to its own utterance, and when (``_note_left_attempt``).
+        self._left_attempt: tuple[SpeculativeAttempt, float] | None = None
         self._speculative_gate: SpeculativeGate | None = None
         self._audio_hold: AudioHold | None = None
         self._speculative_tts_stash: list[tuple[str, str]] = []
@@ -3296,6 +3298,52 @@ class VoiceSession:
         logger.info("end_call_cancelled", reason="caller_spoke")
         return True
 
+    def _left_reply_last_heard(self, since: float) -> float:
+        """When the utterance a left reply waits on last showed itself: ``since`` (it was left then), a commit, a
+        partial that is not the agent's goodbye coming back, or local VAD speech."""
+        last = max(since, self._commit_event_at)
+        partial = (self._latest_partial_text or "").strip()
+        if partial and self._last_partial_at > last and not _likely_stt_echo(partial, self._hangup_echo_reference()):
+            last = self._last_partial_at
+        last_speech_at = getattr(self._endpointer, "last_speech_at", None)
+        speech = last_speech_at() if callable(last_speech_at) else None
+        return last if speech is None else max(last, speech)
+
+    async def _release_left_reply(self) -> None:
+        """Discard a reply left to its own utterance once that utterance has gone quiet for the bound.
+
+        Held, the reply keeps a hangup or a transfer waiting (its audio, its turn) until
+        ``END_CALL_MAX_WAIT_SECS``. Its utterance's own final, arriving within the bound, decides as usual: it
+        confirms the reply, or is a turn that takes the call's end back. With nothing more, the commit the session
+        dropped was that utterance, respelled past what ``_closes_utterance`` catches ("okay but" → "Okay, bye.",
+        "thanks but" → "Thanks, bye."), and the reply goes as it would have with it.
+        """
+        left = self._left_attempt
+        if left is None:
+            return
+        attempt, since = left
+        if attempt is not self._speculative_attempt or attempt.settled:
+            self._left_attempt = None
+            return
+        if self._caller_commit_undecided():
+            # A commit in the turn detector, or held, may be its own final: that decides.
+            return
+        quiet = time.monotonic() - self._left_reply_last_heard(since)
+        if quiet < self.CALL_ENDING_LEFT_REPLY_SECS:
+            return
+        async with self._user_turn_lock:
+            if attempt is not self._speculative_attempt or attempt.settled:
+                return
+            logger.info(
+                "speculative_left_reply_released",
+                quiet_secs=round(quiet, 2),
+                transfer=self._transfer_to is not None,
+                text_preview=attempt.text[:80],
+            )
+            await self._discard_speculative_held(reason="no_utterance_of_its_own")
+        if self._left_attempt is left:
+            self._left_attempt = None
+
     async def _end_call_when_heard(
         self, commit_at: float, *, committed: bool = False, ending: asyncio.Event | None = None
     ) -> None:
@@ -3318,6 +3366,7 @@ class VoiceSession:
                 if caller_spoke():
                     logger.info("end_call_cancelled", reason="caller_spoke")
                     return
+                await self._release_left_reply()
                 if self._end_call_output_busy():
                     heard_since = None
                 elif heard_since is None:
@@ -6027,9 +6076,21 @@ class VoiceSession:
         """
         async with self._user_turn_lock:
             attempt = self._speculative_attempt
-            if attempt is None or attempt.settled or not _closes_utterance(text, attempt.text, attempt.source):
+            if attempt is None or attempt.settled:
+                return
+            if not _closes_utterance(text, attempt.text, attempt.source):
+                # Another utterance's, or this one respelled past what the match catches ("okay but" → "Okay,
+                # bye.").
+                self._note_left_attempt()
                 return
             await self._discard_speculative_held(reason=reason)
+
+    def _note_left_attempt(self) -> None:
+        """A dropped commit left the live attempt, if any, to its own utterance. A call ending meanwhile waits for
+        that utterance only while it goes on (:meth:`_release_left_reply`), counted from now."""
+        attempt = self._speculative_attempt
+        if attempt is not None and not attempt.settled:
+            self._left_attempt = (attempt, time.monotonic())
 
     def _abandon_speculative_attempt(self, *, reason: str) -> None:
         """Drop an unconfirmed attempt without waiting for its task.
@@ -6480,6 +6541,10 @@ class VoiceSession:
                 # other commit (an echo of the last reply arriving late, a separate "okay") leaves the attempt to
                 # its own. A hold on the same words still settles it when it expires.
                 await self._discard_speculative_on(decision.text or text, reason=decision.reason or "ignored")
+            else:
+                # A twin of the caller's last commit, or one a hold on the attempt's words takes, settles nothing
+                # of the attempt here: it is left to its own utterance.
+                self._note_left_attempt()
             # Timer was cancelled at the top of this method; re-arm so a noise/
             # hesitation commit mid-hold does not freeze the fragment forever.
             if self._held_user_text is not None and (self._hold_task is None or self._hold_task.done()):
@@ -6666,6 +6731,13 @@ class VoiceSession:
     # ``end_call()`` hangs up anyway after this, should the goodbye never finish.
     END_CALL_MAX_WAIT_SECS = 20.0
     END_CALL_TAIL_SECS = 0.4
+    #: A reply left to its own utterance (a dropped commit ``_closes_utterance`` did not tie to it) holds a
+    #: hangup's or a transfer's teardown only this long past the last sign of that utterance: a partial, a commit,
+    #: local VAD speech. Longer than a transcriber takes to send the final of an utterance that went quiet (the
+    #: stale-partial watchdog counts on ~1.2 s of provider debounce), so a late final still arrives and decides as
+    #: usual. Not ``hangup_grace_secs``: that is the app's quiet window after a goodbye (0 by default), not how late
+    #: a transcript comes, and a transfer has none.
+    CALL_ENDING_LEFT_REPLY_SECS = 1.5
     #: ``transfer_call()``: how long the provider has to answer the request before its silence is a refusal.
     TRANSFER_TIMEOUT_SECS = 15.0
     #: ``transfer_call()``: how long a request still out when the session closes has left to be answered (the

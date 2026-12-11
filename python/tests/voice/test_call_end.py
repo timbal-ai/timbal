@@ -675,6 +675,63 @@ class TestTransferCall:
         assert "Unheard reply." not in _texts(events)
         await asyncio.wait_for(call, timeout=3.0)
 
+    @pytest.mark.parametrize(
+        ("later", "outcome_is"),
+        [
+            # Nothing more: «Sí.» was that utterance. The transfer waited out its 20 s cap on the reply.
+            (None, "transferred"),
+            # Guard: the caller goes on («Sí, pero…»), and that keeps the call with the agent.
+            ("si pero espera", "cancelled"),
+        ],
+    )
+    async def test_a_reply_left_by_a_dropped_acknowledgement_holds_the_transfer_only_briefly(
+        self, later: str | None, outcome_is: str
+    ) -> None:
+        """Smart Turn starts a reply on «si pero» while the detector decides the final «Sí.», which it drops as a
+        backchannel. ``_closes_utterance`` does not tie the two, so the reply is left to its own final."""
+        from .test_speculative_settling import _gate_decisions
+
+        tracker, line = FakePlaybackTracker(), _Line()
+        session, stt, _tts = _session(
+            _transfers_with(HANDOFF, "Unheard reply.", "Fallback."),
+            tools=[transfer],
+            tracker=tracker,
+            ignore_backchannels=True,
+            speculative_generation=True,
+        )
+        session.call_transferer = line.transfer
+        session.END_CALL_MAX_WAIT_SECS = 8.0
+        events: list[VoiceSessionEvent] = []
+        call = await _call(session, events)
+
+        tracker.playing = True
+        await stt.inject(TranscriptEvent(type="committed", text="Quiero hablar con una persona."))
+        await _turn_over(session, events, HANDOFF)
+        outcome = _outcome(session)
+        deciding, release = _gate_decisions(session)
+        await stt.inject(TranscriptEvent(type="committed", text="Sí."))
+        await asyncio.wait_for(deciding.wait(), timeout=5.0)
+        tracker.playing = False
+        await session._maybe_start_speculative("si pero", source="smart_turn")
+        await _until(lambda: session._speculative_attempt is not None and session._is_speaking)
+        started = asyncio.get_running_loop().time()
+        release.set()
+        if later is not None:
+            await _until(lambda: not session._caller_commit_undecided())
+            await stt.inject(TranscriptEvent(type="partial", text=later))
+
+        assert await asyncio.wait_for(outcome, timeout=10.0) == outcome_is
+        if outcome_is == "transferred":
+            # The bound and the playback tail, not the 8 s cap.
+            assert asyncio.get_running_loop().time() - started < 5.0
+            assert line.dialled == [NUMBER]
+            await asyncio.wait_for(call, timeout=3.0)
+            return
+        assert line.dialled == []
+        assert not session.closed
+        await stt.finish()
+        await asyncio.wait_for(call, timeout=10.0)
+
     async def test_a_call_that_cannot_be_transferred_says_so(self) -> None:
         session, _stt, _tts = _session(_Model())
         call = await _call(session, [])
