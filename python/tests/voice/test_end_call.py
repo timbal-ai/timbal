@@ -1296,6 +1296,30 @@ class TestHangupFillerAndRearm:
         assert await session.commit_hangup() is True
         assert "Adiós." in tts.synthesized_texts
 
+    @pytest.mark.parametrize(
+        ("reply_language", "hint", "spoken", "farewell"),
+        [
+            # The reply is pinned to Spanish; the speech hint says English. The caller hears Spanish.
+            ("es", "en", None, "Adiós."),
+            # The reply follows the caller, who speaks Catalan.
+            ("follow", "en", "ca", "Adéu."),
+            # The reply follows the caller, and nothing says what they speak: the hint, as before.
+            ("follow", "es", None, "Adiós."),
+            # Unset: the reply is pinned to the hint, whatever the caller was heard speaking.
+            (None, "en", "es", "Goodbye."),
+        ],
+    )
+    async def test_the_farewell_is_said_in_the_reply_language(
+        self, reply_language: str | None, hint: str, spoken: str | None, farewell: str
+    ) -> None:
+        session, _stt, tts = _session(_Model(), hangup_grace_secs=0.05, reply_language=reply_language)
+        session.audio_input.language = hint
+        if spoken is not None:
+            session.set_spoken_language(spoken)
+        session._last_commit_at = time.monotonic()
+        assert await session.commit_hangup() is True
+        assert tts.synthesized_texts == [farewell]
+
     async def test_ack_during_hangup_still_drops_without_another_model_turn(self) -> None:
         async def end_call() -> str:
             session = current_voice_session()

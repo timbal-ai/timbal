@@ -2421,7 +2421,7 @@ class VoiceSession:
         """
         if self._closed or self._hangup_farewell_text:
             return
-        phrase = _hangup_farewell_phrase(self.audio_input.language)
+        phrase = _hangup_farewell_phrase(self._own_line_language())
         self._hangup_farewell_text = phrase
         self._turn_assistant_text = f"{self._turn_assistant_text} {phrase}".strip()
         logger.info("hangup_farewell", phrase=phrase)
@@ -3086,17 +3086,19 @@ class VoiceSession:
             logger.info("spoken_language_heard", language=tag, previous=self._spoken_language_heard)
         self._spoken_language_heard = tag
 
-    def _filler_language(self) -> str | None:
-        """The language a filler is said in: the reply's when it is pinned, else the caller's, else the hint's."""
+    def _own_line_language(self) -> str | None:
+        """The language of a line the session says itself (a filler, the hangup farewell): the reply's
+        when it is pinned, else the caller's, else the hint's. The caller hears it in the conversation's
+        language, not the transcriber's hint."""
         return self.effective_reply_language() or self.spoken_language or self.audio_input.language
 
     def _pronunciation_language(self) -> str | None:
-        """The language whose ``pronunciations`` a line gets: as for a filler.
+        """The language whose ``pronunciations`` a line gets: as for a line the session says itself.
 
         A reply that follows the caller (``reply_language="follow"``) is pinned to no language, and by the
         reply's language alone a map keyed by language never applied on such a call.
         """
-        return self._filler_language()
+        return self._own_line_language()
 
     def _arm_flux_eager_query(self) -> None:
         """Put ``eager_eot_threshold`` on a Flux socket when speculation or prediction needs it.
@@ -7275,7 +7277,7 @@ class VoiceSession:
     def _filler_phrase_options(self) -> list[str]:
         phrases = self.filler.phrases if self.filler is not None else None
         if isinstance(phrases, dict):
-            return phrases.get(language_key(self._filler_language())) or phrases.get("*") or []
+            return phrases.get(language_key(self._own_line_language())) or phrases.get("*") or []
         return phrases or []
 
     def _instant_filler_phrase(self) -> str | None:
