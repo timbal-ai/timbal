@@ -83,9 +83,8 @@ def reset():
     set_run_context(None)
 
 
-def fresh():
-    """A run that continues nothing: the caller holds the history."""
-    set_run_context(RunContext(tracing_provider=InMemoryTracingProvider))
+def fresh(parent_id=None):
+    set_run_context(RunContext(parent_id=parent_id, tracing_provider=InMemoryTracingProvider))
     set_call_id(None)
     set_parent_call_id(None)
 
@@ -205,7 +204,7 @@ async def test_a_project_call_recorded_before_its_caller_was_bound_is_still_the_
     import hashlib
     import json
 
-    from timbal.state import get_run_context
+    from timbal.core import runnable
 
     monkeypatch.setattr(
         "timbal.platform.utils._resolve_url_and_headers", lambda *_: ("https://project", {"Authorization": "alice"})
@@ -217,18 +216,29 @@ async def test_a_project_call_recorded_before_its_caller_was_bound_is_still_the_
     try:
         fresh()
         agent = bot(service, call("delete_thing", item="x"))
-        events, parked = await collect(agent, prompt="go")
+        # Write the parent as the released SDK did, including the id on its approval span and waiting_on card.
+        with monkeypatch.context() as legacy:
+            old_identity = configured if recorded == "before_the_caller_was_bound" else (*configured, "other")
+            legacy.setattr(MCPServer, "_provider_identity", lambda _self: old_identity)
+            legacy.setattr(runnable, "_call_bindings", lambda *_: None)
+            events, parked = await collect(agent, prompt="go")
         (approval,) = [e for e in events if isinstance(e, ApprovalEvent)]
-        root = next(s for s in get_run_context()._trace.values() if s.parent_call_id is None)
-        bindings = root.metadata["paused_calls"]["bindings"]
-        (call_id,) = bindings
-        bindings[call_id] = f"tool@{digest}" if recorded == "before_the_caller_was_bound" else "tool@0123456789abcdef"
-        set_run_context(RunContext(parent_id=parked.run_id, tracing_provider=InMemoryTracingProvider))
-        set_call_id(None)
-        set_parent_call_id(None)
+        _, root = memory_of(parked)
+        record = root.metadata["paused_calls"]
+        (call_id,) = record["bindings"]
+        assert record["waiting_on"][call_id] == [approval.approval_id]
+        if recorded == "before_the_caller_was_bound":
+            assert record["bindings"][call_id] == f"tool@{digest}"
+        fresh(parked.run_id)
         events, out = await collect(agent, prompt="go", resume={approval.approval_id: True})
         memory, _ = memory_of(out)
         if recorded == "before_the_caller_was_bound":
+            assert out.status.reason == "approval_required" and not results(memory)
+            (replacement,) = [event for event in events if isinstance(event, ApprovalEvent)]
+            assert replacement.approval_id != approval.approval_id
+            fresh(out.run_id)
+            _, out = await collect(agent, prompt="go", resume={replacement.approval_id: True})
+            memory, _ = memory_of(out)
             assert out.status.code == "success" and "deleted x on a" in results(memory)
         else:
             assert not any("deleted" in r for r in results(memory))
