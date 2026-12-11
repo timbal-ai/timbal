@@ -703,11 +703,24 @@ def _binding(tool: Any, providers: Mapping[int, str]) -> str:
     """Whose ``tool`` is: one of the agent's own (its kind, set where the agent builds it), one of a tool set's
     (``"tool@<provider>"``, :func:`_provider_key`; ``providers``, from the step's resolution), or one the
     application gave the agent itself (``"tool"``)."""
-    kind = getattr(tool, "_builtin", None)
+    return _span_binding(tool, providers) or "tool"
+
+
+def _span_binding(tool: Any, providers: Mapping[int, str]) -> str | None:
+    """:func:`_binding`, None for an application's own tool: what the agent stamps on the span of a call of
+    ``tool`` (``Span._binding``, at the call's START) for the call's approval and question ids
+    (``state._call_bindings``), so an answer given for one tool is not taken by another of the same name at a
+    resume, also one with no paused run to check the call against. An application's own tool's ids stay as they
+    were. A dispatch's target is the tool that runs, and is bound as a direct call of it would be.
+
+    Run for every tool call: the agent sets ``_builtin`` on the instances of its own tools (an attribute of the
+    instance, not a declared private one), and ``getattr`` would go through pydantic's ``__getattr__`` for every
+    tool that has none."""
+    kind = tool.__dict__.get("_builtin")
     if kind:
         return kind
     provider = providers.get(id(tool))
-    return f"tool@{provider}" if provider else "tool"
+    return f"tool@{provider}" if provider else None
 
 
 # Each tool set's provider key, taken the first time the agent saw it: by id, with a weak reference to the set
@@ -4964,8 +4977,12 @@ If the file is relevant for the user query, USE the `read_skill` tool to get its
         tool_span_parent_call_id: str | None,
         result_runners: Mapping[str, Any],
         batch_index: int | None = None,
+        binding: str | None = None,
     ) -> tuple[Any, str | None, str | None]:
         """Link tool_call_id, capture the tool span, adopt foreign native events.
+
+        ``binding``: whose tool the call runs on (:func:`_span_binding`), stamped on the tool's own span before
+        its approval gate runs (which follows its START): None for an application's own tool.
 
         Ordinary tools: after the Runnable START, every event already shares that
         call_id — early return, no dict writes. Nested runnables (agent-as-tool)
@@ -4981,6 +4998,8 @@ If the file is relevant for the user query, USE the `read_skill` tool to get its
                     _record_result_policy(span, result_runners.get(tool_call.name))
                     if batch_index is not None:
                         span.metadata["tool_call_index"] = batch_index
+                    if binding is not None:
+                        span._binding = binding
                     return event, span.call_id, span.parent_call_id
                 return event, tool_span_call_id, tool_span_parent_call_id
             # Foreign START (not in this run's trace).
@@ -5022,11 +5041,14 @@ If the file is relevant for the user query, USE the `read_skill` tool to get its
         tool_calls: list[ToolUseContent],
         result_runners: Mapping[str, Any],
         cut: asyncio.Event | None = None,
+        providers: Mapping[int, str] = _NO_PROVIDERS,
     ) -> AsyncGenerator[Any, None]:
         """Execute multiple tool calls concurrently and multiplex their events.
 
         ``cut``: set by a 'now' message. The interruptible calls still running are
         cancelled (each gets a ``steered`` result); the others run to the end.
+        ``providers``: the step's (:meth:`_resolve_step_tools`), for whose tool each call runs on
+        (:func:`_span_binding`).
         """
         if self.tool_search == "dispatch":
             tool_calls = [self._dispatched(tools, tool_call) for tool_call in tool_calls]
@@ -5047,6 +5069,7 @@ If the file is relevant for the user query, USE the `read_skill` tool to get its
             current_task = asyncio.current_task()
             tool_span_call_id: str | None = None
             tool_span_parent_call_id: str | None = None
+            binding = _span_binding(tool, providers)
             tool_stream = tool._stream(**tool_call.input)
             try:
                 # Raw stream: the collector wrapper is only needed at the public
@@ -5060,6 +5083,8 @@ If the file is relevant for the user query, USE the `read_skill` tool to get its
                         tool_span_call_id,
                         tool_span_parent_call_id,
                         result_runners,
+                        None,
+                        binding,
                     )
                     yield tool_call, event
             except (asyncio.CancelledError, GeneratorExit, InterruptError):
@@ -5084,6 +5109,7 @@ If the file is relevant for the user query, USE the `read_skill` tool to get its
                     queue.put_nowait((tool_call, self._build_unknown_tool_event(tool_call, tools)))
                     return
                 current_task = asyncio.current_task()
+                binding = _span_binding(tool, providers)
                 tool_stream = tool._stream(**tool_call.input)
                 try:
                     async for event in tool_stream:
@@ -5098,6 +5124,7 @@ If the file is relevant for the user query, USE the `read_skill` tool to get its
                             tool_span_parent_call_id,
                             result_runners,
                             batch_index,
+                            binding,
                         )
                         queue.put_nowait((tool_call, event))
                 finally:
@@ -6040,6 +6067,10 @@ If the file is relevant for the user query, USE the `read_skill` tool to get its
                                         span = run_context._trace.get(event.call_id)
                                         if span is not None:
                                             _record_result_policy(span, tool_guardrail_runners.get(tool.name))
+                                            # Whose tool the command runs on, for its approval and question
+                                            # ids (see _multiplex_tools).
+                                            if (binding := _span_binding(tool, providers)) is not None:
+                                                span._binding = binding
                                     await _process_tool_event(event, tool_use_id, append_to_messages=False)
                                     for pending_event in pending_guardrail_events:
                                         yield pending_event
@@ -6191,7 +6222,9 @@ If the file is relevant for the user query, USE the `read_skill` tool to get its
                             self._path, [(call.id, call.name, call.input) for call in tool_calls]
                         )
                     active_events = (
-                        self._multiplex_tools(tools, tool_calls, tool_guardrail_runners, cut=cut) if tool_calls else None
+                        self._multiplex_tools(tools, tool_calls, tool_guardrail_runners, cut=cut, providers=providers)
+                        if tool_calls
+                        else None
                     )
                     if delivering and len(tool_calls) > 1:
                         send_order = self._order_sends(current_span, tools, tool_calls, send_name)
@@ -6756,7 +6789,9 @@ If the file is relevant for the user query, USE the `read_skill` tool to get its
                     await run_context._before_tool_dispatch(
                         self._path, [(call.id, call.name, call.input) for call in tool_calls]
                     )
-                active_events = self._multiplex_tools(tools, tool_calls, tool_guardrail_runners, cut=cut)
+                active_events = self._multiplex_tools(
+                    tools, tool_calls, tool_guardrail_runners, cut=cut, providers=providers
+                )
                 if delivering and len(tool_calls) > 1:
                     send_order = self._order_sends(current_span, tools, tool_calls, send_name)
                     if send_order is not None:

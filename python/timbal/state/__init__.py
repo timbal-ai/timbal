@@ -196,7 +196,31 @@ def set_parent_call_id(parent_call_id: str | None) -> None:
     _parent_call_id.set(parent_call_id)
 
 
-def _suspension_id_for(path: str, payload: Any, tool_call_id: str | None = None) -> str:
+def _call_bindings(span: Any, trace: Any) -> dict[str, str] | None:
+    """Whose tools the calls are that ``span`` runs in, by path: the binding each agent stamped on a call it made
+    (``Span._binding``: a tool set's provider, or a tool of the agent's own), from ``span`` up to its run's root.
+
+    Folded into an approval id and a question id (:func:`_suspension_id_for`, ``runnable._approval_id_for``), so an
+    answer given for one tool is not taken by another tool of the same name at a resume: another tool set's (two
+    MCP servers both offering ``lookup``), or a tool of the agent's own under a name an application's had. Each call
+    up the chain counts: a question asked inside a sub-agent is bound to the tool set that sub-agent came from.
+    None when no call up the chain is bound (an application's own tools, never stamped): those ids are as before.
+    """
+    bound: dict[str, str] | None = None
+    while span is not None:
+        binding = getattr(span, "_binding", None)
+        if binding is not None:
+            if bound is None:
+                bound = {}
+            bound[span.path] = binding
+        parent_call_id = span.parent_call_id
+        span = trace.get(parent_call_id) if parent_call_id is not None else None
+    return bound
+
+
+def _suspension_id_for(
+    path: str, payload: Any, tool_call_id: str | None = None, bound: dict[str, str] | None = None
+) -> str:
     """Compute a stable suspension_id for a ``suspend()`` call.
 
     Hashes ``(path, payload[, tool_call_id])`` so the same suspension resumes
@@ -214,10 +238,16 @@ def _suspension_id_for(path: str, payload: Any, tool_call_id: str | None = None)
     payloads on the same path still share one id (mirrors approval's
     ``(path, input)`` semantics); add a discriminator field to the payload if you
     need distinct ids.
+
+    ``bound``: whose tools the calls it is asked in are (:func:`_call_bindings`), so an answer given for one
+    tool set's tool is not taken by another's of the same name. Left out for an application's own tools, whose
+    ids are unchanged.
     """
     keyed: dict[str, Any] = {"path": path, "payload": payload}
     if tool_call_id is not None:
         keyed["tool_call_id"] = tool_call_id
+    if bound:
+        keyed["bound"] = bound
     return hashlib.sha256(json.dumps(keyed, sort_keys=True, default=str).encode()).hexdigest()[:32]
 
 
@@ -271,7 +301,7 @@ def suspend(
         raise RuntimeError("suspend() called outside of a run context.")
     span = run_context.current_span()
     tool_call_id = (span.metadata or {}).get("tool_call_id")
-    suspension_id = _suspension_id_for(span.path, payload, tool_call_id)
+    suspension_id = _suspension_id_for(span.path, payload, tool_call_id, _call_bindings(span, run_context._trace))
     if suspension_id in run_context._resume_values:
         run_context._used_resume_ids.add(suspension_id)
         value = run_context._resume_values[suspension_id]

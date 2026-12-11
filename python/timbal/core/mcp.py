@@ -42,7 +42,7 @@ from mcp.shared.message import SessionMessage
 from pydantic import BaseModel, Field, PrivateAttr, computed_field, model_validator
 
 from ..errors import RunCancelled
-from ..state import _suspension_id_for, get_call_id, get_run_context, suspend
+from ..state import _call_bindings, _suspension_id_for, get_call_id, get_run_context, suspend
 from ..state.background import current_background_task_id
 from ..types.approval import Cancel
 from ..types.content import FileContent, TextContent
@@ -1340,6 +1340,10 @@ class _InflightCall:
     cancel: Cancel | None = None
     invalid_resume: str | None = None
     ambiguous_with: int = 0
+    bound: dict[str, str] | None = None
+    """Whose tools the call and the calls it runs in are (``state._call_bindings``), taken in the calling task:
+    folded into an elicitation's question id, so the answer given for this server's tool is not taken by another
+    server's tool of the same name."""
     session: Any = None
     """The session its ``tools/call`` was sent on (``_request``, set before the request goes out, and again on a
     retry): a server request arriving on a session can only be about a call whose request is outstanding there. A call
@@ -3160,7 +3164,7 @@ class MCPServer(ToolSet):
             logger.warning("MCP elicitation outside of a run context; declining", server=self.name, tool=call.tool_name)
             return mcp_types.ElicitResult(action="decline")
 
-        suspension_id = _suspension_id_for(call.path, payload, call.tool_call_id)
+        suspension_id = _suspension_id_for(call.path, payload, call.tool_call_id, call.bound)
         resume_values = call.run_context._resume_values
         if suspension_id in resume_values:
             call.run_context._used_resume_ids.add(suspension_id)
@@ -3257,11 +3261,13 @@ class MCPServer(ToolSet):
         run_context = get_run_context()
         path: str | None = None
         tool_call_id: str | None = None
+        bound: dict[str, str] | None = None
         if run_context is not None:
             try:
                 span = run_context.current_span()
                 path = span.path
                 tool_call_id = (span.metadata or {}).get("tool_call_id")
+                bound = _call_bindings(span, run_context._trace)
             except RuntimeError:
                 pass
         call = _InflightCall(
@@ -3269,6 +3275,7 @@ class MCPServer(ToolSet):
             tool_name=tool_name,
             path=path,
             tool_call_id=tool_call_id,
+            bound=bound,
             run_context=run_context,
             ctx=contextvars.copy_context(),
             abort=asyncio.get_running_loop().create_future(),

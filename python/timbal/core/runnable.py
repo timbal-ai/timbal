@@ -44,6 +44,7 @@ from ..errors import (
     WorkflowStepError,
 )
 from ..state import (
+    _call_bindings,
     get_call_id,
     get_parent_call_id,
     get_run_context,
@@ -497,15 +498,22 @@ def _coerce_approval_resolution(value: Any) -> ApprovalResolution:
     )
 
 
-def _approval_id_for(path: str, input_dump: Any) -> str:
+def _approval_id_for(path: str, input_dump: Any, bound: dict[str, str] | None = None) -> str:
     """Compute a stable approval_id for an invocation.
 
     Hashes ``(path, validated_input)`` so the same decision resumes any retry
     of the same call. Treat the returned id as opaque: the derivation is an
     internal contract and may change across SDK versions, so do not persist
     ids beyond the lifetime of a single pending run.
+
+    ``bound``: whose tools the call and the calls it runs in are (``state._call_bindings``: a tool set's provider,
+    a tool of the agent's own), so the approval given for one tool set's ``lookup`` is not taken by another's at a
+    resume, also one that has no run to check the call against (a caller's own history, no ``parent_id``). Left
+    out for an application's own tools (none bound), whose ids are unchanged.
     """
     payload = {"path": path, "input": input_dump}
+    if bound:
+        payload["bound"] = bound
     return hashlib.sha256(json.dumps(payload, sort_keys=True, default=str).encode()).hexdigest()[:32]
 
 
@@ -1665,7 +1673,7 @@ class Runnable(ABC, BaseModel):
         # so the resume call (which carries the full input) lands
         # on the same id as the original gate.
         input_dump = await dump(validated_input)
-        approval_id = _approval_id_for(span.path, input_dump)
+        approval_id = _approval_id_for(span.path, input_dump, _call_bindings(span, run_context._trace))
 
         # Compute the redacted view once and use it for every
         # public surface. The unredacted ``validated_input`` is

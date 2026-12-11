@@ -248,6 +248,8 @@ A redactor that raises or returns a non-dict falls back to a placeholder so secr
 
 The `approval_id` is derived from `(runnable_path, validated_input)`. The same path + input shares one decision, so a single resolution survives retries of the same call (stream resumes, transient failures, agent loops re-asking for the same tool). Treat the id as **opaque**: the derivation is an internal contract and may change across SDK versions, so don't persist ids across deploys.
 
+Inside an agent, the id also holds whose tool the call is when it is not one you passed in `tools=` yourself: a tool set's tool (an MCP server's, by its name, address and credentials) or one of the agent's own (`send_message`, `call_tool`, ...), also for the calls a sub-agent from a tool set makes. An approval given for one MCP server's `lookup` is therefore not used by another server's `lookup` that has the name when the run resumes: that one asks again. This holds also when you keep the history yourself and resume with `messages=` and no `parent_id`. The ids of your own tools are unchanged. A call to a tool set's or a built-in tool that paused before upgrading to this version gets a new id when it resumes, and asks once more.
+
 For irreversible operations (money movement, destructive deletes) where every call must require a fresh decision, include a unique value in the input so each call derives a distinct `approval_id`, typically an `idempotency_key: str` parameter with `default_params={"idempotency_key": lambda: str(uuid4())}`. Timbal evaluates the callable per-invocation.
 
 ## Approvals in workflows

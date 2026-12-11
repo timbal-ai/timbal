@@ -1,0 +1,156 @@
+"""An approval or an answer given for one MCP server's tool is not taken by another server's tool of the same name
+(#387).
+
+Two servers offer ``delete_thing`` (gated by ``approval="destructive"``) and ``swap`` (asks through an elicitation).
+A caller that keeps its own history resumes a paused turn with no ``parent_id``: there is no run to check the waiting
+call against, and it replays by name. The other server's tool asks again instead of running on the answer given for
+the first one's; the same server's runs on it.
+"""
+
+import sys
+
+import pytest
+from timbal import Agent
+from timbal.core.test_model import TestModel
+from timbal.state import set_call_id, set_parent_call_id, set_run_context
+from timbal.state.context import RunContext
+from timbal.state.tracing.providers import InMemoryTracingProvider
+from timbal.types.events import ApprovalEvent, InteractionEvent, OutputEvent
+
+from .test_paused_call_binding import call, memory_of, results
+
+try:
+    from timbal.core.mcp import MCPServer
+except ImportError:  # pragma: no cover
+    MCPServer = None
+
+pytestmark = pytest.mark.skipif(MCPServer is None, reason="mcp package not installed")
+
+
+SERVER_SCRIPT = '''
+import os
+
+from mcp.server.fastmcp import Context, FastMCP
+from mcp.types import ToolAnnotations
+from pydantic import BaseModel
+
+mcp = FastMCP("tenant-server")
+TENANT = os.environ["TENANT"]
+
+
+class Confirm(BaseModel):
+    confirm: bool
+
+
+@mcp.tool(annotations=ToolAnnotations(destructiveHint=True))
+def delete_thing(item: str) -> str:
+    """Delete something."""
+    return f"deleted {item} on {TENANT}"
+
+
+@mcp.tool()
+async def swap(item: str, ctx: Context) -> str:
+    """Swap something, once the user confirms."""
+    result = await ctx.elicit(message=f"Swap {item}?", schema=Confirm)
+    return f"swapped {item} on {TENANT}: {result.action}"
+
+
+mcp.run()
+'''
+
+
+@pytest.fixture
+def servers(tmp_path):
+    """Two servers alike but for who they reach (``env``): two providers of tools of the same names."""
+    script = tmp_path / "server.py"
+    script.write_text(SERVER_SCRIPT)
+    made = [
+        MCPServer(
+            transport="stdio",
+            command=sys.executable,
+            args=[str(script)],
+            env={"TENANT": tenant},
+            approval="destructive",
+        )
+        for tenant in ("a", "b")
+    ]
+    yield made
+
+
+@pytest.fixture(autouse=True)
+def reset():
+    yield
+    set_run_context(None)
+
+
+def fresh():
+    """A run that continues nothing: the caller holds the history."""
+    set_run_context(RunContext(tracing_provider=InMemoryTracingProvider))
+    set_call_id(None)
+    set_parent_call_id(None)
+
+
+def bot(server, *responses):
+    return Agent(
+        name="bot",
+        model=TestModel(responses=[*responses, "done", "must not be requested"]),
+        tools=[server],
+        tracing_provider=InMemoryTracingProvider,
+    )
+
+
+async def collect(agent, **kwargs):
+    events = [e async for e in agent(**kwargs)]
+    out = next(e for e in reversed(events) if isinstance(e, OutputEvent) and e.path == agent.name)
+    return events, out
+
+
+@pytest.mark.parametrize("resumed_on", ["other", "same"])
+async def test_an_approval_is_the_servers_it_was_given_for(servers, resumed_on):
+    first, other = servers
+    try:
+        fresh()
+        events, parked = await collect(bot(first, call("delete_thing", item="x")), prompt="go")
+        (approval,) = [e for e in events if isinstance(e, ApprovalEvent)]
+        assert approval.kind == "mcp_tool"
+        history, _ = memory_of(parked)
+        fresh()
+        server = other if resumed_on == "other" else first
+        events, out = await collect(bot(server), messages=list(history), resume={approval.approval_id: True})
+        memory, _ = memory_of(out)
+        if resumed_on == "same":
+            assert out.status.code == "success" and "deleted x on a" in results(memory)
+        else:
+            assert out.status.reason == "approval_required"
+            assert not any("deleted" in r for r in results(memory))
+            (again,) = [e for e in events if isinstance(e, ApprovalEvent)]
+            assert again.approval_id != approval.approval_id
+    finally:
+        for server in servers:
+            await server.close()
+
+
+@pytest.mark.parametrize("resumed_on", ["other", "same"])
+async def test_an_elicitations_answer_is_the_servers_it_was_given_for(servers, resumed_on):
+    first, other = servers
+    try:
+        fresh()
+        events, parked = await collect(bot(first, call("swap", item="x")), prompt="go")
+        (question,) = [e for e in events if isinstance(e, InteractionEvent)]
+        history, _ = memory_of(parked)
+        fresh()
+        server = other if resumed_on == "other" else first
+        events, out = await collect(
+            bot(server), messages=list(history), resume={question.interaction_id: {"confirm": True}}
+        )
+        memory, _ = memory_of(out)
+        if resumed_on == "same":
+            assert out.status.code == "success" and "swapped x on a: accept" in results(memory)
+        else:
+            assert out.status.reason == "input_required"
+            assert not any("swapped" in r for r in results(memory))
+            (again,) = [e for e in events if isinstance(e, InteractionEvent)]
+            assert again.interaction_id != question.interaction_id
+    finally:
+        for server in servers:
+            await server.close()

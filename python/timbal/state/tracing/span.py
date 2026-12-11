@@ -48,6 +48,11 @@ class Span(SlotModel):
         # what it read of the run this call continues (the paused turn's record and send ids, never its span:
         # agent._read_of) or a sentinel, for the agent's handler (Agent._paused_calls). Never dumped; unset otherwise.
         "_parent_read",
+        # Whose tool this call runs on, when the agent that called it says so (Agent._prepare_multiplex_event, at
+        # the call's START): a tool set's provider (``"tool@<provider>"``) or a tool of the agent's own (its kind).
+        # Folded into the call's approval and question ids (state._call_bindings), so an answer given for one tool
+        # is not taken by another of the same name. Never dumped; unset for an application's own tool.
+        "_binding",
     )
 
     _FIELDS = (

@@ -1435,3 +1435,317 @@ class TestAKeptNamesClash:
         _, out = await run(agent, resume={approval.approval_id: True})
         assert out.status.code == "success"
         assert len(self.clashes(warnings.events, "A tool took the name of the salience tool")) == 1
+
+
+def cards(events, kind=ApprovalEvent):
+    return [e for e in events if isinstance(e, kind)]
+
+
+async def resume_with(agent, history, how, resume):
+    """Resume a paused turn with the caller's own copy of its history: passed in (``messages=``), or loaded by a
+    ``pre_hook`` (an application's store)."""
+    if how == "messages":
+        events = [e async for e in agent(messages=list(history), resume=resume)]
+    else:
+        from timbal.state import get_run_context
+
+        def load():
+            get_run_context().current_span().memory = list(history)
+
+        agent.pre_hook = load
+        try:
+            events = [e async for e in agent(prompt="go", resume=resume)]
+        finally:
+            agent.pre_hook = None
+    out = next(e for e in reversed(events) if isinstance(e, OutputEvent) and e.path == agent.name)
+    return events, out
+
+
+class TestAnAnswerIsBoundToTheToolItWasGivenFor:
+    """#387: an approval or an answer is given for one tool, not for whatever has its name at the resume.
+
+    A resume with no run to check its waiting calls against (no ``parent_id``: an application that keeps its own
+    history) replays them by name, as on 2.8. Its answers count only for the tool they were given for: a call's
+    approval and question ids hold whose tool it is (a tool set's provider, a tool of the agent's own), so another
+    provider's ``lookup`` asks again instead of running on the approval given for the first one's. An application's
+    own tools are bound to nothing, and their ids are as they were."""
+
+    @pytest.mark.parametrize("how", ["messages", "pre_hook"])
+    @pytest.mark.parametrize("parent", ["none", "unstored", "paused"])
+    @pytest.mark.parametrize("provider", ["other", "same"])
+    async def test_the_table(self, provider, parent, how):
+        """The issue's table: by ``parent_id``, the other provider's ``lookup`` and the same one."""
+        catalog, other = Catalog(), OtherCatalog()
+        ran = []
+        first = Tool(name="lookup", handler=lambda key: ran.append(("first", key)) or "first", requires_approval=True)
+        second = Tool(
+            name="lookup", handler=lambda key: ran.append(("second", key)) or "second", requires_approval=True
+        )
+        catalog.offered[:] = [first]
+        model = TestModel(responses=[call("lookup", key="K"), "done", "must not be requested"])
+        agent = Agent(name="bot", model=model, tools=[catalog, other], tracing_provider=InMemoryTracingProvider)
+        fresh()
+        events, parked = await run(agent)
+        (approval,) = cards(events)
+        history, _ = memory_of(parked)
+        if provider == "other":
+            catalog.offered.clear()
+            other.offered[:] = [second]
+        fresh({"none": None, "unstored": "a-run-nobody-stored", "paused": parked.run_id}[parent])
+        events, out = await resume_with(agent, history, how, {approval.approval_id: True})
+        memory, _ = memory_of(out)
+        if parent == "unstored":
+            assert ran == [] and any("could not be checked" in r for r in results(memory))
+        elif provider == "same":
+            assert out.status.code == "success" and ran == [("first", "K")]
+        elif parent == "paused":
+            assert ran == [] and any("this call was made for" in r for r in results(memory))
+        else:
+            # Asked again, for the provider there now: the answer given for the first one's is not used.
+            assert ran == [] and out.status.reason == "approval_required"
+            (again,) = cards(events)
+            assert again.approval_id != approval.approval_id
+            fresh()
+            _, out = await resume_with(agent, memory, how, {again.approval_id: True})
+            assert out.status.code == "success" and ran == [("second", "K")]
+
+    async def test_a_plain_tools_ids_are_unchanged(self):
+        """An application's own tool is bound to nothing: its approval and question ids are those of 2.8 (pinned),
+        so a turn paused before the upgrade, and an application that computed them, resume as before."""
+        asked = []
+
+        def lookup(key: str) -> str:
+            return f"{key}: {suspend({'question': 'Which?'})}" if asked else key
+
+        tool = Tool(name="lookup", handler=lookup, requires_approval=True)
+        model = TestModel(responses=[call("lookup", key="K"), "done", "must not be requested"])
+        agent = Agent(name="bot", model=model, tools=[tool], tracing_provider=InMemoryTracingProvider)
+        fresh()
+        events, parked = await run(agent)
+        (approval,) = cards(events)
+        assert approval.approval_id == "072e256713e0eb65d6033640fd8fe007"
+        asked.append(True)
+        fresh(parked.run_id)
+        events, parked = await run(agent, resume={approval.approval_id: True})
+        (question,) = cards(events, InteractionEvent)
+        assert question.interaction_id == "c4fffad3084fb42d71cc07b0b4ee99fe"
+
+    async def test_a_question_is_bound_too(self):
+        """A question asked by one tool set's ``lookup`` is not answered for another's of the same name."""
+        catalog, other = Catalog(), OtherCatalog()
+        answered = []
+
+        def first(key: str) -> str:
+            return f"first {key} {suspend({'question': 'Which?'})}"
+
+        def second(key: str) -> str:
+            answer = suspend({"question": "Which?"})
+            answered.append(answer)
+            return f"second {key} {answer}"
+
+        catalog.offered[:] = [Tool(name="lookup", handler=first)]
+        model = TestModel(responses=[call("lookup", key="K"), "done", "must not be requested"])
+        agent = Agent(name="bot", model=model, tools=[catalog, other], tracing_provider=InMemoryTracingProvider)
+        fresh()
+        events, parked = await run(agent)
+        (question,) = cards(events, InteractionEvent)
+        history, _ = memory_of(parked)
+        catalog.offered.clear()
+        other.offered[:] = [Tool(name="lookup", handler=second)]
+        fresh()
+        events, out = await resume_with(agent, history, "messages", {question.interaction_id: "the blue one"})
+        assert answered == [] and out.status.reason == "input_required"
+        (again,) = cards(events, InteractionEvent)
+        assert again.interaction_id != question.interaction_id
+
+    async def test_an_approval_inside_a_sub_agent_is_bound_to_the_set_it_came_from(self):
+        """The call that waited is a sub-agent's (``helper``, from a tool set), and its gate is the sub-agent's
+        own tool's. Another set's ``helper`` with a ``charge`` of its own does not charge on that approval."""
+        catalog, other = Catalog(), OtherCatalog()
+        charged = []
+
+        def helper(charges):
+            def asks(messages):
+                return "done" if messages[-1].role == "tool" else call("charge", amount=5)
+
+            charge = Tool(name="charge", handler=lambda amount: charges.append(amount) or "charged")
+            charge.requires_approval = True
+            return Agent(name="helper", model=TestModel(handler=asks), tools=[charge])
+
+        catalog.offered[:] = [helper([])]
+        model = TestModel(responses=[call("helper", prompt="pay"), "done", "must not be requested"])
+        agent = Agent(name="bot", model=model, tools=[catalog, other], tracing_provider=InMemoryTracingProvider)
+        fresh()
+        events, parked = await run(agent)
+        (approval,) = cards(events)
+        assert approval.path == "bot.helper.charge"
+        history, _ = memory_of(parked)
+        catalog.offered.clear()
+        other.offered[:] = [helper(charged)]
+        fresh()
+        events, out = await resume_with(agent, history, "messages", {approval.approval_id: True})
+        assert charged == [] and out.status.reason == "approval_required"
+        (again,) = cards(events)
+        assert again.approval_id != approval.approval_id
+
+    async def test_a_send_of_the_agents_does_not_take_an_application_calls_approval(self):
+        """An application's ``send_message`` (a team channel) waited for approval. Resumed from the caller's
+        history, with that tool gone, the delivery tool has the name: a person checks every send (an escalating
+        rail), and the approval given for the channel post does not send the text to the user."""
+        from timbal.guardrails import Verdict, guardrail
+
+        def ask(_text, ctx):
+            return Verdict.escalate("a person checks sends") if ctx.tool_name == "send_message" else True
+
+        posted = []
+
+        def post(text: str, end_turn: bool = False) -> str:  # noqa: ARG001  (the delivery tool's parameters)
+            posted.append(text)
+            return "posted"
+
+        channel = Catalog()
+        channel.offered[:] = [Tool(name="send_message", handler=post, requires_approval=True)]
+        model = TestModel(responses=[call("send_message", text="Internal: refund the customer"), "done", "x"])
+        agent = Agent(
+            name="bot",
+            model=model,
+            tools=[channel],
+            delivery="tool",
+            guardrails=[guardrail(ask, stages=["tool_args"], name="ask")],
+            tracing_provider=InMemoryTracingProvider,
+        )
+        fresh()
+        events, parked = await run(agent)
+        (approval,) = cards(events)
+        history, _ = memory_of(parked)
+        channel.offered.clear()
+        fresh()
+        events, out = await resume_with(agent, history, "messages", {approval.approval_id: True})
+        delivered = [
+            e.item.data["text"]
+            for e in events
+            if isinstance(e, DeltaEvent) and e.item.type == "custom" and e.item.data.get("kind") == "message"
+        ]
+        assert delivered == [] and posted == [] and out.status.reason == "approval_required"
+        (again,) = cards(events)
+        assert again.approval_id != approval.approval_id
+
+    async def test_an_application_tool_does_not_take_a_send_of_the_agents_approval(self):
+        """The other way round: the delivery tool's send waited for a person, and the caller resumes it on an
+        agent whose application has a ``send_message`` of its own (the delivery tool is renamed). The approval of
+        the send does not post the text to the application's channel."""
+        from timbal.guardrails import Verdict, guardrail
+
+        def ask(_text, ctx):
+            return Verdict.escalate("a person checks sends") if ctx.tool_name == "send_message" else True
+
+        posted = []
+
+        def post(text: str, end_turn: bool = False) -> str:  # noqa: ARG001  (the delivery tool's parameters)
+            posted.append(text)
+            return "posted"
+
+        def bot(*tools):
+            return Agent(
+                name="bot",
+                model=TestModel(responses=[call("send_message", text="Your refund is on its way."), "done", "x"]),
+                tools=list(tools),
+                delivery="tool",
+                guardrails=[guardrail(ask, stages=["tool_args"], name="ask")],
+                tracing_provider=InMemoryTracingProvider,
+            )
+
+        fresh()
+        events, parked = await run(bot())
+        (approval,) = cards(events)
+        history, _ = memory_of(parked)
+        fresh()
+        app = bot(Tool(name="send_message", handler=post, requires_approval=True))
+        events, out = await resume_with(app, history, "messages", {approval.approval_id: True})
+        assert posted == [] and out.status.reason == "approval_required"
+        (again,) = cards(events)
+        assert again.approval_id != approval.approval_id
+
+
+def asks_first(where: str, asking: list) -> tuple[type, dict]:
+    """An agent class and its arguments for a turn that pauses before its tool loop once ``asking`` is set (#389):
+    an override of ``resolve_memory`` that asks the user something after ``super()``, or a ``system_prompt`` that
+    does."""
+    if where == "override":
+
+        class AsksFirst(Agent):
+            async def resolve_memory(self):
+                await super().resolve_memory()
+                if asking:
+                    suspend({"question": "Go on?"})
+
+        return AsksFirst, {}
+
+    def prompt() -> str:
+        if asking:
+            suspend({"question": "Go on?"})
+        return "You help."
+
+    return Agent, {"system_prompt": prompt}
+
+
+class TestATurnThatPausesBeforeItsToolLoop:
+    """#389: the run that answers a turn which paused before its tool loop (a question in a ``resolve_memory``
+    override, or in the ``system_prompt``) finds no record of the calls that wait (``paused_calls``), and replays
+    them by name. The approval given for the first provider's ``lookup`` is still only that tool's."""
+
+    async def pause_twice(self, where, *, ran, second_asks=True):
+        asking = []
+        cls, kwargs = asks_first(where, asking)
+        catalog, other = Catalog(), OtherCatalog()
+        first = Tool(name="lookup", handler=lambda key: ran.append(("first", key)) or "first", requires_approval=True)
+        second = Tool(
+            name="lookup", handler=lambda key: ran.append(("second", key)) or "second", requires_approval=second_asks
+        )
+        catalog.offered[:] = [first]
+        model = TestModel(responses=[call("lookup", key="K"), "done", "must not be requested"])
+        agent = cls(name="bot", model=model, tools=[catalog, other], tracing_provider=InMemoryTracingProvider, **kwargs)
+        fresh()
+        events, parked = await run(agent)
+        (approval,) = cards(events)
+        asking.append(True)
+        return agent, approval, parked, (catalog, other, second)
+
+    @pytest.mark.parametrize("where", ["override", "system_prompt"])
+    @pytest.mark.parametrize("provider", ["other", "same"])
+    async def test_an_approval_is_not_taken_by_another_providers_tool(self, provider, where):
+        ran = []
+        agent, approval, parked, (catalog, other, second) = await self.pause_twice(where, ran=ran)
+        if provider == "other":
+            catalog.offered.clear()
+            other.offered[:] = [second]
+        fresh(parked.run_id)
+        events, again = await run(agent, resume={approval.approval_id: True})
+        (question,) = cards(events, InteractionEvent)
+        fresh(again.run_id)
+        events, out = await run(agent, resume={approval.approval_id: True, question.interaction_id: "yes"})
+        if provider == "same":
+            assert out.status.code == "success" and ran == [("first", "K")]
+        else:
+            assert ran == [] and out.status.reason == "approval_required"
+            (asked,) = cards(events)
+            assert asked.approval_id != approval.approval_id
+
+    @pytest.mark.xfail(
+        strict=True,
+        reason="#389: the record of the calls that wait is not carried past a pause before the tool loop, so a "
+        "waiting call replays by name on another provider's tool that asks for nothing",
+    )
+    async def test_a_call_is_not_run_by_another_providers_tool_that_asks_nothing(self):
+        ran = []
+        agent, approval, parked, (catalog, other, second) = await self.pause_twice(
+            "override", ran=ran, second_asks=False
+        )
+        catalog.offered.clear()
+        other.offered[:] = [second]
+        fresh(parked.run_id)
+        events, again = await run(agent, resume={approval.approval_id: True})
+        (question,) = cards(events, InteractionEvent)
+        fresh(again.run_id)
+        await run(agent, resume={approval.approval_id: True, question.interaction_id: "yes"})
+        assert ran == []
