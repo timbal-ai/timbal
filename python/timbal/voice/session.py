@@ -1293,24 +1293,61 @@ def _answers_farewell(text: str, asked: str = "") -> bool:
     )
 
 
-# Thanks in a caller's line: with it, a farewell phrase said after a question still parts ("Gracias, hasta el lunes.").
-_HANGUP_THANKS = frozenset({"thanks", "thank you", "thank u", "thx", "cheers", "gracias", "gracies", "merci", "merces"})
-
-
 def _farewell_phrase_answers(text: str, asked: str) -> bool:
     """``text`` answers the question ``asked`` ends on with the words of a farewell phrase: it is no goodbye.
 
     "¿Hasta qué día necesita la reserva?" → "Hasta el viernes.", "¿La necesita hasta el lunes?" → "Sí, hasta el
     lunes.": the words "hasta mañana" or "nos vemos el lunes" part with. After a question, a farewell phrase parts
-    only with a farewell word ("Hasta el viernes, adiós.") or thanks ("Gracias, hasta el lunes.") in the line. One
-    said alone to "¿Algo más?" ("Hasta mañana.") is missed, and safely: the call stays up and the agent answers.
+    only with a farewell word in the line ("Hasta el viernes, adiós."). Not with thanks, which closes an answer as
+    well ("Hasta el viernes, gracias."). One said that way to "¿Algo más?" ("Gracias, nos vemos.") is missed, and
+    safely: the call stays up, and the caller's next goodbye, or a yes to the agent's, ends it.
     """
-    if not ends_with_question(asked):
+    if not _asks(asked):
         return False
     norm = _normalize_spoken(text)
-    if any(_hangup_marker_in(norm, word) for word in (*_FAREWELL_INTERJECTIONS, *_HANGUP_THANKS)):
+    if any(_hangup_marker_in(norm, word) for word in _FAREWELL_INTERJECTIONS):
         return False
     return any(_hangup_marker_in(norm, form) for form in _FAREWELL_PHRASE_FORMS)
+
+
+def _asks(line: str) -> bool:
+    """The agent's ``line`` ends on a question, or stops inside one: a Spanish one opened and not closed, cut by the
+    caller ("Claro. ¿Hasta qué día necesita la")."""
+    if ends_with_question(line):
+        return True
+    opened = line.rfind("¿")
+    return opened >= 0 and "?" not in line[opened:] and "？" not in line[opened:]
+
+
+# Where a sentence ends: its stop, and the quotes or brackets that close it.
+_SENTENCE_END_RE = re.compile(r"[.!?…？]+[\"'»”’)\]]*")
+
+
+def _line_as_cut(heard: str, said: str) -> str:
+    """The agent's line as the caller cut it: what played of it (``heard``), and the rest of the sentence the cut fell
+    in, as the line was generated (``said``). The caller answers that sentence: "Claro. ¿Hasta qué día" of "Claro.
+    ¿Hasta qué día necesita la reserva? Así lo anoto." is "Claro. ¿Hasta qué día necesita la reserva?". ``heard`` as
+    it is when it is not a beginning of ``said``, spaces aside.
+    """
+    target = "".join(heard.split())
+    if not target:
+        return heard
+    matched = 0
+    for index, char in enumerate(said):
+        if char.isspace():
+            continue
+        if char != target[matched]:
+            return heard
+        matched += 1
+        if matched == len(target):
+            end = _SENTENCE_END_RE.search(said, index + 1)
+            return said[: end.end()] if end else said
+    return heard
+
+
+def _says_goodbye(line: str) -> bool:
+    """The agent's ``line`` closes on a goodbye ("¡Gracias a usted, hasta luego!"), and asks nothing after it."""
+    return bool(line.strip()) and _hangup_utterance_kind(line) == "goodbye"
 
 
 def _acks_then_growing(norm: str) -> bool:
@@ -1468,6 +1505,10 @@ def _caller_ends_call(text: str, last_assistant: str = "") -> bool:
     if not norm or _says_retract(text):
         return False
     if _asks_for_hangup(norm):
+        return True
+    # An acknowledgement of the agent's own goodbye ("¡Hasta luego!" → "Vale."): a model whose hangup the gate
+    # refused, or that forgot the tool, would otherwise say goodbye again on every acknowledgement.
+    if _is_ack_only(norm) and _says_goodbye(last_assistant):
         return True
     # A goodbye with acknowledgements only around it; a farewell phrase only where its rule lets it part.
     # Asked, a farewell word or a bare "see you" ("Bye?", "See you?": a goodbye said rising, with no time in it):
@@ -2170,8 +2211,9 @@ class VoiceSession:
         # True once commit_hangup has requested teardown. Later assistant text
         # in this turn is not spoken: the farewell already went out.
         self._hangup_committed = False
-        # commit_hangup ran at least once. A later clear goodbye may re-arm
-        # even if that attempt was cancelled. A call that never tried does not.
+        # commit_hangup ran at least once, or refused a farewell phrase only for
+        # answering a question. A later clear goodbye may re-arm even if that
+        # attempt was cancelled. A call that never tried does not.
         self._hangup_attempted = False
         # This turn's commit_hangup returned false on a real retract. The
         # caller's original "bye" must not hang up again at the end of the turn.
@@ -2313,6 +2355,8 @@ class VoiceSession:
         self._turn_tts_segment_records: list[list] = []
         self._turn_heard_bytes: int | None = None
         self._last_interruption_heard_text: str | None = None
+        # The transcript entry that holds what was heard of a reply the caller cut, and the reply as generated.
+        self._cut_line: tuple[TranscriptEntry, str] | None = None
         # True between a turn's normal completion and the next turn start; a
         # barge-in in that window must truncate the already-committed entry.
         self._turn_finalized_ok = False
@@ -2847,8 +2891,15 @@ class VoiceSession:
         # are not a goodbye, even when the transcript is wrong. A clear goodbye
         # still proceeds. An empty turn (tests, no caller text yet) is unchanged.
         caller = (self._active_turn_user_text or "").strip()
-        if caller and not _caller_ends_call(caller, self._line_before_caller()):
-            logger.info("end_call_refused", reason="not_a_goodbye", text_preview=caller[:80])
+        asked = self._line_before_caller()
+        if caller and not _caller_ends_call(caller, asked):
+            answered = _farewell_phrase_answers(caller, asked)
+            if answered:
+                # Perhaps a goodbye after all ("¿Algo más?" → "Gracias, nos vemos."): the agent says its own, and the
+                # caller's next goodbye, or a yes to the agent's, ends the call without the tool (the rearm).
+                self._hangup_attempted = True
+            reason = "answers_question" if answered else "not_a_goodbye"
+            logger.info("end_call_refused", reason=reason, text_preview=caller[:80])
             return False
         self._hangup_attempted = True
         self._hangup_open = True
@@ -2956,11 +3007,12 @@ class VoiceSession:
         if self._end_call_task is not None and not self._end_call_task.done():
             return
         kind = _hangup_utterance_kind(user_text) if user_text.strip() else ""
-        if not kind or kind == "retract" or _farewell_phrase_answers(user_text, self._line_before_caller()):
+        asked = self._line_before_caller()
+        if not kind or kind == "retract" or _farewell_phrase_answers(user_text, asked):
             # A farewell phrase answering the agent's question ("Hasta el viernes.") is the answer.
             return
-        if kind != "goodbye" and not self._hangup_open:
-            # An ack, or a partial of one, answers only a hangup still open.
+        if kind != "goodbye" and not self._hangup_open and not (kind == "ack" and _says_goodbye(asked)):
+            # An ack, or a partial of one, answers only a hangup still open, or the agent's own goodbye.
             return
         self._hangup_open = False
         if not _is_hangup_goodbye(_normalize_spoken(assistant_text)) and not self._turn_reply_spoken():
@@ -3047,11 +3099,22 @@ class VoiceSession:
     def _line_before_caller(self) -> str:
         """The assistant's line the caller's turn answers: its last one in the transcript. A filler is not a line.
 
+        One the caller cut runs on to the end of the sentence they cut into, as it was generated (``_line_as_cut``).
         Read while the caller's turn runs, before its reply joins the transcript.
         """
-        return next(
-            (e.text for e in reversed(self._transcript) if e.role == "assistant" and e.text and not e.filler), ""
-        )
+        entry = next((e for e in reversed(self._transcript) if e.role == "assistant" and e.text and not e.filler), None)
+        if entry is None:
+            return ""
+        cut = self._cut_line
+        if cut is not None and cut[0] is entry:
+            return _line_as_cut(entry.text, cut[1])
+        return entry.text
+
+    def _takes_refused_goodbye(self) -> bool:
+        """An acknowledgement now takes the agent's goodbye after a hangup the gate refused ("¿Algo más?" → "Gracias,
+        nos vemos." → "¡Hasta luego!" → "Vale."). It is a turn, not a backchannel, nor the cue to say the rest of a
+        goodbye it cut: the rearm ends the call on it, which otherwise stays up with the goodbye said."""
+        return self._hangup_attempted and not self._hangup_open and _says_goodbye(self._hangup_line())
 
     def _hangup_line(self) -> str:
         """The assistant's line a caller speaking while a hangup is open answers: the hanging-up turn's reply, said
@@ -3516,6 +3579,7 @@ class VoiceSession:
         if index is not None:
             if heard:
                 self._transcript[index] = TranscriptEntry(role="assistant", text=heard)
+                self._cut_line = (self._transcript[index], resumed.text)
             else:
                 self._transcript.pop(index)
         return self._write_heard_reply(resumed, heard)
@@ -3532,6 +3596,8 @@ class VoiceSession:
         if not false_interrupt_followup(text):
             return False
         if (self._unheard_tail or "").strip() and self._unheard_tail_resumable:
+            return False
+        if self._takes_refused_goodbye():
             return False
         if self._assistant_active:
             return True
@@ -5323,7 +5389,7 @@ class VoiceSession:
         # end of a finished reply is spoken as audio. Any other commit is the
         # request: the heard prefix is already the history entry, and the
         # leftover text is not put in the prompt.
-        if resumable and false_interrupt_followup(final_text):
+        if resumable and false_interrupt_followup(final_text) and not self._takes_refused_goodbye():
             await self._resume_unheard_tail(tail, reply=reply)
             return
         # A turn of its own: a barge-in over this one is not over the tail.
@@ -9862,10 +9928,12 @@ class VoiceSession:
         if replace_last and self._transcript and self._transcript[-1].role == "assistant":
             if heard_text:
                 self._transcript[-1] = TranscriptEntry(role="assistant", text=heard_text)
+                self._cut_line = (self._transcript[-1], self._turn_assistant_text)
             else:
                 self._transcript.pop()
         elif heard_text:
             self._transcript.append(TranscriptEntry(role="assistant", text=heard_text))
+            self._cut_line = (self._transcript[-1], self._turn_assistant_text)
 
         if ctx is None:
             return False

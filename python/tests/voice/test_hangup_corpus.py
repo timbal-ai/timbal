@@ -655,9 +655,12 @@ KNOWN_GAPS = [
     ("Bye John", "goodbye", True),
 ]
 
-# (what the agent asked, caller line, ``_caller_ends_call``). After a question, a farewell phrase parts only with a
-# farewell word or thanks in the line: without one it is the answer ("¿Hasta qué día?" → "Hasta el viernes."). A
-# farewell said that way to "¿Algo más?" is missed, and safely: the call stays up, and the agent answers it.
+# (the agent's line before the caller's, caller line, ``_caller_ends_call``). After a question, a farewell phrase
+# parts only with a farewell word in the line: without one it is the answer ("¿Hasta qué día?" → "Hasta el
+# viernes."), thanks included ("Hasta el viernes, gracias."). A farewell said that way to "¿Algo más?" is missed,
+# and safely: the call stays up, and the caller's next goodbye, or a yes to the agent's, ends it. A question the
+# caller cut before its "?" still asks: a Spanish one opened and not closed. An acknowledgement of the agent's own
+# goodbye ends the call.
 AFTER_A_QUESTION = [
     ("Claro. ¿Hasta qué día necesita la reserva?", "Hasta el viernes.", False),
     ("¿La necesita hasta el lunes?", "Sí, hasta el lunes.", False),
@@ -672,25 +675,40 @@ AFTER_A_QUESTION = [
     ("Are you coming in tomorrow?", "Yes, see you tomorrow.", False),
     ("When can you come in?", "See you on Monday.", False),
     ("¿Ya habló con su gestor?", "Sí, ya hablamos.", False),
+    # Thanks closes an answer as well as a call.
+    ("Claro. ¿Hasta qué día necesita la reserva?", "Hasta el viernes, gracias.", False),
+    # A question cut before its "?". Catalan and English mark one only at its end: what was heard of it does not
+    # ask, and the session reads the sentence on from the reply as generated (``_line_as_cut``).
+    ("Claro. ¿Hasta qué día necesita la", "Hasta el viernes.", False),
+    ("Perfecte. Quan li va", "Fins demà.", True),
     # Missed, and safe.
     ("¿Algo más?", "Hasta mañana.", False),
     ("¿Algo más?", "No, nada más. Hasta mañana.", False),
     ("Anything else?", "No, see you tomorrow.", False),
     ("¿Algo más?", "Nos vemos.", False),
-    # A farewell word or thanks in the line.
+    ("¿Algo más?", "Gracias, nos vemos.", False),
+    ("¿Algo más?", "No, gracias. Hasta mañana.", False),
+    ("¿Algo más?", "Nada más, gràcies, fins demà.", False),
+    ("Anything else?", "No thanks, see you tomorrow.", False),
+    ("Anything else?", "No, that's it, thanks, see you.", False),
+    # A farewell word in the line.
     ("¿Algo más?", "Adiós.", True),
     ("¿Algo más?", "No, hasta luego.", True),
-    ("¿Algo más?", "No, gracias. Hasta mañana.", True),
-    ("¿Algo más?", "Nada más, gràcies, fins demà.", True),
+    ("¿Algo más?", "Gracias, adiós.", True),
     ("Anything else?", "Bye.", True),
-    ("Anything else?", "No thanks, see you tomorrow.", True),
     ("Anything else?", "No, that's all. Bye.", True),
     ("Claro. ¿Hasta qué día necesita la reserva?", "Hasta el viernes, adiós.", True),
-    # Thanks reads as closing, also where it only closes the answer.
-    ("Claro. ¿Hasta qué día necesita la reserva?", "Hasta el viernes, gracias.", True),
     # A hangup request, or a yes to the agent asking whether to hang up.
     ("¿Algo más?", "Ya puede colgar.", True),
     ("¿Quiere que cuelgue?", "Sí.", True),
+    # An acknowledgement of the agent's goodbye, and of nothing else.
+    ("¡Gracias a usted, hasta luego!", "Vale.", True),
+    ("Adiós, que vaya bien.", "Gracias.", True),
+    ("Great, see you on Monday then. Bye!", "Okay, thanks.", True),
+    ("¿Algo más?", "Vale.", False),
+    ("Perfecto, queda anotado.", "Vale.", False),
+    ("Adiós. ¿Le puedo ayudar en algo más?", "Vale.", False),
+    ("¡Hasta luego!", "Vale, espera.", False),
     # After a statement the phrase parts, as in ``CORPUS``.
     ("Perfecto, queda anotado.", "Hasta el viernes.", True),
     ("Perfecte, queda anotat.", "Fins demà.", True),
