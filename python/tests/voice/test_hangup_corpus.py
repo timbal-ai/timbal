@@ -182,10 +182,10 @@ CORPUS = [
     ("Mañana nos vemos.", "goodbye", True),  # was: retract, False
     ("Eso es todo, nos vemos.", "goodbye", True),  # was: retract, False
     ("Eso es todo nos vemos", "goodbye", True),  # was: retract, False
-    ("Hablamos.", "goodbye", True),  # was: retract, False
+    ("Hablamos.", "pending", False),  # was: retract, False
     ("Hablamos luego.", "goodbye", True),  # was: retract, False
     ("Hablamos mañana.", "goodbye", True),  # was: retract, False
-    ("Gracias, hablamos.", "goodbye", True),  # was: retract, False
+    ("Gracias, hablamos.", "pending", False),  # was: retract, False
     ("Gracias, hablamos luego.", "goodbye", True),  # was: retract, False
     ("Venga, adiós.", "goodbye", True),
     ("Venga, hasta luego.", "goodbye", True),
@@ -373,7 +373,7 @@ CORPUS = [
     ("hasta el lu", "pending", False),  # was: retract, False
     ("Okay, talk to", "pending", False),  # was: retract, False
     ("thanks talk to you la", "pending", False),  # was: retract, False
-    ("Hablamos", "goodbye", True),  # was: retract, False
+    ("Hablamos", "pending", False),  # was: retract, False
     ("Hablamos lue", "pending", False),  # was: retract, False
     ("Thanks for calling see", "retract", False),
     ("Thanks for calling see you", "goodbye", True),
@@ -494,8 +494,8 @@ CORPUS = [
     ("Let's talk tomorrow.", "retract", False),
     ("We can talk tomorrow.", "retract", False),
     ("Lo hablamos mañana.", "retract", False),
-    ("Mañana hablamos.", "goodbye", True),  # was: retract, False
-    ("Pues nada, hablamos.", "goodbye", True),  # was: retract, False
+    ("Mañana hablamos.", "retract", False),
+    ("Pues nada, hablamos.", "retract", False),
     ("Vale, hablamos mañana.", "goodbye", True),  # was: retract, False
     ("No tengo nada hasta luego.", "goodbye", True),
     ("Hasta la vista.", "goodbye", True),
@@ -586,8 +586,39 @@ CORPUS = [
     ("Bye for now.", "goodbye", True),  # was: retract, False
     ("Ok bye then.", "goodbye", True),  # was: retract, False
     ("Adéu, gràcies.", "goodbye", True),  # was: retract, False
-    ("Venga, hablamos.", "goodbye", True),  # was: retract, False
     ("The kids see you on Monday.", "retract", False),
+    # Round three. A bare "hablamos" is also "we talked" ("Sí, ya hablamos." to "¿Ya habló con su gestor?") and
+    # "let's talk", and the word before it does not tell them apart: "Venga, hablamos." also takes up an offer to
+    # talk, "Pues nada, hablamos." also tells how a call went. It parts with nothing; "hablamos luego" still does.
+    ("Venga, hablamos.", "retract", False),
+    ("Sí, hablamos.", "pending", False),
+    ("Ya hablamos.", "retract", False),
+    ("Sí, ya hablamos.", "retract", False),
+    ("Bueno, ya hablamos.", "retract", False),
+    ("El lunes hablamos.", "retract", False),
+    ("Luego hablamos.", "retract", False),
+    ("No, no hablamos.", "retract", False),
+    ("Hablamos hasta mañana", "retract", False),
+    # Farewell phrases the reviewer read, labelled with no question before them (``AFTER_A_QUESTION`` has them
+    # answering one).
+    ("Hasta el viernes.", "goodbye", True),  # was: retract, False
+    ("Sí, hasta el lunes.", "goodbye", True),  # was: retract, False
+    ("Sí hasta el viernes", "goodbye", True),  # was: retract, False
+    ("Entonces hasta el viernes.", "goodbye", True),  # was: retract, False
+    ("Vale, hasta el domingo.", "goodbye", True),  # was: retract, False
+    ("Sí, fins demà.", "goodbye", True),  # was: retract, False
+    ("Sí, nos vemos.", "goodbye", True),  # was: retract, False
+    ("Ya nos vemos.", "goodbye", True),  # was: retract, False
+    ("Si hasta mañana", "goodbye", True),  # was: retract, False
+    ("I fins demà", "goodbye", True),  # was: retract, False
+    ("See you tomorrow night", "goodbye", True),  # was: retract, False
+    ("Then see you tomorrow", "goodbye", True),  # was: retract, False
+    ("Thanks for that see you", "goodbye", True),
+    ("Thanks John, see you", "goodbye", True),
+    ("Tell him bye thanks", "goodbye", True),  # was: retract, False
+    ("Bye, thanks for the info on the refund", "retract", False),
+    ("Adiós, gracias por la ayuda con la factura", "retract", False),
+    ("See you tomorrow for the appointment", "retract", False),
 ]
 
 # Wrong today, with the label they should have: each a goodbye missed, which keeps the call up until the caller says
@@ -611,6 +642,59 @@ KNOWN_GAPS = [
     ("Talk again soon.", "goodbye", True),
     # A sentence and a farewell in one clause, with no punctuation between.
     ("I can't do it until Monday so talk Monday", "goodbye", True),
+    # A name in the farewell's clause: names are not closing words. Before round two a farewell phrase took anything
+    # in front of it, so the first five ended the call; so did a sentence in its place ("my wife will see you").
+    ("Thanks John see you", "goodbye", True),
+    ("Okay Sarah see you", "goodbye", True),
+    ("Cheers Dave see you", "goodbye", True),
+    ("Thank you doctor see you", "goodbye", True),
+    ("Thanks so much Maria see you", "goodbye", True),
+    ("Gracias Marta nos vemos", "goodbye", True),
+    ("See you John", "goodbye", True),
+    ("Nos vemos Marta", "goodbye", True),
+    ("Bye John", "goodbye", True),
+]
+
+# (what the agent asked, caller line, ``_caller_ends_call``). After a question, a farewell phrase parts only with a
+# farewell word or thanks in the line: without one it is the answer ("¿Hasta qué día?" → "Hasta el viernes."). A
+# farewell said that way to "¿Algo más?" is missed, and safely: the call stays up, and the agent answers it.
+AFTER_A_QUESTION = [
+    ("Claro. ¿Hasta qué día necesita la reserva?", "Hasta el viernes.", False),
+    ("¿La necesita hasta el lunes?", "Sí, hasta el lunes.", False),
+    ("¿La necesita hasta el viernes?", "Sí hasta el viernes", False),
+    ("¿Hasta cuándo se queda?", "Entonces hasta el viernes.", False),
+    ("¿Hasta cuándo se queda?", "Vale, hasta el domingo.", False),
+    ("¿Cuándo le va bien volver?", "Hasta la semana que viene.", False),
+    ("Perfecte. Quan li va bé?", "Fins demà.", False),
+    ("Li va bé demà?", "Sí, fins demà.", False),
+    ("¿Viene a la cita del lunes?", "Sí, nos vemos.", False),
+    ("¿Cuándo hablamos?", "Hablamos mañana.", False),
+    ("Are you coming in tomorrow?", "Yes, see you tomorrow.", False),
+    ("When can you come in?", "See you on Monday.", False),
+    ("¿Ya habló con su gestor?", "Sí, ya hablamos.", False),
+    # Missed, and safe.
+    ("¿Algo más?", "Hasta mañana.", False),
+    ("¿Algo más?", "No, nada más. Hasta mañana.", False),
+    ("Anything else?", "No, see you tomorrow.", False),
+    ("¿Algo más?", "Nos vemos.", False),
+    # A farewell word or thanks in the line.
+    ("¿Algo más?", "Adiós.", True),
+    ("¿Algo más?", "No, hasta luego.", True),
+    ("¿Algo más?", "No, gracias. Hasta mañana.", True),
+    ("¿Algo más?", "Nada más, gràcies, fins demà.", True),
+    ("Anything else?", "Bye.", True),
+    ("Anything else?", "No thanks, see you tomorrow.", True),
+    ("Anything else?", "No, that's all. Bye.", True),
+    ("Claro. ¿Hasta qué día necesita la reserva?", "Hasta el viernes, adiós.", True),
+    # Thanks reads as closing, also where it only closes the answer.
+    ("Claro. ¿Hasta qué día necesita la reserva?", "Hasta el viernes, gracias.", True),
+    # A hangup request, or a yes to the agent asking whether to hang up.
+    ("¿Algo más?", "Ya puede colgar.", True),
+    ("¿Quiere que cuelgue?", "Sí.", True),
+    # After a statement the phrase parts, as in ``CORPUS``.
+    ("Perfecto, queda anotado.", "Hasta el viernes.", True),
+    ("Perfecte, queda anotat.", "Fins demà.", True),
+    ("You're all set.", "See you on Monday.", True),
 ]
 
 
@@ -628,3 +712,13 @@ def test_hangup_corpus(text: str, kind: str, ends: bool) -> None:
 @pytest.mark.xfail(strict=True, reason="known gap: a fix moves the line to CORPUS")
 def test_hangup_corpus_known_gaps(text: str, kind: str, ends: bool) -> None:
     assert (_hangup_utterance_kind(text), _caller_ends_call(text)) == (kind, ends)
+
+
+def test_no_line_after_a_question_twice() -> None:
+    pairs = [(asked, text) for asked, text, _ in AFTER_A_QUESTION]
+    assert len(pairs) == len(set(pairs))
+
+
+@pytest.mark.parametrize(("asked", "text", "ends"), AFTER_A_QUESTION)
+def test_hangup_corpus_after_a_question(asked: str, text: str, ends: bool) -> None:
+    assert _caller_ends_call(text, asked) is ends

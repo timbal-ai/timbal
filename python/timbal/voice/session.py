@@ -772,7 +772,7 @@ _FAREWELL_PHRASES = {
     "speak": (False, _FAREWELL_WHEN["en"], _FAREWELL_SUBJECTS | _FAREWELL_WHEN_LEADS["en"]),
     "catch you": (False, _FAREWELL_WHEN["en"], _FAREWELL_SUBJECTS | _FAREWELL_WHEN_LEADS["en"]),
     "nos vemos": (True, _FAREWELL_WHEN["es"], _FAREWELL_WHEN_LEADS["es"]),
-    "hablamos": (True, _FAREWELL_WHEN["es"], _FAREWELL_WHEN_LEADS["es"]),
+    "hablamos": (False, _FAREWELL_WHEN["es"], _FAREWELL_WHEN_LEADS["es"]),
     "hasta": (False, _FAREWELL_WHEN["es"], frozenset({"si"})),
     "fins": (False, _FAREWELL_WHEN["ca"], frozenset({"si", "i"})),
 }
@@ -1278,15 +1278,39 @@ def _hangup_utterance_kind(text: str) -> str:
     return "retract"
 
 
-def _answers_farewell(text: str) -> bool:
+def _answers_farewell(text: str, asked: str = "") -> bool:
     """While a hangup is open, ``text`` is the caller answering the goodbye, not taking it back.
 
     An acknowledgement, another goodbye, or a partial of one ("Al", "Alri", "Oka"). A final that is
     such a partial counts the same: it is what the caller said, and nothing in it asks for more.
     One rule for every place that reads the caller during a hangup: the hangup wait, the turn a
-    commit or an expired hold would start, a speculative reply.
+    commit or an expired hold would start, a speculative reply. ``asked`` is the line the caller is
+    answering: a farewell phrase that answers its question does not answer the goodbye
+    (``_farewell_phrase_answers``).
     """
-    return bool(text.strip()) and _hangup_utterance_kind(text) != "retract"
+    return (
+        bool(text.strip()) and _hangup_utterance_kind(text) != "retract" and not _farewell_phrase_answers(text, asked)
+    )
+
+
+# Thanks in a caller's line: with it, a farewell phrase said after a question still parts ("Gracias, hasta el lunes.").
+_HANGUP_THANKS = frozenset({"thanks", "thank you", "thank u", "thx", "cheers", "gracias", "gracies", "merci", "merces"})
+
+
+def _farewell_phrase_answers(text: str, asked: str) -> bool:
+    """``text`` answers the question ``asked`` ends on with the words of a farewell phrase: it is no goodbye.
+
+    "¿Hasta qué día necesita la reserva?" → "Hasta el viernes.", "¿La necesita hasta el lunes?" → "Sí, hasta el
+    lunes.": the words "hasta mañana" or "nos vemos el lunes" part with. After a question, a farewell phrase parts
+    only with a farewell word ("Hasta el viernes, adiós.") or thanks ("Gracias, hasta el lunes.") in the line. One
+    said alone to "¿Algo más?" ("Hasta mañana.") is missed, and safely: the call stays up and the agent answers.
+    """
+    if not ends_with_question(asked):
+        return False
+    norm = _normalize_spoken(text)
+    if any(_hangup_marker_in(norm, word) for word in (*_FAREWELL_INTERJECTIONS, *_HANGUP_THANKS)):
+        return False
+    return any(_hangup_marker_in(norm, form) for form in _FAREWELL_PHRASE_FORMS)
 
 
 def _acks_then_growing(norm: str) -> bool:
@@ -1432,9 +1456,12 @@ def _caller_ends_call(text: str, last_assistant: str = "") -> bool:
     explicit hangup request ("Can you hang up?"), a goodbye with only
     acknowledgements around it ("Bye, thank you."), or a yes to the agent
     asking whether to end the call. Thanks alone, "vámonos", a goodbye that is
-    only mentioned ("me dijo adiós"), and any retract ("wait", "don't hang up")
-    are not.
+    only mentioned ("me dijo adiós"), any retract ("wait", "don't hang up"), and
+    a farewell phrase answering the agent's question ("¿Hasta qué día?" →
+    "Hasta el viernes.", ``_farewell_phrase_answers``) are not.
     """
+    if _farewell_phrase_answers(text, last_assistant):
+        return False
     if _hangup_utterance_kind(text) == "goodbye":
         return True
     norm = _normalize_spoken(text)
@@ -2747,7 +2774,7 @@ class VoiceSession:
             return False
         # "Al" / "All" / "Alri" are Flux partials of "Alright.", not a retract.
         # The next partial either finishes the ack or diverges ("wait", "what").
-        if not _answers_farewell(text):
+        if not _answers_farewell(text, self._hangup_line()):
             return True
         if text != self._hangup_ignored_text and _hangup_utterance_kind(text) != "pending":
             self._hangup_ignored_text = text
@@ -2820,8 +2847,7 @@ class VoiceSession:
         # are not a goodbye, even when the transcript is wrong. A clear goodbye
         # still proceeds. An empty turn (tests, no caller text yet) is unchanged.
         caller = (self._active_turn_user_text or "").strip()
-        asked = next((e.text for e in reversed(self._transcript) if e.role == "assistant" and e.text), "")
-        if caller and not _caller_ends_call(caller, asked):
+        if caller and not _caller_ends_call(caller, self._line_before_caller()):
             logger.info("end_call_refused", reason="not_a_goodbye", text_preview=caller[:80])
             return False
         self._hangup_attempted = True
@@ -2930,7 +2956,8 @@ class VoiceSession:
         if self._end_call_task is not None and not self._end_call_task.done():
             return
         kind = _hangup_utterance_kind(user_text) if user_text.strip() else ""
-        if not kind or kind == "retract":
+        if not kind or kind == "retract" or _farewell_phrase_answers(user_text, self._line_before_caller()):
+            # A farewell phrase answering the agent's question ("Hasta el viernes.") is the answer.
             return
         if kind != "goodbye" and not self._hangup_open:
             # An ack, or a partial of one, answers only a hangup still open.
@@ -3009,13 +3036,27 @@ class VoiceSession:
         if partial_fresh:
             # An ack still forming ("Al" → "Alright.") must not pin teardown
             # for the stranded-partial window. A real retract still does.
-            if not (self._hangup_committed and _answers_farewell(partial)):
+            if not (self._hangup_committed and _answers_farewell(partial, self._hangup_line())):
                 return True
         if self._endpointer is not None:
             speech_secs = self._endpointer.speech_secs_in_window(self.HOLD_VAD_SPEECH_WINDOW_SECS)
             if speech_secs is not None and speech_secs >= self.MIN_HOLD_VAD_SPEECH_SECS:
                 return True
         return False
+
+    def _line_before_caller(self) -> str:
+        """The assistant's line the caller's turn answers: its last one in the transcript. A filler is not a line.
+
+        Read while the caller's turn runs, before its reply joins the transcript.
+        """
+        return next(
+            (e.text for e in reversed(self._transcript) if e.role == "assistant" and e.text and not e.filler), ""
+        )
+
+    def _hangup_line(self) -> str:
+        """The assistant's line a caller speaking while a hangup is open answers: the hanging-up turn's reply, said
+        before its tool or by the session, or once that turn is over, the last line in the transcript."""
+        return (self._turn_assistant_text or "").strip() or self._line_before_caller()
 
     def _hangup_echo_reference(self) -> str:
         """Assistant text a post-goodbye transcript might be echoing.
@@ -5225,7 +5266,7 @@ class VoiceSession:
                     # or the uninterruptible reply to deliver it.
                     self._defer_held_user_speech(held)
                     return
-                if self._hangup_open and _answers_farewell(held):
+                if self._hangup_open and _answers_farewell(held, self._hangup_line()):
                     # As on the commit path: an answer to the goodbye, not a turn.
                     logger.info("end_call_caller_ack", action="hold_expired", text_preview=held[:160])
                     self._settle_consumed_commit(held)
@@ -5745,7 +5786,7 @@ class VoiceSession:
         if self._speech_too_long_to_speculate():
             logger.info("speculative_skipped", reason="max_speech_duration", text_preview=text[:80])
             return
-        if self._hangup_open and _answers_farewell(text):
+        if self._hangup_open and _answers_farewell(text, self._hangup_line()):
             # The commit path drops this as an answer to the farewell. A confirmed
             # attempt would skip that check and start a turn on it.
             logger.info("speculative_skipped", reason="hangup_ack", text_preview=text[:80])
@@ -6310,7 +6351,7 @@ class VoiceSession:
         # Holding it would be no better: a hold interrupts the turn that runs
         # commit_hangup, and its expiry starts a turn. A retract ("wait") still
         # falls through and cancels the hangup.
-        if self._hangup_open and _answers_farewell(final_text):
+        if self._hangup_open and _answers_farewell(final_text, self._hangup_line()):
             logger.info(
                 "end_call_caller_ack",
                 action=decision.action.value,
