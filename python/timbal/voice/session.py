@@ -302,6 +302,16 @@ def _closes_utterance(commit: str, attempt: str, source: str) -> bool:
     )
 
 
+def _goes_on_past(attempt: str, commit: str) -> bool:
+    """Whether ``attempt`` has ``commit``'s words and more that are not hesitations: «okay so» past «Okay.», not «okay
+    um». :func:`_closes_utterance` ties the two (a final may trim its partial), but the commit may as well be another,
+    shorter utterance that starts the same: an acknowledgement of the goodbye before a request."""
+    if not _contains_spoken_words(attempt, commit) or _contains_spoken_words(commit, attempt):
+        return False
+    rest = _normalize_spoken(_without_spoken_words(attempt, commit)).split()
+    return any(word not in _HESITATION_TOKENS for word in rest)
+
+
 # How alike two transcripts' letters must be for one to respell the other: "by then" / "Bye then." is 0.92,
 # "for" / "Four." 0.86, "Hello, hello." / "book a table" 0.1.
 _RESPELLED_RATIO = 0.8
@@ -3327,7 +3337,7 @@ class VoiceSession:
         ``END_CALL_MAX_WAIT_SECS``. Its utterance's own final, arriving within the bound, decides as usual: it
         confirms the reply, or is a turn that takes the call's end back. With nothing more, the commit the session
         dropped was that utterance, respelled past what ``_closes_utterance`` catches ("okay but" → "Okay, bye.",
-        "thanks but" → "Thanks, bye."), and the reply goes as it would have with it.
+        "thanks but" → "Thanks, bye.") or trimmed ("okay so" → "Okay."), and the reply goes as it would have with it.
         """
         left = self._left_attempt
         if left is None:
@@ -6082,14 +6092,21 @@ class VoiceSession:
         waits on it). Whether an utterance is a turn does not depend on whether a reply was started on it.
         The utterance is :func:`_closes_utterance`'s: a Smart Turn reply started on the partial «vale» is
         the one the final «Vale, vale.» closes. Any other commit leaves the attempt to its own final.
+
+        While a hangup or a transfer waits to go through, a reply whose words go on past ``text``'s
+        (:func:`_goes_on_past`: «okay so» after the caller's «Okay.» to the goodbye) is left to its utterance too:
+        discarded, the call would end on the request it was started on. The left reply's bound
+        (:meth:`_release_left_reply`) ends the call should ``text`` have been that utterance's final, trimmed.
         """
         async with self._user_turn_lock:
             attempt = self._speculative_attempt
             if attempt is None or attempt.settled:
                 return
-            if not _closes_utterance(text, attempt.text, attempt.source):
+            if not _closes_utterance(text, attempt.text, attempt.source) or (
+                (self._hangup_open or self._call_ending_task_live()) and _goes_on_past(attempt.text, text)
+            ):
                 # Another utterance's, or this one respelled past what the match catches ("okay but" → "Okay,
-                # bye.").
+                # bye."), or, as the call ends, one the reply's words go on past ("Okay." during "okay so").
                 self._note_left_attempt(text)
                 return
             await self._discard_speculative_held(reason=reason)
