@@ -15,7 +15,7 @@ import time
 import traceback
 import weakref
 from collections import Counter, defaultdict
-from collections.abc import AsyncGenerator, Awaitable, Callable, Collection, Coroutine, Mapping, Sequence
+from collections.abc import AsyncGenerator, Awaitable, Callable, Collection, Coroutine, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from functools import cached_property, partial
 from pathlib import Path
@@ -49,6 +49,7 @@ from ..errors import (
     ModelOutputTruncated,
     PauseRequired,
     RunCancelled,
+    Suspend,
     bail,
 )
 from ..guardrails.apply import (
@@ -96,7 +97,7 @@ from .llm import _llm_router
 from .llm.prompt_cache import SystemPrompt
 from .memory_compaction import MemoryCompactor
 from .models import Model, base_usage_metric, get_context_window
-from .peers import _SEND_TO_AGENT_FALLBACKS, SEND_TO_AGENT_NAME, carry_sent_ids, start_batch
+from .peers import _SEND_TO_AGENT_FALLBACKS, SEND_TO_AGENT_NAME, carry_sent_ids, sent_ids, start_batch
 from .runnable import Runnable, RunnableLike
 from .session_scheduler import (
     MESSAGE_MODEL_ENTRY,
@@ -653,6 +654,12 @@ def _join(head: list, tail: list) -> list:
 _CARD_TYPES = frozenset({"APPROVAL", "INTERACTION"})
 # Agent span metadata: what a paused turn leaves for the run that resumes it (Agent._note_pause).
 _PAUSED_CALLS_KEY = "paused_calls"
+# What resolving a turn's memory read of the run it continues, besides what it read there (_read_of): nothing (no
+# read was needed), or a read that failed. Kept on the span for the handler (Span._parent_read).
+_PARENT_NOT_READ = object()
+_PARENT_UNREADABLE = object()
+# What the handler needs of a run whose agent span did not pause, or that has none (_read_of).
+_NOTHING_PAUSED = (None, None)
 # In the provider of a tool of two sets that are alike: what follows is their layout (Agent._tell_alike_sets_apart).
 _LAYOUT = "~"
 
@@ -746,6 +753,16 @@ def _paused_record(span: Any) -> dict[str, Any] | None:
         return None
     record = span.metadata.get(_PAUSED_CALLS_KEY)
     return record if isinstance(record, dict) and record.get("call_id") == span.call_id else None
+
+
+def _read_of(span: Any, peers: bool) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+    """What a turn's handler needs of the agent span of the run the turn continues (``span``, None for none): the
+    record a paused turn left (:func:`_paused_record`, None for none) and, in a directory (``peers``), the ids its
+    sends to agents used (``peers.sent_ids``). Never the span itself: kept on the turn's span (``Span._parent_read``),
+    it would keep the turn before it alive, and that one the turn before it."""
+    if span is None or not _is_pause(span.status):
+        return _NOTHING_PAUSED
+    return _paused_record(span), (sent_ids(span) if peers else None)
 
 
 def _left_waiting(current_span: Any) -> bool:
@@ -1009,6 +1026,117 @@ def _is_context_input_unit(key: str) -> bool:
 def _is_context_output_unit(key: str) -> bool:
     unit = _usage_unit(key)
     return unit.startswith("output") and "token" in unit
+
+
+def _left_as_given(memory: list[Message] | None, given: list[Message], messages: tuple[Message, ...]) -> bool:
+    """Whether ``memory`` is still the list ``given`` back, holding the same ``messages`` in the same order: no
+    override put other history in its place (another list, or that one refilled)."""
+    if memory is not given or len(memory) != len(messages):
+        return False
+    return all(a is b for a, b in zip(memory, messages, strict=True))
+
+
+def _measured_after_compaction(before: list[Message], measured: int, compacted: list[Message]) -> int:
+    """Where a context measurement ends once a compactor turned ``before`` into ``compacted``: how many leading
+    messages of ``compacted`` its usage still covers, as an upper bound (``Agent._context_utilization`` estimates
+    the rest). The measurement covered ``before[:measured]``. Whatever ``compacted`` holds of ``before[measured:]``
+    (the prompt, the calls and results no measured call saw) must be at or after the returned index, or the estimate
+    leaves it out and the context window can overflow; measured content put after it is only counted twice.
+
+    Assumes the compactor keeps, in order, the messages it keeps. The unmeasured messages are taken to end the
+    history, as many as before, unless one of them is found ahead of that, which moves the boundary to it:
+
+    - kept as the same object;
+    - or copied, found by its blocks (``_context_block_keys``: text by role and text, tool calls and results by
+      call id). A key the measured messages hold too (text said twice, an id reused across turns) is settled by
+      counting: blocks that are measured objects use up measured occurrences, and of the copies left, in history
+      order, the earliest stand for measured occurrences and the rest for unmeasured ones, as many as there were.
+
+    If a counted tail block is missing, it may have been rewritten (for example a truncated prompt) anywhere
+    before the last note. In that case, include only history we can trace to the measured side of the boundary.
+
+    Blocks without a key (thinking, files, custom content) are estimated at nothing, so they cannot move the
+    boundary. A summary or note the compactor put ahead of the boundary stands for measured messages it took out;
+    one put after it is estimated.
+    """
+    unmeasured = before[measured:]
+    end = max(0, len(compacted) - len(unmeasured))
+    if not unmeasured or not end or before == compacted:  # Message has no __eq__: the same objects, in order
+        return end
+    waiting = {id(message) for message in unmeasured}
+    end = next((i for i in range(end) if id(compacted[i]) in waiting), end)
+    tail_blocks = [pair for message in unmeasured for pair in _context_block_keys(message)]
+    if not tail_blocks or not end:
+        return end
+
+    # Match surviving blocks by identity first. For rebuilt blocks, text can repeat and tool IDs can be reused
+    # across turns. Keep a count on both sides so a copy added after the prompt cannot advance the measurement.
+    # ``*_objs`` hold ``id(block)``, the block object's identity (all blocks stay alive for the call), never the
+    # tool-call id ``block.id``, which is part of the key.
+    tail_left = Counter(key for key, _ in tail_blocks)
+    tail_objs = {block_ref for _, block_ref in tail_blocks}
+    measured_left = Counter()
+    measured_objs = set()
+    for message in before[:measured]:
+        for key, block_ref in _context_block_keys(message):
+            if key in tail_left:
+                measured_left[key] += 1
+                measured_objs.add(block_ref)
+    rebuilt = defaultdict(list)
+    for i, message in enumerate(compacted):
+        for key, block_ref in _context_block_keys(message):
+            if key not in tail_left:
+                continue
+            if key not in measured_left or (block_ref in tail_objs and block_ref not in measured_objs):
+                tail_left[key] -= 1
+                end = min(end, i)
+            elif block_ref in measured_objs and block_ref not in tail_objs and measured_left[key] > 0:
+                measured_left[key] -= 1
+            else:
+                rebuilt[key].append(i)
+
+    for key, indices in rebuilt.items():
+        # In history order, only the earliest copies can use the remaining measured occurrences. Reserve enough
+        # copies for the original unmeasured occurrences, even if compaction removed some earlier messages.
+        covered = max(0, min(measured_left[key], len(indices) - tail_left[key]))
+        if covered < len(indices):
+            end = min(end, indices[covered])
+            tail_left[key] -= len(indices) - covered
+    if any(count > 0 for count in tail_left.values()):
+        return _retained_measured_prefix(before[:measured], compacted, end)
+    return end
+
+
+def _retained_measured_prefix(measured: list[Message], compacted: list[Message], end: int) -> int:
+    """Find the measured prefix when a tail block was dropped or rewritten and its new position is unknown."""
+    # A retained measured message anchors the boundary even when a summary precedes it. Use its first occurrence
+    # so an appended duplicate cannot pull an intervening rewrite into the measurement.
+    positions = {id(compacted[i]): i for i in reversed(range(end))}
+    covered = 0
+    for original in measured:
+        if covered == end:
+            break
+        position = positions.get(id(original))
+        if position is not None and position >= covered:
+            covered = position + 1
+        else:
+            # A strategy may rebuild the measured messages too. Credit exact copies in order, without skipping
+            # over unknown output to reach a copy: that output could be the rewritten prompt.
+            candidate = compacted[covered]
+            if candidate.role == original.role and candidate.content == original.content:
+                covered += 1
+    return covered
+
+
+def _context_block_keys(message: Message) -> Iterator[tuple[tuple[str, ...], int]]:
+    """The blocks of ``message`` the context estimate counts (``_content_chars``), each as ``(key, id(block))``: a key
+    a copy of the block shares (text by role and text, a tool call or result by type and call id), and the identity
+    of the block object itself."""
+    for block in message.content:
+        if isinstance(block, TextContent):
+            yield (block.type, message.role, block.text), id(block)
+        elif isinstance(block, (ToolUseContent, ToolResultContent)):
+            yield (block.type, block.id), id(block)
 
 
 def _has_context_token_usage(usage: dict | None) -> bool:
@@ -2274,57 +2402,57 @@ If the file is relevant for the user query, USE the `read_skill` tool to get its
         if repaired is not None:
             logger.warning("Answered tool calls the history left without a result.", path=self._path, **repaired)
 
-    async def resolve_memory(self) -> dict[str, Any] | None:
-        """Resolve conversation memory from previous agent trace.
+    async def resolve_memory(self) -> None:
+        """Resolve the turn's memory (``span.memory``) from the previous agent trace.
 
-        Returns the record a paused turn left for the run that resumes it (``paused_calls``, see
-        :meth:`_note_pause`) when this run resumes one, else None. Read from the paused parent only: a span
-        starts with the agent's own metadata, and a key of that name there is the application's.
+        An override that adjusts the memory calls this first (``await super().resolve_memory()``); there is
+        nothing to return. What a resumed turn needs from the turn it continues (the ``paused_calls`` record, see
+        :meth:`_note_pause`) the handler takes from the memory as it is when this returns, and from what this read
+        of that run, kept on the span until then: an override may change the memory in any way (in place, or put
+        other memory in its place), or not call this at all, and the calls that wait in it are still checked
+        against the paused run, which is not read a second time.
         """
         run_context = get_run_context()
         assert run_context is not None, "Run context not found"
-
         current_span = run_context.current_span()
+        # Memory that is there already (set before this call, or by an earlier one) is not resolved here.
+        resolving = not current_span.memory
+        parent = await self._resolve_memory(run_context, current_span)
+        if resolving:
+            current_span._parent_read = parent
+
+    async def _resolve_memory(self, run_context: Any, current_span: Any) -> Any:
+        """The work of :meth:`resolve_memory`. Returns what it read of the run this one continues: what the handler
+        needs of the agent's span there (:func:`_read_of`), ``_PARENT_UNREADABLE`` or ``_PARENT_NOT_READ``.
+        """
         # Distinguish new runs with no measurement (e.g. a failed first call)
         # from legacy traces that predate this metadata entirely.
         current_span.metadata.setdefault("context_measurement", None)
         if current_span.memory:
-            return
+            return _PARENT_NOT_READ
         prompt = self._turn_prompt(current_span.input)
 
         # Subagents have isolated context
         if current_span.parent_call_id is not None:
             current_span.memory = [prompt]
-            return
+            return _PARENT_NOT_READ
 
-        # User can override the message list
+        # User can override the message list. Read from the paused parent when its last calls wait (and checked
+        # again by the handler, _paused_calls, for the memory as it is then).
         loaded = self._turn_messages(current_span.input)
         if loaded is not None:
             current_span.memory = loaded
-            if run_context.parent_id and self._find_pending_tool_uses(loaded):
-                # The history is the caller's; what its waiting calls were made for is the paused parent's. One
-                # that cannot be read (not stored, a storage error, tracing off) says nothing: with answers given
-                # (a resume), the calls are not run on them. With none, the caller's calls run as they always did
-                # (a gated one asks). One that was read and has no record (an earlier version's) replays by name.
-                parent_trace = await run_context._get_parent_trace()
-                if parent_trace is None:
-                    return {"unverified": True} if run_context._resume_values else None
-                paused_span = self._own_span(parent_trace)
-                paused_calls = _paused_record(paused_span)
-                if paused_span is not None and _is_pause(paused_span.status) and run_context._peer is not None:
-                    # As on the resume below: a send cut before its answer came back keeps its id.
-                    carry_sent_ids(
-                        current_span, paused_span, _waiting_ids(paused_calls, self._find_pending_tool_uses(loaded))
-                    )
-                return paused_calls
-            return None
+            _, read = await self._check_history(run_context, loaded)
+            if read is not _PARENT_NOT_READ and read is not _PARENT_UNREADABLE:
+                self._carry_sent_ids(current_span, read, loaded)
+            return read
 
         # Memory stays unset until it holds the previous turns: a turn cancelled while loading
         # them must store no memory, which the next turn rebuilds (see _previous_memory), rather
         # than its prompt alone, which the next turn would take for the whole conversation.
         if not run_context.parent_id:
             current_span.memory = [prompt]
-            return
+            return _PARENT_NOT_READ
         parent_trace = await run_context._get_parent_trace()
         if parent_trace is None:
             logger.error(
@@ -2334,12 +2462,12 @@ If the file is relevant for the user query, USE the `read_skill` tool to get its
             )
             run_context.update_usage("memory:parent_missing", 1)
             current_span.memory = [prompt]
-            return
+            return _PARENT_UNREADABLE
 
         previous_span = self._own_span(parent_trace)
         if previous_span is None:
             current_span.memory = [prompt]
-            return
+            return _NOTHING_PAUSED
         memory, source, measurement = await self._previous_memory(run_context, parent_trace, previous_span)
 
         # On approval-required resume the gated tool_uses will be re-executed
@@ -2351,7 +2479,7 @@ If the file is relevant for the user query, USE the `read_skill` tool to get its
         # re-executed by the agent loop (see _find_pending_tool_uses), so we must
         # NOT inject synthetic "tool failed" results for them.
         is_resume = _is_pause(previous_span.status)
-        paused_calls = _paused_record(previous_span)
+        read = _read_of(previous_span, run_context._peer is not None) if is_resume else _NOTHING_PAUSED
         if is_resume and previous_span.metadata:
             # delivery="tool": the turn goes on in this run. What it sent before the pause still counts (a
             # draft is no longer its only answer), and so does an end_turn asked for in the paused batch.
@@ -2363,13 +2491,9 @@ If the file is relevant for the user query, USE the `read_skill` tool to get its
                 current_span.metadata["end_turn"] = True
                 if paused.get("silent"):
                     current_span.metadata["silent"] = True  # it ended its turn by staying silent
-            # The ids the turn's sends to other agents used: a send cut before its answer came back runs again in
-            # this run, and must send the same message (peers._sent_message_id). Only in a directory, the one place
-            # the send is offered: elsewhere the record would only take the place of the agent's own key.
-            if run_context._peer is not None:
-                carry_sent_ids(
-                    current_span, previous_span, _waiting_ids(paused_calls, self._find_pending_tool_uses(memory))
-                )
+            # For the memory as resolved here, and again by the handler for the memory as it is then (an override
+            # may change it): a turn that pauses in between (an override that asks a question) keeps them.
+            self._carry_sent_ids(current_span, read, memory)
         prepared = None
         if (
             self.memory_compaction is not None
@@ -2409,51 +2533,68 @@ If the file is relevant for the user query, USE the `read_skill` tool to get its
                 [images.get(id(message)) for message in loaded],
             )
 
-        # Re-dump prior turns so stored memory matches sanitized messages (no empty text blocks).
-        current_span._prev_memory_dump = await dump(merged[:-1])
+        memory_before = None
+        try:
+            # Re-dump prior turns so stored memory matches sanitized messages (no empty text blocks).
+            current_span._prev_memory_dump = await dump(merged[:-1])
 
-        # Apply memory compaction if configured and context window utilization warrants it.
-        if self.memory_compaction is not None:
-            # A rebuilt turn never reached the model; the turn its messages came from did.
-            previous_metadata = (source.metadata or {}) if source is not None else {}
-            if (
-                source is not None
-                and "context_measurement" not in previous_metadata
-                and _has_context_token_usage(source.usage)
-            ):
-                # Legacy traces have recorded usage but no reliable request boundary.
-                # Keep the run total as a conservative baseline and estimate all memory:
-                # file tokens must not disappear, nor may unmeasured tool results be skipped.
-                # The next measured LLM call replaces this deliberately high estimate.
-                measurement = {"usage": dict(source.usage), "messages": 0}
-            if prepared is not None:
-                # The turn before compacted this history for it: its measurement covers the history before that.
-                measurement = None
-                self._record_compaction(
-                    current_span,
-                    prepared.get("utilization"),
-                    prepared.get("steps") or [],
-                    background=True,
-                    prepared_by=run_context.parent_id,
-                )
-            if measurement is not None:
-                # Repairs have shifted the boundary. Sanitizing may still drop empty messages before it.
-                covered = memory[: measurement["messages"]]
-                kept = sum(1 for m in covered if m.without_empty_text_blocks() is not None)
-                measurement = {**measurement, "messages": kept}
-            memory_before = current_span.memory
-            if not is_resume:
-                await self._maybe_compact_memory(current_span, measurement=measurement)
-            else:
-                await self._compact_on_resume(current_span, measurement=measurement)
-            if measurement is not None:
-                # Compaction keeps the usage as an upper bound and shifts the boundary by what it removed.
-                removed = len(memory_before) - len(current_span.memory)
-                current_span.metadata["context_measurement"] = {
-                    **measurement,
-                    "messages": max(0, measurement["messages"] - removed),
-                }
-        return paused_calls
+            # Apply memory compaction if configured and context window utilization warrants it.
+            if self.memory_compaction is not None:
+                # A rebuilt turn never reached the model; the turn its messages came from did.
+                previous_metadata = (source.metadata or {}) if source is not None else {}
+                if (
+                    source is not None
+                    and "context_measurement" not in previous_metadata
+                    and _has_context_token_usage(source.usage)
+                ):
+                    # Legacy traces have recorded usage but no reliable request boundary.
+                    # Keep the run total as a conservative baseline and estimate all memory:
+                    # file tokens must not disappear, nor may unmeasured tool results be skipped.
+                    # The next measured LLM call replaces this deliberately high estimate.
+                    measurement = {"usage": dict(source.usage), "messages": 0}
+                if prepared is not None:
+                    # The turn before compacted this history for it: its measurement covers the history before that.
+                    measurement = None
+                    self._record_compaction(
+                        current_span,
+                        prepared.get("utilization"),
+                        prepared.get("steps") or [],
+                        background=True,
+                        prepared_by=run_context.parent_id,
+                    )
+                if measurement is not None:
+                    # Repairs have shifted the boundary. Sanitizing may still drop empty messages before it.
+                    covered = memory[: measurement["messages"]]
+                    kept = sum(1 for m in covered if m.without_empty_text_blocks() is not None)
+                    measurement = {**measurement, "messages": kept}
+                # A copy: a compactor may take messages out of the list it is given in place before it leaves.
+                memory_before = list(current_span.memory)
+                if not is_resume:
+                    await self._maybe_compact_memory(current_span, measurement=measurement)
+                else:
+                    await self._compact_on_resume(current_span, measurement=measurement)
+        except BaseException as error:
+            # The dump or a compactor leaves (a failure, a cancellation; a compactor's question, a gate). What was
+            # read of the run this one continues is kept for the handler, as resolve_memory keeps it when this
+            # returns: an override may catch the error and go on, and its turn then checks the calls that wait
+            # against that read, without reading the paused run again (a read that failed then would refuse calls
+            # already approved). The memory is the history as assembled, before a compactor ran (its messages: one
+            # it changed in place stays changed), and a later turn on in-memory tracing resumes it. A compactor's
+            # question carries that list and its messages, so the handler can tell whether an override put other
+            # history in its place (another list, or this one refilled) before re-raising.
+            current_span._parent_read = read
+            if memory_before is not None:
+                current_span.memory = memory_before
+                if isinstance(error, (Suspend, PauseRequired)):
+                    error._memory_unassembled = (memory_before, tuple(memory_before))
+            raise
+        if memory_before is not None and measurement is not None:
+            # Compaction keeps the usage as an upper bound, and the boundary where the messages it did not cover are.
+            current_span.metadata["context_measurement"] = {
+                **measurement,
+                "messages": _measured_after_compaction(memory_before, measurement["messages"], current_span.memory),
+            }
+        return read
 
     async def _previous_memory(
         self, run_context: Any, trace: Any, span: Any
@@ -2525,6 +2666,55 @@ If the file is relevant for the user query, USE the `read_skill` tool to get its
                 found_stored_memory=source is not None,
             )
         return memory, source, measurement
+
+    async def _paused_calls(self, run_context: Any, current_span: Any) -> dict[str, Any] | None:
+        """The record of the turn this run resumes (``paused_calls``, :meth:`_note_pause`), for the handler, once
+        the memory is resolved: never what an override of :meth:`resolve_memory` returns, and never taken from the
+        memory as it was resolved. A paused run that was read gives its record (None for none), whatever the memory
+        holds now: its bindings check the calls that wait in it. Where nothing was read of it, or nothing could be,
+        the memory as it is now is checked as a caller's history is (:meth:`_check_history`)."""
+        read = getattr(current_span, "_parent_read", _PARENT_NOT_READ)
+        if current_span.parent_call_id is not None:
+            return None  # A subagent's memory is its own call's (resolve_memory): it resumes nothing.
+        if read is _PARENT_NOT_READ or read is _PARENT_UNREADABLE:
+            paused_calls, read = await self._check_history(run_context, current_span.memory, read)
+            if read is _PARENT_NOT_READ or read is _PARENT_UNREADABLE:
+                return paused_calls
+        self._carry_sent_ids(current_span, read, current_span.memory)
+        return read[0]
+
+    def _carry_sent_ids(self, current_span: Any, read: tuple, memory: list[Message] | None) -> None:
+        """The ids the paused turn's sends to other agents used (``read``, :func:`_read_of`), for the calls that wait
+        in ``memory``, those the replay runs: a send cut before its answer came back runs again in this run, and must
+        send the same message (peers._sent_message_id). Only in a directory, the one place the send is offered:
+        elsewhere the record would only take the place of the agent's own key."""
+        paused_calls, carried = read
+        if carried:
+            carry_sent_ids(current_span, carried, _waiting_ids(paused_calls, self._find_pending_tool_uses(memory)))
+
+    async def _check_history(
+        self, run_context: Any, memory: list[Message] | None, read: Any = _PARENT_NOT_READ
+    ) -> tuple[dict[str, Any] | None, Any]:
+        """The record of the paused turn a memory the agent did not load from that turn's run continues (a caller's
+        ``messages=``, as it is resolved; memory an override or a pre-hook set; memory whose run could not be read):
+        when its last calls still wait, what they were made for is the paused parent's. Returns it with what was read
+        of that run (see :meth:`_resolve_memory`); ``read`` is what was read already, if anything: it is not read
+        again.
+
+        A parent that cannot be read (not stored, a storage error, tracing off) says nothing: with answers given
+        (a resume), the calls are not run on them. With none, the caller's calls run as they always did (a gated
+        one asks). One that was read and has no record (an earlier version's) replays by name."""
+        if not run_context.parent_id or not self._find_pending_tool_uses(memory):
+            return None, read
+        if read is _PARENT_NOT_READ:
+            parent_trace = await run_context._get_parent_trace()
+            if parent_trace is None:
+                read = _PARENT_UNREADABLE
+            else:
+                read = _read_of(self._own_span(parent_trace), run_context._peer is not None)
+        if read is _PARENT_UNREADABLE:
+            return ({"unverified": True} if run_context._resume_values else None), read
+        return read[0], read
 
     def _own_span(self, trace: Any) -> Any:
         """This agent's span in a stored run; None when it has none, or several."""
@@ -2735,7 +2925,13 @@ If the file is relevant for the user query, USE the `read_skill` tool to get its
 
         head_slice = memory[:split]
         current_span.memory = head_slice
-        await self._maybe_compact_memory(current_span, measurement=measurement, tail=tail)
+        try:
+            await self._maybe_compact_memory(current_span, measurement=measurement, tail=tail)
+        except BaseException:
+            # A compactor that leaves (a question it asks, a gate, a failure): the memory as it was, the tail
+            # with its waiting calls included, for the pause that stores it and the run that resumes it.
+            current_span.memory = memory
+            raise
         if current_span.memory is head_slice:
             # Below the ratio — nothing compacted. Restore the original memory object so the
             # caller's identity check sees no change (no needless dump rebuild).
@@ -4607,8 +4803,8 @@ If the file is relevant for the user query, USE the `read_skill` tool to get its
         cards: Mapping[str, Sequence[str]] | None = None,
         bound: Mapping[str, str] | None = None,
     ) -> None:
-        """What a turn that pauses leaves for the run that resumes it: ``metadata.paused_calls`` (``resolve_memory``
-        hands it to the resumed run's handler).
+        """What a turn that pauses leaves for the run that resumes it: ``metadata.paused_calls`` (the resumed run's
+        handler gets it through :meth:`_paused_calls`).
 
         ``bindings``: whose tool each waiting call was made for (:meth:`_call_binding`: one of the agent's own,
         a tool set's by its provider, or the application's own), by tool call id. ``tool_names``: the names the
@@ -5150,7 +5346,32 @@ If the file is relevant for the user query, USE the `read_skill` tool to get its
                 del kwargs["delivery"]
                 delivering = False
 
-        paused_calls = await self.resolve_memory()
+        try:
+            await self.resolve_memory()
+        except (Suspend, PauseRequired) as pause:
+            # An override that pauses after super() (a question it asks). The run that answers it resumes the memory
+            # it pauses with: stored here, as further down for a turn that goes on (a provider that serializes spans
+            # would otherwise rebuild it from the turn before, with calls the override took out waiting again). In
+            # an agent directory, with the ids of the turn's sends matched to it (_paused_calls, which reads the
+            # paused run if nothing was read of it), so that a replayed send goes out as the same message; elsewhere
+            # nothing is read before the question goes out. No memory (None): nothing is stored, the resume rebuilds
+            # it from the turn before, and the ids carried while resolving match that. Only for a pause: a turn that
+            # fails or is cancelled is not resumed. Nor with tracing off: no run reads it, and the dump would store
+            # the turn's files before the question goes out. Dumped afresh, as an override may have changed a
+            # message in place: the cached dump would store the message as it was.
+            unfinished = getattr(pause, "_memory_unassembled", None)
+            if unfinished is not None and _left_as_given(current_span.memory, *unfinished):
+                # Rebuild interrupted compaction from the parent so an in-place trim doesn't run twice.
+                # An override can supply its own history before re-raising, including an empty list.
+                current_span.memory = None
+            if current_span.memory is not None and run_context._tracing_provider is not None:
+                invalidate_message_dump_caches(current_span.memory)
+                current_span._memory_dump = await dump(current_span.memory)
+                if run_context._peer is not None:
+                    await self._paused_calls(run_context, current_span)
+            raise
+        # Not its return value: an override that does not hand it on would turn a resume's checks off (#386).
+        paused_calls = await self._paused_calls(run_context, current_span)
         # Session BG caps (concurrent / depth) before tools can spawn this turn.
         self._apply_background_limits(run_context)
         # After memory is assembled (and before the dump): push any background
@@ -5728,8 +5949,13 @@ If the file is relevant for the user query, USE the `read_skill` tool to get its
                     if not getattr(t, "_guardrails_exempt", False):
                         tool_guardrail_runners[t.name] = t._resolve_guardrail_runner(self._guardrail_runner)
                 if commands:
-                    # Commands will only be user messages with a single text content
-                    if len(current_span.memory[-1].content) == 1:
+                    # Commands will only be user messages with a single text content (none in a history an
+                    # override emptied; never a message of the assistant's, whatever its text)
+                    if (
+                        current_span.memory
+                        and current_span.memory[-1].role == "user"
+                        and len(current_span.memory[-1].content) == 1
+                    ):
                         content = current_span.memory[-1].content[0]
                         if isinstance(content, TextContent) and content.text.startswith("/"):
                             import shlex
@@ -6026,14 +6252,19 @@ If the file is relevant for the user query, USE the `read_skill` tool to get its
                 # context tokens, plus an estimate of the messages appended after it.
                 if self.memory_compaction is not None and last_llm_usage is not None:
                     mem_before = current_span.memory
+                    measured = current_span.metadata.get("context_measurement")
+                    # The history as the measurement saw it, before compaction (a compactor may change the list it is
+                    # given in place): what it does not cover is the batch compaction protects, and more after a call
+                    # that reported no usage, which the compactor sees (and may copy).
+                    before = list(mem_before) if measured is not None else None
                     prepared = await self._compaction_boundary(current_span, run_context, prepared)
                     if current_span.memory is not mem_before:
                         # Compaction rewrote memory out of lockstep with the dump; rebuild it.
                         current_span._memory_dump = await dump(current_span.memory)
-                        measured = current_span.metadata.get("context_measurement")
                         if measured is not None:
-                            removed = len(mem_before) - len(current_span.memory)
-                            measured["messages"] = max(0, measured["messages"] - removed)
+                            measured["messages"] = _measured_after_compaction(
+                                before, measured["messages"], current_span.memory
+                            )
                         if sections_state is not None:
                             # The pin is right only with the update notes in the history: once a compaction
                             # took one, the calls left in this turn get the current sections pinned.
@@ -6403,13 +6634,20 @@ If the file is relevant for the user query, USE the `read_skill` tool to get its
                     withhold_tools = withheld
                     continue  # output_model validation failed — retry with error feedback
 
-                tool_calls = [
-                    content
-                    for content in current_span.memory[-1].content
-                    if isinstance(content, ToolUseContent) and not content.is_server_tool_use
-                ]
-                if deferred_tools:
-                    found = _native_search_finds(current_span.memory[-1])
+                # The step's reply as stored. An empty one was not stored (_append_memory): it has no calls and no
+                # search results, and the message before it is not it (nor is there one in an emptied history).
+                stored_reply = current_span.memory[-1] if last_output_stored else None
+                tool_calls = (
+                    [
+                        content
+                        for content in stored_reply.content
+                        if isinstance(content, ToolUseContent) and not content.is_server_tool_use
+                    ]
+                    if stored_reply is not None
+                    else []
+                )
+                if deferred_tools and stored_reply is not None:
+                    found = _native_search_finds(stored_reply)
                     if found:
                         _record_tool_search(current_span, "native", found)
 
@@ -6456,6 +6694,7 @@ If the file is relevant for the user query, USE the `read_skill` tool to get its
                     if (
                         token is not None
                         and current_span.parent_call_id is None
+                        and last_output_stored
                         and message_text(current_span.memory[-1]).strip() == token
                     ):
                         current_span.metadata["silent"] = True

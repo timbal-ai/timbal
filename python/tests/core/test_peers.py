@@ -14,7 +14,7 @@ from timbal.core.peers import SEND_TO_AGENT_NAME, AgentDirectory, PeerRejected, 
 from timbal.core.test_model import TestModel
 from timbal.core.tool_set import ToolSet
 from timbal.guardrails import Verdict, guardrail
-from timbal.state import set_call_id, set_parent_call_id, set_run_context
+from timbal.state import get_run_context, set_call_id, set_parent_call_id, set_run_context
 from timbal.state.chat_store import InMemoryChatSessionStore
 from timbal.state.context import RunContext
 from timbal.state.tracing.providers import InMemoryTracingProvider
@@ -1804,6 +1804,264 @@ class TestOwnerRoundTwo:
         fresh(context.id, peer=membership)
         await alice(messages=history, resume={approval.approval_id: True}).collect()
         assert len(received) == 2 and received[0]["message_id"] == received[1]["message_id"]
+
+    async def test_a_send_an_override_puts_back_in_the_batch_keeps_its_id(self, monkeypatch):
+        """The caller's history holds only part of the paused batch, and an override of ``resolve_memory`` puts the
+        cut send back: the ids were carried for the calls waiting in the memory as it was resolved, not as it ends
+        up, so the send ran again under a new id and the peer took it twice (review of #388)."""
+        received, answer = [], asyncio.Event()
+        remote_bob(monkeypatch, received, answer)
+        send = ToolUseContent(id="t-send", name="send_to_agent", input={"to": "bob", "message": "refund order 7"})
+        pay = ToolUseContent(id="t-pay", name="pay", input={})
+        whole: list = []
+
+        class PutsTheBatchBack(Agent):
+            async def resolve_memory(self):
+                await super().resolve_memory()
+                if whole:
+                    get_run_context().current_span().memory = list(whole)
+
+        alice = PutsTheBatchBack(
+            name="alice",
+            model=TestModel(responses=[Message(role="assistant", content=[send, pay], stop_reason="tool_use"), "done"]),
+            tools=[Tool(name="pay", handler=lambda: "paid", requires_approval=True)],
+            tracing_provider=InMemoryTracingProvider,
+        )
+        directory = AgentDirectory()
+        directory.add_remote("bob", RemotePeer(url="https://bots.example", session_id="s"))
+        membership = directory.join(ChatSession(alice), "alice")
+        context = fresh(peer=membership)
+        stream = alice(prompt="go")
+        async for event in stream:
+            if isinstance(event, ApprovalEvent):
+                approval = event
+                await until(lambda: received)
+                break
+        await stream.aclose()
+        answer.set()
+        history = list(next(s for s in context._trace.values() if s.parent_call_id is None).memory)
+        whole[:] = history
+        partial = [*history[:-1], Message(role="assistant", content=[pay], stop_reason="tool_use")]
+        fresh(context.id, peer=membership)
+        await alice(messages=partial, resume={approval.approval_id: True}).collect()
+        assert len(received) == 2 and received[0]["message_id"] == received[1]["message_id"]
+
+    @pytest.mark.parametrize("via", ["memory", "messages", "put_back", "put_back_unread", "pre_hook"])
+    async def test_a_send_keeps_its_id_past_a_pause_in_an_override(self, monkeypatch, via):
+        """The resume's override of ``resolve_memory`` asks the user something after ``super()``: the run pauses
+        before the handler starts. The ids are carried as the memory is resolved (from the paused run the agent
+        reads, or the one a caller's ``messages=`` history continues), and again, as the handler does, for the
+        memory the run pauses with, reading the paused run if nothing was read of it yet: ``put_back``, the
+        caller's history holds only part of the batch and the override puts the send back; ``put_back_unread``,
+        no call waits in it at all; ``pre_hook``, the application's pre-hook set the memory. So the run that
+        answers the question still replays the send under its id (review of #388 and Cursor Bugbot: carried only
+        by the handler, or only from what resolution read, the send went out twice)."""
+        from timbal.state import suspend
+        from timbal.types.events import InteractionEvent
+
+        received, answer = [], asyncio.Event()
+        remote_bob(monkeypatch, received, answer)
+        send = ToolUseContent(id="t-send", name="send_to_agent", input={"to": "bob", "message": "refund order 7"})
+        pay = ToolUseContent(id="t-pay", name="pay", input={})
+        asking, whole, preset = [], [], []
+
+        class AsksFirst(Agent):
+            async def resolve_memory(self):
+                await super().resolve_memory()
+                if whole:
+                    get_run_context().current_span().memory = list(whole)
+                if asking:
+                    suspend({"question": "Go on?"})
+
+        def from_the_app():
+            if preset:
+                get_run_context().current_span().memory = list(preset)
+
+        alice = AsksFirst(
+            name="alice",
+            model=TestModel(responses=[Message(role="assistant", content=[send, pay], stop_reason="tool_use"), "done"]),
+            tools=[Tool(name="pay", handler=lambda: "paid", requires_approval=True)],
+            pre_hook=from_the_app,
+            tracing_provider=InMemoryTracingProvider,
+        )
+        directory = AgentDirectory()
+        directory.add_remote("bob", RemotePeer(url="https://bots.example", session_id="s"))
+        membership = directory.join(ChatSession(alice), "alice")
+        context = fresh(peer=membership)
+        stream = alice(prompt="go")
+        async for event in stream:
+            if isinstance(event, ApprovalEvent):
+                approval = event
+                await until(lambda: received)
+                break
+        await stream.aclose()
+        answer.set()
+        asking.append(True)
+        history = list(next(s for s in context._trace.values() if s.parent_call_id is None).memory)
+        second = fresh(context.id, peer=membership)
+        kwargs = {"prompt": "go"}
+        if via == "messages":
+            kwargs = {"messages": history}
+        elif via == "put_back":
+            whole[:] = history
+            kwargs = {"messages": [*history[:-1], Message(role="assistant", content=[pay], stop_reason="tool_use")]}
+        elif via == "put_back_unread":
+            whole[:] = history
+            kwargs = {"messages": [*history[:-1], Message(role="assistant", content=[TextContent(text="one moment")])]}
+        elif via == "pre_hook":
+            preset[:] = history
+        events = [e async for e in alice(resume={approval.approval_id: True}, **kwargs)]
+        whole.clear()
+        preset.clear()
+        question = next(e for e in events if isinstance(e, InteractionEvent))
+        assert len(received) == 1
+        fresh(second.id, peer=membership)
+        await alice(prompt="go", resume={approval.approval_id: True, question.interaction_id: "yes"}).collect()
+        assert len(received) == 2 and received[0]["message_id"] == received[1]["message_id"]
+
+    @pytest.mark.parametrize("store", ["memory", "sqlite"])
+    @pytest.mark.parametrize("edit", ["takes_out", "empties", "unsets"])
+    async def test_a_send_an_override_edits_before_a_pause_goes_out_under_one_id(
+        self, monkeypatch, tmp_path, store, edit
+    ):
+        """The resume's override changes the memory, then asks the user something: the run pauses before the
+        handler stores its memory. A memory it pauses with (``takes_out``: the cut send taken out of the batch;
+        ``empties``: none) is stored, with the send ids matched to it, so the run that answers the question resumes
+        that memory whether the provider keeps live spans or serializes them. No memory (``unsets``) stores none:
+        the resume rebuilds it from the turn before, and the ids carried while resolving still match it. Either way
+        the peer never gets the message under a second id (review of #388: on SQLite the memory was rebuilt from
+        the turn before, the send was waiting again, and its id had been dropped)."""
+        from timbal.state import suspend
+        from timbal.state.tracing.providers import SqliteTracingProvider
+        from timbal.types.events import InteractionEvent
+
+        provider = (
+            SqliteTracingProvider.configured(_path=tmp_path / "traces.db")
+            if store == "sqlite"
+            else InMemoryTracingProvider
+        )
+
+        def begin(parent_id=None):
+            context = RunContext(parent_id=parent_id, tracing_provider=provider)
+            context._peer = membership
+            set_run_context(context)
+            set_call_id(None)
+            set_parent_call_id(None)
+            return context
+
+        received, answer = [], asyncio.Event()
+        remote_bob(monkeypatch, received, answer)
+        send = ToolUseContent(id="t-send", name="send_to_agent", input={"to": "bob", "message": "refund order 7"})
+        pay = ToolUseContent(id="t-pay", name="pay", input={})
+        asking, taking_out = [], []
+
+        class TakesItOut(Agent):
+            async def resolve_memory(self):
+                await super().resolve_memory()
+                span = get_run_context().current_span()
+                if taking_out and edit == "takes_out":
+                    span.memory = [*span.memory[:-1], Message(role="assistant", content=[pay], stop_reason="tool_use")]
+                elif taking_out:
+                    span.memory = [] if edit == "empties" else None
+                if asking:
+                    suspend({"question": "Go on?"})
+
+        batch = Message(role="assistant", content=[send, pay], stop_reason="tool_use")
+        asked: list = []  # the model sends once: from an emptied memory it would make the send again, a new message
+
+        def model(_messages):
+            asked.append(True)
+            return batch if len(asked) == 1 else "done"
+
+        alice = TakesItOut(
+            name="alice",
+            model=TestModel(handler=model),
+            tools=[Tool(name="pay", handler=lambda: "paid", requires_approval=True)],
+            tracing_provider=provider,
+        )
+        directory = AgentDirectory()
+        directory.add_remote("bob", RemotePeer(url="https://bots.example", session_id="s"))
+        membership = directory.join(ChatSession(alice), "alice")
+        context = begin()
+        stream = alice(prompt="go")
+        async for event in stream:
+            if isinstance(event, ApprovalEvent):
+                approval = event
+                await until(lambda: received)
+                break
+        await stream.aclose()
+        answer.set()
+        asking.append(True)
+        taking_out.append(True)
+        second = begin(context.id)
+        events = [e async for e in alice(prompt="go", resume={approval.approval_id: True})]
+        taking_out.clear()
+        question = next(e for e in events if isinstance(e, InteractionEvent))
+        begin(second.id)
+        out = await alice(prompt="go", resume={approval.approval_id: True, question.interaction_id: "yes"}).collect()
+        assert out.status.code == "success"
+        assert len({r["message_id"] for r in received}) == 1
+
+    async def test_a_compactor_that_asks_on_a_resume_reads_no_more_in_a_directory(self):
+        """A compactor asks the user something while a resume compacts its memory: in a directory the question goes
+        out after the one read of the paused run that resolving the memory made, as outside one (review of #388:
+        the pause read it again to match send ids to the memory, and with a slow store the turn timed out before
+        the question was shown)."""
+        from timbal.state import suspend
+        from timbal.types.events import InteractionEvent
+
+        class Counting(InMemoryTracingProvider):
+            reads = 0
+
+            @classmethod
+            async def get(cls, run_context):
+                Counting.reads += 1
+                return await super().get(run_context)
+
+        async def reads(in_a_directory: bool) -> int:
+            asking = []
+
+            def asks(memory):
+                if asking:
+                    suspend({"question": "Compact the history?"})
+                return memory
+
+            pay = Message(
+                role="assistant", content=[ToolUseContent(id="t-pay", name="pay", input={})], stop_reason="tool_use"
+            )
+            alice = Agent(
+                name="alice",
+                model=TestModel(responses=[pay, "done"]),
+                tools=[Tool(name="pay", handler=lambda: "paid", requires_approval=True)],
+                memory_compaction=asks,
+                memory_compaction_ratio=0,
+                tracing_provider=Counting,
+            )
+            membership = None
+            if in_a_directory:
+                directory = AgentDirectory()
+                directory.add_remote("bob", RemotePeer(url="https://bots.example", session_id="s"))
+                membership = directory.join(ChatSession(alice), "alice")
+
+            def begin(parent_id=None):
+                context = RunContext(parent_id=parent_id, tracing_provider=Counting)
+                context._peer = membership
+                set_run_context(context)
+                set_call_id(None)
+                set_parent_call_id(None)
+                return context
+
+            context = begin()
+            events = [e async for e in alice(prompt="go")]
+            approval = next(e for e in events if isinstance(e, ApprovalEvent))
+            asking.append(True)
+            begin(context.id)
+            Counting.reads = 0
+            events = [e async for e in alice(prompt="go", resume={approval.approval_id: True})]
+            assert any(isinstance(e, InteractionEvent) for e in events)
+            return Counting.reads
+
+        assert await reads(in_a_directory=True) == await reads(in_a_directory=False)
 
     def test_a_recipient_loop_that_closes_before_running_the_receive_settles_the_sender(self, caplog):
         """[P2] The hand-over succeeded while the recipient's loop was stopping, and the loop closed before its next
