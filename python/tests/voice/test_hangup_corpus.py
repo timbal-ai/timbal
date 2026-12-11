@@ -182,10 +182,10 @@ CORPUS = [
     ("Mañana nos vemos.", "goodbye", True),  # was: retract, False
     ("Eso es todo, nos vemos.", "goodbye", True),  # was: retract, False
     ("Eso es todo nos vemos", "goodbye", True),  # was: retract, False
-    ("Hablamos.", "pending", False),  # was: retract, False
+    ("Hablamos.", "goodbye", True),  # was: retract, False
     ("Hablamos luego.", "goodbye", True),  # was: retract, False
     ("Hablamos mañana.", "goodbye", True),  # was: retract, False
-    ("Gracias, hablamos.", "pending", False),  # was: retract, False
+    ("Gracias, hablamos.", "goodbye", True),  # was: retract, False
     ("Gracias, hablamos luego.", "goodbye", True),  # was: retract, False
     ("Venga, adiós.", "goodbye", True),
     ("Venga, hasta luego.", "goodbye", True),
@@ -204,7 +204,6 @@ CORPUS = [
     ("Que vaya bien, adiós.", "goodbye", True),
     ("Que tengas buen día, adiós.", "goodbye", True),
     ("Que tengas un buen día, hasta luego.", "goodbye", True),
-    ("Buenas noches.", "retract", False),
     ("Buenas noches, hasta mañana.", "goodbye", True),  # was: retract, False
     ("Igualmente, adiós.", "goodbye", True),
     ("Igualmente, hasta luego.", "goodbye", True),
@@ -323,7 +322,6 @@ CORPUS = [
     ("Okay, speak again.", "retract", False),
     ("Sorry, speak again.", "retract", False),
     ("Yes, talk tomorrow.", "goodbye", True),  # was: retract, False
-    ("I can't do it until Monday so talk Monday", "goodbye", True),  # was: retract, False
     ("We can do it, talk tomorrow", "goodbye", True),  # was: retract, False
     # Asked: a farewell word or a bare "see you" still parts; a farewell that says when is a proposal or a check, and
     # "¿Nos vemos?" alone proposes a meeting.
@@ -375,7 +373,7 @@ CORPUS = [
     ("hasta el lu", "pending", False),  # was: retract, False
     ("Okay, talk to", "pending", False),  # was: retract, False
     ("thanks talk to you la", "pending", False),  # was: retract, False
-    ("Hablamos", "pending", False),  # was: retract, False
+    ("Hablamos", "goodbye", True),  # was: retract, False
     ("Hablamos lue", "pending", False),  # was: retract, False
     ("Thanks for calling see", "retract", False),
     ("Thanks for calling see you", "goodbye", True),
@@ -426,8 +424,6 @@ CORPUS = [
     ("Thanks and see you later", "goodbye", True),  # was: retract, False
     ("Come and see you tomorrow", "retract", False),
     ("I'll come by and see you tomorrow", "retract", False),
-    ("I hope to see you soon", "retract", False),
-    ("Hope to see you soon.", "retract", False),
     ("I will see you tomorrow.", "goodbye", True),  # was: retract, False
     ("We will see you tomorrow.", "goodbye", True),  # was: retract, False
     ("She will see you tomorrow.", "retract", False),
@@ -444,7 +440,7 @@ CORPUS = [
     ("Thanks bye see you", "goodbye", True),
     ("Glad to see you.", "retract", False),  # was: goodbye, True
     ("Never mind see you", "goodbye", True),
-    ("Please see you", "goodbye", True),
+    ("Please see you", "retract", False),  # was: goodbye, True
     ("He said see you later.", "retract", False),
     ("Actually, that's it for now. Bye.", "goodbye", True),  # was: retract, False
     ("Actually, I need to change my address. Bye.", "retract", False),
@@ -476,15 +472,15 @@ CORPUS = [
     ("Moltes gràcies fins aviat", "goodbye", True),  # was: retract, False
     ("Vale hasta mañana", "goodbye", True),  # was: retract, False
     ("Claro hasta el lunes", "goodbye", True),  # was: retract, False
-    ("Sí hasta mañana", "retract", False),
-    ("Bueno hasta mañana", "retract", False),
-    ("Pues nada hasta mañana", "retract", False),
+    ("Sí hasta mañana", "goodbye", True),  # was: retract, False
+    ("Bueno hasta mañana", "goodbye", True),  # was: retract, False
+    ("Pues nada hasta mañana", "goodbye", True),  # was: retract, False
     ("Adiós hasta mañana", "goodbye", True),  # was: retract, False
-    ("Gracias por todo hasta mañana", "retract", False),
-    ("Hasta mañana gracias", "retract", True),  # was: retract, False
-    ("Vale hasta mañana gracias", "retract", True),  # was: retract, False
+    ("Gracias por todo hasta mañana", "goodbye", True),  # was: retract, False
+    ("Hasta mañana gracias", "goodbye", True),  # was: retract, False
+    ("Vale hasta mañana gracias", "goodbye", True),  # was: retract, False
     ("Molt bé fins ara gràcies", "retract", False),
-    ("Fins ara, gràcies.", "retract", False),
+    ("Fins ara, gràcies.", "goodbye", True),  # was: retract, False
     ("Gracias, hasta mañana?", "retract", False),
     ("¿Vale, adiós?", "retract", True),
     ("Okay, bye?", "retract", True),
@@ -498,8 +494,8 @@ CORPUS = [
     ("Let's talk tomorrow.", "retract", False),
     ("We can talk tomorrow.", "retract", False),
     ("Lo hablamos mañana.", "retract", False),
-    ("Mañana hablamos.", "retract", False),
-    ("Pues nada, hablamos.", "retract", False),
+    ("Mañana hablamos.", "goodbye", True),  # was: retract, False
+    ("Pues nada, hablamos.", "goodbye", True),  # was: retract, False
     ("Vale, hablamos mañana.", "goodbye", True),  # was: retract, False
     ("No tengo nada hasta luego.", "goodbye", True),
     ("Hasta la vista.", "goodbye", True),
@@ -507,24 +503,114 @@ CORPUS = [
     ("Thanks, see you again.", "goodbye", True),  # was: retract, False
     ("I'll never see you again.", "retract", False),
     ("Okay catch you later", "goodbye", True),  # was: retract, False
-    ("Talk again soon.", "retract", False),
+    # Round two. A farewell phrase ends the call only with closing words around it in its clause: "vale" before
+    # "hasta" in "la oferta vale", a subject and a modal before "see you".
+    ("La oferta vale hasta el lunes.", "retract", False),
+    ("El presupuesto vale hasta la semana que viene.", "retract", False),
+    ("Esto no vale hasta el lunes.", "retract", False),
+    ("El cupón vale hasta mañana.", "retract", False),
+    ("Mi bono vale hasta el domingo.", "retract", False),
+    ("Me va molt bé fins demà.", "retract", False),
+    ("Mañana hasta el lunes", "retract", False),
+    ("Va hasta el lunes", "retract", False),
+    ("Si nos vemos mañana", "retract", False),
+    ("Hablamos español", "retract", False),
+    ("My wife will probably see you tomorrow.", "retract", False),
+    ("The doctor will probably see you tomorrow.", "retract", False),
+    ("My wife will see you tomorrow.", "retract", False),
+    ("My son can only see you on Monday.", "retract", False),
+    ("She can maybe see you next week.", "retract", False),
+    ("He'll definitely see you tomorrow.", "retract", False),
+    ("The nurse will then see you on Monday.", "retract", False),
+    ("They might actually see you tomorrow.", "retract", False),
+    ("Ana can only see you on Friday.", "retract", False),
+    ("Ana see you later.", "retract", False),
+    ("Let Ana see you tomorrow.", "retract", False),
+    ("My parents see you on Sunday.", "retract", False),
+    ("When does the doctor see you tomorrow", "retract", False),
+    ("Can I come in and see you tomorrow", "retract", False),
+    ("Can I come down and see you tomorrow", "retract", False),
+    ("Can I come back and see you tomorrow", "retract", False),
+    ("Can I come over and see you tomorrow", "retract", False),
+    ("Could my wife come down and see you on Friday", "retract", False),
+    ("I'll come back and see you on Monday.", "retract", False),
+    ("Can we pop in and see you next week", "retract", False),
+    ("I'll probably see you tomorrow", "retract", False),
+    ("See you tomorrow and", "retract", False),
+    # Closing words on both sides of a farewell.
+    ("I'll see you tomorrow then, bye", "goodbye", True),
+    ("I'll see you tomorrow then.", "goodbye", True),  # was: retract, False
+    ("Bueno, pues hasta mañana.", "goodbye", True),  # was: retract, False
+    ("Pues hasta mañana.", "goodbye", True),  # was: retract, False
+    ("Venga hasta mañana.", "goodbye", True),  # was: retract, False
+    ("Gràcies i fins demà", "goodbye", True),  # was: retract, False
+    ("Hasta luego gracias", "goodbye", True),  # was: retract, True
+    ("Adiós gracias", "goodbye", True),  # was: retract, True
+    ("Bye thanks", "goodbye", True),  # was: retract, True
+    ("Bye guys", "goodbye", True),  # was: retract, False
+    ("Bye, and thanks", "goodbye", True),  # was: retract, False
+    ("See you tomorrow and thanks again", "goodbye", True),  # was: retract, False
+    ("Bye, have a nice day.", "goodbye", True),  # was: retract, False
+    ("See you tomorrow, take care.", "goodbye", True),  # was: retract, False
+    # "Actually" opening "no thanks"; a negation that is not the marker's.
+    ("Actually, no thanks. Bye.", "goodbye", True),  # was: retract, False
+    ("Actually no thank you, bye.", "goodbye", True),  # was: retract, False
+    ("Actually, thanks, bye.", "retract", False),
+    ("No me queda otra cosa, gracias. Adiós.", "goodbye", True),  # was: retract, False
+    ("I don't need one more thing, bye.", "goodbye", True),  # was: retract, False
+    ("Never mind one more thing bye", "retract", False),
+    ("No quiero molestar pero tengo otra cosa, adiós.", "retract", False),
+    ("I don't know one more thing bye", "retract", False),
+    ("No entiendo una cosa, adiós.", "retract", False),
+    ("No sé si hay otra cosa, adiós.", "retract", False),
+    ("Nadie me dijo otra cosa, adiós.", "retract", False),
+    ("Gracias, no hay de qué, una cosa más, adiós.", "retract", False),
+    ("I didn't know, one more thing, bye.", "retract", False),
+    # A farewell, then more of the sentence.
+    ("Gracias hasta el lunes no puedo ir", "retract", False),
+    ("Vale hasta mañana tengo que llamar al banco", "retract", False),
+    ("Vale hasta mañana no me llega el pedido", "retract", False),
+    ("Gracias hasta mañana tengo tiempo para pagar", "retract", False),
+    ("Claro hasta el lunes no abren verdad", "retract", False),
+    ("Vale hasta que no me llegue el paquete no pago", "retract", False),
+    ("Okay see you tomorrow at the clinic with my son", "retract", False),
+    ("Thanks see you on Monday for the appointment right", "retract", False),
+    ("Molt bé fins demà no tinc temps", "retract", False),
+    ("Gràcies fins aviat no ho sé", "retract", False),
+    ("Actually that's all I need to change the address", "retract", False),
+    ("Actually that's all wrong I need another date", "retract", False),
+    ("Actually nothing else but can you email me", "retract", False),
+    ("Actually never mind the date I need to change the address", "retract", False),
+    ("No tengo otra cosa que hacer pero espera", "retract", False),
+    # Known gaps closed by round two.
+    ("Bye for now.", "goodbye", True),  # was: retract, False
+    ("Ok bye then.", "goodbye", True),  # was: retract, False
+    ("Adéu, gràcies.", "goodbye", True),  # was: retract, False
+    ("Venga, hablamos.", "goodbye", True),  # was: retract, False
+    ("The kids see you on Monday.", "retract", False),
 ]
 
-# Wrong today, with the label they should have. Missed goodbyes keep the call up; "The kids see you on Monday" ends
-# it: a noun subject before "see you" is not told from a closing by the words before it.
+# Wrong today, with the label they should have: each a goodbye missed, which keeps the call up until the caller says
+# one the classifier knows. A farewell phrase with anything but closing words in its clause is not a goodbye, and a
+# goodbye said that way is one of these.
 KNOWN_GAPS = [
+    # Not farewells of their own: a wish, a greeting that also parts, "now" ("see you now" is "right now").
     ("Goodnight.", "goodbye", True),
     ("Good night.", "goodbye", True),
+    ("Buenas noches.", "goodbye", True),
     ("Bye now.", "goodbye", True),
-    ("Bye for now.", "goodbye", True),
-    ("Ok bye then.", "goodbye", True),
     ("Have a good one.", "goodbye", True),
     ("Take care.", "goodbye", True),
-    ("Adéu, gràcies.", "goodbye", True),
+    # Catalan weekdays are not a "when".
     ("Fins dilluns.", "goodbye", True),
     ("Fins dilluns vinent.", "goodbye", True),
-    ("Venga, hablamos.", "goodbye", True),
-    ("The kids see you on Monday.", "retract", False),
+    # "hope to" makes "see you" the object of a verb, and "again" is not a "when" for "talk" ("speak again" asks the
+    # agent to talk).
+    ("Hope to see you soon.", "goodbye", True),
+    ("I hope to see you soon", "goodbye", True),
+    ("Talk again soon.", "goodbye", True),
+    # A sentence and a farewell in one clause, with no punctuation between.
+    ("I can't do it until Monday so talk Monday", "goodbye", True),
 ]
 
 

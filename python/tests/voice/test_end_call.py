@@ -1133,7 +1133,6 @@ class TestHangupUtterance:
             "La tienda está cerrada de noche hasta mañana.",
             "Estoy todo el día hasta mañana.",
             "Lo tengo todo hasta el lunes.",
-            "Bueno hasta mañana",
             # "fins ara" is also "so far".
             "Molt bé fins ara.",
             # "speak again" / "talk again" ask the agent to say it again.
@@ -1211,6 +1210,76 @@ class TestHangupUtterance:
         assert not _caller_ends_call(text)
 
     @pytest.mark.parametrize(
+        "text",
+        [
+            # Anything but closing words in a farewell phrase's clause makes it part of a sentence. Each of these
+            # ended the call: the word right before the phrase was an acknowledgement ("vale" in "la oferta vale"),
+            # or not one of the words listed as tying "see you" into a sentence ("probably", "only", "down and").
+            "La oferta vale hasta el lunes.",
+            "El presupuesto vale hasta la semana que viene.",
+            "Esto no vale hasta el lunes.",
+            "My wife will probably see you tomorrow.",
+            "My son can only see you on Monday.",
+            "She can maybe see you next week.",
+            "He'll definitely see you tomorrow.",
+            "Can I come in and see you tomorrow",
+            "Can I come down and see you tomorrow",
+            "Can I come back and see you tomorrow",
+            "The kids see you on Monday.",
+            # A subject and a modal are not closing words either.
+            "I'll probably see you tomorrow",
+            # Nor what follows the phrase, a join left open included.
+            "Okay see you tomorrow at the clinic with my son",
+            "Vale hasta mañana tengo que llamar al banco",
+            "See you tomorrow and",
+        ],
+    )
+    def test_a_farewell_phrase_with_more_than_closing_words_in_its_clause_does_not_end_the_call(
+        self, text: str
+    ) -> None:
+        assert _hangup_utterance_kind(text) == "retract"
+        assert not _caller_ends_call(text)
+
+    @pytest.mark.parametrize(
+        "text",
+        [
+            # Closing words before and after a farewell in its clause, or after it in clauses of their own. Each was
+            # a retract: one with words after the farewell ended the call at the gate, yet took back a hangup
+            # already open.
+            "Hasta mañana gracias",
+            "Vale hasta mañana gracias",
+            "Hasta luego gracias",
+            "Bye thanks",
+            "Bye, and thanks",
+            "Bye for now.",
+            "Ok bye then.",
+            "Adéu, gràcies.",
+            "Fins ara, gràcies.",
+            "See you tomorrow, take care.",
+            "Bueno hasta mañana",
+            "Sí hasta mañana",
+            "Pues nada hasta mañana",
+            "Gracias por todo hasta mañana",
+            "Bueno, pues hasta mañana.",
+            "Venga hasta mañana.",
+            "Gràcies i fins demà",
+            # "Hablamos" parts on its own, as "nos vemos" does.
+            "Mañana hablamos.",
+            "Pues nada, hablamos.",
+            # Guards: closing words before it, as before.
+            "Thanks mate see you",
+            "cheers see you",
+            "Thanks and see you later",
+            "I'll see you tomorrow then, bye",
+            "I'll see you tomorrow then.",
+            "Okay that's it see you",
+        ],
+    )
+    def test_a_farewell_with_closing_words_around_it_ends_the_call(self, text: str) -> None:
+        assert _hangup_utterance_kind(text) == "goodbye"
+        assert _caller_ends_call(text)
+
+    @pytest.mark.parametrize(
         ("text", "kind"),
         [
             # Partials of a farewell phrase are still growing into a goodbye.
@@ -1236,6 +1305,10 @@ class TestHangupUtterance:
             ("Al", True),
             ("Oka", True),
             ("vale gracias ad", True),
+            # Closing words after the farewell in its clause answer it too; a sentence around a farewell does not.
+            ("Hasta mañana gracias", True),
+            ("Bye thanks", True),
+            ("La oferta vale hasta el lunes.", False),
             ("Wait.", False),
             ("No.", False),
             ("What's my order?", False),
@@ -1266,6 +1339,10 @@ class TestHangupUtterance:
             "Actually, I'm good. Bye.",
             "Actually, never mind. Bye.",
             "Oh, actually, that's all, thanks. Bye.",
+            # "no thanks" and "no thank you" are closings: "no" and "thanks" were passed over before they were looked
+            # for. Also in the clause of "actually".
+            "Actually, no thanks. Bye.",
+            "Actually no thank you, bye.",
             # Negated by a verb's "no" or a "no" after it, not only by "ninguna" / "ni" right before: each kept the
             # call up.
             "Otra cosa no, gracias. Adiós.",
@@ -1274,6 +1351,8 @@ class TestHangupUtterance:
             "Nada, otra cosa no. Gracias, adiós.",
             "I don't have one more question, bye.",
             "There isn't another thing. Bye.",
+            "I don't need one more thing, bye.",
+            "No me queda otra cosa, gracias. Adiós.",
         ],
     )
     def test_a_retract_word_used_as_an_everyday_word_does_not_keep_the_call_up(self, text: str) -> None:
@@ -1314,6 +1393,11 @@ class TestHangupUtterance:
             "No I have one more question bye",
             "Una cosa no entiendo, adiós.",
             "Una cosa nada más, gracias. Adiós.",
+            # A negation of another verb, further back in the clause: each ended the call.
+            "Never mind one more thing bye",
+            "No quiero molestar pero tengo otra cosa, adiós.",
+            "I don't know one more thing bye",
+            "No entiendo una cosa, adiós.",
         ],
     )
     def test_a_retract_said_as_one_still_keeps_the_call_up(self, text: str) -> None:
@@ -1721,7 +1805,14 @@ class TestHangupFillerAndRearm:
         assert session.closed
 
     @pytest.mark.parametrize(
-        "line", ["Pero no puedo hacer nada hasta el lunes.", "Molt bé fins ara.", "Please speak again."]
+        "line",
+        [
+            "Pero no puedo hacer nada hasta el lunes.",
+            "Molt bé fins ara.",
+            "Please speak again.",
+            "La oferta vale hasta el lunes.",
+            "My wife will probably see you tomorrow.",
+        ],
     )
     async def test_a_statement_ending_on_a_farewell_phrase_cancels_an_open_hangup(self, line: str) -> None:
         # A preposition farewell after a word of the sentence ("nada hasta el lunes") answered the goodbye: the call
