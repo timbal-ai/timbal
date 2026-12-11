@@ -1731,11 +1731,20 @@ class Runnable(ABC, BaseModel):
         }
         # What this gate is, among those the run being continued left waiting: this tool call's. The approval
         # id alone is the call's path and arguments, which a second, identical call shares.
-        waited = (approval_id, tool_call_id)
+        async def _pending_claim() -> tuple[str, str] | None:
+            waiting = await run_context._left_waiting()
+            claim = waiting.get((approval_id, tool_call_id))
+            if claim is None and bound and waiting:
+                # A pre-upgrade trace can identify the outstanding call under its old id.
+                # This recovers only its durable claim. Answers still need the current public id.
+                claim = waiting.get((_approval_id_for(span.path, input_dump), tool_call_id))
+            return claim
+
         approval_resolution = None
         approval_cancel: Cancel | None = None
         granted_by: ApprovalGrant | None = None
-        if approval_id in run_context._resume_values:
+        reapproval = span._reapproval
+        if approval_id in run_context._resume_values and (reapproval is None or approval_id in reapproval.issued_cards):
             run_context._used_resume_ids.add(approval_id)
             raw_resume = run_context._resume_values[approval_id]
             # A Cancel value aborts the whole run rather than approving or
@@ -1762,7 +1771,12 @@ class Runnable(ABC, BaseModel):
         # No explicit answer for this call: an earlier "don't ask again" in this
         # session may cover it. An explicit resume value always wins — a human who
         # declined *this* call after remembering the tool meant this call.
-        if approval_resolution is None and approval_cancel is None and approval_decision.grantable:
+        if (
+            reapproval is None
+            and approval_decision.grantable
+            and approval_resolution is None
+            and approval_cancel is None
+        ):
             granted_by = await self._find_approval_grant(run_context, grant_key)
             if granted_by is not None:
                 approval_resolution = ApprovalResolution(
@@ -1794,17 +1808,23 @@ class Runnable(ABC, BaseModel):
         # any later duplicate (resolve or cancel) stops here. A grant claims
         # only a gate that was left waiting: a fresh call it approves has
         # nothing to race for.
-        async def _claim() -> bool:
+        async def _claim(*, only_if_waiting: bool = False) -> bool:
             """Claim the gate for this run; False (and the span closed as already claimed) when another run did."""
             if run_context._tracing_provider is None:
                 return True
             # Under the run the gate first waited in, not always the one this run continues: a partial resume
             # carries an unanswered gate forward, and it then waits in both runs. Runs continuing either one
             # must be after the same claim.
-            waiting = await run_context._left_waiting()
-            claimed = await run_context._tracing_provider.claim_approval(
-                waiting.get(waited) or (str(run_context.parent_id) if run_context.parent_id else None),
+            pending = await _pending_claim()
+            if pending is None and only_if_waiting:
+                return True
+            claim_run, claim_id = pending or (
+                str(run_context.parent_id) if run_context.parent_id else None,
                 approval_id,
+            )
+            claimed = await run_context._tracing_provider.claim_approval(
+                claim_run,
+                claim_id,
                 str(run_context.id),
             )
             if not claimed:
@@ -1827,9 +1847,8 @@ class Runnable(ABC, BaseModel):
         if approval_resolution is not None or approval_cancel is not None:
             # A grant claims too when it resolves a gate the run this one continues left waiting: that call
             # is being run again here, and another run continuing the same one would find the same grant.
-            if granted_by is None or waited in await run_context._left_waiting():
-                if not await _claim():
-                    return False, None, validated_input
+            if not await _claim(only_if_waiting=granted_by is not None):
+                return False, None, validated_input
 
         if approval_cancel is not None:
             run_context.update_usage("approvals:cancelled", 1)
@@ -1842,7 +1861,7 @@ class Runnable(ABC, BaseModel):
 
         # Nobody answered this call yet: the agent's reviewer (if it has one) may, before a person is asked.
         review = None
-        if approval_resolution is None:
+        if approval_resolution is None and reapproval is None:
             hidden = redaction_active and await dump(redacted_input) != input_dump
             review = await self._review_gate(approval_decision, redacted_input, span, run_context, hidden=hidden)
             if review is not None:
@@ -1854,7 +1873,7 @@ class Runnable(ABC, BaseModel):
                     # like a person's answer, so the call runs at most once. The run that loses a claim
                     # stops there (see ``RunCancelled``), so what would follow is not done twice either.
                     # A call that waited nowhere has nothing to race for.
-                    if waited in await run_context._left_waiting() and not await _claim():
+                    if not await _claim(only_if_waiting=True):
                         return False, None, validated_input
                     approved = review.verdict == "approve"
                     approval_resolution = ApprovalResolution(
@@ -1868,9 +1887,12 @@ class Runnable(ABC, BaseModel):
         if approval_resolution is None:
             # Waiting again in a run that continues one it already waited in: it keeps the run it first
             # waited in (see ``_claim``), for whoever continues this run to claim it under.
-            carried = (await run_context._left_waiting()).get(waited)
+            carried = await _pending_claim()
             if carried is not None:
-                span.metadata["approval"]["pending_since"] = carried
+                original_run, original_id = carried
+                span.metadata["approval"]["pending_since"] = original_run
+                if original_id != approval_id:
+                    span.metadata["approval"]["claim_id"] = original_id
             # Status/output MUST be set BEFORE the caller yields the event.
             # If the consumer breaks the stream right after seeing the
             # ApprovalEvent, GeneratorExit fires at the yield and we'd
@@ -1989,6 +2011,9 @@ class Runnable(ABC, BaseModel):
             span._input_dump = await dump(span.input)
             span.metadata["approval"]["effective_input"] = span.input
 
+        if reapproval is not None:
+            reapproval.approved = True
+            span._reapproval = None
         return True, None, validated_input
 
     async def _review_gate(
@@ -2776,6 +2801,12 @@ class Runnable(ABC, BaseModel):
                             )
                     if not proceed:
                         return
+
+            if span._reapproval is not None:
+                raise ValueError(
+                    "This paused call did not record its project endpoint or caller. The current tool does not "
+                    "require approval, so the call was not run. Make a new call if it is still needed."
+                )
 
             # One foreground budget covers both hooks and the handler. The
             # approval gate and runs spawned directly in the background are

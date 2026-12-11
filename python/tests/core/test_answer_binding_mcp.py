@@ -83,9 +83,8 @@ def reset():
     set_run_context(None)
 
 
-def fresh():
-    """A run that continues nothing: the caller holds the history."""
-    set_run_context(RunContext(tracing_provider=InMemoryTracingProvider))
+def fresh(parent_id=None):
+    set_run_context(RunContext(parent_id=parent_id, tracing_provider=InMemoryTracingProvider))
     set_call_id(None)
     set_parent_call_id(None)
 
@@ -154,3 +153,187 @@ async def test_an_elicitations_answer_is_the_servers_it_was_given_for(servers, r
     finally:
         for server in servers:
             await server.close()
+
+
+@pytest.mark.parametrize(
+    "tool_name,event_type,id_field",
+    [
+        ("delete_thing", ApprovalEvent, "approval_id"),
+        ("swap", InteractionEvent, "interaction_id"),
+    ],
+)
+async def test_project_cards_follow_the_route_at_invocation(servers, monkeypatch, tool_name, event_type, id_field):
+    # Keep the discovery route fixed. Each independent turn selects its caller while the model
+    # is running, after discovery and before the tool starts. The local server only provides its schema and prompt.
+    credentials = {"Authorization": "discovery"}
+    monkeypatch.setattr(
+        "timbal.platform.utils._resolve_url_and_headers", lambda *_: ("https://project", credentials.copy())
+    )
+    monkeypatch.setattr(MCPServer, "_new_project_server", lambda *_: servers[0].model_copy())
+    service = MCPServer(transport="http", service="api", approval="destructive")
+
+    async def card_for(caller):
+        credentials["Authorization"] = "discovery"
+
+        def choose(_messages):
+            credentials["Authorization"] = caller
+            return call(tool_name, item="x")
+
+        fresh()
+        agent = Agent(
+            name="bot", model=TestModel(handler=choose), tools=[service], tracing_provider=InMemoryTracingProvider
+        )
+        events, _ = await collect(agent, prompt="go")
+        (card,) = [event for event in events if isinstance(event, event_type)]
+        return getattr(card, id_field)
+
+    try:
+        first = await card_for("alice")
+        assert await card_for("alice") == first
+        assert await card_for("bob") != first
+    finally:
+        await service.close()
+
+
+@pytest.fixture
+async def legacy_project(servers, monkeypatch):
+    import hashlib
+    import json
+
+    from timbal.core import runnable
+
+    caller = "alice"
+    monkeypatch.setattr(
+        "timbal.platform.utils._resolve_url_and_headers", lambda *_: ("https://project", {"Authorization": caller})
+    )
+    monkeypatch.setattr(
+        MCPServer,
+        "_new_project_server",
+        lambda _self, _url, headers: servers[0 if headers["Authorization"] == "alice" else 1].model_copy(),
+    )
+    service = MCPServer(transport="http", service="api", approval="all")
+    configured = ("mcp", None, "http", "api", None, None, (), [], [], None)
+    digest = hashlib.sha256(json.dumps(configured, separators=(",", ":")).encode()).hexdigest()[:16]
+
+    async def park(tool="delete_thing", recorded="legacy"):
+        nonlocal caller
+        fresh()
+        agent = bot(service, call(tool, item="x"))
+        # Write the parent as the released SDK did, including the id on its approval span and waiting_on card.
+        with monkeypatch.context() as legacy:
+            old_identity = configured if recorded == "legacy" else (*configured, "other")
+            legacy.setattr(MCPServer, "_provider_identity", lambda _self: old_identity)
+            legacy.setattr(runnable, "_call_bindings", lambda *_: None)
+            events, parked = await collect(agent, prompt="go")
+        (approval,) = [e for e in events if isinstance(e, ApprovalEvent)]
+        _, root = memory_of(parked)
+        record = root.metadata["paused_calls"]
+        (call_id,) = record["bindings"]
+        assert record["waiting_on"][call_id] == [approval.approval_id]
+        if recorded == "legacy":
+            assert record["bindings"][call_id] == f"tool@{digest}"
+        caller = "bob"
+        return parked, approval
+
+    wire_calls = []
+    begin_call = MCPServer._begin_call
+
+    def observe(server, name):
+        wire_calls.append(name)
+        return begin_call(server, name)
+
+    monkeypatch.setattr(MCPServer, "_begin_call", observe)
+    try:
+        yield service, park, wire_calls
+    finally:
+        await service.close()
+        for server in servers:
+            await server.close()
+
+
+@pytest.mark.parametrize(
+    "recorded,policy,expects_card",
+    [
+        ("legacy", "destructive", True),
+        ("legacy", None, False),
+        ("legacy", lambda _tool, args: args["item"] == "x", True),
+        ("legacy", lambda _tool, args: args["item"] != "x", False),
+        ("another_server", "destructive", False),
+    ],
+    ids=["gated", "ungated", "policy-requires-approval", "policy-skips-approval", "different-server"],
+)
+async def test_legacy_project_call_requires_explicit_approval_on_the_current_route(
+    legacy_project, monkeypatch, recorded, policy, expects_card
+):
+    """Resume a pending call whose original approval predates endpoint and credential binding."""
+    from timbal.core.runnable import Runnable
+
+    async def unexpected_grant(*_args):
+        pytest.fail("A legacy route's replay looked up a session grant")
+
+    service, park, wire_calls = legacy_project
+    parked, approval = await park(recorded=recorded)
+    service.approval = policy
+    monkeypatch.setattr(Runnable, "_find_approval_grant", staticmethod(unexpected_grant))
+    agent = Agent(
+        name="bot",
+        model=TestModel(responses=["done"]),
+        tools=[service],
+        approval_reviewer=lambda _request: "approve",
+        tracing_provider=InMemoryTracingProvider,
+    )
+    fresh(parked.run_id)
+    events, out = await collect(agent, prompt="go", resume={approval.approval_id: True})
+    memory, _ = memory_of(out)
+    assert wire_calls == []
+    if recorded == "another_server":
+        assert any("this call was made for" in r for r in results(memory))
+    elif expects_card:
+        assert out.status.reason == "approval_required" and not results(memory)
+        (replacement,) = [event for event in events if isinstance(event, ApprovalEvent)]
+        assert replacement.approval_id != approval.approval_id
+        fresh(out.run_id)
+        events, out = await collect(agent, prompt="go", resume={})
+        (again,) = [event for event in events if isinstance(event, ApprovalEvent)]
+        assert again.approval_id == replacement.approval_id and wire_calls == []
+        if policy == "destructive":
+            # The gate can also disappear after the operator has seen the replacement card.
+            service.approval = None
+            fresh(out.run_id)
+            _, refused = await collect(bot(service), prompt="go", resume={replacement.approval_id: True})
+            assert any("call was not run" in result for result in results(memory_of(refused)[0]))
+            assert wire_calls == []
+            service.approval = policy
+        fresh(out.run_id)
+        _, out = await collect(agent, prompt="go", resume={replacement.approval_id: True})
+        memory, _ = memory_of(out)
+        assert out.status.code == "success" and "deleted x on b" in results(memory)
+        assert wire_calls == ["delete_thing"]
+    else:
+        assert any("call was not run" in r for r in results(memory))
+        if policy is None:
+            fresh()
+            _, new_call = await collect(bot(service, call("delete_thing", item="x")), prompt="go")
+            assert "deleted x on b" in results(memory_of(new_call)[0])
+            assert wire_calls == ["delete_thing"]
+
+
+async def test_reapproved_project_call_can_resume_a_followup_question(legacy_project):
+    service, park, wire_calls = legacy_project
+    parked, old_card = await park("swap")
+    fresh(parked.run_id)
+    events, pending = await collect(bot(service), prompt="go", resume={old_card.approval_id: True})
+    (approval,) = [event for event in events if isinstance(event, ApprovalEvent)]
+    assert wire_calls == []
+
+    fresh(pending.run_id)
+    events, pending = await collect(bot(service), prompt="go", resume={approval.approval_id: True})
+    (question,) = [event for event in events if isinstance(event, InteractionEvent)]
+    assert pending.status.reason == "input_required" and wire_calls == ["swap"]
+
+    # The call is now bound to the approved caller and follows the current policy.
+    service.approval = None
+    fresh(pending.run_id)
+    _, out = await collect(bot(service), prompt="go", resume={question.interaction_id: {"confirm": True}})
+    assert out.status.code == "success" and "swapped x on b: accept" in results(memory_of(out)[0])
+    assert wire_calls == ["swap", "swap"]

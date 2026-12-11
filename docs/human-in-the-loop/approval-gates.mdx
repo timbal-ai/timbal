@@ -254,6 +254,8 @@ Inside an agent, the id also holds whose tool the call is when it is not one you
 
 A tool set is told apart by its configuration, so keep it the same between the pause and the resume. An `MCPServer` is its name, transport, address, headers, environment and auth: a header that holds a token minted for each request (or each process) makes it another server at every resume, and the call asks again each time. Put such a credential in an `httpx.Auth` that defines `_provider_identity()` (returning what stays the same, such as the account), or give your own `ToolSet` a `_provider_identity()` that leaves out what changes.
 
+With JSONL or SQLite tracing, a replacement card for a pre-upgrade approval keeps the original durable claim. If two workers resume the same paused call, only one can complete it. Tool-set configuration mappings can be rebuilt in a different key order on subsequent resumes.
+
 For irreversible operations (money movement, destructive deletes) where every call must require a fresh decision, include a unique value in the input so each call derives a distinct `approval_id`, typically an `idempotency_key: str` parameter with `default_params={"idempotency_key": lambda: str(uuid4())}`. Timbal evaluates the callable per-invocation.
 
 ## Approvals in workflows

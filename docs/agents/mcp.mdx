@@ -71,6 +71,16 @@ run whose credential changes (a refreshed token) gets a new one. Calls outside a
 run open and close their own. Discovery does not invoke application tools, and
 tool approvals still apply.
 
+Project MCP approvals and elicitation answers follow the resolved endpoint and caller credential.
+Rotating the credential changes the binding, even for the same account. If the endpoint or
+credential changes after approval and before execution, the tool returns an error so the agent
+can make a fresh call.
+
+Older runs recorded only the project service configuration. When you resume one of these
+pending calls with `parent_id`, a gated tool issues a new approval card for the current endpoint
+and caller. You must answer that card even when a session grant or approval reviewer is configured.
+If the current policy skips approval for the call, Timbal refuses it before sending it to the server.
+
 ## Configuration
 
 | Field | Transport | Description |

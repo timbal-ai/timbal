@@ -7,7 +7,7 @@ from typing import TYPE_CHECKING, Any
 from ...types.message import Message
 from ...utils import transform_schema
 from .effort import normalize_responses_params
-from .prompt_cache import apply_openai_prompt_cache_key, openai_responses_instructions
+from .prompt_cache import SystemPrompt, apply_openai_prompt_cache_key, openai_responses_instructions, system_prompt_text
 
 if TYPE_CHECKING:
     from pydantic import BaseModel
@@ -114,7 +114,7 @@ def prepare_responses_request(
     client: Any,
     model_name: str,
     request_headers: dict[str, str],
-    system_prompt: str | None,
+    system_prompt: str | SystemPrompt | None,
     messages: list[Message],
     tools: "list[Runnable] | None",
     max_tokens: int | None,
@@ -138,7 +138,13 @@ def prepare_responses_request(
         "include": include,
     }
 
-    instructions, leading_items = openai_responses_instructions(system_prompt, model_name)
+    # Native overrides own their fields. Keep the agent prompt in instructions when the caller
+    # supplies input, so replacing that input cannot discard the prompt or its update key.
+    overrides = {"input", "instructions"}
+    if overrides.intersection(provider_params) or overrides.intersection(provider_params.get("extra_body") or {}):
+        instructions, leading_items = system_prompt_text(system_prompt), []
+    else:
+        instructions, leading_items = openai_responses_instructions(system_prompt, model_name)
     if instructions:
         responses_kwargs["instructions"] = instructions
 
@@ -211,7 +217,8 @@ def prepare_responses_request(
     responses_kwargs.update(provider_params)
     if extra_tools:
         responses_kwargs["tools"] = [*responses_kwargs.get("tools", []), *extra_tools]
-    _drop_stale_loaded_tools(responses_kwargs["input"], _offered_names(responses_kwargs.get("tools") or []))
+    if isinstance(responses_kwargs["input"], list):  # Native input also accepts a plain string.
+        _drop_stale_loaded_tools(responses_kwargs["input"], _offered_names(responses_kwargs.get("tools") or []))
 
     async def _create_stream():
         res = await client.responses.create(extra_headers=request_headers, **responses_kwargs)
