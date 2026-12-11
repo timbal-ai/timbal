@@ -764,7 +764,13 @@ def _check_barge(report: dict[str, Any]) -> list[str]:
         failures.append("no agent audio to interrupt")
     growth, secs = interrupted_reply_growth(report)
     if growth is None:
-        failures.append(f"audio after the interrupt was not measured (window {secs}s, need {MIN_MEASURED_SECS}s)")
+        if secs is None:
+            window = "no window"
+        elif secs < 0:
+            window = f'"Stop." committed {-secs}s before the interrupt'
+        else:
+            window = f"a {secs}s window"
+        failures.append(f"audio after the interrupt was not measured ({window}, need {MIN_MEASURED_SECS}s)")
     elif growth > MAX_AUDIO_AFTER_INTERRUPT:
         failures.append(f"agent kept emitting {growth} bytes in the {secs}s after the interrupt")
     if report.get("errors"):

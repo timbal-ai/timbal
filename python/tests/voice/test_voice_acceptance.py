@@ -316,7 +316,8 @@ class TestBargeInSettles:
 
     def test_an_unmeasured_window_fails(self) -> None:
         report = _live(interrupts=[{"t": 1.0}], audio={"bytes": 9000}, commits=[], marks={}, extra={})
-        assert any("not measured" in item for item in accept._check_barge(report))
+        [failure] = [item for item in accept._check_barge(report) if "not measured" in item]
+        assert "None" not in failure
 
 
 class _ToolSession:
