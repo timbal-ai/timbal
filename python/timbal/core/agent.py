@@ -744,7 +744,8 @@ def _ordered_provider_fields(value: Any) -> Any:
 
 
 def _provider_keys(tool_set: Any) -> tuple[str, str]:
-    """Canonical digest and the insertion-ordered digest older paused-call records can contain.
+    """Canonical digest and the digest older paused-call records can contain: the identity dumped in insertion
+    order, or the identity the set had before it changed (``ToolSet._previous_provider_identity``).
 
     A set that says who it is (a ``_provider_identity`` of its own: an MCP server, a skill) is asked every time:
     that is its configuration as it is now, and an MCP server reconfigured while it runs is another backend. One
@@ -757,10 +758,13 @@ def _provider_keys(tool_set: Any) -> tuple[str, str]:
         if entry is not None and entry[0]() is tool_set:
             return entry[1]
     identity = tool_set._provider_identity()
-    ordered = json.dumps(identity, default=str, separators=(",", ":"))
+    # What older records hold: the identity as it was dumped then, in insertion order, and the identity it had then
+    # where it has changed since (a project MCP server's now holds its resolved caller).
+    previous = tool_set._previous_provider_identity()
+    recorded = json.dumps(identity if previous is None else previous, default=str, separators=(",", ":"))
     canonical = json.dumps(_ordered_provider_fields(identity), default=str, separators=(",", ":"))
     key = hashlib.sha256(canonical.encode()).hexdigest()[:16]
-    keys = (key, key if canonical == ordered else hashlib.sha256(ordered.encode()).hexdigest()[:16])
+    keys = (key, key if canonical == recorded else hashlib.sha256(recorded.encode()).hexdigest()[:16])
     if own:
         # Its configuration, read as it is now (an MCP server reconfigured while running is another backend).
         return keys

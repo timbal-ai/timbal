@@ -194,3 +194,46 @@ async def test_project_cards_follow_the_route_at_invocation(servers, monkeypatch
         assert await card_for("bob") != first
     finally:
         await service.close()
+
+
+@pytest.mark.parametrize("recorded", ["before_the_caller_was_bound", "another_server"])
+async def test_a_project_call_recorded_before_its_caller_was_bound_is_still_the_servers(servers, monkeypatch, recorded):
+    """A project server (``service="api"``) is the route and caller it resolves to now. A turn paused by a build from
+    before that recorded the server by its configuration alone (the tuple below, as ``_provider_identity`` gave it):
+    resumed from its run, the call is still that server's and is not refused as made for another tool. Its gate is
+    bound to the caller now, so an answer given then would not be used. A record of another server is refused."""
+    import hashlib
+    import json
+
+    from timbal.state import get_run_context
+
+    monkeypatch.setattr(
+        "timbal.platform.utils._resolve_url_and_headers", lambda *_: ("https://project", {"Authorization": "alice"})
+    )
+    monkeypatch.setattr(MCPServer, "_new_project_server", lambda *_: servers[0].model_copy())
+    service = MCPServer(transport="http", service="api", approval="destructive")
+    configured = ("mcp", None, "http", "api", None, None, (), [], [], None)
+    digest = hashlib.sha256(json.dumps(configured, separators=(",", ":")).encode()).hexdigest()[:16]
+    try:
+        fresh()
+        agent = bot(service, call("delete_thing", item="x"))
+        events, parked = await collect(agent, prompt="go")
+        (approval,) = [e for e in events if isinstance(e, ApprovalEvent)]
+        root = next(s for s in get_run_context()._trace.values() if s.parent_call_id is None)
+        bindings = root.metadata["paused_calls"]["bindings"]
+        (call_id,) = bindings
+        bindings[call_id] = f"tool@{digest}" if recorded == "before_the_caller_was_bound" else "tool@0123456789abcdef"
+        set_run_context(RunContext(parent_id=parked.run_id, tracing_provider=InMemoryTracingProvider))
+        set_call_id(None)
+        set_parent_call_id(None)
+        events, out = await collect(agent, prompt="go", resume={approval.approval_id: True})
+        memory, _ = memory_of(out)
+        if recorded == "before_the_caller_was_bound":
+            assert out.status.code == "success" and "deleted x on a" in results(memory)
+        else:
+            assert not any("deleted" in r for r in results(memory))
+            assert any("this call was made for" in r for r in results(memory))
+    finally:
+        await service.close()
+        for server in servers:
+            await server.close()

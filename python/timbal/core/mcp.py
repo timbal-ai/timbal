@@ -2051,6 +2051,14 @@ class MCPServer(ToolSet):
         if self.service is not None:
             _, _, fingerprint = self._project_target()
             return ("mcp", self.name, self.transport, self.service, fingerprint)
+        return self._configured_identity()
+
+    def _previous_provider_identity(self) -> tuple | None:
+        # A project server's identity is the route and caller it resolves to; a call paused before that recorded its
+        # configuration alone, and is still this server's (its gate is bound to the caller now, so it asks again).
+        return self._configured_identity() if self.service is not None else None
+
+    def _configured_identity(self) -> tuple:
         return (
             "mcp",
             self.name,
