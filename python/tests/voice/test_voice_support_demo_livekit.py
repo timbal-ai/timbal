@@ -96,6 +96,28 @@ def _file_env() -> dict[str, str]:
     }
 
 
+def test_the_root_env_is_read_as_python_dotenv_reads_it(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The values go on to the server this script starts, ahead of its own ``load_dotenv``."""
+    monkeypatch.setenv("PG_DEMO_HOST", "lk.example")
+    path = tmp_path / ".env"
+    path.write_text(
+        "# keys\n"
+        "export OPENAI_API_KEY=sk-abc  # prod key\n"
+        "TIMBAL_LIVEKIT_URL=wss://${PG_DEMO_HOST}\n"
+        'PG_DEMO_ML="a\\nb"\n'
+        "PG_DEMO_EMPTY=\n"
+        "PG_DEMO_BARE\n",
+        encoding="utf-8",
+    )
+    assert live.read_dotenv(path) == {
+        "OPENAI_API_KEY": "sk-abc",
+        "TIMBAL_LIVEKIT_URL": "wss://lk.example",
+        "PG_DEMO_ML": "a\nb",
+        "PG_DEMO_EMPTY": "",
+    }
+    assert live.read_dotenv(tmp_path / "missing.env") == {}
+
+
 def test_file_wins_and_report_is_redacted(_env, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("PYTHONPATH", "/tmp/other-timbal")
     monkeypatch.setenv("OPENAI_API_KEY", "shell-openai-stale")

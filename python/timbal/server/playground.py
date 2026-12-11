@@ -12,12 +12,13 @@ where you pick a target:
   its ``pyproject.toml``, or at the root of its uv workspace) runs under
   ``uv run --frozen``, with ``--extra`` for each of ``server`` and ``voice``
   (and ``voice-livekit`` for LiveKit) that the project declares, as this
-  repository does. Without a lock, the nearest ``.venv`` runs it, and only
-  an agent with neither runs on the launcher's own interpreter. The
-  launch directory's ``.env`` and then the agent's ``.env`` are folded into
-  the child's environment, under what is already set. The port is picked
-  automatically unless fixed in the form. Changing the agent or port
-  respawns on the next Start. Transport **LiveKit** is local-only: the
+  repository does. Without a lock, or without ``uv`` on ``PATH``, the
+  nearest ``.venv`` runs it, and only an agent with neither runs on the
+  launcher's own interpreter. The launch directory's ``.env`` and then the
+  agent's ``.env`` are folded into the child's environment, read as the
+  child's ``load_dotenv`` would read them, under what is already set. The
+  port is picked automatically unless fixed in the form. Changing the agent
+  or port respawns on the next Start. Transport **LiveKit** is local-only: the
   launcher mints a room + caller JWT (stdlib HMAC, no PyJWT) from
   ``LIVEKIT_API_KEY`` / ``LIVEKIT_API_SECRET`` /
   ``TIMBAL_LIVEKIT_URL`` (or ``LIVEKIT_URL``) in the env, the playground
@@ -31,7 +32,8 @@ where you pick a target:
   ``api.dev.timbal.ai``. The page talks to the platform directly (ticket mint
   for WS, bearer-authenticated POST for RTC); the launcher is not involved.
 
-Deliberately stdlib-only: the launcher must work even when no agent project
+Deliberately free of the server extras (stdlib, and python-dotenv, which
+timbal itself depends on): the launcher must work even when no agent project
 (and therefore no fastapi/uvicorn environment) is set up yet.
 """
 
@@ -55,9 +57,13 @@ import tomllib
 import uuid
 import webbrowser
 from collections import deque
+from collections.abc import Mapping
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.request import urlopen
+
+from dotenv import dotenv_values
+from dotenv.variables import parse_variables
 
 from .. import __version__
 
@@ -83,28 +89,32 @@ def playground_page_url(host: str, port: int, transport: str = "") -> str:
     return base
 
 
-def _unquote(value: str) -> str:
-    if len(value) >= 2 and value[0] == value[-1] and value[0] in "'\"":
-        return value[1:-1]
-    return value
+def _read_dotenv(path: Path, environ: Mapping[str, str] | None = None) -> dict[str, str]:
+    """``path``'s variables as the child's ``load_dotenv(path)`` reads them into ``environ``.
 
-
-def _read_dotenv(path: Path) -> dict[str, str]:
-    """Minimal KEY=VALUE reader — launcher stays stdlib-only."""
-    out: dict[str, str] = {}
+    A value the launcher passes on is one the child's own ``load_dotenv`` can
+    no longer replace, so python-dotenv parses the file here too (comments,
+    quotes and their escapes, ``export``), and ``${VAR}`` takes ``environ``
+    (``os.environ`` by default) first, then the file's own lines above it,
+    as ``load_dotenv`` does without ``override``. A key with no value is left
+    out. A key ``environ`` already has is not: ``load_dotenv`` keeps that one.
+    """
     if not path.is_file():
-        return out
-    for raw in path.read_text(encoding="utf-8").splitlines():
-        line = raw.strip()
-        if not line or line.startswith("#") or "=" not in line:
-            continue
-        if line.startswith("export "):
-            line = line[len("export ") :].strip()
-        key, _, value = line.partition("=")
-        key = key.strip()
-        if key:
-            out[key] = _unquote(value.strip())
-    return out
+        return {}
+    environ = os.environ if environ is None else environ
+    values: dict[str, str | None] = {}
+    for key, value in dotenv_values(path, interpolate=False).items():
+        if value is not None:
+            scope = {**values, **environ}
+            value = "".join(atom.resolve(scope) for atom in parse_variables(value))
+        values[key] = value
+    return {key: value for key, value in values.items() if value is not None}
+
+
+def _fold_dotenv(env: dict[str, str], path: Path) -> None:
+    """Add ``path``'s variables to ``env`` as ``load_dotenv(path)`` would: what is set stays."""
+    for key, value in _read_dotenv(path, env).items():
+        env.setdefault(key, value)
 
 
 def _b64url(data: bytes) -> str:
@@ -167,10 +177,12 @@ def livekit_creds(project_dir: Path, launch_dir: Path | None = None) -> tuple[st
     fallback for a project that ships its own keys.
     """
     launch_dir = Path.cwd() if launch_dir is None else launch_dir
-    file_env = {
-        **_read_dotenv(project_dir / ".env"),
-        **_read_dotenv(launch_dir / ".env"),
-    }
+    # Read as the child gets them: the launch .env first, then the agent's.
+    environ = dict(os.environ)
+    launch_env = _read_dotenv(launch_dir / ".env", environ)
+    for key, value in launch_env.items():
+        environ.setdefault(key, value)
+    file_env = {**_read_dotenv(project_dir / ".env", environ), **launch_env}
 
     def pick(*names: str) -> str:
         for n in names:
@@ -327,11 +339,12 @@ def _child_command(agent_dir: Path, extras: tuple[str, ...]) -> list[str]:
     A locked uv project runs under ``uv run --frozen``, with ``--extra`` for
     each of ``extras`` the project declares: naming one it does not declare
     fails, and a project that depends on ``timbal[all]`` declares none.
-    Otherwise the nearest ``.venv`` runs it, and only an agent with neither
-    runs on the launcher's own interpreter.
+    Otherwise, or with no ``uv`` on ``PATH``, the nearest ``.venv`` runs it,
+    and only an agent with neither runs on the launcher's own interpreter. A
+    locked project with no ``uv`` and no ``.venv`` is a ``ValueError``.
     """
     project = _locked_project(agent_dir)
-    if project is not None:
+    if project is not None and shutil.which("uv") is not None:
         table = _table(project, "project", "optional-dependencies") or {}
         declared = {_normalize_extra(str(name)) for name in table}
         cmd = ["uv", "run", "--frozen"]
@@ -340,7 +353,11 @@ def _child_command(agent_dir: Path, extras: tuple[str, ...]) -> list[str]:
                 cmd.extend(["--extra", extra])
         return [*cmd, "python"]
     python = _venv_python(agent_dir)
-    return [str(python) if python is not None else sys.executable or "python3"]
+    if python is not None:
+        return [str(python)]
+    if project is not None:
+        raise ValueError("'uv' was not found on PATH — install uv or start the server manually.")
+    return [sys.executable or "python3"]
 
 
 class ChildServer:
@@ -383,8 +400,6 @@ class ChildServer:
         kind = (transport or "ws").strip().lower()
         extras = (*_CHILD_EXTRAS, _LIVEKIT_EXTRA) if kind == "livekit" else _CHILD_EXTRAS
         python = _child_command(spec_path.parent, extras)
-        if python[0] == "uv" and shutil.which("uv") is None:
-            raise ValueError("'uv' was not found on PATH — install uv or start the server manually.")
         livekit_plan: tuple[str, str, str] | None = None
         if kind == "livekit":
             livekit_plan = livekit_creds(spec_path.parent)
@@ -437,10 +452,8 @@ class ChildServer:
             # the child's logs until the process exits, so the playground
             # terminal would stay empty during the call.
             env = {**os.environ, "TIMBAL_VOICE_WARMUP": "1", "PYTHONUNBUFFERED": "1"}
-            for k, v in _read_dotenv(Path.cwd() / ".env").items():
-                env.setdefault(k, v)
-            for k, v in _read_dotenv(spec_path.parent / ".env").items():
-                env.setdefault(k, v)
+            _fold_dotenv(env, Path.cwd() / ".env")
+            _fold_dotenv(env, spec_path.parent / ".env")
             for k in _LIVEKIT_CHILD_ENV_KEYS:
                 env.pop(k, None)
             livekit: dict[str, str] | None = None

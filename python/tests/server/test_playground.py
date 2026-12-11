@@ -185,6 +185,119 @@ class TestLivekitCreds:
         )
 
 
+_LAUNCH_DOTENV = """\
+export PG_SHARED=from-launch
+PG_LAUNCH_HOST=https://launch.example  # trailing comment
+"""
+_AGENT_DOTENV = """\
+# a comment line
+export PG_KEY=sk-abc  # prod key
+PG_URL=${PG_HOST}/v1
+PG_FROM_LAUNCH=${PG_LAUNCH_HOST}/x
+PG_OWN=${PG_KEY}-own
+PG_DEFAULT=${PG_MISSING:-fallback}
+PG_ML="a\\nb"
+PG_SQ='raw\\n'
+PG_EMPTY=
+PG_BARE
+PG_SHARED=from-agent
+PG_SEES_SHARED=${PG_SHARED}
+PG_SET=from-agent
+PG_SEES_SET=${PG_SET}
+"""
+_DOTENV_KEYS = (
+    "PG_SHARED",
+    "PG_LAUNCH_HOST",
+    "PG_KEY",
+    "PG_URL",
+    "PG_FROM_LAUNCH",
+    "PG_OWN",
+    "PG_DEFAULT",
+    "PG_ML",
+    "PG_SQ",
+    "PG_EMPTY",
+    "PG_BARE",
+    "PG_SEES_SHARED",
+    "PG_SET",
+    "PG_SEES_SET",
+)
+
+
+def _dotenv_files(tmp_path: Path, monkeypatch) -> tuple[Path, Path]:
+    """A launch folder and an agent folder with ``.env`` files python-dotenv reads differently from a naive split.
+
+    The process sets ``PG_HOST`` and ``PG_SET``. Returns ``(launch, agent folder)``; cwd is the launch folder.
+    """
+    for key in (*_DOTENV_KEYS, "PG_MISSING"):
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setenv("PG_HOST", "https://api.example")
+    monkeypatch.setenv("PG_SET", "from-process")
+    launch = tmp_path / "launch"
+    agent_dir = tmp_path / "agent"
+    launch.mkdir()
+    agent_dir.mkdir()
+    (launch / ".env").write_text(_LAUNCH_DOTENV, encoding="utf-8")
+    (agent_dir / ".env").write_text(_AGENT_DOTENV, encoding="utf-8")
+    monkeypatch.chdir(launch)
+    return launch, agent_dir
+
+
+def _load_dotenv_in_a_child(*paths: Path) -> dict[str, str | None]:
+    """What a process with this environment gets from ``load_dotenv(path)`` for each of ``paths``, in order."""
+    script = (
+        "import json, os, sys\n"
+        "from dotenv import load_dotenv\n"
+        "for path in sys.argv[2:]:\n"
+        "    load_dotenv(path)\n"
+        "print(json.dumps({key: os.environ.get(key) for key in sys.argv[1].split(',')}))\n"
+    )
+    out = subprocess.run(
+        [sys.executable, "-c", script, ",".join(_DOTENV_KEYS), *map(str, paths)],
+        check=True,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    return json.loads(out.stdout)
+
+
+class TestDotenvIsReadAsTheChildReadsIt:
+    """A value the launcher passes on pre-empts the child's own ``load_dotenv``, so it must be the value that
+    ``load_dotenv`` would have set: python-dotenv's parsing, and its interpolation without ``override``."""
+
+    def test_the_child_env_is_what_load_dotenv_gives(self, tmp_path, monkeypatch) -> None:
+        launch, agent_dir = _dotenv_files(tmp_path, monkeypatch)
+        agent = agent_dir / "demo.py"
+        agent.write_text("agent = None\n", encoding="utf-8")
+        expected = _load_dotenv_in_a_child(launch / ".env", agent_dir / ".env")
+        env = _Spawner()._spawn(monkeypatch, agent)["env"]  # patches ``subprocess.Popen``
+        assert {key: env.get(key) for key in _DOTENV_KEYS} == expected
+        assert env["PG_KEY"] == "sk-abc"
+        assert env["PG_URL"] == "https://api.example/v1"
+        assert env["PG_FROM_LAUNCH"] == "https://launch.example/x"
+        assert env["PG_OWN"] == "sk-abc-own"
+        assert env["PG_DEFAULT"] == "fallback"
+        assert env["PG_ML"] == "a\nb"
+        assert env["PG_EMPTY"] == ""
+        assert "PG_BARE" not in env
+        # What is already set wins, in the value and in what ``${...}`` sees.
+        assert env["PG_SHARED"] == env["PG_SEES_SHARED"] == "from-launch"
+        assert env["PG_SET"] == env["PG_SEES_SET"] == "from-process"
+
+    def test_livekit_creds_read_the_files_the_same_way(self, tmp_path, monkeypatch) -> None:
+        for name in _LIVEKIT_ENV:
+            monkeypatch.delenv(name, raising=False)
+        monkeypatch.setenv("PG_LK_HOST", "lk.example")
+        launch, agent_dir = tmp_path / "launch", tmp_path / "agent"
+        launch.mkdir()
+        agent_dir.mkdir()
+        (launch / ".env").write_text("export LIVEKIT_API_KEY=k  # dev key\nPG_LK_SECRET='s'\n", encoding="utf-8")
+        (agent_dir / ".env").write_text(
+            "TIMBAL_LIVEKIT_URL=wss://${PG_LK_HOST}\nLIVEKIT_API_SECRET=${PG_LK_SECRET}\n", encoding="utf-8"
+        )
+        assert livekit_creds(agent_dir, launch_dir=launch) == ("wss://lk.example", "k", "s")
+
+
 class _Spawner:
     def _agent(self, tmp_path, extras: tuple[str, ...] | None = None, *, lock: bool = True):
         """``agent/demo.py`` under ``tmp_path``. With ``extras``, ``tmp_path`` is its project."""
@@ -452,7 +565,13 @@ class TestSpawnRunsTheAgentsEnvironment(_Spawner):
         cmd = self._spawn(monkeypatch, agent)["cmd"]
         assert cmd[cmd.index("-u") :][:4] == _SERVER_ARGS
 
-    def test_a_locked_project_still_needs_uv(self, tmp_path, monkeypatch) -> None:
+    def test_a_locked_project_without_uv_runs_on_its_venv(self, tmp_path, monkeypatch) -> None:
+        monkeypatch.chdir(tmp_path)
+        agent = self._agent(tmp_path, _REPO_EXTRAS)
+        python = _venv(tmp_path)
+        self._python(self._spawn(monkeypatch, agent, uv=None)["cmd"], python.resolve())
+
+    def test_a_locked_project_with_neither_uv_nor_a_venv_still_needs_uv(self, tmp_path, monkeypatch) -> None:
         monkeypatch.chdir(tmp_path)
         agent = self._agent(tmp_path, _REPO_EXTRAS)
         monkeypatch.setattr("timbal.server.playground.shutil.which", lambda _: None)
