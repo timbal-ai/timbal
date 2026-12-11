@@ -336,6 +336,61 @@ class TestAnthropicAndBedrock:
         assert captured["cache_control"] == {"type": "ephemeral"}
         assert captured["system"] == prompt.as_text()
 
+    @pytest.mark.parametrize("tool_ttl", [None, "5m"])
+    @pytest.mark.parametrize("extra_body", [False, True])
+    @pytest.mark.parametrize("prompt", ["Plain instructions.", SystemPrompt(static="Rules.", dynamic="Per session.")])
+    def test_one_hour_automatic_cache_after_short_tool_fails_before_sending(self, tool_ttl, extra_body, prompt):
+        hour = {"type": "ephemeral", "ttl": "1h"}
+        short = {"type": "ephemeral"}
+        if tool_ttl is not None:
+            short["ttl"] = tool_ttl
+        tools = [
+            {"name": "first", "input_schema": {"type": "object"}, "cache_control": hour},
+            {"name": "second", "input_schema": {"type": "object"}, "cache_control": short},
+        ]
+        params = {"cache_control": hour, "tools": tools}
+        if extra_body:
+            params = {"tools": tools[:1], "extra_body": params}
+        client = MagicMock()
+        with pytest.raises(ValueError, match="one-hour automatic cache.*five-minute tool"):
+            prepare_messages_request(
+                client=client,
+                model_name="claude-sonnet-5-5",
+                request_headers={},
+                system_prompt=prompt,
+                messages=[Message.validate("Hi")],
+                tools=None,
+                max_tokens=50,
+                temperature=None,
+                output_model=None,
+                provider_params=params,
+            )
+        client.messages.create.assert_not_called()
+
+    async def test_long_tool_allows_a_shorter_system_marker(self):
+        hour = {"type": "ephemeral", "ttl": "1h"}
+        short = {"type": "ephemeral"}
+        tools = [{"name": "lookup", "input_schema": {"type": "object"}, "cache_control": hour}]
+        prompt = SystemPrompt(static="Rules.", dynamic="Per session.")
+        captured, fake_create = _capture_create()
+        client = MagicMock()
+        client.messages.create = fake_create
+        create_stream, _ = prepare_messages_request(
+            client=client,
+            model_name="claude-sonnet-5-5",
+            request_headers={},
+            system_prompt=prompt,
+            messages=[Message.validate("Hi")],
+            tools=None,
+            max_tokens=50,
+            temperature=None,
+            output_model=None,
+            provider_params={"tools": tools, "cache_control": hour, "extra_body": {"cache_control": short}},
+        )
+        await _drive(create_stream)
+        assert captured["tools"] == tools
+        assert captured["system"][0]["cache_control"] == short
+
     async def test_native_content_blocks_can_still_be_replayed(self):
         from anthropic.types import TextBlock
 
