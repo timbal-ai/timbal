@@ -1470,6 +1470,23 @@ class TestAnAnswerIsBoundToTheToolItWasGivenFor:
     provider's ``lookup`` asks again instead of running on the approval given for the first one's. An application's
     own tools are bound to nothing, and their ids are as they were."""
 
+    @pytest.mark.parametrize("parent", [False, True])
+    async def test_reordered_configuration_keeps_the_same_approval(self, parent):
+        first = Catalog(region="eu", account={"team": "blue", "name": "ops"})
+        rebuilt = Catalog(account={"name": "ops", "team": "blue"}, region="eu")
+        for catalog in (first, rebuilt):
+            catalog.offered.append(Tool(name="status", handler=lambda: "ready", requires_approval=True))
+        agent = Agent(name="bot", model=TestModel(responses=[call("status"), "done"]), tools=[first])
+        fresh()
+        events, parked = await run(agent)
+        (approval,) = cards(events)
+        history, _ = memory_of(parked)
+        agent.tools[:] = [rebuilt]
+        fresh(parked.run_id if parent else None)
+        events, out = await resume_with(agent, history, "messages", {approval.approval_id: True})
+        assert not cards(events) and out.status.code == "success"
+        assert "ready" in results(memory_of(out)[0])
+
     @pytest.mark.parametrize("how", ["messages", "pre_hook"])
     @pytest.mark.parametrize("parent", ["none", "unstored", "paused"])
     @pytest.mark.parametrize("provider", ["other", "same"])

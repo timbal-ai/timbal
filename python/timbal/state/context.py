@@ -36,7 +36,7 @@ def _get_logger():
 # What a run without resume values holds. Read-only and shared by every context: a call
 # installs a new mapping (``Runnable._stream``), nothing ever writes into one in place.
 _NO_RESUME_VALUES: MappingProxyType[str, Any] = MappingProxyType({})
-_NOTHING_WAITING: Mapping[tuple[str, str | None], str] = MappingProxyType({})
+_NOTHING_WAITING: Mapping[tuple[str, str | None], tuple[str, str]] = MappingProxyType({})
 # Waits before reading the parent's trace again when the read failed (a locked database, a busy file).
 _PARENT_READ_RETRIES_S = (0.05, 0.2)
 
@@ -403,8 +403,8 @@ class RunContext(BaseModel):
     #       way up the call chain across runs: an approval reviewer follows it to the agent the
     #       person talks to, since this run's own root agent got its prompt from that call's
     #       code. ``_invoked_by`` is the fork's link as ids, for the trace
-    #   _parent_pending: (parent_id, {(approval_id, tool_call_id): run it first waited in}) — the approvals
-    #       the run this one continues left waiting, read once when a gate asks (``_left_waiting``)
+    #   _parent_pending: (parent_id, {(approval_id, tool_call_id): (original run, original approval id)})
+    #       for gates the parent left waiting, read once when a gate asks (``_left_waiting``)
     #   _live_background: int — background work (spawned tasks, handed-off
     #       continuations) running on this context; it can outlive the root run.
     #   _save_turn: None | uploads._Queues — a ``sync`` provider's saves of this run, one at a time per
@@ -744,14 +744,14 @@ class RunContext(BaseModel):
                     self._session_data.update(root_span.session)
         return self._session_data
 
-    async def _left_waiting(self) -> "Mapping[tuple[str, str | None], str]":
+    async def _left_waiting(self) -> Mapping[tuple[str, str | None], tuple[str, str]]:
         """The approvals the run this one continues left waiting: this run is running those calls again, and so
         may any other run continuing the same one, with resume values or without. Empty when it left none (or
         this run continues nothing).
 
         Keyed by ``(approval_id, tool_call_id)``: the approval id alone is the call's path and arguments, and a
         second call with the same ones (the model reads the same status again) is another call, with a gate of
-        its own. Each with the run it first waited in, which is what a claim on it is made under: a gate a
+        its own. Each maps to the run and approval id it first waited under, the key for its durable claim. A gate a
         partial resume carried forward (answered one, asked again for the other) still waits in the run before
         as well, and runs continuing either must claim the same thing.
 
@@ -789,7 +789,10 @@ class RunContext(BaseModel):
                         ) from e
                     await asyncio.sleep(pause)
             waiting = {
-                (approval["id"], approval.get("tool_call_id")): str(approval.get("pending_since") or parent_id)
+                (approval["id"], approval.get("tool_call_id")): (
+                    str(approval.get("pending_since") or parent_id),
+                    approval.get("claim_id") or approval["id"],
+                )
                 for span in (trace.values() if trace is not None else ())
                 if (approval := _waiting_approval(span))
             }

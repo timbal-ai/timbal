@@ -154,3 +154,43 @@ async def test_an_elicitations_answer_is_the_servers_it_was_given_for(servers, r
     finally:
         for server in servers:
             await server.close()
+
+
+@pytest.mark.parametrize(
+    "tool_name,event_type,id_field",
+    [
+        ("delete_thing", ApprovalEvent, "approval_id"),
+        ("swap", InteractionEvent, "interaction_id"),
+    ],
+)
+async def test_project_cards_follow_the_route_at_invocation(servers, monkeypatch, tool_name, event_type, id_field):
+    # Keep the discovery route fixed. Each independent turn selects its caller while the model
+    # is running, after discovery and before the tool starts. The local server only provides its schema and prompt.
+    credentials = {"Authorization": "discovery"}
+    monkeypatch.setattr(
+        "timbal.platform.utils._resolve_url_and_headers", lambda *_: ("https://project", credentials.copy())
+    )
+    monkeypatch.setattr(MCPServer, "_new_project_server", lambda *_: servers[0].model_copy())
+    service = MCPServer(transport="http", service="api", approval="destructive")
+
+    async def card_for(caller):
+        credentials["Authorization"] = "discovery"
+
+        def choose(_messages):
+            credentials["Authorization"] = caller
+            return call(tool_name, item="x")
+
+        fresh()
+        agent = Agent(
+            name="bot", model=TestModel(handler=choose), tools=[service], tracing_provider=InMemoryTracingProvider
+        )
+        events, _ = await collect(agent, prompt="go")
+        (card,) = [event for event in events if isinstance(event, event_type)]
+        return getattr(card, id_field)
+
+    try:
+        first = await card_for("alice")
+        assert await card_for("alice") == first
+        assert await card_for("bob") != first
+    finally:
+        await service.close()

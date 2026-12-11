@@ -71,6 +71,11 @@ run whose credential changes (a refreshed token) gets a new one. Calls outside a
 run open and close their own. Discovery does not invoke application tools, and
 tool approvals still apply.
 
+Project MCP approvals and elicitation answers follow the resolved endpoint and caller credential.
+Rotating the credential changes the binding, even for the same account. If the endpoint or
+credential changes after approval and before execution, the tool returns an error so the agent
+can make a fresh call.
+
 ## Configuration
 
 | Field | Transport | Description |

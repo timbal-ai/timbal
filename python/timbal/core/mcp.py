@@ -1671,6 +1671,18 @@ class MCPTool(Tool):
     tool_annotations: dict[str, Any] | None = None
     """Server-declared ``ToolAnnotations`` (readOnlyHint, destructiveHint, ...) as a plain dict."""
 
+    _project_service: bool = PrivateAttr(default=False)
+
+    @override
+    async def _resolve_input_params(self, input: dict[str, Any] | None = None) -> dict[str, Any]:
+        if self._project_service:
+            # Capture the route before defaults, guardrails and approval. The caller's credential may
+            # have changed since discovery. Only the fingerprint is kept on the span.
+            span = get_run_context().current_span()
+            _, _, fingerprint = MCPServer._project_target()
+            span._binding = f"{getattr(span, '_binding', 'tool')}|project@{fingerprint}"
+        return await super()._resolve_input_params(input)
+
     @override
     @computed_field
     @cached_property
@@ -2036,6 +2048,9 @@ class MCPServer(ToolSet):
         # that paused on the first one is not run on the second on the answer given then. Kept as a digest (the
         # agent's _provider_key): the credentials among these are never stored. A rotated token changes it too, and
         # a call paused before is then decided on again.
+        if self.service is not None:
+            _, _, fingerprint = self._project_target()
+            return ("mcp", self.name, self.transport, self.service, fingerprint)
         return (
             "mcp",
             self.name,
@@ -2208,6 +2223,14 @@ class MCPServer(ToolSet):
                 raise ValueError("'url' is required for http transport unless service='api'")
         return self
 
+    @staticmethod
+    def _project_target() -> tuple[str, dict[str, str], str]:
+        from ..platform.utils import _resolve_url_and_headers
+
+        url, headers = _resolve_url_and_headers("api", "mcp", {})
+        fingerprint = hashlib.sha256(json.dumps([url, sorted(headers.items())]).encode()).hexdigest()
+        return url, headers, fingerprint
+
     def _new_project_server(self, url: str, headers: dict[str, str]) -> "MCPServer":
         server = MCPServer(
             name=self.name,
@@ -2225,7 +2248,7 @@ class MCPServer(ToolSet):
         return server
 
     @asynccontextmanager
-    async def _project_connection(self):
+    async def _project_connection(self, *, handler: Any = None):
         """The platform connection of the calling run: opened on its first call, reused by the rest, closed when
         the run ends, or ``_RUN_CONNECTION_IDLE_S`` after a call when no other follows (between two calls of a run,
         or for background children that outlive it). Never shared across runs: the platform takes each call's
@@ -2237,9 +2260,15 @@ class MCPServer(ToolSet):
         key = _run_connection_key(run_context)
         # Resolve BEFORE opening the transport's fresh-context owner task. It
         # must inherit the caller's identity, never a process service secret.
-        from ..platform.utils import _resolve_url_and_headers
-
-        url, headers = _resolve_url_and_headers("api", "mcp", {})
+        url, headers, fingerprint = self._project_target()
+        if handler is not None and run_context is not None:
+            call_id = get_call_id()
+            span = run_context._trace.get(call_id) if call_id else None
+            if span is not None and getattr(span.runnable, "handler", None) is handler:
+                # Direct handler calls route as their current caller. A runnable invocation has
+                # already bound its gate to a route, which a pre-hook could have changed since.
+                if not getattr(span, "_binding", "").endswith(f"|project@{fingerprint}"):
+                    raise ValueError("The project MCP endpoint or caller changed during this tool call. Call it again.")
         if key is None:
             server = self._new_project_server(url, headers)
             try:
@@ -2247,7 +2276,6 @@ class MCPServer(ToolSet):
             finally:
                 await server.close()
             return
-        fingerprint = hashlib.sha256(json.dumps([url, sorted(headers.items())]).encode()).hexdigest()
         entry = self._run_connections.get(key)
         if entry is not None and entry.fingerprint != fingerprint:
             self._retire_run_connection(key)
@@ -3408,7 +3436,7 @@ class MCPServer(ToolSet):
 
         async def _handler(**kwargs: Any) -> Any:
             if self.service is not None:
-                async with self._project_connection() as server:
+                async with self._project_connection(handler=_handler) as server:
                     # Approval lives on this public tool; invoke the bound
                     # handler directly so it is not requested a second time.
                     return await server._make_tool(mcp_tool).handler(**kwargs)
@@ -3457,7 +3485,7 @@ class MCPServer(ToolSet):
 
         approval_policy = self._approval_policy(mcp_tool)
         requires_approval = bool(approval_policy)
-        return MCPTool(
+        tool = MCPTool(
             name=exposed_name,
             description=description,
             handler=_handler,
@@ -3482,6 +3510,8 @@ class MCPServer(ToolSet):
                 else None
             ),
         )
+        tool._project_service = self.service is not None
+        return tool
 
     def _cached_tools(self, run_id: str | None) -> list[Runnable] | None:
         """Reuse the list within a run, even after tools/list_changed. A foreign close may clear it concurrently."""

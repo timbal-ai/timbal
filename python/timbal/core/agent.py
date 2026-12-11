@@ -725,12 +725,26 @@ def _span_binding(tool: Any, providers: Mapping[int, str]) -> str | None:
 
 # Each tool set's provider key, taken the first time the agent saw it: by id, with a weak reference to the set
 # (a model of it is not hashable) that removes the entry when the set goes.
-_PROVIDER_KEYS: dict[int, tuple[Any, str]] = {}
+_PROVIDER_KEYS: dict[int, tuple[Any, tuple[str, str]]] = {}
 
 
 def _provider_key(tool_set: Any) -> str:
-    """A tool set's identity as a provider (``ToolSet._provider_identity``), as a short digest: it is stored with
-    a paused call, and an MCP server's address may hold a key.
+    """Canonical provider digest used by new calls."""
+    return _provider_keys(tool_set)[0]
+
+
+def _ordered_provider_fields(value: Any) -> Any:
+    """Sort custom identities that mix JSON key types, keeping every key and every list position."""
+    if isinstance(value, dict):
+        keys = sorted(value, key=lambda key: (str(key), type(key).__name__))
+        return {key: _ordered_provider_fields(value[key]) for key in keys}
+    if isinstance(value, (tuple, list)):
+        return [_ordered_provider_fields(item) for item in value]
+    return value
+
+
+def _provider_keys(tool_set: Any) -> tuple[str, str]:
+    """Canonical digest and the insertion-ordered digest older paused-call records can contain.
 
     A set that says who it is (a ``_provider_identity`` of its own: an MCP server, a skill) is asked every time:
     that is its configuration as it is now, and an MCP server reconfigured while it runs is another backend. One
@@ -742,21 +756,53 @@ def _provider_key(tool_set: Any) -> str:
         entry = _PROVIDER_KEYS.get(id(tool_set))
         if entry is not None and entry[0]() is tool_set:
             return entry[1]
-    identity = json.dumps(tool_set._provider_identity(), default=str, separators=(",", ":"))
-    key = hashlib.sha256(identity.encode()).hexdigest()[:16]
+    identity = tool_set._provider_identity()
+    ordered = json.dumps(identity, default=str, separators=(",", ":"))
+    canonical = json.dumps(_ordered_provider_fields(identity), default=str, separators=(",", ":"))
+    key = hashlib.sha256(canonical.encode()).hexdigest()[:16]
+    keys = (key, key if canonical == ordered else hashlib.sha256(ordered.encode()).hexdigest()[:16])
     if own:
         # Its configuration, read as it is now (an MCP server reconfigured while running is another backend).
-        return key
+        return keys
     try:
         ref = weakref.ref(tool_set, partial(_forget_provider_key, id(tool_set)))
     except TypeError:  # not weakly referable: taken again each time
-        return key
-    _PROVIDER_KEYS[id(tool_set)] = (ref, key)
-    return key
+        return keys
+    _PROVIDER_KEYS[id(tool_set)] = (ref, keys)
+    return keys
 
 
 def _forget_provider_key(set_id: int, _ref: Any) -> None:
     _PROVIDER_KEYS.pop(set_id, None)
+
+
+class _StepProviders(dict[int, str]):
+    """Canonical provider keys by tool, with readable bindings from before mapping keys were sorted."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.legacy: dict[str, str | None] = {}
+
+    def remember(self, key: str, old_key: str) -> None:
+        binding, old_binding = f"tool@{key}", f"tool@{old_key}"
+        if self.legacy.setdefault(binding, old_binding) != old_binding:
+            # Canonicalization combined previously distinct groups. Their old positions cannot be verified.
+            self.legacy[binding] = None
+
+
+def _matches_binding(current: str | None, recorded: str | None, providers: Mapping[int, str]) -> bool:
+    if current == recorded:
+        return True
+    if current is None or recorded is None or not isinstance(providers, _StepProviders):
+        return False
+    # Keep both the dispatcher prefix and the exact place/catalog suffix of an indistinguishable set.
+    prefix, _, target = current.rpartition(">")
+    key, separator, layout = target.partition("#")
+    old_target = providers.legacy.get(key)
+    if old_target is None:
+        return False
+    expected = f"{old_target}{separator}{layout}"
+    return recorded == (f"{prefix}>{expected}" if prefix else expected)
 
 
 def _paused_record(span: Any) -> dict[str, Any] | None:
@@ -3482,7 +3528,7 @@ If the file is relevant for the user query, USE the `read_skill` tool to get its
         tools_names: set[str] = set()
         commands: dict[str, Tool] = {}
         # Kept here, per step, not on the tool: one tool object may come from two sets, or serve two agents.
-        tool_providers: dict[int, str] = {}
+        tool_providers = _StepProviders()
 
         def _register(tool: Tool) -> bool:
             if tool.name in tools_names:
@@ -3502,7 +3548,8 @@ If the file is relevant for the user query, USE the `read_skill` tool to get its
         for t in self.tools:
             if isinstance(t, ToolSet):
                 # Who the set's tools are (see _note_pause): the same set in another process.
-                key = _provider_key(t)
+                key, legacy_key = _provider_keys(t)
+                tool_providers.remember(key, legacy_key)
                 offered, kept = [], []
                 for tool in await t.resolve():
                     tool.nest(self._path)
@@ -4887,7 +4934,7 @@ If the file is relevant for the user query, USE the `read_skill` tool to get its
         bindings = paused_calls.get("bindings")
         if not isinstance(bindings, dict) or not bindings:
             return True
-        return call_id in bindings and bindings[call_id] == _binding(tool, providers)
+        return call_id in bindings and _matches_binding(_binding(tool, providers), bindings[call_id], providers)
 
     @staticmethod
     def _stop_answer(run_context: Any, answering: Collection[str]) -> str | None:
@@ -6172,7 +6219,9 @@ If the file is relevant for the user query, USE the `read_skill` tool to get its
                             for call in tool_calls
                             if unverified
                             or call.id not in bindings
-                            or self._call_binding(tools, providers, call) != bindings[call.id]
+                            or not _matches_binding(
+                                self._call_binding(tools, providers, call), bindings[call.id], providers
+                            )
                         ]
                         waiting_on = paused_calls.get("waiting_on")
                         unbound_ids = {call.id for call in unbound}
