@@ -48,9 +48,12 @@ class ApprovalPolicyDecision(BaseModel):
     excluded via ``approval_redactor`` / ``approval_redact_keys`` never reach it."""
     grant_key: str | None = None
     """Identity a session-scoped approval is remembered under. Every later gate in the
-    session that resolves to the same key is auto-approved. ``None`` means the runnable's
-    path — "this tool". A tool that multiplexes subcommands sets one per subcommand
-    (``"codegen:delete-workforce"``) so remembering one does not wave the others through."""
+    session that resolves to the same key is auto-approved. ``None`` means "this tool": the
+    runnable's path, followed, for a tool set's tool or a tool of the agent's own, by ``@``
+    and a digest of whose tool it is (an application's own tools keep the path alone). A
+    tool that multiplexes subcommands sets one per subcommand
+    (``"codegen:delete-workforce"``) so remembering one does not wave the others through.
+    A key set here is used as given: two tools that resolve to it share one grant."""
     grantable: bool = True
     """Whether a human may answer this gate with ``scope="session"``. ``False`` for
     decisions that must be taken every time (money movement); the card should then not
@@ -70,6 +73,8 @@ class ApprovalGrant(BaseModel):
 
     key: str
     runnable_path: str
+    """The path of the tool it was given for. ``key`` may say more: whose tool it is, for a tool
+    set's tool or one of the agent's own."""
     approval_id: str
     """The gate the human answered with ``scope="session"``."""
     run_id: str

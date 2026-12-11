@@ -164,7 +164,7 @@ That approves the call **and** leaves an `ApprovalGrant` in the run's session da
 
 Every `ApprovalEvent` carries the two fields a client needs to offer the option:
 
-- `grant_key` — what a session approval would remember. Defaults to the runnable's path ("this tool"). Show it on the button: *Always allow `rm` in this chat*.
+- `grant_key` — what a session approval would remember. Defaults to "this tool": the runnable's path, followed, for a tool from a tool set (an MCP server, a `ToolSet`) or one of the agent's own tools, by `@` and a digest of whose tool it is. Remembering one MCP server's `lookup` then does not approve another server's `lookup`. The key is an identity, not a label: name the tool on the button (*Always allow `rm` in this chat*, from `runnable_name`), or show the key when you set a readable one yourself (`admin:delete`).
 - `grantable` — whether the option may be offered at all.
 
 Narrow or forbid remembering from the tool side:
@@ -197,6 +197,8 @@ Rules:
 - A decline is never remembered (`scope` is ignored when `approved=False`).
 - A `scope="session"` resolution on a gate that is not `grantable` approves that call only and sets `span.metadata["approval"]["grant_refused"] = True`.
 - `expires_at` on the resolution bounds the grant too; an expired grant is ignored and the gate asks again.
+- A key you set (`approval_grant_key`, a decision's `grant_key`) is used as given: every tool that resolves to it shares one grant, whichever tool set it comes from.
+- A tool set's grant holds while the tool set is the same one. A tool set whose identity changes, such as an MCP server whose headers carry a rotated token, asks again once. So does a tool set's tool remembered before grants were bound to their tool.
 - `scope="call"` is the default and is what a bare `True` means. Other scopes (a user across sessions, an org) may be added later; they will be additive.
 
 ## Redacting approval input

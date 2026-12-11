@@ -518,6 +518,23 @@ def _approval_id_for(path: str, input_dump: Any, bound: dict[str, str] | None = 
     return hashlib.sha256(json.dumps(payload, sort_keys=True, default=str).encode()).hexdigest()[:32]
 
 
+def _grant_key_for(path: str, bound: dict[str, str] | None = None) -> str:
+    """What a session grant ("don't ask again") of a call is remembered under when the application named no key
+    of its own (``ApprovalPolicyDecision.grant_key``, ``Runnable.approval_grant_key``): "this tool".
+
+    An application's own tool (``bound`` None): its path, as before. A tool set's tool, or a tool of the agent's
+    own (``bound``, :func:`state._call_bindings`, as in :func:`_approval_id_for`): its path, ``@``, and a digest
+    of whose tools the call and the calls it runs in are. So a grant given for one tool set's ``lookup`` is not
+    taken by another tool set's ``lookup`` (two MCP servers), nor by a tool of the agent's own under a name an
+    application's tool had, in a later turn of the session (#398). A binding is the same in every process (a
+    tool set's provider digest, a built-in's kind), so the grant holds wherever the later turns run. A tool set
+    whose identity changes (a rotated credential in its headers) asks again once.
+    """
+    if not bound:
+        return path
+    return f"{path}@{hashlib.sha256(json.dumps(bound, sort_keys=True).encode()).hexdigest()[:16]}"
+
+
 ATTENDED_TRIGGER_KINDS = ("user_message", "resume")
 """Root ``metadata.trigger`` kinds an approval reviewer reads as a person's turn (``ApprovalRequest.attended``;
 no trigger at all counts too). What an application starts (a wake, a routine) must not use them."""
@@ -590,9 +607,11 @@ class Runnable(ABC, BaseModel):
     approval_grant_key: str | Callable[..., str | None] | None = None
     """What a ``scope="session"`` approval ("yes, don't ask again") is remembered
     under, or a callable over the validated input returning it. ``None`` means
-    this runnable's path — "this tool". Set one per subcommand on a tool that
-    multiplexes them. A policy callable's ``ApprovalPolicyDecision.grant_key``
-    takes precedence."""
+    "this tool": this runnable's path, followed, inside an agent, for a tool set's
+    tool or one of the agent's own, by ``@`` and a digest of whose tool it is
+    (``_grant_key_for``). Set one per subcommand on a tool that multiplexes them.
+    A key set here is used as given. A policy callable's
+    ``ApprovalPolicyDecision.grant_key`` takes precedence."""
     approval_grantable: bool = True
     """Whether a human may remember an approval of this runnable for the rest of
     the session. ``False`` for decisions that must be taken every time."""
@@ -1693,8 +1712,9 @@ class Runnable(ABC, BaseModel):
         # Set by the agent on the START event when this gate fires inside a
         # tool call (see Agent._safe_tool_dispatch). None for direct calls.
         tool_call_id = span.metadata.get("tool_call_id")
-        # "This tool" unless the decision named something narrower.
-        grant_key = approval_decision.grant_key or span.path
+        # "This tool" unless the decision named something narrower: for a tool set's tool or one of the agent's
+        # own, bound to whose tool it is (an application's own tool keeps its path).
+        grant_key = approval_decision.grant_key or _grant_key_for(span.path, bound)
         span.metadata["approval"] = {
             "id": approval_id,
             "required": True,
@@ -1757,6 +1777,18 @@ class Runnable(ABC, BaseModel):
                 )
                 span.metadata["approval"]["granted"] = granted_by.model_dump(mode="json")
                 run_context.update_usage("approvals:granted", 1)
+            elif bound and not approval_decision.grant_key:
+                # A grant under the path alone is one an application's own tool of this name was given, or this
+                # tool before grants were bound to their tool (#398): it may be another tool's, and is not used.
+                unbound = await self._find_approval_grant(run_context, span.path)
+                if unbound is not None:
+                    _get_logger().warning(
+                        "A session grant under this tool's path, without its tool's binding, is not used for this "
+                        "call: it was given for another tool of this name, or before an upgrade.",
+                        path=span.path,
+                        grant_key=grant_key,
+                        granted_by=unbound.approval_id,
+                    )
 
         # A decision OR a cancel claims the gate; the first claimer wins and
         # any later duplicate (resolve or cancel) stops here. A grant claims
