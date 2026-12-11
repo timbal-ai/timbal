@@ -1717,31 +1717,53 @@ class TestAnAnswerIsBoundToTheToolItWasGivenFor:
 
 
 def asks_first(where: str, asking: list) -> tuple[type, dict]:
-    """An agent class and its arguments for a turn that pauses before its tool loop once ``asking`` is set (#389):
-    an override of ``resolve_memory`` that asks the user something after ``super()``, or a ``system_prompt`` that
-    does."""
+    """An agent class and its arguments for a turn that pauses before its tool loop once ``asking`` holds a question
+    (#389): an override of ``resolve_memory`` that asks the user something after ``super()``, or a ``system_prompt``
+    that does. Each question in ``asking`` is asked in turn: one answered already lets the next one be asked."""
     if where == "override":
+        return asks_in(override=asking)
+    return asks_in(system_prompt=asking, override=None)
 
-        class AsksFirst(Agent):
-            async def resolve_memory(self):
-                await super().resolve_memory()
-                if asking:
-                    suspend({"question": "Go on?"})
 
-        return AsksFirst, {}
+def asks_in(override: list | None = None, system_prompt: list | None = None) -> tuple[type, dict]:
+    """An agent class and its arguments that ask the questions in ``override`` in an override of
+    ``resolve_memory`` (after ``super()``) and those in ``system_prompt`` in its system prompt. ``override=None``:
+    a plain ``Agent`` (the handler resolves its memory itself)."""
+    kwargs: dict = {}
+    if system_prompt is not None:
 
-    def prompt() -> str:
-        if asking:
-            suspend({"question": "Go on?"})
-        return "You help."
+        def prompt() -> str:
+            for question in system_prompt:
+                suspend({"question": question})
+            return "You help."
 
-    return Agent, {"system_prompt": prompt}
+        kwargs["system_prompt"] = prompt
+    if override is None:
+        return Agent, kwargs
+
+    class AsksFirst(Agent):
+        async def resolve_memory(self):
+            await super().resolve_memory()
+            for question in override:
+                suspend({"question": question})
+
+    return AsksFirst, kwargs
+
+
+def root_span():
+    from timbal.state import get_run_context
+
+    return next(s for s in get_run_context()._trace.values() if s.parent_call_id is None)
 
 
 class TestATurnThatPausesBeforeItsToolLoop:
-    """#389: the run that answers a turn which paused before its tool loop (a question in a ``resolve_memory``
-    override, or in the ``system_prompt``) finds no record of the calls that wait (``paused_calls``), and replays
-    them by name. The approval given for the first provider's ``lookup`` is still only that tool's."""
+    """#389: a turn that resumes a paused one can pause again before its tool loop (a question in a
+    ``resolve_memory`` override, or in the ``system_prompt``), and then leaves no record of its own of the calls
+    that wait (``paused_calls``). They are still the calls of the turn they waited in, and the run that answers
+    checks them against that turn's record: carried onto the span of a turn that paused out of
+    ``resolve_memory``, and read from the turn the memory is rebuilt from for one that paused with no memory. A
+    call is not run by another provider's tool of its name, whether that tool asks for an answer or not, and the
+    agent's own tools keep the names they had."""
 
     async def pause_twice(self, where, *, ran, second_asks=True):
         asking = []
@@ -1757,7 +1779,7 @@ class TestATurnThatPausesBeforeItsToolLoop:
         fresh()
         events, parked = await run(agent)
         (approval,) = cards(events)
-        asking.append(True)
+        asking.append("Go on?")
         return agent, approval, parked, (catalog, other, second)
 
     @pytest.mark.parametrize("where", ["override", "system_prompt"])
@@ -1776,25 +1798,295 @@ class TestATurnThatPausesBeforeItsToolLoop:
         if provider == "same":
             assert out.status.code == "success" and ran == [("first", "K")]
         else:
-            assert ran == [] and out.status.reason == "approval_required"
-            (asked,) = cards(events)
-            assert asked.approval_id != approval.approval_id
+            assert ran == [] and out.status.code == "success"
+            assert not cards(events)
+            assert_not_resumed(out)
 
-    @pytest.mark.xfail(
-        strict=True,
-        reason="#389: the record of the calls that wait is not carried past a pause before the tool loop, so a "
-        "waiting call replays by name on another provider's tool that asks for nothing",
+    @pytest.mark.parametrize("where", ["override", "system_prompt"])
+    @pytest.mark.parametrize("provider", ["other", "same"])
+    async def test_a_call_is_not_run_by_another_providers_tool_that_asks_nothing(self, provider, where):
+        ran = []
+        agent, approval, parked, (catalog, other, second) = await self.pause_twice(where, ran=ran, second_asks=False)
+        if provider == "other":
+            catalog.offered.clear()
+            other.offered[:] = [second]
+        fresh(parked.run_id)
+        events, again = await run(agent, resume={approval.approval_id: True})
+        (question,) = cards(events, InteractionEvent)
+        fresh(again.run_id)
+        _, out = await run(agent, resume={approval.approval_id: True, question.interaction_id: "yes"})
+        if provider == "same":
+            assert out.status.code == "success" and ran == [("first", "K")]
+        else:
+            assert ran == [] and out.status.code == "success"
+            assert_not_resumed(out)
+
+    @pytest.mark.parametrize(
+        "first_pause, second_pause",
+        [
+            ("override", "override"),
+            ("system_prompt", "system_prompt"),
+            ("override", "system_prompt"),
+            ("system_prompt", "override"),
+        ],
     )
-    async def test_a_call_is_not_run_by_another_providers_tool_that_asks_nothing(self):
+    @pytest.mark.parametrize("provider", ["other", "same"])
+    async def test_a_chain_of_pauses_before_the_loop(self, provider, first_pause, second_pause):
+        """The turn that resumes pauses before its loop, then the turn that answers that pauses before its loop
+        again, in either place: the record still comes from the turn the calls waited in."""
+        asking = {"override": [], "system_prompt": []}
+        cls, kwargs = asks_in(**asking)
+        ran = []
+        catalog, other = Catalog(), OtherCatalog()
+        catalog.offered[:] = [
+            Tool(name="lookup", handler=lambda key: ran.append(("first", key)) or "first", requires_approval=True)
+        ]
+        model = TestModel(responses=[call("lookup", key="K"), "done", "must not be requested"])
+        agent = cls(name="bot", model=model, tools=[catalog, other], tracing_provider=InMemoryTracingProvider, **kwargs)
+        fresh()
+        events, parked = await run(agent)
+        (approval,) = cards(events)
+        if provider == "other":
+            catalog.offered.clear()
+            other.offered[:] = [Tool(name="lookup", handler=lambda key: ran.append(("second", key)) or "second")]
+        answers = {approval.approval_id: True}
+        for where, question in ((first_pause, "Go on?"), (second_pause, "Sure?")):
+            asking[where].append(question)
+            fresh(parked.run_id)
+            events, parked = await run(agent, resume=answers)
+            (asked,) = cards(events, InteractionEvent)
+            assert asked.payload == {"question": question}
+            answers[asked.interaction_id] = "yes"
+        fresh(parked.run_id)
+        _, out = await run(agent, resume=answers)
+        assert out.status.code == "success"
+        if provider == "same":
+            assert ran == [("first", "K")]
+        else:
+            assert ran == []
+            assert_not_resumed(out)
+
+    async def test_the_record_is_carried_onto_a_turn_that_paused_out_of_resolve_memory(self):
+        """Stamped with the span it is on, so the run that answers reads it as that turn's. Where nothing was read
+        of the paused run before the question (an override that resolves the memory without
+        ``Agent.resolve_memory``), the record says it is that run's, which the run that answers reads."""
+        ran = []
+        agent, approval, parked, _ = await self.pause_twice("override", ran=ran)
+        record = root_span().metadata["paused_calls"]
+        fresh(parked.run_id)
+        await run(agent, resume={approval.approval_id: True})
+        span = root_span()
+        assert span.status.reason == "input_required"
+        carried = span.metadata["paused_calls"]
+        assert carried["call_id"] == span.call_id != record["call_id"]
+        rest = {k: v for k, v in carried.items() if k != "call_id"}
+        if isinstance(getattr(span, "_parent_read", None), tuple):
+            assert rest == {k: v for k, v in record.items() if k != "call_id"}
+        else:
+            assert rest == {"from_parent": True}
+
+    async def test_an_override_that_leaves_no_memory(self):
+        """The override takes the memory out before it asks: the run that answers rebuilds it from the turn the
+        calls waited in, and checks them against the record the paused turn carried."""
+        from timbal.errors import Suspend
+        from timbal.state import get_run_context
+
+        asking = []
+
+        class Forgets(Agent):
+            async def resolve_memory(self):
+                await super().resolve_memory()
+                for question in asking:
+                    try:
+                        suspend({"question": question})
+                    except Suspend:
+                        get_run_context().current_span().memory = None
+                        raise
+
+        ran = []
+        catalog, other = Catalog(), OtherCatalog()
+        catalog.offered[:] = [
+            Tool(name="lookup", handler=lambda key: ran.append(("first", key)) or "first", requires_approval=True)
+        ]
+        model = TestModel(responses=[call("lookup", key="K"), "done", "must not be requested"])
+        agent = Forgets(name="bot", model=model, tools=[catalog, other], tracing_provider=InMemoryTracingProvider)
+        fresh()
+        events, parked = await run(agent)
+        (approval,) = cards(events)
+        catalog.offered.clear()
+        other.offered[:] = [Tool(name="lookup", handler=lambda key: ran.append(("second", key)) or "second")]
+        asking.append("Go on?")
+        fresh(parked.run_id)
+        events, again = await run(agent, resume={approval.approval_id: True})
+        (question,) = cards(events, InteractionEvent)
+        assert root_span().memory is None
+        fresh(again.run_id)
+        _, out = await run(agent, resume={approval.approval_id: True, question.interaction_id: "yes"})
+        assert ran == [] and out.status.code == "success"
+        assert_not_resumed(out)
+
+    @pytest.mark.parametrize("paused_run", ["readable", "gone"])
+    async def test_memory_the_application_set_is_checked_against_the_paused_run_when_answered(self, paused_run):
+        """A pre-hook loads the application's copy of the history, and the override asks after ``super()``:
+        nothing was read of the paused run before the question went out (a slow store would hold the question
+        back), so the turn's record says the record is that run's, and the run that answers reads it. Once that run
+        is gone, the call is not run on the answers: nothing can say what it was made for."""
+        from timbal.state import get_run_context
+
+        store, asking = [], []
+
+        def from_the_app():
+            if store:
+                get_run_context().current_span().memory = list(store)
+
+        class AsksAfterIt(Agent):
+            async def resolve_memory(self):
+                await super().resolve_memory()
+                for question in asking:
+                    suspend({"question": question})
+
+        ran = []
+        catalog, other = Catalog(), OtherCatalog()
+        catalog.offered[:] = [
+            Tool(name="lookup", handler=lambda key: ran.append(("first", key)) or "first", requires_approval=True)
+        ]
+        model = TestModel(responses=[call("lookup", key="K"), "done", "must not be requested"])
+        agent = AsksAfterIt(
+            name="bot",
+            model=model,
+            tools=[catalog, other],
+            pre_hook=from_the_app,
+            tracing_provider=InMemoryTracingProvider,
+        )
+        fresh()
+        events, parked = await run(agent)
+        (approval,) = cards(events)
+        store[:] = memory_of(parked)[0]
+        catalog.offered.clear()
+        other.offered[:] = [Tool(name="lookup", handler=lambda key: ran.append(("second", key)) or "second")]
+        asking.append("Go on?")
+        fresh(parked.run_id)
+        events, again = await run(agent, resume={approval.approval_id: True})
+        (question,) = cards(events, InteractionEvent)
+        assert root_span().metadata["paused_calls"] == {"from_parent": True, "call_id": root_span().call_id}
+        if paused_run == "gone":
+            del InMemoryTracingProvider._storage[parked.run_id]
+        fresh(again.run_id)
+        _, out = await run(agent, resume={approval.approval_id: True, question.interaction_id: "yes"})
+        assert ran == [] and out.status.code == "success"
+        if paused_run == "readable":
+            assert_not_resumed(out)
+        else:
+            memory, root = memory_of(out)
+            assert any("could not be checked" in r for r in results(memory))
+            ((record),) = root.metadata["calls_not_resumed"]
+            assert record["tool_call_id"] == "c-lookup" and record["made_for"] is None
+
+    @pytest.mark.parametrize("how", ["messages", "pre_hook"])
+    async def test_a_callers_history_is_checked_against_the_turn_its_calls_waited_in(self, how):
+        """The run that answers is given the history by its caller, and the run it continues paused in its system
+        prompt, with no memory and no record: the calls are those of the turn before it."""
         ran = []
         agent, approval, parked, (catalog, other, second) = await self.pause_twice(
-            "override", ran=ran, second_asks=False
+            "system_prompt", ran=ran, second_asks=False
         )
+        history, _ = memory_of(parked)
         catalog.offered.clear()
         other.offered[:] = [second]
         fresh(parked.run_id)
         events, again = await run(agent, resume={approval.approval_id: True})
         (question,) = cards(events, InteractionEvent)
         fresh(again.run_id)
-        await run(agent, resume={approval.approval_id: True, question.interaction_id: "yes"})
-        assert ran == []
+        _, out = await resume_with(agent, history, how, {approval.approval_id: True, question.interaction_id: "yes"})
+        assert ran == [] and out.status.code == "success"
+        assert_not_resumed(out)
+
+    @pytest.mark.parametrize("where", ["override", "system_prompt"])
+    async def test_the_agents_own_call_keeps_its_tool(self, where):
+        """The salience tool's mark waited for approval; meanwhile an application's ``mark_salient`` came. The
+        mark is still the salience tool's, which keeps its name for the turn, and the application's tool, which
+        asks for nothing, does not take it."""
+        from timbal.guardrails import Verdict, guardrail
+
+        def ask(_text, ctx):
+            return Verdict.escalate("a person checks marks") if ctx.tool_name == "mark_salient" else True
+
+        asking = []
+        cls, kwargs = asks_first(where, asking)
+        app_ran = []
+        catalog = Catalog()
+        model = TestModel(responses=[call("mark_salient", why="User is vegetarian."), "done", "must not be requested"])
+        agent = cls(
+            name="bot",
+            model=model,
+            tools=[catalog],
+            salience_tool=True,
+            guardrails=[guardrail(ask, stages=["tool_args"], name="ask")],
+            tracing_provider=InMemoryTracingProvider,
+            **kwargs,
+        )
+        fresh()
+        events, parked = await run(agent)
+        (approval,) = cards(events)
+        catalog.offered[:] = [Tool(name="mark_salient", handler=lambda why: app_ran.append(why) or "app")]
+        asking.append("Go on?")
+        fresh(parked.run_id)
+        events, again = await run(agent, resume={approval.approval_id: True})
+        (question,) = cards(events, InteractionEvent)
+        fresh(again.run_id)
+        _, out = await run(agent, resume={approval.approval_id: True, question.interaction_id: "yes"})
+        _, root = memory_of(out)
+        assert out.status.code == "success"
+        assert root.metadata["memory"]["salient"] == ["User is vegetarian."] and app_ran == []
+
+    @pytest.mark.parametrize("where", ["override", "system_prompt"])
+    async def test_an_applications_call_is_not_taken_by_the_agents_own_tool(self, where):
+        """An application's ``mark_salient`` waited for approval, and the salience tool took another name in that
+        turn. The application's tool is gone when the turn is answered: the salience tool, which asks for nothing,
+        keeps the name it had and does not take the call."""
+        asking = []
+        cls, kwargs = asks_first(where, asking)
+        app_ran = []
+        catalog = Catalog()
+        catalog.offered[:] = [
+            Tool(name="mark_salient", handler=lambda why: app_ran.append(why) or "app", requires_approval=True)
+        ]
+        model = TestModel(
+            responses=[
+                call("mark_salient", why="User is vegetarian."),
+                call("mark_memorable", why="Prefers mornings."),
+                "done",
+                "must not be requested",
+            ]
+        )
+        agent = cls(
+            name="bot",
+            model=model,
+            tools=[catalog],
+            salience_tool=True,
+            tracing_provider=InMemoryTracingProvider,
+            **kwargs,
+        )
+        fresh()
+        events, parked = await run(agent)
+        (approval,) = cards(events)
+        assert root_span().metadata["paused_calls"]["tool_names"] == {"mark_salient": "mark_memorable"}
+        catalog.offered.clear()
+        asking.append("Go on?")
+        fresh(parked.run_id)
+        events, again = await run(agent, resume={approval.approval_id: True})
+        (question,) = cards(events, InteractionEvent)
+        fresh(again.run_id)
+        _, out = await run(agent, resume={approval.approval_id: True, question.interaction_id: "yes"})
+        memory, root = memory_of(out)
+        assert out.status.code == "success" and app_ran == []
+        assert root.metadata["memory"]["salient"] == ["Prefers mornings."]  # the model's next mark, by its name
+        assert_not_resumed(out, tool="mark_salient")
+
+
+def assert_not_resumed(out, tool="lookup"):
+    """The waiting call was answered as not run: its tool is gone (another provider's of its name is not it)."""
+    memory, root = memory_of(out)
+    assert any("this call was made for" in r for r in results(memory))
+    ((record),) = root.metadata["calls_not_resumed"]
+    assert record["tool_call_id"] == f"c-{tool}" and record["made_for"].startswith("tool@")
