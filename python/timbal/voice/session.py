@@ -333,6 +333,44 @@ _CLOSING_PUNCTUATION = ".,;:!?…¿¡\"'»”"
 _ANCHOR_WORDS = 4
 
 
+@dataclass
+class _ReplyAsWritten:
+    """An interrupted turn's memory as the model wrote it, kept while its unheard tail may be resumed.
+
+    The truncation rewrote ``ctx``'s root memory (from ``start``) and output to what the caller heard.
+    A resumed tail is heard after all, so the memory is rebuilt from these: the model's messages, cut
+    again to everything heard so far. ``written`` is that slice as the session last wrote it; anything
+    else there now (another turn, a compaction) is not the session's to rewrite.
+    """
+
+    ctx: RunContext
+    start: int
+    originals: list
+    output: Any
+    completed: list
+    iteration_prefix: str
+    assistant_text: str
+    # The reply up to the tail: what had been heard when it was cut.
+    heard_before: str
+    written: list
+
+
+@dataclass
+class _ResumedTail:
+    """The unheard end of a reply, spoken on its own after an acknowledgement.
+
+    ``record`` is its ``[text, bytes]`` audio record and ``baseline`` the played-bytes count it started
+    at: a barge-in over it keeps what was heard (``heard``), as for a reply.
+    """
+
+    text: str
+    baseline: int
+    entry: TranscriptEntry
+    reply: _ReplyAsWritten | None
+    record: list | None = None
+    heard: str | None = None
+
+
 @dataclass(frozen=True)
 class _EagerAddition:
     """What an eager event did to a buffer, so a retraction takes back that and nothing else.
@@ -683,20 +721,102 @@ _HANGUP_GOODBYE_EXACT = frozenset(
         "adeu",
     }
 )
-# Longest first so "good bye" wins over "bye".
-_HANGUP_GOODBYE_TAILS = (
+# Words said only to part. One closes the caller's turn whatever came before it, unless the word before
+# makes it a mention ("me dijo adiós"): see ``_closes_with_goodbye``.
+_FAREWELL_INTERJECTIONS = (
     "goodbye",
     "good bye",
     "bye bye",
-    "hasta luego",
-    "hasta pronto",
-    "see you",
-    "see ya",
+    "bye",
     "adios",
     "adeu",
+    "a reveure",
     "chao",
     "chau",
-    "bye",
+    "hasta luego",
+    "hasta pronto",
+    "hasta la vista",
+)
+# Farewells made of a phrase and when the two will talk again: "see you", "see you later", "talk to you
+# soon", "nos vemos mañana", "hasta mañana", "fins aviat". The same words also run on inside a sentence
+# ("my wife will see you tomorrow", "la oferta vale hasta el lunes"), so one parts only with nothing but closing
+# words around it in its clause (``_farewell_phrase_parts``). Accents are folded, as in ``_normalize_spoken``.
+_WEEKDAYS_EN = ("monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday")
+_WEEKDAYS_ES = ("lunes", "martes", "miercoles", "jueves", "viernes", "sabado", "domingo")
+_FAREWELL_WHEN = {
+    "en": (
+        "later",
+        "later on",
+        "soon",
+        "real soon",
+        "very soon",
+        "tomorrow",
+        "tonight",
+        "then",
+        "around",
+        "next time",
+        "next week",
+        "in a bit",
+        "in a while",
+        *_WEEKDAYS_EN,
+        *(f"on {day}" for day in _WEEKDAYS_EN),
+    ),
+    "es": (
+        "luego",
+        "pronto",
+        "manana",
+        "despues",
+        "mas tarde",
+        "en un rato",
+        "la proxima",
+        "otra",
+        "otro dia",
+        "la semana que viene",
+        *(f"el {day}" for day in _WEEKDAYS_ES),
+    ),
+    "ca": ("aviat", "dema", "despres", "ara", "la propera", "llavors"),
+}
+# A time said first, before a farewell verb: "mañana nos vemos", "luego hablamos". Not before "hasta" / "fins",
+# where it makes a span ("mañana hasta el lunes"), and not the times that are also other words ("otra", "around",
+# "ara", which is also "now").
+_FAREWELL_WHEN_LEADS = {
+    language: frozenset(whens) - {"otra", "around", "ara"} for language, whens in _FAREWELL_WHEN.items()
+}
+# A first-person subject before an English farewell verb: "I'll see you tomorrow", "we'll talk soon".
+_FAREWELL_SUBJECTS = frozenset({"i'll", "we'll", "i will", "we will", "i shall", "we shall"})
+# Each phrase: whether it parts on its own, its "when"s, and what else may come before it in its clause besides
+# closing words (``_farewell_phrase_parts``): a time or a first-person subject before a verb; "sí" before a
+# preposition, which with its accent folded is also "if" ("si nos vemos mañana" is a condition), and Catalan "i"
+# ("gràcies i fins demà"). "again" is a "when" for "see you" only: "speak again" asks the agent to talk.
+_FAREWELL_PHRASES = {
+    "see you": (True, (*_FAREWELL_WHEN["en"], "again"), _FAREWELL_SUBJECTS | _FAREWELL_WHEN_LEADS["en"]),
+    "see ya": (True, (*_FAREWELL_WHEN["en"], "again"), _FAREWELL_SUBJECTS | _FAREWELL_WHEN_LEADS["en"]),
+    "talk to you": (False, _FAREWELL_WHEN["en"], _FAREWELL_SUBJECTS | _FAREWELL_WHEN_LEADS["en"]),
+    "speak to you": (False, _FAREWELL_WHEN["en"], _FAREWELL_SUBJECTS | _FAREWELL_WHEN_LEADS["en"]),
+    "talk": (False, _FAREWELL_WHEN["en"], _FAREWELL_SUBJECTS | _FAREWELL_WHEN_LEADS["en"]),
+    "speak": (False, _FAREWELL_WHEN["en"], _FAREWELL_SUBJECTS | _FAREWELL_WHEN_LEADS["en"]),
+    "catch you": (False, _FAREWELL_WHEN["en"], _FAREWELL_SUBJECTS | _FAREWELL_WHEN_LEADS["en"]),
+    "nos vemos": (True, _FAREWELL_WHEN["es"], _FAREWELL_WHEN_LEADS["es"]),
+    "hablamos": (False, _FAREWELL_WHEN["es"], _FAREWELL_WHEN_LEADS["es"]),
+    "hasta": (False, _FAREWELL_WHEN["es"], frozenset({"si"})),
+    "fins": (False, _FAREWELL_WHEN["ca"], frozenset({"si", "i"})),
+}
+# Forms that also mean "so far" ("molt bé fins ara"): a farewell only as a clause of their own.
+_FAREWELL_CLAUSE_ONLY = frozenset({"fins ara"})
+# Farewell phrases that still part when asked ("See you?"): no time in them, so nothing to propose or check.
+_FAREWELL_ASKED_ALONE = frozenset({"see you", "see ya"})
+# Every farewell phrase form, with what else its phrase may follow.
+_FAREWELL_PHRASE_LEADS = {
+    form: leads
+    for lead, (alone, whens, leads) in _FAREWELL_PHRASES.items()
+    for form in ((lead,) if alone else ()) + tuple(f"{lead} {when}" for when in whens)
+    if form not in _FAREWELL_INTERJECTIONS
+}
+_FAREWELL_PHRASE_FORMS = frozenset(_FAREWELL_PHRASE_LEADS)
+# Every form a caller's turn can close on. Longest first, so "good bye" wins over "bye" and "see you later"
+# over "see you".
+_HANGUP_GOODBYE_TAILS = tuple(
+    sorted({*_FAREWELL_INTERJECTIONS, *_FAREWELL_PHRASE_FORMS}, key=lambda form: (-len(form), form))
 )
 _HANGUP_ACKS = frozenset(
     {
@@ -732,9 +852,9 @@ _HANGUP_ACKS = frozenset(
     }
 )
 _HANGUP_GOODBYE_PREFIXES = _HANGUP_ACKS | {"never mind", "please", "ok then", "alright then"}
-# A follow-up that keeps the call up. Matched on word boundaries so "para" does
-# not fire inside an unrelated word, and checked before goodbye tails so
-# "bye, wait" stays a retract.
+# A follow-up that keeps the call up, wherever it is said. Matched on word
+# boundaries, and checked before goodbye tails so "bye, wait" stays a retract.
+# Not after a word that negates it: "No, ninguna otra cosa. Adiós." is done.
 _HANGUP_RETRACT_MARKERS = (
     "wait",
     "hold on",
@@ -742,9 +862,6 @@ _HANGUP_RETRACT_MARKERS = (
     "another thing",
     "espera",
     "esperate",
-    "para",
-    "stop",
-    "actually",
     "not yet",
     "dont hang",
     "do not hang",
@@ -754,6 +871,57 @@ _HANGUP_RETRACT_MARKERS = (
     "una cosa",
     "otra cosa",
     "un momento",
+)
+_HANGUP_RETRACT_NEGATORS = frozenset({"ninguna", "ninguno", "ningun", "ni"})
+# Markers that ask for something more. A negation right before one, or right before the verb that has it, says
+# there is nothing more: "not one more thing", "there isn't another thing", "I don't have one more question", "no
+# tengo otra cosa", "no me queda otra cosa". In Spanish they may also close on "no" ("otra cosa no, gracias"). A
+# negation further back belongs to another verb ("never mind, one more thing", "no quiero molestar pero tengo
+# otra cosa", "no entiendo una cosa"), and a "no" right before the marker is the interjection with its comma lost
+# ("oh no one more thing", "no otra cosa").
+_HANGUP_MORE_MARKERS = frozenset({"one more", "another thing", "una cosa", "otra cosa"})
+_HANGUP_MORE_MARKERS_ES = frozenset({"una cosa", "otra cosa"})
+_HANGUP_MORE_NOTS = frozenset({"not", "never", "nunca"})
+_HANGUP_MORE_VERBS = frozenset(
+    {"have", "has", "need", "needs", "want", "got", "hay", "tengo", "tenemos", "tiene", "necesito", "necesitamos"}
+    | {"necesita", "quiero", "queremos", "quiere", "queda", "quedan", "hace falta"}
+)
+_HANGUP_MORE_CLITICS = frozenset({"me", "te", "nos", "le", "les", "se"})
+# Retracts only said as a command: a clause of its own, with acknowledgements at most ("Para, para.", "Vale,
+# para.", "Ok, stop.", "Actually, ..."). Inside a sentence they are everyday words: "eso era todo para hoy",
+# "I'll stop by tomorrow", "that's actually all".
+_HANGUP_RETRACT_COMMANDS = frozenset({"para", "stop", "actually"})
+# What a command clause may hold besides commands and acknowledgements.
+_HANGUP_COMMAND_FILLERS = frozenset({"no", "oh", "ah", "eh", "oye", "hey", "but", "pero", "and", "y"})
+# What "actually" may open instead of a retract: the caller is done ("Actually, that's all. Bye.").
+_HANGUP_CLOSINGS = (
+    "that's all",
+    "that is all",
+    "thats all",
+    "that's it",
+    "that is it",
+    "thats it",
+    "that's everything",
+    "i'm good",
+    "i am good",
+    "im good",
+    "i'm fine",
+    "i'm all set",
+    "i'm done",
+    "we're good",
+    "we're done",
+    "all good",
+    "nothing else",
+    "never mind",
+    "no thanks",
+    "no thank you",
+    "eso es todo",
+    "eso era todo",
+    "nada mas",
+    "ya esta",
+    "res mes",
+    "aixo es tot",
+    "aixo era tot",
 )
 _HANGUP_FAREWELL_BY_LANGUAGE = {
     "es": "Adiós.",
@@ -772,8 +940,128 @@ _HANGUP_NON_RETRACT = frozenset(
     | set(_HANGUP_GOODBYE_TAILS)
     | _BACKCHANNEL_WORDS
     | _BACKCHANNEL_PHRASES
-    | {f"{prefix} {tail}" for prefix in _HANGUP_GOODBYE_PREFIXES for tail in _HANGUP_GOODBYE_TAILS}
+    | {
+        f"{prefix} {tail}"
+        for prefix in _HANGUP_GOODBYE_PREFIXES
+        for tail in (*_FAREWELL_INTERJECTIONS, *(lead for lead, (alone, _, _) in _FAREWELL_PHRASES.items() if alone))
+    }
 )
+# Where a transcript breaks a turn into clauses. "?" is left out: a question is never a goodbye.
+_CLAUSE_BREAK_RE = re.compile(r"[.,;:!¡…\n]+")
+# The word before a closing goodbye that makes it a mention of one, not a goodbye:
+# "me dijo adiós", "don't say goodbye", "it was a goodbye".
+_GOODBYE_MENTION_LEADS = frozenset(
+    {"say", "says", "said", "saying", "a", "the", "my", "your", "his", "her", "not", "is", "was", "of", "without"}
+    | {"decir", "digo", "dice", "dices", "dijo", "dije", "dijiste", "dijeron", "diga", "digas", "di", "dicho"}
+    | {"diciendo", "un", "el", "mi", "tu", "su", "es", "era", "fue", "de", "del", "sin"}
+)
+# What a call is closed with, and so what may share a clause with a farewell phrase, on either side: thanks,
+# acknowledgements, praise, a closing ("that's all", "thank you for calling", "eso es todo", "pues nada"), a
+# wish ("have a good day"), who the caller is talking to ("mate", "guys"), another farewell. Matched as whole
+# items, any number in any order (``_closing_words``). Anything else ties the phrase into a sentence ("my wife
+# will see you tomorrow", "la oferta vale hasta el lunes", "can I come in and see you tomorrow"), and it does
+# not end the call: a goodbye missed for it keeps the call up until the caller says one again, a false one
+# hangs up on a caller who is still talking. "sí" is left out: with its accent folded it is also "if".
+_CLOSING_WORDS = frozenset(
+    _HANGUP_ACKS
+    | _BACKCHANNEL_WORDS
+    | _BACKCHANNEL_PHRASES
+    | set(_FAREWELL_INTERJECTIONS)
+    | _FAREWELL_PHRASE_FORMS
+    | {"then", "for now", "for today"}
+    # Thanks, how much, and for what.
+    | {"thank u", "thx", "ta", "cheers", "many thanks", "much appreciated", "appreciate it", "appreciate that"}
+    | {"i appreciate it", "really appreciate it", "i really appreciate it", "gracies", "merci"}
+    | {"so much", "very much", "a lot", "a million", "again", "muchas", "muchisimas", "moltes", "mil"}
+    | {"for calling", "for your help", "for all your help", "for the help", "for all the help", "for helping"}
+    | {"for helping me", "for your time", "for your patience", "for the info", "for the information"}
+    | {"for everything", "for that", "por todo", "por tu ayuda", "por su ayuda", "por la ayuda", "por llamar"}
+    | {"por tu tiempo", "por su tiempo", "per tot", "per l'ajuda", "per la teva ajuda", "per la seva ajuda"}
+    # Done, and pleased with it.
+    | {"that's all", "that is all", "thats all", "that's it", "that is it", "thats it", "that's everything"}
+    | {"that is everything", "i'm done", "i am done", "im done", "i'm good", "i am good", "im good", "i'm fine"}
+    | {"i'm all set", "all set", "i'm off", "im off", "we're good", "we're done", "we're all set", "all good"}
+    | {"all done", "nothing else", "no thanks", "no thank you", "sounds good", "sounds great", "sounds perfect"}
+    | {"that sounds good", "that sounds great", "great stuff", "good stuff", "that's great", "that's perfect"}
+    | {"that's fine", "that's good", "that's lovely", "that's brilliant", "that's helpful", "that's very helpful"}
+    | {"that was helpful", "that was very helpful", "very helpful", "really helpful", "so helpful"}
+    | {"super helpful", "you've been very helpful", "you've been so helpful", "you've been really helpful"}
+    | {"you've been a great help", "you've been a big help", "you've been great", "you've been amazing"}
+    | {"perfect", "great", "good", "awesome", "excellent", "fantastic", "lovely", "brilliant", "wonderful"}
+    | {"super", "cool", "nice", "grand", "amazing", "a pleasure", "my pleasure", "it was a pleasure"}
+    | {
+        f"{lead}{how} {what}"
+        for lead in ("", "it was ", "it's been ", "its been ", "was ", "been ")
+        for how in ("nice", "good", "great", "lovely", "a pleasure")
+        for what in ("talking to you", "talking with you", "speaking to you", "speaking with you", "chatting")
+        + ("chatting with you", "seeing you", "to talk to you", "to talk with you", "to speak to you")
+        + ("to speak with you",)
+    }
+    # Wishes.
+    | {f"have a {how} {when}" for how in ("good", "nice", "great", "lovely") for when in ("day", "one")}
+    | {f"have a {how} {when}" for how in ("good", "nice", "great", "lovely") for when in ("weekend", "night")}
+    | {f"have a {how} {when}" for how in ("good", "nice", "great", "lovely") for when in ("evening", "afternoon")}
+    | {"enjoy your day", "enjoy the rest of your day", "enjoy your weekend", "take care", "take it easy"}
+    | {"all the best", "good night", "goodnight", "night", "you too", "same to you", "likewise"}
+    # Spanish and Catalan.
+    | {"pues nada", "eso es todo", "eso era todo", "ya esta", "perfecto", "genial", "estupendo", "fenomenal"}
+    | {"muy bien", "muy amable", "igualmente", "de nada", "a ti", "a usted", "un saludo", "saludos", "un abrazo"}
+    | {"un beso", "besos", "que vaya bien", "que te vaya bien", "que le vaya bien", "buen dia", "buenas tardes"}
+    | {"que tengas buen dia", "que tengas un buen dia", "que tenga buen dia", "que tenga un buen dia"}
+    | {"buenas noches", "buen fin de semana", "cuidate", "cuidese", "venga", "dale", "hala", "res mes"}
+    | {"aixo es tot", "aixo era tot", "perfecte", "molt amable", "bon dia", "bona nit", "bona tarda"}
+    | {"que vagi be", "doncs res", "vinga", "igualment", "una abracada"}
+    # Who the caller is talking to.
+    | {"mate", "man", "guys", "you guys", "buddy", "dude", "pal", "bro", "love", "love you", "dear", "hon"}
+    | {"honey", "folks", "everyone", "everybody", "y'all", "you all", "sir", "ma'am", "maam", "madam", "miss"}
+    | {"boss", "chief", "senor", "senora", "senorita", "guapa", "guapo", "carino", "tio", "tia", "chicos"}
+    | {"chicas", "amigo", "amiga", "jefe", "hombre", "maja", "majo", "noi", "noia", "nois", "maco", "maca"}
+) - {"si"}
+# Closing words that may only lead into a farewell phrase: after it they open more words ("see you tomorrow
+# and ...", "hasta mañana, bueno ...").
+_CLOSING_LEAD_INS = frozenset(
+    {"and", "so", "well", "anyway", "anyways", "oh", "ah", "um", "uh", "er", "erm", "eh", "hmm", "never mind"}
+    | {"y", "pues", "pos", "bueno", "entonces", "ya", "doncs"}
+)
+# After a farewell, closing words may be joined by "and" ("bye and thanks"), but not end on it: "see you tomorrow
+# and ..." goes on.
+_CLOSING_JOINS = frozenset({"and", "y"})
+_CLOSING_AFTER = _CLOSING_WORDS | _CLOSING_JOINS
+# What may come before each farewell phrase form in its clause.
+_FAREWELL_BEFORE_BY_LEADS = {
+    leads: _CLOSING_WORDS | _CLOSING_LEAD_INS | leads for leads in set(_FAREWELL_PHRASE_LEADS.values())
+}
+_FAREWELL_BEFORE = {form: _FAREWELL_BEFORE_BY_LEADS[leads] for form, leads in _FAREWELL_PHRASE_LEADS.items()}
+_CLOSING_MAX_WORDS = max(len(item.split()) for items in _FAREWELL_BEFORE.values() for item in items)
+
+
+def _closing_words(words: list[str], allowed: frozenset[str]) -> bool:
+    """``words`` are nothing but items of ``allowed``, one after another (none at all counts)."""
+    reached = {0}
+    for start in range(len(words)):
+        if start not in reached:
+            continue
+        for size in range(1, min(len(words) - start, _CLOSING_MAX_WORDS) + 1):
+            if " ".join(words[start : start + size]) in allowed:
+                reached.add(start + size)
+    return len(words) in reached
+
+
+def _closing_after(words: list[str]) -> bool:
+    """``words`` may follow a farewell, in its clause or as clauses of their own: closing words, nothing else."""
+    return not words or (words[-1] not in _CLOSING_JOINS and _closing_words(words, _CLOSING_AFTER))
+
+
+def _farewell_phrase_parts(form: str, before: list[str], after: list[str] | None = None) -> bool:
+    """The farewell phrase ``form`` parts with ``before`` and ``after`` around it in its clause.
+
+    Only closing words may share the clause with it (``_CLOSING_WORDS``; before it also a lead-in, and per phrase a
+    time or a subject). A form that also means "so far" ("fins ara") parts only as a clause of its own.
+    """
+    after = after or []
+    if form in _FAREWELL_CLAUSE_ONLY:
+        return not before and not after
+    return _closing_words(before, _FAREWELL_BEFORE[form]) and _closing_after(after)
 
 
 def _repeats_consumed(consumed: str, text: str) -> bool:
@@ -787,6 +1075,76 @@ def _hangup_marker_in(norm: str, marker: str) -> bool:
     return f" {marker} " in f" {norm} "
 
 
+def _says_retract(text: str) -> bool:
+    """The caller takes the goodbye back somewhere in ``text``: a retract marker, said as one.
+
+    A marker phrase counts anywhere it is not negated ("wait", "una cosa más", not "ninguna otra cosa", "no
+    hay otra cosa", "otra cosa no"). A command that is also an everyday word counts only as a clause of its
+    own ("Para, para", not "era todo para hoy"), and "actually" not when it opens a closing ("Actually,
+    that's all.").
+    """
+    clauses = [words for words in (_normalize_spoken(part).split() for part in _CLAUSE_BREAK_RE.split(text)) if words]
+    for index, words in enumerate(clauses):
+        for marker in _HANGUP_RETRACT_MARKERS:
+            size = len(marker.split())
+            for start in range(len(words) - size + 1):
+                if " ".join(words[start : start + size]) == marker and not _retract_negated(marker, words, start):
+                    return True
+        if not any(word in _HANGUP_RETRACT_COMMANDS for word in words):
+            continue
+        rest = [w for w in words if w not in _HANGUP_RETRACT_COMMANDS and w not in _HANGUP_COMMAND_FILLERS]
+        if rest and not _is_ack_only(" ".join(rest)):
+            continue
+        commands = {w for w in words if w in _HANGUP_RETRACT_COMMANDS}
+        if commands == {"actually"}:
+            # What follows it, in its clause ("Actually no thank you, bye.") or the next.
+            last = len(words) - 1 - words[::-1].index("actually")
+            if _opens_closing([words[last + 1 :], *clauses[index + 1 :]]):
+                continue
+        return True
+    return False
+
+
+def _retract_negated(marker: str, words: list[str], start: int) -> bool:
+    """The retract marker at ``words[start]`` is negated in its clause."""
+    before = words[:start]
+    if before and before[-1] in _HANGUP_RETRACT_NEGATORS:
+        return True
+    if marker not in _HANGUP_MORE_MARKERS:
+        return False
+    if before and (before[-1] in _HANGUP_MORE_NOTS or before[-1].endswith("n't")):
+        return True
+    for size in (2, 1):
+        if len(before) > size and " ".join(before[-size:]) in _HANGUP_MORE_VERBS:
+            rest = before[:-size]
+            if len(rest) > 1 and rest[-1] in _HANGUP_MORE_CLITICS:
+                rest = rest[:-1]
+            if rest[-1] in _HANGUP_MORE_NOTS or rest[-1] == "no" or rest[-1].endswith("n't"):
+                return True
+            break
+    if marker not in _HANGUP_MORE_MARKERS_ES:
+        return False
+    after = words[start + len(marker.split()) :]
+    return bool(after) and after[0] == "no" and (len(after) == 1 or _is_ack_only(" ".join(after[1:])))
+
+
+def _opens_closing(clauses: list[list[str]]) -> bool:
+    """The first clause past fillers and acknowledgements starts with a closing ("that's all", "eso es todo").
+
+    A closing is matched before the word it starts with is passed over as a filler or an acknowledgement: "no
+    thanks" and "no thank you" are closings.
+    """
+    for words in clauses:
+        while words:
+            text = " ".join(words)
+            if any(text == closing or text.startswith(closing + " ") for closing in _HANGUP_CLOSINGS):
+                return True
+            if words[0] not in _HANGUP_COMMAND_FILLERS and not _is_ack_only(words[0]):
+                return False
+            words = words[1:]
+    return False
+
+
 def _goodbye_prefix(prefix: str) -> bool:
     """What may come before a goodbye tail: one known prefix, or only acknowledgements ("vale, gracias")."""
     return not prefix or prefix in _HANGUP_GOODBYE_PREFIXES or _is_ack_only(prefix)
@@ -798,25 +1156,17 @@ def _is_hangup_goodbye(norm: str) -> bool:
     for tail in _HANGUP_GOODBYE_TAILS:
         if norm == tail:
             return True
-        prefix, sep, rest = norm.rpartition(" ")
-        if sep and rest == tail and _goodbye_prefix(prefix):
-            return True
-        # "good bye" / "hasta luego" are two words; the partition above only
-        # strips one. Match the tail as a suffix of the whole line.
-        if norm.endswith(" " + tail) and _goodbye_prefix(norm[: -(len(tail) + 1)].strip()):
+        if not norm.endswith(" " + tail):
+            continue
+        prefix = norm[: -(len(tail) + 1)].strip()
+        if tail not in _FAREWELL_PHRASE_FORMS:
+            if _goodbye_prefix(prefix):
+                return True
+        # A farewell phrase after closing words only ("molt bé fins ara" is "so far"). Not after "please": "please
+        # speak later" asks for something.
+        elif _farewell_phrase_parts(tail, prefix.split()):
             return True
     return False
-
-
-# Where a transcript breaks a turn into clauses. "?" is left out: a question is never a goodbye.
-_CLAUSE_BREAK_RE = re.compile(r"[.,;:!¡…\n]+")
-# The word before a closing goodbye that makes it a mention of one, not a goodbye:
-# "me dijo adiós", "don't say goodbye", "it was a goodbye".
-_GOODBYE_MENTION_LEADS = frozenset(
-    {"say", "says", "said", "saying", "a", "the", "my", "your", "his", "her", "not", "is", "was", "of", "without"}
-    | {"decir", "digo", "dice", "dices", "dijo", "dije", "dijiste", "dijeron", "diga", "digas", "di", "dicho"}
-    | {"diciendo", "un", "el", "mi", "tu", "su", "es", "era", "fue", "de", "del", "sin"}
-)
 
 
 def _closes_with_goodbye(text: str) -> bool:
@@ -825,21 +1175,45 @@ def _closes_with_goodbye(text: str) -> bool:
     Callers close in their own words: "Eso era todo, gracias. Hasta luego.", "Perfecto, muchas
     gracias. Adiós.", "Great, thanks a lot. Bye." A list of what may come before the goodbye
     cannot keep up with that, and each miss refuses a hangup the agent has already said goodbye
-    for. The last clause ending on a goodbye word is enough, with acknowledgements allowed after
-    it ("Hasta luego, gracias."). The word before it must not make it a mention ("me dijo adiós").
-    Only goodbye words count: "that's all" closing a request is not one.
+    for. The last clause with a goodbye is enough, with closing words after it, in its clause or
+    in clauses of their own ("Hasta luego, gracias.", "Bye thanks", "Adiós, que vaya bien."). The
+    word before a farewell word must not make it a mention ("me dijo adiós"). A farewell phrase
+    ("see you later", "hasta mañana", "nos vemos") must have nothing but closing words around it in
+    its clause (``_farewell_phrase_parts``): the same words run on inside a sentence. Only goodbyes
+    count: "that's all" closing a request is not one.
     """
-    clauses = [clause for clause in (_normalize_spoken(part) for part in _CLAUSE_BREAK_RE.split(text)) if clause]
-    while len(clauses) > 1 and _is_ack_only(clauses[-1]):
-        clauses.pop()
-    if not clauses:
-        return False
-    last = clauses[-1]
-    for tail in _HANGUP_GOODBYE_TAILS:
-        if last == tail:
+    clauses = [clause.split() for clause in (_normalize_spoken(part) for part in _CLAUSE_BREAK_RE.split(text))]
+    for words in reversed([words for words in clauses if words]):
+        if _clause_says_goodbye(words):
             return True
-        if last.endswith(" " + tail):
-            return last[: -(len(tail) + 1)].split()[-1] not in _GOODBYE_MENTION_LEADS
+        if not _closing_after(words):
+            return False
+    return False
+
+
+def _clause_says_goodbye(words: list[str]) -> bool:
+    """A farewell in the clause ``words``, with closing words after it.
+
+    Before a farewell word anything but a word that makes it a mention; before a farewell phrase closing words
+    only. A farewell inside a longer one is not one of its own: "bye" in "say good bye".
+    """
+    found = []
+    for tail in _HANGUP_GOODBYE_TAILS:
+        size = len(tail.split())
+        for start in range(len(words) - size + 1):
+            if " ".join(words[start : start + size]) == tail:
+                found.append((start, start + size, tail))
+    for start, end, tail in found:
+        if any(s <= start and end <= e and (s, e) != (start, end) for s, e, _ in found):
+            continue
+        before, after = words[:start], words[end:]
+        if not _closing_after(after):
+            continue
+        if tail in _FAREWELL_PHRASE_FORMS:
+            if _farewell_phrase_parts(tail, before, after):
+                return True
+        elif not before or before[-1] not in _GOODBYE_MENTION_LEADS:
+            return True
     return False
 
 
@@ -916,7 +1290,7 @@ def _hangup_utterance_kind(text: str) -> str:
     norm = _normalize_spoken(text)
     if not norm:
         return "retract"
-    if any(_hangup_marker_in(norm, marker) for marker in _HANGUP_RETRACT_MARKERS):
+    if _says_retract(text):
         return "retract"
     if norm in _INTERRUPT_COMMANDS:
         return "retract"
@@ -927,6 +1301,78 @@ def _hangup_utterance_kind(text: str) -> str:
     if _grows_into_non_retract(norm) or _acks_then_growing(norm):
         return "pending"
     return "retract"
+
+
+def _answers_farewell(text: str, asked: str = "") -> bool:
+    """While a hangup is open, ``text`` is the caller answering the goodbye, not taking it back.
+
+    An acknowledgement, another goodbye, or a partial of one ("Al", "Alri", "Oka"). A final that is
+    such a partial counts the same: it is what the caller said, and nothing in it asks for more.
+    One rule for every place that reads the caller during a hangup: the hangup wait, the turn a
+    commit or an expired hold would start, a speculative reply. ``asked`` is the line the caller is
+    answering: a farewell phrase that answers its question does not answer the goodbye
+    (``_farewell_phrase_answers``).
+    """
+    return (
+        bool(text.strip()) and _hangup_utterance_kind(text) != "retract" and not _farewell_phrase_answers(text, asked)
+    )
+
+
+def _farewell_phrase_answers(text: str, asked: str) -> bool:
+    """``text`` answers the question ``asked`` ends on with the words of a farewell phrase: it is no goodbye.
+
+    "¿Hasta qué día necesita la reserva?" → "Hasta el viernes.", "¿La necesita hasta el lunes?" → "Sí, hasta el
+    lunes.": the words "hasta mañana" or "nos vemos el lunes" part with. After a question, a farewell phrase parts
+    only with a farewell word in the line ("Hasta el viernes, adiós."). Not with thanks, which closes an answer as
+    well ("Hasta el viernes, gracias."). One said that way to "¿Algo más?" ("Gracias, nos vemos.") is missed, and
+    safely: the call stays up, and the caller's next goodbye, or a yes to the agent's, ends it.
+    """
+    if not _asks(asked):
+        return False
+    norm = _normalize_spoken(text)
+    if any(_hangup_marker_in(norm, word) for word in _FAREWELL_INTERJECTIONS):
+        return False
+    return any(_hangup_marker_in(norm, form) for form in _FAREWELL_PHRASE_FORMS)
+
+
+def _asks(line: str) -> bool:
+    """The agent's ``line`` ends on a question, or stops inside one: a Spanish one opened and not closed, cut by the
+    caller ("Claro. ¿Hasta qué día necesita la")."""
+    if ends_with_question(line):
+        return True
+    opened = line.rfind("¿")
+    return opened >= 0 and "?" not in line[opened:] and "？" not in line[opened:]
+
+
+# Where a sentence ends: its stop, and the quotes or brackets that close it.
+_SENTENCE_END_RE = re.compile(r"[.!?…？]+[\"'»”’)\]]*")
+
+
+def _line_as_cut(heard: str, said: str) -> str:
+    """The agent's line as the caller cut it: what played of it (``heard``), and the rest of the sentence the cut fell
+    in, as the line was generated (``said``). The caller answers that sentence: "Claro. ¿Hasta qué día" of "Claro.
+    ¿Hasta qué día necesita la reserva? Así lo anoto." is "Claro. ¿Hasta qué día necesita la reserva?". ``heard`` as
+    it is when it is not a beginning of ``said``, spaces aside.
+    """
+    target = "".join(heard.split())
+    if not target:
+        return heard
+    matched = 0
+    for index, char in enumerate(said):
+        if char.isspace():
+            continue
+        if char != target[matched]:
+            return heard
+        matched += 1
+        if matched == len(target):
+            end = _SENTENCE_END_RE.search(said, index + 1)
+            return said[: end.end()] if end else said
+    return heard
+
+
+def _says_goodbye(line: str) -> bool:
+    """The agent's ``line`` closes on a goodbye ("¡Gracias a usted, hasta luego!"), and asks nothing after it."""
+    return bool(line.strip()) and _hangup_utterance_kind(line) == "goodbye"
 
 
 def _acks_then_growing(norm: str) -> bool:
@@ -1072,21 +1518,40 @@ def _caller_ends_call(text: str, last_assistant: str = "") -> bool:
     explicit hangup request ("Can you hang up?"), a goodbye with only
     acknowledgements around it ("Bye, thank you."), or a yes to the agent
     asking whether to end the call. Thanks alone, "vámonos", a goodbye that is
-    only mentioned ("me dijo adiós"), and any retract ("wait", "don't hang up")
-    are not.
+    only mentioned ("me dijo adiós"), any retract ("wait", "don't hang up"), and
+    a farewell phrase answering the agent's question ("¿Hasta qué día?" →
+    "Hasta el viernes.", ``_farewell_phrase_answers``) are not.
     """
+    if _farewell_phrase_answers(text, last_assistant):
+        return False
     if _hangup_utterance_kind(text) == "goodbye":
         return True
     norm = _normalize_spoken(text)
-    if not norm or any(_hangup_marker_in(norm, marker) for marker in _HANGUP_RETRACT_MARKERS):
+    if not norm or _says_retract(text):
         return False
     if _asks_for_hangup(norm):
         return True
+    # An acknowledgement of the agent's own goodbye ("¡Hasta luego!" → "Vale."): a model whose hangup the gate
+    # refused, or that forgot the tool, would otherwise say goodbye again on every acknowledgement.
+    if _is_ack_only(norm) and _says_goodbye(last_assistant):
+        return True
+    # A goodbye with acknowledgements only around it; a farewell phrase only where its rule lets it part.
+    # Asked, a farewell word or a bare "see you" ("Bye?", "See you?": a goodbye said rising, with no time in it):
+    # a farewell that says when is a proposal or a check ("See you tomorrow?", "¿Nos vemos el lunes?"), and
+    # "¿Nos vemos?" alone proposes a meeting ("shall we meet?").
+    question = "?" in text or "？" in text
     for tail in _HANGUP_GOODBYE_TAILS:
-        if _hangup_marker_in(norm, tail):
-            rest = " ".join(f" {norm} ".replace(f" {tail} ", " ", 1).split())
-            if not rest or _is_ack_only(rest):
-                return True
+        if not _hangup_marker_in(norm, tail):
+            continue
+        phrase = tail in _FAREWELL_PHRASE_FORMS
+        if phrase and question and tail not in _FAREWELL_ASKED_ALONE:
+            continue
+        before, _, after = f" {norm} ".partition(f" {tail} ")
+        rest = " ".join((before + " " + after).split())
+        if (not rest or _is_ack_only(rest)) and (
+            not phrase or _farewell_phrase_parts(tail, before.split(), after.split())
+        ):
+            return True
     words = _drop_hangup_politeness(norm).split() or norm.split()
     return (
         bool(words)
@@ -1115,6 +1580,90 @@ def _unheard_suffix(full: str, heard: str) -> str:
     if full_text.startswith(heard_text):
         return full_text[len(heard_text) :].strip()
     return ""
+
+
+def _rewrite_reply_to_heard(
+    root: Any,
+    heard_text: str,
+    *,
+    start: int,
+    completed_replies: list,
+    iteration_prefix: str,
+    assistant_text: str,
+) -> bool:
+    """Rewrite a turn's assistant messages in ``root.memory`` (from ``start``) and its output to ``heard_text``.
+
+    ``completed_replies`` pairs each finished model message with the reply text before it, ``iteration_prefix``
+    is the text before the last iteration, ``assistant_text`` the whole reply. Returns whether anything
+    was rewritten.
+    """
+    # Completed iterations may contain tool_use blocks and must stay in
+    # memory, but only their heard text may survive. ``_append_memory`` runs
+    # ``without_empty_text_blocks()``, which returns a new ``Message`` copy
+    # whenever empty ``TextContent`` blocks were stripped, so match by
+    # identity first and fall back to a reverse text+role cursor over this
+    # turn's slice of ``root.memory``. The last iteration can also be
+    # salvaged by Agent during cancellation before its OutputEvent.
+    completed = {id(message): prefix for message, prefix in completed_replies}
+    remaining_completed = list(completed_replies)
+    rewritten = False
+    last_index = len(root.memory) - 1
+    start_index = min(max(0, start), len(root.memory))
+    for index in range(last_index, start_index - 1, -1):
+        message = root.memory[index]
+        if getattr(message, "role", None) != "assistant":
+            continue
+        text = message.collect_text()
+        if not text:
+            continue
+        if id(message) in completed:
+            prefix = completed[id(message)]
+            for comp_idx in range(len(remaining_completed) - 1, -1, -1):
+                if remaining_completed[comp_idx][0] is message:
+                    remaining_completed.pop(comp_idx)
+                    break
+        elif index == last_index and (not remaining_completed or remaining_completed[-1][1] != iteration_prefix):
+            prefix = iteration_prefix
+            iteration_text = assistant_text[len(prefix) :]
+            if not iteration_text or not (text.startswith(iteration_text) or iteration_text.startswith(text)):
+                continue
+        else:
+            matched_prefix = None
+            for comp_idx in range(len(remaining_completed) - 1, -1, -1):
+                comp_msg, comp_prefix = remaining_completed[comp_idx]
+                if comp_msg.collect_text() == text:
+                    matched_prefix = comp_prefix
+                    remaining_completed.pop(comp_idx)
+                    break
+            if matched_prefix is None:
+                continue
+            prefix = matched_prefix
+        spoken_prefix = _strip_markdown(prefix).strip()
+        spoken_text = _strip_markdown(text).strip()
+        remaining = heard_text
+        if spoken_prefix:
+            remaining = heard_text[len(spoken_prefix) :].lstrip() if heard_text.startswith(spoken_prefix) else ""
+        heard_iteration = remaining[: len(spoken_text)].rstrip()
+        non_text = [c for c in message.content if not isinstance(c, TextContent)]
+        content = [TextContent(text=heard_iteration), *non_text] if heard_iteration else non_text
+        heard_reply = Message(
+            role="assistant",
+            content=content,
+            stop_reason=message.stop_reason,
+            metadata={**message.metadata, "interrupted": True},
+        )
+        # Leave the LLM span's original Message intact for observability.
+        if content:
+            root.memory[index] = heard_reply
+        else:
+            root.memory.pop(index)
+        output = root.output
+        if isinstance(output, Message) and (
+            output is message or (index == last_index and output.collect_text() == text)
+        ):
+            root.output = heard_reply
+        rewritten = True
+    return rewritten
 
 
 def false_interrupt_followup(text: str) -> bool:
@@ -1395,6 +1944,10 @@ class VoiceSession:
         # True only when the tail is the unplayed end of a reply the model
         # finished. A cancel mid-generation is a fragment, not a script.
         self._unheard_tail_resumable = False
+        # The truncated reply's memory as written, while its tail may still be resumed.
+        self._unheard_tail_reply: _ReplyAsWritten | None = None
+        # The tail being spoken, until a barge-in cuts it.
+        self._resumed_tail: _ResumedTail | None = None
         self._continuation_note = ""
         self._arm_flux_eager_query()
         self._eou_predictor: SpeechEouPredictor | None = None
@@ -1688,13 +2241,19 @@ class VoiceSession:
         # True once commit_hangup has requested teardown. Later assistant text
         # in this turn is not spoken: the farewell already went out.
         self._hangup_committed = False
-        # commit_hangup ran at least once. A later clear goodbye may re-arm
-        # even if that attempt was cancelled. A call that never tried does not.
+        # commit_hangup ran at least once, or refused a farewell phrase only for
+        # answering a question. A later clear goodbye may re-arm even if that
+        # attempt was cancelled. A call that never tried does not.
         self._hangup_attempted = False
         # This turn's commit_hangup returned false on a real retract. The
         # caller's original "bye" must not hang up again at the end of the turn.
         self._hangup_retracted = False
         self._hangup_filler_blocked = False
+        # Set once this turn ends the call (commit_hangup past its gate, end_call, transfer_call): a tool beat
+        # waiting ends. A fresh one when the caller takes it back (``_take_back_call_ending``).
+        self._turn_call_ending = asyncio.Event()
+        # The call ending that cut a tool beat short, and the turn it cut: taken back, the turn gets the rest.
+        self._turn_beat_cut: tuple[asyncio.Event, asyncio.Task | None] | None = None
         self._hangup_farewell_text = ""
         self._hangup_ignored_text = ""
         #: STT/TTS connections opened (``prepare()``), so ``run()`` skips them.
@@ -1826,6 +2385,8 @@ class VoiceSession:
         self._turn_tts_segment_records: list[list] = []
         self._turn_heard_bytes: int | None = None
         self._last_interruption_heard_text: str | None = None
+        # The transcript entry that holds what was heard of a reply the caller cut, and the reply as generated.
+        self._cut_line: tuple[TranscriptEntry, str] | None = None
         # True between a turn's normal completion and the next turn start; a
         # barge-in in that window must truncate the already-committed entry.
         self._turn_finalized_ok = False
@@ -2089,12 +2650,13 @@ class VoiceSession:
         # Resolve before touching the in-flight task so a bad override leaves it alone.
         grace = self.hangup_grace_secs if grace_secs is None else normalize_hangup_grace_secs(grace_secs)
         self._stop_end_call()
+        self._turn_call_ending.set()
         self._end_call_commit_at = self._last_commit_at
         self._end_call_grace_secs = grace
         baseline = max(self._last_commit_at, self._last_partial_at if self._turn_is_event else 0.0)
         logger.info("end_call_requested", grace_secs=grace)
         self._end_call_task = self._spawn_session_task(
-            self._end_call_when_heard(baseline, committed=self._hangup_committed),
+            self._end_call_when_heard(baseline, committed=self._hangup_committed, ending=self._turn_call_ending),
             name="voice-end-call",
         )
 
@@ -2155,6 +2717,7 @@ class VoiceSession:
             self._transfer_to = target
             return self._transfer_outcome
         self._stop_end_call()
+        self._turn_call_ending.set()
         outcome: asyncio.Future[CallTransferOutcome] = asyncio.get_running_loop().create_future()
         self._transfer_to, self._transfer_outcome = target, outcome
         self._end_call_commit_at = self._last_commit_at
@@ -2164,7 +2727,7 @@ class VoiceSession:
         baseline = max(self._last_commit_at, self._last_partial_at if self._turn_is_event else 0.0)
         logger.info("call_transfer_requested", to=target)
         self._end_call_task = self._spawn_session_task(
-            self._end_call_when_heard(baseline, committed=True),
+            self._end_call_when_heard(baseline, committed=True, ending=self._turn_call_ending),
             name="voice-transfer-call",
         )
         return outcome
@@ -2335,14 +2898,11 @@ class VoiceSession:
         text = self._hangup_intrusion_text(commit_at)
         if text is None:
             return False
-        kind = _hangup_utterance_kind(text) if text.strip() else "retract"
         # "Al" / "All" / "Alri" are Flux partials of "Alright.", not a retract.
         # The next partial either finishes the ack or diverges ("wait", "what").
-        if kind == "pending":
-            return False
-        if kind == "retract":
+        if not _answers_farewell(text, self._hangup_line()):
             return True
-        if text != self._hangup_ignored_text:
+        if text != self._hangup_ignored_text and _hangup_utterance_kind(text) != "pending":
             self._hangup_ignored_text = text
             logger.info("end_call_caller_ack", phase="commit_hangup", text_preview=text[:80])
         return False
@@ -2363,7 +2923,7 @@ class VoiceSession:
         """
         if self._closed or self._hangup_farewell_text:
             return
-        phrase = _hangup_farewell_phrase(self.audio_input.language)
+        phrase = _hangup_farewell_phrase(self._own_line_language())
         self._hangup_farewell_text = phrase
         self._turn_assistant_text = f"{self._turn_assistant_text} {phrase}".strip()
         logger.info("hangup_farewell", phrase=phrase)
@@ -2413,13 +2973,57 @@ class VoiceSession:
         # are not a goodbye, even when the transcript is wrong. A clear goodbye
         # still proceeds. An empty turn (tests, no caller text yet) is unchanged.
         caller = (self._active_turn_user_text or "").strip()
-        asked = next((e.text for e in reversed(self._transcript) if e.role == "assistant" and e.text), "")
+        asked = self._line_before_caller()
         if caller and not _caller_ends_call(caller, asked):
-            logger.info("end_call_refused", reason="not_a_goodbye", text_preview=caller[:80])
+            answered = _farewell_phrase_answers(caller, asked)
+            if answered:
+                # Perhaps a goodbye after all ("¿Algo más?" → "Gracias, nos vemos."): the agent says its own, and the
+                # caller's next goodbye, or a yes to the agent's, ends the call without the tool (the rearm).
+                self._hangup_attempted = True
+            reason = "answers_question" if answered else "not_a_goodbye"
+            logger.info("end_call_refused", reason=reason, text_preview=caller[:80])
             return False
         self._hangup_attempted = True
         self._hangup_open = True
         self._block_hangup_filler()
+        ending = self._turn_call_ending
+        ending.set()
+        committed = await self._commit_hangup_past_gate()
+        if not committed and not self._call_ending_task_live():
+            self._take_back_call_ending(ending)
+        return committed
+
+    def _call_ending_task_live(self) -> bool:
+        """A teardown or transfer this turn started elsewhere (``end_call``, ``transfer_call``) is under way."""
+        return self._end_call_task is not None and not self._end_call_task.done()
+
+    def _take_back_call_ending(self, ending: asyncio.Event) -> None:
+        """The turn no longer ends the call (``ending`` was its event): its tool beats wait again.
+
+        A beat the ending cut short is owed while the turn that cut it runs: the rest of it is queued ahead of
+        the step after the tool, as :meth:`_await_tool_beat` would have waited.
+        """
+        if self._turn_call_ending is not ending:
+            return
+        self._turn_call_ending = asyncio.Event()
+        cut, self._turn_beat_cut = self._turn_beat_cut, None
+        turn = self._current_turn_task
+        if cut is None or cut != (ending, turn) or turn is None or turn.done() or self._cancel_turn.is_set():
+            return
+        prev = self._tts_tail
+
+        async def owed() -> None:
+            await self._await_tts_predecessor(prev)
+            if not self._cancel_turn.is_set():
+                await self._await_tool_beat()
+
+        task = asyncio.create_task(owed())
+        self._tts_tasks.add(task)
+        task.add_done_callback(lambda done: self._tts_tasks.discard(done))
+        self._tts_tail = task
+
+    async def _commit_hangup_past_gate(self) -> bool:
+        """``commit_hangup`` once the caller's words end the call: the farewell, the window, the teardown."""
         baseline = self._last_commit_at
         await self._ensure_hangup_farewell()
         if self._closed:
@@ -2485,9 +3089,12 @@ class VoiceSession:
         if self._end_call_task is not None and not self._end_call_task.done():
             return
         kind = _hangup_utterance_kind(user_text) if user_text.strip() else ""
-        if kind == "retract":
+        asked = self._line_before_caller()
+        if not kind or kind == "retract" or _farewell_phrase_answers(user_text, asked):
+            # A farewell phrase answering the agent's question ("Hasta el viernes.") is the answer.
             return
-        if kind != "goodbye" and not (kind == "ack" and self._hangup_open):
+        if kind != "goodbye" and not self._hangup_open and not (kind == "ack" and _says_goodbye(asked)):
+            # An ack, or a partial of one, answers only a hangup still open, or the agent's own goodbye.
             return
         self._hangup_open = False
         if not _is_hangup_goodbye(_normalize_spoken(assistant_text)) and not self._turn_reply_spoken():
@@ -2524,7 +3131,15 @@ class VoiceSession:
         return stamp
 
     def _end_call_output_busy(self) -> bool:
-        """The goodbye, or another turn, is still going out. Not caller audio."""
+        """The goodbye, or another turn, is still going out, or a caller commit is still being decided.
+
+        Not fresh caller audio: :meth:`_end_call_busy` adds that.
+        """
+        # A commit in the turn detector, or held for more words, is what the
+        # caller said: "Alright, wait" may still be on its way. Teardown waits
+        # for its decision, committed hangup or not.
+        if self._caller_commit_undecided():
+            return True
         # commit_hangup already played the farewell and returned. The model
         # often says "Goodbye." again after "Ending the call." Waiting on this
         # turn would play that second line and hold the disconnect for it.
@@ -2535,8 +3150,10 @@ class VoiceSession:
             return True
         if self._greeting_speaking or self._idle_prompt_speaking or self._greeting_pending_bytes() > 0:
             return True
-        if self._greeting_task is not None and not self._greeting_task.done():
-            return True
+        return self._greeting_task is not None and not self._greeting_task.done()
+
+    def _caller_commit_undecided(self) -> bool:
+        """A caller commit the session has not decided on: in the turn detector, or held for more words."""
         return self._held_user_text is not None or self._commits_in_flight > 0
 
     def _end_call_busy(self, commit_at: float) -> bool:
@@ -2553,13 +3170,38 @@ class VoiceSession:
         if partial_fresh:
             # An ack still forming ("Al" → "Alright.") must not pin teardown
             # for the stranded-partial window. A real retract still does.
-            if not (self._hangup_committed and _hangup_utterance_kind(partial) in ("ack", "goodbye", "pending")):
+            if not (self._hangup_committed and _answers_farewell(partial, self._hangup_line())):
                 return True
         if self._endpointer is not None:
             speech_secs = self._endpointer.speech_secs_in_window(self.HOLD_VAD_SPEECH_WINDOW_SECS)
             if speech_secs is not None and speech_secs >= self.MIN_HOLD_VAD_SPEECH_SECS:
                 return True
         return False
+
+    def _line_before_caller(self) -> str:
+        """The assistant's line the caller's turn answers: its last one in the transcript. A filler is not a line.
+
+        One the caller cut runs on to the end of the sentence they cut into, as it was generated (``_line_as_cut``).
+        Read while the caller's turn runs, before its reply joins the transcript.
+        """
+        entry = next((e for e in reversed(self._transcript) if e.role == "assistant" and e.text and not e.filler), None)
+        if entry is None:
+            return ""
+        cut = self._cut_line
+        if cut is not None and cut[0] is entry:
+            return _line_as_cut(entry.text, cut[1])
+        return entry.text
+
+    def _takes_refused_goodbye(self) -> bool:
+        """An acknowledgement now takes the agent's goodbye after a hangup the gate refused ("¿Algo más?" → "Gracias,
+        nos vemos." → "¡Hasta luego!" → "Vale."). It is a turn, not a backchannel, nor the cue to say the rest of a
+        goodbye it cut: the rearm ends the call on it, which otherwise stays up with the goodbye said."""
+        return self._hangup_attempted and not self._hangup_open and _says_goodbye(self._hangup_line())
+
+    def _hangup_line(self) -> str:
+        """The assistant's line a caller speaking while a hangup is open answers: the hanging-up turn's reply, said
+        before its tool or by the session, or once that turn is over, the last line in the transcript."""
+        return (self._turn_assistant_text or "").strip() or self._line_before_caller()
 
     def _hangup_echo_reference(self) -> str:
         """Assistant text a post-goodbye transcript might be echoing.
@@ -2654,7 +3296,9 @@ class VoiceSession:
         logger.info("end_call_cancelled", reason="caller_spoke")
         return True
 
-    async def _end_call_when_heard(self, commit_at: float, *, committed: bool = False) -> None:
+    async def _end_call_when_heard(
+        self, commit_at: float, *, committed: bool = False, ending: asyncio.Event | None = None
+    ) -> None:
         give_up_at = time.monotonic() + self.END_CALL_MAX_WAIT_SECS
         # When playback first reported done. The tail after this is still
         # goodbye audio. VAD anchored here would treat that echo as the caller.
@@ -2722,6 +3366,9 @@ class VoiceSession:
             if self._end_call_task is asyncio.current_task():
                 self._end_call_task = None
                 self._settle_unsent_transfer()
+                if ending is not None and not self._closed:
+                    # The call goes on: a turn still running waits its tool beats again.
+                    self._take_back_call_ending(ending)
 
     async def prepare(self) -> None:
         """Open the STT and TTS connections ahead of :meth:`run`.
@@ -2911,25 +3558,112 @@ class VoiceSession:
         """
         tail = (self._unheard_tail or "").strip()
         resumable = bool(tail) and self._unheard_tail_resumable
+        reply, self._unheard_tail_reply = self._unheard_tail_reply, None
         self._unheard_tail = ""
         self._unheard_tail_resumable = False
         self._continuation_note = ""
         if resumable:
-            await self._resume_unheard_tail(tail)
+            await self._resume_unheard_tail(tail, reply=reply)
 
-    async def _resume_unheard_tail(self, tail: str) -> None:
-        """Speak the cut-off remainder. Does not call the model and does not repeat the heard start."""
+    async def _resume_unheard_tail(self, tail: str, *, reply: _ReplyAsWritten | None = None) -> None:
+        """Speak the cut-off remainder. Does not call the model and does not repeat the heard start.
+
+        What the caller hears of it is theirs as much as the transcript's: ``reply`` (the interrupted
+        turn's memory as written) gets it back, so the next turn's history holds the reply through the
+        tail. A barge-in over the tail keeps only what was heard of it (:meth:`_truncate_resumed_tail`).
+        """
         text = (tail or "").strip()
         self._unheard_tail = ""
         self._unheard_tail_resumable = False
+        self._unheard_tail_reply = None
         self._continuation_note = ""
         if not text or self._closed:
             return
         logger.info("unheard_tail_resumed", chars=len(text))
+        resumed = _ResumedTail(
+            text=text,
+            baseline=self.playback.played_bytes,
+            entry=TranscriptEntry(role="assistant", text=text),
+            reply=reply,
+        )
+        self._resumed_tail = resumed
+        self._transcript.append(resumed.entry)
+        # Written as said, before it plays: a barge-in over it cuts this back to what was heard.
+        ctx = self._write_heard_reply(resumed, text)
         await self._emit(AgentTextDelta(text=text))
-        await self._speak(text)
-        self._transcript.append(TranscriptEntry(role="assistant", text=text))
-        await self._emit(AgentTextDone(text=text))
+        await self._speak(text, resumed=True)
+        if ctx is not None:
+            try:
+                await asyncio.shield(self._save_turn_trace(ctx, rewritten=True))
+            except asyncio.CancelledError:
+                pass
+            except Exception as e:
+                logger.debug("unheard_tail_trace_save_failed", error=str(e))
+        await self._emit(AgentTextDone(text=text if resumed.heard is None else resumed.heard))
+
+    def _write_heard_reply(self, resumed: _ResumedTail, heard_tail: str) -> RunContext | None:
+        """Rebuild the interrupted reply's memory to everything heard: the start, then ``heard_tail``.
+
+        Returns the context whose trace now needs saving, or None when there was nothing to rewrite.
+        """
+        reply = resumed.reply
+        if reply is None:
+            return None
+        ctx = reply.ctx
+        root = ctx.root_span()
+        if ctx is not self._last_run_context or root is None or not isinstance(root.memory, list):
+            return None
+        written = root.memory[reply.start :]
+        if len(written) != len(reply.written) or any(a is not b for a, b in zip(written, reply.written, strict=True)):
+            logger.info("unheard_tail_memory_moved_on", chars=len(resumed.text))
+            return None
+        root.memory[reply.start :] = reply.originals
+        root.output = reply.output
+        heard_tail = heard_tail.strip()
+        if heard_tail != resumed.text:
+            # Cut again: the model's reply up to the last word heard, as a barge-in leaves any reply.
+            _rewrite_reply_to_heard(
+                root,
+                f"{reply.heard_before}{heard_tail}".strip(),
+                start=reply.start,
+                completed_replies=reply.completed,
+                iteration_prefix=reply.iteration_prefix,
+                assistant_text=reply.assistant_text,
+            )
+        reply.written = list(root.memory[reply.start :])
+        return ctx
+
+    def _truncate_resumed_tail(self) -> RunContext | None:
+        """Align the resumed tail's transcript entry and memory with what the caller heard of it.
+
+        Called from ``interrupt()`` before the client's buffer is cleared, like
+        :meth:`_truncate_idle_prompt`. Returns the context whose trace needs saving.
+        """
+        resumed = self._resumed_tail
+        self._resumed_tail = None
+        if resumed is None:
+            return None
+        # No record yet: cut before any of it was synthesized.
+        total = int(resumed.record[1]) if resumed.record is not None else 0
+        played = max(0, self.playback.played_bytes - resumed.baseline)
+        if resumed.record is not None and played >= total:
+            # Heard to its end: the barge-in is over whatever came after it.
+            return None
+        heard = map_played_bytes_to_text([(str(resumed.record[0]), total)], played) if total else ""
+        resumed.heard = heard
+        if self._recorder is not None:
+            self._recorder.drop_agent_tail(total - played)
+        # The tail is the newest thing said: SessionInterrupted describes it.
+        self._last_interruption_heard_text = heard
+        logger.info("unheard_tail_truncation", heard_chars=len(heard), tail_chars=len(resumed.text))
+        index = next((i for i, e in enumerate(self._transcript) if e is resumed.entry), None)
+        if index is not None:
+            if heard:
+                self._transcript[index] = TranscriptEntry(role="assistant", text=heard)
+                self._cut_line = (self._transcript[index], resumed.text)
+            else:
+                self._transcript.pop(index)
+        return self._write_heard_reply(resumed, heard)
 
     def _pure_ack_keeps_the_reply(self, text: str) -> bool:
         """A pure acknowledgement should not cut audio or start a model turn.
@@ -2943,6 +3677,8 @@ class VoiceSession:
         if not false_interrupt_followup(text):
             return False
         if (self._unheard_tail or "").strip() and self._unheard_tail_resumable:
+            return False
+        if self._takes_refused_goodbye():
             return False
         if self._assistant_heard_speaking():
             return True
@@ -3016,17 +3752,19 @@ class VoiceSession:
             logger.info("spoken_language_heard", language=tag, previous=self._spoken_language_heard)
         self._spoken_language_heard = tag
 
-    def _filler_language(self) -> str | None:
-        """The language a filler is said in: the reply's when it is pinned, else the caller's, else the hint's."""
+    def _own_line_language(self) -> str | None:
+        """The language of a line the session says itself (a filler, the hangup farewell): the reply's
+        when it is pinned, else the caller's, else the hint's. The caller hears it in the conversation's
+        language, not the transcriber's hint."""
         return self.effective_reply_language() or self.spoken_language or self.audio_input.language
 
     def _pronunciation_language(self) -> str | None:
-        """The language whose ``pronunciations`` a line gets: as for a filler.
+        """The language whose ``pronunciations`` a line gets: as for a line the session says itself.
 
         A reply that follows the caller (``reply_language="follow"``) is pinned to no language, and by the
         reply's language alone a map keyed by language never applied on such a call.
         """
-        return self._filler_language()
+        return self._own_line_language()
 
     def _arm_flux_eager_query(self) -> None:
         """Put ``eager_eot_threshold`` on a Flux socket when speculation or prediction needs it.
@@ -3293,6 +4031,9 @@ class VoiceSession:
             self._truncate_greeting()
         if was_active and truncate_completed and self._idle_record is not None:
             self._truncate_idle_prompt()
+        resumed_ctx = None
+        if was_active and truncate_completed and self._resumed_tail is not None:
+            resumed_ctx = self._truncate_resumed_tail()
         self._is_speaking = False
         dropped_audio = 0
         if was_active:
@@ -3353,6 +4094,13 @@ class VoiceSession:
                     pass
                 except Exception as e:
                     logger.debug("interrupt_trace_resave_failed", error=str(e))
+        if resumed_ctx is not None:
+            try:
+                await asyncio.shield(self._save_turn_trace(resumed_ctx, rewritten=True))
+            except asyncio.CancelledError:
+                pass
+            except Exception as e:
+                logger.debug("interrupt_trace_resave_failed", error=str(e))
         self._turn_finalized_ok = False
         # Defensive: if the cancelled turn's finally aborted mid-way, don't leave
         # a zombie active_user_text for the next detector snapshot.
@@ -4526,6 +5274,12 @@ class VoiceSession:
             self._hold_task.cancel()
         self._hold_task = None
 
+    def _drop_hold(self) -> None:
+        """Forget a held fragment: a decision on the commit that superseded it consumed it."""
+        self._cancel_hold()
+        self._held_user_text = None
+        self._hold_armed_timeout_secs = None
+
     def _silence_since_speech(self) -> float:
         """Seconds since the local VAD last heard the caller; 0 without VAD evidence."""
         last_speech_at = getattr(self._endpointer, "last_speech_at", None)
@@ -4659,6 +5413,11 @@ class VoiceSession:
                     # or the uninterruptible reply to deliver it.
                     self._defer_held_user_speech(held)
                     return
+                if self._hangup_open and _answers_farewell(held, self._hangup_line()):
+                    # As on the commit path: an answer to the goodbye, not a turn.
+                    logger.info("end_call_caller_ack", action="hold_expired", text_preview=held[:160])
+                    self._settle_consumed_commit(held)
+                    return
                 with self._scheduler.holding():
                     if self._speculative_matches(held):
                         await self._confirm_speculative(held, vad_endpointed=False)
@@ -4704,15 +5463,18 @@ class VoiceSession:
         self._continuation_note = ""
         tail = (self._unheard_tail or "").strip()
         resumable = bool(tail) and self._unheard_tail_resumable
+        reply, self._unheard_tail_reply = self._unheard_tail_reply, None
         self._unheard_tail = ""
         self._unheard_tail_resumable = False
         # A pure acknowledgement did not ask for anything new, so the unplayed
         # end of a finished reply is spoken as audio. Any other commit is the
         # request: the heard prefix is already the history entry, and the
         # leftover text is not put in the prompt.
-        if resumable and false_interrupt_followup(final_text):
-            await self._resume_unheard_tail(tail)
+        if resumable and false_interrupt_followup(final_text) and not self._takes_refused_goodbye():
+            await self._resume_unheard_tail(tail, reply=reply)
             return
+        # A turn of its own: a barge-in over this one is not over the tail.
+        self._resumed_tail = None
         await self._sync_entity_patience("")
         self._turn_vad_endpointed = vad_endpointed
         self._turn_predictive_endpoint = predictive_endpoint
@@ -5171,7 +5933,7 @@ class VoiceSession:
         if self._speech_too_long_to_speculate():
             logger.info("speculative_skipped", reason="max_speech_duration", text_preview=text[:80])
             return
-        if self._hangup_open and _hangup_utterance_kind(text) in ("ack", "goodbye"):
+        if self._hangup_open and _answers_farewell(text, self._hangup_line()):
             # The commit path drops this as an answer to the farewell. A confirmed
             # attempt would skip that check and start a turn on it.
             logger.info("speculative_skipped", reason="hangup_ack", text_preview=text[:80])
@@ -5745,6 +6507,28 @@ class VoiceSession:
             **_trace_debug_fields(),
         )
 
+        # "Alright." / "bye" while a hangup is open answers the farewell. Starting
+        # a turn here is how the model used to say "Goodbye." and never call the
+        # tool again. So is a final "Al": the hangup wait reads it as no retract.
+        # Holding it would be no better: a hold interrupts the turn that runs
+        # commit_hangup, and its expiry starts a turn. A retract ("wait") still
+        # falls through and cancels the hangup.
+        if self._hangup_open and _answers_farewell(final_text, self._hangup_line()):
+            logger.info(
+                "end_call_caller_ack",
+                action=decision.action.value,
+                text_preview=final_text[:160],
+            )
+            # Not a turn, so the reply started on it goes with it (one started on another utterance waits for that
+            # utterance's own final).
+            await self._discard_speculative_on(final_text, reason="hangup_ack")
+            # A held fragment the detector folded into this line (a merge, a supersede) is answered with it. Its
+            # timer was cancelled above; left set, it would keep the hangup's teardown waiting on a commit no one
+            # decides.
+            self._drop_hold()
+            self._settle_consumed_commit(final_text)
+            return
+
         if decision.action is CommitAction.HOLD:
             # A speculative reply on this same text stays held. The expiry
             # confirms it; resumed speech discards it. Interrupting here would
@@ -5802,19 +6586,6 @@ class VoiceSession:
             self._defer_user_speech(self._carried_commit_text(text, final_text))
             return
 
-        # "Alright." / "bye" while a hangup is open answers the farewell. Starting
-        # a turn here is how the model used to say "Goodbye." and never call the
-        # tool again. A retract ("wait") still falls through and cancels it.
-        if self._hangup_open and _hangup_utterance_kind(final_text) in ("ack", "goodbye"):
-            logger.info(
-                "end_call_caller_ack",
-                action=decision.action.value,
-                text_preview=final_text[:160],
-            )
-            await self._discard_speculative_on(final_text, reason="hangup_ack")
-            self._settle_consumed_commit(final_text)
-            return
-
         # A pure "Yeah." / "Yeah. Okay." while the reply or its resumed tail is
         # still in the ear does not start a new model call. A real request still
         # does. The first ack after playback has already stopped resumes a
@@ -5824,6 +6595,8 @@ class VoiceSession:
         if false_interrupt_followup(final_text) and self._pure_ack_keeps_the_reply(final_text):
             logger.info("stt_backchannel_ignored", text_preview=final_text[:80])
             await self._discard_speculative_on(final_text, reason="backchannel")
+            # Like a turn would, this decision consumed any hold the detector folded into it.
+            self._drop_hold()
             self._settle_consumed_commit(final_text)
             return
 
@@ -6319,6 +7092,8 @@ class VoiceSession:
         self._soft_audio_baseline = 0
         self._soft_segments_baseline = 0
         self._hangup_filler_blocked = False
+        self._turn_call_ending = asyncio.Event()
+        self._turn_beat_cut = None
         self._hangup_farewell_text = ""
         self._hangup_ignored_text = ""
         self._hangup_committed = False
@@ -7217,7 +7992,7 @@ class VoiceSession:
     def _filler_phrase_options(self) -> list[str]:
         phrases = self.filler.phrases if self.filler is not None else None
         if isinstance(phrases, dict):
-            return phrases.get(language_key(self._filler_language())) or phrases.get("*") or []
+            return phrases.get(language_key(self._own_line_language())) or phrases.get("*") or []
         return phrases or []
 
     def _instant_filler_phrase(self) -> str | None:
@@ -8525,20 +9300,64 @@ class VoiceSession:
         self._tts_tail = task
 
     async def _await_tool_beat(self) -> None:
-        """Wait until ``tool_beat_secs`` after the turn's audio so far has played."""
+        """Wait until ``tool_beat_secs`` after the turn's audio so far has played.
+
+        A beat is the pause before the next step's speech. A turn that ends the call
+        (hangs up, transfers) has no next step, and the teardown waits on the turn's
+        TTS tasks as on its goodbye: the beat ends as soon as the turn ends the call,
+        already waiting or not. If the caller takes that back, the turn gets the rest
+        of it (:meth:`_take_back_call_ending`).
+        """
         beat = self.tool_beat_secs or 0.0
-        if beat <= 0 or not self._turn_audio_bytes:
+        if beat <= 0 or not self._turn_audio_bytes or await self._beat_cut(0.0):
             return
         quiet_since = self._turn_audio_playing_until
         wait_play = quiet_since - time.monotonic()
-        if wait_play > 0:
-            await asyncio.sleep(wait_play)
+        if wait_play > 0 and await self._beat_cut(wait_play):
+            return
         while self.playback.is_playing:
             quiet_since = max(quiet_since, time.monotonic())
-            await asyncio.sleep(self.EVENT_TURN_POLL_SECS)
+            if await self._beat_cut(self.EVENT_TURN_POLL_SECS):
+                return
         remaining = quiet_since + beat - time.monotonic()
         if remaining > 0:
-            await asyncio.sleep(remaining)
+            await self._beat_cut(remaining)
+
+    async def _beat_cut(self, secs: float) -> bool:
+        """Wait ``secs`` of a tool beat, or less if the turn ends the call first. Returns whether it did.
+
+        A call ending taken back by the time this wakes does not cut it: the wait goes on to ``secs`` on the
+        turn's new event. One that stands is noted, so that taking it back later still gives the turn its beat.
+        """
+        until = time.monotonic() + secs
+        while True:
+            ending = self._turn_call_ending
+            if ending.is_set():
+                woken = True
+            elif secs <= 0:
+                return False
+            else:
+                woken = await self._set_within(ending, until - time.monotonic())
+            if not woken:
+                return False
+            if self._turn_call_ending is ending:
+                self._turn_beat_cut = (ending, self._current_turn_task)
+                return True
+
+    @staticmethod
+    async def _set_within(event: asyncio.Event, secs: float) -> bool:
+        """Sleep ``secs``, or less if ``event`` is set first. Returns whether it was."""
+        if event.is_set():
+            return True
+        # ``asyncio.sleep`` still times the wait: the beat's clock is the session's.
+        slept = asyncio.ensure_future(asyncio.sleep(secs))
+        woken = asyncio.ensure_future(event.wait())
+        try:
+            await asyncio.wait((slept, woken), return_when=asyncio.FIRST_COMPLETED)
+        finally:
+            slept.cancel()
+            woken.cancel()
+        return event.is_set()
 
     def _schedule_filler_beat(self, spoken: asyncio.Task) -> None:
         """Hold the reply for ``tool_beat_secs`` after a wait phrase said for a tool call.
@@ -9017,6 +9836,7 @@ class VoiceSession:
         previous_text: str = "",
         hesitated: Hesitated | None = None,
         reply: bool = False,
+        resumed: bool = False,
     ) -> None:
         """Synthesize ``text`` and emit its audio.
 
@@ -9028,7 +9848,8 @@ class VoiceSession:
 
         ``hesitated`` is ``text`` with a hesitation sound added: the voice is
         given that, and the record keeps ``text``. ``reply`` marks the model's
-        reply of a turn (see :meth:`_voiced`).
+        reply of a turn (see :meth:`_voiced`). ``resumed`` marks the resumed
+        tail of one: its record is also the tail's, for a barge-in over it.
         """
         text = _strip_markdown(text, previous_text=previous_text)
         turnless = greeting or idle
@@ -9066,6 +9887,8 @@ class VoiceSession:
             self._idle_record = segment_record
         else:
             self._turn_tts_segment_records.append(segment_record)
+            if resumed and self._resumed_tail is not None:
+                self._resumed_tail.record = segment_record
         voiced = self._voiced(spoken, reply=reply)
         if not voiced.strip():
             return
@@ -9200,6 +10023,7 @@ class VoiceSession:
         )
         suffix = _unheard_suffix(self._turn_assistant_text, heard_text)
         self._unheard_tail = suffix
+        self._unheard_tail_reply = None
         # ``_turn_finalized_ok`` is still this turn's value: True after
         # AgentTextDone, False when generation was cancelled first.
         self._unheard_tail_resumable = bool(suffix) and self._turn_finalized_ok
@@ -9207,84 +10031,42 @@ class VoiceSession:
         if replace_last and self._transcript and self._transcript[-1].role == "assistant":
             if heard_text:
                 self._transcript[-1] = TranscriptEntry(role="assistant", text=heard_text)
+                self._cut_line = (self._transcript[-1], self._turn_assistant_text)
             else:
                 self._transcript.pop()
         elif heard_text:
             self._transcript.append(TranscriptEntry(role="assistant", text=heard_text))
+            self._cut_line = (self._transcript[-1], self._turn_assistant_text)
 
         if ctx is None:
             return False
         root = ctx.root_span()
         if root is None or not isinstance(root.memory, list) or not root.memory:
             return False
-        # Completed iterations may contain tool_use blocks and must stay in
-        # memory, but only their heard text may survive. ``_append_memory`` runs
-        # ``without_empty_text_blocks()``, which returns a new ``Message`` copy
-        # whenever empty ``TextContent`` blocks were stripped, so match by
-        # identity first and fall back to a reverse text+role cursor over this
-        # turn's slice of ``root.memory``. The last iteration can also be
-        # salvaged by Agent during cancellation before its OutputEvent.
-        completed = {id(message): prefix for message, prefix in self._turn_completed_replies}
-        remaining_completed = list(self._turn_completed_replies)
-        rewritten = False
-        last_index = len(root.memory) - 1
-        start_index = min(max(0, self._turn_memory_baseline), len(root.memory))
-        for index in range(last_index, start_index - 1, -1):
-            message = root.memory[index]
-            if getattr(message, "role", None) != "assistant":
-                continue
-            text = message.collect_text()
-            if not text:
-                continue
-            if id(message) in completed:
-                prefix = completed[id(message)]
-                for comp_idx in range(len(remaining_completed) - 1, -1, -1):
-                    if remaining_completed[comp_idx][0] is message:
-                        remaining_completed.pop(comp_idx)
-                        break
-            elif index == last_index and (
-                not remaining_completed or remaining_completed[-1][1] != self._turn_iteration_prefix
-            ):
-                prefix = self._turn_iteration_prefix
-                iteration_text = self._turn_assistant_text[len(prefix) :]
-                if not iteration_text or not (text.startswith(iteration_text) or iteration_text.startswith(text)):
-                    continue
-            else:
-                matched_prefix = None
-                for comp_idx in range(len(remaining_completed) - 1, -1, -1):
-                    comp_msg, comp_prefix = remaining_completed[comp_idx]
-                    if comp_msg.collect_text() == text:
-                        matched_prefix = comp_prefix
-                        remaining_completed.pop(comp_idx)
-                        break
-                if matched_prefix is None:
-                    continue
-                prefix = matched_prefix
-            spoken_prefix = _strip_markdown(prefix).strip()
-            spoken_text = _strip_markdown(text).strip()
-            remaining = heard_text
-            if spoken_prefix:
-                remaining = heard_text[len(spoken_prefix) :].lstrip() if heard_text.startswith(spoken_prefix) else ""
-            heard_iteration = remaining[: len(spoken_text)].rstrip()
-            non_text = [c for c in message.content if not isinstance(c, TextContent)]
-            content = [TextContent(text=heard_iteration), *non_text] if heard_iteration else non_text
-            heard_reply = Message(
-                role="assistant",
-                content=content,
-                stop_reason=message.stop_reason,
-                metadata={**message.metadata, "interrupted": True},
+        start = min(max(0, self._turn_memory_baseline), len(root.memory))
+        originals = list(root.memory[start:])
+        output = root.output
+        rewritten = _rewrite_reply_to_heard(
+            root,
+            heard_text,
+            start=start,
+            completed_replies=list(self._turn_completed_replies),
+            iteration_prefix=self._turn_iteration_prefix,
+            assistant_text=self._turn_assistant_text,
+        )
+        if self._unheard_tail_resumable:
+            full = (self._turn_assistant_text or "").strip()
+            self._unheard_tail_reply = _ReplyAsWritten(
+                ctx=ctx,
+                start=start,
+                originals=originals,
+                output=output,
+                completed=list(self._turn_completed_replies),
+                iteration_prefix=self._turn_iteration_prefix,
+                assistant_text=self._turn_assistant_text,
+                heard_before=full[: len(full) - len(suffix)],
+                written=list(root.memory[start:]),
             )
-            # Leave the LLM span's original Message intact for observability.
-            if content:
-                root.memory[index] = heard_reply
-            else:
-                root.memory.pop(index)
-            output = root.output
-            if isinstance(output, Message) and (
-                output is message or (index == last_index and output.collect_text() == text)
-            ):
-                root.output = heard_reply
-            rewritten = True
         return rewritten
 
     @staticmethod

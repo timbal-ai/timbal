@@ -35,7 +35,7 @@ from timbal.voice import (
     VoiceSessionEvent,
 )
 from timbal.voice.metrics import TurnMetricsEvent
-from timbal.voice.playback import PlaybackTracker
+from timbal.voice.playback import PlaybackTracker, map_played_bytes_to_text
 from timbal.voice.session import _flush_segment, _strip_markdown
 from timbal.voice.turn_detection import (
     CommitAction,
@@ -890,7 +890,9 @@ class TestFlushInsideLinks:
         assert self._spoken([f"See [{label}](https://ine.", "es/x.htm) today."]) == [f"See {label} today."]
 
     def test_held_url_still_respects_playing_audio(self) -> None:
-        assert _flush_segment("Sure. The source is https://ine.es/x.htm.", first_segment=False, audio_playing=True) is None
+        assert (
+            _flush_segment("Sure. The source is https://ine.es/x.htm.", first_segment=False, audio_playing=True) is None
+        )
 
     def test_whole_reply_in_one_block_with_url(self) -> None:
         assert self._spoken(["Sure. The source is https://ine.es/x.htm."]) == ["Sure. ", "The source is ine.es."]
@@ -1056,7 +1058,9 @@ class TestMultiTurn:
                 await asyncio.sleep(0.01)
 
             # Text must be >30 chars to bypass the continuation-combine heuristic.
-            await stt.inject(TranscriptEvent(type="committed", text="Actually I want to ask about something else entirely"))
+            await stt.inject(
+                TranscriptEvent(type="committed", text="Actually I want to ask about something else entirely")
+            )
             # First turn was interrupted before AgentTextDone, so only the second emits one.
             while sum(1 for e in events if isinstance(e, AgentTextDone)) < 1:
                 await asyncio.sleep(0.01)
@@ -1249,7 +1253,9 @@ class TestTurnMetrics:
             await stt.inject(TranscriptEvent(type="committed", text="Hello there"))
             while not any(isinstance(e, AudioOutput) for e in events):
                 await asyncio.sleep(0.01)
-            await stt.inject(TranscriptEvent(type="committed", text="Actually I want to ask about something else entirely"))
+            await stt.inject(
+                TranscriptEvent(type="committed", text="Actually I want to ask about something else entirely")
+            )
             while sum(1 for e in events if isinstance(e, AgentTextDone)) < 1:
                 await asyncio.sleep(0.01)
             await asyncio.sleep(0.1)
@@ -1337,7 +1343,11 @@ class TestInterruptionTruncation:
         agent = Agent(name="t", model=TestModel(handler=lambda _messages: next(replies)), tools=[], **agent_kwargs)
         stt = DelayedMockSTT()
         chunk = b"\x00\x01" * 50  # 100 bytes per chunk
-        tts = SlowMockTTS(delay=0.03, chunk=chunk, num_chunks=4) if not interrupt_after_done else MockTTS(chunk=chunk, num_chunks=4)
+        tts = (
+            SlowMockTTS(delay=0.03, chunk=chunk, num_chunks=4)
+            if not interrupt_after_done
+            else MockTTS(chunk=chunk, num_chunks=4)
+        )
         session = VoiceSession(agent=agent, stt=stt, tts=tts, turn_detector="heuristic", playback_tracker=tracker)
 
         events: list[VoiceSessionEvent] = []
@@ -1378,9 +1388,7 @@ class TestInterruptionTruncation:
         tracker = FakePlaybackTracker()
         # 100 bytes per chunk; heard 50 bytes — always a strict, non-empty
         # prefix regardless of how many chunks were emitted before the cancel.
-        session, events = await self._run_barge_in_session(
-            tracker, played_bytes=50, interrupt_after_done=False
-        )
+        session, events = await self._run_barge_in_session(tracker, played_bytes=50, interrupt_after_done=False)
 
         assistant_entries = [e for e in session.transcript if e.role == "assistant"]
         # First assistant entry is the truncated heard prefix, not the full reply.
@@ -1394,9 +1402,7 @@ class TestInterruptionTruncation:
 
     async def test_mid_turn_barge_in_truncates_memory(self) -> None:
         tracker = FakePlaybackTracker()
-        session, _ = await self._run_barge_in_session(
-            tracker, played_bytes=50, interrupt_after_done=False
-        )
+        session, _ = await self._run_barge_in_session(tracker, played_bytes=50, interrupt_after_done=False)
         # The next turn resolved memory from the truncated context: the second
         # turn's run context memory must contain the heard prefix, not the full reply.
         ctx = session._last_run_context
@@ -1463,9 +1469,7 @@ class TestInterruptionTruncation:
 
     async def test_nothing_heard_drops_assistant_from_memory_and_transcript(self) -> None:
         tracker = FakePlaybackTracker()
-        session, events = await self._run_barge_in_session(
-            tracker, played_bytes=0, interrupt_after_done=False
-        )
+        session, events = await self._run_barge_in_session(tracker, played_bytes=0, interrupt_after_done=False)
         # Nothing was heard: no truncated transcript entry for the first reply.
         assistant_entries = [e for e in session.transcript if e.role == "assistant"]
         assert all(e.text != self.RESPONSE and not self.RESPONSE.startswith(e.text) for e in assistant_entries)
@@ -1481,9 +1485,7 @@ class TestInterruptionTruncation:
 
     async def test_completed_turn_barge_in_rewrites_committed_entry(self) -> None:
         tracker = FakePlaybackTracker()
-        session, _ = await self._run_barge_in_session(
-            tracker, played_bytes=200, interrupt_after_done=True
-        )
+        session, _ = await self._run_barge_in_session(tracker, played_bytes=200, interrupt_after_done=True)
         assistant_entries = [e for e in session.transcript if e.role == "assistant"]
         heard = assistant_entries[0].text
         assert heard != self.RESPONSE
@@ -1611,9 +1613,7 @@ class TestInterruptionTruncation:
         # Find the root span memory in the serialized snapshot.
         root = next(s for s in snap.values() if getattr(s, "path", None) and "." not in s.path)
         memory = root.memory or []
-        assistant_texts = [
-            m.collect_text() for m in memory if getattr(m, "role", None) == "assistant"
-        ]
+        assistant_texts = [m.collect_text() for m in memory if getattr(m, "role", None) == "assistant"]
         assert assistant_texts, "expected truncated assistant message in stored trace"
         heard = assistant_texts[0]
         assert heard != self.RESPONSE
@@ -1813,9 +1813,7 @@ class TestInterruptionTruncation:
         agent = Agent(name="t", model=TestModel(handler=_handler), tools=[], tracing_provider=provider)
         stt = DelayedMockSTT()
         tts = SlowMockTTS(delay=0.03, chunk=b"\x00\x01" * 50, num_chunks=4)
-        session = VoiceSession(
-            agent=agent, stt=stt, tts=tts, turn_detector=detector, playback_tracker=tracker
-        )
+        session = VoiceSession(agent=agent, stt=stt, tts=tts, turn_detector=detector, playback_tracker=tracker)
 
         events: list[VoiceSessionEvent] = []
 
@@ -2033,6 +2031,148 @@ class TestInterruptionTruncation:
         assert assistant_entries[0].text == self.RESPONSE
 
 
+class TestResumedTailMemory:
+    """A resumed tail is heard: the next turn's history holds the reply through it.
+
+    Invariant: after a barge-in, the interrupted reply in memory (live, and as stored) is everything the
+    caller heard of it, the resumed tail included, and no more. A barge-in over the tail cuts it there.
+    """
+
+    RESPONSE = "Hello world how are you doing today my friend"
+    TAIL_BYTES = 400  # MockTTS below: 4 chunks of 100 bytes per synthesized line
+
+    async def _resume(
+        self,
+        tmp_path: Path,
+        provider_kind: str,
+        *,
+        resume_played: int | None,
+        ack: bool = True,
+    ) -> tuple[VoiceSession, list[VoiceSessionEvent], list[list], str, str]:
+        """Turn one; a barge-in after it was half heard; "Yeah." resumes the tail (unless not ``ack``);
+        ``resume_played`` bytes of it play before another barge-in (None: none); then a new request.
+
+        Returns the session, its events, every model call's messages, the first heard prefix and the tail.
+        """
+        from timbal.state.tracing.providers import InMemoryTracingProvider, JsonlTracingProvider
+
+        provider = (
+            JsonlTracingProvider.configured(_path=tmp_path / "traces.jsonl")
+            if provider_kind == "jsonl"
+            else InMemoryTracingProvider
+        )
+        calls: list[list] = []
+        replies = iter([self.RESPONSE, "Second reply"])
+
+        def handler(messages: list) -> str:
+            calls.append(list(messages))
+            return next(replies)
+
+        agent = Agent(name="t", model=TestModel(handler=handler), tools=[], tracing_provider=provider)
+        stt = DelayedMockSTT()
+        tracker = FakePlaybackTracker()
+        tts = MockTTS(chunk=b"\x00\x01" * 50, num_chunks=4)
+        session = VoiceSession(agent=agent, stt=stt, tts=tts, turn_detector="heuristic", playback_tracker=tracker)
+        events: list[VoiceSessionEvent] = []
+        seen: dict[str, str] = {}
+
+        def done() -> int:
+            return sum(1 for e in events if isinstance(e, AgentTextDone))
+
+        async def until(predicate) -> None:
+            deadline = asyncio.get_running_loop().time() + 5.0
+            while not predicate():
+                assert asyncio.get_running_loop().time() < deadline, "condition not met"
+                await asyncio.sleep(0.01)
+
+        async def _drive() -> None:
+            await until(lambda: any(isinstance(e, SessionStarted) for e in events))
+            await stt.inject(TranscriptEvent(type="committed", text="Hello there"))
+            # The reply is finished and its turn over: the barge-in is over buffered audio.
+            await until(
+                lambda: done() == 1 and (session._current_turn_task is None or session._current_turn_task.done())
+            )
+            tracker.playing, tracker.played = True, 200
+            await session.interrupt()
+            tracker.playing = False
+            assert session._unheard_tail_resumable
+            seen["heard"] = session.transcript[-1].text
+            seen["tail"] = session._unheard_tail
+            baseline = tracker.played
+            if ack:
+                await stt.inject(TranscriptEvent(type="committed", text="Yeah."))
+                await until(lambda: done() == 2)
+            if resume_played is not None:
+                tracker.playing, tracker.played = True, baseline + resume_played
+                await session.interrupt()
+                tracker.playing = False
+            await stt.inject(TranscriptEvent(type="committed", text="And then what?"))
+            await until(lambda: done() == (3 if ack else 2))
+            await stt.finish()
+
+        async def _no_audio() -> AsyncIterator[bytes]:
+            return
+            yield  # noqa: RET504
+
+        async def _run() -> None:
+            async with aclosing(session.run(_no_audio())) as stream:
+                driver = asyncio.create_task(_drive())
+                async for ev in stream:
+                    events.append(ev)
+                await asyncio.wait_for(driver, timeout=5.0)
+
+        await asyncio.wait_for(_run(), timeout=10)
+        return session, events, calls, seen["heard"], seen["tail"]
+
+    @staticmethod
+    def _replies(messages: list) -> list[str]:
+        return [m.collect_text() for m in messages if m.role == "assistant"]
+
+    @pytest.mark.parametrize("provider_kind", ["jsonl", "in_memory"])
+    async def test_the_next_turn_remembers_the_resumed_tail(self, tmp_path, provider_kind: str) -> None:
+        session, _events, calls, heard, tail = await self._resume(tmp_path, provider_kind, resume_played=None)
+        assert heard and tail
+        assert len(calls) == 2
+        assert self._replies(calls[1]) == [self.RESPONSE]
+        assert [e.text for e in session.transcript if e.role == "assistant"][:2] == [heard, tail]
+
+    @pytest.mark.parametrize("provider_kind", ["jsonl", "in_memory"])
+    async def test_a_resumed_tail_cut_again_keeps_what_was_heard_of_it(self, tmp_path, provider_kind: str) -> None:
+        session, events, calls, heard, tail = await self._resume(
+            tmp_path, provider_kind, resume_played=self.TAIL_BYTES // 2
+        )
+        heard_tail = map_played_bytes_to_text([(tail, self.TAIL_BYTES)], self.TAIL_BYTES // 2)
+        assert heard_tail and heard_tail != tail
+        assert self._replies(calls[1]) == [f"{heard} {heard_tail}"]
+        assert [e.text for e in session.transcript if e.role == "assistant"][:2] == [heard, heard_tail]
+        assert [e.heard_text for e in events if isinstance(e, SessionInterrupted)][1] == heard_tail
+
+    @pytest.mark.parametrize("provider_kind", ["jsonl", "in_memory"])
+    async def test_a_resumed_tail_cut_before_a_word_of_it_leaves_the_first_cut(
+        self, tmp_path, provider_kind: str
+    ) -> None:
+        session, _events, calls, heard, tail = await self._resume(tmp_path, provider_kind, resume_played=0)
+        assert self._replies(calls[1]) == [heard]
+        assert tail not in [e.text for e in session.transcript]
+
+    @pytest.mark.parametrize("provider_kind", ["jsonl", "in_memory"])
+    async def test_a_request_instead_of_an_ack_leaves_the_tail_unsaid(self, tmp_path, provider_kind: str) -> None:
+        # Guard: no ack, no resume. The history holds the heard start and nothing of the tail.
+        session, _events, calls, heard, tail = await self._resume(
+            tmp_path, provider_kind, resume_played=None, ack=False
+        )
+        assert self._replies(calls[1]) == [heard]
+        assert tail not in [e.text for e in session.transcript]
+
+    @pytest.mark.parametrize("provider_kind", ["jsonl", "in_memory"])
+    async def test_a_barge_in_after_the_tail_was_heard_keeps_all_of_it(self, tmp_path, provider_kind: str) -> None:
+        # Guard: the tail had played to its end, so the barge-in cuts nothing of it.
+        session, events, calls, heard, tail = await self._resume(tmp_path, provider_kind, resume_played=self.TAIL_BYTES)
+        assert self._replies(calls[1]) == [self.RESPONSE]
+        assert [e.text for e in session.transcript if e.role == "assistant"][:2] == [heard, tail]
+        assert [e.heard_text for e in events if isinstance(e, SessionInterrupted)][1] is None
+
+
 # ---------------------------------------------------------------------------
 # Tests: STT/TTS providers are closed
 # ---------------------------------------------------------------------------
@@ -2046,9 +2186,7 @@ class TestCloseCommitRace:
     def _make(self, detector) -> tuple[VoiceSession, TestModel]:
         model = TestModel(responses=["should never run"])
         agent = Agent(name="t", model=model, tools=[])
-        session = VoiceSession(
-            agent=agent, stt=MockSTT(script=[]), tts=MockTTS(), turn_detector=detector
-        )
+        session = VoiceSession(agent=agent, stt=MockSTT(script=[]), tts=MockTTS(), turn_detector=detector)
         return session, model
 
     async def test_slow_detector_commit_does_not_start_turn_after_close(self) -> None:
@@ -2220,19 +2358,13 @@ class TestVadBargeInVeto:
         assert session.transcript[-1].role == "assistant"
         assert session.transcript[-1].text == "This is a fairly long reply that keeps on playing for a while."
         # Vetoed barge-in partials must not flash in the playground caption.
-        vetoed = [
-            e
-            for e in events
-            if isinstance(e, TranscriptPartial) and "not not too bad" in e.text.lower()
-        ]
+        vetoed = [e for e in events if isinstance(e, TranscriptPartial) and "not not too bad" in e.text.lower()]
         assert vetoed == []
 
     async def test_real_speech_partial_still_interrupts(self) -> None:
         _, events = await self._run_barge_in_scenario(speech_secs=1.0)
         assert any(isinstance(e, SessionInterrupted) for e in events)
-        assert any(
-            isinstance(e, TranscriptPartial) and "not not too bad" in e.text.lower() for e in events
-        )
+        assert any(isinstance(e, TranscriptPartial) and "not not too bad" in e.text.lower() for e in events)
 
 
 class TestStreamingTTS:
@@ -2360,9 +2492,7 @@ class _AlwaysHoldOnceDetector(TurnDetector):
     async def on_committed(self, text: str, state) -> CommitDecision:
         if state.holding:
             return CommitDecision(action=CommitAction.NEW_TURN, text=text, reason="new_turn")
-        return CommitDecision(
-            action=CommitAction.HOLD, text=text, reason="hold", hold_timeout_secs=self._timeout_secs
-        )
+        return CommitDecision(action=CommitAction.HOLD, text=text, reason="hold", hold_timeout_secs=self._timeout_secs)
 
 
 class TestHoldExpiryTiming:
@@ -2379,9 +2509,7 @@ class TestHoldExpiryTiming:
         agent = Agent(name="t", model=TestModel(responses=["ok"]), tools=[])
         stt = DelayedMockSTT()
         tts = MockTTS()
-        session = VoiceSession(
-            agent=agent, stt=stt, tts=tts, turn_detector=_AlwaysHoldOnceDetector(timeout_secs)
-        )
+        session = VoiceSession(agent=agent, stt=stt, tts=tts, turn_detector=_AlwaysHoldOnceDetector(timeout_secs))
         session._hold_partial_grace_secs = grace_secs
         if endpointer is not None:
             _arm_vad(session, endpointer)
@@ -2546,9 +2674,7 @@ class TestHoldExpiryTiming:
         agent = Agent(name="t", model=TestModel(responses=["should not run"]), tools=[])
         stt = DelayedMockSTT()
         tts = MockTTS()
-        session = VoiceSession(
-            agent=agent, stt=stt, tts=tts, turn_detector=_AlwaysHoldOnceDetector(0.15)
-        )
+        session = VoiceSession(agent=agent, stt=stt, tts=tts, turn_detector=_AlwaysHoldOnceDetector(0.15))
         events: list[VoiceSessionEvent] = []
 
         async def _empty_audio() -> AsyncIterator[bytes]:
