@@ -2566,6 +2566,42 @@ class TestACallToldItDidNotRun:
         assert _final(here).status.reason == "approval_already_claimed"
 
 
+class TestARunThatStopsBeforeItsBatch:
+    """A run that stops before anything of its batch runs (it lost a card to another run, or a Cancel) lets go of the
+    claims it took for the batch and will not act on: the call it approved still runs once, through the turn that
+    went on (review: it kept the claim, and the approved call never ran)."""
+
+    @pytest.mark.parametrize("redacted", [True, False], ids=["redacted", "unredacted"])
+    @pytest.mark.parametrize("kind", CLAIMING)
+    async def test_a_stale_resume_that_loses_a_card(self, kind, redacted, tmp_path):
+        other = CARD + "-2"
+        both = Message(
+            role="assistant",
+            content=[
+                ToolUseContent(id="call-a", name="charge", input={"card": CARD}),
+                ToolUseContent(id="call-b", name="charge", input={"card": other}),
+            ],
+            stop_reason="tool_use",
+        )
+        charges = _Charges()
+        agent = _agent(
+            _provider(kind, tmp_path, redactor=... if redacted else None), charges, model=_answering_model(both)
+        )
+        first = await _run(agent, prompt="pay")
+        asked = {event.input["card"]: event.approval_id for event in _approvals(first)}
+        _again()
+        partly = await _run(agent, prompt="pay", parent_id=_final(first).run_id, resume={asked[other]: True})
+        assert charges.made == [other]
+        # A stale client continuing the first turn approves a and cancels b (approved and run already).
+        _again()
+        await _run(
+            agent, prompt="pay", parent_id=_final(first).run_id, resume={asked[CARD]: True, asked[other]: Cancel()}
+        )
+        _again()
+        await _run(agent, prompt="pay", parent_id=_final(partly).run_id, resume={asked[CARD]: True})
+        assert sorted(charges.made) == sorted([CARD, other])
+
+
 class _Span:
     def __init__(self, call_id, metadata, dump):
         self.call_id, self.metadata, self._memory_dump = call_id, metadata, dump

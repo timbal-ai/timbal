@@ -5250,8 +5250,8 @@ If the file is relevant for the user query, USE the `read_skill` tool to get its
         if not claiming:
             return True
         waiting = await run_context._left_waiting()
-        kept = run_context.__dict__.setdefault("_answers_claimed", set())
-        taken: list[tuple[str, str]] = []
+        kept = run_context.__dict__.setdefault("_answers_claimed", {})
+        taken: dict[tuple[str, str], str] = {}
         run_id = str(run_context.id)
         try:
             for card in claiming:
@@ -5262,15 +5262,36 @@ If the file is relevant for the user query, USE the `read_skill` tool to get its
                     keys = {claim for (approval_id, _), claim in waiting.items() if approval_id == card}
                     key = next(iter(keys)) if len(keys) == 1 else (str(run_context.parent_id), card)
                 if not await provider.claim_approval(key[0], key[1], run_id):
-                    await _let_go(provider, taken, run_id)
+                    await _let_go(provider, list(taken), run_id)
                     return False
                 if key not in kept:
-                    taken.append(key)
+                    taken[key] = card
         except BaseException:
-            await asyncio.shield(_let_go(provider, taken, run_id))
+            await asyncio.shield(_let_go(provider, list(taken), run_id))
             raise
         kept.update(taken)
         return True
+
+    @staticmethod
+    async def _let_go_unacted(run_context: Any, before: Collection[tuple[str, str]]) -> None:
+        """Before a stop that runs nothing of the batch: let go of the claims this run took for it (those not in
+        ``before``) and will not act on, every one but a ``Cancel``'s (the stop is what a Cancel asks for, and
+        another run may not go ahead with what one stopped). Another run continuing the turn can then act on them."""
+        from ..types.approval import Cancel
+
+        kept = run_context.__dict__.get("_answers_claimed")
+        if not kept:
+            return
+        values = run_context._resume_values or {}
+        going = [
+            key
+            for key, card in kept.items()
+            if key not in before and not (card in values and Cancel.matches(values[card]))
+        ]
+        for key in going:
+            del kept[key]
+        if going:
+            await _let_go(run_context._tracing_provider, going, str(run_context.id))
 
     @classmethod
     async def _claim_or_unreadable(
@@ -6684,6 +6705,7 @@ If the file is relevant for the user query, USE the `read_skill` tool to get its
                         # (a Cancel of it ends nothing, an approval runs nothing), and a call that would have been
                         # given back fails, not run.
                         unclaimed: dict[int, tuple[ToolUseContent, Exception]] = {}
+                        claimed_before = set(run_context.__dict__.get("_answers_claimed") or ())
                         for call in tool_calls:
                             if id(call) not in redacted and id(call) not in as_made:
                                 continue
@@ -6758,7 +6780,9 @@ If the file is relevant for the user query, USE the `read_skill` tool to get its
                             # may be for a call refused without a record of its cards), and a call it may have
                             # said it for cannot run: nothing of the batch runs, as a Cancel at the gate it
                             # answers would have ended the run there. Where another run claimed first, it is that
-                            # run's turn: this one stops as at a gate it lost.
+                            # run's turn: this one stops as at a gate it lost. Either way what it claimed for the
+                            # batch and will not act on is let go of.
+                            await self._let_go_unacted(run_context, claimed_before)
                             if claimed:
                                 raise RunCancelled(_CLAIMED_ELSEWHERE, reason="approval_already_claimed")
                             raise RunCancelled(stop or "Run cancelled by user.")
