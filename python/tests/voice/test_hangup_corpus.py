@@ -659,8 +659,9 @@ KNOWN_GAPS = [
 # parts only with a farewell word in the line: without one it is the answer ("¿Hasta qué día?" → "Hasta el
 # viernes."), thanks included ("Hasta el viernes, gracias."). A farewell said that way to "¿Algo más?" is missed,
 # and safely: the call stays up, and the caller's next goodbye, or a yes to the agent's, ends it. A question the
-# caller cut before its "?" still asks: a Spanish one opened and not closed. An acknowledgement of the agent's own
-# goodbye ends the call.
+# caller cut before its "?" still asks: a Spanish one opened and not closed. An acknowledgement ends nothing here,
+# also of the agent's goodbye: the session ends the call on one only for the goodbye the agent said with a hangup
+# it refused or the caller took back (``VoiceSession._answers_refused_goodbye``).
 AFTER_A_QUESTION = [
     ("Claro. ¿Hasta qué día necesita la reserva?", "Hasta el viernes.", False),
     ("¿La necesita hasta el lunes?", "Sí, hasta el lunes.", False),
@@ -701,10 +702,11 @@ AFTER_A_QUESTION = [
     # A hangup request, or a yes to the agent asking whether to hang up.
     ("¿Algo más?", "Ya puede colgar.", True),
     ("¿Quiere que cuelgue?", "Sí.", True),
-    # An acknowledgement of the agent's goodbye, and of nothing else.
-    ("¡Gracias a usted, hasta luego!", "Vale.", True),
-    ("Adiós, que vaya bien.", "Gracias.", True),
-    ("Great, see you on Monday then. Bye!", "Okay, thanks.", True),
+    # An acknowledgement, of the agent's goodbye or of anything else.
+    ("¡Gracias a usted, hasta luego!", "Vale.", False),
+    ("Adiós, que vaya bien.", "Gracias.", False),
+    ("Great, see you on Monday then. Bye!", "Okay, thanks.", False),
+    ("Un moment, que ho consulto. Fins ara.", "Vale.", False),
     ("¿Algo más?", "Vale.", False),
     ("Perfecto, queda anotado.", "Vale.", False),
     ("Adiós. ¿Le puedo ayudar en algo más?", "Vale.", False),
