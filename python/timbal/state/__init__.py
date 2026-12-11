@@ -218,6 +218,30 @@ def _call_bindings(span: Any, trace: Any) -> dict[str, str] | None:
     return bound
 
 
+def _get_logger():
+    import structlog
+
+    return structlog.get_logger("timbal.state")
+
+
+def _answered_unbound(resume_values: Mapping[str, Any], unbound_id: str, asked_id: str, path: str) -> None:
+    """Say why an answer keyed by the id a bound call would have had with no binding is not used.
+
+    That id is the one an application's own tool of this path takes, and the one every call took before answers
+    were bound to their tool (#387): an answer given for another tool of this name, or for this call before an
+    upgrade. It is not taken (it may be another tool's), and the call asks again under ``asked_id``. The run's
+    warning about resume ids that matched nothing lists the id too; this one says why.
+    """
+    if unbound_id in resume_values:
+        _get_logger().warning(
+            "An answer was given under this call's id without its tool's binding: one given for another tool of "
+            "this name, or before an upgrade. It is not used, and the call asks again.",
+            path=path,
+            answered_id=unbound_id,
+            asked_id=asked_id,
+        )
+
+
 def _suspension_id_for(
     path: str, payload: Any, tool_call_id: str | None = None, bound: dict[str, str] | None = None
 ) -> str:
@@ -301,13 +325,17 @@ def suspend(
         raise RuntimeError("suspend() called outside of a run context.")
     span = run_context.current_span()
     tool_call_id = (span.metadata or {}).get("tool_call_id")
-    suspension_id = _suspension_id_for(span.path, payload, tool_call_id, _call_bindings(span, run_context._trace))
-    if suspension_id in run_context._resume_values:
+    bound = _call_bindings(span, run_context._trace)
+    suspension_id = _suspension_id_for(span.path, payload, tool_call_id, bound)
+    resume_values = run_context._resume_values
+    if suspension_id in resume_values:
         run_context._used_resume_ids.add(suspension_id)
-        value = run_context._resume_values[suspension_id]
+        value = resume_values[suspension_id]
         if isinstance(value, Cancel):
             raise RunCancelled(value.reason or "Run cancelled by user.")
         return value
+    if bound and resume_values:
+        _answered_unbound(resume_values, _suspension_id_for(span.path, payload, tool_call_id), suspension_id, span.path)
     raise Suspend(suspension_id, payload, kind, response_schema)
 
 

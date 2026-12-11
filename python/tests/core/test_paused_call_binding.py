@@ -1530,6 +1530,38 @@ class TestAnAnswerIsBoundToTheToolItWasGivenFor:
         (question,) = cards(events, InteractionEvent)
         assert question.interaction_id == "c4fffad3084fb42d71cc07b0b4ee99fe"
 
+    @pytest.mark.parametrize("kind", ["approval", "question"])
+    async def test_an_answer_under_the_id_from_before_asks_again_and_says_why(self, kind, monkeypatch):
+        """A tool set's call that paused before the upgrade had the id an application's tool has (pinned above).
+        Resumed with that id, it asks again under its bound one, runs nothing, and the log says why."""
+        import timbal.state as state
+
+        catalog, ran = Catalog(), []
+
+        def lookup(key: str) -> str:
+            answer = suspend({"question": "Which?"}) if kind == "question" else key
+            ran.append(answer)
+            return answer
+
+        catalog.offered[:] = [Tool(name="lookup", handler=lookup, requires_approval=kind == "approval")]
+        model = TestModel(responses=[call("lookup", key="K"), "done", "must not be requested"])
+        agent = Agent(name="bot", model=model, tools=[catalog], tracing_provider=InMemoryTracingProvider)
+        kinds = {"approval": (ApprovalEvent, "approval_id"), "question": (InteractionEvent, "interaction_id")}
+        card_type, id_field = kinds[kind]
+        unbound = {"approval": "072e256713e0eb65d6033640fd8fe007", "question": "c4fffad3084fb42d71cc07b0b4ee99fe"}[kind]
+        fresh()
+        events, parked = await run(agent)
+        (card,) = cards(events, card_type)
+        assert getattr(card, id_field) != unbound
+        warnings = _Warnings(state._get_logger())
+        monkeypatch.setattr(state, "_get_logger", lambda: warnings)
+        fresh(parked.run_id)
+        events, out = await run(agent, resume={unbound: True if kind == "approval" else "the blue one"})
+        assert ran == [] and out.status.reason == ("approval_required" if kind == "approval" else "input_required")
+        (again,) = cards(events, card_type)
+        assert getattr(again, id_field) == getattr(card, id_field)
+        assert len([e for e in warnings.events if "without its tool's binding" in e]) == 1
+
     async def test_a_question_is_bound_too(self):
         """A question asked by one tool set's ``lookup`` is not answered for another's of the same name."""
         catalog, other = Catalog(), OtherCatalog()

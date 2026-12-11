@@ -42,7 +42,7 @@ from mcp.shared.message import SessionMessage
 from pydantic import BaseModel, Field, PrivateAttr, computed_field, model_validator
 
 from ..errors import RunCancelled
-from ..state import _call_bindings, _suspension_id_for, get_call_id, get_run_context, suspend
+from ..state import _answered_unbound, _call_bindings, _suspension_id_for, get_call_id, get_run_context, suspend
 from ..state.background import current_background_task_id
 from ..types.approval import Cancel
 from ..types.content import FileContent, TextContent
@@ -3178,6 +3178,10 @@ class MCPServer(ToolSet):
                 return mcp_types.ElicitResult(action="cancel")
             assert result is not None
             return result
+        if call.bound and resume_values:
+            _answered_unbound(
+                resume_values, _suspension_id_for(call.path, payload, call.tool_call_id), suspension_id, call.path
+            )
 
         call.pending_payload = payload
         call.pending_schema = response_schema

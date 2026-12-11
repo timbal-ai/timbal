@@ -44,6 +44,7 @@ from ..errors import (
     WorkflowStepError,
 )
 from ..state import (
+    _answered_unbound,
     _call_bindings,
     get_call_id,
     get_parent_call_id,
@@ -1673,7 +1674,8 @@ class Runnable(ABC, BaseModel):
         # so the resume call (which carries the full input) lands
         # on the same id as the original gate.
         input_dump = await dump(validated_input)
-        approval_id = _approval_id_for(span.path, input_dump, _call_bindings(span, run_context._trace))
+        bound = _call_bindings(span, run_context._trace)
+        approval_id = _approval_id_for(span.path, input_dump, bound)
 
         # Compute the redacted view once and use it for every
         # public surface. The unredacted ``validated_input`` is
@@ -1725,6 +1727,10 @@ class Runnable(ABC, BaseModel):
                 approval_cancel = raw_resume
             else:
                 approval_resolution = _coerce_approval_resolution(raw_resume)
+        elif bound and run_context._resume_values:
+            _answered_unbound(
+                run_context._resume_values, _approval_id_for(span.path, input_dump), approval_id, span.path
+            )
         if approval_resolution is not None and approval_resolution.is_expired():
             span.metadata["approval"]["expired"] = True
             span.metadata["approval"]["expired_at"] = approval_resolution.expires_at
