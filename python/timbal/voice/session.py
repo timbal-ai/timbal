@@ -840,12 +840,49 @@ _HANGUP_RETRACT_MARKERS = (
     "un momento",
 )
 _HANGUP_RETRACT_NEGATORS = frozenset({"ninguna", "ninguno", "ningun", "ni"})
+# Markers that ask for something more. Their clause may also negate them anywhere before them ("I don't have
+# one more question", "no hay otra cosa"), or in Spanish close on "no" right after them ("otra cosa no,
+# gracias"). A Spanish "no" negates a verb ("no tengo otra cosa"); right before the marker it is the
+# interjection with its comma lost ("no otra cosa"), as an English "no" before one is ("oh no one more thing").
+_HANGUP_MORE_MARKERS = frozenset({"one more", "another thing", "una cosa", "otra cosa"})
+_HANGUP_MORE_MARKERS_ES = frozenset({"una cosa", "otra cosa"})
+_HANGUP_MORE_NEGATORS = _HANGUP_RETRACT_NEGATORS | {"not", "never", "nunca"}
 # Retracts only said as a command: a clause of its own, with acknowledgements at most ("Para, para.", "Vale,
 # para.", "Ok, stop.", "Actually, ..."). Inside a sentence they are everyday words: "eso era todo para hoy",
 # "I'll stop by tomorrow", "that's actually all".
 _HANGUP_RETRACT_COMMANDS = frozenset({"para", "stop", "actually"})
 # What a command clause may hold besides commands and acknowledgements.
 _HANGUP_COMMAND_FILLERS = frozenset({"no", "oh", "ah", "eh", "oye", "hey", "but", "pero", "and", "y"})
+# What "actually" may open instead of a retract: the caller is done ("Actually, that's all. Bye.").
+_HANGUP_CLOSINGS = (
+    "that's all",
+    "that is all",
+    "thats all",
+    "that's it",
+    "that is it",
+    "thats it",
+    "that's everything",
+    "i'm good",
+    "i am good",
+    "im good",
+    "i'm fine",
+    "i'm all set",
+    "i'm done",
+    "we're good",
+    "we're done",
+    "all good",
+    "nothing else",
+    "never mind",
+    "no thanks",
+    "no thank you",
+    "eso es todo",
+    "eso era todo",
+    "nada mas",
+    "ya esta",
+    "res mes",
+    "aixo es tot",
+    "aixo era tot",
+)
 _HANGUP_FAREWELL_BY_LANGUAGE = {
     "es": "Adiós.",
     "ca": "Adéu.",
@@ -960,25 +997,59 @@ def _hangup_marker_in(norm: str, marker: str) -> bool:
 def _says_retract(text: str) -> bool:
     """The caller takes the goodbye back somewhere in ``text``: a retract marker, said as one.
 
-    A marker phrase counts anywhere it is not negated ("wait", "una cosa más", not "ninguna otra
-    cosa"). A command that is also an everyday word counts only as a clause of its own ("Para, para",
-    not "era todo para hoy").
+    A marker phrase counts anywhere it is not negated ("wait", "una cosa más", not "ninguna otra cosa", "no
+    hay otra cosa", "otra cosa no"). A command that is also an everyday word counts only as a clause of its
+    own ("Para, para", not "era todo para hoy"), and "actually" not when it opens a closing ("Actually,
+    that's all.").
     """
-    padded = f" {_normalize_spoken(text)} "
-    for marker in _HANGUP_RETRACT_MARKERS:
-        start = padded.find(f" {marker} ")
-        while start >= 0:
-            before = padded[:start].split()
-            if not before or before[-1] not in _HANGUP_RETRACT_NEGATORS:
-                return True
-            start = padded.find(f" {marker} ", start + 1)
-    for part in _CLAUSE_BREAK_RE.split(text):
-        words = _normalize_spoken(part).split()
+    clauses = [words for words in (_normalize_spoken(part).split() for part in _CLAUSE_BREAK_RE.split(text)) if words]
+    for index, words in enumerate(clauses):
+        for marker in _HANGUP_RETRACT_MARKERS:
+            size = len(marker.split())
+            for start in range(len(words) - size + 1):
+                if " ".join(words[start : start + size]) == marker and not _retract_negated(marker, words, start):
+                    return True
         if not any(word in _HANGUP_RETRACT_COMMANDS for word in words):
             continue
         rest = [w for w in words if w not in _HANGUP_RETRACT_COMMANDS and w not in _HANGUP_COMMAND_FILLERS]
-        if not rest or _is_ack_only(" ".join(rest)):
-            return True
+        if rest and not _is_ack_only(" ".join(rest)):
+            continue
+        commands = {w for w in words if w in _HANGUP_RETRACT_COMMANDS}
+        if commands == {"actually"} and _opens_closing(clauses[index + 1 :]):
+            continue
+        return True
+    return False
+
+
+def _retract_negated(marker: str, words: list[str], start: int) -> bool:
+    """The retract marker at ``words[start]`` is negated in its clause."""
+    before = words[:start]
+    if before and before[-1] in _HANGUP_RETRACT_NEGATORS:
+        return True
+    if marker not in _HANGUP_MORE_MARKERS:
+        return False
+    if any(word in _HANGUP_MORE_NEGATORS or word.endswith("n't") for word in before):
+        return True
+    if marker not in _HANGUP_MORE_MARKERS_ES:
+        return False
+    if any(
+        word == "no" and before[at + 1] != "no" and before[at + 1] not in _HANGUP_COMMAND_FILLERS
+        for at, word in enumerate(before[:-1])
+    ):
+        return True
+    after = words[start + len(marker.split()) :]
+    return bool(after) and after[0] == "no" and (len(after) == 1 or _is_ack_only(" ".join(after[1:])))
+
+
+def _opens_closing(clauses: list[list[str]]) -> bool:
+    """The first clause past fillers and acknowledgements starts with a closing ("that's all", "eso es todo")."""
+    for words in clauses:
+        while words and (words[0] in _HANGUP_COMMAND_FILLERS or _is_ack_only(words[0])):
+            words = words[1:]
+        if not words:
+            continue
+        text = " ".join(words)
+        return any(text == closing or text.startswith(closing + " ") for closing in _HANGUP_CLOSINGS)
     return False
 
 

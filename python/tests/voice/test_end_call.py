@@ -1254,6 +1254,21 @@ class TestHangupUtterance:
             "No, ninguna otra cosa, gracias. Adiós.",
             "Nada más, ninguna otra cosa. Hasta luego.",
             "Ni una cosa más, adiós.",
+            # "Actually," opening a closing is a discourse marker: each kept the call up.
+            "Actually, that's all. Bye.",
+            "Actually, no, that's all. Bye.",
+            "No, actually, that's it. Bye.",
+            "Actually, I'm good. Bye.",
+            "Actually, never mind. Bye.",
+            "Oh, actually, that's all, thanks. Bye.",
+            # Negated by a verb's "no" or a "no" after it, not only by "ninguna" / "ni" right before: each kept the
+            # call up.
+            "Otra cosa no, gracias. Adiós.",
+            "No, no hay otra cosa. Adiós.",
+            "No tengo otra cosa, gracias. Adiós.",
+            "Nada, otra cosa no. Gracias, adiós.",
+            "I don't have one more question, bye.",
+            "There isn't another thing. Bye.",
         ],
     )
     def test_a_retract_word_used_as_an_everyday_word_does_not_keep_the_call_up(self, text: str) -> None:
@@ -1280,6 +1295,20 @@ class TestHangupUtterance:
             "No, una cosa más.",
             "Adiós, una cosa más.",
             "Gracias, otra cosa. Adiós.",
+            # "Actually" that opens no closing, or a closing then a request.
+            "Actually, I need to change my address. Bye.",
+            "Actually, never mind, one more thing.",
+            "Actually no, wait.",
+            "Actually, that's all. Wait.",
+            # Only "actually" opens a closing; "stop" and "para" stay commands.
+            "Stop, that's all. Bye.",
+            "Para, eso es todo. Adiós.",
+            # A "no" that is not a verb's: the interjection with its comma lost, or before something else.
+            "No una cosa más, adiós.",
+            "Oh no one more thing bye",
+            "No I have one more question bye",
+            "Una cosa no entiendo, adiós.",
+            "Una cosa nada más, gracias. Adiós.",
         ],
     )
     def test_a_retract_said_as_one_still_keeps_the_call_up(self, text: str) -> None:
