@@ -347,10 +347,9 @@ class ElevenLabsRealtimeSTT(SpeechToText):
         gap = 1.0 if self._turn_commit_threshold is not None else _MIN_COMMIT_GAP_SECS
         return now - max(self._commit_requested_at, self._committed_at) < gap
 
-    async def _flush_audio(self, commit: bool = False) -> bool:
-        """Send the buffered audio, asking for a commit if ``commit``. True when a commit was sent."""
+    async def _flush_audio(self, commit: bool = False) -> None:
         if self._ws is None:
-            return False
+            return
         async with self._buf_lock:
             raw = bytes(self._buf)
             self._buf.clear()
@@ -362,7 +361,7 @@ class ElevenLabsRealtimeSTT(SpeechToText):
             else:
                 self._commit_requested_at = now
         if not raw and not commit:
-            return False
+            return
         msg: dict[str, Any] = {
             "message_type": "input_audio_chunk",
             "audio_base_64": base64.b64encode(raw).decode("ascii") if raw else "",
@@ -376,8 +375,7 @@ class ElevenLabsRealtimeSTT(SpeechToText):
             # loop's sentinel is already tearing the session down — and required,
             # because this path is called from the periodic flusher and from
             # commit() (VAD endpointing), neither of which may raise.
-            return False
-        return commit
+            pass
 
     async def _periodic_flush(self) -> None:
         try:
@@ -419,10 +417,9 @@ class ElevenLabsRealtimeSTT(SpeechToText):
         self._turn_commit_hits += 1
         if self._turn_commit_hits < self._turn_commit_partials:
             return
+        self._turn_commit_sent = True
         logger.info("el_stt_turn_commit", turn_probability=probability, threshold=threshold, text_preview=text[:80])
-        # Only a commit that went out waits for Scribe's: one skipped as too
-        # close to the previous commit is asked for again by the next partial.
-        self._turn_commit_sent = await self._flush_audio(commit=True)
+        await self._flush_audio(commit=True)
 
     def _turn_committed(self) -> None:
         """Scribe committed: the next words start a new utterance for the probability rule."""
@@ -553,8 +550,8 @@ class ElevenLabsRealtimeSTT(SpeechToText):
 
 # Voice settings, read from ``tts_extra``. They never go on the WebSocket query
 # string, which ElevenLabs ignores for them. Flash, Turbo and Multilingual take
-# all five as ``voice_settings`` on each context's first text message. The
-# dialogue models (Eleven v3, v4) take only ``stability`` and
+# each of the five that is set as ``voice_settings`` on each context's first
+# text message. The dialogue models (Eleven v3, v4) take only ``stability`` and
 # ``similarity_boost``, on each context's voice registration. ``style``,
 # ``speed`` and ``use_speaker_boost`` are not sent there, and ``connect`` logs
 # ``el_tts_voice_settings_dropped`` once; ``VoiceConfig.tts_tempo`` sets the
