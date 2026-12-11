@@ -77,7 +77,7 @@ class InteractionEvent(BaseEvent):
     response_schema: dict | None  # optional JSON Schema for the resume value
 ```
 
-The `interaction_id` is a deterministic hash of the handler path + payload, stable across the pause/resume round-trip, so the client always sends back the id it received. `tool_call_id` lets the client correlate the interaction with the exact tool_use block in the chat transcript when the agent triggered it.
+The `interaction_id` is a deterministic hash of the handler path + payload (inside an agent, also the tool call id, and the tool set or MCP server the tool came from, so an answer given for one provider's tool is not taken by another's of the same name), stable across the pause/resume round-trip, so the client always sends back the id it received. `tool_call_id` lets the client correlate the interaction with the exact tool_use block in the chat transcript when the agent triggered it.
 
 ### Declaring a response schema
 

@@ -30,6 +30,26 @@ def caller(token):
     )
 
 
+def test_project_tool_binding_uses_the_effective_target(monkeypatch):
+    from timbal.core.agent import _provider_key
+
+    monkeypatch.setenv("TIMBAL_PROJECT_ENV_ID", "123")
+    monkeypatch.setenv("TIMBAL_PROJECT_ENV_ORIGIN", "https://first.example")
+    server = MCPServer(transport="http", service="api")
+    try:
+        caller("alice")
+        first = _provider_key(server)
+        caller("alice")
+        assert _provider_key(MCPServer(transport="http", service="api")) == first
+        caller("bob")
+        assert _provider_key(server) != first
+        caller("alice")
+        monkeypatch.setenv("TIMBAL_PROJECT_ENV_ORIGIN", "https://second.example")
+        assert _provider_key(server) != first
+    finally:
+        set_run_context(None)
+
+
 @pytest.fixture
 def endpoint(monkeypatch):
     requests = []
@@ -107,6 +127,22 @@ async def test_local_discovery_and_invocation(endpoint):
     assert await tools[0].handler() == "alice"
     assert {path for path, _, _ in requests} == {"/mcp"}
     assert server.url is None and not server.headers and server._session_task is None
+
+
+@pytest.mark.asyncio
+async def test_project_call_rechecks_its_target_after_hooks(endpoint, monkeypatch):
+    _, requests = endpoint
+    caller("alice")
+    server = MCPServer(transport="http", service="api", connect_timeout=CONNECT_TIMEOUT)
+    (tool,) = await server.resolve()
+    tool.pre_hook = lambda: monkeypatch.setenv("TIMBAL_START_API_PORT", "1")
+    try:
+        output = await tool().collect()
+        assert output.status.code == "error"
+        assert "project MCP endpoint or caller changed" in output.error["message"]
+        assert all(method != "tools/call" for _, _, method in requests)
+    finally:
+        await server.close()
 
 
 @pytest.mark.asyncio

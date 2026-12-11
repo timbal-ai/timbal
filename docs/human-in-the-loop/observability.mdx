@@ -49,7 +49,7 @@ The agent may call multiple gated/suspending tools in parallel. Each pause emits
 </Accordion>
 
 <Accordion title="Force a fresh decision for each call">
-The default `approval_id` is stable across retries of the same `(path, input)`. To require a fresh decision per invocation, include a per-call unique value in the input, typically an `idempotency_key=str(uuid4())`, so each call derives a distinct id.
+The default `approval_id` is stable across retries of the same `(path, input)` on the same tool (see [`approval_id` semantics](/human-in-the-loop/approval-gates#approval-id-semantics)). To require a fresh decision per invocation, include a per-call unique value in the input, typically an `idempotency_key=str(uuid4())`, so each call derives a distinct id.
 </Accordion>
 
 <Accordion title="Hide secrets from reviewers">

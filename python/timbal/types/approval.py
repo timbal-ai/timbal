@@ -26,8 +26,10 @@ APPROVAL_GRANTS_SESSION_KEY = "approval_grants"
 class ApprovalPolicyDecision(BaseModel):
     """Normalized approval policy decision for a runnable invocation.
 
-    The ``approval_id`` is derived from ``(runnable_path, validated_input)``: a
-    single decision approves every invocation with the same path + input. For
+    The ``approval_id`` is derived from ``(runnable_path, validated_input)``, plus,
+    inside an agent, whose tool the call runs on when it is a tool set's or one of
+    the agent's own (an application's own tools have no binding): a single decision
+    approves every invocation with the same path + input on the same tool. For
     irreversible operations (money movement, destructive deletes) include a
     unique value in the input (e.g. ``idempotency_key=uuid4()``) so each call
     derives a distinct ``approval_id`` and requires a fresh decision — and set

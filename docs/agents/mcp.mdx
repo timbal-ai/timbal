@@ -71,6 +71,16 @@ run whose credential changes (a refreshed token) gets a new one. Calls outside a
 run open and close their own. Discovery does not invoke application tools, and
 tool approvals still apply.
 
+Project MCP approvals and elicitation answers follow the resolved endpoint and caller credential.
+Rotating the credential changes the binding, even for the same account. If the endpoint or
+credential changes after approval and before execution, the tool returns an error so the agent
+can make a fresh call.
+
+Older runs recorded only the project service configuration. When you resume one of these
+pending calls with `parent_id`, a gated tool issues a new approval card for the current endpoint
+and caller. You must answer that card even when a session grant or approval reviewer is configured.
+If the current policy skips approval for the call, Timbal refuses it before sending it to the server.
+
 ## Configuration
 
 | Field | Transport | Description |
@@ -163,7 +173,7 @@ def needs_approval(tool, arguments):
 MCPServer(name="timbal", transport="http", url="https://api.timbal.ai/mcp", approval=needs_approval)
 ```
 
-Gated tools emit an `ApprovalEvent` with `kind="mcp_tool"`, the server's input schema as `input_schema`, and `ui={"server", "tool", "title", "annotations"}`. Resume exactly like any other approval: `resume={approval_id: True}`. The gate runs client-side before anything is sent, so it is unaffected by parallel tool calls and survives reconnecting or rebuilding the `MCPServer` between the pause and the resume — the approval id is derived from the tool path and input, not the session.
+Gated tools emit an `ApprovalEvent` with `kind="mcp_tool"`, the server's input schema as `input_schema`, and `ui={"server", "tool", "title", "annotations"}`. Resume exactly like any other approval: `resume={approval_id: True}`. The gate runs client-side before anything is sent, so it is unaffected by parallel tool calls and survives reconnecting or rebuilding the `MCPServer` between the pause and the resume — the approval id is derived from the tool path, its input and the server it is on (its name, address and credentials), not the session. Another server whose tool has the same name when the run resumes asks again instead of running on that approval. So does this server if its configuration changed in between: a header holding a token minted per request or per process makes it another server at every resume; put such a credential in an `httpx.Auth` with a `_provider_identity()` (see [`approval_id` semantics](/human-in-the-loop/approval-gates#approval-id-semantics)).
 
 ## Elicitation
 
@@ -202,7 +212,7 @@ Resume values:
 | `{"action": "accept" \| "decline" \| "cancel", "content": {...}}` | explicit |
 | `Cancel(reason=...)` | `cancel`, and the whole run stops |
 
-Because the tool is **re-invoked on resume**, the server's tool must be idempotent up to the `elicit()` call and its message deterministic for identical input — the suspension id is a hash of the tool path, the server's message and schema, and the LLM's tool-call id. Two or more tool calls in flight on the same session cannot be told apart when one of them elicits (the protocol carries no correlation), so the question is answered `cancel` for it: a call the server then fails gets an error asking the model to call the tool on its own; a call the server answers normally (a server that treats a cancelled confirmation as "not swapped") succeeds with a note appended to its text result saying the question was auto-cancelled — every call that was in flight carries the note, since which one asked is unknowable. Prefer `approval=` for confirmations on tools the model is likely to call in parallel. URL-mode elicitations surface `payload["url"]`; resume with `True` once the out-of-band flow is complete.
+Because the tool is **re-invoked on resume**, the server's tool must be idempotent up to the `elicit()` call and its message deterministic for identical input — the suspension id is a hash of the tool path, the server's message and schema, the LLM's tool-call id and the server it is on (an answer is not taken by another server's tool of the same name). Two or more tool calls in flight on the same session cannot be told apart when one of them elicits (the protocol carries no correlation), so the question is answered `cancel` for it: a call the server then fails gets an error asking the model to call the tool on its own; a call the server answers normally (a server that treats a cancelled confirmation as "not swapped") succeeds with a note appended to its text result saying the question was auto-cancelled — every call that was in flight carries the note, since which one asked is unknowable. Prefer `approval=` for confirmations on tools the model is likely to call in parallel. URL-mode elicitations surface `payload["url"]`; resume with `True` once the out-of-band flow is complete.
 
 Set `elicitation=False` to hide the capability. Servers should then fail closed on tools that need confirmation rather than proceeding silently.
 
