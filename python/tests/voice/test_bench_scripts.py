@@ -491,6 +491,33 @@ class TestValidate263:
         finished = {**row, "name": "follow_spanish", "script_finished": True}
         assert validate.failed_calls([row, finished]) == ["unset_pin_en"]
 
+    async def test_a_reply_still_speaking_is_not_a_stall(
+        self, validate: ModuleType, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # Every clock read is 5 s on, so the wait polls a fake call 5 s at a time and no real time decides anything.
+        clock = SimpleNamespace(t=0.0)
+
+        def monotonic() -> float:
+            clock.t += 5.0
+            return clock.t
+
+        monkeypatch.setattr(validate, "time", SimpleNamespace(monotonic=monotonic))
+        state = validate.gate.CallState(name="backchannel_yeah", t0=0.0)
+
+        def story_over() -> bool:
+            # A slow voice: a chunk every 10 s for 60 s, then the reply's end.
+            if clock.t >= 60:
+                return True
+            if clock.t % 10 == 0:
+                state.audio.extend(b"\x00" * 320)
+            return False
+
+        assert await validate._wait_while_speaking(state, story_over, 20, "after interrupt")
+        assert state.timeouts == []
+        # No audio and no end for 20 s: a stall.
+        assert not await validate._wait_while_speaking(state, lambda: False, 20, "after interrupt")
+        assert state.timeouts == ["after interrupt"]
+
 
 class TestBackchannelCall:
     async def test_a_call_no_turn_answers_is_a_timeout(

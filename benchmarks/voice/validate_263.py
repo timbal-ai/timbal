@@ -251,6 +251,23 @@ def failed_calls(rows: list[dict[str, Any]]) -> list[str]:
     return [row["name"] for row in rows if row.get("timeouts") or row.get("errors") or not row.get("script_finished")]
 
 
+async def _wait_while_speaking(state: gate.CallState, pred, idle_secs: float, what: str) -> bool:
+    """Until ``pred()``, timing out only once no agent audio has arrived for ``idle_secs``.
+
+    A long reply's end (its ``AgentTextDone``) comes only once all of it is synthesized, so a slow voice can put it
+    past any fixed wait. A slow voice still sends audio; a stalled turn sends none. The call's wall clock still caps it.
+    """
+    heard, since = len(state.audio), time.monotonic()
+    while not pred():
+        if len(state.audio) != heard:
+            heard, since = len(state.audio), time.monotonic()
+        elif time.monotonic() - since > idle_secs:
+            state.timeouts.append(what)
+            return False
+        await asyncio.sleep(0.05)
+    return True
+
+
 def _effects() -> tuple[list[dict[str, Any]], Any]:
     """A side-effecting tool that notes every start of its handler, and whether its own turn was confirmed.
 
@@ -376,7 +393,10 @@ async def run_validation(out_dir: Path) -> dict[str, Any]:
         state.marks[label] = time.monotonic()
         before = len(state.dones)
         await gate._say(feeder, follow)
-        await gate._wait(lambda: len(state.dones) > before or bool(state.interrupts), 20, "after interrupt", state)
+        # "Yeah." does not stop the story, so its end can be well over 20 s away: wait while it is still speaking.
+        await _wait_while_speaking(
+            state, lambda: len(state.dones) > before or bool(state.interrupts), 20, "after interrupt"
+        )
         await asyncio.sleep(0.6)
 
     recovery = []
