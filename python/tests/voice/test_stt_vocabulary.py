@@ -312,6 +312,61 @@ def test_hello_can_select_catalan_on_scribe_but_not_by_abandoning_flux_hints() -
     assert english_only.stt_languages == ["es", "en"]
 
 
+def test_hello_language_survives_when_its_flux_switch_is_dropped() -> None:
+    """Dropping the transcriber that made the hello's language invalid keeps the language."""
+    from timbal.server.voice import merge_client_voice_overrides
+
+    scribe = merge_client_voice_overrides(
+        VoiceConfig(stt_provider="elevenlabs", language="ca"),
+        {"language": "gl", "stt_provider": "deepgram", "stt_model": "flux-general-multi"},
+    )
+    assert scribe.stt_provider == "elevenlabs"
+    assert scribe.language == "gl"
+
+    nova = merge_client_voice_overrides(
+        VoiceConfig(stt_provider="deepgram", stt_model="nova-3", language="ca"),
+        {"language": "eu", "stt_model": "flux-general-multi"},
+    )
+    assert nova.stt_model == "nova-3"
+    assert nova.language == "eu"
+
+    flux = merge_client_voice_overrides(
+        VoiceConfig(language="es", stt_languages=["es", "en"]),
+        {"language": "fr", "stt_model": "nova-3"},
+    )
+    assert flux.stt_model == "flux-general-multi"
+    assert flux.language == "fr"
+    assert flux.stt_languages == ["es", "en"]
+
+
+def test_hello_drops_its_language_before_its_transcriber() -> None:
+    """The documented cases. A hello that can keep its transcriber by losing its language does."""
+    from timbal.server.voice import merge_client_voice_overrides
+
+    on_flux = merge_client_voice_overrides(
+        VoiceConfig(stt_provider="elevenlabs", language="en"),
+        {"language": "ca", "stt_provider": "deepgram", "stt_model": "flux-general-multi"},
+    )
+    assert on_flux.stt_provider == "deepgram"
+    assert on_flux.stt_model == "flux-general-multi"
+    assert on_flux.language == "en"
+
+    nova = merge_client_voice_overrides(
+        VoiceConfig(stt_provider="deepgram", stt_model="nova-3", language="ca"),
+        {"stt_model": "flux-general-multi"},
+    )
+    assert nova.stt_model == "nova-3"
+    assert nova.language == "ca"
+
+    flux = merge_client_voice_overrides(
+        VoiceConfig(language="es", stt_languages=["es", "en"]),
+        {"stt_model": "nova-3"},
+    )
+    assert flux.stt_model == "flux-general-multi"
+    assert flux.language == "es"
+    assert flux.stt_languages == ["es", "en"]
+
+
 async def test_set_language_rejects_catalan_on_flux_before_any_change() -> None:
     config = AudioInputConfig(model="flux-general-multi", language="es", languages=["es", "en"])
     stt = DeepgramFluxSTT()
