@@ -214,6 +214,27 @@ class TestSupportScenarios:
             assert old.search(text), text
             assert support.FAREWELL.search(text), text
 
+    def test_farewell_is_a_wish_of_its_own_on_any_part_of_the_day(self, support: ModuleType) -> None:
+        goodbyes = [
+            "Que tenga un buen resto del día.",
+            "¡Que tengas un excelente resto de la tarde!",
+            "Muchas gracias y que tengas un buen día.",
+            "Bueno, pues que tengáis un buen fin de semana.",
+            "Espero que tengas un buen viaje.",
+            "Te deseo que tengas suerte.",
+            "Adiós.\nQue tengas buenas noches.",
+        ]
+        for text in goodbyes:
+            assert support.FAREWELL.search(text), text
+        not_goodbyes = [
+            "Lo cambio para que tengas el envío esta semana.",
+            "Le aviso para que tenga noticias en unos días.",
+            "Lo dejo anotado hasta que tenga noticias en unos días.",
+            "Le llega esta semana.",
+        ]
+        for text in not_goodbyes:
+            assert not support.FAREWELL.search(text), text
+
     def test_each_goodbye_sentence_is_one_farewell(self, support: ModuleType) -> None:
         call = support.Call(name="t", t0=0.0, wall0=0.0, speaker=support.Speaker(), line=None)
         call.timeline = [

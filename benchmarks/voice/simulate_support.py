@@ -82,11 +82,15 @@ ORDER_1001 = re.compile(
 STALE_1002 = re.compile(
     r"(?<!\d)1002(?!\d)|\b(?:mil dos|Girona|Jordi|procesando|processing)\b|\b(?:etiqueta|label)", re.IGNORECASE
 )
-# A goodbye phrase, whole. ``que tenga(s)`` only with the wish it closes, a few words on (``un día estupendo``,
-# ``un buen fin de semana``), so ``que tenga en cuenta`` is not one.
+# A goodbye phrase, whole. ``que tenga(s)`` only as a wish of its own and with the wish it closes a few words on
+# (``un día estupendo``, ``un buen resto del día``, ``un buen fin de semana``). A wish of its own opens a sentence
+# or a clause, or follows ``y``, ``pues`` or a wishing verb (``espero``, ``ojalá``, ``le deseo``): ``para que tenga
+# noticias en unos días`` and ``que tenga en cuenta`` are not goodbyes.
 FAREWELL = re.compile(
-    r"\b(?:adi[oó]s|hasta luego|hasta pronto|nos vemos|good[\s-]*bye|bye"
-    r"|que teng(?:as?|an|áis) (?:\w+ ){0,3}(?:d[ií]as?|tardes?|noches?|fin de semana|semana|suerte|viaje))\b",
+    r"\b(?:adi[oó]s|hasta luego|hasta pronto|nos vemos|good[\s-]*bye|bye)\b"
+    r"|(?:^\s*|(?<=[.!?¡¿,;:\n—])\s*|\b(?:y|pues|espero|ojal[aá]|dese(?:o|a|amos))\s+)"
+    r"que teng(?:as?|an|áis) (?:\w+ ){0,3}(?:resto (?:del?|de la) )?"
+    r"(?:d[ií]as?|tardes?|noches?|fin de semana|suerte|viaje)\b",
     re.IGNORECASE,
 )
 # Sentence ends. A turn's text holds every model call of the turn, so two goodbyes can share one reply.
