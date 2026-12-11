@@ -1,9 +1,12 @@
 """Prompt-cache request shape for OpenAI, Groq, and Anthropic, including Bedrock."""
 
+import json
 import os
 from datetime import UTC, datetime
+from typing import get_args
 from unittest.mock import MagicMock, patch
 
+import httpx
 import pytest
 from openai.types.chat.chat_completion_chunk import ChatCompletionChunk
 from openai.types.completion_usage import CompletionTokensDetails, CompletionUsage, PromptTokensDetails
@@ -24,9 +27,11 @@ from timbal.core.llm.prompt_cache import (
 )
 from timbal.core.llm.registry import _PROVIDERS
 from timbal.core.llm.responses import prepare_responses_request
+from timbal.core.models import Model
 from timbal.state import get_billing_id, set_billing_id, set_call_id, set_run_context
 from timbal.state.context import RunContext
 from timbal.state.tracing.span import Span
+from timbal.types.message import Message
 from timbal.voice.prompt import compose_voice_system_prompt
 
 
@@ -252,6 +257,165 @@ class TestAnthropicAndBedrock:
         assert captured["cache_control"] == {"type": "ephemeral", "ttl": "1h"}
         assert captured["system"][0]["cache_control"] == {"type": "ephemeral", "ttl": "1h"}
 
+    @pytest.mark.parametrize(
+        ("tool_count", "message_count", "split"),
+        [
+            (0, 0, True),
+            (2, 0, True),
+            (3, 0, False),
+            (1, 1, True),
+            (1, 2, False),
+            (0, 3, False),
+        ],
+    )
+    async def test_native_markers_leave_room_for_automatic_caching(self, tool_count, message_count, split):
+        marker = {"type": "ephemeral", "ttl": "1h"}
+        tools = [
+            {"name": f"tool_{i}", "input_schema": {"type": "object"}, "cache_control": marker}
+            for i in range(tool_count)
+        ]
+        content = [{"type": "text", "text": f"note {i}", "cache_control": marker} for i in range(message_count)]
+        messages = [{"role": "user", "content": [*content, {"type": "text", "text": "Hi"}]}]
+        prompt = SystemPrompt(static="Stable rules.", dynamic="Per-session note.")
+        captured, fake_create = _capture_create()
+        client = MagicMock()
+        client.messages.create = fake_create
+        create_stream, _ = prepare_messages_request(
+            client=client,
+            model_name="claude-sonnet-5-5",
+            request_headers={},
+            system_prompt=prompt,
+            messages=[],
+            tools=None,
+            max_tokens=50,
+            temperature=None,
+            output_model=None,
+            provider_params={"tools": tools, "messages": messages, "cache_control": marker},
+        )
+        await _drive(create_stream)
+        assert captured.get("tools", []) == tools
+        assert captured["messages"] == messages
+        assert captured["cache_control"] == marker
+        if split:
+            assert captured["system"] == [
+                {"type": "text", "text": prompt.static, "cache_control": marker},
+                {"type": "text", "text": prompt.dynamic},
+            ]
+        else:
+            assert captured["system"] == prompt.as_text()
+
+    @pytest.mark.parametrize("extra_body", [False, True])
+    async def test_short_system_ttl_cannot_precede_a_long_message_ttl(self, extra_body):
+        prompt = SystemPrompt(static="Stable rules.", dynamic="Per-session note.")
+        messages = [
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "Reusable note", "cache_control": {"type": "ephemeral", "ttl": "1h"}},
+                    {"type": "text", "text": "Hi"},
+                ],
+            }
+        ]
+        params = {"extra_body": {"messages": messages}} if extra_body else {"messages": messages}
+        captured, fake_create = _capture_create()
+        client = MagicMock()
+        client.messages.create = fake_create
+        create_stream, _ = prepare_messages_request(
+            client=client,
+            model_name="claude-sonnet-5-5",
+            request_headers={},
+            system_prompt=prompt,
+            messages=[],
+            tools=None,
+            max_tokens=50,
+            temperature=None,
+            output_model=None,
+            provider_params=params,
+        )
+        await _drive(create_stream)
+        assert captured["cache_control"] == {"type": "ephemeral"}
+        assert captured["system"] == prompt.as_text()
+
+    @pytest.mark.parametrize("tool_ttl", [None, "5m"])
+    @pytest.mark.parametrize("extra_body", [False, True])
+    @pytest.mark.parametrize("prompt", ["Plain instructions.", SystemPrompt(static="Rules.", dynamic="Per session.")])
+    def test_one_hour_automatic_cache_after_short_tool_fails_before_sending(self, tool_ttl, extra_body, prompt):
+        hour = {"type": "ephemeral", "ttl": "1h"}
+        short = {"type": "ephemeral"}
+        if tool_ttl is not None:
+            short["ttl"] = tool_ttl
+        tools = [
+            {"name": "first", "input_schema": {"type": "object"}, "cache_control": hour},
+            {"name": "second", "input_schema": {"type": "object"}, "cache_control": short},
+        ]
+        params = {"cache_control": hour, "tools": tools}
+        if extra_body:
+            params = {"tools": tools[:1], "extra_body": params}
+        client = MagicMock()
+        with pytest.raises(ValueError, match="one-hour automatic cache.*five-minute tool"):
+            prepare_messages_request(
+                client=client,
+                model_name="claude-sonnet-5-5",
+                request_headers={},
+                system_prompt=prompt,
+                messages=[Message.validate("Hi")],
+                tools=None,
+                max_tokens=50,
+                temperature=None,
+                output_model=None,
+                provider_params=params,
+            )
+        client.messages.create.assert_not_called()
+
+    async def test_long_tool_allows_a_shorter_system_marker(self):
+        hour = {"type": "ephemeral", "ttl": "1h"}
+        short = {"type": "ephemeral"}
+        tools = [{"name": "lookup", "input_schema": {"type": "object"}, "cache_control": hour}]
+        prompt = SystemPrompt(static="Rules.", dynamic="Per session.")
+        captured, fake_create = _capture_create()
+        client = MagicMock()
+        client.messages.create = fake_create
+        create_stream, _ = prepare_messages_request(
+            client=client,
+            model_name="claude-sonnet-5-5",
+            request_headers={},
+            system_prompt=prompt,
+            messages=[Message.validate("Hi")],
+            tools=None,
+            max_tokens=50,
+            temperature=None,
+            output_model=None,
+            provider_params={"tools": tools, "cache_control": hour, "extra_body": {"cache_control": short}},
+        )
+        await _drive(create_stream)
+        assert captured["tools"] == tools
+        assert captured["system"][0]["cache_control"] == short
+
+    async def test_native_content_blocks_can_still_be_replayed(self):
+        from anthropic.types import TextBlock
+
+        prompt = SystemPrompt(static="Stable rules.", dynamic="Per-session note.")
+        native_block = TextBlock(type="text", text="Previous reply")
+        messages = [{"role": "assistant", "content": [native_block]}, {"role": "user", "content": "Hi"}]
+        captured, fake_create = _capture_create()
+        client = MagicMock()
+        client.messages.create = fake_create
+        create_stream, _ = prepare_messages_request(
+            client=client,
+            model_name="claude-sonnet-5-5",
+            request_headers={},
+            system_prompt=prompt,
+            messages=[],
+            tools=None,
+            max_tokens=50,
+            temperature=None,
+            output_model=None,
+            provider_params={"messages": messages},
+        )
+        await _drive(create_stream)
+        assert captured["messages"] == messages
+        assert captured["system"] == prompt.as_text()
+
     def test_converse_cache_point_follows_the_static_text(self):
         blocks = bedrock_converse_system(SystemPrompt(static="Stable rules.", dynamic="Caller: +1"))
         assert blocks == [
@@ -347,6 +511,33 @@ class TestOpenAIAndGroqRequests:
         assert captured["input"][1]["content"].startswith("Caller: +1")
         assert "prompt_cache_options" not in captured
 
+    @pytest.mark.parametrize("model_name", ["gpt-5.4-mini", "gpt-5.6-luna", "gpt-6.2-sol"])
+    @pytest.mark.parametrize("native_input", ["override", [{"role": "user", "content": "override"}], []])
+    async def test_native_input_preserves_pinned_instructions(self, model_name, native_input):
+        prompt = SystemPrompt(static="Stable rules.", dynamic="Per-session note.")
+        captured = await self._prepare_responses(model_name, prompt, {"input": native_input})
+        assert captured["input"] == native_input
+        assert captured["instructions"] == prompt.as_text()
+
+    @pytest.mark.parametrize("override", ["Replacement instructions", "", None])
+    @pytest.mark.parametrize("override_input", [False, True])
+    async def test_native_instructions_replace_both_prompt_parts(self, override, override_input):
+        params = {"instructions": override}
+        if override_input:
+            params["input"] = "Native input"
+        prompt = SystemPrompt(static="Stable rules.", dynamic="Per-session note.")
+        captured = await self._prepare_responses("gpt-6.2-sol", prompt, params)
+        assert captured["instructions"] == override
+        assert captured["input"] == params.get("input", [])
+
+    @pytest.mark.parametrize("field", ["instructions", "input"])
+    async def test_extra_body_overrides_own_the_same_fields(self, field):
+        prompt = SystemPrompt(static="Stable rules.", dynamic="Per-session note.")
+        captured = await self._prepare_responses("gpt-6.2-sol", prompt, {"extra_body": {field: "override"}})
+        wire = {**captured, **captured["extra_body"]}
+        assert wire["input"] == ("override" if field == "input" else [])
+        assert wire["instructions"] == ("override" if field == "instructions" else prompt.as_text())
+
     async def test_explicit_key_wins_and_empty_opts_out(self):
         token = bind_prompt_cache_key("sess-1")
         try:
@@ -392,6 +583,76 @@ class TestOpenAIAndGroqRequests:
             reset_prompt_cache_key(token)
         assert captured["messages"][0]["content"] == "Stable rules."
         assert captured["prompt_cache_key"] == "sess-1"
+
+
+@pytest.mark.parametrize(
+    ("model_id", "openai_api"),
+    [
+        (model, api)
+        for model in get_args(Model)
+        for api in (("responses", "chat_completions") if model.startswith(("openai/", "xai/")) else ("responses",))
+    ],
+)
+async def test_catalog_models_serialize_pinned_sections(model_id, openai_api, monkeypatch):
+    """Exercise router dispatch and SDK serialization for each catalog entry without external calls."""
+    from anthropic import AsyncAnthropic
+    from openai import AsyncOpenAI
+    from timbal.core.agent import _render_pinned
+    from timbal.core.llm import _llm_router
+
+    provider, name = model_id.split("/", 1)
+    captured = {}
+
+    def capture(request):
+        captured.update(json.loads(request.content))
+        captured["path"] = request.url.path
+        if provider == "anthropic":
+            event = 'event: message_stop\ndata: {"type":"message_stop"}'
+        elif request.url.path.endswith("/responses"):
+            event = 'event: response.output_text.delta\ndata: {"type":"response.output_text.delta","delta":"OK"}'
+        else:
+            event = 'data: {"choices":[{"index":0,"delta":{"content":"OK"}}]}'
+        return httpx.Response(200, headers={"content-type": "text/event-stream"}, text=event + "\n\n")
+
+    monkeypatch.setattr("timbal.core.llm.router.TIMBAL_OPENAI_API", openai_api)
+    _make_run_context()
+    prompt = _render_pinned({"role": "Answer briefly."}, "abcd1234")
+    async with httpx.AsyncClient(transport=httpx.MockTransport(capture)) as http:
+        sdk = AsyncAnthropic if provider == "anthropic" else AsyncOpenAI
+        base_url = "https://test.invalid" if provider == "anthropic" else "https://test.invalid/v1"
+        client = sdk(api_key="test-key", base_url=base_url, http_client=http)
+        monkeypatch.setattr("timbal.core.llm.router._resolve_client", lambda *_: (client, None))
+        async for _ in _llm_router(
+            model=model_id, system_prompt=prompt, messages=[Message.validate("Hi")], max_tokens=64
+        ):
+            pass
+
+    assert captured["model"] == name
+    if provider == "anthropic":
+        assert captured["path"] == "/v1/messages"
+        assert captured["system"] == [
+            {"type": "text", "text": prompt.static, "cache_control": {"type": "ephemeral"}},
+            {"type": "text", "text": prompt.dynamic},
+        ]
+    elif provider in {"openai", "xai"} and openai_api == "responses":
+        assert captured["path"] == "/v1/responses"
+        if supports_explicit_prompt_cache_breakpoint(name):
+            static, dynamic, user = captured["input"]
+            assert static == {
+                "role": "developer",
+                "content": [
+                    {"type": "input_text", "text": prompt.static, "prompt_cache_breakpoint": {"mode": "explicit"}}
+                ],
+            }
+            assert dynamic == {"role": "developer", "content": prompt.dynamic}
+            assert user["role"] == "user"
+        else:
+            assert captured["instructions"] == prompt.as_text()
+            assert [item["role"] for item in captured["input"]] == ["user"]
+    else:
+        assert captured["path"] == "/v1/chat/completions"
+        assert captured["messages"][0] == {"role": "system", "content": prompt.as_text()}
+        assert captured["messages"][1]["role"] == "user"
 
 
 class TestRouterSessionHeader:
