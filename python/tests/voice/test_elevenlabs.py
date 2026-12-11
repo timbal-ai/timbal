@@ -9,6 +9,7 @@ from typing import Any
 from urllib.parse import parse_qs, urlsplit
 
 import pytest
+from structlog.testing import capture_logs
 from timbal.voice import elevenlabs as el
 from timbal.voice.providers import AudioInputConfig, AudioOutputConfig, TranscriptEvent
 
@@ -392,6 +393,109 @@ class TestScribeTurnCommitThreshold:
         await stt._maybe_commit_on_turn_probability("Yes.", 0.95)
         await stt.commit()
         assert sum(json.loads(frame)["commit"] for frame in ws.sent) == 1
+
+
+class _Clock:
+    """``time`` for the Scribe adapter: ``monotonic`` moves only when a test moves it."""
+
+    def __init__(self) -> None:
+        self.now = 1_000.0
+
+    def monotonic(self) -> float:
+        return self.now
+
+
+class _LiveScribeWs(_IdleWs):
+    """Hands server frames to the adapter one at a time, when the test says."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._frames: asyncio.Queue[dict[str, Any] | None] = asyncio.Queue()
+        self._given = 0
+        self._asked = 0
+
+    async def __anext__(self) -> str:
+        self._asked += 1
+        frame = await self._frames.get()
+        if frame is None:
+            raise StopAsyncIteration
+        return json.dumps(frame)
+
+    async def deliver(self, frame: dict[str, Any]) -> None:
+        """One server frame. Returns once the adapter has handled it and asked for the next."""
+        self._given += 1
+        self._frames.put_nowait(frame)
+
+        async def handled() -> None:
+            while self._asked <= self._given:
+                await asyncio.sleep(0)
+
+        await asyncio.wait_for(handled(), timeout=30)
+
+    def commits(self) -> int:
+        return sum(json.loads(frame)["commit"] for frame in self.sent)
+
+    async def close(self) -> None:
+        self.closed = True
+        self._frames.put_nowait(None)
+
+
+@pytest.fixture
+async def scribe(monkeypatch: pytest.MonkeyPatch):
+    """Scribe v3 Live under ``vad``: the probability rule is on at 0.75, the silence ceiling is 1.5 s."""
+    clock, ws = _Clock(), _LiveScribeWs()
+
+    async def fake_connect(_uri: str, **_kw: Any) -> _LiveScribeWs:
+        return ws
+
+    monkeypatch.setattr(el, "time", clock)
+    monkeypatch.setattr(el, "ws_connect", fake_connect)
+    stt = el.ElevenLabsRealtimeSTT(api_key="test-key")
+    await stt.connect(AudioInputConfig())
+    yield ws, clock
+    await stt.close()
+
+
+_SCRIBE_COMMITS = {
+    "plain": {"message_type": "committed_transcript", "text": "Yes."},
+    "timestamped": {"message_type": "committed_transcript_with_timestamps", "text": "Yes.", "words": []},
+}
+
+
+class TestScribeTurnCommitAfterACommit:
+    """What the probability rule does with the words after a Scribe commit."""
+
+    @pytest.mark.parametrize("commit", list(_SCRIBE_COMMITS.values()), ids=list(_SCRIBE_COMMITS))
+    async def test_the_same_words_again_are_new_speech(self, scribe, commit) -> None:
+        """A caller answering "Yes." twice: the second is not words stable since the first."""
+        ws, clock = scribe
+        await ws.deliver(_partial("Yes.", 0.2))
+        clock.now += 2.0
+        await ws.deliver(commit)
+        clock.now += 1.5
+        await ws.deliver(_partial("Yes.", 0.9))
+        assert ws.commits() == 1
+
+    async def test_words_stable_for_the_silence_ceiling_are_left_to_scribe(self, scribe) -> None:
+        ws, clock = scribe
+        await ws.deliver(_partial("Yes.", 0.2))
+        clock.now += 1.2
+        await ws.deliver(_partial("Yes.", 0.9))
+        assert ws.commits() == 0
+
+    async def test_a_commit_held_back_after_scribes_own_is_asked_for_again(self, scribe) -> None:
+        """Too close to Scribe's commit, the commit is not sent, and the next partial asks again."""
+        ws, clock = scribe
+        await ws.deliver(_SCRIBE_COMMITS["plain"])
+        clock.now += 0.5
+        await ws.deliver(_partial("No.", 0.9))
+        assert ws.commits() == 0
+        clock.now += 0.6
+        await ws.deliver(_partial("No.", 0.92))
+        assert ws.commits() == 1
+        clock.now += 1.1
+        await ws.deliver(_partial("No.", 0.95))  # sent: Scribe's commit is awaited, not doubled
+        assert ws.commits() == 1
 
 
 class _TTSWs:
@@ -785,6 +889,56 @@ async def test_dialogue_omits_unset_voice_settings(tts_factory):
     await stream.feed("Hello")
     assert "voice_settings" not in ws.sent[0]
     await stream.end()
+
+
+_ALL_VOICE_SETTINGS = {"stability": 0.4, "similarity_boost": 0.8, "style": 0.2, "speed": 1.1, "use_speaker_boost": True}
+
+
+@pytest.mark.parametrize("model", ["eleven_flash_v2_5", "eleven_multilingual_v2"])
+async def test_multi_stream_voice_settings_ride_each_contexts_first_text_not_url(tts_factory, model):
+    p, ws, seen = await tts_factory(model, **_ALL_VOICE_SETTINGS)
+    query = parse_qs(urlsplit(seen["uri"]).query)
+    assert not set(_ALL_VOICE_SETTINGS) & set(query)
+    for _ in range(2):
+        stream = p.open_stream()
+        await stream.feed("Checking.")
+        await stream.feed(" Done.")
+        await stream.end()
+    for context_id in ("ctx_1", "ctx_2"):
+        texts = [m for m in ws.sent if m["context_id"] == context_id and "text" in m]
+        assert len(texts) >= 2
+        assert texts[0]["voice_settings"] == _ALL_VOICE_SETTINGS
+        assert all("voice_settings" not in m for m in texts[1:])
+    assert all("voice_settings" not in m for m in ws.sent if "text" not in m)
+
+
+@pytest.mark.parametrize("model", ["eleven_v4_turbo", "eleven_v3_conversational"])
+async def test_dialogue_names_the_voice_settings_it_cannot_send_once(tts_factory, model):
+    with capture_logs() as logs:
+        p, ws, _ = await tts_factory(model, **_ALL_VOICE_SETTINGS)
+        for _ in range(2):
+            stream = p.open_stream()
+            await stream.feed("Hello.")
+            await stream.end()
+    dropped = [log for log in logs if log["event"] == "el_tts_voice_settings_dropped"]
+    assert len(dropped) == 1
+    assert dropped[0]["log_level"] == "warning"
+    assert dropped[0]["dropped"] == ["style", "speed", "use_speaker_boost"]
+    assert "VoiceConfig.tts_tempo" in dropped[0]["speed"]
+    registrations = [m for m in ws.sent if "voices" in m]
+    assert [m["voice_settings"] for m in registrations] == [{"stability": 0.4, "similarity_boost": 0.8}] * 2
+    for key in ("style", "speed", "use_speaker_boost"):
+        assert key not in json.dumps(ws.sent)
+
+
+async def test_dialogue_warns_only_about_settings_that_are_set(tts_factory):
+    with capture_logs() as logs:
+        await tts_factory("eleven_v4_turbo", stability=0.4, similarity_boost=0.8, speed=None)
+        await tts_factory("eleven_v4_turbo", style=0.3)
+        await tts_factory("eleven_flash_v2_5", **_ALL_VOICE_SETTINGS)
+    dropped = [log for log in logs if log["event"] == "el_tts_voice_settings_dropped"]
+    assert [log["dropped"] for log in dropped] == [["style"]]
+    assert "speed" not in dropped[0]
 
 
 async def test_stream_flush_is_idempotent_until_more_text_is_fed(tts_factory):

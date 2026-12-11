@@ -335,6 +335,18 @@ class ElevenLabsRealtimeSTT(SpeechToText):
         """Force-commit the current STT buffer (manual commit strategy)."""
         await self._flush_audio(commit=True)
 
+    def _commit_too_soon(self, now: float) -> bool:
+        """A commit now would follow the previous one too closely.
+
+        Scribe wants 0.3s of uncommitted audio before a commit. With less it
+        answers ``commit_throttled`` and closes the session, which ends the
+        call. The previous one is ours (the session's endpointer and the
+        probability rule can ask for the same one) or Scribe's own, just
+        reported.
+        """
+        gap = 1.0 if self._turn_commit_threshold is not None else _MIN_COMMIT_GAP_SECS
+        return now - max(self._commit_requested_at, self._committed_at) < gap
+
     async def _flush_audio(self, commit: bool = False) -> None:
         if self._ws is None:
             return
@@ -342,14 +354,8 @@ class ElevenLabsRealtimeSTT(SpeechToText):
             raw = bytes(self._buf)
             self._buf.clear()
         if commit:
-            # Scribe wants 0.3s of uncommitted audio before a commit. With less
-            # it answers ``commit_throttled`` and closes the session, which
-            # ends the call. So a commit that follows another one too closely
-            # is not sent: ours (the session's endpointer and the probability
-            # rule can ask for the same one) or Scribe's own, just reported.
             now = time.monotonic()
-            gap = 1.0 if self._turn_commit_threshold is not None else _MIN_COMMIT_GAP_SECS
-            if now - max(self._commit_requested_at, self._committed_at) < gap:
+            if self._commit_too_soon(now):
                 logger.info("el_stt_commit_skipped", reason="too close to the previous commit")
                 commit = False
             else:
@@ -396,7 +402,7 @@ class ElevenLabsRealtimeSTT(SpeechToText):
         now = time.monotonic()
         if text != self._partial_text:
             self._partial_text, self._partial_text_since = text, now
-        if self._turn_commit_sent or now - self._commit_requested_at < 1.0:
+        if self._turn_commit_sent or self._commit_too_soon(now):
             return
         if now - self._partial_text_since > self._silence_ceiling - 0.5:
             # The words have not changed for almost the silence ceiling, so
@@ -414,6 +420,14 @@ class ElevenLabsRealtimeSTT(SpeechToText):
         self._turn_commit_sent = True
         logger.info("el_stt_turn_commit", turn_probability=probability, threshold=threshold, text_preview=text[:80])
         await self._flush_audio(commit=True)
+
+    def _turn_committed(self) -> None:
+        """Scribe committed: the next words start a new utterance for the probability rule."""
+        self._committed_at = time.monotonic()
+        self._turn_commit_hits, self._turn_commit_text, self._turn_commit_sent = 0, "", False
+        # A caller who says the same words again ("Yes." after "Yes.") is new
+        # speech: their stable time starts now, not at the last utterance.
+        self._partial_text, self._partial_text_since = "", 0.0
 
     async def _receive_loop(self) -> None:
         assert self._ws is not None
@@ -447,8 +461,7 @@ class ElevenLabsRealtimeSTT(SpeechToText):
                     already_committed, self._timed_commit = self._timed_commit, None
                     is_twin = bool(text) and text == already_committed
                     self._untimed_commit = None if is_twin else (text or None)
-                    self._committed_at = time.monotonic()
-                    self._turn_commit_hits, self._turn_commit_text, self._turn_commit_sent = 0, "", False
+                    self._turn_committed()
                     if text and not is_twin:
                         await self._queue.put(TranscriptEvent(type="committed", text=text))
 
@@ -462,6 +475,7 @@ class ElevenLabsRealtimeSTT(SpeechToText):
                     text = (msg.get("text") or "").strip()
                     language = reported_language(msg.get("language_code"))
                     already_committed, self._untimed_commit = self._untimed_commit, None
+                    self._turn_committed()
                     if text and text != already_committed:
                         self._timed_commit = text
                         await self._queue.put(TranscriptEvent(type="committed", text=text, language=language))
@@ -534,10 +548,16 @@ class ElevenLabsRealtimeSTT(SpeechToText):
         self._receiver = None
 
 
-# ``voice_settings`` travel in a context's first message; ElevenLabs ignores
-# them on the WebSocket query string. Eleven v4 ignores ``speed`` entirely —
-# use ``VoiceConfig.tts_tempo`` there.
+# Voice settings, read from ``tts_extra``. They never go on the WebSocket query
+# string, which ElevenLabs ignores for them. Flash, Turbo and Multilingual take
+# each of the five that is set as ``voice_settings`` on each context's first
+# text message. The dialogue models (Eleven v3, v4) take only ``stability`` and
+# ``similarity_boost``, on each context's voice registration. ``style``,
+# ``speed`` and ``use_speaker_boost`` are not sent there, and ``connect`` logs
+# ``el_tts_voice_settings_dropped`` once; ``VoiceConfig.tts_tempo`` sets the
+# speed on any model.
 _VOICE_SETTING_KEYS = ("stability", "similarity_boost", "style", "speed", "use_speaker_boost")
+_DIALOGUE_VOICE_SETTING_KEYS = ("stability", "similarity_boost")
 
 
 class ElevenLabsStreamTTS(TextToSpeech):
@@ -595,6 +615,20 @@ class ElevenLabsStreamTTS(TextToSpeech):
         # v4 and v3 are served only by the text-to-dialogue socket: the
         # per-voice multi-stream-input endpoint answers them with HTTP 400.
         self._dialogue = effective_tts_model(config).startswith(_DIALOGUE_MODEL_PREFIXES)
+        if self._dialogue:
+            dropped = [
+                key
+                for key in _VOICE_SETTING_KEYS
+                if key not in _DIALOGUE_VOICE_SETTING_KEYS and config.extra.get(key) is not None
+            ]
+            if dropped:
+                logger.warning(
+                    "el_tts_voice_settings_dropped",
+                    model=effective_tts_model(config),
+                    dropped=dropped,
+                    reason="the dialogue models take only stability and similarity_boost",
+                    **({"speed": "set VoiceConfig.tts_tempo instead"} if "speed" in dropped else {}),
+                )
         # Pre-open the multi-context WS in the background so the first
         # synthesize of the session doesn't pay the TCP+TLS+WS handshake
         # (~0.5-1s of the first reply's audio latency). Failures are logged
@@ -710,7 +744,7 @@ class ElevenLabsStreamTTS(TextToSpeech):
                     init: dict[str, Any] = {"context_id": context_id, "voices": [self._out.voice]}
                     settings = {
                         key: self._out.extra[key]
-                        for key in ("stability", "similarity_boost")
+                        for key in _DIALOGUE_VOICE_SETTING_KEYS
                         if self._out.extra.get(key) is not None
                     }
                     if settings:
