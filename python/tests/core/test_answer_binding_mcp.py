@@ -337,3 +337,46 @@ async def test_reapproved_project_call_can_resume_a_followup_question(legacy_pro
     _, out = await collect(bot(service), prompt="go", resume={question.interaction_id: {"confirm": True}})
     assert out.status.code == "success" and "swapped x on b: accept" in results(memory_of(out)[0])
     assert wire_calls == ["swap", "swap"]
+
+
+async def test_a_project_tools_session_grant_holds_for_the_caller_it_was_given_under(servers, monkeypatch):
+    """A project MCP tool's "don't ask again" (#398) is bound to the route and caller, as the tool's approvals
+    are: it approves the next turns' calls made under the same credential, and not one made under another."""
+    from .test_approval_grants import REMEMBER, _calling
+
+    credentials = {"Authorization": "alice"}
+    monkeypatch.setattr(
+        "timbal.platform.utils._resolve_url_and_headers", lambda *_: ("https://project", credentials.copy())
+    )
+    monkeypatch.setattr(MCPServer, "_new_project_server", lambda *_: servers[0].model_copy())
+    service = MCPServer(transport="http", service="api", approval="destructive")
+
+    async def turn(caller, parent_id=None, **kwargs):
+        credentials["Authorization"] = caller
+        fresh(parent_id)
+        agent = Agent(
+            name="bot",
+            model=_calling("delete_thing", item="x"),
+            tools=[service],
+            tracing_provider=InMemoryTracingProvider,
+        )
+        events, out = await collect(agent, prompt="go", **kwargs)
+        return [e for e in events if isinstance(e, ApprovalEvent)], out
+
+    try:
+        (card,), parked = await turn("alice")
+        assert card.grantable and card.grant_key.startswith("bot.delete_thing@")
+        cards, remembered = await turn("alice", parked.run_id, resume={card.approval_id: REMEMBER})
+        assert not cards and remembered.usage.get("approvals:remembered") == 1
+
+        cards, granted = await turn("alice", remembered.run_id)
+        assert not cards and granted.status.code == "success" and granted.usage.get("approvals:granted") == 1
+        assert "deleted x on a" in results(memory_of(granted)[0])
+
+        (again,), asked = await turn("bob", granted.run_id)
+        assert asked.status.reason == "approval_required" and not asked.usage.get("approvals:granted")
+        assert again.grant_key != card.grant_key and again.grant_key.startswith("bot.delete_thing@")
+    finally:
+        await service.close()
+        for server in servers:
+            await server.close()

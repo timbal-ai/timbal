@@ -110,7 +110,12 @@ class ApprovalEvent(BaseEvent):
         Authored via the tool's ``approval_ui``. Already redacted; safe to render verbatim."""
         self.grant_key = grant_key
         """What a ``scope="session"`` answer remembers: every later gate in this session with
-        the same key is auto-approved. Label the "don't ask again" action with it."""
+        the same key is auto-approved. The key itself, as the grant is stored and matched: the
+        runnable's path by default, followed, for a tool set's tool (an MCP server's, a
+        ``ToolSet``'s) or a tool of the agent's own, by ``@`` and a digest of whose tool it is,
+        so remembering one server's ``lookup`` does not cover another's. It is an identity,
+        not a label: label the "don't ask again" action with the tool (``runnable_name``), or
+        with the key when the application set a readable one (``admin:delete``)."""
         self.grantable = grantable
         """Whether the card may offer "don't ask again" (``resume={approval_id: {"approved":
         true, "scope": "session"}}``). ``False`` means every occurrence needs a human."""
