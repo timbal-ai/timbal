@@ -659,9 +659,8 @@ KNOWN_GAPS = [
 # parts only with a farewell word in the line: without one it is the answer ("¿Hasta qué día?" → "Hasta el
 # viernes."), thanks included ("Hasta el viernes, gracias."). A farewell said that way to "¿Algo más?" is missed,
 # and safely: the call stays up, and the caller's next goodbye, or a yes to the agent's, ends it. A question the
-# caller cut before its "?" still asks: a Spanish one opened and not closed. An acknowledgement ends nothing here,
-# also of the agent's goodbye: the session ends the call on one only for the goodbye the agent said with a hangup
-# it refused or the caller took back (``VoiceSession._answers_refused_goodbye``).
+# caller cut before its "?" still asks: a Spanish one opened and not closed. An acknowledgement ends nothing, also
+# of the agent's goodbye: missed, and safely, as a turn (or a backchannel while the goodbye plays).
 AFTER_A_QUESTION = [
     ("Claro. ¿Hasta qué día necesita la reserva?", "Hasta el viernes.", False),
     ("¿La necesita hasta el lunes?", "Sí, hasta el lunes.", False),

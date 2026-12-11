@@ -943,42 +943,28 @@ class TestCommitHangup:
         assert await session.commit_hangup() is hangs_up
 
     @pytest.mark.parametrize(
-        ("text", "said", "refused", "hangs_up"),
+        ("text", "said"),
         [
-            # The agent said goodbye on a hangup the gate refused (or the caller retracted), and the caller took it:
-            # the model would otherwise say goodbye again and again.
-            ("Vale.", "¡Gracias a usted, hasta luego!", True, True),
-            ("Gracias.", "Perfecto, que vaya bien. Adiós.", True, True),
-            ("Okay, thanks.", "Great, see you on Monday then. Bye!", True, True),
-            # Only that goodbye: one the agent said on its own is the agent's to follow with the tool, and an
-            # acknowledgement of it ends nothing, as it did not before.
-            ("Vale.", "¡Gracias a usted, hasta luego!", False, False),
-            ("Okay, thanks.", "Great, see you on Monday then. Bye!", False, False),
-            # Nor a line saying the agent is coming back, also where it ends like a farewell.
-            ("Vale.", "Un moment, que ho consulto. Fins ara.", True, False),
-            ("Okay.", "Ok, I'm putting you on hold. Bye for now.", True, False),
-            ("Okay.", "Back in a sec. Bye!", True, False),
-            ("Okay.", "Hang on, I'll be back in a moment. See you soon.", True, False),
-            # Guards: an acknowledgement of anything else, or with more in it, does not.
-            ("Vale.", "¿Algo más?", True, False),
-            ("Vale.", "Perfecto, queda anotado.", True, False),
-            ("Vale.", "Adiós. ¿Le puedo ayudar en algo más?", True, False),
-            ("Vale, espera.", "¡Hasta luego!", True, False),
-            ("Vale, una pregunta.", "¡Hasta luego!", True, False),
+            # An acknowledgement is not a goodbye, also of the agent's: the agent says goodbye with the tool, and the
+            # caller's goodbye or a yes to the agent asking whether to hang up ends the call. Missed, it is a turn
+            # and the call stays up, which the caller's next goodbye ends.
+            ("Vale.", "¡Gracias a usted, hasta luego!"),
+            ("Gracias.", "Perfecto, que vaya bien. Adiós."),
+            ("Okay, thanks.", "Great, see you on Monday then. Bye!"),
+            ("Vale.", "Un moment, que ho consulto. Fins ara."),
+            ("Okay.", "Back in a sec. Bye!"),
+            ("Vale.", "¿Algo más?"),
+            ("Vale.", "Perfecto, queda anotado."),
+            ("Vale, espera.", "¡Hasta luego!"),
         ],
     )
-    async def test_an_acknowledgement_of_the_goodbye_of_a_refused_hangup_ends_the_call(
-        self, text: str, said: str, refused: bool, hangs_up: bool
-    ) -> None:
+    async def test_an_acknowledgement_of_the_agents_goodbye_does_not_end_the_call(self, text: str, said: str) -> None:
         session, _stt, _tts = _session(_Model(), hangup_grace_secs=0.05)
-        line = TranscriptEntry(role="assistant", text=said)
-        session._transcript.append(line)
-        if refused:
-            session._refused_goodbye_entry = line
+        session._transcript.append(TranscriptEntry(role="assistant", text=said))
         session._transcript.append(TranscriptEntry(role="user", text=text))
         session._active_turn_user_text = text
         session._last_commit_at = time.monotonic()
-        assert await session.commit_hangup() is hangs_up
+        assert await session.commit_hangup() is False
 
     @pytest.mark.parametrize("text", ["Thank you so much.", "Vamos, vámonos.", "Gracias."])
     async def test_thanks_and_vamos_do_not_start_a_hangup(self, text: str) -> None:
@@ -1444,19 +1430,19 @@ class TestHangupUtterance:
             ("Sure.Are you", "Sure. Are you coming in tomorrow?", "Sure. Are you coming in tomorrow?"),
             # Not what was said: what was heard.
             ("Something else", "Sure. Are you coming in tomorrow?", "Something else"),
-            # Cut right at a sentence's end: that sentence, not the next one, which nobody heard. Neither its
-            # goodbye (an acknowledgement would take it and end the call) ...
-            (
-                "Perfecto, queda reservado.",
-                "Perfecto, queda reservado. ¡Hasta luego!",
-                "Perfecto, queda reservado.",
-            ),
+            # Cut right at a sentence's end: that sentence, not the next one, which nobody heard. A question heard to
+            # its end stays the question (read on, "Hasta el viernes." would part) ...
             (
                 "Claro. ¿Hasta qué día necesita la reserva?",
                 "Claro. ¿Hasta qué día necesita la reserva? Así lo anoto.",
                 "Claro. ¿Hasta qué día necesita la reserva?",
             ),
-            # ... nor its question (a farewell phrase would be read as the answer to it).
+            (
+                "Perfecto, queda reservado.",
+                "Perfecto, queda reservado. ¡Hasta luego!",
+                "Perfecto, queda reservado.",
+            ),
+            # ... and an unheard question is not asked (a farewell phrase would be read as the answer to it).
             ("Perfecto, lo anoto.", "Perfecto, lo anoto. ¿Hasta qué día la necesita?", "Perfecto, lo anoto."),
         ],
     )
@@ -1464,27 +1450,33 @@ class TestHangupUtterance:
         assert voice_session_module._line_as_cut(heard, said) == line
 
     @pytest.mark.parametrize(
-        ("line", "says_goodbye"),
+        ("attempt", "commit", "alike"),
         [
-            ("¡Gracias a usted, hasta luego!", True),
-            ("Perfecto, queda reservado. ¡Hasta luego!", True),
-            ("Great, see you on Monday then. Bye!", True),
-            ("Fins aviat.", True),
-            # The agent is coming back: on hold, or about to look something up. A farewell in it does not part.
-            ("Un moment, que ho consulto. Fins ara.", False),
-            ("Fins ara.", False),
-            ("Ok, I'm putting you on hold. Bye for now.", False),
-            ("Back in a sec. Bye!", False),
-            ("Hang on, I'll be back in a moment. See you soon.", False),
-            ("Un momento, ahora vuelvo. Hasta luego.", False),
-            ("Talk to you in a bit.", False),
-            # Not a goodbye at all.
-            ("Perfecto, queda reservado.", False),
-            ("Adiós. ¿Le puedo ayudar en algo más?", False),
+            ("okay but", "Okay, bye.", True),
+            ("o k by", "Okay, bye.", True),
+            ("thanks but", "Thanks, bye.", True),
+            ("si a dios", "Sí, adiós.", True),
+            # Past a sound before the first word.
+            ("um okay", "Okay, bye.", True),
+            ("eh vale", "Vale, adiós.", True),
+            ("uh thanks", "Thanks, bye.", True),
+            ("eh gracias", "Gracias, adiós.", True),
+            ("oh okay", "Okay, bye.", True),
+            ("ah perfecto", "Perfecto, gracias, adiós.", True),
+            # Another word, or the same one spelled otherwise: the reply waits for its own final, up to the cap.
+            ("okay so", "Vale, adiós.", False),
+            ("okay so", "Bye.", False),
+            ("ciao", "Chao.", False),
+            ("pues", "Pos, adiós.", False),
+            ("thank you", "Thanks, bye.", False),
+            ("um", "Um.", False),
         ],
     )
-    def test_an_agent_line_says_goodbye_only_when_it_parts(self, line: str, says_goodbye: bool) -> None:
-        assert voice_session_module._says_goodbye(line) is says_goodbye
+    def test_two_transcripts_of_one_utterance_start_with_the_same_word(
+        self, attempt: str, commit: str, alike: bool
+    ) -> None:
+        first = voice_session_module._first_spoken_word
+        assert (bool(first(attempt)) and first(attempt) == first(commit)) is alike
 
     @pytest.mark.parametrize(
         ("text", "asked", "answers"),
@@ -2247,27 +2239,10 @@ class TestHangupFillerAndRearm:
         await stt.finish()
         await asyncio.wait_for(call, timeout=10.0)
 
-    @pytest.mark.parametrize(
-        ("line", "next_reply", "over_the_goodbye", "hangs_up"),
-        [
-            # The agent said goodbye on a hangup the gate refused: the caller's goodbye ends the call, whether the
-            # model calls the tool again or only says goodbye ...
-            ("Adiós.", "tool", False, True),
-            ("Adiós.", "¡Adiós!", False, True),
-            # ... and so does an acknowledgement of the agent's goodbye, also said over its end. Each was dropped
-            # as a backchannel, and the call stayed up with the goodbye said.
-            ("Vale.", "tool", False, True),
-            ("Vale.", "¡Adiós!", False, True),
-            ("Vale.", "tool", True, True),
-            # Guard: anything else keeps the call up.
-            ("Espera, una cosa más.", "Claro, dígame.", False, False),
-        ],
-    )
-    async def test_a_hangup_refused_for_answering_a_question_still_ends_on_the_next_goodbye(
-        self, line: str, next_reply: str, over_the_goodbye: bool, hangs_up: bool
-    ) -> None:
-        # "¿Algo más?" → "Gracias, nos vemos." is let through as an answer: the model said goodbye and called the
-        # tool, and the gate refused it. The call must not stay up for good after that.
+    @staticmethod
+    async def _refused_goodbye(*replies: str | Message, said: str = "¡Gracias a usted, hasta luego!", **kwargs):
+        """ "¿Algo más?" → "Gracias, nos vemos." is let through as an answer: the model says ``said`` and calls the
+        tool, and the gate refuses it. ``replies`` follow."""
         results: list[bool] = []
 
         async def end_call() -> str:
@@ -2279,51 +2254,175 @@ class TestHangupFillerAndRearm:
 
         farewell = Message(
             role="assistant",
-            content=[
-                TextContent(text="¡Gracias a usted, hasta luego!"),
-                ToolUseContent(id="c1", name="end_call", input={}),
-            ],
+            content=[TextContent(text=said), ToolUseContent(id="c1", name="end_call", input={})],
             stop_reason="tool_use",
         )
-        model = _Model(
-            "Hecho. ¿Algo más?",
-            farewell,
-            "",
-            _tool_only(call_id="c2") if next_reply == "tool" else next_reply,
-        )
+        model = _Model("Hecho. ¿Algo más?", farewell, "", *replies)
         tracker = FakePlaybackTracker()
-        session, stt, _tts = _session(model, tools=[end_call], tracker=tracker, hangup_grace_secs=0.3)
+        tools = [end_call, *kwargs.pop("tools", [])]
+        session, stt, _tts = _session(model, tools=tools, tracker=tracker, hangup_grace_secs=0.3, **kwargs)
         events: list[VoiceSessionEvent] = []
         call = await _call(session, events)
         await stt.inject(TranscriptEvent(type="committed", text="Quería reservar una mesa."))
         await _until(lambda: "Hecho. ¿Algo más?" in _texts(events))
         await _until(lambda: not session._assistant_active)
         await stt.inject(TranscriptEvent(type="committed", text="Gracias, nos vemos."))
-        await _until(lambda: "¡Gracias a usted, hasta luego!" in _texts(events))
+        await _until(lambda: said in _texts(events))
         await _until(lambda: not session._assistant_active)
         assert results == [False]
         assert not session.closed
-        cuts = sum(isinstance(e, SessionInterrupted) for e in events)
-        if over_the_goodbye:
-            tracker.played = sum(size for _, size in session._heard_segments()) * 3 // 4
-            tracker.playing = True
+        return session, stt, tracker, model, events, call, results
+
+    @staticmethod
+    async def _past_backchannel_window(session: VoiceSession) -> None:
+        grace = voice_session_module._BACKCHANNEL_GRACE_SECS
+        await _until(lambda: _session_now() - session._last_assistant_active_at > grace)
+
+    @pytest.mark.parametrize(
+        ("line", "next_reply", "hangs_up"),
+        [
+            # The agent said goodbye on a hangup the gate refused: the caller's goodbye ends the call, whether the
+            # model calls the tool again or only says goodbye ...
+            ("Adiós.", "tool", True),
+            ("Adiós.", "¡Adiós!", True),
+            # ... and a plain acknowledgement of that goodbye is missed, safely: a turn like any other, whose call to
+            # the tool the gate refuses and which the rearm does not end. The caller's next goodbye ends the call.
+            ("Vale.", "tool", False),
+            ("Vale.", "De nada.", False),
+            # Guard: anything else keeps the call up.
+            ("Espera, una cosa más.", "Claro, dígame.", False),
+        ],
+    )
+    async def test_a_hangup_refused_for_answering_a_question_still_ends_on_the_next_goodbye(
+        self, line: str, next_reply: str, hangs_up: bool
+    ) -> None:
+        session, stt, _tracker, _model, events, call, results = await self._refused_goodbye(
+            _tool_only(call_id="c2") if next_reply == "tool" else next_reply
+        )
+        # Past the backchannel window: an acknowledgement is a turn.
+        await self._past_backchannel_window(session)
         await stt.inject(TranscriptEvent(type="committed", text=line))
-        if over_the_goodbye:
-            await _until(lambda: sum(isinstance(e, SessionInterrupted) for e in events) > cuts)
-            tracker.playing = False
         if hangs_up:
             await asyncio.wait_for(call, timeout=10.0)
             assert session.closed
             assert results == ([False, True] if next_reply == "tool" else [False])
             return
-        await _until(lambda: next_reply in _texts(events))
+        if next_reply == "tool":
+            await _until(lambda: results == [False, False])
+            await _until(lambda: not session._assistant_active and session._turn_finalized_ok)
+        else:
+            await _until(lambda: next_reply in _texts(events))
+        assert any(e.role == "user" and e.text == line for e in session.transcript)
         assert session._end_call_task is None
         assert not session.closed
         await stt.finish()
         await asyncio.wait_for(call, timeout=10.0)
 
-    async def test_an_acknowledgement_of_the_goodbye_said_with_a_retracted_hangup_ends_the_call(self) -> None:
-        # Guard: the goodbye said with the hangup the caller's speech took back is one an acknowledgement takes.
+    @pytest.mark.parametrize(
+        "heard",
+        [
+            "Perfecto,",
+            # Cut right at the end of the sentence before the goodbye (read as the whole line, it ended the call).
+            "Perfecto, queda reservado.",
+            "Perfecto, queda reservado. ¡Hasta",
+        ],
+    )
+    async def test_an_acknowledgement_over_a_refused_goodbye_is_a_backchannel(self, heard: str) -> None:
+        # Said while the agent's goodbye plays, "Vale." is a backchannel wherever it falls: dropped, and the reply
+        # plays on. It cut the reply and was a turn, and ended the call once the goodbye had started.
+        said = "Perfecto, queda reservado. ¡Hasta luego!"
+        session, stt, tracker, model, events, call, results = await self._refused_goodbye(
+            _tool_only(call_id="c2"), said=said
+        )
+        # The reply is still playing, up to ``heard``.
+        segments = session._heard_segments()
+        total = sum(size for _, size in segments)
+        tracker.played = next(n for n in range(total + 1) if map_played_bytes_to_text(segments, n) == heard)
+        tracker.playing = True
+        cuts = sum(isinstance(e, SessionInterrupted) for e in events)
+        calls = len(model.calls)
+        await stt.inject(TranscriptEvent(type="committed", text="Vale."))
+        await _until(
+            lambda: (
+                session._consumed_utterance == "Vale."
+                or sum(isinstance(e, SessionInterrupted) for e in events) > cuts
+                or session._end_call_task is not None
+            )
+        )
+        assert session._consumed_utterance == "Vale."
+        assert sum(isinstance(e, SessionInterrupted) for e in events) == cuts
+        assert len(model.calls) == calls
+        assert not any(e.role == "user" and e.text == "Vale." for e in session.transcript)
+        assert session._end_call_task is None and not session.closed and results == [False]
+        tracker.playing = False
+        await stt.finish()
+        await asyncio.wait_for(call, timeout=10.0)
+
+    @pytest.mark.parametrize("filler", [False, True])
+    @pytest.mark.parametrize("moment", ["playing", "past_the_window"])
+    async def test_an_acknowledgement_during_a_lookup_after_a_refused_goodbye_cuts_nothing(
+        self, filler: bool, moment: str
+    ) -> None:
+        # After the refused goodbye the caller asks something, and the agent looks it up: a hold line said before
+        # the tool, or the session's filler while it runs. "Vale." to it is a backchannel, as on any other lookup.
+        # It cut the turn and cancelled the lookup, and after the filler it ended the call.
+        lookups: list[str] = []
+        release = asyncio.Event()
+
+        async def lookup() -> str:
+            lookups.append("start")
+            try:
+                await asyncio.wait_for(release.wait(), timeout=10.0)
+            except BaseException as e:
+                lookups.append(type(e).__name__)
+                raise
+            lookups.append("done")
+            return "Reserva 4411."
+
+        hold = "Un momento, que lo consulto."
+        first = (
+            _tool_only("lookup", "L1")
+            if filler
+            else Message(
+                role="assistant",
+                content=[TextContent(text=hold), ToolUseContent(id="L1", name="lookup", input={})],
+                stop_reason="tool_use",
+            )
+        )
+        extra = {"filler": {**_HANGUP_FILLER, "message": "Un momento, lo compruebo."}} if filler else {}
+        session, stt, tracker, model, events, call, results = await self._refused_goodbye(
+            first, "Su número de reserva es el 4411.", tools=[Tool(name="lookup", handler=lookup)], **extra
+        )
+        await self._past_backchannel_window(session)
+        await stt.inject(TranscriptEvent(type="committed", text="Espera, ¿me dices el número de reserva?"))
+        await _until(lambda: lookups == ["start"])
+        line = "Un momento, lo compruebo." if filler else hold
+        await _until(lambda: line in session._spoken_assistant_text() and bool(session._turn_tts_segment_records))
+        tracker.played = tracker.emitted_bytes
+        tracker.playing = moment == "playing"
+        if moment == "past_the_window":
+            await self._past_backchannel_window(session)
+        # Not a crumb of the question's commit.
+        crumb = HeuristicTurnDetector.TRAILING_CRUMB_WINDOW_SECS
+        await _until(lambda: session._turn_state().seconds_since_last_commit > crumb)
+        calls = len(model.calls)
+        await stt.inject(TranscriptEvent(type="committed", text="Vale."))
+        await _until(
+            lambda: session._consumed_utterance == "Vale." or lookups != ["start"] or session._end_call_task is not None
+        )
+        assert session._consumed_utterance == "Vale."
+        assert lookups == ["start"] and len(model.calls) == calls
+        tracker.playing = False
+        release.set()
+        await _until(lambda: any("Su número de reserva es el 4411." in text for text in _texts(events)))
+        assert lookups == ["start", "done"]
+        assert session._end_call_task is None and not session.closed and results == [False]
+        await stt.finish()
+        await asyncio.wait_for(call, timeout=10.0)
+
+    async def test_an_acknowledgement_after_a_retracted_hangup_keeps_the_call(self) -> None:
+        # The caller's speech took the hangup back ("pero"), and the final is "Vale.": an acknowledgement of a
+        # hangup no longer open ends nothing. It ended the call on the goodbye said with that hangup.
         results: list[bool] = []
 
         async def end_call() -> str:
@@ -2352,8 +2451,18 @@ class TestHangupFillerAndRearm:
         await stt.inject(TranscriptEvent(type="partial", text="pero"))
         await _until(lambda: results == [False] and not session._assistant_active and session._turn_finalized_ok)
         await stt.inject(TranscriptEvent(type="committed", text="Vale."))
+        # Dropped as a backchannel, or a turn whose rearm has run once its reply is out.
+        await _until(
+            lambda: (
+                session._consumed_utterance == "Vale."
+                or session._end_call_task is not None
+                or "De nada." in _texts(events)
+            )
+        )
+        assert session._end_call_task is None
+        assert not session.closed
+        await stt.finish()
         await asyncio.wait_for(call, timeout=10.0)
-        assert session.closed
 
     @pytest.mark.parametrize("in_window", [True, False])
     @pytest.mark.parametrize(
@@ -2370,9 +2479,9 @@ class TestHangupFillerAndRearm:
         self, hold: str, in_window: bool
     ) -> None:
         # The caller took a hangup back; later the agent says a line that ends like a farewell, and the caller says
-        # "Vale." to it. Only the goodbye said with the hangup taken back is one an acknowledgement takes: the call
-        # stays up, as it did before. It ended on the hold line, whether "Vale." came within the backchannel window
-        # (dropped, as before, not made a turn) or after it (a turn, which the rearm does not end).
+        # "Vale." to it. An acknowledgement is no goodbye: the call stays up, as it did before. It ended on the hold
+        # line, whether "Vale." came within the backchannel window (dropped, not made a turn) or after it (a turn,
+        # which the rearm does not end).
         async def end_call() -> str:
             session = current_voice_session()
             assert session is not None
@@ -2407,73 +2516,6 @@ class TestHangupFillerAndRearm:
         )
         assert session._end_call_task is None
         assert not session.closed
-        await stt.finish()
-        await asyncio.wait_for(call, timeout=10.0)
-
-    @pytest.mark.parametrize(
-        ("heard", "takes_it"),
-        [
-            # Said over the reply before its goodbye played, "Vale." is a backchannel to what the caller is hearing:
-            # dropped, and the reply plays on. It cut the reply and was a turn, and the goodbye was never heard.
-            ("Perfecto,", False),
-            # Cut right at the end of the sentence before the goodbye: the goodbye has not started either. Read as
-            # the whole line, the turn ended the call on it.
-            ("Perfecto, queda reservado.", False),
-            # Guard: once the goodbye has started, the caller takes it.
-            ("Perfecto, queda reservado. ¡Hasta", True),
-        ],
-    )
-    async def test_an_acknowledgement_takes_a_refused_goodbye_once_it_started_playing(
-        self, heard: str, takes_it: bool
-    ) -> None:
-        results: list[bool] = []
-
-        async def end_call() -> str:
-            session = current_voice_session()
-            assert session is not None
-            ok = await session.commit_hangup()
-            results.append(ok)
-            return "Ending the call." if ok else "Do not hang up. Keep helping."
-
-        said = "Perfecto, queda reservado. ¡Hasta luego!"
-        farewell = Message(
-            role="assistant",
-            content=[TextContent(text=said), ToolUseContent(id="c1", name="end_call", input={})],
-            stop_reason="tool_use",
-        )
-        model = _Model("Hecho. ¿Algo más?", farewell, "", _tool_only(call_id="c2"))
-        tracker = FakePlaybackTracker()
-        session, stt, _tts = _session(model, tools=[end_call], tracker=tracker, hangup_grace_secs=0.3)
-        events: list[VoiceSessionEvent] = []
-        call = await _call(session, events)
-        await stt.inject(TranscriptEvent(type="committed", text="Quería reservar una mesa."))
-        await _until(lambda: "Hecho. ¿Algo más?" in _texts(events))
-        await _until(lambda: not session._assistant_active)
-        await stt.inject(TranscriptEvent(type="committed", text="Gracias, nos vemos."))
-        await _until(lambda: said in _texts(events))
-        await _until(lambda: not session._assistant_active)
-        assert results == [False]
-        # The reply is still playing, up to ``heard``.
-        segments = session._heard_segments()
-        total = sum(size for _, size in segments)
-        tracker.played = next(n for n in range(total + 1) if map_played_bytes_to_text(segments, n) == heard)
-        tracker.playing = True
-        cuts = sum(isinstance(e, SessionInterrupted) for e in events)
-        calls = len(model.calls)
-        await stt.inject(TranscriptEvent(type="committed", text="Vale."))
-        if takes_it:
-            await _until(lambda: sum(isinstance(e, SessionInterrupted) for e in events) > cuts)
-            tracker.playing = False
-            await asyncio.wait_for(call, timeout=10.0)
-            assert session.closed
-            assert results == [False, True]
-            return
-        await _until(lambda: session._consumed_utterance == "Vale.")
-        assert sum(isinstance(e, SessionInterrupted) for e in events) == cuts
-        assert len(model.calls) == calls
-        assert not any(e.role == "user" and e.text == "Vale." for e in session.transcript)
-        assert session._end_call_task is None and not session.closed
-        tracker.playing = False
         await stt.finish()
         await asyncio.wait_for(call, timeout=10.0)
 
@@ -3368,6 +3410,13 @@ class TestAReplyLeftWhileTheCallEnds:
             ("okay but", "Okay, bye."),
             ("thanks but", "Thanks, bye."),
             ("o k by", "Okay, bye."),
+            # A sound before the first word that one transcript keeps and the other drops.
+            ("um okay", "Okay, bye."),
+            ("uh thanks", "Thanks, bye."),
+            ("oh okay", "Okay, bye."),
+            ("eh gracias", "Gracias, adiós."),
+            ("eh bueno", "Bueno, adiós."),
+            ("ah perfecto", "Perfecto, gracias, adiós."),
             # Caught: the reply goes with the goodbye at once.
             ("si a dios", "Sí, adiós."),
         ],
