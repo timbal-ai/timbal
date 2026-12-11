@@ -19,6 +19,7 @@ Requires ``websockets`` (already a core dep) and ``DEEPGRAM_API_KEY``.
 from __future__ import annotations
 
 import asyncio
+import collections
 import contextlib
 import dataclasses
 import json
@@ -85,6 +86,20 @@ class _PendingConfigure:
     body: dict[str, Any]
     patient: bool = False
     attempts: int = 0
+
+
+# How long a sent Configure has waited for its answer (``_SentConfigure.expired``).
+_IN_FLIGHT = 0  # its first answer window is open
+_OVERDUE = 1  # the first window ran out: the next message may go out past it, its answer keeps its place
+_GIVEN_UP = 2  # the second window ran out too: it no longer holds the queue
+
+
+@dataclasses.dataclass(eq=False)
+class _SentConfigure:
+    """A Configure written to the socket that no answer has been attributed to yet."""
+
+    message: _PendingConfigure
+    expired: int = _IN_FLIGHT
 
 
 def _configure_matches(message: _PendingConfigure, msg: dict[str, Any]) -> bool:
@@ -211,18 +226,31 @@ class _DeepgramSTTBase(SpeechToText):
         self.eager_suppressed_count = 0
         self.on_eager_end_of_turn: Any = None
         self.patient_thresholds_live = False
-        # Flux processes one ``Configure`` at a time and rejects another sent
-        # before the ack ("Too many pending `Configure` messages"), so a rejected
-        # restore would leave patient thresholds on the socket.
-        # The message awaiting its ack, and the latest waiting message per kind
-        # (each kind replaces its own value).
-        self._configure_inflight: _PendingConfigure | None = None
+        # Flux processes one ``Configure`` at a time and answers each once, in
+        # the order they were sent. One sent while another is pending is refused
+        # at once ("Too many pending `Configure` messages"), so a refused restore
+        # would leave patient thresholds on the socket. Answers carry no id. So:
+        #
+        #   sent == answered + lost + len(_configure_sent)
+        #
+        # * ``_configure_sent`` holds, oldest first, every Configure written to
+        #   the socket (a failed write leaves at once: it never reached Flux)
+        #   that no answer has been attributed to. Each answer is
+        #   attributed to exactly one entry, which leaves: a busy refusal to the
+        #   newest, any other answer as ``_answered_entry`` decides. Entries
+        #   ahead of that one are lost, since their answers would have come
+        #   first, and leave with it.
+        # * ``expired`` never grows from oldest to newest: given-up entries,
+        #   then overdue ones, then at most one in flight, the newest.
+        # * The answer timer runs exactly while an entry is in flight or
+        #   overdue, for the newest such entry and its current window.
+        # * ``_configure_waiting`` holds the latest unsent message per kind. One
+        #   goes out when nothing is in flight or overdue, or past an overdue
+        #   answer when a window runs out.
+        self._configure_sent: collections.deque[_SentConfigure] = collections.deque()
         self._configure_waiting: dict[str, _PendingConfigure] = {}
         self._configure_timeout: asyncio.Task[None] | None = None
-        # Configures sent and not answered yet, including ones whose wait timed out.
-        self._configure_unanswered = 0
-        # Answers no longer counted because their wait ran out; one may still arrive.
-        self._configure_abandoned = 0
+        self._configure_timed: tuple[_SentConfigure, int] | None = None
 
     def _build_uri(self, config: AudioInputConfig) -> str:
         raise NotImplementedError
@@ -352,6 +380,18 @@ class _DeepgramSTTBase(SpeechToText):
                 return False
             return True
 
+    @property
+    def _configure_inflight(self) -> _PendingConfigure | None:
+        """The message whose first answer window is open, if any."""
+        if self._configure_sent and self._configure_sent[-1].expired == _IN_FLIGHT:
+            return self._configure_sent[-1].message
+        return None
+
+    @property
+    def _configure_unanswered(self) -> int:
+        """Sent messages whose answer still holds the queue: the one in flight and overdue ones."""
+        return sum(entry.expired < _GIVEN_UP for entry in self._configure_sent)
+
     async def _configure(self, kind: str, body: dict[str, Any], *, patient: bool = False) -> bool:
         """Send one ``Configure``, or hold it until Flux has answered the earlier ones.
 
@@ -359,121 +399,132 @@ class _DeepgramSTTBase(SpeechToText):
         it is on the wire or waiting its turn.
         """
         message = _PendingConfigure(kind=kind, body=body, patient=patient)
-        if self._configure_inflight is not None or self._configure_unanswered:
+        if self._configure_unanswered:
             self._configure_waiting[kind] = message
             return True
         return await self._send_configure(message)
 
     async def _send_configure(self, message: _PendingConfigure) -> bool:
-        self._configure_inflight = message
-        # Counted before the send: its answer can be read while ``send`` is still draining.
-        self._configure_unanswered += 1
+        entry = _SentConfigure(message)
+        # Recorded before the send: its answer can be read while ``send`` is still draining.
+        self._configure_sent.append(entry)
         sent = await self._try_send_json({"type": "Configure", **message.body})
-        if self._configure_inflight is not message:
+        if entry not in self._configure_sent:
             # Answered while the send drained: already settled, nothing left to wait for.
             return sent
         if not sent:
             # Never reached Flux: nothing was applied and no answer will come.
-            self._configure_unanswered = max(0, self._configure_unanswered - 1)
-            self._configure_inflight = None
+            self._configure_sent.remove(entry)
+            self._sync_configure_timer()
             await self._send_next_configure()
             return False
-        self._arm_configure_timeout()
+        self._sync_configure_timer()
         return True
 
-    def _arm_configure_timeout(self) -> None:
-        self._cancel_configure_timeout()
-        self._configure_timeout = asyncio.create_task(self._configure_answer_timeout(self._configure_inflight))
-
-    async def _configure_answer_timeout(self, message: _PendingConfigure | None) -> None:
-        await asyncio.sleep(_CONFIGURE_ACK_TIMEOUT_SECS)
-        if self._configure_inflight is not message:
+    def _sync_configure_timer(self) -> None:
+        """Keep the answer timer on the newest message in flight or overdue, for the window it is in."""
+        target = next((entry for entry in reversed(self._configure_sent) if entry.expired < _GIVEN_UP), None)
+        timed = None if target is None else (target, target.expired)
+        if timed == self._configure_timed:
             return
-        self._configure_timeout = None
+        self._cancel_configure_timeout()
+        if timed is not None:
+            self._configure_timed = timed
+            self._configure_timeout = asyncio.create_task(self._configure_answer_timeout(*timed))
+
+    async def _configure_answer_timeout(self, entry: _SentConfigure, expired: int) -> None:
+        await asyncio.sleep(_CONFIGURE_ACK_TIMEOUT_SECS)
+        if self._configure_timed != (entry, expired):
+            return
+        self._configure_timeout, self._configure_timed = None, None
         logger.warning(
             "dg_flux_configure_ack_timeout",
-            kind=message.kind if message is not None else None,
+            kind=entry.message.kind,
+            window=expired + 1,
             unanswered=self._configure_unanswered,
         )
-        if message is None:
-            # Waiting only on answers to earlier messages. Stop waiting for them.
-            self._configure_abandoned += self._configure_unanswered
-            self._configure_unanswered = 0
-        else:
-            # Only this message can still answer late. Its answer stays counted,
-            # so it is not taken for the next message's; if Flux still has it
-            # pending, the next message is refused as busy and requeued.
-            self._configure_abandoned += max(0, self._configure_unanswered - 1)
-            self._configure_unanswered = min(self._configure_unanswered, 1)
-        self._configure_inflight = None
+        # Everything sent before it has now waited two windows or more.
+        for older in self._configure_sent:
+            if older is entry:
+                break
+            older.expired = _GIVEN_UP
+        entry.expired = expired + 1
+        # Overdue: its answer keeps its place, so it is not taken for the next
+        # message's, and the next message goes out past it (if Flux still has
+        # it pending, that one is refused as busy and requeued). With nothing
+        # to send, it gets one more window. Given up: it no longer holds the
+        # queue, so a lost answer cannot hold it for good.
         await self._send_next_configure(force=True)
-        if self._configure_inflight is None and self._configure_unanswered:
-            # Nothing else was sent: give the late answer one more window, then
-            # stop counting it, so a lost answer cannot hold the queue for good.
-            self._arm_configure_timeout()
+        self._sync_configure_timer()
 
     async def _configure_answered(self, ok: bool, msg: dict[str, Any]) -> None:
-        """One ``ConfigureSuccess`` / ``ConfigureFailure``.
+        """One ``ConfigureSuccess`` / ``ConfigureFailure``, attributed to exactly one sent message.
 
-        Answers carry no request id, so which message one belongs to is inferred:
-        Flux answers each Configure once, in order, and rejects one sent while
-        another is pending at once. The applied thresholds are read from the
-        success payload itself, so the recorded state does not depend on that
-        inference.
+        Answers carry no request id, so which message one belongs to is
+        inferred from order (see ``_configure_sent``). The applied thresholds
+        are read from the success payload itself, so the recorded state does
+        not depend on that inference: a success reports the config Flux has
+        active, and answers arrive in order.
         """
         if ok:
             self._apply_configure_success(msg)
-        busy = not ok and _configure_busy(msg)
-        message = self._configure_inflight
-        if busy and message is not None:
-            # The newest message was refused while an earlier one is still pending.
-            self._configure_unanswered = max(0, self._configure_unanswered - 1)
-            self._configure_inflight = None
-            self._requeue_configure(message)
-            if self._configure_unanswered:
-                self._arm_configure_timeout()
-            else:
-                self._cancel_configure_timeout()
-                await self._send_next_configure()
+        if not self._configure_sent:
+            logger.info("dg_flux_configure_answer_unmatched", ok=ok)
             return
-        if self._configure_unanswered > 1 or (message is None and self._configure_unanswered):
-            # The late answer to a message whose wait timed out.
-            self._configure_unanswered -= 1
-            if message is None and not self._configure_unanswered:
-                self._cancel_configure_timeout()
-                await self._send_next_configure()
-            return
-        if message is not None and self._configure_abandoned:
-            # It may answer a message we stopped waiting for instead.
-            if ok and not _configure_matches(message, msg):
-                # A success reporting another config: the current message is still pending.
-                self._configure_abandoned -= 1
-                return
-            if not ok:
-                # A refusal says nothing about which message it was. Send the
-                # current one again after its own answer has had its window;
-                # repeating an update is harmless, losing one is not.
-                self._configure_abandoned -= 1
-                self._configure_inflight = None
-                self._requeue_configure(message)
-                self._arm_configure_timeout()
-                return
-        self._configure_unanswered = max(0, self._configure_unanswered - 1)
-        self._configure_inflight = None
-        self._cancel_configure_timeout()
-        if message is not None and message.kind == "thresholds":
-            if ok and not _configure_thresholds(msg):
-                self.patient_thresholds_live = message.patient
-            elif (
-                not ok
-                and not message.patient
-                and self.patient_thresholds_live
-                and message.attempts == 0
-                and "thresholds" not in self._configure_waiting
-            ):
-                # A rejected restore leaves the patient thresholds applied. Try once more.
-                self._configure_waiting["thresholds"] = dataclasses.replace(message, attempts=1)
+        alone = len(self._configure_sent) == 1
+        if not ok and _configure_busy(msg):
+            # Refused on arrival because an older one is still pending: the newest one.
+            self._requeue_configure(self._configure_sent.pop().message)
+        else:
+            answered = self._answered_entry(ok, msg)
+            while (entry := self._configure_sent.popleft()) is not answered:
+                # Its answer would have come before this one: it will not come.
+                logger.info("dg_flux_configure_answer_lost", kind=entry.message.kind)
+            if not ok and answered.expired == _GIVEN_UP:
+                # A refusal names no message, and this one's answer was presumed
+                # lost: the refusal may be a newer message's. Each newer one gets
+                # one more window for its own answer, then goes out again.
+                # Repeating an update is harmless, losing one is not.
+                for newer in reversed(self._configure_sent):
+                    self._requeue_configure(newer.message)
+                    newer.expired = max(newer.expired, _OVERDUE)
+            self._settle_thresholds(ok, msg, answered.message, alone=alone)
+        self._sync_configure_timer()
         await self._send_next_configure()
+
+    def _answered_entry(self, ok: bool, msg: dict[str, Any]) -> _SentConfigure:
+        """The sent message this answer is for.
+
+        A refusal names none, so order decides: the oldest. A success reports
+        the config Flux has active, which rules out a message it contradicts:
+        it is for the oldest message in flight or overdue that it does not rule
+        out, else for the oldest given-up one (their answers are presumed lost),
+        else, ruling out all of them, for the oldest.
+        """
+        if ok:
+            waited = [entry for entry in self._configure_sent if entry.expired < _GIVEN_UP]
+            given_up = [entry for entry in self._configure_sent if entry.expired == _GIVEN_UP]
+            for entry in (*waited, *given_up):
+                if _configure_matches(entry.message, msg):
+                    return entry
+        return self._configure_sent[0]
+
+    def _settle_thresholds(self, ok: bool, msg: dict[str, Any], message: _PendingConfigure, *, alone: bool) -> None:
+        if message.kind != "thresholds":
+            return
+        if ok:
+            if alone and not _configure_thresholds(msg):
+                # A success that reports no thresholds stands for this message's
+                # only when no other one could have received it.
+                self.patient_thresholds_live = message.patient
+        elif (
+            not message.patient
+            and self.patient_thresholds_live
+            and message.attempts == 0
+            and "thresholds" not in self._configure_waiting
+        ):
+            # A rejected restore leaves the patient thresholds applied. Try once more.
+            self._configure_waiting["thresholds"] = dataclasses.replace(message, attempts=1)
 
     def _apply_configure_success(self, msg: dict[str, Any]) -> None:
         thresholds = _configure_thresholds(msg)
@@ -490,6 +541,7 @@ class _DeepgramSTTBase(SpeechToText):
         self._configure_waiting[message.kind] = dataclasses.replace(message, attempts=message.attempts + 1)
 
     async def _send_next_configure(self, *, force: bool = False) -> None:
+        """Send the oldest waiting kind once nothing is in flight; past an overdue answer only when ``force``."""
         if self._configure_inflight is not None or not self._configure_waiting:
             return
         if self._configure_unanswered and not force:
@@ -499,14 +551,13 @@ class _DeepgramSTTBase(SpeechToText):
 
     def _cancel_configure_timeout(self) -> None:
         task, self._configure_timeout = self._configure_timeout, None
+        self._configure_timed = None
         if task is not None and not task.done() and task is not asyncio.current_task():
             task.cancel()
 
     def _reset_configure(self) -> None:
         self._cancel_configure_timeout()
-        self._configure_inflight = None
-        self._configure_unanswered = 0
-        self._configure_abandoned = 0
+        self._configure_sent.clear()
         self._configure_waiting.clear()
 
     async def close(self) -> None:
@@ -667,7 +718,8 @@ class DeepgramFluxSTT(_DeepgramSTTBase):
         ``eager_eot_threshold`` 0.3–0.9 and ≤ ``eot_threshold`` when both are
         sent, ``eot_timeout_ms`` 500–60000). :attr:`patient_thresholds_live`
         follows the ``eot_threshold`` a ``ConfigureSuccess`` reports as applied
-        (``patient`` is the fallback when it reports none); a rejection leaves
+        (``patient`` is the fallback when it reports none and no other Configure
+        was waiting for an answer); a rejection leaves
         it as it was, and a rejected restore is retried once. Sent after Flux
         answers any earlier ``Configure``; a newer call replaces one that is
         still waiting. A send that fails or an answer that does not come

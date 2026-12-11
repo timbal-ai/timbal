@@ -11,7 +11,7 @@ import json
 from urllib.parse import parse_qs, urlparse
 
 import pytest
-from timbal.voice import AudioInputConfig
+from timbal.voice import AudioInputConfig, deepgram
 from timbal.voice.deepgram import (
     _AUDIO_FLUSH_BYTES,
     DEFAULT_FLUX_MODEL,
@@ -460,6 +460,158 @@ class TestFluxEventMapping:
         stt._ws = _FakeWs()
         await stt.commit()
         assert stt._ws.sent == []
+
+
+class _AnswerWindows:
+    """Flux ``Configure`` answer windows that run out when a test says so, not on the clock.
+
+    Stands in for the Deepgram module's ``asyncio``: a sleep as long as an
+    answer window waits for :meth:`run_out`. Everything else is asyncio's.
+    """
+
+    def __init__(self) -> None:
+        self._open: dict[asyncio.Task, asyncio.Future] = {}
+
+    def __getattr__(self, name: str):
+        return getattr(asyncio, name)
+
+    async def sleep(self, delay: float, result=None):
+        if delay != deepgram._CONFIGURE_ACK_TIMEOUT_SECS:
+            return await asyncio.sleep(delay, result)
+        task = asyncio.current_task()
+        self._open[task] = asyncio.get_running_loop().create_future()
+        try:
+            await self._open[task]
+        finally:
+            self._open.pop(task, None)
+        return result
+
+    async def run_out(self, stt: DeepgramFluxSTT) -> None:
+        """The answer window open now runs out. Returns once the adapter has handled it."""
+        task = stt._configure_timeout
+        assert task is not None, "no answer window is open"
+
+        async def armed() -> None:
+            while task not in self._open:
+                await asyncio.sleep(0)
+
+        await asyncio.wait_for(armed(), timeout=30)
+        self._open[task].set_result(None)
+        await asyncio.wait_for(task, timeout=30)
+
+
+@pytest.fixture
+async def flux(monkeypatch: pytest.MonkeyPatch):
+    windows = _AnswerWindows()
+    monkeypatch.setattr(deepgram, "asyncio", windows)
+    stt = DeepgramFluxSTT()
+    stt._ws = _FakeWs()
+    stt._input_config = AudioInputConfig(model="flux-general-multi")
+    yield stt, windows
+    await stt.close()
+
+
+def _applied(eot: float) -> dict:
+    return {"type": "ConfigureSuccess", "thresholds": {"eot_threshold": eot}}
+
+
+_REFUSED = {"type": "ConfigureFailure", "description": "invalid"}
+_BUSY = {
+    "type": "ConfigureFailure",
+    "description": "Too many pending `Configure` messages. Only one `Configure` message can be processed at a time.",
+}
+# A: patience on. B: the restore. Each answer below is the one Flux sent for the message named.
+_A_OK, _B_OK = _applied(1.0), _applied(0.8)
+
+# Every ordering of an answer against its windows: within the first one, after
+# it (the message is overdue: its answer keeps its place), after both (given
+# up), each with nothing behind it or with the next message already sent, and
+# for a success, a refusal, and a busy refusal. Each is (steps, the eot
+# thresholds sent, patience afterwards).
+_ORDERINGS = {
+    "success in its window": (["A", _A_OK], [1.0], True),
+    "refusal in its window": (["A", _REFUSED], [1.0], False),
+    "busy refusal in its window": (["A", _BUSY, _A_OK], [1.0, 1.0], True),
+    "late success, nothing behind": (["A", "window", "B", _A_OK, _B_OK], [1.0, 0.8], False),
+    "late refusal, nothing behind": (["A", "window", "B", _REFUSED, _B_OK], [1.0, 0.8], False),
+    "late success ahead of the next": (["A", "B", "window", _A_OK, _B_OK], [1.0, 0.8], False),
+    "late refusal ahead of the next": (["A", "B", "window", _REFUSED, _B_OK], [1.0, 0.8], False),
+    "the next one's success, the late answer lost": (["A", "B", "window", _B_OK], [1.0, 0.8], False),
+    "busy refusal behind the late one": (["A", "B", "window", _BUSY, _A_OK, _B_OK], [1.0, 0.8, 0.8], False),
+    "given-up success, nothing behind": (["A", "window", "window", _A_OK], [1.0], True),
+    "given-up refusal, nothing behind": (["A", "window", "window", _REFUSED], [1.0], False),
+    "given-up success ahead of the next": (["A", "window", "window", "B", _A_OK, _B_OK], [1.0, 0.8], False),
+    "given-up refusal ahead of the next": (
+        ["A", "window", "window", "B", _REFUSED, _B_OK, _B_OK],
+        [1.0, 0.8, 0.8],
+        False,
+    ),
+    "the next one's success, the given-up answer lost": (["A", "window", "window", "B", _B_OK], [1.0, 0.8], False),
+    "the next one's refusal, the given-up answer lost": (
+        ["A", "window", "window", "B", _REFUSED, "window", _B_OK],
+        [1.0, 0.8, 0.8],
+        False,
+    ),
+    "busy refusal behind the given-up one": (
+        ["A", "window", "window", "B", _BUSY, _A_OK, _B_OK],
+        [1.0, 0.8, 0.8],
+        False,
+    ),
+}
+
+
+class TestFluxConfigureAnswers:
+    """Flux answers each ``Configure`` once, in order, with no id: every answer is attributed exactly once."""
+
+    @staticmethod
+    async def _settled(stt: DeepgramFluxSTT) -> None:
+        """Nothing is left waiting for an answer already received.
+
+        A new Configure goes out at once, and its refusal is taken as its own:
+        nothing is sent again and no answer window stays open.
+        """
+        sent = len(stt._ws.sent)
+        assert await stt.update_keyterms(["Norte Market"])
+        assert len(stt._ws.sent) == sent + 1, "a new Configure waits behind an answer already received"
+        await stt._handle_message(_REFUSED)
+        assert stt._configure_timeout is None, "its refusal was taken for an earlier message's"
+        assert not stt._configure_waiting
+        assert await stt.update_keyterms(["Timbal"])
+        assert len(stt._ws.sent) == sent + 2
+
+    @pytest.mark.parametrize("steps,sent,patient", list(_ORDERINGS.values()), ids=list(_ORDERINGS))
+    async def test_every_answer_settles_exactly_one_message(self, flux, steps, sent, patient) -> None:
+        stt, windows = flux
+        for step in steps:
+            if step == "A":
+                assert await stt.configure_turn(eot_threshold=1.0, eot_timeout_ms=2500, patient=True)
+            elif step == "B":
+                assert await stt.configure_turn(eot_threshold=0.8, eot_timeout_ms=2000, patient=False)
+            elif step == "window":
+                await windows.run_out(stt)
+            else:
+                await stt._handle_message(step)
+        assert [json.loads(raw)["thresholds"]["eot_threshold"] for raw in stt._ws.sent] == sent
+        assert stt.patient_thresholds_live is patient
+        await self._settled(stt)
+
+    async def test_a_refusal_for_a_given_up_message_resends_the_next_one_after_its_window(self, flux) -> None:
+        """The refusal may be the in-flight message's: its copy goes out after one more window, not at once."""
+        stt, windows = flux
+        await stt.configure_turn(eot_threshold=1.0, eot_timeout_ms=2500, patient=True)
+        await windows.run_out(stt)
+        await windows.run_out(stt)
+        await stt.configure_turn(eot_threshold=0.8, eot_timeout_ms=2000, patient=False)
+        await stt._handle_message(_REFUSED)
+        assert len(stt._ws.sent) == 2
+        assert await stt.update_keyterms(["Norte Market"])  # waits behind the restore's own answer
+        assert len(stt._ws.sent) == 2
+        await windows.run_out(stt)
+        assert [json.loads(raw) for raw in stt._ws.sent[2:]] == [
+            {"type": "Configure", "thresholds": {"eot_threshold": 0.8, "eot_timeout_ms": 2000}}
+        ]
+        await stt._handle_message(_B_OK)
+        assert json.loads(stt._ws.sent[-1]) == {"type": "Configure", "keyterms": ["Norte Market"]}
 
 
 class TestProviderDisconnect:
