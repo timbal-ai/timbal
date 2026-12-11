@@ -1934,6 +1934,9 @@ class VoiceSession:
         # caller's original "bye" must not hang up again at the end of the turn.
         self._hangup_retracted = False
         self._hangup_filler_blocked = False
+        # Set once this turn ends the call (a hangup tool, commit_hangup, end_call, transfer_call): a tool
+        # beat waiting ends.
+        self._turn_call_ending = asyncio.Event()
         self._hangup_farewell_text = ""
         self._hangup_ignored_text = ""
         #: STT/TTS connections opened (``prepare()``), so ``run()`` skips them.
@@ -2320,6 +2323,7 @@ class VoiceSession:
         # Resolve before touching the in-flight task so a bad override leaves it alone.
         grace = self.hangup_grace_secs if grace_secs is None else normalize_hangup_grace_secs(grace_secs)
         self._stop_end_call()
+        self._turn_call_ending.set()
         self._end_call_commit_at = self._last_commit_at
         self._end_call_grace_secs = grace
         baseline = max(self._last_commit_at, self._last_partial_at if self._turn_is_event else 0.0)
@@ -2380,6 +2384,7 @@ class VoiceSession:
             self._transfer_to = target
             return self._transfer_outcome
         self._stop_end_call()
+        self._turn_call_ending.set()
         outcome: asyncio.Future[CallTransferOutcome] = asyncio.get_running_loop().create_future()
         self._transfer_to, self._transfer_outcome = target, outcome
         self._end_call_commit_at = self._last_commit_at
@@ -2604,6 +2609,7 @@ class VoiceSession:
         self._hangup_attempted = True
         self._hangup_open = True
         self._block_hangup_filler()
+        self._turn_call_ending.set()
         baseline = self._last_commit_at
         await self._ensure_hangup_farewell()
         if self._closed:
@@ -6604,6 +6610,7 @@ class VoiceSession:
         self._soft_audio_baseline = 0
         self._soft_segments_baseline = 0
         self._hangup_filler_blocked = False
+        self._turn_call_ending = asyncio.Event()
         self._hangup_farewell_text = ""
         self._hangup_ignored_text = ""
         self._hangup_committed = False
@@ -7465,6 +7472,9 @@ class VoiceSession:
             self._turn_tool_seen_at = time.monotonic()
             self._turn_tool_seen.set()
         listed = self.filler is None or self.filler.tools is None or tool_name in self.filler.tools
+        if _is_hangup_tool_name(tool_name):
+            # Before the handler runs: no beat holds the goodbye it is about to wait on.
+            self._turn_call_ending.set()
         if _is_hangup_tool_name(tool_name) or not listed or self._hangup_filler_blocked:
             # Named hangup tools block before the handler runs, so a zero
             # soft-timeout cannot speak "One moment." ahead of commit_hangup.
@@ -8810,20 +8820,43 @@ class VoiceSession:
         self._tts_tail = task
 
     async def _await_tool_beat(self) -> None:
-        """Wait until ``tool_beat_secs`` after the turn's audio so far has played."""
+        """Wait until ``tool_beat_secs`` after the turn's audio so far has played.
+
+        A beat is the pause before the next step's speech. A turn that ends the call
+        (hangs up, transfers) has no next step, and the teardown waits on the turn's
+        TTS tasks as on its goodbye: the beat ends as soon as the turn ends the call,
+        already waiting or not.
+        """
         beat = self.tool_beat_secs or 0.0
-        if beat <= 0 or not self._turn_audio_bytes:
+        ending = self._turn_call_ending
+        if beat <= 0 or not self._turn_audio_bytes or ending.is_set():
             return
         quiet_since = self._turn_audio_playing_until
         wait_play = quiet_since - time.monotonic()
-        if wait_play > 0:
-            await asyncio.sleep(wait_play)
+        if wait_play > 0 and await self._set_within(ending, wait_play):
+            return
         while self.playback.is_playing:
             quiet_since = max(quiet_since, time.monotonic())
-            await asyncio.sleep(self.EVENT_TURN_POLL_SECS)
+            if await self._set_within(ending, self.EVENT_TURN_POLL_SECS):
+                return
         remaining = quiet_since + beat - time.monotonic()
         if remaining > 0:
-            await asyncio.sleep(remaining)
+            await self._set_within(ending, remaining)
+
+    @staticmethod
+    async def _set_within(event: asyncio.Event, secs: float) -> bool:
+        """Sleep ``secs``, or less if ``event`` is set first. Returns whether it was."""
+        if event.is_set():
+            return True
+        # ``asyncio.sleep`` still times the wait: the beat's clock is the session's.
+        slept = asyncio.ensure_future(asyncio.sleep(secs))
+        woken = asyncio.ensure_future(event.wait())
+        try:
+            await asyncio.wait((slept, woken), return_when=asyncio.FIRST_COMPLETED)
+        finally:
+            slept.cancel()
+            woken.cancel()
+        return event.is_set()
 
     def _schedule_filler_beat(self, spoken: asyncio.Task) -> None:
         """Hold the reply for ``tool_beat_secs`` after a wait phrase said for a tool call.

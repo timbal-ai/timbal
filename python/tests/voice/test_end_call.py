@@ -16,6 +16,7 @@ from timbal.types.message import Message
 from timbal.voice import (
     CommitAction,
     CommitDecision,
+    FillerConfig,
     HeuristicTurnDetector,
     SessionStarted,
     TranscriptEntry,
@@ -1178,6 +1179,89 @@ class TestHangupUtterance:
     def test_a_retract_said_as_one_still_keeps_the_call_up(self, text: str) -> None:
         assert _hangup_utterance_kind(text) == "retract"
         assert not _caller_ends_call(text)
+
+
+class TestHangupCutsToolBeats:
+    """A tool beat is the pause before the next step's speech. A turn that hangs up has no next step, and the
+    hangup waits on the turn's TTS tasks as on its goodbye: once the hangup begins, no beat holds the line."""
+
+    async def test_a_hangup_after_a_filler_does_not_wait_out_its_beat(self) -> None:
+        async def lookup() -> str:
+            # Back once the phrase has been said and only its beat is left, waiting.
+            await _until(lambda: "One moment." in tts.synthesized_texts and session._tts_tasks == {session._tts_tail})
+            return "Order 1002 ships tomorrow."
+
+        model = _Model(_tool_only("lookup"), _tool_only("end_call", "c2"))
+        session, stt, tts = _session(
+            model,
+            tools=[lookup, Tool(name="end_call", handler=_committing_end_call)],
+            filler=FillerConfig(phrases=["One moment."], delay_secs=0.0),
+            tool_beat_secs=60,
+            hangup_grace_secs=0.05,
+        )
+        events: list[VoiceSessionEvent] = []
+        call = await _call(session, events)
+        await stt.inject(TranscriptEvent(type="committed", text="That's all, bye."))
+        await asyncio.wait_for(call, timeout=5.0)
+        assert session.closed
+        assert tts.synthesized_texts == ["One moment.", "Goodbye."]
+
+    async def test_a_goodbye_said_with_the_hangup_tool_gets_no_beat(self) -> None:
+        goodbye = Message(
+            role="assistant",
+            content=[TextContent(text="Goodbye."), ToolUseContent(id="c1", name="end_call", input={})],
+            stop_reason="tool_use",
+        )
+        session, stt, tts = _session(
+            _Model(goodbye),
+            tools=[Tool(name="end_call", handler=_committing_end_call)],
+            tool_beat_secs=60,
+            hangup_grace_secs=0.05,
+        )
+        events: list[VoiceSessionEvent] = []
+        call = await _call(session, events)
+        await stt.inject(TranscriptEvent(type="committed", text="That's all, bye."))
+        await asyncio.wait_for(call, timeout=5.0)
+        assert session.closed
+        assert tts.synthesized_texts == ["Goodbye."]
+
+    @pytest.mark.parametrize("filler_tools", [None, ["other"]])
+    async def test_a_tool_that_is_not_a_hangup_keeps_its_beat(self, filler_tools: list[str] | None) -> None:
+        # Guard: the beat before the result stays, also for a tool left out of ``filler.tools`` (its filler is
+        # blocked the way a hangup's is).
+        beat = 0.5
+        said: dict[str, float] = {}
+
+        class TimedTTS(MockTTS):
+            async def synthesize(self, text):
+                # The step after a tool may open with a hesitation sound.
+                said["result" if "ships" in text else "checking"] = time.monotonic()
+                async for chunk in super().synthesize(text):
+                    yield chunk
+
+        async def lookup() -> str:
+            return "Order 1002 ships tomorrow."
+
+        checking = Message(
+            role="assistant",
+            content=[TextContent(text="Let me check."), ToolUseContent(id="c1", name="lookup", input={})],
+            stop_reason="tool_use",
+        )
+        session, stt, tts = _session(
+            _Model(checking, "It ships tomorrow."),
+            tts=TimedTTS(),
+            tools=[lookup],
+            filler=FillerConfig(phrases=["One moment."], delay_secs=0.0, tools=filler_tools),
+            tool_beat_secs=beat,
+        )
+        events: list[VoiceSessionEvent] = []
+        call = await _call(session, events)
+        await stt.inject(TranscriptEvent(type="committed", text="Where is my order?"))
+        await _until(lambda: "result" in said)
+        assert said["result"] - said["checking"] >= beat - COARSE_TICK
+        assert not session.closed
+        await stt.finish()
+        await asyncio.wait_for(call, timeout=3.0)
 
 
 class TestHangupFillerAndRearm:

@@ -9,7 +9,7 @@ from contextlib import aclosing
 
 import pytest
 from structlog.testing import capture_logs
-from timbal.types.content import ToolUseContent
+from timbal.types.content import TextContent, ToolUseContent
 from timbal.types.message import Message
 from timbal.voice import SessionStarted, TranscriptEvent, VoiceSessionEvent, current_voice_session
 from timbal.voice.events import TranscriptEntry
@@ -408,6 +408,22 @@ class TestTransferCall:
         tracker.playing = False
         await asyncio.wait_for(call, timeout=5.0)
         assert line.dialled == [NUMBER] and outcome.result() == "transferred"
+
+    async def test_a_tool_beat_does_not_hold_the_transfer(self) -> None:
+        handoff = Message(
+            role="assistant",
+            content=[TextContent(text=HANDOFF), ToolUseContent(id="c1", name="transfer", input={})],
+            stop_reason="tool_use",
+        )
+        line = _Line()
+        session, stt, _tts = _session(_Model(handoff), tools=[transfer], tool_beat_secs=60)
+        session.call_transferer = line.transfer
+        events: list[VoiceSessionEvent] = []
+        call = await _call(session, events)
+        await stt.inject(TranscriptEvent(type="committed", text="Quiero hablar con una persona."))
+        # Over in the handoff's playback, not in the 60 s pause after it.
+        await asyncio.wait_for(call, timeout=5.0)
+        assert line.dialled == [NUMBER]
 
     async def test_a_refused_transfer_leaves_the_call_with_the_agent(self) -> None:
         tracker, line = FakePlaybackTracker(), _Line(refuses=True)

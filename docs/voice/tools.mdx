@@ -66,7 +66,10 @@ The default is `None` (disabled); `0` also disables the pause. A positive value
 sets the minimum silence after pre-tool playback and before post-tool synthesis.
 Tool execution continues during playback and the pause, so a sufficiently slow
 tool adds no extra wait. There is no pause before the first spoken response when
-the model called the tool without an acknowledgement.
+the model called the tool without an acknowledgement. A turn that ends the call
+(a hangup tool, `commit_hangup`, `end_call`, `transfer_call`) ends any pause at
+once: there is no next step to wait for, and the line drops or is transferred
+once the goodbye or handoff has played.
 
 A [spoken filler](/voice/fillers) said for the tool call counts as the
 acknowledgement: the result waits the same pause after the filler has played.
