@@ -5231,13 +5231,18 @@ class VoiceSession:
             await self._discard_speculative_held(reason=reason)
 
     async def _discard_speculative_on(self, text: str, *, reason: str) -> None:
-        """``text`` starts no turn: an unconfirmed reply started on its words goes with it.
+        """``text`` starts no turn: an unconfirmed reply started on its utterance goes with it.
 
         Nothing else would confirm or discard it, and held it keeps the line busy (a hangup or a transfer
         waits on it). Whether an utterance is a turn does not depend on whether a reply was started on it.
+        The utterance is :func:`_closes_utterance`'s: a Smart Turn reply started on the partial «vale» is
+        the one the final «Vale, vale.» closes. Any other commit leaves the attempt to its own final.
         """
-        if self._speculative_matches(text):
-            await self._discard_speculative(reason=reason)
+        async with self._user_turn_lock:
+            attempt = self._speculative_attempt
+            if attempt is None or attempt.settled or not _closes_utterance(text, attempt.text, attempt.source):
+                return
+            await self._discard_speculative_held(reason=reason)
 
     def _abandon_speculative_attempt(self, *, reason: str) -> None:
         """Drop an unconfirmed attempt without waiting for its task.
@@ -5677,26 +5682,16 @@ class VoiceSession:
                 reason=decision.reason,
                 text_preview=text[:160],
             )
-            settles_attempt = decision.reason not in (
+            if decision.reason not in (
                 "refinement",
                 "early_duplicate",
                 "speculative_confirm_superseded",
-            ) and not (self._held_user_text is not None and self._speculative_matches(self._held_user_text))
-            if (
-                settles_attempt
-                and pending_attempt is not None
-                and self._speculative_attempt is pending_attempt
-                and not pending_attempt.settled
-                and _closes_utterance(decision.text or text, pending_attempt.text, pending_attempt.source)
-            ):
-                # The attempt's own final (``_closes_utterance``) was dropped (backchannel, echo, noise,
-                # hesitation): it is not a turn, and nothing else would confirm or discard the attempt, which
-                # keeps the line busy. Any other commit (an echo of the last reply arriving late, a separate
-                # "okay") leaves the attempt to its own. A hold on the same words still settles it when it
-                # expires.
-                await self._discard_speculative(reason=decision.reason or "ignored")
-            elif settles_attempt and self._speculative_attempt is not pending_attempt:
-                # One started while the detector decided (Smart Turn on this same pause): its own words only.
+            ) and not (self._held_user_text is not None and self._speculative_matches(self._held_user_text)):
+                # The final of the attempt's utterance was dropped (backchannel, echo, noise, hesitation): it is
+                # not a turn, and nothing else would confirm or discard the attempt, which keeps the line busy.
+                # So for an attempt started while the detector decided too (Smart Turn on this same pause). Any
+                # other commit (an echo of the last reply arriving late, a separate "okay") leaves the attempt to
+                # its own. A hold on the same words still settles it when it expires.
                 await self._discard_speculative_on(decision.text or text, reason=decision.reason or "ignored")
             # Timer was cancelled at the top of this method; re-arm so a noise/
             # hesitation commit mid-hold does not freeze the fragment forever.

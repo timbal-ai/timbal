@@ -238,6 +238,39 @@ class TestAHeldReplyIsSilence:
         assert [e.text for e in session.transcript if e.role == "user"] == ["I need a table"]
         assert "Unheard" not in drive.assistant_text()
 
+    @pytest.mark.parametrize("ignore_backchannels", [False, True])
+    @pytest.mark.parametrize("started", ["before_the_commit", "while_the_detector_decided"])
+    async def test_an_ack_whose_final_repeats_the_partial_is_dropped_with_its_reply(
+        self, monkeypatch: pytest.MonkeyPatch, started: str, ignore_backchannels: bool
+    ) -> None:
+        """Smart Turn starts a reply on the partial «vale»; the final is «Vale, vale.». A final that extends or
+        trims the partial is still that utterance's: dropped, it takes the reply with it, whenever it started."""
+        clock = _fake_clock(monkeypatch)
+        session, stt, _tts, model = _session(["Te paso ahora.", "Unheard reply.", "Fallback."])
+        session.turn_detector.ignore_backchannels = ignore_backchannels
+        session._stale_partial_commit_secs = 60.0
+        async with _Drive(session, stt) as drive:
+            heard = await _heard_reply(session, stt, drive, "I need a table")
+            session._last_assistant_active_at = clock[0]
+            clock[0] += 0.3
+            if started == "before_the_commit":
+                await session._maybe_start_speculative("vale", source="smart_turn")
+                await _until(lambda: model.call_count >= 2 and session._is_speaking)
+                await stt.inject(TranscriptEvent(type="committed", text="Vale, vale."))
+            else:
+                deciding, release = _gate_decisions(session)
+                await stt.inject(TranscriptEvent(type="committed", text="Vale, vale."))
+                await asyncio.wait_for(deciding.wait(), timeout=5)
+                await session._maybe_start_speculative("vale", source="smart_turn")
+                await _until(lambda: model.call_count >= 2 and session._is_speaking)
+                release.set()
+            await _until(lambda: session._dropped_commit_text == "Vale, vale.")
+            await _until(lambda: session._speculative_attempt is None and not session._is_speaking)
+            assert not session._end_call_output_busy()
+            assert len(drive.audio()) == heard
+        assert [e.text for e in session.transcript if e.role == "user"] == ["I need a table"]
+        assert "Unheard" not in drive.assistant_text()
+
     @pytest.mark.parametrize("speculate", [False, True])
     async def test_an_unfinished_final_is_held(self, speculate: bool) -> None:
         from timbal.voice.turn_detection import ProviderTurnDetector
