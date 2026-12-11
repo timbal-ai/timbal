@@ -1,0 +1,246 @@
+"""A turn stores the memory an override of ``Agent.resolve_memory`` leaves, on every provider (#390).
+
+The handler stores ``span._memory_dump``, which is what a provider that serializes spans (SQLite, JSONL, the platform)
+keeps and the next turn resumes. It reused the dump ``Agent.resolve_memory`` made of the earlier turns, taking the
+memory to still start with those messages. An override that changes the memory after ``super()`` broke that: a
+message edited in place or replaced was stored as it was, and a trimmed history was stored untrimmed, without the
+turn's own prompt. The next turn undid the change. In-memory tracing resumes ``span.memory`` itself, so it never
+showed this; its rows are here as the reference the other providers must match.
+"""
+
+import pytest
+from timbal import Agent, Tool
+from timbal.core.test_model import TestModel
+from timbal.state import get_run_context, set_call_id, set_parent_call_id, set_run_context
+from timbal.state.context import RunContext
+from timbal.state.tracing.providers import InMemoryTracingProvider, JsonlTracingProvider, SqliteTracingProvider
+from timbal.types.content import TextContent, ToolResultContent, ToolUseContent
+from timbal.types.events import OutputEvent
+from timbal.types.message import Message
+
+STORES = ["memory", "sqlite", "jsonl"]
+
+
+def tracing(store: str, tmp_path):
+    if store == "sqlite":
+        return SqliteTracingProvider.configured(_path=tmp_path / "traces.db")
+    if store == "jsonl":
+        return JsonlTracingProvider.configured(_path=tmp_path / "traces.jsonl")
+    return InMemoryTracingProvider
+
+
+async def turn(agent, provider, parent_id, prompt):
+    set_run_context(RunContext(parent_id=parent_id, tracing_provider=provider))
+    set_call_id(None)
+    set_parent_call_id(None)
+    events = [event async for event in agent(prompt=prompt)]
+    out = next(e for e in reversed(events) if isinstance(e, OutputEvent) and e.path == agent.name)
+    assert out.status.code == "success", out.error
+    return out
+
+
+def render(messages) -> str:
+    """What the model was sent: each message's text, a tool call as ``name(arguments)`` and a result as its text."""
+    rendered = []
+    for message in messages:
+        parts = []
+        for content in message.content:
+            if isinstance(content, TextContent):
+                parts.append(content.text)
+            elif isinstance(content, ToolUseContent):
+                parts.append(f"{content.name}({content.input})")
+            elif isinstance(content, ToolResultContent):
+                items = content.content if isinstance(content.content, list) else [content.content]
+                parts.append("".join(getattr(item, "text", str(item)) for item in items))
+        rendered.append("".join(parts))
+    return " | ".join(rendered)
+
+
+def root_span():
+    return next(span for span in get_run_context()._trace.values() if span.parent_call_id is None)
+
+
+def edit_in_place(span):
+    for message in span.memory:
+        for content in message.content:
+            if isinstance(content, TextContent) and content.text == "Paris":
+                content.text = "Lyon"
+
+
+def replace(span):
+    span.memory = [
+        Message(role=m.role, content=[TextContent(text=m.collect_text().replace("Paris", "Lyon"))]) for m in span.memory
+    ]
+
+
+def trim(span):
+    span.memory = span.memory[-1:]
+
+
+EDITS = {
+    "edit_in_place": (edit_in_place, "Where? | Lyon | next", "Where? | Lyon | next | ok | again"),
+    "replace": (replace, "Where? | Lyon | next", "Where? | Lyon | next | ok | again"),
+    "trim": (trim, "next", "next | ok | again"),
+}
+
+
+def editing_agent(edit, provider, answers, *, tools=()):
+    """An agent whose override applies ``edit`` to the memory after ``super()`` while ``editing`` holds, and a list
+    of what its model was sent on each call (each message's text, joined)."""
+    editing, seen = [], []
+
+    class Edits(Agent):
+        async def resolve_memory(self):
+            await super().resolve_memory()
+            if editing:
+                edit(get_run_context().current_span())
+
+    answers = iter(answers)
+
+    def model(messages):
+        seen.append(render(messages))
+        return next(answers)
+
+    agent = Edits(name="bot", model=TestModel(handler=model), tools=list(tools), tracing_provider=provider)
+    return agent, editing, seen
+
+
+@pytest.mark.parametrize("store", STORES)
+@pytest.mark.parametrize("case", EDITS, ids=list(EDITS))
+async def test_the_next_turn_resumes_the_memory_the_override_left(case, store, tmp_path):
+    """The issue's table: turn 2's override changes the memory, turn 3 must see it as changed."""
+    edit, turn_2, turn_3 = EDITS[case]
+    provider = tracing(store, tmp_path)
+    agent, editing, seen = editing_agent(edit, provider, ["Paris", "ok", "end"])
+    first = await turn(agent, provider, None, "Where?")
+    editing.append(True)
+    second = await turn(agent, provider, first.run_id, "next")
+    editing.clear()
+    await turn(agent, provider, second.run_id, "again")
+    assert seen == ["Where?", turn_2, turn_3]
+
+
+@pytest.mark.parametrize("store", STORES)
+async def test_a_trimmed_history_stays_in_step_as_the_turn_goes_on(store, tmp_path):
+    """After a trim the turn calls a tool and answers: what it adds to memory is stored after the trimmed history
+    (the stored dump was longer than the memory it stood for, and grew from there)."""
+    provider = tracing(store, tmp_path)
+    lookup = Tool(name="lookup", handler=lambda city: f"{city} is in France")
+    use = Message(
+        role="assistant",
+        content=[ToolUseContent(id="c-1", name="lookup", input={"city": "Paris"})],
+        stop_reason="tool_use",
+    )
+    agent, editing, seen = editing_agent(trim, provider, ["Paris", use, "ok", "end"], tools=[lookup])
+    first = await turn(agent, provider, None, "Where?")
+    editing.append(True)
+    second = await turn(agent, provider, first.run_id, "next")
+    editing.clear()
+    await turn(agent, provider, second.run_id, "again")
+    assert seen[1:] == [
+        "next",
+        "next | lookup({'city': 'Paris'}) | Paris is in France",
+        "next | lookup({'city': 'Paris'}) | Paris is in France | ok | again",
+    ]
+
+
+@pytest.mark.parametrize("store", STORES)
+async def test_the_turns_own_prompt_edited_in_place(store, tmp_path):
+    """The override redacts the prompt the caller passed as a ``Message``: the stored turn holds it redacted (the
+    message's dump was cached before the override ran)."""
+    provider = tracing(store, tmp_path)
+    redacting, seen = [], []
+
+    class Redacts(Agent):
+        async def resolve_memory(self):
+            await super().resolve_memory()
+            if redacting:
+                for content in get_run_context().current_span().memory[-1].content:
+                    if isinstance(content, TextContent):
+                        content.text = content.text.replace("hunter2", "[redacted]")
+
+    answers = iter(["Paris", "ok", "end"])
+
+    def model(messages):
+        seen.append(" | ".join(m.collect_text() for m in messages))
+        return next(answers)
+
+    agent = Redacts(name="bot", model=TestModel(handler=model), tracing_provider=provider)
+    first = await turn(agent, provider, None, "Where?")
+    redacting.append(True)
+    prompt = Message(role="user", content=[TextContent(text="my password is hunter2")])
+    second = await turn(agent, provider, first.run_id, prompt)
+    redacting.clear()
+    await turn(agent, provider, second.run_id, "again")
+    assert seen[1:] == [
+        "Where? | Paris | my password is [redacted]",
+        "Where? | Paris | my password is [redacted] | ok | again",
+    ]
+
+
+@pytest.mark.parametrize("store", STORES)
+async def test_a_patched_agent_resolve_memory_counts_as_an_override(store, tmp_path, monkeypatch):
+    """``Agent.resolve_memory`` itself replaced (as a test or an instrumentation patch would): the handler compares
+    with the method the module defined, not with whatever the class holds now."""
+    provider = tracing(store, tmp_path)
+    original = Agent.resolve_memory
+    editing, seen = [], []
+
+    async def patched(self):
+        await original(self)
+        if editing:
+            edit_in_place(get_run_context().current_span())
+
+    monkeypatch.setattr(Agent, "resolve_memory", patched)
+    answers = iter(["Paris", "ok", "end"])
+
+    def model(messages):
+        seen.append(" | ".join(m.collect_text() for m in messages))
+        return next(answers)
+
+    agent = Agent(name="bot", model=TestModel(handler=model), tracing_provider=provider)
+    first = await turn(agent, provider, None, "Where?")
+    editing.append(True)
+    second = await turn(agent, provider, first.run_id, "next")
+    editing.clear()
+    await turn(agent, provider, second.run_id, "again")
+    assert seen[-1] == "Where? | Lyon | next | ok | again"
+
+
+@pytest.mark.parametrize("store", STORES)
+async def test_an_agent_without_an_override_still_reuses_the_earlier_turns_dump(store, tmp_path):
+    """The reuse stays for every agent that does not override: the stored dump of the earlier turns is the one
+    resolve_memory made, not a second dump (the perf gate measures it)."""
+    provider = tracing(store, tmp_path)
+    agent = Agent(name="bot", model=TestModel(responses=["Paris", "ok"]), tracing_provider=provider)
+    first = await turn(agent, provider, None, "Where?")
+    await turn(agent, provider, first.run_id, "next")
+    span = root_span()
+    earlier = span._prev_memory_dump
+    assert len(earlier) == 2
+    assert all(stored is made for stored, made in zip(span._memory_dump, earlier, strict=False))
+    assert [m["role"] for m in span._memory_dump] == ["user", "assistant", "user", "assistant"]
+
+
+@pytest.mark.parametrize("store", STORES)
+async def test_an_override_that_changes_nothing_stores_the_history_as_it_is(store, tmp_path):
+    """An override that only calls ``super()``: its memory is dumped whole, and is the same history turn after
+    turn (nothing lost or doubled where the reuse used to join the earlier turns and the new messages)."""
+    provider = tracing(store, tmp_path)
+    seen = []
+
+    class Watches(Agent):
+        async def resolve_memory(self):
+            await super().resolve_memory()
+
+    answers = iter(["Paris", "ok", "end"])
+
+    def model(messages):
+        seen.append(" | ".join(m.collect_text() for m in messages))
+        return next(answers)
+
+    agent = Watches(name="bot", model=TestModel(handler=model), tracing_provider=provider)
+    first = await turn(agent, provider, None, "Where?")
+    second = await turn(agent, provider, first.run_id, "next")
+    await turn(agent, provider, second.run_id, "again")
+    assert seen == ["Where?", "Where? | Paris | next", "Where? | Paris | next | ok | again"]

@@ -2421,6 +2421,15 @@ If the file is relevant for the user query, USE the `read_skill` tool to get its
         if resolving:
             current_span._parent_read = parent
 
+    def _resolves_memory_itself(self) -> bool:
+        """Whether the handler's call of ``resolve_memory`` runs :meth:`Agent.resolve_memory` and nothing else.
+
+        False for a subclass that overrides it (or an instance or a class given another): what it does after
+        ``super()`` is the application's, and the memory may not be the one resolved by the time the handler stores
+        it. Compared with the method as this module defines it, so a patch of ``Agent.resolve_memory`` counts too.
+        """
+        return getattr(self.resolve_memory, "__func__", None) is _AGENT_RESOLVE_MEMORY
+
     async def _resolve_memory(self, run_context: Any, current_span: Any) -> Any:
         """The work of :meth:`resolve_memory`. Returns what it read of the run this one continues: what the handler
         needs of the agent's span there (:func:`_read_of`), ``_PARENT_UNREADABLE`` or ``_PARENT_NOT_READ``.
@@ -2535,7 +2544,8 @@ If the file is relevant for the user query, USE the `read_skill` tool to get its
 
         memory_before = None
         try:
-            # Re-dump prior turns so stored memory matches sanitized messages (no empty text blocks).
+            # Re-dump prior turns so stored memory matches sanitized messages (no empty text blocks). The handler
+            # reuses it only for an agent that does not override resolve_memory (_resolves_memory_itself, #390).
             current_span._prev_memory_dump = await dump(merged[:-1])
 
             # Apply memory compaction if configured and context window utilization warrants it.
@@ -5427,14 +5437,21 @@ If the file is relevant for the user query, USE the `read_skill` tool to get its
             current_span.metadata.pop("silent", None)
 
         prev_dump = getattr(current_span, "_prev_memory_dump", None)
-        if prev_dump is not None and "compaction" not in current_span.metadata:
+        resolved_itself = self._resolves_memory_itself()
+        if prev_dump is not None and resolved_itself and "compaction" not in current_span.metadata:
             # Reuse the already-serialized previous messages; only dump new ones
             # (prompt + any synthetic tool results added by _synthesize_missing_tool_results,
-            # plus background completion notices injected above).
+            # plus background completion notices injected above, which go after the earlier turns).
             # If compaction ran it rewrites memory, invalidating the cached dump.
             new_messages = current_span.memory[len(prev_dump) :]
             current_span._memory_dump = prev_dump + await dump(new_messages)
         else:
+            if not resolved_itself:
+                # An override of resolve_memory may have changed the memory after super() (#390): a message edited
+                # in place, other messages put in place of the ones resolved, a trimmed history. Dumped whole, and
+                # afresh: a message's cached dump would store it as it was before the edit, and the next turn of a
+                # provider that serializes spans would resume that.
+                invalidate_message_dump_caches(current_span.memory)
             current_span._memory_dump = await dump(current_span.memory)
         # Remove these so the llm runnable doesn't try to use/validate them again
         kwargs.pop("prompt", None)
@@ -6839,3 +6856,8 @@ If the file is relevant for the user query, USE the `read_skill` tool to get its
                     self._send_orders.pop(current_span.call_id, None)
         if self.memory_compaction is not None and self.memory_compaction_prepare_ratio is not None:
             self._prepare_for_next_turn(current_span, run_context, prepared)
+
+
+# The handler reuses what Agent.resolve_memory dumped of the history only when nothing else ran in its place
+# (Agent._resolves_memory_itself). Taken here, before anything can patch the class.
+_AGENT_RESOLVE_MEMORY = Agent.resolve_memory
