@@ -1424,6 +1424,126 @@ class TestARecordTheRedactorTook:
         assert "could not be checked" in refused.status.message
 
 
+def _scrubbing(old: str, new: str):
+    """The card redactor, then ``old`` replaced by ``new`` wherever it is a string: a dict's keys and values."""
+    base = _redactor()
+
+    def scrub(value: Any) -> Any:
+        if isinstance(value, str):
+            return new if value == old else value
+        if isinstance(value, dict):
+            return {scrub(key): scrub(item) for key, item in value.items()}
+        if isinstance(value, list):
+            return [scrub(item) for item in value]
+        return value
+
+    return lambda value: scrub(base(value))
+
+
+@pytest.mark.skipif(not hasattr(Agent, "_resumed_read"), reason="needs #401: a record carried onto a later pause")
+class TestARecordCarriedOntoALaterPause:
+    """With #401, a turn that resumes a paused one and pauses again before its calls run (a question in an override
+    of ``resolve_memory``) carries the paused turn's record onto its own span, or says the record is that turn's
+    (``from_parent``). Where the calls are held is the span that paused with them, whichever turn's store first
+    changed them; and no provider's store gets back a value its own redactor took out."""
+
+    @pytest.mark.parametrize("kind", CLAIMING)  # (configured in-memory providers share one store)
+    async def test_a_second_providers_redaction_stays(self, kind, tmp_path):
+        """A provider fed by an exporter, whose redactor scrubs the call's id (keys and values): its copy of the
+        turn that paused again, with no history of its own, holds no trace of the id either."""
+        from timbal.errors import Suspend
+
+        asking: list[str] = []
+
+        class Forgets(Agent):
+            async def resolve_memory(self):
+                await super().resolve_memory()
+                for question in asking:
+                    try:
+                        suspend({"question": question})
+                    except Suspend:
+                        get_run_context().current_span().memory = None
+                        raise
+
+        second = _provider(kind, tmp_path / "second", redactor=_scrubbing("call-charge", "[ID]"))
+        provider = _provider(kind, tmp_path / "first", _exporters=[_Forward(second)])
+        charges = _Charges()
+        agent = Forgets(
+            name="agent", model=_answering_model(_charge_call()), tools=[charges.tool()], tracing_provider=provider
+        )
+        first, asked = await _pause(agent)
+        assert "call-charge" not in json.dumps((await _stored_span(second, _final(first).run_id)).metadata)
+        asking.append("Go on?")
+        _again()
+        events = await _run(agent, prompt="pay", parent_id=_final(first).run_id, resume={asked.approval_id: True})
+        (question,) = [event for event in events if isinstance(event, InteractionEvent)]
+        assert "call-charge" not in json.dumps((await _stored_span(second, _final(events).run_id)).metadata)
+
+        _again()
+        resumed = await _run(
+            agent,
+            prompt="pay",
+            parent_id=_final(events).run_id,
+            resume={asked.approval_id: True, question.interaction_id: "yes"},
+        )
+
+        assert _approvals(resumed) == [] and charges.made == [CARD]
+
+    @pytest.mark.parametrize("how", ["override", "pre_hook"])
+    @pytest.mark.parametrize("kind", KINDS)
+    async def test_first_changed_by_the_later_pauses_store(self, kind, how, tmp_path):
+        """The calls stored as made when the turn paused, then masked when the turn that resumed it paused again
+        (masking turned on in between): given back from the span that paused with them, and run once as made."""
+        masking: list[bool] = []
+        base = _redactor()
+        loaded: list[Message] = []
+        asking: list[str] = []
+
+        def from_the_app():
+            if loaded:
+                get_run_context().current_span().memory = list(loaded)
+
+        class AsksAfterIt(Agent):
+            async def resolve_memory(self):
+                await super().resolve_memory()
+                for question in asking:
+                    suspend({"question": question})
+
+        provider = _provider(kind, tmp_path, redactor=lambda value: base(value) if masking else value)
+        charges = _Charges()
+        agent = AsksAfterIt(
+            name="agent",
+            model=_answering_model(_charge_call()),
+            tools=[charges.tool()],
+            tracing_provider=provider,
+            pre_hook=from_the_app if how == "pre_hook" else None,
+        )
+        first, asked = await _pause(agent)
+        assert "as_stored" not in (await _stored_span(provider, _final(first).run_id)).metadata["paused_calls"]
+        if how == "pre_hook":
+            loaded.extend(_history(await _stored_span(provider, _final(first).run_id)))
+        masking.append(True)
+        asking.append("Go on?")
+        _again()
+        events = await _run(agent, prompt="pay", parent_id=_final(first).run_id, resume={asked.approval_id: True})
+        (question,) = [event for event in events if isinstance(event, InteractionEvent)]
+        assert _history(await _stored_span(provider, _final(events).run_id))[-1].content[0].input == {
+            "card": PLACEHOLDER
+        }
+        loaded.clear()
+        asking.clear()
+
+        _again()
+        resumed = await _run(
+            agent,
+            prompt="pay",
+            parent_id=_final(events).run_id,
+            resume={asked.approval_id: True, question.interaction_id: "yes"},
+        )
+
+        assert _approvals(resumed) == [] and charges.made == [CARD]
+
+
 class _Span:
     def __init__(self, call_id, metadata, dump):
         self.call_id, self.metadata, self._memory_dump = call_id, metadata, dump
