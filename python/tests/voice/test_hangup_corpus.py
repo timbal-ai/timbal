@@ -325,7 +325,8 @@ CORPUS = [
     ("Yes, talk tomorrow.", "goodbye", True),  # was: retract, False
     ("I can't do it until Monday so talk Monday", "goodbye", True),  # was: retract, False
     ("We can do it, talk tomorrow", "goodbye", True),  # was: retract, False
-    # Asked: a farewell word still parts, a farewell phrase is a proposal or a check.
+    # Asked: a farewell word or a bare "see you" still parts; a farewell that says when is a proposal or a check, and
+    # "¿Nos vemos?" alone proposes a meeting.
     ("¿Hasta el lunes?", "retract", False),
     ("¿Hablamos mañana?", "retract", False),
     ("Talk tomorrow?", "retract", False),
@@ -333,7 +334,9 @@ CORPUS = [
     ("See you tomorrow?", "retract", False),
     ("Okay, see you Monday?", "retract", False),
     ("Bye?", "retract", True),
-    ("See you?", "retract", False),  # was: retract, True
+    ("See you?", "retract", True),
+    ("See ya?", "retract", True),
+    ("Okay, see you?", "retract", True),
     ("¿Nos vemos?", "retract", False),
     ("¿Hasta luego?", "retract", True),
     # "actually", "para", "stop" and "something else": said as a retract, or not.

@@ -1097,10 +1097,14 @@ class TestHangupUtterance:
             ("¿Hasta el lunes?", False),
             ("¿Hasta mañana?", False),
             ("¿Hablamos mañana?", False),
-            ("¿Nos vemos?", False),
             ("¿Nos vemos el lunes?", False),
-            # "See you" alone too: the gate took "See you?" as a goodbye, but it is a farewell phrase, not a word.
-            ("See you?", False),
+            # A bare "see you" says no time, so it proposes nothing and checks nothing: asked, it is a goodbye said
+            # rising, as "Bye?" is.
+            ("See you?", True),
+            ("See ya?", True),
+            ("Okay, see you?", True),
+            # "¿Nos vemos?" is also the plain verb, "shall we meet?": asked alone, it proposes a meeting.
+            ("¿Nos vemos?", False),
             # An explicit request asked stays one.
             ("Can you hang up?", True),
         ],

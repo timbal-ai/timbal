@@ -772,6 +772,8 @@ _FAREWELL_PHRASES = {
 }
 # Forms that also mean "so far" ("molt bé fins ara"): a farewell only as a clause of their own.
 _FAREWELL_CLAUSE_ONLY = frozenset({"fins ara"})
+# Farewell phrases that still part when asked ("See you?"): no time in them, so nothing to propose or check.
+_FAREWELL_ASKED_ALONE = frozenset({"see you", "see ya"})
 # Every farewell phrase form, with the rule for what may come before it.
 _FAREWELL_PHRASE_RULES = {
     form: rule
@@ -1358,14 +1360,15 @@ def _caller_ends_call(text: str, last_assistant: str = "") -> bool:
     if _asks_for_hangup(norm):
         return True
     # A goodbye with acknowledgements only around it; a farewell phrase only where its rule lets it part.
-    # Asked, only a farewell word ("Bye?", a goodbye said rising): a farewell phrase asked is a proposal or a
-    # check ("See you tomorrow?", "¿Nos vemos el lunes?").
+    # Asked, a farewell word or a bare "see you" ("Bye?", "See you?": a goodbye said rising, with no time in it):
+    # a farewell that says when is a proposal or a check ("See you tomorrow?", "¿Nos vemos el lunes?"), and
+    # "¿Nos vemos?" alone proposes a meeting ("shall we meet?").
     question = "?" in text or "？" in text
     for tail in _HANGUP_GOODBYE_TAILS:
         if not _hangup_marker_in(norm, tail):
             continue
         phrase = tail in _FAREWELL_PHRASE_FORMS
-        if phrase and question:
+        if phrase and question and tail not in _FAREWELL_ASKED_ALONE:
             continue
         before, _, after = f" {norm} ".partition(f" {tail} ")
         rest = " ".join((before + " " + after).split())
