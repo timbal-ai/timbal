@@ -15,6 +15,7 @@ from types import ModuleType, SimpleNamespace
 
 import pytest
 from timbal.core.speculative_gate import SpeculativeGate, install_speculative_gate, reset_speculative_gate
+from timbal.voice import AudioOutput, SessionStarted
 from timbal.voice.session import _current_voice_session
 
 BENCH = Path(__file__).resolve().parents[3] / "benchmarks" / "voice"
@@ -42,6 +43,11 @@ def support() -> ModuleType:
 @pytest.fixture(scope="module")
 def validate() -> ModuleType:
     return _load("validate_263")
+
+
+@pytest.fixture(scope="module")
+def backchannel() -> ModuleType:
+    return _load("backchannel_call")
 
 
 def _metric(ms: float) -> dict[str, float]:
@@ -373,3 +379,36 @@ class TestValidate263:
         monkeypatch.setattr(validate.gate, "missing_provider_keys", lambda: [])
         monkeypatch.setattr(validate, "run_validation", run_validation)
         assert validate.main() == 1
+
+
+class TestBackchannelCall:
+    async def test_a_call_no_turn_answers_is_a_timeout(
+        self, backchannel: ModuleType, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import time as real_time
+
+        base = real_time.monotonic()
+        # 200x wall clock for the script under test only: its 25 s wait for an answer takes 0.125 s.
+        monkeypatch.setattr(
+            backchannel, "time", SimpleNamespace(monotonic=lambda: base + (real_time.monotonic() - base) * 200)
+        )
+
+        class Session:
+            closed = False
+            playback = SimpleNamespace(on_playback_ack=lambda _ms: None)
+
+            async def run(self, stream):
+                yield SessionStarted()
+                yield AudioOutput(data=b"\x00" * 640)
+                async for _ in stream:  # the agent never answers
+                    pass
+
+            async def close(self):
+                self.closed = True
+
+        monkeypatch.setattr(backchannel, "build_session", lambda *_, **__: Session())
+        row = await asyncio.wait_for(
+            backchannel.one_call("question", b"\x00" * 3200, [], SimpleNamespace(wav=None), backchannel=False), 30
+        )
+        assert row["reply_ms"] is None
+        assert row["timeouts"] == ["answering turn 25s"]

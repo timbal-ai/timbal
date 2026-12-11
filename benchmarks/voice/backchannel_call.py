@@ -46,6 +46,7 @@ if str(HERE) not in sys.path:
 
 from accept_duplex import CallState, PacedFeeder, PlaybackSim, observe  # noqa: E402
 from degrade import noise_bed  # noqa: E402
+from dictation_eot import bubbles  # noqa: E402
 from dotenv import load_dotenv  # noqa: E402
 from synth import (  # noqa: E402
     BYTES_PER_SECOND,
@@ -186,6 +187,9 @@ async def one_call(name: str, audio: bytes, pauses: list[tuple[float, float]], a
                     if session._backchannel_clips.get("es"):
                         break
                     await asyncio.sleep(0.1)
+                else:
+                    # A call with no listening sounds to play would read as one that chose to make none.
+                    state.timeouts.append("listening sounds 10s")
             marks["start"] = time.monotonic()
             feeder.push(audio)
             await feeder.drain()
@@ -194,6 +198,9 @@ async def one_call(name: str, audio: bytes, pauses: list[tuple[float, float]], a
             deadline = time.monotonic() + 25
             while time.monotonic() < deadline and not any(t >= end for t in turn_ends):
                 await asyncio.sleep(0.05)
+            if not any(t >= end for t in turn_ends):
+                # No turn answered the caller: a reply time of None is not a pass.
+                state.timeouts.append("answering turn 25s")
             # Its reply, heard to the end.
             while time.monotonic() < min(playback._playing_until + 0.5, deadline + 20):
                 await asyncio.sleep(0.05)
@@ -254,7 +261,10 @@ async def one_call(name: str, audio: bytes, pauses: list[tuple[float, float]], a
         sound["over_speech"] = not inside and not sound["after_end"]
     reply = [c["t"] for c in chunks if not c["sound"] and end is not None and c["t"] >= end]
     after_start = [i for i in state.interrupts if start is not None and state.t0 + i["t"] >= start]
-    commits = [c["text"] for c in state.commits if start is not None and state.t0 + c["t"] >= start]
+    after_start_commits = [c for c in state.commits if start is not None and state.t0 + c["t"] >= start]
+    commits = [c["text"] for c in after_start_commits]
+    # The caller's last line as finally committed: a merge (``replace``) rewrites it, an empty one drops it.
+    last_line = bubbles(after_start_commits)[-1:]
     if args.wav:
         Path(args.wav).mkdir(parents=True, exist_ok=True)
         write_wav(Path(args.wav) / f"{name}-{'on' if backchannel else 'off'}-{int(state.t0)}.wav", bytes(state.audio))
@@ -266,7 +276,7 @@ async def one_call(name: str, audio: bytes, pauses: list[tuple[float, float]], a
         "turns": len(state.metrics),
         "turns_before_end": sum(1 for c in state.commits if end is not None and state.t0 + c["t"] < end - 0.2),
         "commits": commits,
-        "digits_ok": heard_all(" ".join(commits[-1:])) if SCRIPTS[name].get("digits") else None,
+        "digits_ok": heard_all(" ".join(last_line)) if SCRIPTS[name].get("digits") else None,
         "reply_ms": round((reply[0] - end) * 1000) if reply else None,
         "reply": state.dones[-1]["text"] if state.dones else "",
         "counted": [m.get("backchannels") for m in state.metrics],
