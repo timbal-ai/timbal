@@ -4954,6 +4954,12 @@ class VoiceSession:
             self._hold_task.cancel()
         self._hold_task = None
 
+    def _drop_hold(self) -> None:
+        """Forget a held fragment: a decision on the commit that superseded it consumed it."""
+        self._cancel_hold()
+        self._held_user_text = None
+        self._hold_armed_timeout_secs = None
+
     def _silence_since_speech(self) -> float:
         """Seconds since the local VAD last heard the caller; 0 without VAD evidence."""
         last_speech_at = getattr(self._endpointer, "last_speech_at", None)
@@ -6181,6 +6187,10 @@ class VoiceSession:
             if self._speculative_attempt is not None:
                 # Not a turn, so no attempt is confirmed by it either.
                 await self._discard_speculative(reason="hangup_ack")
+            # A held fragment the detector folded into this line (a merge, a supersede) is answered with it. Its
+            # timer was cancelled above; left set, it would keep the hangup's teardown waiting on a commit no one
+            # decides.
+            self._drop_hold()
             self._settle_consumed_commit(final_text)
             return
 
@@ -6249,6 +6259,8 @@ class VoiceSession:
         # has closed.
         if false_interrupt_followup(final_text) and self._pure_ack_keeps_the_reply(final_text):
             logger.info("stt_backchannel_ignored", text_preview=final_text[:80])
+            # Like a turn would, this decision consumed any hold the detector folded into it.
+            self._drop_hold()
             self._settle_consumed_commit(final_text)
             return
 

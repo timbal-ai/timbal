@@ -22,6 +22,7 @@ from timbal.voice import (
     TranscriptEntry,
     TranscriptEvent,
     TurnState,
+    VoiceSession,
     VoiceSessionEvent,
     current_voice_session,
 )
@@ -2302,6 +2303,130 @@ class TestCommittedHangupEndsTheTurn:
         await hangup.dropped()
         await stt.finish()
         await asyncio.wait_for(call, timeout=3.0)
+
+    async def test_a_held_fragment_finished_by_a_goodbye_does_not_hold_the_teardown(self) -> None:
+        # A fragment held while the goodbye played, then finished by "bye" after the hangup committed: the merged
+        # line answers the goodbye and is swallowed. Its hold was left set, so the teardown waited for it until
+        # END_CALL_MAX_WAIT_SECS.
+        held = asyncio.Event()
+
+        class MergingDetector(HeuristicTurnDetector):
+            async def on_committed(self, text: str, state: TurnState) -> CommitDecision:
+                if text == "Thanks and":
+                    held.set()
+                    return CommitDecision(
+                        action=CommitAction.HOLD, text=text, reason="unfinished", hold_timeout_secs=30.0
+                    )
+                if text == "bye" and state.holding:
+                    return CommitDecision(action=CommitAction.NEW_TURN, text="Thanks and bye", reason="hold_supersede")
+                return await super().on_committed(text, state)
+
+        session_ref: list[VoiceSession] = []
+
+        async def end_call() -> str:
+            await _until(lambda: session_ref[0]._held_user_text is not None)
+            return await _committing_end_call()
+
+        goodbye = Message(
+            role="assistant",
+            content=[TextContent(text="Goodbye."), ToolUseContent(id="c1", name="end_call", input={})],
+            stop_reason="tool_use",
+        )
+        model = _Model(goodbye)
+        tracker = FakePlaybackTracker()
+        session, stt, _tts = _session(
+            model, tools=[Tool(name="end_call", handler=end_call)], hangup_grace_secs=0, tracker=tracker
+        )
+        session_ref.append(session)
+        session.turn_detector = MergingDetector()
+        session.END_CALL_MAX_WAIT_SECS = 10.0
+        events: list[VoiceSessionEvent] = []
+        call = await _call(session, events)
+        await stt.inject(TranscriptEvent(type="committed", text="That's all, bye."))
+        await _until(lambda: session._turn_tool_seen.is_set())
+        tracker.playing = True
+        await stt.inject(TranscriptEvent(type="committed", text="Thanks and"))
+        await asyncio.wait_for(held.wait(), timeout=2.0)
+        await _until(lambda: session._hangup_committed and session._end_call_task is not None)
+        tracker.playing = False
+        await stt.inject(TranscriptEvent(type="committed", text="bye"))
+        await asyncio.wait_for(call, timeout=3.0)
+        assert session.closed
+        assert session._held_user_text is None
+        assert len(model.calls) == 1
+
+    @pytest.mark.parametrize("merge", [CommitAction.NEW_TURN, CommitAction.HOLD])
+    async def test_a_held_number_finished_by_a_goodbye_does_not_hold_the_teardown(self, merge: CommitAction) -> None:
+        # The review's case: entity patience holds "My number is 6 5 5" while the goodbye plays, and "Adiós." after the
+        # commit is folded into it, as a new turn (a supersede) or a longer hold (a merge); either is swallowed.
+        class EntityDetector(HeuristicTurnDetector):
+            async def on_committed(self, text: str, state: TurnState) -> CommitDecision:
+                if text == "Adiós." and state.holding:
+                    return CommitDecision(action=merge, text=f"{state.active_user_text} {text}", reason="test_merge")
+                return await super().on_committed(text, state)
+
+        session_ref: list[VoiceSession] = []
+
+        async def end_call() -> str:
+            await _until(lambda: session_ref[0]._held_user_text is not None)
+            return await _committing_end_call()
+
+        goodbye = Message(
+            role="assistant",
+            content=[TextContent(text="Goodbye."), ToolUseContent(id="c1", name="end_call", input={})],
+            stop_reason="tool_use",
+        )
+        model = _Model(goodbye)
+        tracker = FakePlaybackTracker()
+        session, stt, _tts = _session(
+            model,
+            tools=[Tool(name="end_call", handler=end_call)],
+            hangup_grace_secs=0,
+            tracker=tracker,
+            entity_patience=True,
+        )
+        session_ref.append(session)
+        detector = EntityDetector()
+        # Past this window the number is a turn of its own, which entity patience holds, not a continuation.
+        detector.CONTINUATION_WINDOW_SECS = 0.2
+        session.turn_detector = detector
+        session.END_CALL_MAX_WAIT_SECS = 10.0
+        events: list[VoiceSessionEvent] = []
+        call = await _call(session, events)
+        await stt.inject(TranscriptEvent(type="committed", text="That's all, bye."))
+        await _until(lambda: session._turn_tool_seen.is_set())
+        tracker.playing = True
+        await _until(lambda: session._turn_state().seconds_since_last_commit > detector.CONTINUATION_WINDOW_SECS)
+        await stt.inject(TranscriptEvent(type="committed", text="My number is 6 5 5"))
+        await _until(lambda: session._hangup_committed and session._end_call_task is not None)
+        assert session._held_user_text == "My number is 6 5 5"
+        tracker.playing = False
+        await stt.inject(TranscriptEvent(type="committed", text="Adiós."))
+        await asyncio.wait_for(call, timeout=3.0)
+        assert session.closed
+        assert session._held_user_text is None
+        assert len(model.calls) == 1
+
+    async def test_a_held_ack_folded_into_an_ack_over_the_reply_is_dropped(self) -> None:
+        # The other early return after the hold timer is cancelled: an ack the reply keeps playing over. The held
+        # fragment the detector folded into it was left set, so the next line would have carried it again.
+        class FoldingDetector(HeuristicTurnDetector):
+            async def on_committed(self, text: str, state: TurnState) -> CommitDecision:
+                if text == "Okay." and state.holding:
+                    return CommitDecision(action=CommitAction.NEW_TURN, text="Yeah. Okay.", reason="hold_supersede")
+                return await super().on_committed(text, state)
+
+        session, _stt, _tts = _session(_Model())
+        session.turn_detector = FoldingDetector()
+        session._held_user_text = "Yeah."
+        session._hold_armed_timeout_secs = 30.0
+        session._is_speaking = True
+        assert session._pure_ack_keeps_the_reply("Yeah. Okay.")
+        await session._handle_committed("Okay.")
+        assert session._current_turn_task is None
+        assert session._held_user_text is None
+        assert session._hold_armed_timeout_secs is None
+        assert not session._caller_commit_undecided()
 
     async def test_a_retract_after_the_commit_continues_from_the_tool_result(self) -> None:
         model = _Model(_tool_only(), "Sure, what else?")
