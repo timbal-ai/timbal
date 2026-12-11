@@ -1541,7 +1541,7 @@ class TestHangupCutsToolBeats:
             tts=TimedTTS(),
             tools=[Tool(name="lookup", handler=lookup), second],
             tool_beat_secs=beat,
-            hangup_grace_secs=0.3,
+            hangup_grace_secs=1.0,
         )
 
         dialled: list[str] = []
@@ -1555,12 +1555,15 @@ class TestHangupCutsToolBeats:
         await stt.inject(TranscriptEvent(type="committed", text="Okay, bye."))
         if ending == "commit_hangup":
             await _until(lambda: session._turn_call_ending.is_set())
-            await stt.inject(TranscriptEvent(type="partial", text="wait one more"))
+        else:
+            await _until(lambda: session._end_call_task is not None)
+        # Over "Glad I could help." still playing, the "wait" would barge in and cancel the turn, lookup and all.
+        await _until(lambda: not session._assistant_audio_playing)
+        await stt.inject(TranscriptEvent(type="partial", text="wait one more"))
+        if ending == "commit_hangup":
             await _until(lambda: bool(results))
             assert results == ["Do not hang up. Keep helping."]
         else:
-            await _until(lambda: session._end_call_task is not None)
-            await stt.inject(TranscriptEvent(type="partial", text="wait one more"))
             await _until(lambda: session._end_call_task is None)
         assert not session._turn_call_ending.is_set()
         lookup_done.set()
