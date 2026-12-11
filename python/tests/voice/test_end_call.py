@@ -24,7 +24,7 @@ from timbal.voice import (
     VoiceSessionEvent,
     current_voice_session,
 )
-from timbal.voice.session import _hangup_farewell_phrase, _hangup_utterance_kind
+from timbal.voice.session import _caller_ends_call, _hangup_farewell_phrase, _hangup_utterance_kind
 
 from .test_session import FakePlaybackTracker, MockTTS, _FakeEndpointer
 from .test_voice_events import _Model, _session, _texts, _until
@@ -876,6 +876,11 @@ class TestCommitHangup:
             ("Muchas gracias hasta luego", True),
             ("That's everything, thank you. Goodbye.", True),
             ("Perfect, thank you so much. Bye bye.", True),
+            # A farewell phrase with when they will talk again.
+            ("Thanks, see you later.", True),
+            ("Vale, gracias. Nos vemos.", True),
+            ("Perfecto, hasta mañana.", True),
+            ("I want to see you later.", False),
             # Done or thanks without a goodbye still does not end the call.
             ("Eso era todo, gracias.", False),
             ("No, nada más, gracias.", False),
@@ -1000,6 +1005,115 @@ class TestHangupUtterance:
     )
     def test_retract_partial_is_not_pending(self, text: str) -> None:
         assert _hangup_utterance_kind(text) == "retract"
+
+    @pytest.mark.parametrize(
+        "text",
+        [
+            # A farewell phrase with when the two will talk again. Each one kept the call up: only a bare
+            # "see you" / "see ya" closed a turn, and "nos vemos" only as the whole utterance.
+            "see you later",
+            "Thanks, see you later.",
+            "see you soon",
+            "bye, see you later",
+            "see you tomorrow",
+            "talk to you later",
+            "Okay, thank you. Talk to you soon.",
+            "See you then.",
+            "See you on Monday.",
+            "Catch you later.",
+            "Talk soon.",
+            "Thanks a lot, I'll see you tomorrow.",
+            "Perfect see you later",
+            "hasta mañana",
+            "Vale, gracias, hasta mañana.",
+            "Muchas gracias hasta mañana",
+            "Hasta la próxima.",
+            "Gracias, nos vemos.",
+            "Chao, nos vemos.",
+            "Nos vemos mañana.",
+            "Vale, nos vemos el lunes.",
+            "Gràcies, fins demà.",
+            # Already goodbyes, and still: a bare "see you", and a closing before it.
+            "see you",
+            "Thanks, see you.",
+            "Perfect see you",
+            "Thank you so much see you",
+            "Have a good day see you",
+            "Muchas gracias hasta luego",
+        ],
+    )
+    def test_a_farewell_phrase_closes_the_turn(self, text: str) -> None:
+        assert _hangup_utterance_kind(text) == "goodbye"
+        assert _caller_ends_call(text)
+
+    @pytest.mark.parametrize(
+        "text",
+        [
+            # "see you" / "hasta" / "nos vemos" inside a sentence, asked, or followed by a request: not a goodbye
+            # before, and not now that "see you later" and "hasta mañana" are.
+            "see you at the store?",
+            "See you at the store.",
+            "I'll see you're right",
+            "I want to see you later.",
+            "Can I see you tomorrow",
+            "The doctor will see you tomorrow.",
+            "See you in court.",
+            "see you later?",
+            "See you later, wait.",
+            "Hasta luego, espera.",
+            "Tengo hasta mañana.",
+            "El plazo es hasta mañana.",
+            "No abren hasta el lunes.",
+            "Si quieres nos vemos mañana.",
+            "Te lo doy si nos vemos mañana.",
+            "Nos vemos en la tienda.",
+            "Ya no nos vemos.",
+        ],
+    )
+    def test_a_farewell_phrase_inside_a_sentence_is_not_a_goodbye(self, text: str) -> None:
+        assert _hangup_utterance_kind(text) == "retract"
+
+    @pytest.mark.parametrize(
+        ("text", "ends"),
+        [
+            # Not a goodbye before either: the farewell is someone else's, or a mention.
+            ("I want to see you later.", False),
+            ("Tengo hasta mañana.", False),
+            ("The doctor will see you tomorrow.", False),
+            ("Nos vemos en la tienda.", False),
+            # A rising "Bye?" was always accepted by the hangup gate; so is "See you later?" now.
+            ("Bye?", True),
+            ("See you later?", True),
+        ],
+    )
+    def test_the_hangup_gate_on_farewell_phrases(self, text: str, ends: bool) -> None:
+        assert _caller_ends_call(text) is ends
+
+    @pytest.mark.parametrize(
+        "text",
+        # Bare "see you" after words that make it the object of a sentence was a goodbye.
+        ["I want to see you", "Nice to see you.", "Can I see you", "Let me see you"],
+    )
+    def test_see_you_tied_into_a_sentence_is_not_a_goodbye(self, text: str) -> None:
+        assert _hangup_utterance_kind(text) == "retract"
+        assert not _caller_ends_call(text)
+
+    @pytest.mark.parametrize(
+        ("text", "kind"),
+        [
+            # Partials of a farewell phrase are still growing into a goodbye.
+            ("see you la", "pending"),
+            ("thanks see you to", "pending"),
+            ("vale hasta ma", "pending"),
+            # As before: a bare growing word, an acknowledgement, a word that is no farewell.
+            ("see", "pending"),
+            ("Al", "pending"),
+            ("see you at", "retract"),
+            ("no", "retract"),
+        ],
+    )
+    def test_farewell_phrase_partials(self, text: str, kind: str) -> None:
+        assert _hangup_utterance_kind(text) == kind
 
 
 class TestHangupFillerAndRearm:
