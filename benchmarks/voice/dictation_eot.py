@@ -13,11 +13,14 @@ Zero speculative starts is recorded as not exercised.
 One extra clip is mixed with pink noise at 8 dB SNR. That is one sample.
 PCM energy is not a transcript.
 
-Each clip's row is the first turn it produced: that turn's timings and its
-committed text. The driver waits for the clip's turns to end before the next
-clip, and records where each clip starts in the commits and metrics, so a clip
-Flux splits into several turns keeps its later fragments (``fragments``,
+Each clip's row is the first turn it produced: that turn's timings and the
+text it committed, before any later commit merged into it. The driver waits for
+the clip's turns to end before the next clip, and records where each clip
+starts in the commits and metrics, so a clip Flux splits into several turns
+keeps its later fragments (``fragments``, the lines as finally shown, and
 ``turns``) instead of handing them to the next clip.
+
+A run that timed out or reported a session error exits 1.
 
     TIMBAL_VOICE_DICTATION=1 uv run python benchmarks/voice/dictation_eot.py
 
@@ -110,17 +113,36 @@ def words(text: str) -> list[str]:
     return re.findall(r"[\w']+", text.casefold())
 
 
+def spelled_letters(transcript: str, letters: tuple[str, ...]) -> list[str]:
+    """The letters a transcript spells, however the recognizer wrote the spelling.
+
+    ``J, O, N`` (single letters), ``JON`` (an all-caps run) and ``Jon`` or ``Jones`` (the
+    spelled word, or its start) all count letter by letter. Letters inside other words do
+    not: the ``e`` in ``the`` is not the spelled E.
+    """
+    whole = "".join(letters)
+    out: list[str] = []
+    for token in re.findall(r"[\w']+", transcript):
+        low = token.casefold()
+        if len(token) == 1 or (len(token) > 1 and token.isupper()) or whole.startswith(low):
+            out.extend(low)
+    return out
+
+
 def recall(kind: str, transcript: str) -> float:
     """Share of the expected words the transcript has, each counted as often as it is expected.
 
     Whole words only: the letter ``e`` of a spelled name is not in ``the``. Three of
-    the four ``five``s is three hits, not four.
+    the four ``five``s is three hits, not four. A spelled clip is scored on the letters
+    the transcript spells (``spelled_letters``).
     """
-    wanted = Counter(EXPECTED[kind])
+    expected = EXPECTED[kind]
+    wanted = Counter(expected)
     total = sum(wanted.values())
     if not total:
         return 1.0
-    have = Counter(words(transcript))
+    spelled = all(len(word) == 1 for word in expected)
+    have = Counter(spelled_letters(transcript, expected) if spelled else words(transcript))
     return round(sum(min(n, have[word]) for word, n in wanted.items()) / total, 3)
 
 
@@ -306,13 +328,16 @@ def _rows(runs: list[dict[str, Any]], *, patience: bool) -> dict[str, Any]:
             continue
         for window in clip_windows(run):
             kind = window["label"]
-            if kind not in grouped or not window["metrics"]:
+            if kind not in grouped:
                 continue
             # The clip's first turn: its timings, and the text it committed. A premature
-            # cut shows up there as missing words; the rest of the clip is in ``fragments``.
-            metric = window["metrics"][0]
+            # cut shows up there as missing words. A later commit can merge the rest into
+            # that line (``replace``), which would hide the cut, so the score is on the
+            # first commit as it arrived; the lines as finally shown are ``fragments``.
+            # A clip no turn answered stays a row (no timings, ``turns`` 0); its wait is in ``timeouts``.
+            metric = window["metrics"][0] if window["metrics"] else {}
             lines = bubbles(window["commits"])
-            text = lines[0] if lines else ""
+            text = next((c["text"] for c in window["commits"] if c.get("text")), "")
             grouped[kind].append(
                 {
                     "speech_end_to_transcript_ms": metric.get("speech_end_to_transcript_ms"),
@@ -399,6 +424,8 @@ async def run_dictation(out_dir: Path | None = None) -> dict[str, Any]:
             "commits": noisy.get("commits"),
             "metrics": noisy.get("metrics"),
             "recall": recall("digits", " ".join(bubbles(noisy.get("commits") or []))),
+            "timeouts": noisy.get("timeouts"),
+            "errors": noisy.get("errors"),
         },
         "runs": runs,
     }
@@ -415,6 +442,13 @@ async def run_dictation(out_dir: Path | None = None) -> dict[str, Any]:
         report.pop("artifact_dir", None)
         report["artifact_error"] = str(exc)
     return report
+
+
+def failed_calls(report: dict[str, Any]) -> list[str]:
+    """Calls that timed out (a turn, a clip settling, the session wall) or reported a session error."""
+    calls = [*report.get("runs", []), {"name": "speculation_resume", **report.get("speculation", {})}]
+    calls.append({"name": "digits_snr8", **report.get("noise_snr8_n1", {})})
+    return [call["name"] for call in calls if call.get("timeouts") or call.get("errors")]
 
 
 def main() -> int:
@@ -435,8 +469,11 @@ def main() -> int:
         "baseline_digits": report["baseline"]["digits"]["speech_end_to_transcript_ms"],
         "patience_digits": report["entity_patience"]["digits"]["speech_end_to_transcript_ms"],
         "artifact_dir": report.get("artifact_dir"),
+        "failed_calls": failed_calls(report),
     }
     print(json.dumps(summary, indent=2))  # noqa: T201
+    if summary["failed_calls"]:
+        return 1
     return 0 if exercised else 3
 
 

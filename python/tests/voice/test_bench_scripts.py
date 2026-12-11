@@ -83,6 +83,77 @@ class TestDictation:
         assert name["speech_end_to_transcript_ms"] == 400
         assert name["recall"] == 1.0
 
+    def test_a_cut_merged_back_by_a_replace_still_scores_as_cut(self, dictation: ModuleType) -> None:
+        # The first turn ended at "four one five," (interrupted); the session then merged the rest into
+        # that line. Its timings are the cut turn's, so its text must be the cut text too.
+        run = {
+            "patience": False,
+            "speculative": False,
+            "commits": [
+                {"text": "What time is it?", "replace": False},
+                {"text": "My number is four one five,", "replace": False},
+                {"text": dictation.CLIPS["digits"], "replace": True},
+            ],
+            "metrics": [_metric(100), {**_metric(150), "interrupted": True}, _metric(900)],
+            "clip_starts": [
+                {"label": "control", "commit": 0, "metric": 0},
+                {"label": "digits", "commit": 1, "metric": 1},
+            ],
+        }
+        digits = dictation._rows([run], patience=False)["digits"]["recall"][0]
+        assert digits["speech_end_to_transcript_ms"] == 150
+        assert digits["transcript"] == "My number is four one five,"
+        assert digits["recall"] == 0.3
+        assert digits["fragments"] == [dictation.CLIPS["digits"]]
+
+    def test_a_clip_no_turn_answered_is_still_a_row(self, dictation: ModuleType) -> None:
+        run = {
+            "patience": False,
+            "speculative": False,
+            "commits": [{"text": "What time is it?"}, {"text": "The name is J, O, N, um, E, S."}],
+            "metrics": [_metric(100), _metric(400)],
+            "clip_starts": [
+                {"label": "control", "commit": 0, "metric": 0},
+                {"label": "digits", "commit": 1, "metric": 1},
+                {"label": "name", "commit": 1, "metric": 1},
+            ],
+        }
+        digits = dictation._rows([run], patience=False)["digits"]["recall"]
+        assert digits == [
+            {
+                "speech_end_to_transcript_ms": None,
+                "eou_to_llm_first_token_ms": None,
+                "eou_to_first_audio_ms": None,
+                "recall": 0.0,
+                "transcript": "",
+                "fragments": [],
+                "turns": 0,
+            }
+        ]
+
+    def test_a_spelling_scores_however_the_recognizer_wrote_it(self, dictation: ModuleType) -> None:
+        for whole in ("The name is JON, um, ES.", "The name is Jones.", "The name is J.O.N.E.S."):
+            assert dictation.recall("name", whole) == 1.0, whole
+        for cut in ("The name is JON", "The name is Jon", "The name is J, O, N"):
+            assert dictation.recall("name", cut) == 0.6, cut
+
+    def test_a_timed_out_call_fails_the_run(self, dictation: ModuleType, monkeypatch: pytest.MonkeyPatch) -> None:
+        stage = {"n": 0, "min": None, "median": None, "max": None, "p90": None, "p99": None, "note": "no samples"}
+
+        async def run_dictation() -> dict:
+            return {
+                "speculation": {"exercised": True, "started": 1, "discarded": 1, "timeouts": [], "errors": []},
+                "noise_snr8_n1": {"recall": 1.0, "timeouts": [], "errors": []},
+                "baseline": {"digits": {"speech_end_to_transcript_ms": stage}},
+                "entity_patience": {"digits": {"speech_end_to_transcript_ms": stage}},
+                "runs": [{"name": "baseline_0", "timeouts": ["digits settle"], "errors": []}],
+            }
+
+        monkeypatch.setenv(dictation.FLAG, "1")
+        monkeypatch.setattr(dictation.gate, "missing_provider_keys", lambda: [])
+        monkeypatch.setattr(dictation, "run_dictation", run_dictation)
+        assert dictation.main() == 1
+
     def test_a_replace_commit_rewrites_the_line_and_empty_text_drops_it(self, dictation: ModuleType) -> None:
         commits = [
             {"text": "four one", "replace": False},
