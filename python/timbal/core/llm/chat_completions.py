@@ -13,7 +13,7 @@ from typing import TYPE_CHECKING, Any
 from ...types.message import Message
 from ...utils import transform_schema
 from .auto import AUTO_PROVIDER, auto_metadata
-from .prompt_cache import apply_openai_prompt_cache_key, openai_chat_system_message
+from .prompt_cache import SystemPrompt, apply_openai_prompt_cache_key, openai_chat_system_message
 
 if TYPE_CHECKING:
     from pydantic import BaseModel
@@ -158,7 +158,7 @@ def prepare_chat_completions_request(
     client: Any,
     model_name: str,
     request_headers: dict[str, str],
-    system_prompt: str | None,
+    system_prompt: str | SystemPrompt | None,
     messages: list[Message],
     tools: "list[Runnable] | None",
     max_tokens: int | None,

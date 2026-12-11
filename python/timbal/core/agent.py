@@ -6280,7 +6280,7 @@ If the file is relevant for the user query, USE the `read_skill` tool to get its
                                 sections_state = repinned
                                 system_prompt = self._sections_prompt(repinned, send_name)
                                 # Rebuilt from the pin: a call keeps its per-turn facts (caller, clock, reply
-                                # language) for the rest of the turn too, after the pin's key note.
+                                # language) in the same order as on the first call.
                                 if CURRENT_VOICE_SESSION.get() is not None:
                                     system_prompt = self._voice_system_prompt(system_prompt)
 

@@ -6,7 +6,7 @@ from typing import TYPE_CHECKING, Any
 
 from ...types.message import Message
 from ...utils import transform_schema
-from .prompt_cache import anthropic_system_param
+from .prompt_cache import SystemPrompt, anthropic_system_param
 
 if TYPE_CHECKING:
     from pydantic import BaseModel
@@ -54,12 +54,43 @@ def _drop_stale_tool_references(messages: list[dict[str, Any]], offered: set[str
     return messages
 
 
+def _system_cache_control(request: dict[str, Any]) -> dict[str, Any] | None:
+    """Use a system marker only when it fits the final request's breakpoint count and TTL order."""
+    # The SDK applies extra_body after the ordinary request fields.
+    extra = request.get("extra_body") or {}
+    marker = extra.get("cache_control", request.get("cache_control"))
+    if not marker:
+        return None
+    tools = extra.get("tools", request.get("tools")) or []
+    count = sum(tool.get("cache_control") is not None for tool in tools)
+    messages = extra.get("messages", request["messages"])
+    if not isinstance(messages, (list, tuple)):
+        return None  # Scanning a one-shot SDK iterable would consume the caller's messages.
+    for message in messages:
+        content = message["content"]
+        if isinstance(content, str):
+            continue
+        if not isinstance(content, (list, tuple)):
+            return None
+        for block in content:
+            if not isinstance(block, dict):
+                return None  # The SDK also accepts its native content objects.
+            later = block.get("cache_control")
+            if later is not None:
+                # The system comes before messages. A five-minute write cannot precede a one-hour write.
+                if later.get("ttl") == "1h" and marker.get("ttl") != "1h":
+                    return None
+                count += 1
+    # Automatic caching already reserves one of the four slots.
+    return marker if count < 3 else None
+
+
 def prepare_messages_request(
     *,
     client: Any,
     model_name: str,
     request_headers: dict[str, str],
-    system_prompt: str | None,
+    system_prompt: str | SystemPrompt | None,
     messages: list[Message],
     tools: "list[Runnable] | None",
     max_tokens: int | None,
@@ -123,8 +154,11 @@ def prepare_messages_request(
     # After provider_params, so an override TTL is the breakpoint's TTL too and
     # cache_control=None stays a full opt-out (no block marker either).
     # An explicit ``system`` in provider_params is the caller's override, as before: it wins.
-    if "system" not in provider_params:
-        system = anthropic_system_param(system_prompt, anthropic_kwargs.get("cache_control"))
+    if "system" not in provider_params and "system" not in (provider_params.get("extra_body") or {}):
+        marker = None
+        if isinstance(system_prompt, SystemPrompt) and system_prompt.static and system_prompt.dynamic:
+            marker = _system_cache_control(anthropic_kwargs)
+        system = anthropic_system_param(system_prompt, marker)
         if system is not None:
             anthropic_kwargs["system"] = system
     _drop_stale_tool_references(
