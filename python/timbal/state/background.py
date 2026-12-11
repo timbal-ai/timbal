@@ -672,11 +672,18 @@ def format_user_message(events: Sequence[SessionEvent], *, steered: bool = False
     Not runtime: it is what the user said, so transcripts show it and input
     guardrails screen it. Several join into one message, oldest first.
     ``steered``: a running turn took them after a tool batch.
+
+    Its metadata names the events (``event_ids``) and when the user posted the
+    message (``posted_at``, the oldest event's :attr:`SessionEvent.posted_at`,
+    epoch seconds): a transcript can show when each message was sent, also for
+    one that waited in the queue or came back with a restored session.
     """
     from ..types.content import TextContent
     from ..types.message import USER_MESSAGE_KIND, Message
 
     metadata: dict[str, Any] = {"kind": USER_MESSAGE_KIND, "event_ids": [event.id for event in events]}
+    if events:
+        metadata["posted_at"] = min(event.posted_at for event in events)
     if steered:
         metadata["steered"] = True
     senders = [event.sent_by for event in events if event.sent_by is not None]
