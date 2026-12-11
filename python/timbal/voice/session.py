@@ -1912,6 +1912,14 @@ class VoiceSession:
         """True if the agent is generating OR audio is still playing in the browser."""
         return self._is_speaking or self._assistant_audio_playing
 
+    def _assistant_heard_speaking(self) -> bool:
+        """The assistant is speaking as the caller hears it.
+
+        An unconfirmed speculative reply is silence: its audio is held until the caller's words are final, so a
+        "sí" to the question they just heard is an answer to it, not a backchannel over the agent.
+        """
+        return self._assistant_audio_playing or (self._is_speaking and not self._speculative_unconfirmed())
+
     # -- Public API ---------------------------------------------------------
 
     async def submit_user_text(
@@ -2891,7 +2899,7 @@ class VoiceSession:
             return False
         if (self._unheard_tail or "").strip() and self._unheard_tail_resumable:
             return False
-        if self._assistant_active:
+        if self._assistant_heard_speaking():
             return True
         if not self._last_assistant_active_at:
             return False
@@ -2905,7 +2913,7 @@ class VoiceSession:
         The reply is done and its audio has played out. While it is still
         generating or playing, its text runs ahead of what the caller heard.
         """
-        if self._assistant_audio_playing or (self._is_speaking and not self._speculative_unconfirmed()):
+        if self._assistant_heard_speaking():
             return False
         return ends_with_question(self._last_assistant_line())
 
@@ -4307,7 +4315,7 @@ class VoiceSession:
         # As the caller hears it: an unconfirmed speculative reply is silence (its audio is held), so the
         # caller's "Okay." to the question they heard is an answer, not a backchannel over the agent, and an
         # unfinished phrase is held as it would be without speculation.
-        assistant_active = self._assistant_audio_playing or (self._is_speaking and not self._speculative_unconfirmed())
+        assistant_active = self._assistant_heard_speaking()
         if assistant_active:
             self._last_assistant_active_at = max(self._last_assistant_active_at, now)
         # The last moment the caller could hear the assistant: a snapshot taken while it was active, or when
@@ -5754,6 +5762,10 @@ class VoiceSession:
         # has closed.
         if false_interrupt_followup(final_text) and self._pure_ack_keeps_the_reply(final_text):
             logger.info("stt_backchannel_ignored", text_preview=final_text[:80])
+            if self._speculative_matches(final_text):
+                # A reply started on these words (Smart Turn, while the detector decided): nothing else would
+                # confirm or discard it, and held it keeps the line busy.
+                await self._discard_speculative(reason="backchannel")
             self._settle_consumed_commit(final_text)
             return
 
