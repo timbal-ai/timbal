@@ -82,12 +82,15 @@ ORDER_1001 = re.compile(
 STALE_1002 = re.compile(
     r"(?<!\d)1002(?!\d)|\b(?:mil dos|Girona|Jordi|procesando|processing)\b|\b(?:etiqueta|label)", re.IGNORECASE
 )
-# A goodbye phrase, whole. ``que tenga(s)`` only with the wish it closes, so ``que tenga en cuenta`` is not one.
+# A goodbye phrase, whole. ``que tenga(s)`` only with the wish it closes, a few words on (``un día estupendo``,
+# ``un buen fin de semana``), so ``que tenga en cuenta`` is not one.
 FAREWELL = re.compile(
     r"\b(?:adi[oó]s|hasta luego|hasta pronto|nos vemos|good[\s-]*bye|bye"
-    r"|que tengas? (?:una? )?(?:muy )?(?:buen[oa]?s?|feliz|excelente|bonit[oa]) (?:d[ií]as?|tardes?|noches?))\b",
+    r"|que teng(?:as?|an|áis) (?:\w+ ){0,3}(?:d[ií]as?|tardes?|noches?|fin de semana|semana|suerte|viaje))\b",
     re.IGNORECASE,
 )
+# Sentence ends. A turn's text holds every model call of the turn, so two goodbyes can share one reply.
+SENTENCE_END = re.compile(r"[.!?…\n]+")
 REACTION_SECS = 0.6
 
 
@@ -241,12 +244,19 @@ class Call:
         return " ".join(e["text"] for e in self.items("agent_done", after) if e["text"])
 
     def farewells_after(self, after: float) -> list[str]:
-        """Agent replies finished after ``after`` that say goodbye.
+        """Goodbye sentences in agent replies finished after ``after``.
 
-        One reply is one farewell: ``Adiós, que tengas un buen día`` has two goodbye phrases
-        and is still a single goodbye.
+        One sentence is one farewell: ``Adiós, que tengas un buen día.`` has two goodbye
+        phrases and is a single goodbye. A reply is not: its text runs over every model
+        call of the turn, so ``¡Adiós! ¡Hasta luego!`` (a goodbye, an ``end_call`` that
+        refused, a second goodbye) is two.
         """
-        return [e["text"] for e in self.items("agent_done", after) if FAREWELL.search(e["text"] or "")]
+        return [
+            sentence.strip()
+            for e in self.items("agent_done", after)
+            for sentence in SENTENCE_END.split(e["text"] or "")
+            if FAREWELL.search(sentence)
+        ]
 
     def commit_after(self, after: float) -> float | None:
         commits = self.items("commit", after)

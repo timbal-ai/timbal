@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import importlib.util
+import re
 import sys
 from pathlib import Path
 from types import ModuleType
@@ -176,13 +177,46 @@ class TestSupportScenarios:
         assert not support.FAREWELL.search("A new byelaw for the abbey.")
         assert support.FAREWELL.search("Gracias, que tengas un buen día.")
 
-    def test_one_goodbye_reply_is_one_farewell(self, support: ModuleType) -> None:
+    def test_farewell_catches_every_goodbye_the_old_pattern_caught(self, support: ModuleType) -> None:
+        old = re.compile(r"adi[oó]s|hasta luego|hasta pronto|que tenga|nos vemos|good\s*bye|bye", re.IGNORECASE)
+        goodbyes = [
+            "¡Adiós!",
+            "Adios, que vaya bien.",
+            "¡Hasta luego!",
+            "Hasta pronto.",
+            "Nos vemos.",
+            "Goodbye!",
+            "Good-bye.",
+            "Bye-bye!",
+            "Que tenga un buen día.",
+            "Que tenga buen día.",
+            "Que tenga muy buen día.",
+            "¡Que tengas un gran día!",
+            "Que tenga un lindo día.",
+            "Gracias por llamar, que tenga un estupendo día.",
+            "Que tenga un día estupendo.",
+            "Que tengas un día genial.",
+            "Que tenga un buen fin de semana.",
+            "Que tengan un buen día.",
+            "Que tenga una excelente tarde.",
+            "Que tengas buenas noches.",
+            "¡Que tengas suerte!",
+            "Que tenga un buen viaje.",
+        ]
+        for text in goodbyes:
+            assert old.search(text), text
+            assert support.FAREWELL.search(text), text
+
+    def test_each_goodbye_sentence_is_one_farewell(self, support: ModuleType) -> None:
         call = support.Call(name="t", t0=0.0, wall0=0.0, speaker=support.Speaker(), line=None)
         call.timeline = [
             {"t": 1.0, "kind": "agent_done", "text": "El pedido está en tránsito."},
             {"t": 3.0, "kind": "agent_done", "text": "Adiós, que tengas un buen día."},
+            # One turn, two model calls: a goodbye, end_call refused, a second goodbye.
+            {"t": 5.0, "kind": "agent_done", "text": "¡Adiós! ¡Hasta luego!"},
         ]
-        assert call.farewells_after(2.0) == ["Adiós, que tengas un buen día."]
+        assert call.farewells_after(2.0) == ["Adiós, que tengas un buen día", "¡Adiós", "¡Hasta luego"]
+        assert len(call.farewells_after(4.0)) == 2
         assert support.FAREWELL.sub("", "Adiós, que tengas un buen día.").strip(" .,!¡") == ""
 
     def test_an_open_end_call_span_bounds_the_hangup_by_its_start(self, support: ModuleType) -> None:
