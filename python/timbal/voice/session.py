@@ -280,7 +280,8 @@ def _closes_utterance(commit: str, attempt: str, source: str) -> bool:
     Friday", an echo of the greeting that contains "cancel"), and the attempt's own final is still to
     come. A Smart Turn attempt was started on a partial, which its final may extend, trim or revise: one
     containing the other is that final ("book a table" → "book a table for two"; "um okay" → "Um."), and so
-    is one that respells it ("by then" → "Bye then.", "good by" → "Goodbye.").
+    is one that respells it ("by then" → "Bye then.", "si a dios" → "Sí, adiós.") or, both acknowledgements,
+    says it another way ("ok" → "Okay.", "yup" → "Yep.").
     """
     commit, attempt = (commit or "").strip(), (attempt or "").strip()
     if not commit or not attempt:
@@ -291,25 +292,29 @@ def _closes_utterance(commit: str, attempt: str, source: str) -> bool:
         return True
     if source == "eager_eot":
         return False
+    left, right = _spoken_letters(commit), _spoken_letters(attempt)
     return (
         _contains_spoken_words(commit, attempt)
         or _contains_spoken_words(attempt, commit)
-        or _respelled_utterance(commit, attempt)
+        or (_acknowledgement_only(commit, left) and _acknowledgement_only(attempt, right))
+        or (bool(left and right) and SequenceMatcher(None, left, right).ratio() >= _RESPELLED_RATIO)
     )
 
 
 # How alike two transcripts' letters must be for one to respell the other: "by then" / "Bye then." is 0.92,
-# "for" / "Four." 0.86, "Hello, hello." / "book a table" 0.2.
+# "for" / "Four." 0.86, "Hello, hello." / "book a table" 0.1.
 _RESPELLED_RATIO = 0.8
 
 
-def _respelled_utterance(a: str, b: str) -> bool:
-    """Whether ``a`` and ``b`` are one utterance the recognizer spelled two ways: their letters, without the
-    spaces and punctuation between words, nearly the same ("by then" / "Bye then.", "o k" / "OK.")."""
-    left, right = "".join(_spoken_words(a)), "".join(_spoken_words(b))
-    if not left or not right:
-        return False
-    return SequenceMatcher(None, left, right).ratio() >= _RESPELLED_RATIO
+def _spoken_letters(text: str) -> str:
+    """``text``'s words run together, folded as the hangup classifier folds them (case, accents): "Sí, adiós"
+    and "si a dios" are both ``siadios``, "o k" is ``ok``."""
+    return _normalize_spoken(text).replace(" ", "")
+
+
+def _acknowledgement_only(text: str, letters: str) -> bool:
+    """Every word an acknowledgement ("Okay.", "Sí, sí.", "yup"), also spelled out letter by letter ("o k")."""
+    return _is_ack_only(_normalize_spoken(text)) or (bool(letters) and _is_ack_only(letters))
 
 
 def _merged_deferred(prev: str, text: str) -> str:
