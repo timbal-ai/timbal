@@ -72,8 +72,29 @@ _NO_UPLOAD = (
     "TIMBAL_ORG_ID",
     "TIMBAL_APP_ID",
 )
-ORDER_1001 = re.compile(r"1001|mil uno|Ana|Barcelona|2B|empaquetad|embalad|preparad|tr[aá]nsito", re.IGNORECASE)
-FAREWELL = re.compile(r"adi[oó]s|hasta luego|hasta pronto|que tenga|nos vemos|good\s*bye|bye", re.IGNORECASE)
+# Words match whole (``semana`` is not ``Ana``, ``mil doscientos`` is not ``mil dos``); stems match at a word
+# start (``preparado``); an order number matches with no digit next to it, so ``NM1001`` counts and ``10010``
+# does not.
+ORDER_1001 = re.compile(
+    r"(?<!\d)1001(?!\d)|\b(?:mil uno|Ana|Barcelona|2B)\b|\b(?:empaquetad|embalad|preparad|tr[aá]nsito)",
+    re.IGNORECASE,
+)
+STALE_1002 = re.compile(
+    r"(?<!\d)1002(?!\d)|\b(?:mil dos|Girona|Jordi|procesando|processing)\b|\b(?:etiqueta|label)", re.IGNORECASE
+)
+# A goodbye phrase, whole. ``que tenga(s)`` only as a wish of its own and with the wish it closes a few words on
+# (``un día estupendo``, ``un buen resto del día``, ``un buen fin de semana``). A wish of its own opens a sentence,
+# a clause or a quote, or follows ``y``, ``pues`` or a wishing verb (``espero``, ``ojalá``, ``le deseo``): ``para
+# que tenga noticias en unos días`` and ``que tenga en cuenta`` are not goodbyes. Nor is a time the wish is placed
+# in (``espero que tenga noticias en unos días``, ``… tiempo esta tarde``): no goodbye puts a preposition or
+# ``esta``/``este`` before the part of the day it wishes well.
+FAREWELL = re.compile(
+    r"\b(?:adi[oó]s|hasta luego|hasta pronto|nos vemos|good[\s-]*bye|bye)\b"
+    r"|(?:^\s*|(?<=[.!?…¡¿,;:\n—«\"“])\s*|\b(?:y|pues|espero|ojal[aá]|dese(?:o|a|amos))\s+)"
+    r"que teng(?:as?|an|áis) (?:(?!(?:en|a|con|para|por|esta|este|estos|estas)\b)\w+ ){0,3}"
+    r"(?:resto (?:del?|de la) )?(?:d[ií]as?|tardes?|noches?|fin de semana|suerte|viaje)\b",
+    re.IGNORECASE,
+)
 REACTION_SECS = 0.6
 
 
@@ -210,6 +231,8 @@ class Call:
     metrics: list[dict[str, Any]] = field(default_factory=list)
     timeouts: list[str] = field(default_factory=list)
     ended: bool = False
+    # The agent's traces by run id, as its tracing provider stores them.
+    storage: dict[str, Any] = field(default_factory=dict)
 
     def now(self) -> float:
         return round(time.monotonic() - self.t0, 3)
@@ -225,6 +248,32 @@ class Call:
 
     def spoken_after(self, after: float) -> str:
         return " ".join(e["text"] for e in self.items("agent_done", after) if e["text"])
+
+    def farewells_after(self, after: float) -> list[str]:
+        """The goodbyes of agent replies finished after ``after``: one per model call that said one.
+
+        A reply's text runs over every model call of its turn, so ``¡Adiós! ¡Hasta luego!`` can be
+        two goodbyes (one, an ``end_call`` that refused, another) and ``¡Adiós! Que tengas un buen
+        día.`` one. So each reply's run is read in the trace and each of its model calls whose text
+        says goodbye is one. A reply no model call of its run said goodbye in, though it does (the
+        session's own goodbye when the model hung up without one, a cut reply's end spoken later),
+        is one. A speculative run that was discarded sent no reply, so it is never read.
+        """
+        said: dict[str, list[str]] = {}
+        for run in trace_summary(self.storage, self.wall0):
+            said[run["run_id"]] = [
+                unicodedata.normalize("NFC", span["output"] or "").strip()
+                for span in run["spans"]
+                if span["kind"] == "llm" and span["path"].count(".") == 1
+            ]
+        found: list[str] = []
+        for reply in self.items("agent_done", after):
+            goodbyes = [text for text in said.get(reply.get("run_id") or "", []) if FAREWELL.search(text)]
+            if goodbyes:
+                found.extend(goodbyes)
+            elif FAREWELL.search(reply["text"] or ""):
+                found.append(reply["text"].strip())
+        return found
 
     def commit_after(self, after: float) -> float | None:
         commits = self.items("commit", after)
@@ -317,7 +366,7 @@ def observe(event: Any, call: Call) -> None:
     elif isinstance(event, TranscriptCommitted):
         call.mark("commit", text=event.text or "", replace=event.replace)
     elif isinstance(event, AgentTextDone):
-        call.mark("agent_done", text=event.text or "")
+        call.mark("agent_done", text=event.text or "", run_id=event.run_id)
     elif isinstance(event, FillerSpoken):
         call.mark("filler", text=event.text or "")
     elif isinstance(event, SessionInterrupted):
@@ -345,8 +394,16 @@ def _record_provider_messages(stt: Any, call: Call) -> None:
     stt._handle_message = recorded
 
 
+def _model_text(output: Any) -> str | None:
+    """The text a model call returned. Its tool calls and thinking are not text."""
+    if output is None:
+        return None
+    collect = getattr(output, "collect_text", None)
+    return collect() if callable(collect) else str(output)
+
+
 def trace_summary(storage: dict[str, Any], wall0: float) -> list[dict[str, Any]]:
-    """LLM and tool spans of every run, as offsets from the call start."""
+    """LLM and tool spans of every run, as offsets from the call start. A model call keeps its text whole."""
     runs: list[dict[str, Any]] = []
     for run_id, trace in storage.items():
         spans = []
@@ -364,7 +421,7 @@ def trace_summary(storage: dict[str, Any], wall0: float) -> list[dict[str, Any]]
                     "t1": None if span.t1 is None else round(span.t1 / 1000 - wall0, 3),
                     "status": None if status is None else f"{status.code}/{getattr(status, 'reason', None)}",
                     "ttft": (span.metadata or {}).get("ttft"),
-                    "output": None if is_llm else str(span.output)[:120],
+                    "output": _model_text(span.output) if is_llm else str(span.output)[:120],
                 }
             )
         spans.sort(key=lambda s: s["t0"])
@@ -374,12 +431,38 @@ def trace_summary(storage: dict[str, Any], wall0: float) -> list[dict[str, Any]]
 
 
 def llm_calls_after_committed_hangup(runs: list[dict[str, Any]]) -> int:
+    """LLM calls a run started after its ``end_call`` committed the hangup.
+
+    An ``end_call`` span still open has no end time; its start bounds the hangup then, since
+    the model had already asked to hang up.
+    """
     count = 0
     for run in runs:
         done = [s for s in run["spans"] if s["path"].endswith("end_call") and "Ending the call" in (s["output"] or "")]
         if done:
-            count += sum(1 for s in run["spans"] if s["kind"] == "llm" and s["t0"] >= done[0]["t1"])
+            hangup = done[0]["t1"] if done[0]["t1"] is not None else done[0]["t0"]
+            count += sum(1 for s in run["spans"] if s["kind"] == "llm" and s["t0"] >= hangup)
     return count
+
+
+def task_failures(outcomes: dict[str, Any], *, started: bool, finished: bool) -> list[str]:
+    """What the call's own tasks say went wrong. A script that raised or never finished is not a pass.
+
+    ``outcomes`` maps a task's label to what ``asyncio.gather(..., return_exceptions=True)``
+    returned for it. A task this harness cancelled (the acks loop, a script past the wall
+    clock) is not an error by itself: a script that did not finish is reported as that.
+    """
+    raised = {
+        label: result
+        for label, result in outcomes.items()
+        if isinstance(result, BaseException) and not isinstance(result, asyncio.CancelledError)
+    }
+    fails = [f"{label} raised {type(result).__name__}: {result}" for label, result in raised.items()]
+    if not started:
+        fails.append("the session never started, so the scenario script never ran")
+    elif not finished and "scenario script" not in raised:
+        fails.append("scenario script did not finish")
+    return fails
 
 
 def write_call_wav(path: Path, mic: bytes, out: bytes) -> None:
@@ -407,11 +490,11 @@ async def sc_session_replay(call: Call, clips: dict[str, bytes]) -> list[str]:
         if call.ended:
             return [f"call ended after {text!r}"]
     before_bye = call.now()
-    if FAREWELL.search(call.spoken_after(0)):
+    if call.farewells_after(0):
         fails.append(f"farewell before the caller said goodbye: {call.spoken_after(0)!r}")
     await call.say(clips, "Adiós.")
     await call.wait(lambda: call.ended, 15, "hangup after Adiós")
-    if len(FAREWELL.findall(call.spoken_after(before_bye))) != 1:
+    if len(call.farewells_after(before_bye)) != 1:
         fails.append(f"farewell count after Adiós: {call.spoken_after(before_bye)!r}")
     return fails
 
@@ -427,7 +510,7 @@ async def sc_adios_alright(call: Call, clips: dict[str, bytes]) -> list[str]:
     fails = []
     if not call.ended:
         fails.append("the acknowledgement kept the call up")
-    farewells = FAREWELL.findall(call.spoken_after(bye))
+    farewells = call.farewells_after(bye)
     if len(farewells) != 1:
         fails.append(f"farewell count {len(farewells)}: {call.spoken_after(bye)!r}")
     answer = FAREWELL.sub("", call.answer_to(ack)).strip(" .,!¡")
@@ -458,7 +541,7 @@ async def sc_adios_wait(call: Call, clips: dict[str, bytes]) -> list[str]:
     await call.wait(lambda: call.ended, 15, "hangup after second goodbye")
     if not call.ended:
         fails.append("second goodbye did not hang up")
-    if len(FAREWELL.findall(call.spoken_after(second))) > 1:
+    if len(call.farewells_after(second)) > 1:
         fails.append(f"more than one farewell at the end: {call.spoken_after(second)!r}")
     return fails
 
@@ -473,7 +556,7 @@ async def sc_slow_lookup_interrupted(call: Call, clips: dict[str, bytes]) -> lis
     await asyncio.sleep(SLOW_WAIT_SECS)
     fails = []
     after = call.spoken_after(barge)
-    if re.search(r"Girona|Jordi|procesando|processing|etiqueta|label|mil dos|1002", after, re.IGNORECASE):
+    if STALE_1002.search(after):
         fails.append(f"stale order 1002 result spoken after the interruption: {after!r}")
     if not ORDER_1001.search(call.answer_to(barge)):
         fails.append(f"new request not answered: {call.answer_to(barge)!r}")
@@ -592,11 +675,12 @@ async def run_scenario(name: str, clips: dict[str, bytes], args: argparse.Namesp
 
     speaker = Speaker()
     line = Line(speaker, noise_dbfs=args.noise_dbfs, echo_db=args.echo_db)
-    call = Call(name=name, t0=time.monotonic(), wall0=time.time(), speaker=speaker, line=line)
+    call = Call(name=name, t0=time.monotonic(), wall0=time.time(), speaker=speaker, line=line, storage=storage)
     _record_provider_messages(session.stt, call)
     _configure_logs(dest / f"{name}.log.jsonl", args.log_level)
     bursts = [noise_burst(0.3, -14, seed) for seed in (1, 2)]
     fails: list[str] = []
+    script_finished = False
 
     async def acks() -> None:
         while True:
@@ -604,12 +688,14 @@ async def run_scenario(name: str, clips: dict[str, bytes], args: argparse.Namesp
             session.playback.on_playback_ack(speaker.played_ms)
 
     async def drive() -> None:
+        nonlocal script_finished
         script = SCENARIOS[name]
         try:
             if name == "noise_then_barge":
                 fails.extend(await script(call, clips, bursts))
             else:
                 fails.extend(await script(call, clips))
+            script_finished = True
         finally:
             await asyncio.sleep(0.5)
             line.stopped = True
@@ -617,6 +703,7 @@ async def run_scenario(name: str, clips: dict[str, bytes], args: argparse.Namesp
                 await session.close()
 
     tasks: list[asyncio.Task[Any]] = []
+    outcomes: list[Any] = []
     try:
         async with asyncio.timeout(args.timeout):
             async with aclosing(session.run(line.stream())) as stream:
@@ -638,10 +725,18 @@ async def run_scenario(name: str, clips: dict[str, bytes], args: argparse.Namesp
         for task in tasks:
             if not task.done():
                 task.cancel()
-        await asyncio.gather(*tasks, return_exceptions=True)
+        outcomes = await asyncio.gather(*tasks, return_exceptions=True)
         if not session.closed:
             await session.close()
 
+    # A script that raises leaves ``fails`` empty; without this it would read as a pass.
+    fails.extend(
+        task_failures(
+            dict(zip(("playback acks", "scenario script"), outcomes, strict=False)),
+            started=bool(tasks),
+            finished=script_finished,
+        )
+    )
     runs = trace_summary(storage, call.wall0)
     after_hangup = llm_calls_after_committed_hangup(runs)
     if after_hangup:

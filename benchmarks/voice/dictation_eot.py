@@ -13,6 +13,15 @@ Zero speculative starts is recorded as not exercised.
 One extra clip is mixed with pink noise at 8 dB SNR. That is one sample.
 PCM energy is not a transcript.
 
+Each clip's row is the first turn it produced: that turn's timings and the
+text it committed, before any later commit merged into it. The driver waits for
+the clip's turns to end before the next clip, and records where each clip
+starts in the commits and metrics, so a clip Flux splits into several turns
+keeps its later fragments (``fragments``, the lines as finally shown, and
+``turns``) instead of handing them to the next clip.
+
+A run that timed out or reported a session error exits 1.
+
     TIMBAL_VOICE_DICTATION=1 uv run python benchmarks/voice/dictation_eot.py
 
 Missing ``OPENAI_API_KEY``, ``DEEPGRAM_API_KEY``, or ``ELEVENLABS_API_KEY``
@@ -24,9 +33,11 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import re
 import shutil
 import sys
 import time
+from collections import Counter
 from pathlib import Path
 from typing import Any
 
@@ -42,6 +53,8 @@ from timbal.voice import (
     AudioOutputConfig,
     SessionStarted,
     SpeculativeGeneration,
+    TranscriptCommitted,
+    TurnMetricsEvent,
     VoiceSession,
     resolve_stt,
 )
@@ -62,10 +75,13 @@ CLIPS = {
 }
 EXPECTED = {
     "control": ("time",),
-    "digits": ("four", "one", "five", "five", "five", "oh", "one", "nine", "nine"),
+    "digits": ("four", "one", "five", "five", "five", "five", "oh", "one", "nine", "nine"),
     "name": ("j", "o", "n", "e", "s"),
 }
 RESUME = ("My account number is", "four one five, actually nine.")
+SETTLE_QUIET_SECS = 1.5
+"""A clip's turns are over once its last commit has its turn's metrics and nothing new came for this long."""
+SETTLE_LIMIT_SECS = 20.0
 
 
 def summarize_stage(samples: list[float]) -> dict[str, Any]:
@@ -92,12 +108,78 @@ def summarize_stage(samples: list[float]) -> dict[str, Any]:
     return row
 
 
+def words(text: str) -> list[str]:
+    """Casefolded words. ``J, O, N`` is three words; ``name's`` is one, not ``name`` and ``s``."""
+    return re.findall(r"[\w']+", text.casefold())
+
+
+def spelled_letters(transcript: str, letters: tuple[str, ...]) -> list[str]:
+    """The letters a transcript spells, however the recognizer wrote the spelling.
+
+    ``J, O, N`` (single letters), ``JON`` (an all-caps run) and ``Jon`` or ``Jones`` (the
+    spelled word, or its start) all count letter by letter. Letters inside other words do
+    not: the ``e`` in ``the`` is not the spelled E.
+    """
+    whole = "".join(letters)
+    out: list[str] = []
+    for token in re.findall(r"[\w']+", transcript):
+        low = token.casefold()
+        if len(token) == 1 or (len(token) > 1 and token.isupper()) or whole.startswith(low):
+            out.extend(low)
+    return out
+
+
 def recall(kind: str, transcript: str) -> float:
-    words = transcript.casefold()
-    wanted = EXPECTED[kind]
-    if not wanted:
+    """Share of the expected words the transcript has, each counted as often as it is expected.
+
+    Whole words only: the letter ``e`` of a spelled name is not in ``the``. Three of
+    the four ``five``s is three hits, not four. A spelled clip is scored on the letters
+    the transcript spells (``spelled_letters``).
+    """
+    expected = EXPECTED[kind]
+    wanted = Counter(expected)
+    total = sum(wanted.values())
+    if not total:
         return 1.0
-    return round(sum(1 for word in wanted if word in words) / len(wanted), 3)
+    spelled = all(len(word) == 1 for word in expected)
+    have = Counter(spelled_letters(transcript, expected) if spelled else words(transcript))
+    return round(sum(min(n, have[word]) for word, n in wanted.items()) / total, 3)
+
+
+def bubbles(commits: list[dict[str, Any]]) -> list[str]:
+    """The user's lines as the client shows them: a ``replace`` commit rewrites the last one, empty text drops it."""
+    lines: list[str] = []
+    for commit in commits:
+        text = commit.get("text") or ""
+        if commit.get("replace") and lines:
+            lines.pop()
+        if text:
+            lines.append(text)
+    return lines
+
+
+def clip_windows(run: dict[str, Any]) -> list[dict[str, Any]]:
+    """Each clip's commits and metrics: what arrived from its start to the next clip's start.
+
+    ``clip_starts`` holds how many commits and metrics the call had when the driver began
+    each clip. A run without it (one clip, as the noise call) is one window.
+    """
+    commits = list(run.get("commits") or [])
+    metrics = list(run.get("metrics") or [])
+    starts = list(run.get("clip_starts") or [])
+    if not starts:
+        return [{"label": None, "commits": commits, "metrics": metrics}]
+    windows = []
+    for index, start in enumerate(starts):
+        end = starts[index + 1] if index + 1 < len(starts) else {"commit": len(commits), "metric": len(metrics)}
+        windows.append(
+            {
+                "label": start["label"],
+                "commits": commits[start["commit"] : end["commit"]],
+                "metrics": metrics[start["metric"] : end["metric"]],
+            }
+        )
+    return windows
 
 
 def at_snr(pcm: bytes, snr_db: float) -> bytes:
@@ -147,20 +229,41 @@ async def _one_session(
     state.stt_name = type(session.stt).__name__
     state.tts_name = type(session.tts).__name__
 
+    clip_starts: list[dict[str, Any]] = []
+    # When the last commit that starts a turn, and the last turn's metrics, arrived.
+    last = {"commit": 0.0, "metric": 0.0}
+
     async def ack_loop() -> None:
         while True:
             await asyncio.sleep(0.25)
             session.playback.on_playback_ack(playback.played_ms)
 
+    async def settle(label: str) -> None:
+        """Until the clip's last turn has ended and nothing new came for ``SETTLE_QUIET_SECS``.
+
+        A clip Flux splits commits again after the first turn's metrics; moving on then
+        would hand that fragment and its metrics to the next clip.
+        """
+        deadline = time.monotonic() + SETTLE_LIMIT_SECS
+        while True:
+            now = time.monotonic()
+            if last["metric"] >= last["commit"] and now - max(last.values()) >= SETTLE_QUIET_SECS:
+                return
+            if now > deadline:
+                state.timeouts.append(f"{label} settle")
+                return
+            await asyncio.sleep(0.05)
+
     async def drive() -> None:
         try:
             for label, pcm in turns:
                 before = len(state.metrics)
+                clip_starts.append({"label": label, "commit": len(state.commits), "metric": before})
                 state.marks[f"{label}_say"] = time.monotonic()
                 await gate._say(feeder, pcm)
                 state.marks[f"{label}_silent"] = time.monotonic()
                 await gate._wait(lambda before=before: len(state.metrics) > before, 25, label, state)
-                await asyncio.sleep(0.3)
+                await settle(label)
             state.script_finished = True
         finally:
             feeder.stop()
@@ -176,6 +279,10 @@ async def _one_session(
             async with aclosing(session.run(feeder.stream())) as stream:
                 async for event in stream:
                     gate.observe(event, state, playback)
+                    if isinstance(event, TranscriptCommitted) and event.text:
+                        last["commit"] = time.monotonic()
+                    elif isinstance(event, TurnMetricsEvent):
+                        last["metric"] = time.monotonic()
                     if isinstance(event, SessionStarted) and driver is None:
                         acker = asyncio.create_task(ack_loop())
                         driver = asyncio.create_task(drive())
@@ -201,8 +308,10 @@ async def _one_session(
         "eager_eot_threshold": session.audio_input.extra.get("eager_eot_threshold"),
         "commits": state.commits,
         "metrics": state.metrics,
+        "clip_starts": clip_starts,
         "timeouts": state.timeouts,
         "errors": state.errors,
+        "script_finished": state.script_finished,
         "wav": str(wav),
         "speculative_started": max((m.get("speculative_generations_started") or 0) for m in state.metrics)
         if state.metrics
@@ -218,13 +327,18 @@ def _rows(runs: list[dict[str, Any]], *, patience: bool) -> dict[str, Any]:
     for run in runs:
         if run["patience"] is not patience or run["speculative"]:
             continue
-        metrics = list(run["metrics"])
-        commits = [c["text"] for c in run["commits"]]
-        for index, kind in enumerate(CLIPS):
-            if index >= len(metrics):
+        for window in clip_windows(run):
+            kind = window["label"]
+            if kind not in grouped:
                 continue
-            metric = metrics[index]
-            text = commits[index] if index < len(commits) else ""
+            # The clip's first turn: its timings, and the text it committed. A premature
+            # cut shows up there as missing words. A later commit can merge the rest into
+            # that line (``replace``), which would hide the cut, so the score is on the
+            # first commit as it arrived; the lines as finally shown are ``fragments``.
+            # A clip no turn answered stays a row (no timings, ``turns`` 0); its wait is in ``timeouts``.
+            metric = window["metrics"][0] if window["metrics"] else {}
+            lines = bubbles(window["commits"])
+            text = next((c["text"] for c in window["commits"] if c.get("text")), "")
             grouped[kind].append(
                 {
                     "speech_end_to_transcript_ms": metric.get("speech_end_to_transcript_ms"),
@@ -232,6 +346,8 @@ def _rows(runs: list[dict[str, Any]], *, patience: bool) -> dict[str, Any]:
                     "eou_to_first_audio_ms": metric.get("eou_to_first_audio_ms"),
                     "recall": recall(kind, text),
                     "transcript": text,
+                    "fragments": lines,
+                    "turns": len(window["metrics"]),
                 }
             )
     summary = {}
@@ -303,12 +419,16 @@ async def run_dictation(out_dir: Path | None = None) -> dict[str, Any]:
             "metrics": speculation.get("metrics"),
             "timeouts": speculation.get("timeouts"),
             "errors": speculation.get("errors"),
+            "script_finished": speculation.get("script_finished"),
         },
         "noise_snr8_n1": {
             "note": "one pink-noise clip at 8 dB SNR, not a noise-robustness claim",
             "commits": noisy.get("commits"),
             "metrics": noisy.get("metrics"),
-            "recall": recall("digits", " ".join(c["text"] for c in noisy.get("commits") or [])),
+            "recall": recall("digits", " ".join(bubbles(noisy.get("commits") or []))),
+            "timeouts": noisy.get("timeouts"),
+            "errors": noisy.get("errors"),
+            "script_finished": noisy.get("script_finished"),
         },
         "runs": runs,
     }
@@ -322,8 +442,20 @@ async def run_dictation(out_dir: Path | None = None) -> dict[str, Any]:
         report["artifact_dir"] = str(target)
         (target / "report.json").write_text(json.dumps(report, indent=2) + "\n")
     except OSError as exc:
+        report.pop("artifact_dir", None)
         report["artifact_error"] = str(exc)
     return report
+
+
+def failed_calls(report: dict[str, Any]) -> list[str]:
+    """Calls that timed out (a turn, a clip settling, the session wall), reported a session error, or ended before
+    their script did: a session that never started, or a stream that closed early with no error.
+    """
+    calls = [*report.get("runs", []), {"name": "speculation_resume", **report.get("speculation", {})}]
+    calls.append({"name": "digits_snr8", **report.get("noise_snr8_n1", {})})
+    return [
+        call["name"] for call in calls if call.get("timeouts") or call.get("errors") or not call.get("script_finished")
+    ]
 
 
 def main() -> int:
@@ -344,8 +476,11 @@ def main() -> int:
         "baseline_digits": report["baseline"]["digits"]["speech_end_to_transcript_ms"],
         "patience_digits": report["entity_patience"]["digits"]["speech_end_to_transcript_ms"],
         "artifact_dir": report.get("artifact_dir"),
+        "failed_calls": failed_calls(report),
     }
     print(json.dumps(summary, indent=2))  # noqa: T201
+    if summary["failed_calls"]:
+        return 1
     return 0 if exercised else 3
 
 

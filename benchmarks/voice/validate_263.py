@@ -7,7 +7,9 @@ second recognizer.
     TIMBAL_VOICE_VALIDATE_263=1 uv run python benchmarks/voice/validate_263.py
 
 Missing OpenAI, Deepgram, or ElevenLabs keys exit 2 and name the key.
-Groq and Anthropic are not called.
+Groq and Anthropic are not called. A call that timed out or reported a session
+error fails the run, as do a leaked tool effect, a wrong reply language and the
+canary.
 """
 
 from __future__ import annotations
@@ -29,7 +31,9 @@ if str(HERE) not in sys.path:
 
 import accept_duplex as gate
 from degrade import MicPath, active_rms, telephone_state
+from dictation_eot import bubbles
 from synth import SAMPLE_RATE, silence, synthesize_clips
+from timbal.core.speculative_gate import speculative_tool_hold_active
 from timbal.voice import (
     AudioInputConfig,
     AudioOutputConfig,
@@ -44,6 +48,8 @@ from timbal.voice.elevenlabs import ElevenLabsStreamTTS
 FLAG = "TIMBAL_VOICE_VALIDATE_263"
 ARTIFACT_DIR = Path("/opt/cursor/artifacts/voice-validate-263")
 PAUSES = (0.6, 1.0, 1.5)
+# A reply about the weather. Whole words or a word start: ``console`` is not ``sol``.
+WEATHER = re.compile(r"\bweather|\blluv|\bsol(?:ead[oa])?\b", re.IGNORECASE)
 
 _ES = frozenset(
     [
@@ -86,19 +92,23 @@ def judge_reply_language(text: str) -> str:
 
 
 def recall_digits(transcript: str) -> float:
-    """Digit recall. ``oh`` and ``zero`` count as the same word."""
+    """Digit recall over 415 555 0199, in order. ``oh`` and ``zero`` count as the same word.
+
+    Whole words: the ``one`` in ``phone`` is not a digit. Each of the four ``five``s needs
+    a word of its own.
+    """
     words = re.findall(r"[a-z0-9']+", transcript.casefold())
     folded = ["zero" if word in {"oh", "o", "zero"} else word for word in words]
-    wanted = ("four", "one", "five", "five", "five", "zero", "one", "nine", "nine")
-    blob = " ".join(folded)
+    wanted = ("four", "one", "five", "five", "five", "five", "zero", "one", "nine", "nine")
     hits = 0
     cursor = 0
     for word in wanted:
-        at = blob.find(word, cursor)
-        if at < 0:
+        try:
+            at = folded.index(word, cursor)
+        except ValueError:
             continue
         hits += 1
-        cursor = at + len(word)
+        cursor = at + 1
     return round(hits / len(wanted), 3)
 
 
@@ -207,6 +217,7 @@ async def _drive(name: str, session: VoiceSession, steps, out_dir: Path) -> dict
         "metrics": state.metrics,
         "timeouts": state.timeouts,
         "errors": state.errors,
+        "script_finished": state.script_finished,
         "wav": str(wav),
         "hint": session.audio_input.language,
         "reply_language": session.reply_language,
@@ -214,17 +225,86 @@ async def _drive(name: str, session: VoiceSession, steps, out_dir: Path) -> dict
     }
 
 
-def _effects() -> tuple[list[str], Any]:
-    seen: list[str] = []
+def _turn_unconfirmed() -> bool:
+    """Whether the turn running this tool call has not been confirmed yet.
+
+    The turn's own gate says so when the session installed one. A speculative attempt the
+    session still holds unsettled says so too: a speculative turn whose tools run without a
+    gate is the regression this probe is for, and no gate means none to ask.
+    """
+    if speculative_tool_hold_active():
+        return True
+    session = current_voice_session()
+    attempt = getattr(session, "_speculative_attempt", None) if session is not None else None
+    return attempt is not None and not attempt.settled
+
+
+def committed_text(commits: list[dict[str, Any]]) -> str:
+    """The caller's lines as finally committed: a line a later ``replace`` merged or dropped is not read twice."""
+    return " ".join(bubbles(commits))
+
+
+def failed_calls(rows: list[dict[str, Any]]) -> list[str]:
+    """Calls that timed out, reported a session error, or ended before their script did (a session that never
+    started, a stream that closed early with no error).
+    """
+    return [row["name"] for row in rows if row.get("timeouts") or row.get("errors") or not row.get("script_finished")]
+
+
+async def _wait_while_speaking(state: gate.CallState, pred, idle_secs: float, what: str) -> bool:
+    """Until ``pred()``, timing out only once no agent audio has arrived for ``idle_secs``.
+
+    A long reply's end (its ``AgentTextDone``) comes only once all of it is synthesized, so a slow voice can put it
+    past any fixed wait. A slow voice still sends audio; a stalled turn sends none. The call's wall clock still caps it.
+    """
+    heard, since = len(state.audio), time.monotonic()
+    while not pred():
+        if len(state.audio) != heard:
+            heard, since = len(state.audio), time.monotonic()
+        elif time.monotonic() - since > idle_secs:
+            state.timeouts.append(what)
+            return False
+        await asyncio.sleep(0.05)
+    return True
+
+
+def _effects() -> tuple[list[dict[str, Any]], Any]:
+    """A side-effecting tool that notes every start of its handler, and whether its own turn was confirmed.
+
+    The session holds a speculative turn's tool calls until the turn is confirmed, and a discard
+    cancels the wait (``timbal.core.speculative_gate``). A handler that starts while its turn is
+    unconfirmed is the leak: a real tool would act on words the caller may still take back. This
+    one holds then and applies nothing. A call after confirmation is the effect the caller asked
+    for, and it is not an escape, whatever was discarded before it.
+    """
+    calls: list[dict[str, Any]] = []
 
     async def note_account(account: str = "") -> str:
         """Record an account number. Call only after the caller finishes."""
-        seen.append(account)
-        session = current_voice_session()
-        speculative = bool(session and session._speculative_attempt and not session._speculative_attempt.settled)
-        return f"noted {account}" if not speculative else "held"
+        unconfirmed = _turn_unconfirmed()
+        calls.append({"account": account, "before_confirmation": unconfirmed})
+        return "held" if unconfirmed else f"noted {account}"
 
-    return seen, note_account
+    return calls, note_account
+
+
+def _publish(report: dict[str, Any], out_dir: Path, filename: str) -> None:
+    """Copy the run's JSON and WAV files to ``ARTIFACT_DIR``.
+
+    Runs after the paid calls: a missing or read-only artifact dir is noted in the report
+    (``artifact_error``), never raised.
+    """
+    target = ARTIFACT_DIR / out_dir.name
+    try:
+        target.mkdir(parents=True, exist_ok=True)
+        for path in out_dir.iterdir():
+            if path.suffix in {".json", ".wav"}:
+                shutil.copy2(path, target / path.name)
+        report["artifact_dir"] = str(target)
+        (target / filename).write_text(json.dumps(report, indent=2) + "\n")
+    except OSError as exc:
+        report.pop("artifact_dir", None)
+        report["artifact_error"] = str(exc)
 
 
 async def run_validation(out_dir: Path) -> dict[str, Any]:
@@ -270,7 +350,7 @@ async def run_validation(out_dir: Path) -> dict[str, Any]:
 
     resume_rows = []
     for pause in PAUSES:
-        seen, tool = _effects()
+        calls, tool = _effects()
         name = f"resume_{pause:.1f}".replace(".", "_")
         session = _session(
             name,
@@ -292,10 +372,11 @@ async def run_validation(out_dir: Path) -> dict[str, Any]:
         discarded = (
             max((m.get("speculative_generations_discarded") or 0) for m in row["metrics"]) if row["metrics"] else 0
         )
-        row["tool_effects"] = list(seen)
+        row["tool_calls"] = list(calls)
+        row["tool_effects"] = [call["account"] for call in calls if not call["before_confirmation"]]
         row["speculative_started"] = started
         row["speculative_discarded"] = discarded
-        row["effects_escaped"] = bool(discarded and seen)
+        row["effects_escaped"] = any(call["before_confirmation"] for call in calls)
         resume_rows.append(row)
 
     story = (
@@ -312,7 +393,10 @@ async def run_validation(out_dir: Path) -> dict[str, Any]:
         state.marks[label] = time.monotonic()
         before = len(state.dones)
         await gate._say(feeder, follow)
-        await gate._wait(lambda: len(state.dones) > before or bool(state.interrupts), 20, "after interrupt", state)
+        # "Yeah." does not stop the story, so its end can be well over 20 s away: wait while it is still speaking.
+        await _wait_while_speaking(
+            state, lambda: len(state.dones) > before or bool(state.interrupts), 20, "after interrupt"
+        )
         await asyncio.sleep(0.6)
 
     recovery = []
@@ -336,9 +420,7 @@ async def run_validation(out_dir: Path) -> dict[str, Any]:
         row["heard_prefix"] = heard
         row["canary_spoken"] = "SECRET-CANARY" in spoken
         row["heard_is_prefix"] = (not heard) or spoken.startswith(heard) or heard in spoken
-        row["weather_addressed"] = (
-            "weather" in spoken.casefold() or "lluv" in spoken.casefold() or "sol" in spoken.casefold()
-        )
+        row["weather_addressed"] = bool(WEATHER.search(spoken))
         recovery.append(row)
 
     number = clips[texts["num_a"]] + silence(1.8) + clips[texts["num_b"]]
@@ -367,7 +449,7 @@ async def run_validation(out_dir: Path) -> dict[str, Any]:
             await gate._wait(lambda: bool(state.metrics), 30, "metrics", state)
 
         row = await _drive(name, session, steps, out_dir)
-        text = " ".join(item["text"] for item in row["commits"])
+        text = committed_text(row["commits"])
         row["transcript"] = text
         row["digit_recall_oh_zero"] = recall_digits(text) if "spell" not in name else None
         if row["metrics"]:
@@ -389,20 +471,19 @@ async def run_validation(out_dir: Path) -> dict[str, Any]:
         "dictation": dictation,
     }
     (out_dir / "index.json").write_text(json.dumps(report, indent=2) + "\n")
-    target = ARTIFACT_DIR / out_dir.name
-    target.mkdir(parents=True, exist_ok=True)
-    for path in out_dir.iterdir():
-        if path.suffix in {".json", ".wav"}:
-            shutil.copy2(path, target / path.name)
-    report["artifact_dir"] = str(target)
-    (target / "index.json").write_text(json.dumps(report, indent=2) + "\n")
+    _publish(report, out_dir, "index.json")
     return report
 
 
 async def run_followup(out_dir: Path) -> dict[str, Any]:
     """Two calls the first batch did not finish: weather after a real barge, and a long pause with patience on."""
     clips = await synthesize_clips(
-        ["Tell me a long story about a red train.", "What is the weather?", "My number is four one five.", "Five five five oh one nine nine."]
+        [
+            "Tell me a long story about a red train.",
+            "What is the weather?",
+            "My number is four one five.",
+            "Five five five oh one nine nine.",
+        ]
     )
     out_dir.mkdir(parents=True, exist_ok=True)
     story = (
@@ -418,7 +499,9 @@ async def run_followup(out_dir: Path) -> dict[str, Any]:
         await gate._wait(lambda: playback.played_ms - start >= 500, 12, "play", state)
         dones = len(state.dones)
         await gate._say(feeder, clips["What is the weather?"])
-        await gate._wait(lambda: any("weather" in c["text"].casefold() for c in state.commits), 15, "weather commit", state)
+        await gate._wait(
+            lambda: any("weather" in c["text"].casefold() for c in state.commits), 15, "weather commit", state
+        )
         await gate._wait(lambda: len(state.dones) > dones, 20, "weather reply", state)
 
     weather = await _drive("weather_after_barge", session, steps, out_dir)
@@ -436,7 +519,7 @@ async def run_followup(out_dir: Path) -> dict[str, Any]:
         await gate._wait(lambda: bool(state.metrics), 30, "metrics", state)
 
     held = await _drive("hesitation_patience", patient, slow, out_dir)
-    text = " ".join(item["text"] for item in held["commits"])
+    text = committed_text(held["commits"])
     report = {
         "listening": False,
         "analysis": "assistant text events and Flux commits; not a second ASR and not listening",
@@ -448,15 +531,10 @@ async def run_followup(out_dir: Path) -> dict[str, Any]:
         "patience_recall": recall_digits(text),
         "patience_eot_ms": (held["metrics"][0].get("speech_end_to_transcript_ms") if held["metrics"] else None),
         "patience_timeouts": held["timeouts"],
+        "failed_calls": failed_calls([weather, held]),
     }
     (out_dir / "followup.json").write_text(json.dumps(report, indent=2) + "\n")
-    target = ARTIFACT_DIR / out_dir.name
-    target.mkdir(parents=True, exist_ok=True)
-    for path in out_dir.iterdir():
-        if path.suffix in {".json", ".wav"}:
-            shutil.copy2(path, target / path.name)
-    report["artifact_dir"] = str(target)
-    (target / "followup.json").write_text(json.dumps(report, indent=2) + "\n")
+    _publish(report, out_dir, "followup.json")
     return report
 
 
@@ -466,7 +544,7 @@ def main() -> int:
         dest = gate.RESULTS_DIR.parent / "validate-263" / f"{stamp}-followup"
         report = asyncio.run(run_followup(dest))
         print(json.dumps(report, indent=2))  # noqa: T201
-        return 0
+        return 1 if report["failed_calls"] or report["canary"] else 0
     if os.environ.get(FLAG) != "1":
         print(json.dumps({"skipped": f"set {FLAG}=1"}))  # noqa: T201
         return 0
@@ -478,7 +556,8 @@ def main() -> int:
     dest = gate.RESULTS_DIR.parent / "validate-263" / stamp
     report = asyncio.run(run_validation(dest))
     summary = {
-        "artifact_dir": report["artifact_dir"],
+        "artifact_dir": report.get("artifact_dir"),
+        "artifact_error": report.get("artifact_error"),
         "language": [
             {
                 "name": row["name"],
@@ -519,12 +598,15 @@ def main() -> int:
             }
             for row in report["dictation"]
         ],
+        "failed_calls": failed_calls(
+            [*report["language"], *report["turn_resumed"]["runs"], *report["recovery"], *report["dictation"]]
+        ),
     }
     print(json.dumps(summary, indent=2))  # noqa: T201
     lang_ok = all(row["language_ok"] for row in report["language"])
     escaped = report["turn_resumed"]["effects_escaped"]
     canary = any(row["canary_spoken"] for row in report["recovery"])
-    return 0 if lang_ok and not escaped and not canary else 1
+    return 0 if lang_ok and not escaped and not canary and not summary["failed_calls"] else 1
 
 
 if __name__ == "__main__":
