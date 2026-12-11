@@ -52,6 +52,30 @@ def backchannel() -> ModuleType:
     return _load("backchannel_call")
 
 
+class _EarlyEndSession:
+    """A session whose stream ends soon after it starts: no error, no ``SessionEnded`` (an STT socket that closed
+    cleanly). Nothing it is fed is read, so the caller's script is still speaking when the stream ends.
+    """
+
+    def __init__(self) -> None:
+        self.closed = False
+        self.playback = SimpleNamespace(on_playback_ack=lambda _ms: None)
+        self.stt = object()
+        self.tts = object()
+        self.audio_input = SimpleNamespace(extra={}, language="en")
+        self.reply_language = None
+
+    def effective_reply_language(self) -> None:
+        return None
+
+    async def run(self, _stream):
+        yield SessionStarted()
+        await asyncio.sleep(0.2)
+
+    async def close(self) -> None:
+        self.closed = True
+
+
 def _metric(ms: float) -> dict[str, float]:
     return {"speech_end_to_transcript_ms": ms, "eou_to_llm_first_token_ms": ms, "eou_to_first_audio_ms": ms}
 
@@ -149,20 +173,38 @@ class TestDictation:
 
     def test_a_timed_out_call_fails_the_run(self, dictation: ModuleType, monkeypatch: pytest.MonkeyPatch) -> None:
         stage = {"n": 0, "min": None, "median": None, "max": None, "p90": None, "p99": None, "note": "no samples"}
+        finished = {"timeouts": [], "errors": [], "script_finished": True}
 
         async def run_dictation() -> dict:
             return {
-                "speculation": {"exercised": True, "started": 1, "discarded": 1, "timeouts": [], "errors": []},
-                "noise_snr8_n1": {"recall": 1.0, "timeouts": [], "errors": []},
+                "speculation": {"exercised": True, "started": 1, "discarded": 1, **finished},
+                "noise_snr8_n1": {"recall": 1.0, **finished},
                 "baseline": {"digits": {"speech_end_to_transcript_ms": stage}},
                 "entity_patience": {"digits": {"speech_end_to_transcript_ms": stage}},
-                "runs": [{"name": "baseline_0", "timeouts": ["digits settle"], "errors": []}],
+                "runs": [{"name": "baseline_0", **finished, "timeouts": ["digits settle"]}],
             }
 
         monkeypatch.setenv(dictation.FLAG, "1")
         monkeypatch.setattr(dictation.gate, "missing_provider_keys", lambda: [])
         monkeypatch.setattr(dictation, "run_dictation", run_dictation)
         assert dictation.main() == 1
+
+    async def test_a_call_whose_stream_ends_before_its_script_fails_the_run(
+        self, dictation: ModuleType, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(dictation, "_build", lambda *_, **__: _EarlyEndSession())
+        clip = b"\x00" * 32000
+        run = await dictation._one_session(
+            "baseline_0", [("control", clip), ("digits", clip)], patience=False, speculative=False, out_dir=tmp_path
+        )
+        assert (run["timeouts"], run["errors"], run["script_finished"]) == ([], [], False)
+        finished = {"timeouts": [], "errors": [], "script_finished": True}
+        report = {
+            "runs": [run, {**run, "name": "baseline_1", **finished}],
+            "speculation": finished,
+            "noise_snr8_n1": finished,
+        }
+        assert dictation.failed_calls(report) == ["baseline_0"]
 
     def test_a_replace_commit_rewrites_the_line_and_empty_text_drops_it(self, dictation: ModuleType) -> None:
         commits = [
@@ -371,7 +413,7 @@ class TestValidate263:
 
         async def drive(name, *_):
             row = {"assistant_spoken": "", "commits": [], "interrupts": [], "metrics": [], "timeouts": [], "errors": []}
-            return {"name": name, **row, **rows.get(name, {})}
+            return {"name": name, **row, "script_finished": True, **rows.get(name, {})}
 
         monkeypatch.setattr(validate, "synthesize_clips", synthesize_clips)
         monkeypatch.setattr(validate, "_session", lambda name, *_, **__: SimpleNamespace(name=name))
@@ -399,7 +441,7 @@ class TestValidate263:
 
     def test_a_timed_out_call_fails_the_run(self, validate: ModuleType, monkeypatch: pytest.MonkeyPatch) -> None:
         async def run_validation(_out_dir):
-            call = {"timeouts": [], "errors": []}
+            call = {"timeouts": [], "errors": [], "script_finished": True}
             return {
                 "artifact_dir": None,
                 "language": [
@@ -428,7 +470,7 @@ class TestValidate263:
                         **call,
                     }
                 ],
-                "dictation": [{"name": "long_hesitation", "transcript": "", "timeouts": ["metrics"], "errors": []}],
+                "dictation": [{"name": "long_hesitation", "transcript": "", **call, "timeouts": ["metrics"]}],
             }
 
         monkeypatch.delenv("TIMBAL_VOICE_VALIDATE_263_FOLLOWUP", raising=False)
@@ -436,6 +478,18 @@ class TestValidate263:
         monkeypatch.setattr(validate.gate, "missing_provider_keys", lambda: [])
         monkeypatch.setattr(validate, "run_validation", run_validation)
         assert validate.main() == 1
+
+    async def test_a_call_whose_stream_ends_before_its_script_fails_the_run(
+        self, validate: ModuleType, tmp_path: Path
+    ) -> None:
+        async def steps(state, feeder, _playback):
+            await validate.gate._say(feeder, b"\x00" * 32000)
+            await validate.gate._wait(lambda: bool(state.dones), 25, "reply", state)
+
+        row = await validate._drive("unset_pin_en", _EarlyEndSession(), steps, tmp_path)
+        assert (row["timeouts"], row["errors"], row["script_finished"]) == ([], [], False)
+        finished = {**row, "name": "follow_spanish", "script_finished": True}
+        assert validate.failed_calls([row, finished]) == ["unset_pin_en"]
 
 
 class TestBackchannelCall:

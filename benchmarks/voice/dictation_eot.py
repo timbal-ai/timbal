@@ -311,6 +311,7 @@ async def _one_session(
         "clip_starts": clip_starts,
         "timeouts": state.timeouts,
         "errors": state.errors,
+        "script_finished": state.script_finished,
         "wav": str(wav),
         "speculative_started": max((m.get("speculative_generations_started") or 0) for m in state.metrics)
         if state.metrics
@@ -418,6 +419,7 @@ async def run_dictation(out_dir: Path | None = None) -> dict[str, Any]:
             "metrics": speculation.get("metrics"),
             "timeouts": speculation.get("timeouts"),
             "errors": speculation.get("errors"),
+            "script_finished": speculation.get("script_finished"),
         },
         "noise_snr8_n1": {
             "note": "one pink-noise clip at 8 dB SNR, not a noise-robustness claim",
@@ -426,6 +428,7 @@ async def run_dictation(out_dir: Path | None = None) -> dict[str, Any]:
             "recall": recall("digits", " ".join(bubbles(noisy.get("commits") or []))),
             "timeouts": noisy.get("timeouts"),
             "errors": noisy.get("errors"),
+            "script_finished": noisy.get("script_finished"),
         },
         "runs": runs,
     }
@@ -445,10 +448,14 @@ async def run_dictation(out_dir: Path | None = None) -> dict[str, Any]:
 
 
 def failed_calls(report: dict[str, Any]) -> list[str]:
-    """Calls that timed out (a turn, a clip settling, the session wall) or reported a session error."""
+    """Calls that timed out (a turn, a clip settling, the session wall), reported a session error, or ended before
+    their script did: a session that never started, or a stream that closed early with no error.
+    """
     calls = [*report.get("runs", []), {"name": "speculation_resume", **report.get("speculation", {})}]
     calls.append({"name": "digits_snr8", **report.get("noise_snr8_n1", {})})
-    return [call["name"] for call in calls if call.get("timeouts") or call.get("errors")]
+    return [
+        call["name"] for call in calls if call.get("timeouts") or call.get("errors") or not call.get("script_finished")
+    ]
 
 
 def main() -> int:

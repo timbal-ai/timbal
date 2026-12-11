@@ -217,6 +217,7 @@ async def _drive(name: str, session: VoiceSession, steps, out_dir: Path) -> dict
         "metrics": state.metrics,
         "timeouts": state.timeouts,
         "errors": state.errors,
+        "script_finished": state.script_finished,
         "wav": str(wav),
         "hint": session.audio_input.language,
         "reply_language": session.reply_language,
@@ -244,8 +245,10 @@ def committed_text(commits: list[dict[str, Any]]) -> str:
 
 
 def failed_calls(rows: list[dict[str, Any]]) -> list[str]:
-    """Calls that timed out or reported a session error."""
-    return [row["name"] for row in rows if row.get("timeouts") or row.get("errors")]
+    """Calls that timed out, reported a session error, or ended before their script did (a session that never
+    started, a stream that closed early with no error).
+    """
+    return [row["name"] for row in rows if row.get("timeouts") or row.get("errors") or not row.get("script_finished")]
 
 
 def _effects() -> tuple[list[dict[str, Any]], Any]:
