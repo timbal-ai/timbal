@@ -3,8 +3,8 @@
 A turn that pauses (an approval, a question, a slash command that asks) is continued by a run that reads its
 history back from the tracing provider and runs the waiting calls with the arguments stored there. With a
 ``_trace_redactor`` those are the placeholders (``card="[REDACTED]"``): the approval id (the call's path and
-arguments) no longer matched the one the person answered, so the gate asked again, and approved there, the tool
-ran on the placeholder. Each resume asked again, or charged ``[REDACTED]``.
+arguments, and the tool it is bound to) no longer matched the one the person answered, so the gate asked again,
+and approved there, the tool ran on the placeholder. Each resume asked again, or charged ``[REDACTED]``.
 
 What is stored stays redacted. The process that paused the turn keeps the arguments as they were, in memory only,
 and a resume there runs the call as it was made (the same approval id, the same claim); a resume anywhere else
@@ -14,12 +14,23 @@ and a resume there runs the call as it was made (the same approval id, the same 
 import asyncio
 import json
 import sqlite3
+from typing import Any
 
 import pytest
+from pydantic import PrivateAttr
 from timbal import Agent, Tool
+from timbal.core.runnable import _approval_id_for
 from timbal.core.test_model import TestModel
+from timbal.core.tool_set import ToolSet
 from timbal.guardrails import KeywordGuard, trace_redactor
-from timbal.state import RunContext, set_call_id, set_parent_call_id, set_run_context, suspend
+from timbal.state import (
+    RunContext,
+    get_run_context,
+    set_call_id,
+    set_parent_call_id,
+    set_run_context,
+    suspend,
+)
 from timbal.state.tracing.providers import InMemoryTracingProvider
 from timbal.state.tracing.providers.jsonl import JsonlTracingProvider
 from timbal.state.tracing.providers.sqlite import SqliteTracingProvider
@@ -416,6 +427,122 @@ class TestTheCallersHistory:
         resumed = await _run(agent, messages=history, parent_id=_final(first).run_id, resume={asked.approval_id: True})
 
         assert _approvals(resumed) == [] and charges.made == []
+
+    @pytest.mark.parametrize("kind", KINDS)
+    async def test_a_history_a_pre_hook_loads_is_not_run_on_its_placeholder(self, kind, tmp_path):
+        """Memory the agent did not resolve itself (a ``pre_hook`` that loads the stored, redacted history) is not
+        given back its arguments: its marked call is refused, never run on the placeholder."""
+        charges = _Charges()
+        provider = _provider(kind, tmp_path)
+        loaded: list[Message] = []
+
+        def from_the_store():
+            if loaded:
+                get_run_context().current_span().memory = list(loaded)
+
+        agent = _agent(provider, charges, pre_hook=from_the_store)
+        first = await _run(agent, prompt="pay")
+        (asked,) = _approvals(first)
+        trace = await provider.get(RunContext(parent_id=_final(first).run_id, tracing_provider=provider))
+        (span,) = trace.get_path("agent")
+        loaded.extend(Message.validate(json.loads(json.dumps(m)) if isinstance(m, dict) else m) for m in span.memory)
+
+        resumed = await _run(agent, prompt="pay", parent_id=_final(first).run_id, resume={asked.approval_id: True})
+
+        assert _approvals(resumed) == [] and charges.made == []
+        assert any(isinstance(event, OutputEvent) and event.status.reason == "arguments_redacted" for event in resumed)
+
+
+class _ChargeSet(ToolSet):
+    """A tool set that offers ``charge``: its calls are bound to it, and so are their approval ids."""
+
+    _tool: Any = PrivateAttr(default=None)
+
+    async def resolve(self):
+        return [self._tool]
+
+
+def _bound_agent(provider, charges, how, model=None) -> Agent:
+    """``charge`` as a tool set's (bound ``tool@<provider>``), called directly or, deferred, through ``call_tool``
+    (a dispatch: bound as a direct call of its target, and stored as the ``call_tool`` call whose ``arguments`` the
+    redactor changes): a call whose approval id carries its binding (``runnable._approval_id_for``)."""
+    tool_set = _ChargeSet()
+    if how == "tool_set":
+        tool_set._tool = charges.tool()
+        return Agent(
+            name="agent",
+            model=model or _answering_model(_charge_call()),
+            tools=[tool_set],
+            tracing_provider=provider,
+        )
+    tool_set._tool = charges.tool(defer_loading=True)
+    dispatch = Message(
+        role="assistant",
+        content=[
+            ToolUseContent(id="call-charge", name="call_tool", input={"name": "charge", "arguments": {"card": CARD}})
+        ],
+        stop_reason="tool_use",
+    )
+    return Agent(
+        name="agent",
+        model=model or _answering_model(dispatch),
+        tools=[tool_set],
+        tool_search="dispatch",
+        tracing_provider=provider,
+    )
+
+
+class TestABoundCall:
+    """A call of a tool set's tool, directly or one ``call_tool`` dispatches, whose arguments the redactor changes: its
+    approval id hashes its binding with its path and arguments. Given back its arguments, the resumed call is bound
+    as the paused one was (stamped as it runs, from the tool it resolves to), so it reaches the same gate."""
+
+    @pytest.mark.parametrize("how", ["tool_set", "dispatch"])
+    @pytest.mark.parametrize("kind", KINDS)
+    async def test_runs_once_as_made_under_the_id_it_was_asked_with(self, kind, how, tmp_path):
+        charges = _Charges()
+        agent = _bound_agent(_provider(kind, tmp_path), charges, how)
+
+        first = await _run(agent, prompt="pay")
+        (asked,) = _approvals(first)
+        assert asked.input == {"card": CARD}
+        assert asked.approval_id != _approval_id_for("agent.charge", {"card": CARD}), "the binding is in the id"
+
+        resumed = await _run(agent, prompt="pay", parent_id=_final(first).run_id, resume={asked.approval_id: True})
+
+        assert _approvals(resumed) == [], "the same gate: not asked again"
+        assert charges.made == [CARD]
+        assert _final(resumed).status.code == "success"
+        assert CARD not in _stored_bytes(kind, tmp_path)
+
+    @pytest.mark.parametrize("how", ["tool_set", "dispatch"])
+    @pytest.mark.parametrize("kind", CLAIMING)
+    async def test_a_second_resume_stops_at_the_claim(self, kind, how, tmp_path):
+        charges = _Charges()
+        agent = _bound_agent(_provider(kind, tmp_path), charges, how)
+        first = await _run(agent, prompt="pay")
+        (asked,) = _approvals(first)
+        parent = _final(first).run_id
+
+        once = await _run(agent, prompt="pay", parent_id=parent, resume={asked.approval_id: True})
+        twice = await _run(agent, prompt="pay", parent_id=parent, resume={asked.approval_id: True})
+
+        assert _final(once).status.code == "success"
+        assert (_final(twice).status.reason, charges.made) == ("approval_already_claimed", [CARD])
+
+    @pytest.mark.parametrize("how", ["tool_set", "dispatch"])
+    @pytest.mark.parametrize("kind", KINDS)
+    async def test_elsewhere_it_is_not_run_on_its_placeholder(self, kind, how, tmp_path, monkeypatch):
+        charges = _Charges()
+        agent = _bound_agent(_provider(kind, tmp_path), charges, how)
+        first = await _run(agent, prompt="pay")
+        (asked,) = _approvals(first)
+        _elsewhere(monkeypatch)
+
+        resumed = await _run(agent, prompt="pay", parent_id=_final(first).run_id, resume={asked.approval_id: True})
+
+        assert _approvals(resumed) == [] and charges.made == []
+        assert any(isinstance(event, OutputEvent) and event.status.reason == "arguments_redacted" for event in resumed)
 
 
 class TestOverHttp:

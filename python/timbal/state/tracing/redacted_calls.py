@@ -3,8 +3,9 @@
 A turn that pauses (an approval, a question, a slash command that asks) is continued by a run that reads the paused
 turn's history back from the tracing provider and runs its waiting calls with the arguments stored there
 (``Agent._find_pending_tool_uses``). With a ``_trace_redactor`` those are the placeholders: the approval id (the
-call's path and arguments) no longer matched the one the person answered, so the gate asked again, and approved
-there, the tool ran on the placeholder (``card="[REDACTED]"``). What is stored stays redacted, so:
+call's path and arguments, and the tool it is bound to) no longer matched the one the person answered, so the gate
+asked again, and approved there, the tool ran on the placeholder (``card="[REDACTED]"``). What is stored stays
+redacted, so:
 
 - the stored copy of the message that holds the calls says which of them the redactor changed (its ``metadata``,
   :data:`REDACTED_INPUTS`: their places among the message's ``tool_use`` blocks, :func:`mark`), and a resume never
