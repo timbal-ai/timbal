@@ -859,16 +859,24 @@ class _AsStored(NamedTuple):
     stored: Mapping[str, tuple[str | None, ...]] | None  # the stored history's waiting inputs (stored_inputs)
 
 
+def _marks_changes(*records: Any) -> bool:
+    """Whether any of ``records`` says a store changed waiting calls (state/waiting_calls.py)."""
+    return any(isinstance(record, dict) and waiting_calls.AS_STORED_KEY in record for record in records)
+
+
 def _history_of(span: Any, *records: Any) -> tuple[dict[str, Any] | None, Any] | None:
     """What a resume keeps of the span its history was stored with (``Span._history_record``): that span's record
     and, where it or another record the resume reads (``records``) says a store changed calls, the inputs of the
     stored history's waiting calls as the resume loads them (state/waiting_calls.py): a caller's own call is told
-    from the store's by them. None for no span."""
+    from the store's by them. No span: None, or where a record says a store changed calls, that the stored history
+    could not be read (``waiting_calls.NOT_READ``: a call at a place a record marks is not run)."""
     if span is None:
-        return None
+        return (None, waiting_calls.NOT_READ) if _marks_changes(*records) else None
     record = _paused_record(span)
-    marked = any(isinstance(r, dict) and waiting_calls.AS_STORED_KEY in r for r in (record, *records))
-    return record, (waiting_calls.stored_inputs(span.memory) if marked else None)
+    if not _marks_changes(record, *records):
+        return record, None
+    stored = waiting_calls.stored_inputs(span.memory)
+    return record, (waiting_calls.NOT_READ if stored is None else stored)
 
 
 def _read_of(span: Any, peers: bool) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
@@ -2834,7 +2842,20 @@ If the file is relevant for the user query, USE the `read_skill` tool to get its
                 parent_span = self._own_span(parent_trace)
                 read = _read_of(parent_span, run_context._peer is not None)
                 if span is not None:
-                    span._history_record = _history_of(parent_span, read[0] if isinstance(read, tuple) else None)
+                    record = read[0] if isinstance(read, tuple) else None
+                    source = parent_span
+                    if (
+                        parent_span is not None
+                        and not isinstance(parent_span.memory, list)
+                        and _marks_changes(_paused_record(parent_span), record)
+                    ):
+                        # It stored no memory (an override that left it None, a turn cut before it assembled one):
+                        # the history a resume of it loads, and the one the store changed, is the turn's before it.
+                        try:
+                            _, source, _ = await self._previous_memory(run_context, parent_trace, parent_span)
+                        except Exception:
+                            source = None
+                    span._history_record = _history_of(source, record, _paused_record(parent_span))
         if read is _PARENT_UNREADABLE:
             return ({"unverified": True} if run_context._resume_values else None), read
         return read[0], read
@@ -6362,6 +6383,18 @@ If the file is relevant for the user query, USE the `read_skill` tool to get its
                                             )
                                             command = name if tool_input is not None else None
                                             break
+                                if release_after is not None:
+                                    # Given back as made: its answers are claimed first, as those of the calls the
+                                    # model made (below), a question's and a Cancel too, which no gate of the
+                                    # command's claims. One claim lost: this run stops, as at a gate it lost. Not
+                                    # made: it goes back as the pending call it was stored as, decided on there.
+                                    won = await self._claim_or_unreadable(
+                                        run_context, as_stored.waiting_on, reopened_call.id
+                                    )
+                                    if won is False:
+                                        raise RunCancelled(_CLAIMED_ELSEWHERE, reason="approval_already_claimed")
+                                    if won is not True:
+                                        command, tool_input, release_after = None, None, None
                             elif content.text.startswith("/") and not (lost_answered and reopened is None):
                                 # (A resume that answered calls its stored history lost does not read a command
                                 # from the text: it may be the one whose recorded call was lost, and its text what
@@ -6509,11 +6542,12 @@ If the file is relevant for the user query, USE the `read_skill` tool to get its
                                     raise RunCancelled(
                                         command_lost.status.message or "", reason=command_lost.status.reason
                                     )
+                                if command_paused is not None:
+                                    # Asked about again: it still waits in the turn this one resumes too.
+                                    raise PauseRequired(command_paused)
                                 # Given back as made and run: a later resume of the turn stops at the claim or is
                                 # refused, and is shown nothing of what the store kept out.
                                 waiting_calls.release(release_after)
-                                if command_paused is not None:
-                                    raise PauseRequired(command_paused)
                                 active_events = None
                                 if command_output is not None:
                                     yield command_output  # the turn's output is what was delivered
@@ -6617,8 +6651,12 @@ If the file is relevant for the user query, USE the `read_skill` tool to get its
                                 as_made.pop(id(call), None)
                             elif won is not True:
                                 unclaimed[id(call)] = (call, won)
+                        # (A call refused for its binding is answered as such, once: its claim not made, its
+                        # answers are set aside all the same.)
                         unreadable = {
-                            key: pair for key, pair in unclaimed.items() if as_made.pop(key, None) is not None
+                            key: pair
+                            for key, pair in unclaimed.items()
+                            if key not in unbound and as_made.pop(key, None) is not None
                         }
                         refused = [call for call in refused if id(call) not in claimed]
                         not_acted_on = (

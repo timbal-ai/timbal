@@ -37,6 +37,7 @@ import os
 import threading
 from collections import OrderedDict
 from collections.abc import Iterable, Mapping
+from types import MappingProxyType
 from typing import Any, Literal, NamedTuple
 
 import structlog
@@ -243,6 +244,10 @@ def stored_inputs(memory: Any) -> dict[str, tuple[str | None, ...]] | None:
     return None
 
 
+# The stored history a resume would check a call against could not be read (stored_call).
+NOT_READ: Mapping[str, tuple[str | None, ...]] = MappingProxyType({})
+
+
 def stored_call(
     sections: Iterable[StoredAs],
     call_id: str,
@@ -252,15 +257,17 @@ def stored_call(
 ) -> Literal["given", "changed", "unplaced"]:
     """What a resume does with a waiting call, by what the stored copies hold of it (``sections``: of the history the
     resume continues, and of the record its calls are bound by, when that is another turn's) and what the stored
-    history holds (``stored``, :func:`stored_inputs`; None when not known).
+    history holds (``stored``, :func:`stored_inputs`; None when the calls are the stored history's own; ``NOT_READ``
+    when it could not be read).
 
     ``"given"``: run as given, through the usual checks (the copy holds it as made; or it is not the call the stored
     history holds at its place, so not the redactor's: a caller's own history). ``"changed"``: it is the call a copy
     holds in place of the one made: run as made where this process holds it, else not at all. ``"unplaced"``: a
     record cannot place it (a call a copy lost may be this one): not run. Without ``stored``, every call at a place
-    a section marks is taken for the store's.
+    a section marks is taken for the store's; with ``NOT_READ``, nothing tells it from a caller's own call, and it
+    is not run (``"unplaced"``).
     """
-    if stored is not None:
+    if stored is not None and stored is not NOT_READ:
         texts = stored.get(call_id) or ()
         text = texts[occurrence] if 0 <= occurrence < len(texts) else None
         if text is None or text != _canonical(given):
@@ -269,7 +276,7 @@ def stored_call(
     for section in sections:
         one = _stored_call(section, call_id, occurrence)
         if one == "changed":
-            return one
+            return "unplaced" if stored is NOT_READ else one
         if one == "unplaced":
             how = one
     return how

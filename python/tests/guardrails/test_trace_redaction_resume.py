@@ -1641,6 +1641,62 @@ class TestARecordCarriedOntoALaterPause:
             assert CARD not in charges.made
 
 
+@pytest.mark.skipif(not hasattr(Agent, "_resumed_read"), reason="needs #401: a record carried onto a later pause")
+class TestATurnInBetweenWithNoMemory:
+    """With #401: the turn that paused again stored no memory of its own (its override left it None) and carries the
+    paused turn's record. A caller's own history then answers both: it is checked against the history a resume of
+    that turn loads, the turn's before it (review: it was checked against none, so the caller's call was taken for
+    the store's)."""
+
+    @pytest.mark.parametrize("given", ["as_made", "edited"])
+    @pytest.mark.parametrize("elsewhere", [False, True], ids=["here", "elsewhere"])
+    @pytest.mark.parametrize("kind", KINDS)
+    async def test_a_callers_own_history(self, kind, elsewhere, given, tmp_path, monkeypatch):
+        from timbal.errors import Suspend
+
+        asking: list[str] = []
+
+        class Forgets(Agent):
+            async def resolve_memory(self):
+                await super().resolve_memory()
+                for question in asking:
+                    try:
+                        suspend({"question": question})
+                    except Suspend:
+                        get_run_context().current_span().memory = None
+                        raise
+
+        provider = _provider(kind, tmp_path)
+        charges = _Charges()
+        agent = Forgets(
+            name="agent", model=_answering_model(_charge_call()), tools=[charges.tool()], tracing_provider=provider
+        )
+        first, asked = await _pause(agent)
+        asking.append("Go on?")
+        _again()
+        second = await _run(agent, prompt="pay", parent_id=_final(first).run_id, resume={asked.approval_id: True})
+        (question,) = [event for event in second if isinstance(event, InteractionEvent)]
+        asking.clear()
+        if elsewhere:
+            _elsewhere(monkeypatch)
+        _again()
+
+        card = CARD if given == "as_made" else "5555-OTHER"
+        own = [Message(role="user", content=[TextContent(text="pay")]), _charge_call(card=card)]
+        third = await _run(
+            agent,
+            messages=own,
+            parent_id=_final(second).run_id,
+            resume={asked.approval_id: True, question.interaction_id: "yes"},
+        )
+
+        assert _refused(third) == []
+        if given == "as_made":
+            assert charges.made == [CARD]
+        else:
+            assert CARD not in charges.made
+
+
 def _dropping(key: str):
     """A redactor that drops every value under ``key`` (``paused_calls``: the record; ``as_stored``: its section)."""
 
@@ -1931,6 +1987,138 @@ class TestAnApprovalStateThatCannotBeRead:
         assert not redacted or not _shows(resumed)
 
 
+class TestACallItsToolLeftThatCannotBeClaimed:
+    """A call given back as made whose tool another provider has now (its binding no longer matches) and whose
+    claim cannot be made: it is answered once, as refused (review: two results for one tool_use, which the next
+    model call would be refused for)."""
+
+    @pytest.mark.parametrize("kind", CLAIMING)
+    async def test_one_result(self, kind, tmp_path, monkeypatch):
+        charges = _Charges()
+        provider = _provider(kind, tmp_path)
+        seen: list[list[Message]] = []
+
+        def handler(messages):
+            seen.append(messages)
+            return "ok" if messages[-1].role == "tool" else _charge_call()
+
+        first, asked = await _pause(_agent(provider, charges, model=TestModel(handler=handler)))
+        tool_set = _ChargeSet()
+        tool_set._tool = charges.tool()
+        moved = Agent(name="agent", model=TestModel(handler=handler), tools=[tool_set], tracing_provider=provider)
+
+        async def unreadable(*_):
+            raise ApprovalStateUnreadable("store away")
+
+        monkeypatch.setattr(RunContext, "_left_waiting", unreadable)
+        _again()
+        resumed = await _run(moved, prompt="pay", parent_id=_final(first).run_id, resume={asked.approval_id: True})
+
+        assert charges.made == []
+        assert len([e for e in resumed if isinstance(e, OutputEvent) and e.path == "agent.charge"]) == 1
+        results = [
+            block.id
+            for message in seen[-1]
+            if message.role == "tool"
+            for block in message.content
+            if isinstance(block, ToolResultContent)
+        ]
+        assert results.count("call-charge") == 1
+
+
+def _confirming(ran: list[str], provider, model=None) -> Agent:
+    def confirm(card: str) -> str:
+        answer = suspend({"question": "Charge it?"})
+        ran.append(card)
+        return f"{card}: {answer}"
+
+    return Agent(
+        name="agent",
+        model=model or TestModel(responses=["noted"]),
+        tools=[Tool(name="confirm", handler=confirm, command="confirm" if model is None else None)],
+        tracing_provider=provider,
+    )
+
+
+class TestACommandsAnswers:
+    """A slash command given back as made claims its answers first, as a call the model made does: a question's
+    and a ``Cancel``, which no gate of the command's claims (review: an answer acted on elsewhere, or a ``Cancel``
+    accepted, then the same card answered here ran the command)."""
+
+    @pytest.mark.parametrize("first_here", [True, False], ids=["here_first", "elsewhere_first"])
+    @pytest.mark.parametrize("kind", CLAIMING)
+    async def test_only_the_first_resume_acts(self, kind, first_here, tmp_path, monkeypatch):
+        ran: list[str] = []
+        agent = _confirming(ran, _provider(kind, tmp_path))
+        first = await _run(agent, prompt=f"/confirm {CARD}")
+        (question,) = [event for event in first if isinstance(event, InteractionEvent)]
+        held = waiting_calls._HELD
+        ended = {}
+        for here in (first_here, not first_here):
+            if here:
+                monkeypatch.setattr(waiting_calls, "_HELD", held)
+            else:
+                _elsewhere(monkeypatch)
+            _again()
+            resumed = await _run(
+                agent,
+                prompt=f"/confirm {CARD}",
+                parent_id=_final(first).run_id,
+                resume={question.interaction_id: "yes"},
+            )
+            ended[here] = _final(resumed).status.reason
+
+        assert ran == ([CARD] if first_here else [])
+        assert ended[not first_here] == "approval_already_claimed"
+
+    @pytest.mark.parametrize("elsewhere", [False, True], ids=["here", "elsewhere"])
+    @pytest.mark.parametrize("kind", CLAIMING)
+    async def test_a_cancel_then_an_answer(self, kind, elsewhere, tmp_path, monkeypatch):
+        ran: list[str] = []
+        agent = _confirming(ran, _provider(kind, tmp_path))
+        first = await _run(agent, prompt=f"/confirm {CARD}")
+        (question,) = [event for event in first if isinstance(event, InteractionEvent)]
+        parent = _final(first).run_id
+        held = waiting_calls._HELD
+        if elsewhere:
+            _elsewhere(monkeypatch)
+        _again()
+        stopped = await _run(
+            agent, prompt=f"/confirm {CARD}", parent_id=parent, resume={question.interaction_id: Cancel(reason="no")}
+        )
+        assert _final(stopped).status.code == "cancelled"
+
+        monkeypatch.setattr(waiting_calls, "_HELD", held)
+        _again()
+        resumed = await _run(
+            agent, prompt=f"/confirm {CARD}", parent_id=parent, resume={question.interaction_id: "yes"}
+        )
+        assert ran == []
+        assert _final(resumed).status.reason == "approval_already_claimed"
+
+    @pytest.mark.parametrize("kind", CLAIMING)
+    async def test_as_a_call_the_model_made(self, kind, tmp_path):
+        ran: list[str] = []
+        call = Message(
+            role="assistant",
+            content=[ToolUseContent(id="call-c", name="confirm", input={"card": CARD})],
+            stop_reason="tool_use",
+        )
+        agent = _confirming(ran, _provider(kind, tmp_path), model=_answering_model(call))
+        first = await _run(agent, prompt="pay")
+        (question,) = [event for event in first if isinstance(event, InteractionEvent)]
+        parent = _final(first).run_id
+        _again()
+        stopped = await _run(
+            agent, prompt="pay", parent_id=parent, resume={question.interaction_id: Cancel(reason="no")}
+        )
+        assert _final(stopped).status.code == "cancelled"
+        _again()
+        resumed = await _run(agent, prompt="pay", parent_id=parent, resume={question.interaction_id: "yes"})
+        assert ran == []
+        assert _final(resumed).status.reason == "approval_already_claimed"
+
+
 class TestAPartialResume:
     """A resume answers one of a turn's two changed calls: it runs that one as made and asks again about the other,
     which then waits in both turns. Only the call that ran stops being held (review: the whole turn was let go of,
@@ -2031,6 +2219,15 @@ def _batch_dump(*calls):
 
 
 class TestWaitingCalls:
+    def test_a_stored_history_not_read_tells_no_call_apart(self):
+        """A record says a store changed the call, and the stored history it would be told apart by cannot be read:
+        it is not run, neither given back nor taken for a caller's own."""
+        section = waiting_calls.StoredAs({"call": (True,)}, 0)
+        assert waiting_calls.stored_call([section], "call", 0, {"card": "x"}, waiting_calls.NOT_READ) == "unplaced"
+        assert waiting_calls.stored_call([section], "call", 0, {"card": "x"}) == "changed"
+        intact = waiting_calls.StoredAs({"call": (None,)}, 0)
+        assert waiting_calls.stored_call([intact], "call", 0, {"card": "x"}, waiting_calls.NOT_READ) == "given"
+
     def test_holds_at_most_its_bytes(self, monkeypatch):
         """The latest turns up to ``_MAX_BYTES`` of inputs in all; a turn larger than that alone is not held."""
         monkeypatch.setattr(waiting_calls, "_HELD", OrderedDict())
