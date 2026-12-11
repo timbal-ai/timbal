@@ -335,27 +335,34 @@ class ElevenLabsRealtimeSTT(SpeechToText):
         """Force-commit the current STT buffer (manual commit strategy)."""
         await self._flush_audio(commit=True)
 
-    async def _flush_audio(self, commit: bool = False) -> None:
+    def _commit_too_soon(self, now: float) -> bool:
+        """A commit now would follow the previous one too closely.
+
+        Scribe wants 0.3s of uncommitted audio before a commit. With less it
+        answers ``commit_throttled`` and closes the session, which ends the
+        call. The previous one is ours (the session's endpointer and the
+        probability rule can ask for the same one) or Scribe's own, just
+        reported.
+        """
+        gap = 1.0 if self._turn_commit_threshold is not None else _MIN_COMMIT_GAP_SECS
+        return now - max(self._commit_requested_at, self._committed_at) < gap
+
+    async def _flush_audio(self, commit: bool = False) -> bool:
+        """Send the buffered audio, asking for a commit if ``commit``. True when a commit was sent."""
         if self._ws is None:
-            return
+            return False
         async with self._buf_lock:
             raw = bytes(self._buf)
             self._buf.clear()
         if commit:
-            # Scribe wants 0.3s of uncommitted audio before a commit. With less
-            # it answers ``commit_throttled`` and closes the session, which
-            # ends the call. So a commit that follows another one too closely
-            # is not sent: ours (the session's endpointer and the probability
-            # rule can ask for the same one) or Scribe's own, just reported.
             now = time.monotonic()
-            gap = 1.0 if self._turn_commit_threshold is not None else _MIN_COMMIT_GAP_SECS
-            if now - max(self._commit_requested_at, self._committed_at) < gap:
+            if self._commit_too_soon(now):
                 logger.info("el_stt_commit_skipped", reason="too close to the previous commit")
                 commit = False
             else:
                 self._commit_requested_at = now
         if not raw and not commit:
-            return
+            return False
         msg: dict[str, Any] = {
             "message_type": "input_audio_chunk",
             "audio_base_64": base64.b64encode(raw).decode("ascii") if raw else "",
@@ -369,7 +376,8 @@ class ElevenLabsRealtimeSTT(SpeechToText):
             # loop's sentinel is already tearing the session down — and required,
             # because this path is called from the periodic flusher and from
             # commit() (VAD endpointing), neither of which may raise.
-            pass
+            return False
+        return commit
 
     async def _periodic_flush(self) -> None:
         try:
@@ -396,7 +404,7 @@ class ElevenLabsRealtimeSTT(SpeechToText):
         now = time.monotonic()
         if text != self._partial_text:
             self._partial_text, self._partial_text_since = text, now
-        if self._turn_commit_sent or now - self._commit_requested_at < 1.0:
+        if self._turn_commit_sent or self._commit_too_soon(now):
             return
         if now - self._partial_text_since > self._silence_ceiling - 0.5:
             # The words have not changed for almost the silence ceiling, so
@@ -411,9 +419,18 @@ class ElevenLabsRealtimeSTT(SpeechToText):
         self._turn_commit_hits += 1
         if self._turn_commit_hits < self._turn_commit_partials:
             return
-        self._turn_commit_sent = True
         logger.info("el_stt_turn_commit", turn_probability=probability, threshold=threshold, text_preview=text[:80])
-        await self._flush_audio(commit=True)
+        # Only a commit that went out waits for Scribe's: one skipped as too
+        # close to the previous commit is asked for again by the next partial.
+        self._turn_commit_sent = await self._flush_audio(commit=True)
+
+    def _turn_committed(self) -> None:
+        """Scribe committed: the next words start a new utterance for the probability rule."""
+        self._committed_at = time.monotonic()
+        self._turn_commit_hits, self._turn_commit_text, self._turn_commit_sent = 0, "", False
+        # A caller who says the same words again ("Yes." after "Yes.") is new
+        # speech: their stable time starts now, not at the last utterance.
+        self._partial_text, self._partial_text_since = "", 0.0
 
     async def _receive_loop(self) -> None:
         assert self._ws is not None
@@ -447,8 +464,7 @@ class ElevenLabsRealtimeSTT(SpeechToText):
                     already_committed, self._timed_commit = self._timed_commit, None
                     is_twin = bool(text) and text == already_committed
                     self._untimed_commit = None if is_twin else (text or None)
-                    self._committed_at = time.monotonic()
-                    self._turn_commit_hits, self._turn_commit_text, self._turn_commit_sent = 0, "", False
+                    self._turn_committed()
                     if text and not is_twin:
                         await self._queue.put(TranscriptEvent(type="committed", text=text))
 
@@ -462,6 +478,7 @@ class ElevenLabsRealtimeSTT(SpeechToText):
                     text = (msg.get("text") or "").strip()
                     language = reported_language(msg.get("language_code"))
                     already_committed, self._untimed_commit = self._untimed_commit, None
+                    self._turn_committed()
                     if text and text != already_committed:
                         self._timed_commit = text
                         await self._queue.put(TranscriptEvent(type="committed", text=text, language=language))

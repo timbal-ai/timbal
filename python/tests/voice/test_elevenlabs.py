@@ -394,6 +394,109 @@ class TestScribeTurnCommitThreshold:
         assert sum(json.loads(frame)["commit"] for frame in ws.sent) == 1
 
 
+class _Clock:
+    """``time`` for the Scribe adapter: ``monotonic`` moves only when a test moves it."""
+
+    def __init__(self) -> None:
+        self.now = 1_000.0
+
+    def monotonic(self) -> float:
+        return self.now
+
+
+class _LiveScribeWs(_IdleWs):
+    """Hands server frames to the adapter one at a time, when the test says."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._frames: asyncio.Queue[dict[str, Any] | None] = asyncio.Queue()
+        self._given = 0
+        self._asked = 0
+
+    async def __anext__(self) -> str:
+        self._asked += 1
+        frame = await self._frames.get()
+        if frame is None:
+            raise StopAsyncIteration
+        return json.dumps(frame)
+
+    async def deliver(self, frame: dict[str, Any]) -> None:
+        """One server frame. Returns once the adapter has handled it and asked for the next."""
+        self._given += 1
+        self._frames.put_nowait(frame)
+
+        async def handled() -> None:
+            while self._asked <= self._given:
+                await asyncio.sleep(0)
+
+        await asyncio.wait_for(handled(), timeout=30)
+
+    def commits(self) -> int:
+        return sum(json.loads(frame)["commit"] for frame in self.sent)
+
+    async def close(self) -> None:
+        self.closed = True
+        self._frames.put_nowait(None)
+
+
+@pytest.fixture
+async def scribe(monkeypatch: pytest.MonkeyPatch):
+    """Scribe v3 Live under ``vad``: the probability rule is on at 0.75, the silence ceiling is 1.5 s."""
+    clock, ws = _Clock(), _LiveScribeWs()
+
+    async def fake_connect(_uri: str, **_kw: Any) -> _LiveScribeWs:
+        return ws
+
+    monkeypatch.setattr(el, "time", clock)
+    monkeypatch.setattr(el, "ws_connect", fake_connect)
+    stt = el.ElevenLabsRealtimeSTT(api_key="test-key")
+    await stt.connect(AudioInputConfig())
+    yield ws, clock
+    await stt.close()
+
+
+_SCRIBE_COMMITS = {
+    "plain": {"message_type": "committed_transcript", "text": "Yes."},
+    "timestamped": {"message_type": "committed_transcript_with_timestamps", "text": "Yes.", "words": []},
+}
+
+
+class TestScribeTurnCommitAfterACommit:
+    """What the probability rule does with the words after a Scribe commit."""
+
+    @pytest.mark.parametrize("commit", list(_SCRIBE_COMMITS.values()), ids=list(_SCRIBE_COMMITS))
+    async def test_the_same_words_again_are_new_speech(self, scribe, commit) -> None:
+        """A caller answering "Yes." twice: the second is not words stable since the first."""
+        ws, clock = scribe
+        await ws.deliver(_partial("Yes.", 0.2))
+        clock.now += 2.0
+        await ws.deliver(commit)
+        clock.now += 1.5
+        await ws.deliver(_partial("Yes.", 0.9))
+        assert ws.commits() == 1
+
+    async def test_words_stable_for_the_silence_ceiling_are_left_to_scribe(self, scribe) -> None:
+        ws, clock = scribe
+        await ws.deliver(_partial("Yes.", 0.2))
+        clock.now += 1.2
+        await ws.deliver(_partial("Yes.", 0.9))
+        assert ws.commits() == 0
+
+    async def test_a_commit_held_back_after_scribes_own_is_asked_for_again(self, scribe) -> None:
+        """Too close to Scribe's commit, the commit is not sent, and the next partial asks again."""
+        ws, clock = scribe
+        await ws.deliver(_SCRIBE_COMMITS["plain"])
+        clock.now += 0.5
+        await ws.deliver(_partial("No.", 0.9))
+        assert ws.commits() == 0
+        clock.now += 0.6
+        await ws.deliver(_partial("No.", 0.92))
+        assert ws.commits() == 1
+        clock.now += 1.1
+        await ws.deliver(_partial("No.", 0.95))  # sent: Scribe's commit is awaited, not doubled
+        assert ws.commits() == 1
+
+
 class _TTSWs:
     """Queue server frames explicitly so audio ordering/errors are exercised."""
 
