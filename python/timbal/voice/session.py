@@ -2151,8 +2151,10 @@ class VoiceSession:
         self._hangup_retracted = False
         self._hangup_filler_blocked = False
         # Set once this turn ends the call (commit_hangup past its gate, end_call, transfer_call): a tool beat
-        # waiting ends. A fresh one when commit_hangup is taken back.
+        # waiting ends. A fresh one when the caller takes it back (``_take_back_call_ending``).
         self._turn_call_ending = asyncio.Event()
+        # The call ending that cut a tool beat short, and the turn it cut: taken back, the turn gets the rest.
+        self._turn_beat_cut: tuple[asyncio.Event, asyncio.Task | None] | None = None
         self._hangup_farewell_text = ""
         self._hangup_ignored_text = ""
         #: STT/TTS connections opened (``prepare()``), so ``run()`` skips them.
@@ -2545,7 +2547,7 @@ class VoiceSession:
         baseline = max(self._last_commit_at, self._last_partial_at if self._turn_is_event else 0.0)
         logger.info("end_call_requested", grace_secs=grace)
         self._end_call_task = self._spawn_session_task(
-            self._end_call_when_heard(baseline, committed=self._hangup_committed),
+            self._end_call_when_heard(baseline, committed=self._hangup_committed, ending=self._turn_call_ending),
             name="voice-end-call",
         )
 
@@ -2610,7 +2612,7 @@ class VoiceSession:
         baseline = max(self._last_commit_at, self._last_partial_at if self._turn_is_event else 0.0)
         logger.info("call_transfer_requested", to=target)
         self._end_call_task = self._spawn_session_task(
-            self._end_call_when_heard(baseline, committed=True),
+            self._end_call_when_heard(baseline, committed=True, ending=self._turn_call_ending),
             name="voice-transfer-call",
         )
         return outcome
@@ -2828,14 +2830,38 @@ class VoiceSession:
         ending = self._turn_call_ending
         ending.set()
         committed = await self._commit_hangup_past_gate()
-        if not committed and self._turn_call_ending is ending and not self._call_ending_task_live():
-            # Taken back: the turn goes on, and its next tool waits its beat again.
-            self._turn_call_ending = asyncio.Event()
+        if not committed and not self._call_ending_task_live():
+            self._take_back_call_ending(ending)
         return committed
 
     def _call_ending_task_live(self) -> bool:
         """A teardown or transfer this turn started elsewhere (``end_call``, ``transfer_call``) is under way."""
         return self._end_call_task is not None and not self._end_call_task.done()
+
+    def _take_back_call_ending(self, ending: asyncio.Event) -> None:
+        """The turn no longer ends the call (``ending`` was its event): its tool beats wait again.
+
+        A beat the ending cut short is owed while the turn that cut it runs: the rest of it is queued ahead of
+        the step after the tool, as :meth:`_await_tool_beat` would have waited.
+        """
+        if self._turn_call_ending is not ending:
+            return
+        self._turn_call_ending = asyncio.Event()
+        cut, self._turn_beat_cut = self._turn_beat_cut, None
+        turn = self._current_turn_task
+        if cut is None or cut != (ending, turn) or turn is None or turn.done() or self._cancel_turn.is_set():
+            return
+        prev = self._tts_tail
+
+        async def owed() -> None:
+            await self._await_tts_predecessor(prev)
+            if not self._cancel_turn.is_set():
+                await self._await_tool_beat()
+
+        task = asyncio.create_task(owed())
+        self._tts_tasks.add(task)
+        task.add_done_callback(lambda done: self._tts_tasks.discard(done))
+        self._tts_tail = task
 
     async def _commit_hangup_past_gate(self) -> bool:
         """``commit_hangup`` once the caller's words end the call: the farewell, the window, the teardown."""
@@ -3084,7 +3110,9 @@ class VoiceSession:
         logger.info("end_call_cancelled", reason="caller_spoke")
         return True
 
-    async def _end_call_when_heard(self, commit_at: float, *, committed: bool = False) -> None:
+    async def _end_call_when_heard(
+        self, commit_at: float, *, committed: bool = False, ending: asyncio.Event | None = None
+    ) -> None:
         give_up_at = time.monotonic() + self.END_CALL_MAX_WAIT_SECS
         # When playback first reported done. The tail after this is still
         # goodbye audio. VAD anchored here would treat that echo as the caller.
@@ -3153,6 +3181,9 @@ class VoiceSession:
                 self._end_call_task = None
                 # A transfer that did not happen: the caller asked for something else, or the call ended.
                 self._settle_transfer("closed" if self._closed else "cancelled")
+                if ending is not None and not self._closed:
+                    # The call goes on: a turn still running waits its tool beats again.
+                    self._take_back_call_ending(ending)
 
     async def prepare(self) -> None:
         """Open the STT and TTS connections ahead of :meth:`run`.
@@ -6852,6 +6883,7 @@ class VoiceSession:
         self._soft_segments_baseline = 0
         self._hangup_filler_blocked = False
         self._turn_call_ending = asyncio.Event()
+        self._turn_beat_cut = None
         self._hangup_farewell_text = ""
         self._hangup_ignored_text = ""
         self._hangup_committed = False
@@ -9063,23 +9095,44 @@ class VoiceSession:
         A beat is the pause before the next step's speech. A turn that ends the call
         (hangs up, transfers) has no next step, and the teardown waits on the turn's
         TTS tasks as on its goodbye: the beat ends as soon as the turn ends the call,
-        already waiting or not.
+        already waiting or not. If the caller takes that back, the turn gets the rest
+        of it (:meth:`_take_back_call_ending`).
         """
         beat = self.tool_beat_secs or 0.0
-        ending = self._turn_call_ending
-        if beat <= 0 or not self._turn_audio_bytes or ending.is_set():
+        if beat <= 0 or not self._turn_audio_bytes or await self._beat_cut(0.0):
             return
         quiet_since = self._turn_audio_playing_until
         wait_play = quiet_since - time.monotonic()
-        if wait_play > 0 and await self._set_within(ending, wait_play):
+        if wait_play > 0 and await self._beat_cut(wait_play):
             return
         while self.playback.is_playing:
             quiet_since = max(quiet_since, time.monotonic())
-            if await self._set_within(ending, self.EVENT_TURN_POLL_SECS):
+            if await self._beat_cut(self.EVENT_TURN_POLL_SECS):
                 return
         remaining = quiet_since + beat - time.monotonic()
         if remaining > 0:
-            await self._set_within(ending, remaining)
+            await self._beat_cut(remaining)
+
+    async def _beat_cut(self, secs: float) -> bool:
+        """Wait ``secs`` of a tool beat, or less if the turn ends the call first. Returns whether it did.
+
+        A call ending taken back by the time this wakes does not cut it: the wait goes on to ``secs`` on the
+        turn's new event. One that stands is noted, so that taking it back later still gives the turn its beat.
+        """
+        until = time.monotonic() + secs
+        while True:
+            ending = self._turn_call_ending
+            if ending.is_set():
+                woken = True
+            elif secs <= 0:
+                return False
+            else:
+                woken = await self._set_within(ending, until - time.monotonic())
+            if not woken:
+                return False
+            if self._turn_call_ending is ending:
+                self._turn_beat_cut = (ending, self._current_turn_task)
+                return True
 
     @staticmethod
     async def _set_within(event: asyncio.Event, secs: float) -> bool:

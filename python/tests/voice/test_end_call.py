@@ -1492,6 +1492,84 @@ class TestHangupCutsToolBeats:
         await stt.finish()
         await asyncio.wait_for(call, timeout=3.0)
 
+    @pytest.mark.parametrize("ending", ["commit_hangup", "transfer_call"])
+    async def test_a_call_ending_the_caller_takes_back_gives_the_beat_back(self, ending: str) -> None:
+        # A lookup and a hangup past its gate (or a transfer) in one batch: the call ending cut the beat after "Glad
+        # I could help.", and the caller's "wait" takes it back while the lookup runs. The step after the lookup
+        # followed the line at once, and a transfer taken back left the turn ending the call.
+        beat = 0.5
+        said: dict[str, float] = {}
+        results: list[str] = []
+        lookup_done = asyncio.Event()
+
+        class TimedTTS(MockTTS):
+            async def synthesize(self, text):
+                said.setdefault("next" if "anything else" in text else "first", time.monotonic())
+                async for chunk in super().synthesize(text):
+                    yield chunk
+
+        async def lookup() -> str:
+            await asyncio.wait_for(lookup_done.wait(), timeout=5.0)
+            return "Found it."
+
+        async def end_call() -> str:
+            results.append(await _committing_end_call())
+            return results[-1]
+
+        async def transfer() -> str:
+            session = current_voice_session()
+            assert session is not None
+            session.transfer_call("+34931234567")
+            return "Transferring."
+
+        second = (
+            Tool(name="end_call", handler=end_call)
+            if ending == "commit_hangup"
+            else Tool(name="transfer", handler=transfer)
+        )
+        first = Message(
+            role="assistant",
+            content=[
+                TextContent(text="Glad I could help."),
+                ToolUseContent(id="c0", name="lookup", input={}),
+                ToolUseContent(id="c1", name=second.name, input={}),
+            ],
+            stop_reason="tool_use",
+        )
+        session, stt, _tts = _session(
+            _Model(first, "Is there anything else I can do?"),
+            tts=TimedTTS(),
+            tools=[Tool(name="lookup", handler=lookup), second],
+            tool_beat_secs=beat,
+            hangup_grace_secs=0.3,
+        )
+
+        dialled: list[str] = []
+
+        async def transferer(to: str) -> None:
+            dialled.append(to)
+
+        session.call_transferer = transferer
+        events: list[VoiceSessionEvent] = []
+        call = await _call(session, events)
+        await stt.inject(TranscriptEvent(type="committed", text="Okay, bye."))
+        if ending == "commit_hangup":
+            await _until(lambda: session._turn_call_ending.is_set())
+            await stt.inject(TranscriptEvent(type="partial", text="wait one more"))
+            await _until(lambda: bool(results))
+            assert results == ["Do not hang up. Keep helping."]
+        else:
+            await _until(lambda: session._end_call_task is not None)
+            await stt.inject(TranscriptEvent(type="partial", text="wait one more"))
+            await _until(lambda: session._end_call_task is None)
+        assert not session._turn_call_ending.is_set()
+        lookup_done.set()
+        await _until(lambda: "next" in said)
+        assert said["next"] - said["first"] >= beat - COARSE_TICK
+        assert not session.closed and dialled == []
+        await stt.finish()
+        await asyncio.wait_for(call, timeout=3.0)
+
     @pytest.mark.parametrize("filler_tools", [None, ["other"]])
     async def test_a_tool_that_is_not_a_hangup_keeps_its_beat(self, filler_tools: list[str] | None) -> None:
         # Guard: the beat before the result stays, also for a tool left out of ``filler.tools`` (its filler is
