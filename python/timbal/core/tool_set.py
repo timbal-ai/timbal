@@ -1,5 +1,6 @@
 import json
 from abc import ABC, abstractmethod
+from typing import Any
 
 from pydantic import BaseModel, ConfigDict
 
@@ -54,3 +55,10 @@ class ToolSet(ABC, BaseModel):
             except (TypeError, ValueError, RecursionError):
                 continue
         return (type(self).__module__, type(self).__qualname__, fields)
+
+    def _previous_provider_identity(self) -> Any:
+        """The identity paused-call records written before this set's ``_provider_identity`` changed what it holds
+        still carry, or None when it did not change: such a record is still this set's (see
+        ``agent._provider_keys``). Its calls are then bound to what the identity holds now, so an answer given
+        under the old one is not used and the call asks again."""
+        return None

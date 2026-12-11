@@ -26,8 +26,10 @@ APPROVAL_GRANTS_SESSION_KEY = "approval_grants"
 class ApprovalPolicyDecision(BaseModel):
     """Normalized approval policy decision for a runnable invocation.
 
-    The ``approval_id`` is derived from ``(runnable_path, validated_input)``: a
-    single decision approves every invocation with the same path + input. For
+    The ``approval_id`` is derived from ``(runnable_path, validated_input)``, plus,
+    inside an agent, whose tool the call runs on when it is a tool set's or one of
+    the agent's own (an application's own tools have no binding): a single decision
+    approves every invocation with the same path + input on the same tool. For
     irreversible operations (money movement, destructive deletes) include a
     unique value in the input (e.g. ``idempotency_key=uuid4()``) so each call
     derives a distinct ``approval_id`` and requires a fresh decision — and set
@@ -46,15 +48,21 @@ class ApprovalPolicyDecision(BaseModel):
     excluded via ``approval_redactor`` / ``approval_redact_keys`` never reach it."""
     grant_key: str | None = None
     """Identity a session-scoped approval is remembered under. Every later gate in the
-    session that resolves to the same key is auto-approved. ``None`` means the runnable's
-    path — "this tool". A tool that multiplexes subcommands sets one per subcommand
-    (``"codegen:delete-workforce"``) so remembering one does not wave the others through."""
+    session that resolves to the same key is auto-approved. ``None`` means "this tool": the
+    runnable's path, followed, for a tool set's tool or a tool of the agent's own, by ``@``
+    and a digest of whose tool it is (an application's own tools keep the path alone). A
+    tool that multiplexes subcommands sets one per subcommand
+    (``"codegen:delete-workforce"``) so remembering one does not wave the others through.
+    A key set here is used as given: two tools that resolve to it share one grant."""
     grantable: bool = True
     """Whether a human may answer this gate with ``scope="session"``. ``False`` for
     decisions that must be taken every time (money movement); the card should then not
     offer "don't ask again", and a resolution that asks for it is honoured for this call
     only, with ``span.metadata.approval.grant_refused`` set."""
     metadata: dict[str, Any] = Field(default_factory=dict)
+
+
+GrantKeyOrigin = Literal["application", "bound", "explicit"]
 
 
 class ApprovalGrant(BaseModel):
@@ -67,7 +75,11 @@ class ApprovalGrant(BaseModel):
     """
 
     key: str
+    key_origin: GrantKeyOrigin | None = None
+    """How the gate derived the stored key. Older grants have no origin."""
     runnable_path: str
+    """The path of the tool it was given for. ``key`` may say more: whose tool it is, for a tool
+    set's tool or one of the agent's own."""
     approval_id: str
     """The gate the human answered with ``scope="session"``."""
     run_id: str
@@ -78,6 +90,15 @@ class ApprovalGrant(BaseModel):
     """Copied from the resolution. An expired grant is ignored and the gate asks again."""
     approver_id: str | None = None
     comment: str | None = None
+
+    def matches_origin(self, path: str, origin: GrantKeyOrigin) -> bool:
+        """Check the provenance of a grant already found under the requested key."""
+        if self.key_origin is None:
+            # In the old format only an explicitly named key could differ from the granting runnable's path.
+            return origin == "explicit" and self.key != self.runnable_path
+        if origin == "explicit" or self.key_origin == "explicit":
+            return True
+        return origin == self.key_origin and path == self.runnable_path
 
     def is_expired(self, now_ms: int | None = None) -> bool:
         if self.expires_at is None:

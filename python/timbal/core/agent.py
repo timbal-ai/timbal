@@ -13,13 +13,12 @@ import secrets
 import threading
 import time
 import traceback
-import weakref
 from collections import Counter, defaultdict
-from collections.abc import AsyncGenerator, Awaitable, Callable, Collection, Coroutine, Mapping, Sequence
+from collections.abc import AsyncGenerator, Awaitable, Callable, Collection, Coroutine, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
-from functools import cached_property, partial
+from functools import cached_property
 from pathlib import Path
-from types import MappingProxyType
+from types import MappingProxyType, MethodType
 from typing import TYPE_CHECKING, Any, ClassVar, Literal
 
 # `override` was introduced in Python 3.12; use `typing_extensions` for compatibility with older versions
@@ -49,6 +48,7 @@ from ..errors import (
     ModelOutputTruncated,
     PauseRequired,
     RunCancelled,
+    Suspend,
     bail,
 )
 from ..guardrails.apply import (
@@ -61,7 +61,7 @@ from ..guardrails.apply import (
 )
 from ..guardrails.presets import build_guardrail_runner, coerce_rail, default_safety
 from ..guardrails.types import GuardrailContext, GuardrailStage, Verdict
-from ..state import emit, get_run_context
+from ..state import _VOLATILE_PROVIDER_PREFIX, emit, get_run_context
 from ..state.background import (
     CANCEL_BACKGROUND_TASK_DESCRIPTION,
     DEFAULT_BG_LOG_MAX_BYTES,
@@ -90,13 +90,14 @@ from ..types.events.delta import TextDelta, ThinkingDelta
 from ..types.message import Message
 from ..types.run_status import RunStatus
 from ..utils import coerce_to_dict, dump, invalidate_message_dump_caches
+from ..utils.serialization import refresh_message_dumps
 from .attachment_limit import AttachmentSpills, apply_attachment_limit
 from .fallback_model import FallbackModel
 from .llm import _llm_router
 from .llm.prompt_cache import SystemPrompt
 from .memory_compaction import MemoryCompactor
 from .models import Model, base_usage_metric, get_context_window
-from .peers import _SEND_TO_AGENT_FALLBACKS, SEND_TO_AGENT_NAME, carry_sent_ids, start_batch
+from .peers import _SEND_TO_AGENT_FALLBACKS, SEND_TO_AGENT_NAME, carry_sent_ids, sent_ids, start_batch
 from .runnable import Runnable, RunnableLike
 from .session_scheduler import (
     MESSAGE_MODEL_ENTRY,
@@ -209,12 +210,17 @@ def _render_sections(sections: dict[str, str]) -> str | None:
     return "\n\n".join(texts) or None
 
 
-def _render_pinned(sections: dict[str, str], key: str) -> str:
-    """A root agent's pinned prompt: each section named, so an update can say which one it replaces."""
+def _render_pinned(sections: dict[str, str], key: str) -> SystemPrompt:
+    """A root agent's pinned prompt: each section named, so an update can say which one it replaces.
+
+    The sections are the static prefix and the note with the pin's key the dynamic suffix. The key is new for
+    every pin, so in the prefix it would make each session's prompt its own: sessions whose sections are the
+    same (an agent's first turns) would never share a cached prefix. As one string (``as_text``) it is the
+    sections, then the note."""
     blocks = [
         f'<section name="{html.escape(name, quote=True)}">\n{text}\n</section>' for name, text in sections.items()
     ]
-    return "\n\n".join([*blocks, _SECTIONS_PREAMBLE.format(key=key)])
+    return SystemPrompt(static="\n\n".join(blocks), dynamic=_SECTIONS_PREAMBLE.format(key=key))
 
 
 def _section_digest(text: str) -> str:
@@ -653,6 +659,12 @@ def _join(head: list, tail: list) -> list:
 _CARD_TYPES = frozenset({"APPROVAL", "INTERACTION"})
 # Agent span metadata: what a paused turn leaves for the run that resumes it (Agent._note_pause).
 _PAUSED_CALLS_KEY = "paused_calls"
+# What resolving a turn's memory read of the run it continues, besides what it read there (_read_of): nothing (no
+# read was needed), or a read that failed. Kept on the span for the handler (Span._parent_read).
+_PARENT_NOT_READ = object()
+_PARENT_UNREADABLE = object()
+# What the handler needs of a run whose agent span did not pause, or that has none (_read_of).
+_NOTHING_PAUSED = (None, None)
 # In the provider of a tool of two sets that are alike: what follows is their layout (Agent._tell_alike_sets_apart).
 _LAYOUT = "~"
 
@@ -695,47 +707,123 @@ def _binding(tool: Any, providers: Mapping[int, str]) -> str:
     """Whose ``tool`` is: one of the agent's own (its kind, set where the agent builds it), one of a tool set's
     (``"tool@<provider>"``, :func:`_provider_key`; ``providers``, from the step's resolution), or one the
     application gave the agent itself (``"tool"``)."""
-    kind = getattr(tool, "_builtin", None)
+    return _span_binding(tool, providers) or "tool"
+
+
+def _span_binding(tool: Any, providers: Mapping[int, str]) -> str | None:
+    """:func:`_binding`, None for an application's own tool: what the agent stamps on the span of a call of
+    ``tool`` (``Span._binding``, at the call's START) for the call's approval and question ids
+    (``state._call_bindings``), so an answer given for one tool is not taken by another of the same name at a
+    resume, also one with no paused run to check the call against. An application's own tool's ids stay as they
+    were. A dispatch's target is the tool that runs, and is bound as a direct call of it would be.
+
+    Run for every tool call: the agent sets ``_builtin`` on the instances of its own tools (an attribute of the
+    instance, not a declared private one), and ``getattr`` would go through pydantic's ``__getattr__`` for every
+    tool that has none."""
+    kind = tool.__dict__.get("_builtin")
     if kind:
         return kind
     provider = providers.get(id(tool))
-    return f"tool@{provider}" if provider else "tool"
+    return f"tool@{provider}" if provider else None
 
 
-# Each tool set's provider key, taken the first time the agent saw it: by id, with a weak reference to the set
-# (a model of it is not hashable) that removes the entry when the set goes.
-_PROVIDER_KEYS: dict[int, tuple[Any, str]] = {}
+def _provider_key(tool_set: ToolSet) -> str:
+    """Canonical provider digest for the set's current configuration."""
+    return _provider_keys(tool_set)[0]
 
 
-def _provider_key(tool_set: Any) -> str:
-    """A tool set's identity as a provider (``ToolSet._provider_identity``), as a short digest: it is stored with
-    a paused call, and an MCP server's address may hold a key.
-
-    A set that says who it is (a ``_provider_identity`` of its own: an MCP server, a skill) is asked every time:
-    that is its configuration as it is now, and an MCP server reconfigured while it runs is another backend. One
-    read by the default (its JSON fields) is taken the first time the agent sees it and kept for that object: such
-    a set may keep what it does in its fields, and the call that waited for an answer is still that set's when it
-    resumes. A new process takes it again from the set as it is configured, before it has done anything."""
-    own = type(tool_set)._provider_identity is not ToolSet._provider_identity
-    if not own:
-        entry = _PROVIDER_KEYS.get(id(tool_set))
-        if entry is not None and entry[0]() is tool_set:
-            return entry[1]
-    identity = json.dumps(tool_set._provider_identity(), default=str, separators=(",", ":"))
-    key = hashlib.sha256(identity.encode()).hexdigest()[:16]
-    if own:
-        # Its configuration, read as it is now (an MCP server reconfigured while running is another backend).
-        return key
-    try:
-        ref = weakref.ref(tool_set, partial(_forget_provider_key, id(tool_set)))
-    except TypeError:  # not weakly referable: taken again each time
-        return key
-    _PROVIDER_KEYS[id(tool_set)] = (ref, key)
-    return key
+def _ordered_provider_fields(value: Any) -> Any:
+    """Sort custom identities that mix JSON key types, keeping every key and every list position."""
+    if isinstance(value, dict):
+        keys = sorted(value, key=lambda key: (str(key), type(key).__name__))
+        return {key: _ordered_provider_fields(value[key]) for key in keys}
+    if isinstance(value, (tuple, list)):
+        return [_ordered_provider_fields(item) for item in value]
+    return value
 
 
-def _forget_provider_key(set_id: int, _ref: Any) -> None:
-    _PROVIDER_KEYS.pop(set_id, None)
+def _provider_keys(tool_set: ToolSet) -> tuple[str, str, bool]:
+    """Current digest, legacy digest, and whether a legacy match requires explicit approval."""
+    identity = tool_set._provider_identity()
+    previous = tool_set._previous_provider_identity()
+    recorded = json.dumps(identity if previous is None else previous, default=str, separators=(",", ":"))
+    canonical = json.dumps(_ordered_provider_fields(identity), default=str, separators=(",", ":"))
+    key = hashlib.sha256(canonical.encode()).hexdigest()[:16]
+    old_key = key if canonical == recorded else hashlib.sha256(recorded.encode()).hexdigest()[:16]
+    # Sorting fields preserves identity. An older identity that omitted information needs a fresh decision.
+    return key, old_key, previous is not None and key != old_key
+
+
+async def _resolve_tool_set(tool_set: ToolSet) -> tuple[list[Runnable], tuple[str, str, bool]]:
+    """Capture the configuration that produced this catalog, including changes on a reused instance."""
+    keys = _provider_keys(tool_set)
+    tools = await tool_set.resolve()
+    if type(tool_set)._provider_identity is ToolSet._provider_identity:
+        # Some sets keep counters or other runtime state in public fields as they resolve.
+        # Keep their single-call replay stable. Only a stable provider can receive a default session grant.
+        before_key = keys[0]
+        after_key = _provider_key(tool_set)
+        if before_key != after_key:
+            # Continue the same pause only while the next resolution starts where the previous one ended.
+            # Store digests outside the model fields so neither credentials nor runtime state enter a dump.
+            last_end, replay_key = tool_set.__dict__.get("_volatile_replay", (None, None))
+            if last_end != before_key:
+                replay_key = before_key
+            tool_set.__dict__["_volatile_replay"] = (after_key, replay_key)
+            key = f"{_VOLATILE_PROVIDER_PREFIX}{replay_key}"
+            return tools, (key, key, False)
+    return tools, keys
+
+
+@dataclass(slots=True)
+class _ReplayApproval:
+    """Keep a legacy replay pending until the operator approves its current route."""
+
+    issued_cards: Sequence[str] = ()
+    approved: bool = False
+
+
+class _StepProviders(dict[int, str]):
+    """Canonical provider keys by tool and the legacy bindings this step can resume."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.legacy: dict[str, tuple[str, bool] | None] = {}
+        # Per waiting call, the route-bound cards a previous replay actually showed. Empty on first migration.
+        self.reapproval: dict[str, _ReplayApproval] = {}
+
+    def remember(self, key: str, old_key: str, needs_approval: bool) -> None:
+        binding, legacy = f"tool@{key}", (f"tool@{old_key}", needs_approval)
+        if self.legacy.setdefault(binding, legacy) != legacy:
+            # Canonicalization combined previously distinct groups. Their old positions cannot be verified.
+            self.legacy[binding] = None
+
+
+def _matches_binding(current: str | None, paused: dict, call_id: str, providers: Mapping[int, str]) -> bool:
+    """Match the recorded provider and restore any requirement to answer a card for the current route."""
+    bindings = paused["bindings"]
+    if call_id not in bindings:
+        return False
+    recorded = bindings[call_id]
+    if current != recorded:
+        if current is None or recorded is None or not isinstance(providers, _StepProviders):
+            return False
+        # Keep the dispatcher prefix and the place/catalog suffix of an indistinguishable set.
+        prefix, _, target = current.rpartition(">")
+        key, separator, layout = target.partition("#")
+        legacy = providers.legacy.get(key)
+        if legacy is None:
+            return False
+        old_target, needs_approval = legacy
+        expected = f"{old_target}{separator}{layout}"
+        if recorded != (f"{prefix}>{expected}" if prefix else expected):
+            return False
+        if needs_approval:
+            providers.reapproval[call_id] = _ReplayApproval()
+            return True
+    if isinstance(providers, _StepProviders) and call_id in paused.get("reapproval", ()):
+        providers.reapproval[call_id] = _ReplayApproval((paused.get("waiting_on") or {}).get(call_id, ()))
+    return True
 
 
 def _paused_record(span: Any) -> dict[str, Any] | None:
@@ -746,6 +834,16 @@ def _paused_record(span: Any) -> dict[str, Any] | None:
         return None
     record = span.metadata.get(_PAUSED_CALLS_KEY)
     return record if isinstance(record, dict) and record.get("call_id") == span.call_id else None
+
+
+def _read_of(span: Any, peers: bool) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+    """What a turn's handler needs of the agent span of the run the turn continues (``span``, None for none): the
+    record a paused turn left (:func:`_paused_record`, None for none) and, in a directory (``peers``), the ids its
+    sends to agents used (``peers.sent_ids``). Never the span itself: kept on the turn's span (``Span._parent_read``),
+    it would keep the turn before it alive, and that one the turn before it."""
+    if span is None or not _is_pause(span.status):
+        return _NOTHING_PAUSED
+    return _paused_record(span), (sent_ids(span) if peers else None)
 
 
 def _left_waiting(current_span: Any) -> bool:
@@ -815,20 +913,23 @@ def _first_unpaired(messages: list[Message], start: int = 0) -> int:
     return batch if pending else len(messages)
 
 
-def _answer_turn(assistants: list[Message], replies: list[Message], report: dict[str, list[str]]) -> list[Message]:
-    """Pair the results after a run of adjacent assistant messages with the individual messages that asked."""
+def _answer_turn(
+    assistants: list[Message], replies: list[Message], report: dict[str, list[str]], *, first_result_only: bool
+) -> list[tuple[int | None, Message]]:
+    """Pair results with their calls. Keep the source position within the turn for each piece that was sent."""
     batches = [
         [c.id for c in message.content if isinstance(c, ToolUseContent) and not c.is_server_tool_use]
         for message in assistants
     ]
     remaining = Counter(call_id for batch in batches for call_id in batch)
     # Keep each receipt's position: parallel calls can finish in any order, including calls sharing an ID.
-    receipts: dict[str, list[tuple[int, Message, bool]]] = defaultdict(list)
-    rest: list[Message] = []
+    receipts: dict[str, list[tuple[int, int | None, Message, bool]]] = defaultdict(list)
+    rest: list[tuple[int | None, Message]] = []
     position = 0
     after_content = False
-    for message in replies:
+    for source, message in enumerate(replies, start=len(assistants)):
         other = []
+        saw_result = False
         # A mixed message's metadata belongs to the text/files we keep in the conversation.
         result_metadata = message.metadata or None
         if result_metadata and any(not isinstance(c, ToolResultContent) for c in message.content):
@@ -838,6 +939,9 @@ def _answer_turn(assistants: list[Message], replies: list[Message], report: dict
                 other.append(c)
                 after_content = True
                 continue
+            # Chat Completions serializes only the first result in a mixed message, even if repair drops it.
+            origin = None if first_result_only and saw_result else source
+            saw_result = True
             if remaining[c.id] == 0:
                 report["dropped"].append(c.id)
                 continue
@@ -845,21 +949,20 @@ def _answer_turn(assistants: list[Message], replies: list[Message], report: dict
             single = len(message.content) == 1
             receipt = message if single else Message(role="tool", content=[c], metadata=result_metadata)
             moved = after_content or not single
-            receipts[c.id].append((position, receipt, moved))
+            receipts[c.id].append((position, origin, receipt, moved))
             position += 1
         if len(other) == len(message.content):
-            rest.append(message)
+            rest.append((source, message))
         elif other:
             # Once its results are split off, the remaining text/files form a user message on both APIs.
-            rest.append(
-                Message(
-                    role="user" if message.role == "tool" else message.role,
-                    content=other,
-                    stop_reason=message.stop_reason,
-                    metadata=message.metadata or None,
-                )
+            remainder = Message(
+                role="user" if message.role == "tool" else message.role,
+                content=other,
+                stop_reason=message.stop_reason,
+                metadata=message.metadata or None,
             )
-    answers: list[list[Message]] = [[] for _ in batches]
+            rest.append((None if first_result_only else source, remainder))
+    answers: list[list[tuple[int | None, Message]]] = [[] for _ in batches]
     # If adjacent assistant messages reuse an ID and only one result follows, keep it with the closest
     # call. Consume from the end so that when both have results their recorded order is preserved.
     for index in reversed(range(len(batches))):
@@ -870,26 +973,27 @@ def _answer_turn(assistants: list[Message], replies: list[Message], report: dict
                 recorded.append(receipts[call_id].pop())
             else:
                 missing.append(call_id)
-        for _, receipt, moved in sorted(recorded, key=lambda item: item[0]):
+        for _, origin, receipt, moved in sorted(recorded, key=lambda item: item[0]):
             if moved or index < len(batches) - 1:
                 report["moved"].append(receipt.content[0].id)
-            answers[index].append(receipt)
+            answers[index].append((origin, receipt))
         report["answered"].extend(missing)
-        answers[index].extend(_interrupted_result(call_id) for call_id in missing)
+        answers[index].extend((None, _interrupted_result(call_id)) for call_id in missing)
 
     rebuilt = []
-    for assistant, results in zip(assistants, answers, strict=True):
-        rebuilt.append(assistant)
+    for source, (assistant, results) in enumerate(zip(assistants, answers, strict=True)):
+        rebuilt.append((source, assistant))
         rebuilt.extend(results)
     return rebuilt + rest
 
 
-def _answer_every_call(memory: list[Message]) -> dict[str, list[str]] | None:
+def _answer_every_call(memory: list[Message], measurement: dict | None = None) -> dict[str, list[str]] | None:
     """Repair loaded history in place, keeping valid histories and their messages intact.
 
     Anthropic merges adjacent assistant messages and adjacent user/tool messages. Chat Completions
     requires a separate result immediately after the assistant message that issued each batch of calls.
     Within each batch keep recorded results in their original order, then fill missing occurrences.
+    Move the measurement boundary with those results, stopping at the first piece the model never saw.
     """
     first = _first_unpaired(memory)
     if first == len(memory):
@@ -908,8 +1012,10 @@ def _answer_every_call(memory: list[Message]) -> dict[str, list[str]] | None:
             if cleaned is not message:
                 originals[id(cleaned)] = message
     report: dict[str, list[str]] = {"answered": [], "moved": [], "dropped": []}
-    rebuilt: list[Message] = []
-    copied = 0
+    # Only the repaired suffix needs provenance. Positions distinguish repeated uses of the same Message.
+    rebuilt: list[tuple[int | None, Message]] = []
+    copied = first
+    first_result_only = measurement is not None and _first_result_only(measurement)
     start = 0
     while start < len(visible):
         split = start
@@ -921,19 +1027,43 @@ def _answer_every_call(memory: list[Message]) -> dict[str, list[str]] | None:
         else:
             while end < len(visible) and visible[end].role != "assistant":
                 end += 1
-        repaired = _answer_turn(visible[start:split], visible[split:end], report)
+        repaired = _answer_turn(visible[start:split], visible[split:end], report, first_result_only=first_result_only)
         # Leave the common suffix in the original list, including any invisible messages in its gaps.
         last = end - 1
-        while last > start and repaired and repaired[-1] is visible[last]:
+        while last > start and repaired and repaired[-1][0] == last - start and repaired[-1][1] is visible[last]:
             repaired.pop()
             last -= 1
-        rebuilt.extend(memory[copied : positions[start]])
-        rebuilt.extend(originals.get(id(message), message) for message in repaired)
+        rebuilt.extend(enumerate(memory[copied : positions[start]], start=copied))
+        rebuilt.extend(
+            (positions[start + source] if source is not None else None, originals.get(id(message), message))
+            for source, message in repaired
+        )
         copied = positions[last] + 1
         start = _first_unpaired(visible, end)
-    rebuilt.extend(memory[copied:])
-    memory[:] = rebuilt
+    memory[first:copied] = [message for _, message in rebuilt]
+    if measurement is not None and first < measurement["messages"]:
+        measured = measurement["messages"]
+        # The suffix from `copied` onward stayed in place after the repaired region.
+        unchanged_covered = max(0, measured - copied)
+        measurement["messages"] = next(
+            (i for i, (source, _) in enumerate(rebuilt, start=first) if source is None or source >= measured),
+            first + len(rebuilt) + unchanged_covered,
+        )
     return report
+
+
+def _first_result_only(measurement: dict) -> bool:
+    """Whether a measured request could have omitted siblings of its first tool result."""
+    if "model_api" in measurement:
+        return measurement["model_api"] not in {"messages", "responses", "in_process"}
+    # Older measurements lack the request API. Native Anthropic uses input_tokens/output_tokens;
+    # Chat Completions (including timbal/auto routed to Claude) uses input_text_tokens/output_text_tokens.
+    usage = measurement["usage"]
+    return not any(
+        key.startswith("test/model:")
+        or (key.startswith("anthropic/") and _usage_unit(key) in {"input_tokens", "output_tokens"})
+        for key in usage
+    )
 
 
 def _content_chars(c: TextContent | ToolUseContent | ToolResultContent) -> int:
@@ -977,6 +1107,117 @@ def _is_context_input_unit(key: str) -> bool:
 def _is_context_output_unit(key: str) -> bool:
     unit = _usage_unit(key)
     return unit.startswith("output") and "token" in unit
+
+
+def _left_as_given(memory: list[Message] | None, given: list[Message], messages: tuple[Message, ...]) -> bool:
+    """Whether ``memory`` is still the list ``given`` back, holding the same ``messages`` in the same order: no
+    override put other history in its place (another list, or that one refilled)."""
+    if memory is not given or len(memory) != len(messages):
+        return False
+    return all(a is b for a, b in zip(memory, messages, strict=True))
+
+
+def _measured_after_compaction(before: list[Message], measured: int, compacted: list[Message]) -> int:
+    """Where a context measurement ends once a compactor turned ``before`` into ``compacted``: how many leading
+    messages of ``compacted`` its usage still covers, as an upper bound (``Agent._context_utilization`` estimates
+    the rest). The measurement covered ``before[:measured]``. Whatever ``compacted`` holds of ``before[measured:]``
+    (the prompt, the calls and results no measured call saw) must be at or after the returned index, or the estimate
+    leaves it out and the context window can overflow; measured content put after it is only counted twice.
+
+    Assumes the compactor keeps, in order, the messages it keeps. The unmeasured messages are taken to end the
+    history, as many as before, unless one of them is found ahead of that, which moves the boundary to it:
+
+    - kept as the same object;
+    - or copied, found by its blocks (``_context_block_keys``: text by role and text, tool calls and results by
+      call id). A key the measured messages hold too (text said twice, an id reused across turns) is settled by
+      counting: blocks that are measured objects use up measured occurrences, and of the copies left, in history
+      order, the earliest stand for measured occurrences and the rest for unmeasured ones, as many as there were.
+
+    If a counted tail block is missing, it may have been rewritten (for example a truncated prompt) anywhere
+    before the last note. In that case, include only history we can trace to the measured side of the boundary.
+
+    Blocks without a key (thinking, files, custom content) are estimated at nothing, so they cannot move the
+    boundary. A summary or note the compactor put ahead of the boundary stands for measured messages it took out;
+    one put after it is estimated.
+    """
+    unmeasured = before[measured:]
+    end = max(0, len(compacted) - len(unmeasured))
+    if not unmeasured or not end or before == compacted:  # Message has no __eq__: the same objects, in order
+        return end
+    waiting = {id(message) for message in unmeasured}
+    end = next((i for i in range(end) if id(compacted[i]) in waiting), end)
+    tail_blocks = [pair for message in unmeasured for pair in _context_block_keys(message)]
+    if not tail_blocks or not end:
+        return end
+
+    # Match surviving blocks by identity first. For rebuilt blocks, text can repeat and tool IDs can be reused
+    # across turns. Keep a count on both sides so a copy added after the prompt cannot advance the measurement.
+    # ``*_objs`` hold ``id(block)``, the block object's identity (all blocks stay alive for the call), never the
+    # tool-call id ``block.id``, which is part of the key.
+    tail_left = Counter(key for key, _ in tail_blocks)
+    tail_objs = {block_ref for _, block_ref in tail_blocks}
+    measured_left = Counter()
+    measured_objs = set()
+    for message in before[:measured]:
+        for key, block_ref in _context_block_keys(message):
+            if key in tail_left:
+                measured_left[key] += 1
+                measured_objs.add(block_ref)
+    rebuilt = defaultdict(list)
+    for i, message in enumerate(compacted):
+        for key, block_ref in _context_block_keys(message):
+            if key not in tail_left:
+                continue
+            if key not in measured_left or (block_ref in tail_objs and block_ref not in measured_objs):
+                tail_left[key] -= 1
+                end = min(end, i)
+            elif block_ref in measured_objs and block_ref not in tail_objs and measured_left[key] > 0:
+                measured_left[key] -= 1
+            else:
+                rebuilt[key].append(i)
+
+    for key, indices in rebuilt.items():
+        # In history order, only the earliest copies can use the remaining measured occurrences. Reserve enough
+        # copies for the original unmeasured occurrences, even if compaction removed some earlier messages.
+        covered = max(0, min(measured_left[key], len(indices) - tail_left[key]))
+        if covered < len(indices):
+            end = min(end, indices[covered])
+            tail_left[key] -= len(indices) - covered
+    if any(count > 0 for count in tail_left.values()):
+        return _retained_measured_prefix(before[:measured], compacted, end)
+    return end
+
+
+def _retained_measured_prefix(measured: list[Message], compacted: list[Message], end: int) -> int:
+    """Find the measured prefix when a tail block was dropped or rewritten and its new position is unknown."""
+    # A retained measured message anchors the boundary even when a summary precedes it. Use its first occurrence
+    # so an appended duplicate cannot pull an intervening rewrite into the measurement.
+    positions = {id(compacted[i]): i for i in reversed(range(end))}
+    covered = 0
+    for original in measured:
+        if covered == end:
+            break
+        position = positions.get(id(original))
+        if position is not None and position >= covered:
+            covered = position + 1
+        else:
+            # A strategy may rebuild the measured messages too. Credit exact copies in order, without skipping
+            # over unknown output to reach a copy: that output could be the rewritten prompt.
+            candidate = compacted[covered]
+            if candidate.role == original.role and candidate.content == original.content:
+                covered += 1
+    return covered
+
+
+def _context_block_keys(message: Message) -> Iterator[tuple[tuple[str, ...], int]]:
+    """The blocks of ``message`` the context estimate counts (``_content_chars``), each as ``(key, id(block))``: a key
+    a copy of the block shares (text by role and text, a tool call or result by type and call id), and the identity
+    of the block object itself."""
+    for block in message.content:
+        if isinstance(block, TextContent):
+            yield (block.type, message.role, block.text), id(block)
+        elif isinstance(block, (ToolUseContent, ToolResultContent)):
+            yield (block.type, block.id), id(block)
 
 
 def _has_context_token_usage(usage: dict | None) -> bool:
@@ -2158,7 +2399,7 @@ If the file is relevant for the user query, USE the `read_skill` tool to get its
         if _left_waiting(current_span):
             current_span.memory[command_at:] = [Message.validate(command_call)]
 
-    def _synthesize_missing_tool_results(self, memory: list[Message]) -> None:
+    def _synthesize_missing_tool_results(self, memory: list[Message], measurement: dict | None = None) -> None:
         """Append synthetic error results for any tool_use blocks that were interrupted.
 
         Mutates memory in-place. Every tool_use the LLM emitted must have a corresponding
@@ -2175,7 +2416,10 @@ If the file is relevant for the user query, USE the `read_skill` tool to get its
         # Iterate in reverse: if any non-tool_use content follows a server_tool_use,
         # the LLM already continued past it — no synthetic result needed.
         has_followup_after_server_tool_use = False
-        for content in memory[-1].content[::-1]:
+        last = len(memory) - 1
+        assistant = memory[last]
+        inline_errors = []
+        for content in reversed(assistant.content):
             if content.type != "tool_use":
                 has_followup_after_server_tool_use = True
                 continue
@@ -2188,7 +2432,7 @@ If the file is relevant for the user query, USE the `read_skill` tool to get its
                         if content.name.startswith("tool_search_tool")
                         else ("web_search_tool_result")
                     )
-                    memory[-1].content.append(
+                    inline_errors.append(
                         CustomContent(
                             value={
                                 "type": kind,
@@ -2219,67 +2463,77 @@ If the file is relevant for the user query, USE the `read_skill` tool to get its
                         }
                     )
                 )
+        if inline_errors:
+            # The loaded message may also be held by the parent trace or a background handoff.
+            memory[last] = Message(
+                role=assistant.role,
+                content=[*assistant.content, *inline_errors],
+                stop_reason=assistant.stop_reason,
+                metadata=assistant.metadata,
+            )
+            if measurement is not None:
+                measurement["messages"] = min(measurement["messages"], last)
         # Every other call, anywhere in the history. A batch cut when only some of its calls had a result (a
         # "now" cut answers the calls still running and waits for the ones finishing; results of a resumed batch
         # are recorded one by one) leaves the rest with nothing: this turn would take them for calls waiting to
         # be run (_find_pending_tool_uses) and run them after its prompt, a second time for one that had finished
         # when the cut came. They are answered here, next to the results that were recorded. A history an
         # earlier version stored that way holds such results behind a prompt: they are moved up to their call.
-        repaired = _answer_every_call(memory)
+        repaired = _answer_every_call(memory, measurement)
         if repaired is not None:
             logger.warning("Answered tool calls the history left without a result.", path=self._path, **repaired)
 
-    async def resolve_memory(self) -> dict[str, Any] | None:
-        """Resolve conversation memory from previous agent trace.
+    async def resolve_memory(self) -> None:
+        """Resolve the turn's memory (``span.memory``) from the previous agent trace.
 
-        Returns the record a paused turn left for the run that resumes it (``paused_calls``, see
-        :meth:`_note_pause`) when this run resumes one, else None. Read from the paused parent only: a span
-        starts with the agent's own metadata, and a key of that name there is the application's.
+        An override that adjusts the memory calls this first (``await super().resolve_memory()``); there is
+        nothing to return. What a resumed turn needs from the turn it continues (the ``paused_calls`` record, see
+        :meth:`_note_pause`) the handler takes from the memory as it is when this returns, and from what this read
+        of that run, kept on the span until then: an override may change the memory in any way (in place, or put
+        other memory in its place), or not call this at all, and the calls that wait in it are still checked
+        against the paused run, which is not read a second time.
         """
         run_context = get_run_context()
         assert run_context is not None, "Run context not found"
-
         current_span = run_context.current_span()
+        # Memory that is there already (set before this call, or by an earlier one) is not resolved here.
+        resolving = not current_span.memory
+        parent = await self._resolve_memory(run_context, current_span)
+        if resolving:
+            current_span._parent_read = parent
+
+    async def _resolve_memory(self, run_context: Any, current_span: Any) -> Any:
+        """The work of :meth:`resolve_memory`. Returns what it read of the run this one continues: what the handler
+        needs of the agent's span there (:func:`_read_of`), ``_PARENT_UNREADABLE`` or ``_PARENT_NOT_READ``.
+        """
         # Distinguish new runs with no measurement (e.g. a failed first call)
         # from legacy traces that predate this metadata entirely.
         current_span.metadata.setdefault("context_measurement", None)
         if current_span.memory:
-            return
+            return _PARENT_NOT_READ
         prompt = self._turn_prompt(current_span.input)
 
         # Subagents have isolated context
         if current_span.parent_call_id is not None:
             current_span.memory = [prompt]
-            return
+            return _PARENT_NOT_READ
 
-        # User can override the message list
+        # User can override the message list. Read from the paused parent when its last calls wait (and checked
+        # again by the handler, _paused_calls, for the memory as it is then).
         loaded = self._turn_messages(current_span.input)
         if loaded is not None:
             current_span.memory = loaded
-            if run_context.parent_id and self._find_pending_tool_uses(loaded):
-                # The history is the caller's; what its waiting calls were made for is the paused parent's. One
-                # that cannot be read (not stored, a storage error, tracing off) says nothing: with answers given
-                # (a resume), the calls are not run on them. With none, the caller's calls run as they always did
-                # (a gated one asks). One that was read and has no record (an earlier version's) replays by name.
-                parent_trace = await run_context._get_parent_trace()
-                if parent_trace is None:
-                    return {"unverified": True} if run_context._resume_values else None
-                paused_span = self._own_span(parent_trace)
-                paused_calls = _paused_record(paused_span)
-                if paused_span is not None and _is_pause(paused_span.status) and run_context._peer is not None:
-                    # As on the resume below: a send cut before its answer came back keeps its id.
-                    carry_sent_ids(
-                        current_span, paused_span, _waiting_ids(paused_calls, self._find_pending_tool_uses(loaded))
-                    )
-                return paused_calls
-            return None
+            _, read = await self._check_history(run_context, loaded)
+            if read is not _PARENT_NOT_READ and read is not _PARENT_UNREADABLE:
+                self._carry_sent_ids(current_span, read, loaded)
+            return read
 
         # Memory stays unset until it holds the previous turns: a turn cancelled while loading
         # them must store no memory, which the next turn rebuilds (see _previous_memory), rather
         # than its prompt alone, which the next turn would take for the whole conversation.
         if not run_context.parent_id:
             current_span.memory = [prompt]
-            return
+            return _PARENT_NOT_READ
         parent_trace = await run_context._get_parent_trace()
         if parent_trace is None:
             logger.error(
@@ -2289,13 +2543,13 @@ If the file is relevant for the user query, USE the `read_skill` tool to get its
             )
             run_context.update_usage("memory:parent_missing", 1)
             current_span.memory = [prompt]
-            return
+            return _PARENT_UNREADABLE
 
         previous_span = self._own_span(parent_trace)
         if previous_span is None:
             current_span.memory = [prompt]
-            return
-        memory, source = await self._previous_memory(run_context, parent_trace, previous_span)
+            return _NOTHING_PAUSED
+        memory, source, measurement = await self._previous_memory(run_context, parent_trace, previous_span)
 
         # On approval-required resume the gated tool_uses will be re-executed
         # by the agent loop (see _find_pending_tool_uses), so we must NOT
@@ -2306,7 +2560,7 @@ If the file is relevant for the user query, USE the `read_skill` tool to get its
         # re-executed by the agent loop (see _find_pending_tool_uses), so we must
         # NOT inject synthetic "tool failed" results for them.
         is_resume = _is_pause(previous_span.status)
-        paused_calls = _paused_record(previous_span)
+        read = _read_of(previous_span, run_context._peer is not None) if is_resume else _NOTHING_PAUSED
         if is_resume and previous_span.metadata:
             # delivery="tool": the turn goes on in this run. What it sent before the pause still counts (a
             # draft is no longer its only answer), and so does an end_turn asked for in the paused batch.
@@ -2318,13 +2572,9 @@ If the file is relevant for the user query, USE the `read_skill` tool to get its
                 current_span.metadata["end_turn"] = True
                 if paused.get("silent"):
                     current_span.metadata["silent"] = True  # it ended its turn by staying silent
-            # The ids the turn's sends to other agents used: a send cut before its answer came back runs again in
-            # this run, and must send the same message (peers._sent_message_id). Only in a directory, the one place
-            # the send is offered: elsewhere the record would only take the place of the agent's own key.
-            if run_context._peer is not None:
-                carry_sent_ids(
-                    current_span, previous_span, _waiting_ids(paused_calls, self._find_pending_tool_uses(memory))
-                )
+            # For the memory as resolved here, and again by the handler for the memory as it is then (an override
+            # may change it): a turn that pauses in between (an override that asks a question) keeps them.
+            self._carry_sent_ids(current_span, read, memory)
         prepared = None
         if (
             self.memory_compaction is not None
@@ -2336,7 +2586,7 @@ If the file is relevant for the user query, USE the `read_skill` tool to get its
                 run_context, source, memory, self._span_model(current_span), [prompt]
             )
         if not is_resume:
-            self._synthesize_missing_tool_results(memory)
+            self._synthesize_missing_tool_results(memory, measurement)
         # On resume we are continuing the paused turn, not opening a new user turn.
         # The pending tool_uses get re-executed by the agent loop and their
         # tool_results must come *immediately* after the assistant tool_use message
@@ -2364,55 +2614,74 @@ If the file is relevant for the user query, USE the `read_skill` tool to get its
                 [images.get(id(message)) for message in loaded],
             )
 
-        # Re-dump prior turns so stored memory matches sanitized messages (no empty text blocks).
-        current_span._prev_memory_dump = await dump(merged[:-1])
+        memory_before = None
+        try:
+            # Re-dump prior turns so stored memory matches sanitized messages (no empty text blocks).
+            # The handler can reuse the whole prefix when it called the built-in resolver.
+            current_span._prev_memory_dump = await dump(merged[:-1])
 
-        # Apply memory compaction if configured and context window utilization warrants it.
-        if self.memory_compaction is not None:
-            # A rebuilt turn never reached the model; the turn its messages came from did.
-            previous_metadata = (source.metadata or {}) if source is not None else {}
-            measurement = previous_metadata.get("context_measurement")
-            if (
-                source is not None
-                and "context_measurement" not in previous_metadata
-                and _has_context_token_usage(source.usage)
-            ):
-                # Legacy traces have recorded usage but no reliable request boundary.
-                # Keep the run total as a conservative baseline and estimate all memory:
-                # file tokens must not disappear, nor may unmeasured tool results be skipped.
-                # The next measured LLM call replaces this deliberately high estimate.
-                measurement = {"usage": dict(source.usage), "messages": 0}
-            if prepared is not None:
-                # The turn before compacted this history for it: its measurement covers the history before that.
-                measurement = None
-                self._record_compaction(
-                    current_span,
-                    prepared.get("utilization"),
-                    prepared.get("steps") or [],
-                    background=True,
-                    prepared_by=run_context.parent_id,
-                )
-            if measurement is not None:
-                # Sanitizing above may drop a message the measurement covered.
-                covered = memory[: measurement["messages"]]
-                kept = sum(1 for m in covered if m.without_empty_text_blocks() is not None)
-                measurement = {**measurement, "messages": kept}
-            memory_before = current_span.memory
-            if not is_resume:
-                await self._maybe_compact_memory(current_span, measurement=measurement)
-            else:
-                await self._compact_on_resume(current_span, measurement=measurement)
-            if measurement is not None:
-                # Compaction keeps the usage as an upper bound and shifts the boundary by what it removed.
-                removed = len(memory_before) - len(current_span.memory)
-                current_span.metadata["context_measurement"] = {
-                    **measurement,
-                    "messages": max(0, measurement["messages"] - removed),
-                }
-        return paused_calls
+            # Apply memory compaction if configured and context window utilization warrants it.
+            if self.memory_compaction is not None:
+                # A rebuilt turn never reached the model; the turn its messages came from did.
+                previous_metadata = (source.metadata or {}) if source is not None else {}
+                if (
+                    source is not None
+                    and "context_measurement" not in previous_metadata
+                    and _has_context_token_usage(source.usage)
+                ):
+                    # Legacy traces have recorded usage but no reliable request boundary.
+                    # Keep the run total as a conservative baseline and estimate all memory:
+                    # file tokens must not disappear, nor may unmeasured tool results be skipped.
+                    # The next measured LLM call replaces this deliberately high estimate.
+                    measurement = {"usage": dict(source.usage), "messages": 0}
+                if prepared is not None:
+                    # The turn before compacted this history for it: its measurement covers the history before that.
+                    measurement = None
+                    self._record_compaction(
+                        current_span,
+                        prepared.get("utilization"),
+                        prepared.get("steps") or [],
+                        background=True,
+                        prepared_by=run_context.parent_id,
+                    )
+                if measurement is not None:
+                    # Repairs have shifted the boundary. Sanitizing may still drop empty messages before it.
+                    covered = memory[: measurement["messages"]]
+                    kept = sum(1 for m in covered if m.without_empty_text_blocks() is not None)
+                    measurement = {**measurement, "messages": kept}
+                # A copy: a compactor may take messages out of the list it is given in place before it leaves.
+                memory_before = list(current_span.memory)
+                if not is_resume:
+                    await self._maybe_compact_memory(current_span, measurement=measurement)
+                else:
+                    await self._compact_on_resume(current_span, measurement=measurement)
+        except BaseException as error:
+            # The dump or a compactor leaves (a failure, a cancellation; a compactor's question, a gate). What was
+            # read of the run this one continues is kept for the handler, as resolve_memory keeps it when this
+            # returns: an override may catch the error and go on, and its turn then checks the calls that wait
+            # against that read, without reading the paused run again (a read that failed then would refuse calls
+            # already approved). The memory is the history as assembled, before a compactor ran (its messages: one
+            # it changed in place stays changed), and a later turn on in-memory tracing resumes it. A compactor's
+            # question carries that list and its messages, so the handler can tell whether an override put other
+            # history in its place (another list, or this one refilled) before re-raising.
+            current_span._parent_read = read
+            if memory_before is not None:
+                current_span.memory = memory_before
+                if isinstance(error, (Suspend, PauseRequired)):
+                    error._memory_unassembled = (memory_before, tuple(memory_before))
+            raise
+        if memory_before is not None and measurement is not None:
+            # Compaction keeps the usage as an upper bound, and the boundary where the messages it did not cover are.
+            current_span.metadata["context_measurement"] = {
+                **measurement,
+                "messages": _measured_after_compaction(memory_before, measurement["messages"], current_span.memory),
+            }
+        return read
 
-    async def _previous_memory(self, run_context: Any, trace: Any, span: Any) -> tuple[list[Message], Any]:
-        """The messages the previous turn left, and the span they were read from.
+    async def _previous_memory(
+        self, run_context: Any, trace: Any, span: Any
+    ) -> tuple[list[Message], Any, dict | None]:
+        """The messages the previous turn left, the span they came from, and its measurement adjusted for repairs.
 
         A turn that ended before it assembled its memory (cancelled while resolving its system
         prompt or loading the turn before it, say) stored none. It stands for what it would have
@@ -2453,13 +2722,20 @@ If the file is relevant for the user query, USE the `read_skill` tool to get its
                     source = self._own_span(trace)
 
         memory = [Message.validate(m) for m in source.memory] if source is not None else []
+        measurement = None
+        if source is not None and self.memory_compaction is not None:
+            stored = (source.metadata or {}).get("context_measurement")
+            if stored is not None:
+                # A child adjusts its own boundary. Other turns can still resume the same parent.
+                measurement = {**stored, "messages": min(len(memory), stored["messages"])}
         status = source.status if source is not None else None
         for turn in reversed(skipped):
             override = self._turn_messages(turn.input)
             if override is not None:
                 memory = override
+                measurement = None
             elif not _is_pause(status):
-                self._synthesize_missing_tool_results(memory)
+                self._synthesize_missing_tool_results(memory, measurement)
                 if isinstance(turn.input, dict):
                     memory.append(self._turn_prompt(turn.input))
             status = turn.status
@@ -2471,7 +2747,56 @@ If the file is relevant for the user query, USE the `read_skill` tool to get its
                 turns_rebuilt=len(skipped),
                 found_stored_memory=source is not None,
             )
-        return memory, source
+        return memory, source, measurement
+
+    async def _paused_calls(self, run_context: Any, current_span: Any) -> dict[str, Any] | None:
+        """The record of the turn this run resumes (``paused_calls``, :meth:`_note_pause`), for the handler, once
+        the memory is resolved: never what an override of :meth:`resolve_memory` returns, and never taken from the
+        memory as it was resolved. A paused run that was read gives its record (None for none), whatever the memory
+        holds now: its bindings check the calls that wait in it. Where nothing was read of it, or nothing could be,
+        the memory as it is now is checked as a caller's history is (:meth:`_check_history`)."""
+        read = getattr(current_span, "_parent_read", _PARENT_NOT_READ)
+        if current_span.parent_call_id is not None:
+            return None  # A subagent's memory is its own call's (resolve_memory): it resumes nothing.
+        if read is _PARENT_NOT_READ or read is _PARENT_UNREADABLE:
+            paused_calls, read = await self._check_history(run_context, current_span.memory, read)
+            if read is _PARENT_NOT_READ or read is _PARENT_UNREADABLE:
+                return paused_calls
+        self._carry_sent_ids(current_span, read, current_span.memory)
+        return read[0]
+
+    def _carry_sent_ids(self, current_span: Any, read: tuple, memory: list[Message] | None) -> None:
+        """The ids the paused turn's sends to other agents used (``read``, :func:`_read_of`), for the calls that wait
+        in ``memory``, those the replay runs: a send cut before its answer came back runs again in this run, and must
+        send the same message (peers._sent_message_id). Only in a directory, the one place the send is offered:
+        elsewhere the record would only take the place of the agent's own key."""
+        paused_calls, carried = read
+        if carried:
+            carry_sent_ids(current_span, carried, _waiting_ids(paused_calls, self._find_pending_tool_uses(memory)))
+
+    async def _check_history(
+        self, run_context: Any, memory: list[Message] | None, read: Any = _PARENT_NOT_READ
+    ) -> tuple[dict[str, Any] | None, Any]:
+        """The record of the paused turn a memory the agent did not load from that turn's run continues (a caller's
+        ``messages=``, as it is resolved; memory an override or a pre-hook set; memory whose run could not be read):
+        when its last calls still wait, what they were made for is the paused parent's. Returns it with what was read
+        of that run (see :meth:`_resolve_memory`); ``read`` is what was read already, if anything: it is not read
+        again.
+
+        A parent that cannot be read (not stored, a storage error, tracing off) says nothing: with answers given
+        (a resume), the calls are not run on them. With none, the caller's calls run as they always did (a gated
+        one asks). One that was read and has no record (an earlier version's) replays by name."""
+        if not run_context.parent_id or not self._find_pending_tool_uses(memory):
+            return None, read
+        if read is _PARENT_NOT_READ:
+            parent_trace = await run_context._get_parent_trace()
+            if parent_trace is None:
+                read = _PARENT_UNREADABLE
+            else:
+                read = _read_of(self._own_span(parent_trace), run_context._peer is not None)
+        if read is _PARENT_UNREADABLE:
+            return ({"unverified": True} if run_context._resume_values else None), read
+        return read[0], read
 
     def _own_span(self, trace: Any) -> Any:
         """This agent's span in a stored run; None when it has none, or several."""
@@ -2682,7 +3007,13 @@ If the file is relevant for the user query, USE the `read_skill` tool to get its
 
         head_slice = memory[:split]
         current_span.memory = head_slice
-        await self._maybe_compact_memory(current_span, measurement=measurement, tail=tail)
+        try:
+            await self._maybe_compact_memory(current_span, measurement=measurement, tail=tail)
+        except BaseException:
+            # A compactor that leaves (a question it asks, a gate, a failure): the memory as it was, the tail
+            # with its waiting calls included, for the pause that stores it and the run that resumes it.
+            current_span.memory = memory
+            raise
         if current_span.memory is head_slice:
             # Below the ratio — nothing compacted. Restore the original memory object so the
             # caller's identity check sees no change (no needless dump rebuild).
@@ -2707,10 +3038,13 @@ If the file is relevant for the user query, USE the `read_skill` tool to get its
             current_span.memory = [*head, *tail]
 
     @staticmethod
-    def _record_context_measurement(current_span: Any, usage: dict | None, messages: int) -> None:
+    def _record_context_measurement(current_span: Any, event: OutputEvent, messages: int) -> None:
         """Keep the usage of an LLM call that measured context tokens with the messages it covered."""
-        if _has_context_token_usage(usage):
-            current_span.metadata["context_measurement"] = {"usage": dict(usage), "messages": messages}
+        if _has_context_token_usage(event.usage):
+            measurement = {"usage": dict(event.usage), "messages": messages}
+            if model_api := event.metadata.get("model_api"):
+                measurement["model_api"] = model_api
+            current_span.metadata["context_measurement"] = measurement
 
     async def _compact_on_resume(self, current_span: Any, *, measurement: dict | None) -> None:
         """Resume-turn compaction. Only acts when there's a genuine trailing unresolved
@@ -3215,7 +3549,7 @@ If the file is relevant for the user query, USE the `read_skill` tool to get its
         tools_names: set[str] = set()
         commands: dict[str, Tool] = {}
         # Kept here, per step, not on the tool: one tool object may come from two sets, or serve two agents.
-        tool_providers: dict[int, str] = {}
+        tool_providers = _StepProviders()
 
         def _register(tool: Tool) -> bool:
             if tool.name in tools_names:
@@ -3235,9 +3569,10 @@ If the file is relevant for the user query, USE the `read_skill` tool to get its
         for t in self.tools:
             if isinstance(t, ToolSet):
                 # Who the set's tools are (see _note_pause): the same set in another process.
-                key = _provider_key(t)
+                resolved, (key, legacy_key, needs_approval) = await _resolve_tool_set(t)
+                tool_providers.remember(key, legacy_key, needs_approval)
                 offered, kept = [], []
-                for tool in await t.resolve():
+                for tool in resolved:
                     tool.nest(self._path)
                     self._wire_tool_guardrails(tool)
                     offered.append(tool.name)
@@ -3637,11 +3972,13 @@ If the file is relevant for the user query, USE the `read_skill` tool to get its
         return self._pin(sections, current_span, run_context)
 
     @staticmethod
-    def _sections_prompt(state: dict, send_name: str | None) -> str:
-        """The system prompt of a pin, with the delivery note when the turn has named its send tool."""
+    def _sections_prompt(state: dict, send_name: str | None) -> SystemPrompt:
+        """The system prompt of a pin, with the delivery note when the turn has named its send tool: in the
+        static prefix, where ``_with_send_tool`` puts it on the turn's first call."""
         prompt = _render_pinned(state["pinned"], state["key"])
         if send_name is not None:
-            prompt = f"{prompt}\n\n{DEFAULT_DELIVERY_NOTE.format(tool=send_name)}"
+            note = DEFAULT_DELIVERY_NOTE.format(tool=send_name)
+            prompt = prompt.model_copy(update={"static": f"{prompt.static}\n\n{note}" if prompt.static else note})
         return prompt
 
     def _send_tool_name(self, names: Collection[str] | None = None) -> str:
@@ -4551,8 +4888,8 @@ If the file is relevant for the user query, USE the `read_skill` tool to get its
         cards: Mapping[str, Sequence[str]] | None = None,
         bound: Mapping[str, str] | None = None,
     ) -> None:
-        """What a turn that pauses leaves for the run that resumes it: ``metadata.paused_calls`` (``resolve_memory``
-        hands it to the resumed run's handler).
+        """What a turn that pauses leaves for the run that resumes it: ``metadata.paused_calls`` (the resumed run's
+        handler gets it through :meth:`_paused_calls`).
 
         ``bindings``: whose tool each waiting call was made for (:meth:`_call_binding`: one of the agent's own,
         a tool set's by its provider, or the application's own), by tool call id. ``tool_names``: the names the
@@ -4581,6 +4918,10 @@ If the file is relevant for the user query, USE the `read_skill` tool to get its
             # of it) is not one, and a turn that paused before its handler ran (the agent's own gate) has none.
             "call_id": current_span.call_id,
         }
+        if isinstance(providers, _StepProviders) and providers.reapproval:
+            current_span.metadata[_PAUSED_CALLS_KEY]["reapproval"] = [
+                call.id for call in calls if (replay := providers.reapproval.get(call.id)) and not replay.approved
+            ]
 
     def _unbound_call_event(self, tool_call: ToolUseContent, binding: str | None) -> OutputEvent:
         """The result of a waiting call whose tool is gone at the resume (:meth:`_note_pause`): not run. A
@@ -4620,7 +4961,7 @@ If the file is relevant for the user query, USE the `read_skill` tool to get its
         bindings = paused_calls.get("bindings")
         if not isinstance(bindings, dict) or not bindings:
             return True
-        return call_id in bindings and bindings[call_id] == _binding(tool, providers)
+        return _matches_binding(_binding(tool, providers), paused_calls, call_id, providers)
 
     @staticmethod
     def _stop_answer(run_context: Any, answering: Collection[str]) -> str | None:
@@ -4710,8 +5051,13 @@ If the file is relevant for the user query, USE the `read_skill` tool to get its
         tool_span_parent_call_id: str | None,
         result_runners: Mapping[str, Any],
         batch_index: int | None = None,
+        binding: str | None = None,
+        reapproval: _ReplayApproval | None = None,
     ) -> tuple[Any, str | None, str | None]:
         """Link tool_call_id, capture the tool span, adopt foreign native events.
+
+        ``binding``: whose tool the call runs on (:func:`_span_binding`), stamped on the tool's own span before
+        its approval gate runs (which follows its START): None for an application's own tool.
 
         Ordinary tools: after the Runnable START, every event already shares that
         call_id — early return, no dict writes. Nested runnables (agent-as-tool)
@@ -4727,6 +5073,10 @@ If the file is relevant for the user query, USE the `read_skill` tool to get its
                     _record_result_policy(span, result_runners.get(tool_call.name))
                     if batch_index is not None:
                         span.metadata["tool_call_index"] = batch_index
+                    if binding is not None:
+                        span._binding = binding
+                    if reapproval is not None:
+                        span._reapproval = reapproval
                     return event, span.call_id, span.parent_call_id
                 return event, tool_span_call_id, tool_span_parent_call_id
             # Foreign START (not in this run's trace).
@@ -4768,14 +5118,18 @@ If the file is relevant for the user query, USE the `read_skill` tool to get its
         tool_calls: list[ToolUseContent],
         result_runners: Mapping[str, Any],
         cut: asyncio.Event | None = None,
+        providers: Mapping[int, str] = _NO_PROVIDERS,
     ) -> AsyncGenerator[Any, None]:
         """Execute multiple tool calls concurrently and multiplex their events.
 
         ``cut``: set by a 'now' message. The interruptible calls still running are
         cancelled (each gets a ``steered`` result); the others run to the end.
+        ``providers``: the step's (:meth:`_resolve_step_tools`), for whose tool each call runs on
+        (:func:`_span_binding`).
         """
         if self.tool_search == "dispatch":
             tool_calls = [self._dispatched(tools, tool_call) for tool_call in tool_calls]
+        reapproval = providers.reapproval if isinstance(providers, _StepProviders) else None
         # Fast path: a single tool call needs no queue/task fan-in — iterate the
         # tool directly, exactly like Workflow consumes its steps. This is the
         # common case for most agent iterations. A cuttable batch needs the tasks.
@@ -4793,6 +5147,8 @@ If the file is relevant for the user query, USE the `read_skill` tool to get its
             current_task = asyncio.current_task()
             tool_span_call_id: str | None = None
             tool_span_parent_call_id: str | None = None
+            binding = _span_binding(tool, providers)
+            replay = reapproval.get(tool_call.id) if reapproval else None
             tool_stream = tool._stream(**tool_call.input)
             try:
                 # Raw stream: the collector wrapper is only needed at the public
@@ -4806,6 +5162,9 @@ If the file is relevant for the user query, USE the `read_skill` tool to get its
                         tool_span_call_id,
                         tool_span_parent_call_id,
                         result_runners,
+                        None,
+                        binding,
+                        replay,
                     )
                     yield tool_call, event
             except (asyncio.CancelledError, GeneratorExit, InterruptError):
@@ -4830,6 +5189,8 @@ If the file is relevant for the user query, USE the `read_skill` tool to get its
                     queue.put_nowait((tool_call, self._build_unknown_tool_event(tool_call, tools)))
                     return
                 current_task = asyncio.current_task()
+                binding = _span_binding(tool, providers)
+                replay = reapproval.get(tool_call.id) if reapproval else None
                 tool_stream = tool._stream(**tool_call.input)
                 try:
                     async for event in tool_stream:
@@ -4844,6 +5205,8 @@ If the file is relevant for the user query, USE the `read_skill` tool to get its
                             tool_span_parent_call_id,
                             result_runners,
                             batch_index,
+                            binding,
+                            replay,
                         )
                         queue.put_nowait((tool_call, event))
                 finally:
@@ -5094,7 +5457,39 @@ If the file is relevant for the user query, USE the `read_skill` tool to get its
                 del kwargs["delivery"]
                 delivering = False
 
-        paused_calls = await self.resolve_memory()
+        try:
+            # A proxy can forward both __class__ and __func__. Check the actual callable we invoke.
+            resolve_memory = self.resolve_memory
+            resolved_itself = (
+                type(resolve_memory) is MethodType
+                and resolve_memory.__func__ is _AGENT_RESOLVE_MEMORY
+                and resolve_memory.__self__ is self
+            )
+            await resolve_memory()
+        except (Suspend, PauseRequired) as pause:
+            # An override that pauses after super() (a question it asks). The run that answers it resumes the memory
+            # it pauses with: stored here, as further down for a turn that goes on (a provider that serializes spans
+            # would otherwise rebuild it from the turn before, with calls the override took out waiting again). In
+            # an agent directory, with the ids of the turn's sends matched to it (_paused_calls, which reads the
+            # paused run if nothing was read of it), so that a replayed send goes out as the same message; elsewhere
+            # nothing is read before the question goes out. No memory (None): nothing is stored, the resume rebuilds
+            # it from the turn before, and the ids carried while resolving match that. Only for a pause: a turn that
+            # fails or is cancelled is not resumed. Nor with tracing off: no run reads it, and the dump would store
+            # the turn's files before the question goes out. Dumped afresh, as an override may have changed a
+            # message in place: the cached dump would store the message as it was.
+            unfinished = getattr(pause, "_memory_unassembled", None)
+            if unfinished is not None and _left_as_given(current_span.memory, *unfinished):
+                # Rebuild interrupted compaction from the parent so an in-place trim doesn't run twice.
+                # An override can supply its own history before re-raising, including an empty list.
+                current_span.memory = None
+            if current_span.memory is not None and run_context._tracing_provider is not None:
+                invalidate_message_dump_caches(current_span.memory)
+                current_span._memory_dump = await dump(current_span.memory)
+                if run_context._peer is not None:
+                    await self._paused_calls(run_context, current_span)
+            raise
+        # Not its return value: an override that does not hand it on would turn a resume's checks off (#386).
+        paused_calls = await self._paused_calls(run_context, current_span)
         # Session BG caps (concurrent / depth) before tools can spawn this turn.
         self._apply_background_limits(run_context)
         # After memory is assembled (and before the dump): push any background
@@ -5150,13 +5545,15 @@ If the file is relevant for the user query, USE the `read_skill` tool to get its
             current_span.metadata.pop("silent", None)
 
         prev_dump = getattr(current_span, "_prev_memory_dump", None)
-        if prev_dump is not None and "compaction" not in current_span.metadata:
+        if prev_dump is not None and resolved_itself and "compaction" not in current_span.metadata:
             # Reuse the already-serialized previous messages; only dump new ones
             # (prompt + any synthetic tool results added by _synthesize_missing_tool_results,
-            # plus background completion notices injected above).
+            # plus background completion notices injected above, which go after the earlier turns).
             # If compaction ran it rewrites memory, invalidating the cached dump.
             new_messages = current_span.memory[len(prev_dump) :]
             current_span._memory_dump = prev_dump + await dump(new_messages)
+        elif not resolved_itself and current_span.memory is not None:
+            current_span._memory_dump = await refresh_message_dumps(current_span.memory, prev_dump or ())
         else:
             current_span._memory_dump = await dump(current_span.memory)
         # Remove these so the llm runnable doesn't try to use/validate them again
@@ -5672,8 +6069,13 @@ If the file is relevant for the user query, USE the `read_skill` tool to get its
                     if not getattr(t, "_guardrails_exempt", False):
                         tool_guardrail_runners[t.name] = t._resolve_guardrail_runner(self._guardrail_runner)
                 if commands:
-                    # Commands will only be user messages with a single text content
-                    if len(current_span.memory[-1].content) == 1:
+                    # Commands will only be user messages with a single text content (none in a history an
+                    # override emptied; never a message of the assistant's, whatever its text)
+                    if (
+                        current_span.memory
+                        and current_span.memory[-1].role == "user"
+                        and len(current_span.memory[-1].content) == 1
+                    ):
                         content = current_span.memory[-1].content[0]
                         if isinstance(content, TextContent) and content.text.startswith("/"):
                             import shlex
@@ -5706,6 +6108,10 @@ If the file is relevant for the user query, USE the `read_skill` tool to get its
                                     tool_input[field_name] = args[arg_idx]
                                 # Craft a fake tool_use so we can keep this interaction in the agent memory
                                 tool_use_id = uuid7(as_type="hex")
+                                if reopened is not None and isinstance(providers, _StepProviders):
+                                    old_id = reopened[0].content[0].id
+                                    if old_id in providers.reapproval:
+                                        providers.reapproval[tool_use_id] = providers.reapproval[old_id]
                                 current_span._memory_dump.append(
                                     {
                                         "role": "assistant",
@@ -5747,6 +6153,12 @@ If the file is relevant for the user query, USE the `read_skill` tool to get its
                                         span = run_context._trace.get(event.call_id)
                                         if span is not None:
                                             _record_result_policy(span, tool_guardrail_runners.get(tool.name))
+                                            # Whose tool the command runs on, for its approval and question
+                                            # ids (see _multiplex_tools).
+                                            if (binding := _span_binding(tool, providers)) is not None:
+                                                span._binding = binding
+                                            if isinstance(providers, _StepProviders):
+                                                span._reapproval = providers.reapproval.get(tool_use_id)
                                     await _process_tool_event(event, tool_use_id, append_to_messages=False)
                                     for pending_event in pending_guardrail_events:
                                         yield pending_event
@@ -5847,8 +6259,9 @@ If the file is relevant for the user query, USE the `read_skill` tool to get its
                             call
                             for call in tool_calls
                             if unverified
-                            or call.id not in bindings
-                            or self._call_binding(tools, providers, call) != bindings[call.id]
+                            or not _matches_binding(
+                                self._call_binding(tools, providers, call), paused_calls, call.id, providers
+                            )
                         ]
                         waiting_on = paused_calls.get("waiting_on")
                         unbound_ids = {call.id for call in unbound}
@@ -5898,7 +6311,9 @@ If the file is relevant for the user query, USE the `read_skill` tool to get its
                             self._path, [(call.id, call.name, call.input) for call in tool_calls]
                         )
                     active_events = (
-                        self._multiplex_tools(tools, tool_calls, tool_guardrail_runners, cut=cut) if tool_calls else None
+                        self._multiplex_tools(tools, tool_calls, tool_guardrail_runners, cut=cut, providers=providers)
+                        if tool_calls
+                        else None
                     )
                     if delivering and len(tool_calls) > 1:
                         send_order = self._order_sends(current_span, tools, tool_calls, send_name)
@@ -5970,14 +6385,19 @@ If the file is relevant for the user query, USE the `read_skill` tool to get its
                 # context tokens, plus an estimate of the messages appended after it.
                 if self.memory_compaction is not None and last_llm_usage is not None:
                     mem_before = current_span.memory
+                    measured = current_span.metadata.get("context_measurement")
+                    # The history as the measurement saw it, before compaction (a compactor may change the list it is
+                    # given in place): what it does not cover is the batch compaction protects, and more after a call
+                    # that reported no usage, which the compactor sees (and may copy).
+                    before = list(mem_before) if measured is not None else None
                     prepared = await self._compaction_boundary(current_span, run_context, prepared)
                     if current_span.memory is not mem_before:
                         # Compaction rewrote memory out of lockstep with the dump; rebuild it.
                         current_span._memory_dump = await dump(current_span.memory)
-                        measured = current_span.metadata.get("context_measurement")
                         if measured is not None:
-                            removed = len(mem_before) - len(current_span.memory)
-                            measured["messages"] = max(0, measured["messages"] - removed)
+                            measured["messages"] = _measured_after_compaction(
+                                before, measured["messages"], current_span.memory
+                            )
                         if sections_state is not None:
                             # The pin is right only with the update notes in the history: once a compaction
                             # took one, the calls left in this turn get the current sections pinned.
@@ -5985,8 +6405,8 @@ If the file is relevant for the user query, USE the `read_skill` tool to get its
                             if repinned is not None:
                                 sections_state = repinned
                                 system_prompt = self._sections_prompt(repinned, send_name)
-                                # Rebuilt as text from the pin: a call keeps its per-turn facts (caller, clock,
-                                # reply language) for the rest of the turn too.
+                                # Rebuilt from the pin: a call keeps its per-turn facts (caller, clock, reply
+                                # language) in the same order as on the first call.
                                 if CURRENT_VOICE_SESSION.get() is not None:
                                     system_prompt = self._voice_system_prompt(system_prompt)
 
@@ -6110,7 +6530,7 @@ If the file is relevant for the user query, USE the `read_skill` tool to get its
                             )
                             _llm_memory_saved = True
                             last_llm_usage = event.usage
-                            self._record_context_measurement(current_span, event.usage, sent)
+                            self._record_context_measurement(current_span, event, sent)
                             buffered_events.clear()
                             i += 1
                             need_retry = True
@@ -6160,7 +6580,7 @@ If the file is relevant for the user query, USE the `read_skill` tool to get its
                                     await _append_memory(event.output)
                                     _llm_memory_saved = True
                                     last_llm_usage = event.usage
-                                    self._record_context_measurement(current_span, event.usage, sent + 1)
+                                    self._record_context_measurement(current_span, event, sent + 1)
                                     feedback = g_verdict.feedback or (
                                         f"Your response was rejected by guardrail '{g_rail.name}'. "
                                         "Rewrite it to comply."
@@ -6217,7 +6637,7 @@ If the file is relevant for the user query, USE the `read_skill` tool to get its
                         last_output, last_output_stored = event.output, await _append_memory(event.output)
                         _llm_memory_saved = True
                         last_llm_usage = event.usage
-                        self._record_context_measurement(current_span, event.usage, sent + 1)
+                        self._record_context_measurement(current_span, event, sent + 1)
 
                         # An answer the output limit cut off before any text is retried with a larger
                         # budget below; validating it would spend a correction round on nothing.
@@ -6347,13 +6767,20 @@ If the file is relevant for the user query, USE the `read_skill` tool to get its
                     withhold_tools = withheld
                     continue  # output_model validation failed — retry with error feedback
 
-                tool_calls = [
-                    content
-                    for content in current_span.memory[-1].content
-                    if isinstance(content, ToolUseContent) and not content.is_server_tool_use
-                ]
-                if deferred_tools:
-                    found = _native_search_finds(current_span.memory[-1])
+                # The step's reply as stored. An empty one was not stored (_append_memory): it has no calls and no
+                # search results, and the message before it is not it (nor is there one in an emptied history).
+                stored_reply = current_span.memory[-1] if last_output_stored else None
+                tool_calls = (
+                    [
+                        content
+                        for content in stored_reply.content
+                        if isinstance(content, ToolUseContent) and not content.is_server_tool_use
+                    ]
+                    if stored_reply is not None
+                    else []
+                )
+                if deferred_tools and stored_reply is not None:
+                    found = _native_search_finds(stored_reply)
                     if found:
                         _record_tool_search(current_span, "native", found)
 
@@ -6400,6 +6827,7 @@ If the file is relevant for the user query, USE the `read_skill` tool to get its
                     if (
                         token is not None
                         and current_span.parent_call_id is None
+                        and last_output_stored
                         and message_text(current_span.memory[-1]).strip() == token
                     ):
                         current_span.metadata["silent"] = True
@@ -6450,7 +6878,9 @@ If the file is relevant for the user query, USE the `read_skill` tool to get its
                     await run_context._before_tool_dispatch(
                         self._path, [(call.id, call.name, call.input) for call in tool_calls]
                     )
-                active_events = self._multiplex_tools(tools, tool_calls, tool_guardrail_runners, cut=cut)
+                active_events = self._multiplex_tools(
+                    tools, tool_calls, tool_guardrail_runners, cut=cut, providers=providers
+                )
                 if delivering and len(tool_calls) > 1:
                     send_order = self._order_sends(current_span, tools, tool_calls, send_name)
                     if send_order is not None:
@@ -6544,3 +6974,7 @@ If the file is relevant for the user query, USE the `read_skill` tool to get its
                     self._send_orders.pop(current_span.call_id, None)
         if self.memory_compaction is not None and self.memory_compaction_prepare_ratio is not None:
             self._prepare_for_next_turn(current_span, run_context, prepared)
+
+
+# Keep the original function so a later class patch is recognized as an override.
+_AGENT_RESOLVE_MEMORY = Agent.resolve_memory

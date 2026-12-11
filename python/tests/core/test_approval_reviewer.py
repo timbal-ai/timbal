@@ -745,6 +745,20 @@ class TestDelegation:
 
         assert not said_by_the_user(message)
 
+    async def test_a_user_message_says_when_it_was_posted(self):
+        """A user message carries when the user posted it: the oldest of the events it joins, also for an event
+        restored from a snapshot, whose time is the one it was posted at, not the restore's."""
+        from timbal.state.background import BackgroundTaskStore, format_user_message
+
+        store = BackgroundTaskStore()
+        older = store.restore_event({"id": "e1", "text": "first", "source": "user", "mode": "collect", "posted_at": 1700000000.5})
+        newer = store.restore_event({"id": "e2", "text": "second", "source": "user", "mode": "collect", "posted_at": 1700000003.0})
+        message = format_user_message([older, newer])
+        assert message.metadata["event_ids"] == ["e1", "e2"]
+        assert message.metadata["posted_at"] == 1700000000.5
+        fresh = store.post_event("hi", source="user", mode="followup")
+        assert format_user_message([fresh]).metadata["posted_at"] == fresh.posted_at
+
     async def test_a_turn_after_an_abandoned_stream_is_still_the_persons(self):
         """A stream left mid-way leaves its call id behind in the task. The next turn is not a call's code."""
         seen, charges = [], Charges()

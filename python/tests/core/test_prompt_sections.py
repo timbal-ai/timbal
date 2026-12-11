@@ -4,6 +4,7 @@ import re
 
 from timbal import Agent
 from timbal.core.agent import PROMPT_UPDATE_KIND
+from timbal.core.llm.prompt_cache import SystemPrompt, system_prompt_text
 from timbal.core.test_model import TestModel
 from timbal.state import get_run_context, set_call_id, set_parent_call_id, set_run_context
 from timbal.state.context import RunContext
@@ -25,7 +26,7 @@ async def trace_of(out):
 async def sent_prompts(out) -> list[str | None]:
     trace = await trace_of(out)
     spans = sorted((s for s in trace.values() if s.path.endswith(".llm")), key=lambda s: s.t0)
-    return [s.input.get("system_prompt") for s in spans]
+    return [system_prompt_text(s.input.get("system_prompt")) for s in spans]
 
 
 def notes(messages) -> list[str]:
@@ -81,6 +82,57 @@ class TestPinnedSections:
         assert f'<system_update section="today" key="{key}">\nToday is Tuesday.\n</system_update>' in note
         assert seen[1][-1].collect_text() == "two" and seen[1][-2].metadata["kind"] == PROMPT_UPDATE_KIND
         assert len(notes(seen[2])) == 1  # the note stays in history, and no new one was added
+
+    async def test_sessions_with_the_same_sections_send_the_same_cached_prefix(self):
+        """The pin's key is new for every session, so it goes after the static prefix: two sessions whose sections
+        are the same send the same prefix (what a provider caches), and differ only in the note that names the key."""
+        prompts = []
+        for _ in range(2):
+            fresh()
+            out = await turn(make_agent(Sections(role="You are a helpful bot.", rules="Be brief."), []), "hi")
+            trace = await trace_of(out)
+            (span,) = [s for s in trace.values() if s.path.endswith(".llm")]
+            prompts.append(span.input["system_prompt"])
+        first, second = prompts
+        assert isinstance(first, SystemPrompt) and isinstance(second, SystemPrompt)
+        assert first.static == second.static
+        assert '<section name="role">\nYou are a helpful bot.\n</section>' in first.static
+        assert "key=" not in first.static
+        assert key_of(first.dynamic) != key_of(second.dynamic)
+        # As one string, the sections and then the note.
+        assert system_prompt_text(first) == f"{first.static}\n\n{first.dynamic}"
+
+    def test_the_anthropic_request_marks_the_end_of_the_sections(self):
+        """Anthropic caches up to a marked block: the sections are that block, and the key comes after it."""
+        from timbal.core.agent import _render_pinned
+        from timbal.core.llm.prompt_cache import anthropic_system_param
+
+        system = anthropic_system_param(_render_pinned({"role": "Bot."}, "0a0b0c0d"), {"type": "ephemeral"})
+        assert system == [
+            {"type": "text", "text": '<section name="role">\nBot.\n</section>', "cache_control": {"type": "ephemeral"}},
+            {"type": "text", "text": system[1]["text"]},
+        ]
+        assert 'key="0a0b0c0d"' in system[1]["text"]
+
+    def test_an_openai_request_marks_the_end_of_the_sections(self):
+        """GPT-5.6 and later reuse only a marked prefix: the sections are the marked developer item, the key the
+        next one. Older models get one string, the sections first."""
+        from timbal.core.agent import _render_pinned
+        from timbal.core.llm.prompt_cache import openai_responses_instructions
+
+        pinned = _render_pinned({"role": "Bot."}, "0a0b0c0d")
+        instructions, items = openai_responses_instructions(pinned, "gpt-5.6-luna")
+        assert instructions is None
+        assert items[0]["content"] == [
+            {
+                "type": "input_text",
+                "text": '<section name="role">\nBot.\n</section>',
+                "prompt_cache_breakpoint": {"mode": "explicit"},
+            }
+        ]
+        assert 'key="0a0b0c0d"' in items[1]["content"]
+        instructions, items = openai_responses_instructions(pinned, "gpt-5.4")
+        assert items == [] and instructions.startswith('<section name="role">') and instructions.endswith("other.")
 
     async def test_a_removed_and_a_new_section(self):
         fresh()
@@ -153,7 +205,7 @@ class TestPinnedSections:
         )
         out = await turn(outer, "go")
         trace = await trace_of(out)
-        prompts = {s.path: s.input.get("system_prompt") for s in trace.values() if s.path.endswith(".llm")}
+        prompts = {s.path: system_prompt_text(s.input.get("system_prompt")) for s in trace.values() if s.path.endswith(".llm")}
         assert prompts["bot.llm"].startswith('<section name="role">\nBot.\n</section>')
         assert prompts["bot.helper.llm"] == "Helper.\n\nBe terse."  # subagents: the sections as they are
 
@@ -254,7 +306,7 @@ def key_of(system_prompt: str) -> str:
 async def llm_calls(out) -> list[tuple[str, list]]:
     """Each model call of a run, in order: its system prompt and the messages it was given."""
     trace = await trace_of(out)
-    return [(s.input.get("system_prompt"), s.input.get("messages")) for s in trace.values() if s.path == "bot.llm"]
+    return [(system_prompt_text(s.input.get("system_prompt")), s.input.get("messages")) for s in trace.values() if s.path == "bot.llm"]
 
 
 class TestTheModelIsToldWhateverHappensToTheHistory:
@@ -559,7 +611,7 @@ class TestTheModelIsToldWhateverHappensToTheHistory:
                 sections.sections["role"] = "You are a brief bot."  # nothing here for the redactor
             out = await agent(prompt=f"turn {number}", parent_id=out.run_id if out else None).collect()
             assert out.status.code == "success", out.error
-            (prompt,) = [s.input["system_prompt"] for s in get_run_context()._trace.values() if s.path == "bot.llm"]
+            (prompt,) = [system_prompt_text(s.input["system_prompt"]) for s in get_run_context()._trace.values() if s.path == "bot.llm"]
             prompts.append(prompt)
             assert told(seen[-1], prompt, "contact", sections.sections["contact"]), f"turn {number}"
             assert told(seen[-1], prompt, "role", sections.sections["role"]), f"turn {number}"
@@ -594,7 +646,7 @@ class TestTheModelIsToldWhateverHappensToTheHistory:
             sections.sections["cart"] = f"User ann@example.com. The cart has {number} items."
             out = await agent(prompt=f"turn {number}", parent_id=out.run_id if out else None).collect()
             assert out.status.code == "success", out.error
-            (prompt,) = [s.input["system_prompt"] for s in get_run_context()._trace.values() if s.path == "bot.llm"]
+            (prompt,) = [system_prompt_text(s.input["system_prompt"]) for s in get_run_context()._trace.values() if s.path == "bot.llm"]
             prompts.append(prompt)
             assert told(seen[-1], prompt, "cart", sections.sections["cart"]), f"turn {number}"
             assert len(notes(seen[-1])) == number  # one a turn, as without a redactor
@@ -629,7 +681,7 @@ class TestTheModelIsToldWhateverHappensToTheHistory:
                 sections.sections = {"role": "You are a bot.", **({"hours": now} if now else {})}
                 out = await agent(prompt=f"turn {turn_number}", parent_id=out.run_id if out else None).collect()
                 assert out.status.code == "success", out.error
-                (prompt,) = [s.input["system_prompt"] for s in get_run_context()._trace.values() if s.path == "bot.llm"]
+                (prompt,) = [system_prompt_text(s.input["system_prompt"]) for s in get_run_context()._trace.values() if s.path == "bot.llm"]
                 prompts.append(prompt)
                 assert told(seen[-1], prompt, "hours", now), f"turn {turn_number}"
             assert len({key_of(prompt) for prompt in prompts}) == 1
@@ -675,7 +727,7 @@ class TestTheModelIsToldWhateverHappensToTheHistory:
             out = await agent(prompt=prompt, parent_id=out.run_id if out else None).collect()
             assert out.status.code == "success", out.error
             spans = [s for s in get_run_context()._trace.values() if s.path == "bot.llm"]
-            calls_made = [(s.input["system_prompt"], list(s.input["messages"])) for s in spans]
+            calls_made = [(system_prompt_text(s.input["system_prompt"]), list(s.input["messages"])) for s in spans]
             root = next(s for s in get_run_context()._trace.values() if s.parent_call_id is None)
         assert len(calls_made) == 2 and root.metadata["compaction"]["triggered"] is True
         assert notes(calls_made[0][1]) and not notes(calls_made[1][1])  # the note went with the compaction

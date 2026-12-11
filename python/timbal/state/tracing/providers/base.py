@@ -32,8 +32,15 @@ _SPAN_DUMP_ATTRS = ("_input_dump", "_output_dump", "_memory_dump", "_prev_memory
 
 def _redacted_trace(trace: Trace, redact: Callable[[Any], Any]) -> Trace:
     """Copy every span with its serialized surfaces passed through ``redact``."""
+    from ....core.llm.prompt_cache import SystemPrompt
+
     out = Trace()
     for call_id, span in trace.data.items():
+        raw_input = span.input
+        if isinstance(raw_input, dict) and isinstance(prompt := raw_input.get("system_prompt"), SystemPrompt):
+            # Redactors walk JSON fields. Expose both prompt parts on the copy, including to
+            # exporters that read span.input directly instead of its serialized dump.
+            raw_input = {**raw_input, "system_prompt": prompt.model_dump()}
         copied = Span(
             path=span.path,
             call_id=span.call_id,
@@ -42,7 +49,7 @@ def _redacted_trace(trace: Trace, redact: Callable[[Any], Any]) -> Trace:
             t1=span.t1,
             # Raw input/output may hold live objects (Messages); the walker rebuilds
             # dict/list/str values and passes everything else through untouched.
-            input=redact(span.input),
+            input=redact(raw_input),
             status=span.status,
             output=redact(span.output),
             error=redact(span.error),
