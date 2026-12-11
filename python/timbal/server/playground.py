@@ -62,7 +62,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.request import urlopen
 
-from dotenv import dotenv_values
+from dotenv.main import DotEnv
 from dotenv.variables import parse_variables
 
 from .. import __version__
@@ -103,7 +103,9 @@ def _read_dotenv(path: Path, environ: Mapping[str, str] | None = None) -> dict[s
         return {}
     environ = os.environ if environ is None else environ
     values: dict[str, str | None] = {}
-    for key, value in dotenv_values(path, interpolate=False).items():
+    # Line by line, as ``load_dotenv`` reads it: a key set twice is read
+    # against what the lines above it set, and the later line wins.
+    for key, value in DotEnv(dotenv_path=path, encoding="utf-8", interpolate=False).parse():
         if value is not None:
             scope = {**values, **environ}
             value = "".join(atom.resolve(scope) for atom in parse_variables(value))
@@ -111,8 +113,15 @@ def _read_dotenv(path: Path, environ: Mapping[str, str] | None = None) -> dict[s
     return {key: value for key, value in values.items() if value is not None}
 
 
+def _dotenv_disabled(environ: Mapping[str, str]) -> bool:
+    """``PYTHON_DOTENV_DISABLED`` is set as python-dotenv reads it: then ``load_dotenv`` loads nothing."""
+    return environ.get("PYTHON_DOTENV_DISABLED", "").casefold() in {"1", "true", "t", "yes", "y"}
+
+
 def _fold_dotenv(env: dict[str, str], path: Path) -> None:
     """Add ``path``'s variables to ``env`` as ``load_dotenv(path)`` would: what is set stays."""
+    if _dotenv_disabled(env):
+        return
     for key, value in _read_dotenv(path, env).items():
         env.setdefault(key, value)
 

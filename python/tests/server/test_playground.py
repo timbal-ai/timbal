@@ -204,6 +204,11 @@ PG_SHARED=from-agent
 PG_SEES_SHARED=${PG_SHARED}
 PG_SET=from-agent
 PG_SEES_SET=${PG_SET}
+PG_PATH=/a
+PG_PATH=${PG_PATH}:/b
+PG_A=1
+PG_B=${PG_A}
+PG_A=2
 """
 _DOTENV_KEYS = (
     "PG_SHARED",
@@ -220,6 +225,9 @@ _DOTENV_KEYS = (
     "PG_SEES_SHARED",
     "PG_SET",
     "PG_SEES_SET",
+    "PG_PATH",
+    "PG_A",
+    "PG_B",
 )
 
 
@@ -228,7 +236,7 @@ def _dotenv_files(tmp_path: Path, monkeypatch) -> tuple[Path, Path]:
 
     The process sets ``PG_HOST`` and ``PG_SET``. Returns ``(launch, agent folder)``; cwd is the launch folder.
     """
-    for key in (*_DOTENV_KEYS, "PG_MISSING"):
+    for key in (*_DOTENV_KEYS, "PG_MISSING", "PYTHON_DOTENV_DISABLED"):
         monkeypatch.delenv(key, raising=False)
     monkeypatch.setenv("PG_HOST", "https://api.example")
     monkeypatch.setenv("PG_SET", "from-process")
@@ -283,6 +291,22 @@ class TestDotenvIsReadAsTheChildReadsIt:
         # What is already set wins, in the value and in what ``${...}`` sees.
         assert env["PG_SHARED"] == env["PG_SEES_SHARED"] == "from-launch"
         assert env["PG_SET"] == env["PG_SEES_SET"] == "from-process"
+        # Each line is read in file order, against the lines above it.
+        assert env["PG_PATH"] == "/a:/b"
+        assert (env["PG_A"], env["PG_B"]) == ("2", "1")
+
+    @pytest.mark.parametrize("disabled", ["1", "True", "t", "yes", "Y", "0", "off", ""])
+    def test_python_dotenv_disabled_folds_nothing_as_load_dotenv_loads_nothing(
+        self, tmp_path, monkeypatch, disabled: str
+    ) -> None:
+        launch, agent_dir = _dotenv_files(tmp_path, monkeypatch)
+        monkeypatch.setenv("PYTHON_DOTENV_DISABLED", disabled)
+        agent = agent_dir / "demo.py"
+        agent.write_text("agent = None\n", encoding="utf-8")
+        expected = _load_dotenv_in_a_child(launch / ".env", agent_dir / ".env")
+        env = _Spawner()._spawn(monkeypatch, agent)["env"]
+        assert {key: env.get(key) for key in _DOTENV_KEYS} == expected
+        assert ("PG_KEY" in env) is (disabled.casefold() not in ("1", "true", "t", "yes", "y"))
 
     def test_livekit_creds_read_the_files_the_same_way(self, tmp_path, monkeypatch) -> None:
         for name in _LIVEKIT_ENV:
