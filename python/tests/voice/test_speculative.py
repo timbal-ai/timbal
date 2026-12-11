@@ -811,6 +811,18 @@ class TestSpeculativeSession:
             ("Um.", "um okay", "smart_turn", True),
             ("The.", "The booking", "smart_turn", True),
             ("Hello, hello.", "book a table", "smart_turn", False),
+            # The recognizer respelled a word of the partial: the same utterance.
+            ("Bye then.", "by then", "smart_turn", True),
+            ("Goodbye.", "good by", "smart_turn", True),
+            ("OK.", "o k", "smart_turn", True),
+            ("Four.", "for", "smart_turn", True),
+            ("Vale, adiós.", "vale a dios", "smart_turn", True),
+            # Not a respelling: other words.
+            ("Yes.", "book a table", "smart_turn", False),
+            ("Thanks.", "book a table for two", "smart_turn", False),
+            ("Bye.", "by the way I need", "smart_turn", False),
+            # Flux repeats its eager transcript in EndOfTurn: a respelling there is still another utterance.
+            ("Bye then.", "by then", "eager_eot", False),
         ],
     )
     def test_which_dropped_commit_is_the_attempts_own_final(

@@ -271,6 +271,32 @@ class TestAHeldReplyIsSilence:
         assert [e.text for e in session.transcript if e.role == "user"] == ["I need a table"]
         assert "Unheard" not in drive.assistant_text()
 
+    @pytest.mark.parametrize("ignore_backchannels", [False, True])
+    @pytest.mark.parametrize(("partial", "final"), [("o kay", "Okay."), ("oh kay", "Okay."), ("o k", "OK.")])
+    async def test_an_ack_whose_final_respells_the_partial_is_dropped_with_its_reply(
+        self, monkeypatch: pytest.MonkeyPatch, partial: str, final: str, ignore_backchannels: bool
+    ) -> None:
+        """Smart Turn starts a reply on the partial «o kay»; the recognizer's final spells it «Okay.». A
+        respelling is the same utterance: dropped, it takes the reply with it (held, it would keep the line busy:
+        a committed hangup waits on it until its cap)."""
+        clock = _fake_clock(monkeypatch)
+        session, stt, _tts, model = _session(["It is booked.", "Unheard reply.", "Fallback."])
+        session.turn_detector.ignore_backchannels = ignore_backchannels
+        session._stale_partial_commit_secs = 60.0
+        async with _Drive(session, stt) as drive:
+            heard = await _heard_reply(session, stt, drive, "I need a table")
+            session._last_assistant_active_at = clock[0]
+            clock[0] += 0.3
+            await session._maybe_start_speculative(partial, source="smart_turn")
+            await _until(lambda: model.call_count >= 2 and session._is_speaking)
+            await stt.inject(TranscriptEvent(type="committed", text=final))
+            await _until(lambda: session._dropped_commit_text == final)
+            await _until(lambda: session._speculative_attempt is None and not session._is_speaking)
+            assert not session._end_call_output_busy()
+            assert len(drive.audio()) == heard
+        assert [e.text for e in session.transcript if e.role == "user"] == ["I need a table"]
+        assert "Unheard" not in drive.assistant_text()
+
     @pytest.mark.parametrize("speculate", [False, True])
     async def test_an_unfinished_final_is_held(self, speculate: bool) -> None:
         from timbal.voice.turn_detection import ProviderTurnDetector

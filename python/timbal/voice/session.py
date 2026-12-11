@@ -40,6 +40,7 @@ from collections.abc import AsyncIterable, AsyncIterator, Awaitable, Callable, C
 from copy import deepcopy
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from difflib import SequenceMatcher
 from typing import TYPE_CHECKING, Any, Literal
 from urllib.parse import urlsplit
 
@@ -278,7 +279,8 @@ def _closes_utterance(commit: str, attempt: str, source: str) -> bool:
     ``TurnResumed`` came between: any other commit is another utterance ("Okay" during "Okay book
     Friday", an echo of the greeting that contains "cancel"), and the attempt's own final is still to
     come. A Smart Turn attempt was started on a partial, which its final may extend, trim or revise: one
-    containing the other is that final ("book a table" → "book a table for two"; "um okay" → "Um.").
+    containing the other is that final ("book a table" → "book a table for two"; "um okay" → "Um."), and so
+    is one that respells it ("by then" → "Bye then.", "good by" → "Goodbye.").
     """
     commit, attempt = (commit or "").strip(), (attempt or "").strip()
     if not commit or not attempt:
@@ -289,7 +291,25 @@ def _closes_utterance(commit: str, attempt: str, source: str) -> bool:
         return True
     if source == "eager_eot":
         return False
-    return _contains_spoken_words(commit, attempt) or _contains_spoken_words(attempt, commit)
+    return (
+        _contains_spoken_words(commit, attempt)
+        or _contains_spoken_words(attempt, commit)
+        or _respelled_utterance(commit, attempt)
+    )
+
+
+# How alike two transcripts' letters must be for one to respell the other: "by then" / "Bye then." is 0.92,
+# "for" / "Four." 0.86, "Hello, hello." / "book a table" 0.2.
+_RESPELLED_RATIO = 0.8
+
+
+def _respelled_utterance(a: str, b: str) -> bool:
+    """Whether ``a`` and ``b`` are one utterance the recognizer spelled two ways: their letters, without the
+    spaces and punctuation between words, nearly the same ("by then" / "Bye then.", "o k" / "OK.")."""
+    left, right = "".join(_spoken_words(a)), "".join(_spoken_words(b))
+    if not left or not right:
+        return False
+    return SequenceMatcher(None, left, right).ratio() >= _RESPELLED_RATIO
 
 
 def _merged_deferred(prev: str, text: str) -> str:
