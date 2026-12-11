@@ -33,6 +33,8 @@ import urllib.request
 from pathlib import Path
 from typing import Any
 
+from dotenv import dotenv_values
+
 ROOT = Path(__file__).resolve().parents[1]
 ENV_PATH = ROOT / ".env"
 IMPORT_SPEC = "examples/voice_support_demo.py::agent"
@@ -82,28 +84,15 @@ _JOIN_EVENTS = (
 )
 
 
-def _unquote(value: str) -> str:
-    if len(value) >= 2 and value[0] == value[-1] and value[0] in "'\"":
-        return value[1:-1]
-    return value
-
-
 def read_dotenv(path: Path) -> dict[str, str]:
-    """KEY=VALUE reader. Matches the playground launcher, stdlib only."""
-    out: dict[str, str] = {}
+    """``path`` as python-dotenv reads it (comments, quotes, ``${VAR}``), keys without a value left out.
+
+    The server this script starts gets these values ahead of its own
+    ``load_dotenv``, which could no longer replace them.
+    """
     if not path.is_file():
-        return out
-    for raw in path.read_text(encoding="utf-8").splitlines():
-        line = raw.strip()
-        if not line or line.startswith("#") or "=" not in line:
-            continue
-        if line.startswith("export "):
-            line = line[len("export ") :].strip()
-        key, _, value = line.partition("=")
-        key = key.strip()
-        if key:
-            out[key] = _unquote(value.strip())
-    return out
+        return {}
+    return {key: value for key, value in dotenv_values(path).items() if value is not None}
 
 
 def classify(name: str, file_env: dict[str, str], environ: dict[str, str]) -> str:

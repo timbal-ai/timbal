@@ -289,6 +289,9 @@ def observe(event: Any, state: CallState, playback: PlaybackSim) -> None:
                 "kind": _hangup_utterance_kind(text),
                 "replace": event.replace,
                 "t": round(now - state.t0, 3),
+                # Agent audio emitted before this commit. A reply to it cannot
+                # be among those bytes: its audio is held until the commit.
+                "audio_bytes": len(state.audio),
             }
         )
     elif isinstance(event, AgentTextDelta):
@@ -303,7 +306,15 @@ def observe(event: Any, state: CallState, playback: PlaybackSim) -> None:
         playback.on_emit(len(event.data))
     elif isinstance(event, SessionInterrupted):
         playback.on_interrupted()
-        state.interrupts.append({"heard_text": event.heard_text, "t": round(now - state.t0, 3)})
+        state.interrupts.append(
+            {
+                "heard_text": event.heard_text,
+                "t": round(now - state.t0, 3),
+                # Agent audio emitted before the interrupt. The session drops the
+                # cut reply's queued audio before it emits the interrupt.
+                "audio_bytes": len(state.audio),
+            }
+        )
     elif isinstance(event, SessionError):
         state.errors.append(event.message)
     elif isinstance(event, TurnMetricsEvent):
@@ -453,6 +464,9 @@ async def _run_call(
         finally:
             feeder.stop()
             if not session.closed:
+                # Closing cancels a tool still running. Checks tell that cancel
+                # from one the call caused by when it happened.
+                state.marks.setdefault("teardown", time.monotonic())
                 await session.close()
 
     driver: asyncio.Task[None] | None = None
@@ -476,6 +490,7 @@ async def _run_call(
             if task is not None:
                 await asyncio.gather(task, return_exceptions=True)
         if not session.closed:
+            state.marks.setdefault("teardown", time.monotonic())
             await session.close()
 
     pcm = bytes(state.audio)
@@ -696,6 +711,48 @@ def _check_tools(report: dict[str, Any]) -> list[str]:
     return failures
 
 
+# Audio the cut reply may still emit after the interrupt: a frame or two
+# already on its way, not a stream. The session cancels the reply's speech and
+# drops its queued audio before it emits the interrupt.
+MAX_AUDIO_AFTER_INTERRUPT = 2 * FRAME_BYTES
+# How long the cut reply must be watched for its audio to count as measured.
+# A reply that kept streaming at realtime sends 8000 bytes in that time.
+MIN_MEASURED_SECS = 0.25
+# How long the script watches after the interrupt.
+BARGE_WATCH_SECS = 1.6
+
+
+def interrupted_reply_growth(report: dict[str, Any]) -> tuple[int | None, float | None]:
+    """Agent audio bytes emitted after the barge-in's interrupt, and for how many seconds that was watched.
+
+    The window runs from the first interrupt after "Stop." was sent to the end
+    of the watch, or to the commit of "Stop." if that came first: the reply to
+    it is held until then, and its audio cannot be told from the cut reply's.
+    Bytes are ``None`` when that window is shorter than ``MIN_MEASURED_SECS``
+    (the commit came with the interrupt, or before it) or was not recorded.
+    """
+    marks = report.get("marks") or {}
+    barge_t = marks.get("stop_start")
+    end_t = marks.get("watch_end")
+    end_bytes = (report.get("extra") or {}).get("audio_bytes_at_window_end")
+    if barge_t is None or end_t is None or end_bytes is None:
+        return None, None
+    after_barge = [item for item in report.get("interrupts") or [] if item["t"] >= barge_t and "audio_bytes" in item]
+    if not after_barge:
+        return None, None
+    start = after_barge[0]
+    reply = next(
+        (item for item in report.get("commits") or [] if item["t"] >= barge_t and "audio_bytes" in item),
+        None,
+    )
+    if reply is not None and reply["t"] < end_t:
+        end_t, end_bytes = reply["t"], reply["audio_bytes"]
+    secs = round(end_t - start["t"], 3)
+    if secs < MIN_MEASURED_SECS:
+        return None, secs
+    return end_bytes - start["audio_bytes"], secs
+
+
 def _check_barge(report: dict[str, Any]) -> list[str]:
     failures: list[str] = []
     _timeouts(report, failures)
@@ -705,13 +762,20 @@ def _check_barge(report: dict[str, Any]) -> list[str]:
     audio = report.get("audio") or {}
     if not audio.get("bytes"):
         failures.append("no agent audio to interrupt")
-    growth = (report.get("extra") or {}).get("audio_growth_after_interrupt")
+    growth, secs = interrupted_reply_growth(report)
     if growth is None:
-        failures.append("interrupt settle was not measured")
-    elif growth > BYTES_PER_SECOND:
-        failures.append(f"agent kept emitting {growth} bytes after the interrupt")
+        if secs is None:
+            window = "no window"
+        elif secs < 0:
+            window = f'"Stop." committed {-secs}s before the interrupt'
+        else:
+            window = f"a {secs}s window"
+        failures.append(f"audio after the interrupt was not measured ({window}, need {MIN_MEASURED_SECS}s)")
+    elif growth > MAX_AUDIO_AFTER_INTERRUPT:
+        failures.append(f"agent kept emitting {growth} bytes in the {secs}s after the interrupt")
     if report.get("errors"):
         failures.append(f"session error: {report['errors']}")
+    report["outcomes"] = {"audio_after_interrupt": growth, "measured_secs": secs}
     return failures
 
 
@@ -720,10 +784,22 @@ def _check_tool_barge(report: dict[str, Any]) -> list[str]:
     _timeouts(report, failures)
     _providers_ok(report, failures)
     log = report.get("tool_log") or []
-    cancelled = any(item["tool"] == "check_order" and item["phase"] == "cancelled" for item in log)
+    cancels = [item for item in log if item["tool"] == "check_order" and item["phase"] == "cancelled"]
     exited = any(item["tool"] == "check_order" and item["phase"] == "exit" for item in log)
-    if not cancelled:
-        failures.append(f"barge-in did not cancel check_order: {log}")
+    marks = report.get("marks") or {}
+    barge_t = marks.get("barge_start")
+    # The session ends when the script closes it, or earlier on its own. A
+    # cancel from then on is the teardown's, whatever the barge-in did.
+    ends = [t for t in (marks.get("teardown"), report.get("ended_t")) if t is not None]
+    if barge_t is None:
+        failures.append("the barge-in was not sent")
+    elif not ends:
+        failures.append("teardown time was not recorded")
+    elif not any(barge_t <= item["t"] < min(ends) for item in cancels):
+        if cancels:
+            failures.append(f"check_order was cancelled only at teardown, not by the barge-in: {log}")
+        else:
+            failures.append(f"barge-in did not cancel check_order: {log}")
     if exited:
         failures.append("check_order finished after the caller interrupted it")
     spoken = (report.get("assistant_spoken") or "").lower()
@@ -788,13 +864,13 @@ async def _script_barge(
     await _wait(lambda: len(state.audio) > 8000, 25, "story audio", state)
     start_ms = playback.played_ms
     await _wait(lambda: playback.played_ms - start_ms >= 600, 15, "600ms of playback", state)
+    interrupts = len(state.interrupts)
     state.marks["stop_start"] = time.monotonic()
     await _say(feeder, clips["Stop."])
-    await _wait(lambda: bool(state.interrupts), 10, "interrupt", state)
-    await asyncio.sleep(0.6)
-    frozen = len(state.audio)
-    await asyncio.sleep(1.0)
-    state.extra["audio_growth_after_interrupt"] = len(state.audio) - frozen
+    await _wait(lambda: len(state.interrupts) > interrupts, 10, "interrupt", state)
+    await asyncio.sleep(BARGE_WATCH_SECS)
+    state.marks["watch_end"] = time.monotonic()
+    state.extra["audio_bytes_at_window_end"] = len(state.audio)
 
 
 async def _script_tool_barge(

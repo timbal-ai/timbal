@@ -29,6 +29,8 @@ from typing import Any
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
+from dotenv import load_dotenv
+
 REPO = Path(__file__).resolve().parents[2]
 RATE = 16000
 FRAME = RATE * 2 * 80 // 1000  # 80 ms, como la página
@@ -37,11 +39,7 @@ CACHE = Path(tempfile.gettempdir()) / "timbal_voice_demos_verify"
 
 
 def _env() -> None:
-    for raw in (REPO / ".env").read_text(encoding="utf-8").splitlines() if (REPO / ".env").is_file() else []:
-        line = raw.strip().removeprefix("export ").strip()
-        if line and not line.startswith("#") and "=" in line:
-            k, _, v = line.partition("=")
-            os.environ.setdefault(k.strip(), v.strip().strip("'\""))
+    load_dotenv(REPO / ".env")
 
 
 def _http(hub: str, path: str, body: dict | None = None) -> dict:

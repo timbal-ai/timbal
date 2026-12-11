@@ -526,6 +526,10 @@ def _drop_invalid_client_language(server: VoiceConfig, updates: dict[str, Any]) 
     hint. A bad value is removed and the agent's language stays. A provider
     switch that would make the agent's language or ``stt_languages`` illegal
     is removed too. This does not raise: the call still starts.
+
+    The least is dropped, in this order: nothing; the hello's language; the
+    hello's transcriber (``stt_provider`` and ``stt_model`` together), keeping
+    its language for the agent's transcriber; both.
     """
     from ..voice.config import flux_transcription_error
     from ..voice.language import normalize_language_tag
@@ -539,10 +543,11 @@ def _drop_invalid_client_language(server: VoiceConfig, updates: dict[str, Any]) 
         else:
             updates["language"] = tag
 
-    def _error() -> str | None:
-        provider = str(updates.get("stt_provider", server.stt_provider) or "")
-        model = str(updates.get("stt_model", server.stt_model) or "")
-        language = updates["language"] if "language" in updates else server.language
+    def _error(*, keep_language: bool, keep_stt: bool) -> str | None:
+        hello = updates if keep_stt else {}
+        provider = str(hello.get("stt_provider", server.stt_provider) or "")
+        model = str(hello.get("stt_model", server.stt_model) or "")
+        language = updates["language"] if keep_language and "language" in updates else server.language
         return flux_transcription_error(
             provider=provider,
             model=model,
@@ -550,14 +555,18 @@ def _drop_invalid_client_language(server: VoiceConfig, updates: dict[str, Any]) 
             stt_languages=server.stt_languages,
         )
 
-    if _error() is None:
-        return
-    if "language" in updates:
+    # The language goes before the transcriber. Once the transcriber goes, the
+    # language is tried again: a tag the hello's Flux could not take may be one
+    # the agent's own transcriber does.
+    choices = ((True, True), (False, True), (True, False))
+    keep_language, keep_stt = next(
+        (choice for choice in choices if _error(keep_language=choice[0], keep_stt=choice[1]) is None),
+        (False, False),
+    )
+    if not keep_language and "language" in updates:
         logger.info("voice_client_language_invalid", reason="unsupported for this transcriber")
         del updates["language"]
-    if _error() is None:
-        return
-    if "stt_provider" in updates or "stt_model" in updates:
+    if not keep_stt and ("stt_provider" in updates or "stt_model" in updates):
         logger.info("voice_client_stt_rejected", reason="language hints do not match the requested transcriber")
         updates.pop("stt_provider", None)
         updates.pop("stt_model", None)

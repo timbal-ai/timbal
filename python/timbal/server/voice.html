@@ -713,7 +713,7 @@
           <div id="launcher-box" class="target-fields" hidden>
             <label class="field">
               <span class="field-label">Agent</span>
-              <input type="text" id="launcher-spec" placeholder="path/to/agent.py::agent" title="Spawned automatically on Start: runs `uv run python -m timbal.server --import_spec …` from the file's directory (relative paths resolve against the launcher's cwd).">
+              <input type="text" id="launcher-spec" placeholder="path/to/agent.py::agent" title="Spawned automatically on Start: runs `python -m timbal.server --import_spec …` from the file's directory, in the agent's own environment: `uv run --frozen` for a locked uv project (with the server, voice and, for LiveKit, voice-livekit extras it declares), else its nearest .venv, else the launcher's interpreter (relative paths resolve against the launcher's cwd).">
             </label>
             <label class="field">
               <span class="field-label">Port</span>
@@ -3220,7 +3220,7 @@ async function probeLocal() {
   }
 }
 
-// --- Launcher client (spawns `uv run python -m timbal.server` children) ----
+// --- Launcher client (spawns `python -m timbal.server` children) ----
 // Only reachable when this page is served by `python -m timbal.server.playground`
 // — the launcher endpoints live on the page's own origin. Spawning is implicit:
 // pressing Start ensures a child for the agent path in the form (see
@@ -3321,7 +3321,7 @@ async function ensureLocalServer() {
     || (port !== null && child.port !== port)
     || (child.transport && child.transport !== transport);
   if (mustRespawn) {
-    setConn('connecting', 'Spawning server', `uv run timbal.server — ${spec}`);
+    setConn('connecting', 'Spawning server', `timbal.server — ${spec}`);
     const r = await fetch('/launcher/spawn', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
