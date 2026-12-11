@@ -437,15 +437,24 @@ async def cancelar_cambio() -> str:
     return "Descartado. No se ha guardado nada."
 
 
+#: Adónde iría la llamada. La demo no marca a nadie: ``_transferencia_simulada`` la da por pasada.
+_EQUIPO = "sip:equipo@luzia-energia.example"
+
+
+async def _transferencia_simulada(destino: str) -> None:
+    """El operador aceptaría pasar la llamada a ``destino``. Aquí no se llama a nadie y la llamada termina."""
+
+
 async def pasar_a_persona(motivo: str) -> str:
     """Pasa la llamada a una persona del equipo y termina esta. Simulado: no marca a nadie."""
     await asyncio.sleep(0.2)
     session = current_voice_session()
-    colgar = getattr(session, "end_call", None)
-    if colgar is not None:
-        # La llamada se va cuando el cliente ha oído la frase del agente. Antes colgaba el modelo con end_call, un
-        # turno después: si el cliente contestaba «vale», eso no es una despedida y el colgado se rechazaba.
-        colgar()
+    if getattr(session, "transfer_call", None) is not None:
+        # Una transferencia: la llamada se pasa cuando el cliente ha oído la frase del agente, y solo una petición
+        # nueva («espera, una cosa más») la para. Un «vale» o un adiós no. Con end_call() la paraba cualquier cosa
+        # que dijera el cliente, también un «vale» que la sesión descarta, y la llamada se quedaba abierta y muda.
+        session.call_transferer = _transferencia_simulada
+        session.transfer_call(_EQUIPO)
     return (
         f"Transferencia simulada a una compañera del equipo humano (motivo: {motivo}). Espera estimada: un minuto. "
         "Dile en una frase que le pasas con ella. La llamada se pasa sola cuando acabes de decirlo: no llames a "

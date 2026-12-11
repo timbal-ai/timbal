@@ -6,6 +6,7 @@ the assistant speaking (backchannels, unfinished holds) nor something that can e
 
 from __future__ import annotations
 
+import asyncio
 import time
 import types
 
@@ -38,6 +39,23 @@ def _record_decisions(session) -> list[tuple[str, str | None]]:
 
     session.turn_detector.on_committed = recorded
     return decisions
+
+
+def _gate_decisions(session) -> tuple[asyncio.Event, asyncio.Event]:
+    """Hold the turn detector's next decisions until ``release`` is set; ``deciding`` says one is waiting.
+
+    A detector that scores audio awaits an executor: anything else (Smart Turn starting a reply) runs meanwhile.
+    """
+    deciding, release = asyncio.Event(), asyncio.Event()
+    decide = session.turn_detector.on_committed
+
+    async def gated(text, state):
+        deciding.set()
+        await release.wait()
+        return await decide(text, state)
+
+    session.turn_detector.on_committed = gated
+    return deciding, release
 
 
 async def _heard_reply(session, stt, drive, prompt: str) -> int:
@@ -119,6 +137,139 @@ class TestAHeldReplyIsSilence:
             await stt.inject(TranscriptEvent(type="committed", text="Okay."))
             await _until(lambda: len(drive.audio()) > heard)
         assert [e.text for e in session.transcript if e.role == "user"] == ["I need a table", "Okay."]
+
+    @pytest.mark.parametrize("ignore_backchannels", [False, True])
+    @pytest.mark.parametrize("speculate", [False, True])
+    async def test_a_quick_okay_answering_a_question_is_a_turn(
+        self, monkeypatch: pytest.MonkeyPatch, speculate: bool, ignore_backchannels: bool
+    ) -> None:
+        """People answer a yes/no question well inside the backchannel window. A reply started on the answer is
+        held, so the caller hears silence: it is not the assistant speaking over them."""
+        clock = _fake_clock(monkeypatch)
+        session, stt, _tts, model = _session(["Shall I book it?", "Booked.", "Fallback."], speculative=speculate)
+        session.turn_detector.ignore_backchannels = ignore_backchannels
+        session._stale_partial_commit_secs = 60.0
+        async with _Drive(session, stt) as drive:
+            heard = await _heard_reply(session, stt, drive, "I need a table")
+            session._last_assistant_active_at = clock[0]  # the question's audio played to its end just now
+            clock[0] += 0.3  # inside the backchannel window
+            if speculate:
+                await stt.inject(TranscriptEvent(type="eager", text="okay"))
+                await _until(lambda: model.call_count >= 2)
+            await stt.inject(TranscriptEvent(type="committed", text="Okay."))
+            await _until(lambda: len(drive.audio()) > heard)
+        assert [e.text for e in session.transcript if e.role == "user"] == ["I need a table", "Okay."]
+        assert "Booked." in drive.assistant_text()
+
+    @pytest.mark.parametrize("ignore_backchannels", [False, True])
+    @pytest.mark.parametrize("speculate", [False, True])
+    async def test_a_quick_okay_after_a_statement_is_dropped_with_the_reply_started_on_it(
+        self, monkeypatch: pytest.MonkeyPatch, speculate: bool, ignore_backchannels: bool
+    ) -> None:
+        """The same «okay» after a statement is a backchannel, whether the detector drops it or the session does,
+        and whether or not a reply was started on it: a turn does not depend on speculation. The reply goes too."""
+        clock = _fake_clock(monkeypatch)
+        session, stt, _tts, model = _session(["It is booked.", "Unheard reply.", "Fallback."], speculative=speculate)
+        session.turn_detector.ignore_backchannels = ignore_backchannels
+        session._stale_partial_commit_secs = 60.0
+        async with _Drive(session, stt) as drive:
+            heard = await _heard_reply(session, stt, drive, "I need a table")
+            session._last_assistant_active_at = clock[0]
+            clock[0] += 0.3
+            if speculate:
+                await stt.inject(TranscriptEvent(type="eager", text="okay"))
+                await _until(lambda: model.call_count >= 2)
+            await stt.inject(TranscriptEvent(type="committed", text="Okay."))
+            await _until(lambda: session._dropped_commit_text == "Okay.")
+            await _until(lambda: session._speculative_attempt is None and not session._is_speaking)
+            await _until(lambda: session._current_turn_task is None or session._current_turn_task.done())
+            assert len(drive.audio()) == heard
+        assert [e.text for e in session.transcript if e.role == "user"] == ["I need a table"]
+        assert "Unheard" not in drive.assistant_text()
+
+    @pytest.mark.parametrize("ignore_backchannels", [False, True])
+    async def test_an_answer_whose_reply_started_while_the_detector_decided_is_a_turn(
+        self, monkeypatch: pytest.MonkeyPatch, ignore_backchannels: bool
+    ) -> None:
+        """Smart Turn can start the reply to «okay» while the detector is still deciding about its final. The
+        reply is held, unheard: the answer is no backchannel over the assistant, and it confirms that reply."""
+        clock = _fake_clock(monkeypatch)
+        session, stt, _tts, model = _session(["Shall I book it?", "Booked.", "Fallback."])
+        session.turn_detector.ignore_backchannels = ignore_backchannels
+        session._stale_partial_commit_secs = 60.0
+        async with _Drive(session, stt) as drive:
+            heard = await _heard_reply(session, stt, drive, "I need a table")
+            session._last_assistant_active_at = clock[0]  # the question's audio played to its end just now
+            clock[0] += 0.3  # inside the backchannel window
+            deciding, release = _gate_decisions(session)
+            await stt.inject(TranscriptEvent(type="committed", text="Okay."))
+            await asyncio.wait_for(deciding.wait(), timeout=5)
+            await session._maybe_start_speculative("okay", source="smart_turn")
+            await _until(lambda: model.call_count >= 2 and session._is_speaking)
+            release.set()
+            await _until(lambda: len(drive.audio()) > heard)
+        assert [e.text for e in session.transcript if e.role == "user"] == ["I need a table", "Okay."]
+        assert "Booked." in drive.assistant_text() and model.call_count == 2
+
+    @pytest.mark.parametrize("ignore_backchannels", [False, True])
+    async def test_an_ack_whose_reply_started_while_the_detector_decided_is_dropped_with_it(
+        self, monkeypatch: pytest.MonkeyPatch, ignore_backchannels: bool
+    ) -> None:
+        """The same race after a statement: «okay» is dropped as a backchannel (by the detector, or by the session),
+        and the reply started on it goes too. Left held, it would keep the line busy until something else settled
+        it: a hangup or a transfer waits on it."""
+        clock = _fake_clock(monkeypatch)
+        session, stt, _tts, model = _session(["It is booked.", "Unheard reply.", "Fallback."])
+        session.turn_detector.ignore_backchannels = ignore_backchannels
+        session._stale_partial_commit_secs = 60.0
+        async with _Drive(session, stt) as drive:
+            heard = await _heard_reply(session, stt, drive, "I need a table")
+            session._last_assistant_active_at = clock[0]
+            clock[0] += 0.3
+            deciding, release = _gate_decisions(session)
+            await stt.inject(TranscriptEvent(type="committed", text="Okay."))
+            await asyncio.wait_for(deciding.wait(), timeout=5)
+            await session._maybe_start_speculative("okay", source="smart_turn")
+            await _until(lambda: model.call_count >= 2 and session._is_speaking)
+            release.set()
+            await _until(lambda: session._dropped_commit_text == "Okay.")
+            await _until(lambda: session._speculative_attempt is None and not session._is_speaking)
+            assert len(drive.audio()) == heard
+        assert [e.text for e in session.transcript if e.role == "user"] == ["I need a table"]
+        assert "Unheard" not in drive.assistant_text()
+
+    @pytest.mark.parametrize("ignore_backchannels", [False, True])
+    @pytest.mark.parametrize("started", ["before_the_commit", "while_the_detector_decided"])
+    async def test_an_ack_whose_final_repeats_the_partial_is_dropped_with_its_reply(
+        self, monkeypatch: pytest.MonkeyPatch, started: str, ignore_backchannels: bool
+    ) -> None:
+        """Smart Turn starts a reply on the partial «vale»; the final is «Vale, vale.». A final that extends or
+        trims the partial is still that utterance's: dropped, it takes the reply with it, whenever it started."""
+        clock = _fake_clock(monkeypatch)
+        session, stt, _tts, model = _session(["Te paso ahora.", "Unheard reply.", "Fallback."])
+        session.turn_detector.ignore_backchannels = ignore_backchannels
+        session._stale_partial_commit_secs = 60.0
+        async with _Drive(session, stt) as drive:
+            heard = await _heard_reply(session, stt, drive, "I need a table")
+            session._last_assistant_active_at = clock[0]
+            clock[0] += 0.3
+            if started == "before_the_commit":
+                await session._maybe_start_speculative("vale", source="smart_turn")
+                await _until(lambda: model.call_count >= 2 and session._is_speaking)
+                await stt.inject(TranscriptEvent(type="committed", text="Vale, vale."))
+            else:
+                deciding, release = _gate_decisions(session)
+                await stt.inject(TranscriptEvent(type="committed", text="Vale, vale."))
+                await asyncio.wait_for(deciding.wait(), timeout=5)
+                await session._maybe_start_speculative("vale", source="smart_turn")
+                await _until(lambda: model.call_count >= 2 and session._is_speaking)
+                release.set()
+            await _until(lambda: session._dropped_commit_text == "Vale, vale.")
+            await _until(lambda: session._speculative_attempt is None and not session._is_speaking)
+            assert not session._end_call_output_busy()
+            assert len(drive.audio()) == heard
+        assert [e.text for e in session.transcript if e.role == "user"] == ["I need a table"]
+        assert "Unheard" not in drive.assistant_text()
 
     @pytest.mark.parametrize("speculate", [False, True])
     async def test_an_unfinished_final_is_held(self, speculate: bool) -> None:

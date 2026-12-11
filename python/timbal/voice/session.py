@@ -1647,6 +1647,11 @@ class VoiceSession:
         # ``transfer_call()``: where to, and the future that says how it went. The wait is ``end_call``'s.
         self._transfer_to: str | None = None
         self._transfer_outcome: asyncio.Future[CallTransferOutcome] | None = None
+        # The transfer once it has been asked of the provider. Its outcome is then the provider's answer: the
+        # carrier ends the media stream as it dials, and the ``close()`` that follows does not cancel the request.
+        # Its deadline: ``TRANSFER_TIMEOUT_SECS``, brought forward to ``TRANSFER_CLOSE_GRACE_SECS`` by that close.
+        self._transfer_request: asyncio.Task[None] | None = None
+        self._transfer_deadline: asyncio.Timeout | None = None
         # ``on_close()``: each callback with the context it was registered in.
         self._close_callbacks: list[tuple[Callable[[], Any], contextvars.Context]] = []
         self._close_callbacks_due = False
@@ -1909,6 +1914,14 @@ class VoiceSession:
         """True if the agent is generating OR audio is still playing in the browser."""
         return self._is_speaking or self._assistant_audio_playing
 
+    def _assistant_heard_speaking(self) -> bool:
+        """The assistant is speaking as the caller hears it.
+
+        An unconfirmed speculative reply is silence: its audio is held until the caller's words are final, so a
+        "sí" to the question they just heard is an answer to it, not a backchannel over the agent.
+        """
+        return self._assistant_audio_playing or (self._is_speaking and not self._speculative_unconfirmed())
+
     # -- Public API ---------------------------------------------------------
 
     async def submit_user_text(
@@ -2084,12 +2097,18 @@ class VoiceSession:
         ``to`` is what the provider dials: a phone number in E.164
         (``"+34931234567"``) or a ``sip:`` address.
 
-        Returns at once. The future says how it went: ``"transferred"``;
-        ``"failed"``, the provider refused (logged as ``call_transfer_failed``)
+        Returns at once. The future always settles, with how it went:
+        ``"transferred"``; ``"failed"``, the provider refused or did not answer
+        within :attr:`TRANSFER_TIMEOUT_SECS` (logged as ``call_transfer_failed``)
         and the call stays with the agent, who has said it would be put
         through, so say otherwise or hang up; ``"cancelled"``, the caller asked
-        for something else first; ``"closed"``, the call ended first. Calling
-        it again while one waits changes the number and returns the same future.
+        for something else first; ``"closed"``, the call ended first. Once the
+        provider has been asked, its answer is the outcome: the carrier ending
+        the media stream as it dials, and the session closing on that, do not
+        cancel the request. From that close the request has
+        :attr:`TRANSFER_CLOSE_GRACE_SECS` left to be answered; past it, it is
+        cancelled and the outcome is ``"closed"``. Calling it again while one
+        waits changes the number and returns the same future.
 
         Raises ``RuntimeError`` on a call that cannot be transferred
         (:attr:`can_transfer`), and ``ValueError`` for an empty ``to``.
@@ -2131,25 +2150,63 @@ class VoiceSession:
         if future is not None and not future.done():
             future.set_result(outcome)
 
+    def _settle_unsent_transfer(self) -> None:
+        """The wait for the transfer ended: the caller asked for something else, or the call ended.
+
+        A request already sent answers for itself, within ``TRANSFER_CLOSE_GRACE_SECS`` from now.
+        """
+        if self._transfer_request is None:
+            self._settle_transfer("closed" if self._closed else "cancelled")
+            return
+        deadline = self._transfer_deadline
+        if deadline is None:
+            return  # not started yet: it sees ``_closed`` when it does
+        when = asyncio.get_running_loop().time() + self.TRANSFER_CLOSE_GRACE_SECS
+        current = deadline.when()
+        if current is None or when < current:
+            deadline.reschedule(when)
+
     async def _hang_up_or_transfer(self) -> None:
         """What ``end_call`` / ``transfer_call`` asked for, now that it has been heard."""
         to, transferer = self._transfer_to, self.call_transferer
         if to is None:
             await self.close()
             return
+        # A task of its own: the provider dials, the carrier ends the media stream, and the transport closes the
+        # session while the request is still out. That close cancels this wait, not the request.
+        request = asyncio.get_running_loop().create_task(
+            self._send_transfer(to, transferer), name="voice-transfer-request"
+        )
+        self._transfer_request = request
+        await asyncio.shield(request)
+
+    async def _send_transfer(self, to: str, transferer: Callable[[str], Awaitable[None]] | None) -> None:
+        outcome: CallTransferOutcome
         try:
             if transferer is None:
                 raise RuntimeError("the transport no longer has a call_transferer")
-            await transferer(to)
+            bound = self.TRANSFER_CLOSE_GRACE_SECS if self._closed else self.TRANSFER_TIMEOUT_SECS
+            # A provider that never answers (or a host's transferer that never returns) is a refusal at the bound.
+            async with asyncio.timeout(bound) as deadline:
+                self._transfer_deadline = deadline
+                await transferer(to)
         except Exception as e:  # noqa: BLE001 - a refused transfer must not end the call
             logger.warning("call_transfer_failed", to=to, error=str(e), error_type=type(e).__name__)
-            self._settle_transfer("failed")
-            return
-        logger.info("call_transferred", to=to)
-        self._settle_transfer("transferred")
+            # A call that ended meanwhile ended first, whatever the provider said about it.
+            outcome = "closed" if self._closed else "failed"
+        except BaseException:
+            outcome = "closed" if self._closed else "cancelled"
+            raise
+        else:
+            logger.info("call_transferred", to=to)
+            outcome = "transferred"
+        finally:
+            self._transfer_request = self._transfer_deadline = None
+            self._settle_transfer(outcome)
         # The agent's part is over. A provider that keeps the stream open after the transfer would
         # otherwise have it listening to, and answering, the caller and the person who took the call.
-        await self.close()
+        if outcome == "transferred":
+            await self.close()
 
     async def wait_until_heard(self) -> bool:
         """Wait until what the agent is saying has been heard.
@@ -2421,7 +2478,7 @@ class VoiceSession:
         ):
             self._end_call_task.cancel()
             # Replaced or torn down before it ran its course. (Its own ``finally`` no longer owns the slot.)
-            self._settle_transfer("closed" if self._closed else "cancelled")
+            self._settle_unsent_transfer()
         self._end_call_task = None
 
     def _stamp_taken_commit(self) -> None:
@@ -2639,8 +2696,7 @@ class VoiceSession:
         finally:
             if self._end_call_task is asyncio.current_task():
                 self._end_call_task = None
-                # A transfer that did not happen: the caller asked for something else, or the call ended.
-                self._settle_transfer("closed" if self._closed else "cancelled")
+                self._settle_unsent_transfer()
 
     async def prepare(self) -> None:
         """Open the STT and TTS connections ahead of :meth:`run`.
@@ -2863,7 +2919,7 @@ class VoiceSession:
             return False
         if (self._unheard_tail or "").strip() and self._unheard_tail_resumable:
             return False
-        if self._assistant_active:
+        if self._assistant_heard_speaking():
             return True
         if not self._last_assistant_active_at:
             return False
@@ -2877,7 +2933,7 @@ class VoiceSession:
         The reply is done and its audio has played out. While it is still
         generating or playing, its text runs ahead of what the caller heard.
         """
-        if self._assistant_audio_playing or (self._is_speaking and not self._speculative_unconfirmed()):
+        if self._assistant_heard_speaking():
             return False
         return ends_with_question(self._last_assistant_line())
 
@@ -4279,7 +4335,7 @@ class VoiceSession:
         # As the caller hears it: an unconfirmed speculative reply is silence (its audio is held), so the
         # caller's "Okay." to the question they heard is an answer, not a backchannel over the agent, and an
         # unfinished phrase is held as it would be without speculation.
-        assistant_active = self._assistant_audio_playing or (self._is_speaking and not self._speculative_unconfirmed())
+        assistant_active = self._assistant_heard_speaking()
         if assistant_active:
             self._last_assistant_active_at = max(self._last_assistant_active_at, now)
         # The last moment the caller could hear the assistant: a snapshot taken while it was active, or when
@@ -5174,6 +5230,20 @@ class VoiceSession:
         async with self._user_turn_lock:
             await self._discard_speculative_held(reason=reason)
 
+    async def _discard_speculative_on(self, text: str, *, reason: str) -> None:
+        """``text`` starts no turn: an unconfirmed reply started on its utterance goes with it.
+
+        Nothing else would confirm or discard it, and held it keeps the line busy (a hangup or a transfer
+        waits on it). Whether an utterance is a turn does not depend on whether a reply was started on it.
+        The utterance is :func:`_closes_utterance`'s: a Smart Turn reply started on the partial «vale» is
+        the one the final «Vale, vale.» closes. Any other commit leaves the attempt to its own final.
+        """
+        async with self._user_turn_lock:
+            attempt = self._speculative_attempt
+            if attempt is None or attempt.settled or not _closes_utterance(text, attempt.text, attempt.source):
+                return
+            await self._discard_speculative_held(reason=reason)
+
     def _abandon_speculative_attempt(self, *, reason: str) -> None:
         """Drop an unconfirmed attempt without waiting for its task.
 
@@ -5545,7 +5615,11 @@ class VoiceSession:
                     "refinement",
                     "early_duplicate",
                 )
-                if not noise:
+                if not noise and self._pure_ack_keeps_the_reply(candidate):
+                    # Without the attempt the session drops this «okay» as a backchannel (below), and the attempt
+                    # does not make it a turn: dropped here the same way, its reply goes with it.
+                    decision = CommitDecision(action=CommitAction.IGNORE, text=candidate, reason="backchannel")
+                elif not noise:
                     # Measured above the detector await; a successful confirm
                     # returns here and skips the later assignment.
                     self._pending_stt_latency = stt_latency
@@ -5608,20 +5682,17 @@ class VoiceSession:
                 reason=decision.reason,
                 text_preview=text[:160],
             )
-            if (
-                pending_attempt is not None
-                and self._speculative_attempt is pending_attempt
-                and not pending_attempt.settled
-                and decision.reason not in ("refinement", "early_duplicate", "speculative_confirm_superseded")
-                and _closes_utterance(decision.text or text, pending_attempt.text, pending_attempt.source)
-                and not (self._held_user_text is not None and self._speculative_matches(self._held_user_text))
-            ):
-                # The attempt's own final (``_closes_utterance``) was dropped (backchannel, echo, noise,
-                # hesitation): it is not a turn, and nothing else would confirm or discard the attempt, which
-                # keeps the line busy. Any other commit (an echo of the last reply arriving late, a separate
-                # "okay") leaves the attempt to its own. A hold on the same words still settles it when it
-                # expires.
-                await self._discard_speculative(reason=decision.reason or "ignored")
+            if decision.reason not in (
+                "refinement",
+                "early_duplicate",
+                "speculative_confirm_superseded",
+            ) and not (self._held_user_text is not None and self._speculative_matches(self._held_user_text)):
+                # The final of the attempt's utterance was dropped (backchannel, echo, noise, hesitation): it is
+                # not a turn, and nothing else would confirm or discard the attempt, which keeps the line busy.
+                # So for an attempt started while the detector decided too (Smart Turn on this same pause). Any
+                # other commit (an echo of the last reply arriving late, a separate "okay") leaves the attempt to
+                # its own. A hold on the same words still settles it when it expires.
+                await self._discard_speculative_on(decision.text or text, reason=decision.reason or "ignored")
             # Timer was cancelled at the top of this method; re-arm so a noise/
             # hesitation commit mid-hold does not freeze the fragment forever.
             if self._held_user_text is not None and (self._hold_task is None or self._hold_task.done()):
@@ -5715,6 +5786,7 @@ class VoiceSession:
                 action=decision.action.value,
                 text_preview=final_text[:160],
             )
+            await self._discard_speculative_on(final_text, reason="hangup_ack")
             self._settle_consumed_commit(final_text)
             return
 
@@ -5726,6 +5798,7 @@ class VoiceSession:
         # has closed.
         if false_interrupt_followup(final_text) and self._pure_ack_keeps_the_reply(final_text):
             logger.info("stt_backchannel_ignored", text_preview=final_text[:80])
+            await self._discard_speculative_on(final_text, reason="backchannel")
             self._settle_consumed_commit(final_text)
             return
 
@@ -5795,6 +5868,12 @@ class VoiceSession:
     # ``end_call()`` hangs up anyway after this, should the goodbye never finish.
     END_CALL_MAX_WAIT_SECS = 20.0
     END_CALL_TAIL_SECS = 0.4
+    #: ``transfer_call()``: how long the provider has to answer the request before its silence is a refusal.
+    TRANSFER_TIMEOUT_SECS = 15.0
+    #: ``transfer_call()``: how long a request still out when the session closes has left to be answered (the
+    #: carrier ends the media stream as it dials, often before the request has its answer). The telephony bridge
+    #: gives its own request 10 s.
+    TRANSFER_CLOSE_GRACE_SECS = 10.0
 
     def _spawn_session_task(self, coro: Coroutine[Any, Any, None], *, name: str | None = None) -> asyncio.Task[None]:
         """Start a task from the session's own context (see ``_session_context``)."""

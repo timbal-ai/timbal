@@ -383,6 +383,92 @@ async def test_stream_error_surfaces_from_audio():
     await tts.close()
 
 
+def _text_of(request: httpx.Request) -> str:
+    return json.loads(request.content)["contents"][0]["parts"][0]["text"]
+
+
+async def test_a_failed_take_asks_for_nothing_after_it():
+    """``audio()`` stops at a failed take: the sentences waiting behind it would never play, so they are not sent."""
+    release = asyncio.Event()
+    texts: list[str] = []
+
+    async def answer(request: httpx.Request) -> httpx.Response:
+        texts.append(_text_of(request))
+        if texts[-1] == "Ya lo tengo delante.":
+            await release.wait()
+            return httpx.Response(503, content=b"overloaded")
+        return httpx.Response(200, content=_sse(_pcm(100)))
+
+    tts = await _make(Recorder(), transport=httpx.MockTransport(answer))
+    stream = tts.open_stream()
+    await stream.feed("Ya lo tengo delante. ")
+    async with asyncio.timeout(5):
+        while not texts:
+            await asyncio.sleep(0)
+    await stream.feed("El técnico pasó el martes. ")  # waits for the take in flight
+    release.set()
+    with pytest.raises(RuntimeError, match="Gemini TTS failed"):
+        await _collect(stream)
+    await stream.feed("La pieza llega el jueves. ")
+    await stream.end()
+    async with asyncio.timeout(5):
+        await asyncio.gather(*stream._tasks, return_exceptions=True)
+    assert texts == ["Ya lo tengo delante.", "Ya lo tengo delante."]  # the take and its one retry
+    await tts.close()
+
+
+async def test_a_failed_take_cancels_the_takes_asked_for_after_it():
+    first_fails = asyncio.Event()
+    asked: list[str] = []
+    cancelled: list[str] = []
+
+    async def answer(request: httpx.Request) -> httpx.Response:
+        text = _text_of(request)
+        asked.append(text)
+        if text == "Ya lo tengo delante.":
+            await first_fails.wait()
+            return httpx.Response(400, content=b"bad voice")
+        try:
+            await asyncio.Event().wait()  # never answers on its own
+        except asyncio.CancelledError:
+            cancelled.append(text)
+            raise
+        raise AssertionError("unreachable")
+
+    tts = await _make(Recorder(), transport=httpx.MockTransport(answer))
+    stream = tts.open_stream()
+    await stream.feed("Ya lo tengo delante. ")
+    await stream.feed("El técnico pasó el martes. ")
+    await stream.end()  # the end of the reply does not wait for the take in flight
+    async with asyncio.timeout(5):
+        while "El técnico pasó el martes." not in asked:
+            await asyncio.sleep(0)
+    first_fails.set()
+    with pytest.raises(RuntimeError, match="Gemini TTS failed"):
+        await _collect(stream)
+    async with asyncio.timeout(5):
+        await asyncio.gather(*stream._tasks, return_exceptions=True)
+    assert cancelled == ["El técnico pasó el martes."]
+    await tts.close()
+
+
+async def test_the_takes_before_a_failed_one_still_play():
+    rec = Recorder(_sse(_pcm(100)), httpx.Response(503, content=b"overloaded"))
+    tts = await _make(rec)
+    stream = tts.open_stream()
+    await stream.feed("Ya lo tengo delante. ")
+    await stream.feed("El técnico pasó el martes. ")
+    await stream.end()
+    played = b""
+    with pytest.raises(RuntimeError, match="Gemini TTS failed"):
+        async with asyncio.timeout(5):
+            async for chunk in stream.audio():
+                played += chunk
+    assert played == _pcm(100)
+    assert rec.texts() == ["Ya lo tengo delante.", "El técnico pasó el martes.", "El técnico pasó el martes."]
+    await tts.close()
+
+
 async def test_abort_unblocks_audio_and_stops_requests():
     rec = Recorder(_sse(_pcm(100)))
     tts = await _make(rec)
