@@ -1287,10 +1287,15 @@ def _caller_ends_call(text: str, last_assistant: str = "") -> bool:
     if _asks_for_hangup(norm):
         return True
     # A goodbye with acknowledgements only around it; a farewell phrase only where its rule lets it part.
+    # Asked, only a farewell word ("Bye?", a goodbye said rising): a farewell phrase asked is a proposal or a
+    # check ("See you tomorrow?", "¿Nos vemos el lunes?").
+    question = "?" in text or "？" in text
     for tail in _HANGUP_GOODBYE_TAILS:
         if not _hangup_marker_in(norm, tail):
             continue
         phrase = tail in _FAREWELL_PHRASE_FORMS
+        if phrase and question:
+            continue
         before, _, after = f" {norm} ".partition(f" {tail} ")
         rest = " ".join((before + " " + after).split())
         if (not rest or _is_ack_only(rest)) and (not phrase or _farewell_phrase_parts(tail, before.split())):

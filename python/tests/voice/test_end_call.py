@@ -1082,9 +1082,26 @@ class TestHangupUtterance:
             ("Tengo hasta mañana.", False),
             ("The doctor will see you tomorrow.", False),
             ("Nos vemos en la tienda.", False),
-            # A rising "Bye?" was always accepted by the hangup gate; so is "See you later?" now.
+            # A rising "Bye?" was always accepted by the hangup gate, and still is.
             ("Bye?", True),
-            ("See you later?", True),
+            ("¿Adiós?", True),
+            ("¿Hasta luego?", True),
+            ("Okay, bye?", True),
+            # A farewell phrase asked is a proposal or a check, which the agent answers: "See you later?" was pinned
+            # True here, and these all passed the gate.
+            ("See you later?", False),
+            ("See you tomorrow?", False),
+            ("Okay, see you Monday?", False),
+            ("Talk tomorrow?", False),
+            ("¿Hasta el lunes?", False),
+            ("¿Hasta mañana?", False),
+            ("¿Hablamos mañana?", False),
+            ("¿Nos vemos?", False),
+            ("¿Nos vemos el lunes?", False),
+            # "See you" alone too: the gate took "See you?" as a goodbye, but it is a farewell phrase, not a word.
+            ("See you?", False),
+            # An explicit request asked stays one.
+            ("Can you hang up?", True),
         ],
     )
     def test_the_hangup_gate_on_farewell_phrases(self, text: str, ends: bool) -> None:
