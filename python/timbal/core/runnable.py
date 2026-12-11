@@ -1,5 +1,6 @@
 import ast
 import asyncio
+import collections
 import contextlib
 import contextvars
 import hashlib
@@ -7,12 +8,15 @@ import inspect
 import json
 import logging
 import os
+import threading
 import time
 import traceback
+import unicodedata
+import weakref
 from abc import ABC, abstractmethod
 from collections.abc import AsyncGenerator, Callable, Coroutine
 from functools import cached_property
-from types import MappingProxyType
+from types import CodeType, MappingProxyType
 from typing import Any, Literal
 
 from pydantic import (
@@ -40,6 +44,8 @@ from ..errors import (
     WorkflowStepError,
 )
 from ..state import (
+    _answered_unbound,
+    _call_bindings,
     get_call_id,
     get_parent_call_id,
     get_run_context,
@@ -91,6 +97,197 @@ def _get_logger():
 
 
 _stdlib_events_logger = logging.getLogger("timbal.core.runnable")
+
+
+def _visited(node: Any) -> tuple[str, ...]:
+    """The step dependencies one function or lambda node reads; none if it cannot be read."""
+    try:
+        analyzer = RunContextDependencyAnalyzer()
+        analyzer.visit(node)
+        return tuple(analyzer.dependencies)
+    except Exception:  # noqa: BLE001 - as before: a callable whose source cannot be read reads no steps
+        _get_logger().debug("Could not determine step dependencies for runtime callable.")
+        return ()
+
+
+# A file with no step dependencies anywhere in it.
+_NO_DEPENDENCIES: tuple[dict, dict] = ({}, {})
+
+# Whether `st_ctime_ns` is the time of the file's last change. It is on POSIX;
+# on Windows it is the time the file was created.
+_CTIME_IS_CHANGE_TIME = os.name != "nt"
+
+_FileDependencies = tuple[dict[str, tuple[tuple[int, tuple[str, ...]], ...]], dict[int, tuple[str, ...]]]
+
+# What each version of a source file reads, by path and version (`_version_of`):
+# at most `_FILE_CACHE_SIZE` of them, the least recently used going first.
+_FILE_DEPENDENCIES: collections.OrderedDict[tuple[str, tuple[Any, ...]], _FileDependencies] = collections.OrderedDict()
+_FILE_CACHE_SIZE = 256
+_FILE_CACHE_LOCK = threading.Lock()
+
+
+def _version_of(stat: os.stat_result, data: bytes | None) -> tuple[Any, ...]:
+    """What tells one version of a file from another: the file it is (device and
+    inode, the file index on Windows: a path a release switch points at another
+    file), its size and mtime, and what shows a rewrite that keeps those: on
+    POSIX its change time, which moves on any rewrite; on Windows, which keeps
+    no change time, a digest of its text (`data`, the bytes read)."""
+    version = (stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns)
+    if _CTIME_IS_CHANGE_TIME:
+        return (*version, stat.st_ctime_ns)
+    return (*version, hashlib.blake2b(data or b"", digest_size=16).digest())
+
+
+def _cached_file(key: tuple[str, tuple[Any, ...]]) -> _FileDependencies | None:
+    with _FILE_CACHE_LOCK:
+        found = _FILE_DEPENDENCIES.get(key)
+        if found is not None:
+            _FILE_DEPENDENCIES.move_to_end(key)
+        return found
+
+
+def _cache_file(key: tuple[str, tuple[Any, ...]], found: _FileDependencies) -> None:
+    with _FILE_CACHE_LOCK:
+        _FILE_DEPENDENCIES[key] = found
+        _FILE_DEPENDENCIES.move_to_end(key)
+        while len(_FILE_DEPENDENCIES) > _FILE_CACHE_SIZE:
+            _FILE_DEPENDENCIES.popitem(last=False)
+
+
+def _file_dependencies(path: str) -> tuple[_FileDependencies, bool]:
+    """The step dependencies of every function in a source file, by name (with
+    the line of each definition), and of every lambda, by line. Read once per
+    version of the file: a module's tools are built one after another, and each
+    would parse the whole file again. Only what was found is kept, since a big
+    module's tree runs to tens of MB.
+
+    Kept under the version of the file that was read: the one opened, unchanged
+    from before the read to after it. Never under a version the path showed a
+    moment earlier: a release switch between that look and the read would keep
+    one release's steps under the other's key. On POSIX the version `stat`
+    shows finds what was kept without opening the file; on Windows the digest
+    needs the text, so the file is read every time.
+
+    Also whether the path showed that one file throughout (settled): what was
+    read while it moved to another is not kept for the function either."""
+    looked = None
+    if _CTIME_IS_CHANGE_TIME:
+        looked = _version_of(os.stat(path), None)
+        found = _cached_file((path, looked))
+        if found is not None:
+            return found, True
+    with open(path, "rb") as f:
+        before = os.fstat(f.fileno())
+        data = f.read()
+        after = os.fstat(f.fileno())
+    key = (path, _version_of(before, data))
+    unchanged = _version_of(after, data) == key[1]
+    found = _cached_file(key)
+    if found is None:
+        found = _read_dependencies(data)
+        if unchanged:
+            _cache_file(key, found)
+    return found, unchanged and looked in (None, key[1])
+
+
+def _read_dependencies(data: bytes) -> _FileDependencies:
+    """What a source file's functions and lambdas read, from its bytes.
+
+    The analyzer finds a dependency only at a `.step_span(...)` call, so a file
+    whose text never names `step_span` has none and is not parsed. Its text is
+    read as Python reads identifiers (NFKC), which folds look-alikes into ASCII."""
+    # As `open(path, encoding="utf-8")` reads it: universal newlines.
+    source = data.decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")
+    names = source if source.isascii() else unicodedata.normalize("NFKC", source)
+    if "step_span" not in names:
+        return _NO_DEPENDENCIES
+    tree = ast.parse(source)
+    functions: dict[str, list[tuple[int, tuple[str, ...]]]] = {}
+    lambdas: dict[int, tuple[str, ...]] = {}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef):
+            functions.setdefault(node.name, []).append((node.lineno, _visited(node)))
+        elif isinstance(node, ast.Lambda) and node.lineno not in lambdas:
+            lambdas[node.lineno] = _visited(node)
+    return {name: tuple(found) for name, found in functions.items()}, lambdas
+
+
+# A function's step dependencies, by its code object and name: the closures one
+# `def` makes (a tool built for each request) share that object, so each
+# definition is looked up once. Keyed by the object's identity, never by
+# equality: two code objects compare equal when two files hold the same body at
+# the same line, and their defaults or decorators, which are not in the code,
+# may read different steps. A wrapper (`__wrapped__`) is not kept: which
+# definition its lookup lands on depends on the function it wraps, which its
+# code does not say. An entry goes with its code object.
+class _CodeEntry(weakref.ref):
+    """A code object's entry: a weak reference to it, its id (`slot`) and what
+    its functions were found to read, by name (`kept`)."""
+
+    __slots__ = ("kept", "slot")
+
+    def __init__(self, code: CodeType, callback: Callable[[Any], None] | None = None) -> None:
+        super().__init__(code, callback)
+        self.slot = id(code)
+        self.kept: dict[str, tuple[str, ...]] = {}
+
+
+def _forget(entry: _CodeEntry) -> None:
+    # Only this code object's entry: a new one may hold its id by now.
+    if _STEP_DEPENDENCIES.get(entry.slot) is entry:
+        del _STEP_DEPENDENCIES[entry.slot]
+
+
+_STEP_DEPENDENCIES: dict[int, _CodeEntry] = {}
+
+
+def _kept_dependencies(code: CodeType) -> dict[str, tuple[str, ...]] | None:
+    entry = _STEP_DEPENDENCIES.get(id(code))
+    return entry.kept if entry is not None and entry() is code else None
+
+
+def _keep_dependencies(code: CodeType, name: str, dependencies: tuple[str, ...]) -> None:
+    entry = _STEP_DEPENDENCIES.get(id(code))
+    if entry is None or entry() is not code:
+        entry = _STEP_DEPENDENCIES[id(code)] = _CodeEntry(code, _forget)
+    entry.kept[name] = dependencies
+
+
+def _step_dependencies(fn: Any) -> list[str]:
+    """The sibling steps `fn` reads (`get_run_context().step_span(...)`), from its source."""
+    code, name = getattr(fn, "__code__", None), getattr(fn, "__name__", None)
+    kept = isinstance(code, CodeType) and isinstance(name, str) and not hasattr(fn, "__wrapped__")
+    if kept:
+        found = (_kept_dependencies(code) or {}).get(name)
+        if found is not None:
+            return list(found)
+    try:
+        source_file = inspect.getsourcefile(fn)
+    except TypeError:
+        source_file = None
+    if not source_file or source_file == "<string>":
+        return []
+    try:
+        (functions, lambdas), settled = _file_dependencies(source_file)
+        candidates = functions.get(fn.__name__, ())
+        if len(candidates) == 1:
+            dependencies = candidates[0][1]
+        elif len(candidates) > 1:
+            # Narrow by source line range when multiple definitions share the same name.
+            source_lines, start_line = inspect.getsourcelines(fn)
+            dependencies = next(
+                (found for line, found in candidates if start_line <= line <= start_line + len(source_lines)),
+                candidates[0][1],
+            )
+        else:
+            # Fallback for lambdas: match by first line number.
+            dependencies = lambdas.get(fn.__code__.co_firstlineno, ())
+    except Exception:
+        _get_logger().debug("Could not determine step dependencies for runtime callable.")
+        return []
+    if kept and settled:
+        _keep_dependencies(code, name, tuple(dependencies))
+    return list(dependencies)
 
 
 def _events_logging_enabled() -> bool:
@@ -302,15 +499,22 @@ def _coerce_approval_resolution(value: Any) -> ApprovalResolution:
     )
 
 
-def _approval_id_for(path: str, input_dump: Any) -> str:
+def _approval_id_for(path: str, input_dump: Any, bound: dict[str, str] | None = None) -> str:
     """Compute a stable approval_id for an invocation.
 
     Hashes ``(path, validated_input)`` so the same decision resumes any retry
     of the same call. Treat the returned id as opaque: the derivation is an
     internal contract and may change across SDK versions, so do not persist
     ids beyond the lifetime of a single pending run.
+
+    ``bound``: whose tools the call and the calls it runs in are (``state._call_bindings``: a tool set's provider,
+    a tool of the agent's own), so the approval given for one tool set's ``lookup`` is not taken by another's at a
+    resume, also one that has no run to check the call against (a caller's own history, no ``parent_id``). Left
+    out for an application's own tools (none bound), whose ids are unchanged.
     """
     payload = {"path": path, "input": input_dump}
+    if bound:
+        payload["bound"] = bound
     return hashlib.sha256(json.dumps(payload, sort_keys=True, default=str).encode()).hexdigest()[:32]
 
 
@@ -586,49 +790,7 @@ class Runnable(ABC, BaseModel):
             if required_params:
                 raise ValueError(f"Callable must not have any required parameters, got required: {required_params}")
 
-        dependencies = []
-        try:
-            source_file = inspect.getsourcefile(fn)
-        except TypeError:
-            source_file = None
-        if source_file and source_file != "<string>":
-            try:
-                with open(source_file, encoding="utf-8") as f:
-                    full_file_source = f.read()
-
-                tree = ast.parse(full_file_source)
-                func_name = fn.__name__
-
-                # Collect all named function nodes matching func_name in one pass.
-                candidates = [
-                    node
-                    for node in ast.walk(tree)
-                    if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef) and node.name == func_name
-                ]
-
-                if len(candidates) == 1:
-                    target_node = candidates[0]
-                elif len(candidates) > 1:
-                    # Narrow by source line range when multiple definitions share the same name.
-                    source_lines, start_line = inspect.getsourcelines(fn)
-                    target_node = next(
-                        (n for n in candidates if start_line <= n.lineno <= start_line + len(source_lines)),
-                        candidates[0],
-                    )
-                else:
-                    # Fallback for lambdas: match by first line number.
-                    first_line = fn.__code__.co_firstlineno
-                    target_node = next(
-                        (n for n in ast.walk(tree) if isinstance(n, ast.Lambda) and n.lineno == first_line),
-                        None,
-                    )
-
-                if target_node:
-                    analyzer = RunContextDependencyAnalyzer()
-                    analyzer.visit(target_node)
-                    dependencies = analyzer.dependencies
-            except Exception:
-                _get_logger().debug("Could not determine step dependencies for runtime callable.")
+        dependencies = _step_dependencies(fn)
 
         return {
             "is_coroutine": is_coroutine,
@@ -1512,7 +1674,8 @@ class Runnable(ABC, BaseModel):
         # so the resume call (which carries the full input) lands
         # on the same id as the original gate.
         input_dump = await dump(validated_input)
-        approval_id = _approval_id_for(span.path, input_dump)
+        bound = _call_bindings(span, run_context._trace)
+        approval_id = _approval_id_for(span.path, input_dump, bound)
 
         # Compute the redacted view once and use it for every
         # public surface. The unredacted ``validated_input`` is
@@ -1548,11 +1711,20 @@ class Runnable(ABC, BaseModel):
         }
         # What this gate is, among those the run being continued left waiting: this tool call's. The approval
         # id alone is the call's path and arguments, which a second, identical call shares.
-        waited = (approval_id, tool_call_id)
+        async def _pending_claim() -> tuple[str, str] | None:
+            waiting = await run_context._left_waiting()
+            claim = waiting.get((approval_id, tool_call_id))
+            if claim is None and bound and waiting:
+                # A pre-upgrade trace can identify the outstanding call under its old id.
+                # This recovers only its durable claim. Answers still need the current public id.
+                claim = waiting.get((_approval_id_for(span.path, input_dump), tool_call_id))
+            return claim
+
         approval_resolution = None
         approval_cancel: Cancel | None = None
         granted_by: ApprovalGrant | None = None
-        if approval_id in run_context._resume_values:
+        reapproval = span._reapproval
+        if approval_id in run_context._resume_values and (reapproval is None or approval_id in reapproval.issued_cards):
             run_context._used_resume_ids.add(approval_id)
             raw_resume = run_context._resume_values[approval_id]
             # A Cancel value aborts the whole run rather than approving or
@@ -1564,6 +1736,10 @@ class Runnable(ABC, BaseModel):
                 approval_cancel = raw_resume
             else:
                 approval_resolution = _coerce_approval_resolution(raw_resume)
+        elif bound and run_context._resume_values:
+            _answered_unbound(
+                run_context._resume_values, _approval_id_for(span.path, input_dump), approval_id, span.path
+            )
         if approval_resolution is not None and approval_resolution.is_expired():
             span.metadata["approval"]["expired"] = True
             span.metadata["approval"]["expired_at"] = approval_resolution.expires_at
@@ -1575,7 +1751,12 @@ class Runnable(ABC, BaseModel):
         # No explicit answer for this call: an earlier "don't ask again" in this
         # session may cover it. An explicit resume value always wins — a human who
         # declined *this* call after remembering the tool meant this call.
-        if approval_resolution is None and approval_cancel is None and approval_decision.grantable:
+        if (
+            reapproval is None
+            and approval_decision.grantable
+            and approval_resolution is None
+            and approval_cancel is None
+        ):
             granted_by = await self._find_approval_grant(run_context, grant_key)
             if granted_by is not None:
                 approval_resolution = ApprovalResolution(
@@ -1595,17 +1776,23 @@ class Runnable(ABC, BaseModel):
         # any later duplicate (resolve or cancel) stops here. A grant claims
         # only a gate that was left waiting: a fresh call it approves has
         # nothing to race for.
-        async def _claim() -> bool:
+        async def _claim(*, only_if_waiting: bool = False) -> bool:
             """Claim the gate for this run; False (and the span closed as already claimed) when another run did."""
             if run_context._tracing_provider is None:
                 return True
             # Under the run the gate first waited in, not always the one this run continues: a partial resume
             # carries an unanswered gate forward, and it then waits in both runs. Runs continuing either one
             # must be after the same claim.
-            waiting = await run_context._left_waiting()
-            claimed = await run_context._tracing_provider.claim_approval(
-                waiting.get(waited) or (str(run_context.parent_id) if run_context.parent_id else None),
+            pending = await _pending_claim()
+            if pending is None and only_if_waiting:
+                return True
+            claim_run, claim_id = pending or (
+                str(run_context.parent_id) if run_context.parent_id else None,
                 approval_id,
+            )
+            claimed = await run_context._tracing_provider.claim_approval(
+                claim_run,
+                claim_id,
                 str(run_context.id),
             )
             if not claimed:
@@ -1628,9 +1815,8 @@ class Runnable(ABC, BaseModel):
         if approval_resolution is not None or approval_cancel is not None:
             # A grant claims too when it resolves a gate the run this one continues left waiting: that call
             # is being run again here, and another run continuing the same one would find the same grant.
-            if granted_by is None or waited in await run_context._left_waiting():
-                if not await _claim():
-                    return False, None, validated_input
+            if not await _claim(only_if_waiting=granted_by is not None):
+                return False, None, validated_input
 
         if approval_cancel is not None:
             run_context.update_usage("approvals:cancelled", 1)
@@ -1643,7 +1829,7 @@ class Runnable(ABC, BaseModel):
 
         # Nobody answered this call yet: the agent's reviewer (if it has one) may, before a person is asked.
         review = None
-        if approval_resolution is None:
+        if approval_resolution is None and reapproval is None:
             hidden = redaction_active and await dump(redacted_input) != input_dump
             review = await self._review_gate(approval_decision, redacted_input, span, run_context, hidden=hidden)
             if review is not None:
@@ -1655,7 +1841,7 @@ class Runnable(ABC, BaseModel):
                     # like a person's answer, so the call runs at most once. The run that loses a claim
                     # stops there (see ``RunCancelled``), so what would follow is not done twice either.
                     # A call that waited nowhere has nothing to race for.
-                    if waited in await run_context._left_waiting() and not await _claim():
+                    if not await _claim(only_if_waiting=True):
                         return False, None, validated_input
                     approved = review.verdict == "approve"
                     approval_resolution = ApprovalResolution(
@@ -1669,9 +1855,12 @@ class Runnable(ABC, BaseModel):
         if approval_resolution is None:
             # Waiting again in a run that continues one it already waited in: it keeps the run it first
             # waited in (see ``_claim``), for whoever continues this run to claim it under.
-            carried = (await run_context._left_waiting()).get(waited)
+            carried = await _pending_claim()
             if carried is not None:
-                span.metadata["approval"]["pending_since"] = carried
+                original_run, original_id = carried
+                span.metadata["approval"]["pending_since"] = original_run
+                if original_id != approval_id:
+                    span.metadata["approval"]["claim_id"] = original_id
             # Status/output MUST be set BEFORE the caller yields the event.
             # If the consumer breaks the stream right after seeing the
             # ApprovalEvent, GeneratorExit fires at the yield and we'd
@@ -1790,6 +1979,9 @@ class Runnable(ABC, BaseModel):
             span._input_dump = await dump(span.input)
             span.metadata["approval"]["effective_input"] = span.input
 
+        if reapproval is not None:
+            reapproval.approved = True
+            span._reapproval = None
         return True, None, validated_input
 
     async def _review_gate(
@@ -2577,6 +2769,12 @@ class Runnable(ABC, BaseModel):
                             )
                     if not proceed:
                         return
+
+            if span._reapproval is not None:
+                raise ValueError(
+                    "This paused call did not record its project endpoint or caller. The current tool does not "
+                    "require approval, so the call was not run. Make a new call if it is still needed."
+                )
 
             # One foreground budget covers both hooks and the handler. The
             # approval gate and runs spawned directly in the background are

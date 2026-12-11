@@ -133,7 +133,8 @@ async def _silent():
 class TestRepinKeepsVoiceFacts:
     @pytest.mark.asyncio
     async def test_a_mid_turn_repin_keeps_the_per_turn_suffix(self, monkeypatch: pytest.MonkeyPatch):
-        """A compaction inside the turn re-pins the sections as text: the calls after it keep the voice facts."""
+        """A compaction inside the turn re-pins the sections: the calls after it keep the voice facts, and the
+        pin's key note, after the sections."""
         from timbal.core.agent import Agent as AgentCls
         from timbal.core.memory_compaction import keep_last_n_messages
         from timbal.types.content import ToolUseContent
@@ -161,7 +162,9 @@ class TestRepinKeepsVoiceFacts:
                 self.agent = agent
 
             def prompt_for_turn(self, prompt):
-                return SystemPrompt(static=prompt, dynamic="VOICE-FACTS")
+                # As compose_voice_system_prompt does: the facts first, then the prompt's own dynamic part.
+                assert isinstance(prompt, SystemPrompt)
+                return SystemPrompt(static=prompt.static, dynamic=f"VOICE-FACTS\n\n{prompt.dynamic}")
 
         seen: list = []
         llm_cls = type(agent._llm)
@@ -189,4 +192,5 @@ class TestRepinKeepsVoiceFacts:
 
         assert result.status.code == "success", result.error
         assert len(seen) >= 2
-        assert all(isinstance(prompt, SystemPrompt) and prompt.dynamic == "VOICE-FACTS" for prompt in seen), seen
+        assert all(isinstance(prompt, SystemPrompt) and prompt.dynamic.startswith("VOICE-FACTS") for prompt in seen), seen
+        assert all('key="' in prompt.dynamic and "key=" not in prompt.static for prompt in seen), seen
