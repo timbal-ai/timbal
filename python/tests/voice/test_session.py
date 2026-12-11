@@ -2750,7 +2750,8 @@ class TestStalePartialSweeper:
             await stt.inject(TranscriptEvent(type="committed", text="Tell me about the moon."))
             while _user_texts() != ["Tell me about the moon."]:
                 await asyncio.sleep(0.01)
-            while session._is_speaking:
+            # Over as the caller hears it: an "Okay." while the reply's audio still plays is a backchannel.
+            while session._assistant_active:
                 await asyncio.sleep(0.01)
             session._last_assistant_active_at = time.monotonic() - 10
             # A later provider commit of the same acknowledgement is new speech.

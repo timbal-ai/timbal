@@ -1290,6 +1290,9 @@ class TestHangupFillerAndRearm:
         await _until(lambda: session._hangup_open)
         await stt.inject(TranscriptEvent(type="committed", text="Wait. One more thing."))
         await _until(lambda: "Sure, what else?" in _texts(events))
+        # The reply is over as the caller hears it. Until then a "Bye." within 0.4 s of the last commit is a ghost
+        # crumb of that commit (on Windows' coarse timers the turn's cleanup can still be running here).
+        await _until(lambda: not session._assistant_active and not session._active_turn_user_text)
         assert used == 1
         assert not session.closed
 
