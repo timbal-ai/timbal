@@ -5121,8 +5121,8 @@ If the file is relevant for the user query, USE the `read_skill` tool to get its
         not run anyway)."""
         if isinstance(paused_calls, dict) and paused_calls.get("unverified") is True:
             return None
-        records = [paused_calls, getattr(current_span, "_history_record", None)]
-        records = [record for record in records if isinstance(record, dict)]
+        history = getattr(current_span, "_history_record", None)
+        records = [record for record in (paused_calls, history) if isinstance(record, dict)]
         sections = tuple(section for record in records if (section := waiting_calls.stored_as(record)) is not None)
         if not sections:
             return None
@@ -5671,7 +5671,8 @@ If the file is relevant for the user query, USE the `read_skill` tool to get its
         # Not its return value: an override that does not hand it on would turn a resume's checks off (#386).
         paused_calls = await self._paused_calls(run_context, current_span)
         # What the stores did to the calls that wait (state/waiting_calls.py), for the first step's resume.
-        as_stored = self._as_stored(current_span, paused_calls)
+        # Only a run that continues another can find calls a store changed (both records come from reading it).
+        as_stored = self._as_stored(current_span, paused_calls) if run_context.parent_id else None
         # Session BG caps (concurrent / depth) before tools can spawn this turn.
         self._apply_background_limits(run_context)
         # After memory is assembled (and before the dump): push any background
