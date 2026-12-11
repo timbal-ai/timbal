@@ -17,6 +17,7 @@ from timbal.state.tracing.providers import InMemoryTracingProvider, JsonlTracing
 from timbal.types.content import TextContent, ToolResultContent, ToolUseContent
 from timbal.types.events import OutputEvent
 from timbal.types.message import Message
+from timbal.utils.serialization import dump, refresh_message_dumps
 
 STORES = ["memory", "sqlite", "jsonl"]
 
@@ -69,7 +70,12 @@ def edit_in_place(span):
 
 def replace(span):
     span.memory = [
-        Message(role=m.role, content=[TextContent(text=m.collect_text().replace("Paris", "Lyon"))]) for m in span.memory
+        Message(
+            role=m.role,
+            content=[TextContent(text=m.collect_text().replace("Paris", "Lyon"))],
+            stop_reason=m.stop_reason,
+        )
+        for m in span.memory
     ]
 
 
@@ -205,6 +211,74 @@ async def test_a_patched_agent_resolve_memory_counts_as_an_override(store, tmp_p
     editing.clear()
     await turn(agent, provider, second.run_id, "again")
     assert seen[-1] == "Where? | Lyon | next | ok | again"
+
+
+@pytest.mark.parametrize("restore_during_call", [False, True])
+async def test_a_wrapped_resolver_stores_its_edit(tmp_path, restore_during_call):
+    provider = tracing("sqlite", tmp_path)
+    answers = iter(["Paris", "ok", "end"])
+    seen = []
+
+    def model(messages):
+        seen.append(render(messages))
+        return next(answers)
+
+    agent = Agent(name="bot", model=TestModel(handler=model), tracing_provider=provider)
+    original = agent.resolve_memory
+    first = await turn(agent, provider, None, "Where?")
+
+    class Wrapper:
+        # A transparent method proxy (e.g. wrapt) forwards __func__ and __class__.
+        __class__ = original.__class__
+        __func__ = staticmethod(original.__func__)
+
+        async def __call__(self):
+            await original()
+            edit_in_place(get_run_context().current_span())
+            if restore_during_call:
+                agent.resolve_memory = original
+
+    agent.resolve_memory = Wrapper()
+    second = await turn(agent, provider, first.run_id, "next")
+    agent.resolve_memory = original
+    await turn(agent, provider, second.run_id, "again")
+    assert seen == ["Where?", "Where? | Lyon | next", "Where? | Lyon | next | ok | again"]
+
+
+@pytest.mark.parametrize("edit", [edit_in_place, replace])
+async def test_override_shares_unchanged_snapshots_across_turns(edit):
+    turns = 8
+    provider = InMemoryTracingProvider
+    agent, editing, _ = editing_agent(edit, provider, ["Paris"] + ["ok"] * (turns - 1))
+    parent = None
+    histories = []
+    for i in range(turns):
+        if i == 3:
+            editing.append(True)
+        out = await turn(agent, provider, parent, f"Question {i}")
+        histories.append(root_span()._memory_dump)
+        editing.clear()
+        parent = out.run_id
+
+    assert histories[0][1]["content"][0]["text"] == "Paris"
+    assert histories[-1][1]["content"][0]["text"] == "Lyon"
+    # Two new messages per turn, plus one new snapshot for the single edit.
+    assert len({id(message) for history in histories for message in history}) == 2 * turns + 1
+
+
+@pytest.mark.parametrize(
+    ("before", "after"),
+    [(1, True), (1, 1.0), (-0.0, 0.0), ({"a": 1, "b": 2}, {"b": 2, "a": 1})],
+)
+async def test_refresh_preserves_changes_to_tool_input_representation(before, after):
+    call = ToolUseContent(id="call", name="lookup", input={"value": before})
+    message = Message(role="assistant", content=[call])
+    previous = await dump([message])
+    call.input["value"] = after
+    refreshed = await refresh_message_dumps([message], previous)
+
+    assert repr(refreshed[0]["content"][0]["input"]["value"]) == repr(after)
+    assert (await dump(message)) is refreshed[0]
 
 
 @pytest.mark.parametrize("store", STORES)

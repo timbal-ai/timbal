@@ -19,7 +19,7 @@ from collections.abc import AsyncGenerator, Awaitable, Callable, Collection, Cor
 from dataclasses import dataclass, field
 from functools import cached_property, partial
 from pathlib import Path
-from types import MappingProxyType
+from types import MappingProxyType, MethodType
 from typing import TYPE_CHECKING, Any, ClassVar, Literal
 
 # `override` was introduced in Python 3.12; use `typing_extensions` for compatibility with older versions
@@ -91,6 +91,7 @@ from ..types.events.delta import TextDelta, ThinkingDelta
 from ..types.message import Message
 from ..types.run_status import RunStatus
 from ..utils import coerce_to_dict, dump, invalidate_message_dump_caches
+from ..utils.serialization import refresh_message_dumps
 from .attachment_limit import AttachmentSpills, apply_attachment_limit
 from .fallback_model import FallbackModel
 from .llm import _llm_router
@@ -2421,15 +2422,6 @@ If the file is relevant for the user query, USE the `read_skill` tool to get its
         if resolving:
             current_span._parent_read = parent
 
-    def _resolves_memory_itself(self) -> bool:
-        """Whether the handler's call of ``resolve_memory`` runs :meth:`Agent.resolve_memory` and nothing else.
-
-        False for a subclass that overrides it (or an instance or a class given another): what it does after
-        ``super()`` is the application's, and the memory may not be the one resolved by the time the handler stores
-        it. Compared with the method as this module defines it, so a patch of ``Agent.resolve_memory`` counts too.
-        """
-        return getattr(self.resolve_memory, "__func__", None) is _AGENT_RESOLVE_MEMORY
-
     async def _resolve_memory(self, run_context: Any, current_span: Any) -> Any:
         """The work of :meth:`resolve_memory`. Returns what it read of the run this one continues: what the handler
         needs of the agent's span there (:func:`_read_of`), ``_PARENT_UNREADABLE`` or ``_PARENT_NOT_READ``.
@@ -2544,8 +2536,8 @@ If the file is relevant for the user query, USE the `read_skill` tool to get its
 
         memory_before = None
         try:
-            # Re-dump prior turns so stored memory matches sanitized messages (no empty text blocks). The handler
-            # reuses it only for an agent that does not override resolve_memory (_resolves_memory_itself, #390).
+            # Re-dump prior turns so stored memory matches sanitized messages (no empty text blocks).
+            # The handler can reuse the whole prefix when it called the built-in resolver.
             current_span._prev_memory_dump = await dump(merged[:-1])
 
             # Apply memory compaction if configured and context window utilization warrants it.
@@ -5357,7 +5349,14 @@ If the file is relevant for the user query, USE the `read_skill` tool to get its
                 delivering = False
 
         try:
-            await self.resolve_memory()
+            # A proxy can forward both __class__ and __func__. Check the actual callable we invoke.
+            resolve_memory = self.resolve_memory
+            resolved_itself = (
+                type(resolve_memory) is MethodType
+                and resolve_memory.__func__ is _AGENT_RESOLVE_MEMORY
+                and resolve_memory.__self__ is self
+            )
+            await resolve_memory()
         except (Suspend, PauseRequired) as pause:
             # An override that pauses after super() (a question it asks). The run that answers it resumes the memory
             # it pauses with: stored here, as further down for a turn that goes on (a provider that serializes spans
@@ -5437,7 +5436,6 @@ If the file is relevant for the user query, USE the `read_skill` tool to get its
             current_span.metadata.pop("silent", None)
 
         prev_dump = getattr(current_span, "_prev_memory_dump", None)
-        resolved_itself = self._resolves_memory_itself()
         if prev_dump is not None and resolved_itself and "compaction" not in current_span.metadata:
             # Reuse the already-serialized previous messages; only dump new ones
             # (prompt + any synthetic tool results added by _synthesize_missing_tool_results,
@@ -5445,13 +5443,9 @@ If the file is relevant for the user query, USE the `read_skill` tool to get its
             # If compaction ran it rewrites memory, invalidating the cached dump.
             new_messages = current_span.memory[len(prev_dump) :]
             current_span._memory_dump = prev_dump + await dump(new_messages)
+        elif not resolved_itself and current_span.memory is not None:
+            current_span._memory_dump = await refresh_message_dumps(current_span.memory, prev_dump or ())
         else:
-            if not resolved_itself:
-                # An override of resolve_memory may have changed the memory after super() (#390): a message edited
-                # in place, other messages put in place of the ones resolved, a trimmed history. Dumped whole, and
-                # afresh: a message's cached dump would store it as it was before the edit, and the next turn of a
-                # provider that serializes spans would resume that.
-                invalidate_message_dump_caches(current_span.memory)
             current_span._memory_dump = await dump(current_span.memory)
         # Remove these so the llm runnable doesn't try to use/validate them again
         kwargs.pop("prompt", None)
@@ -6858,6 +6852,5 @@ If the file is relevant for the user query, USE the `read_skill` tool to get its
             self._prepare_for_next_turn(current_span, run_context, prepared)
 
 
-# The handler reuses what Agent.resolve_memory dumped of the history only when nothing else ran in its place
-# (Agent._resolves_memory_itself). Taken here, before anything can patch the class.
+# Keep the original function so a later class patch is recognized as an override.
 _AGENT_RESOLVE_MEMORY = Agent.resolve_memory
