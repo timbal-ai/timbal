@@ -9,6 +9,7 @@ from unittest import mock
 
 import pytest
 import structlog
+from structlog.testing import capture_logs
 from timbal import logs
 from timbal.logs import _HANDLER_MARK, setup_logging
 
@@ -33,6 +34,8 @@ def _isolated_root_logging():
         root.removeHandler(handler)
     handlers, level, logger_class = root.handlers[:], root.level, logging.getLoggerClass()
     configured, config = structlog.is_configured(), structlog.get_config()
+    chain = config["processors"]
+    saved_chain = list(chain)  # `setup_logging()` changes this list in place: its contents go back in it, too
     with pytest.MonkeyPatch.context() as env:
         for name in ("TIMBAL_SUPPRESS_EVENTS", "TIMBAL_LOG_FORMAT", "TIMBAL_LOG_LEVEL"):
             env.delenv(name, raising=False)
@@ -46,6 +49,7 @@ def _isolated_root_logging():
             root.setLevel(level)
             logging.setLoggerClass(logger_class)  # `structlog.stdlib.LoggerFactory()` sets the process's logger class
             if configured:
+                chain[:] = saved_chain
                 structlog.configure(**config)
             else:
                 structlog.reset_defaults()
@@ -88,6 +92,22 @@ class TestSetupLoggingTwice:
         logging.getLogger("timbal.tests.logs").warning("stdlib record")
         structlog.get_logger("timbal.tests.logs").warning("structlog record")
         assert _events(out) == ["stdlib record", "structlog record"]
+
+    @pytest.mark.usefixtures("root_logging")
+    def test_a_logger_used_before_a_later_call_reaches_capture_logs(self, monkeypatch):
+        """A logger is cached on its first use with the processors list of that moment. A later `setup_logging()`
+        (another `create_app()`) used to install a new list: the cached logger kept the old one, and
+        `capture_logs()`, which edits the current list, saw nothing it logged (voice tests failed on macOS CI
+        whenever their worker had built an app, used the session's logger and built another before them)."""
+        monkeypatch.setattr(sys, "stderr", io.StringIO())
+        setup_logging()
+        cached = structlog.get_logger("timbal.tests.logs.cached")
+        cached.info("first use")  # cached here
+        setup_logging()
+
+        with capture_logs() as logs:
+            cached.info("captured", n=1)
+        assert [(entry["event"], entry["n"]) for entry in logs] == [("captured", 1)]
 
     def test_a_later_call_takes_its_settings(self, root_logging, monkeypatch):
         root, before = root_logging

@@ -82,8 +82,14 @@ def _setup_logging() -> None:
     else:
         processors.append(structlog.processors.format_exc_info)
 
+    # The list structlog holds is changed in place, never replaced: a logger cached on its first use (below) keeps
+    # the list it was cached with, so a replaced one would leave every logger already used on the previous
+    # configuration after a second call (every `create_app()` makes one), and out of reach of
+    # `structlog.testing.capture_logs()`, which edits the current list in place for the same reason.
+    chain = structlog.get_config()["processors"]
+    chain[:] = [*processors, structlog.stdlib.ProcessorFormatter.wrap_for_formatter]
     structlog.configure(
-        processors=processors + [structlog.stdlib.ProcessorFormatter.wrap_for_formatter],
+        processors=chain,
         logger_factory=structlog.stdlib.LoggerFactory(),
         cache_logger_on_first_use=True,
     )
