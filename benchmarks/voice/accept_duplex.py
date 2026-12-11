@@ -306,7 +306,15 @@ def observe(event: Any, state: CallState, playback: PlaybackSim) -> None:
         playback.on_emit(len(event.data))
     elif isinstance(event, SessionInterrupted):
         playback.on_interrupted()
-        state.interrupts.append({"heard_text": event.heard_text, "t": round(now - state.t0, 3)})
+        state.interrupts.append(
+            {
+                "heard_text": event.heard_text,
+                "t": round(now - state.t0, 3),
+                # Agent audio emitted before the interrupt. The session drops the
+                # cut reply's queued audio before it emits the interrupt.
+                "audio_bytes": len(state.audio),
+            }
+        )
     elif isinstance(event, SessionError):
         state.errors.append(event.message)
     elif isinstance(event, TurnMetricsEvent):
@@ -703,37 +711,46 @@ def _check_tools(report: dict[str, Any]) -> list[str]:
     return failures
 
 
-# Audio the interrupted reply may still emit once the interrupt has settled:
-# a frame or two already on its way, not a stream.
-MAX_AUDIO_AFTER_SETTLE = 2 * FRAME_BYTES
+# Audio the cut reply may still emit after the interrupt: a frame or two
+# already on its way, not a stream. The session cancels the reply's speech and
+# drops its queued audio before it emits the interrupt.
+MAX_AUDIO_AFTER_INTERRUPT = 2 * FRAME_BYTES
+# How long the cut reply must be watched for its audio to count as measured.
+# A reply that kept streaming at realtime sends 8000 bytes in that time.
+MIN_MEASURED_SECS = 0.25
+# How long the script watches after the interrupt.
+BARGE_WATCH_SECS = 1.6
 
 
-def interrupted_reply_growth(report: dict[str, Any]) -> tuple[int | None, bool]:
-    """Agent audio bytes emitted in the window after the interrupt settled, and whether a reply cut it short.
+def interrupted_reply_growth(report: dict[str, Any]) -> tuple[int | None, float | None]:
+    """Agent audio bytes emitted after the barge-in's interrupt, and for how many seconds that was watched.
 
-    ``None`` when the window was not measured. A reply to the barge-in
-    utterance is not the interrupted reply. Its audio is held until that
-    utterance commits, so the window ends at the commit. Bytes after it are
-    not told apart, which is why the cut is reported.
+    The window runs from the first interrupt after "Stop." was sent to the end
+    of the watch, or to the commit of "Stop." if that came first: the reply to
+    it is held until then, and its audio cannot be told from the cut reply's.
+    Bytes are ``None`` when that window is shorter than ``MIN_MEASURED_SECS``
+    (the commit came with the interrupt, or before it) or was not recorded.
     """
-    extra = report.get("extra") or {}
-    settled = extra.get("audio_bytes_at_settle")
-    end = extra.get("audio_bytes_at_window_end")
-    if settled is None or end is None:
-        return None, False
-    barge_t = (report.get("marks") or {}).get("stop_start")
+    marks = report.get("marks") or {}
+    barge_t = marks.get("stop_start")
+    end_t = marks.get("watch_end")
+    end_bytes = (report.get("extra") or {}).get("audio_bytes_at_window_end")
+    if barge_t is None or end_t is None or end_bytes is None:
+        return None, None
+    after_barge = [item for item in report.get("interrupts") or [] if item["t"] >= barge_t and "audio_bytes" in item]
+    if not after_barge:
+        return None, None
+    start = after_barge[0]
     reply = next(
-        (
-            item
-            for item in report.get("commits") or []
-            if barge_t is not None and item["t"] >= barge_t and "audio_bytes" in item
-        ),
+        (item for item in report.get("commits") or [] if item["t"] >= barge_t and "audio_bytes" in item),
         None,
     )
-    cut = reply is not None and reply["audio_bytes"] < end
-    if cut:
-        end = reply["audio_bytes"]
-    return max(0, end - settled), cut
+    if reply is not None and reply["t"] < end_t:
+        end_t, end_bytes = reply["t"], reply["audio_bytes"]
+    secs = round(end_t - start["t"], 3)
+    if secs < MIN_MEASURED_SECS:
+        return None, secs
+    return end_bytes - start["audio_bytes"], secs
 
 
 def _check_barge(report: dict[str, Any]) -> list[str]:
@@ -745,14 +762,14 @@ def _check_barge(report: dict[str, Any]) -> list[str]:
     audio = report.get("audio") or {}
     if not audio.get("bytes"):
         failures.append("no agent audio to interrupt")
-    growth, cut = interrupted_reply_growth(report)
+    growth, secs = interrupted_reply_growth(report)
     if growth is None:
-        failures.append("interrupt settle was not measured")
-    elif growth > MAX_AUDIO_AFTER_SETTLE:
-        failures.append(f"agent kept emitting {growth} bytes after the interrupt settled")
+        failures.append(f"audio after the interrupt was not measured (window {secs}s, need {MIN_MEASURED_SECS}s)")
+    elif growth > MAX_AUDIO_AFTER_INTERRUPT:
+        failures.append(f"agent kept emitting {growth} bytes in the {secs}s after the interrupt")
     if report.get("errors"):
         failures.append(f"session error: {report['errors']}")
-    report["outcomes"] = {"audio_growth_after_interrupt": growth, "window_ended_at_reply_commit": cut}
+    report["outcomes"] = {"audio_after_interrupt": growth, "measured_secs": secs}
     return failures
 
 
@@ -841,12 +858,12 @@ async def _script_barge(
     await _wait(lambda: len(state.audio) > 8000, 25, "story audio", state)
     start_ms = playback.played_ms
     await _wait(lambda: playback.played_ms - start_ms >= 600, 15, "600ms of playback", state)
+    interrupts = len(state.interrupts)
     state.marks["stop_start"] = time.monotonic()
     await _say(feeder, clips["Stop."])
-    await _wait(lambda: bool(state.interrupts), 10, "interrupt", state)
-    await asyncio.sleep(0.6)
-    state.extra["audio_bytes_at_settle"] = len(state.audio)
-    await asyncio.sleep(1.0)
+    await _wait(lambda: len(state.interrupts) > interrupts, 10, "interrupt", state)
+    await asyncio.sleep(BARGE_WATCH_SECS)
+    state.marks["watch_end"] = time.monotonic()
     state.extra["audio_bytes_at_window_end"] = len(state.audio)
 
 

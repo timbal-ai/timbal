@@ -161,21 +161,40 @@ def _commit(state: Any, text: str) -> None:
     accept.observe(accept.TranscriptCommitted(text=text), state, SimpleNamespace())
 
 
-async def _barge_report(
-    monkeypatch: pytest.MonkeyPatch,
-    *,
-    settle: Callable[[Any], None],
-    window: Callable[[Any], None],
-) -> dict[str, Any]:
-    """Run ``_script_barge`` with time standing still. ``settle`` and ``window`` stand for its two sleeps.
+def _interrupt(state: Any) -> None:
+    accept.observe(accept.SessionInterrupted(heard_text="Once"), state, SimpleNamespace(on_interrupted=lambda: None))
 
+
+class _Clock:
+    """``time.monotonic`` for the script: it moves only when the script sleeps or a hook calls ``tick``."""
+
+    def __init__(self) -> None:
+        self.now = 1000.0
+
+    def monotonic(self) -> float:
+        return self.now
+
+    def tick(self, secs: float) -> None:
+        self.now += secs
+
+
+Hook = Callable[[Any, Callable[[float], None]], None]
+
+
+async def _barge_report(monkeypatch: pytest.MonkeyPatch, *, barge: Hook, watch: Hook) -> dict[str, Any]:
+    """Run ``_script_barge`` on a fake clock.
+
+    ``barge`` runs while the script waits for the interrupt after "Stop." (it has to interrupt), ``watch``
+    while it then watches the agent's audio. Both get the state and ``tick`` to move the clock between events.
     The report holds what ``_run_call`` copies from the call state for ``_check_barge``.
     """
-    state = accept.CallState(name="barge_in", t0=time.monotonic())
+    clock = _Clock()
+    monkeypatch.setattr(accept, "time", SimpleNamespace(monotonic=clock.monotonic))
+    state = accept.CallState(name="barge_in", t0=clock.now)
     state.audio.extend(b"\x01\x00" * 8000)
-    state.interrupts.append({"heard_text": "Once", "t": 0.0})
     feeder = accept.PacedFeeder()
     feeder.stop()
+    pending = [barge, watch]
 
     class _Playback:
         reads = 0
@@ -186,9 +205,10 @@ async def _barge_report(
             return 0.0 if self.reads == 1 else 1000.0
 
     async def sleep(secs: float) -> None:
-        hook = {0.6: settle, 1.0: window}.get(secs)
-        if hook is not None:
-            hook(state)
+        until = clock.now + secs
+        if pending and (pending[0] is barge or secs >= 0.5):
+            pending.pop(0)(state, clock.tick)
+        clock.now = max(clock.now, until)
 
     monkeypatch.setattr(accept, "asyncio", SimpleNamespace(sleep=sleep))
     clips = {"Tell me a long story about a train.": accept.SILENCE_FRAME, "Stop.": accept.SILENCE_FRAME}
@@ -199,51 +219,104 @@ async def _barge_report(
         commits=state.commits,
         marks={key: round(value - state.t0, 3) for key, value in state.marks.items()},
         extra=state.extra,
+        timeouts=state.timeouts,
     )
 
 
-class TestBargeInSettles:
-    """After the settle the interrupted reply has stopped: a frame or two in flight, not a stream."""
+def _just_interrupt(state: Any, tick: Callable[[float], None]) -> None:
+    del tick
+    _interrupt(state)
 
-    async def test_audio_still_arriving_after_the_settle_fails(self, monkeypatch: pytest.MonkeyPatch) -> None:
+
+class TestBargeInSettles:
+    """From the barge-in's interrupt until the reply to it may start, the cut reply sends a frame or two at most."""
+
+    async def test_audio_still_arriving_after_the_interrupt_fails(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """Just under realtime used to pass: the cap was one second of audio per second."""
-        report = await _barge_report(
-            monkeypatch,
-            settle=lambda state: _realtime_audio(state, 0.6),
-            window=lambda state: _realtime_audio(state, 1.0),
-        )
+
+        def watch(state: Any, tick: Callable[[float], None]) -> None:
+            del tick
+            _realtime_audio(state, 1.6)
+
+        report = await _barge_report(monkeypatch, barge=_just_interrupt, watch=watch)
         assert any("kept emitting" in item for item in accept._check_barge(report))
 
+    async def test_a_reply_committed_before_the_settle_does_not_hide_the_leak(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The likely live order: Flux commits "Stop." ~0.3 s after the cut, before the old 0.6 s settle, and the
+        cut reply keeps streaming. Its audio between the interrupt and that commit is the leak."""
+
+        def barge(state: Any, tick: Callable[[float], None]) -> None:
+            _interrupt(state)
+            tick(0.3)
+            _realtime_audio(state, 0.3, rate=1.5)
+            _commit(state, "Stop.")
+
+        def watch(state: Any, tick: Callable[[float], None]) -> None:
+            del tick
+            _realtime_audio(state, 1.6, rate=1.5)
+
+        report = await _barge_report(monkeypatch, barge=barge, watch=watch)
+        failures = accept._check_barge(report)
+        assert any("kept emitting" in item for item in failures), failures
+
     async def test_a_frame_or_two_in_flight_passes(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        report = await _barge_report(
-            monkeypatch,
-            settle=lambda state: _realtime_audio(state, 0.3),
-            window=lambda state: state.audio.extend(b"\x01\x00" * (accept.FRAME_BYTES // 2) * 2),
-        )
+        def watch(state: Any, tick: Callable[[float], None]) -> None:
+            del tick
+            state.audio.extend(b"\x01\x00" * accept.FRAME_BYTES)
+
+        report = await _barge_report(monkeypatch, barge=_just_interrupt, watch=watch)
         assert accept._check_barge(report) == []
-        assert report["outcomes"]["audio_growth_after_interrupt"] == 2 * accept.FRAME_BYTES
+        assert report["outcomes"]["audio_after_interrupt"] == 2 * accept.FRAME_BYTES
 
     async def test_the_reply_to_stop_is_not_counted(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        def window(state: Any) -> None:
+        def watch(state: Any, tick: Callable[[float], None]) -> None:
+            tick(0.4)
             _commit(state, "Stop.")
             _realtime_audio(state, 0.5, rate=1.0)
 
-        report = await _barge_report(monkeypatch, settle=lambda _state: None, window=window)
+        report = await _barge_report(monkeypatch, barge=_just_interrupt, watch=watch)
         assert accept._check_barge(report) == []
-        assert report["outcomes"] == {"audio_growth_after_interrupt": 0, "window_ended_at_reply_commit": True}
+        assert report["outcomes"]["audio_after_interrupt"] == 0
+        assert report["outcomes"]["measured_secs"] >= accept.MIN_MEASURED_SECS
 
     async def test_the_cut_reply_still_counts_before_the_reply_commit(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        def window(state: Any) -> None:
+        def watch(state: Any, tick: Callable[[float], None]) -> None:
+            tick(0.3)
             _realtime_audio(state, 0.3)
             _commit(state, "Stop.")
             _realtime_audio(state, 0.5, rate=1.0)
 
-        report = await _barge_report(monkeypatch, settle=lambda _state: None, window=window)
+        report = await _barge_report(monkeypatch, barge=_just_interrupt, watch=watch)
         assert any("kept emitting" in item for item in accept._check_barge(report))
 
-    def test_an_unmeasured_settle_fails(self) -> None:
+    @pytest.mark.parametrize("commit_first", [True, False])
+    async def test_a_reply_committed_with_the_interrupt_is_not_measured(
+        self, monkeypatch: pytest.MonkeyPatch, commit_first: bool
+    ) -> None:
+        """Interrupted at the commit (no partial cut it): no window is left that the reply cannot fill."""
+
+        def barge(state: Any, tick: Callable[[float], None]) -> None:
+            if commit_first:
+                _commit(state, "Stop.")
+            _interrupt(state)
+            if not commit_first:
+                tick(0.01)
+                _commit(state, "Stop.")
+
+        def watch(state: Any, tick: Callable[[float], None]) -> None:
+            del tick
+            _realtime_audio(state, 1.6, rate=1.5)
+
+        report = await _barge_report(monkeypatch, barge=barge, watch=watch)
+        failures = accept._check_barge(report)
+        assert any("not measured" in item for item in failures), failures
+        assert not any("kept emitting" in item for item in failures)
+
+    def test_an_unmeasured_window_fails(self) -> None:
         report = _live(interrupts=[{"t": 1.0}], audio={"bytes": 9000}, commits=[], marks={}, extra={})
-        assert "interrupt settle was not measured" in accept._check_barge(report)
+        assert any("not measured" in item for item in accept._check_barge(report))
 
 
 class _ToolSession:
