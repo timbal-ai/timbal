@@ -1770,7 +1770,10 @@ class TestHangupFillerAndRearm:
         events: list[VoiceSessionEvent] = []
         call = await _call(session, events)
         await stt.inject(TranscriptEvent(type="committed", text="Please hang up."))
-        await asyncio.wait_for(call, timeout=3.0)
+        # A deadline, not a measure: the call ends in about 0.8 s (0.25 s window, 0.4 s tail), also under load. A
+        # refused hangup would never end it (the model calls the tool again until ``max_iter``), and a goodbye
+        # that never drained ends it at the 20 s cap: both still fail here.
+        await asyncio.wait_for(call, timeout=10.0)
         assert session.closed
         assert "One moment." not in tts.synthesized_texts
         assert "Goodbye." in tts.synthesized_texts
@@ -2234,8 +2237,15 @@ class TestHangupFillerAndRearm:
         assert used == 1
         assert not session.closed
 
+        # The reply is over as the caller hears it. Until then a "Bye." within 0.4 s of the last commit is a ghost
+        # crumb of that commit (on Windows' coarse timers the turn's cleanup can still be running here).
+        await _until(lambda: not session._assistant_active and not session._active_turn_user_text)
+        # And past the detector's crumb window after that commit, as the detector reads it: the crumb rule cannot
+        # apply then, whatever the session reports of the reply.
+        crumb = HeuristicTurnDetector.TRAILING_CRUMB_WINDOW_SECS
+        await _until(lambda: session._turn_state().seconds_since_last_commit > crumb)
         await stt.inject(TranscriptEvent(type="committed", text="Bye."))
-        await asyncio.wait_for(call, timeout=3.0)
+        await asyncio.wait_for(call, timeout=10.0)
         assert session.closed
         assert used == 1
         bye_users = [m.collect_text() for m in model.calls[-1] if m.role == "user"]
