@@ -1115,6 +1115,52 @@ class TestHangupUtterance:
     def test_farewell_phrase_partials(self, text: str, kind: str) -> None:
         assert _hangup_utterance_kind(text) == kind
 
+    @pytest.mark.parametrize(
+        "text",
+        [
+            # "para" is "for" in a sentence, "stop" and "actually" everyday words: each kept the call up.
+            "Vale, gracias, eso era todo para hoy. Adiós.",
+            "Pues nada, era para eso. Gracias, adiós.",
+            "Perfecto, gracias por llamar para avisar. Hasta luego.",
+            "Para mañana está bien, gracias, adiós.",
+            "Thanks, I'll stop by tomorrow. Bye.",
+            "That's actually all, thanks, bye.",
+            # "otra cosa" / "una cosa" negated: nothing else.
+            "No, ninguna otra cosa, gracias. Adiós.",
+            "Nada más, ninguna otra cosa. Hasta luego.",
+            "Ni una cosa más, adiós.",
+        ],
+    )
+    def test_a_retract_word_used_as_an_everyday_word_does_not_keep_the_call_up(self, text: str) -> None:
+        assert _hangup_utterance_kind(text) == "goodbye"
+        assert _caller_ends_call(text)
+
+    @pytest.mark.parametrize(
+        "text",
+        [
+            # Said as a command, or a request not negated: a retract before, and still.
+            "Para.",
+            "Para, para, espera.",
+            "Para. Una cosa más.",
+            "Vale, para. Adiós.",
+            "No, para.",
+            "Para, adiós.",
+            "Adiós, para.",
+            "Gracias, pero para. Adiós.",
+            "Stop. Bye.",
+            "Ok stop, bye.",
+            "Actually.",
+            "Actually, wait. Bye.",
+            "Bye, actually.",
+            "No, una cosa más.",
+            "Adiós, una cosa más.",
+            "Gracias, otra cosa. Adiós.",
+        ],
+    )
+    def test_a_retract_said_as_one_still_keeps_the_call_up(self, text: str) -> None:
+        assert _hangup_utterance_kind(text) == "retract"
+        assert not _caller_ends_call(text)
+
 
 class TestHangupFillerAndRearm:
     async def test_ack_partial_does_not_cancel_commit(self) -> None:

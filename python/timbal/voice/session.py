@@ -773,9 +773,9 @@ _HANGUP_ACKS = frozenset(
     }
 )
 _HANGUP_GOODBYE_PREFIXES = _HANGUP_ACKS | {"never mind", "please", "ok then", "alright then"}
-# A follow-up that keeps the call up. Matched on word boundaries so "para" does
-# not fire inside an unrelated word, and checked before goodbye tails so
-# "bye, wait" stays a retract.
+# A follow-up that keeps the call up, wherever it is said. Matched on word
+# boundaries, and checked before goodbye tails so "bye, wait" stays a retract.
+# Not after a word that negates it: "No, ninguna otra cosa. Adiós." is done.
 _HANGUP_RETRACT_MARKERS = (
     "wait",
     "hold on",
@@ -783,9 +783,6 @@ _HANGUP_RETRACT_MARKERS = (
     "another thing",
     "espera",
     "esperate",
-    "para",
-    "stop",
-    "actually",
     "not yet",
     "dont hang",
     "do not hang",
@@ -796,6 +793,13 @@ _HANGUP_RETRACT_MARKERS = (
     "otra cosa",
     "un momento",
 )
+_HANGUP_RETRACT_NEGATORS = frozenset({"ninguna", "ninguno", "ningun", "ni"})
+# Retracts only said as a command: a clause of its own, with acknowledgements at most ("Para, para.", "Vale,
+# para.", "Ok, stop.", "Actually, ..."). Inside a sentence they are everyday words: "eso era todo para hoy",
+# "I'll stop by tomorrow", "that's actually all".
+_HANGUP_RETRACT_COMMANDS = frozenset({"para", "stop", "actually"})
+# What a command clause may hold besides commands and acknowledgements.
+_HANGUP_COMMAND_FILLERS = frozenset({"no", "oh", "ah", "eh", "oye", "hey", "but", "pero", "and", "y"})
 _HANGUP_FAREWELL_BY_LANGUAGE = {
     "es": "Adiós.",
     "ca": "Adéu.",
@@ -857,6 +861,31 @@ def _repeats_consumed(consumed: str, text: str) -> bool:
 
 def _hangup_marker_in(norm: str, marker: str) -> bool:
     return f" {marker} " in f" {norm} "
+
+
+def _says_retract(text: str) -> bool:
+    """The caller takes the goodbye back somewhere in ``text``: a retract marker, said as one.
+
+    A marker phrase counts anywhere it is not negated ("wait", "una cosa más", not "ninguna otra
+    cosa"). A command that is also an everyday word counts only as a clause of its own ("Para, para",
+    not "era todo para hoy").
+    """
+    padded = f" {_normalize_spoken(text)} "
+    for marker in _HANGUP_RETRACT_MARKERS:
+        start = padded.find(f" {marker} ")
+        while start >= 0:
+            before = padded[:start].split()
+            if not before or before[-1] not in _HANGUP_RETRACT_NEGATORS:
+                return True
+            start = padded.find(f" {marker} ", start + 1)
+    for part in _CLAUSE_BREAK_RE.split(text):
+        words = _normalize_spoken(part).split()
+        if not any(word in _HANGUP_RETRACT_COMMANDS for word in words):
+            continue
+        rest = [w for w in words if w not in _HANGUP_RETRACT_COMMANDS and w not in _HANGUP_COMMAND_FILLERS]
+        if not rest or _is_ack_only(" ".join(rest)):
+            return True
+    return False
 
 
 def _goodbye_prefix(prefix: str) -> bool:
@@ -994,7 +1023,7 @@ def _hangup_utterance_kind(text: str) -> str:
     norm = _normalize_spoken(text)
     if not norm:
         return "retract"
-    if any(_hangup_marker_in(norm, marker) for marker in _HANGUP_RETRACT_MARKERS):
+    if _says_retract(text):
         return "retract"
     if norm in _INTERRUPT_COMMANDS:
         return "retract"
@@ -1156,7 +1185,7 @@ def _caller_ends_call(text: str, last_assistant: str = "") -> bool:
     if _hangup_utterance_kind(text) == "goodbye":
         return True
     norm = _normalize_spoken(text)
-    if not norm or any(_hangup_marker_in(norm, marker) for marker in _HANGUP_RETRACT_MARKERS):
+    if not norm or _says_retract(text):
         return False
     if _asks_for_hangup(norm):
         return True
