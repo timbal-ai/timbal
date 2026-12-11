@@ -29,6 +29,7 @@ from timbal import Agent, Tool
 from timbal.core.runnable import _approval_id_for
 from timbal.core.test_model import TestModel
 from timbal.core.tool_set import ToolSet
+from timbal.errors import ApprovalStateUnreadable
 from timbal.guardrails import KeywordGuard, trace_redactor
 from timbal.state import (
     RunContext,
@@ -129,6 +130,7 @@ def _stored_bytes(kind, tmp_path) -> str:
 def _elsewhere(monkeypatch):
     """What another process holds (another worker, a restart): none of what this one holds."""
     monkeypatch.setattr(waiting_calls, "_HELD", OrderedDict())
+    monkeypatch.setattr(waiting_calls, "_held_bytes", 0)
 
 
 async def _run(agent, **kwargs) -> list:
@@ -601,10 +603,7 @@ class TestABatch:
         first = await _run(agent, prompt="pay")
         (asked,) = _approvals(first)
         stored = await _stored_span(provider, _final(first).run_id)
-        assert _section(stored) == {
-            "calls": {"call-charge": [waiting_calls.digest({"card": PLACEHOLDER})]},
-            "lost": 0,
-        }, "the finished call is not one that waits"
+        assert _section(stored) == {"calls": {"call-charge": [True]}, "lost": 0}, "the finished call does not wait"
 
         resumed = await _run(agent, prompt="pay", parent_id=_final(first).run_id, resume={asked.approval_id: True})
 
@@ -967,23 +966,28 @@ class TestTheRecord:
         stored = await _stored_span(provider, _final(first).run_id)
         record = stored.metadata["paused_calls"]
 
-        assert record["as_stored"] == {
-            "calls": {"call-charge": [waiting_calls.digest({"card": PLACEHOLDER})]},
-            "lost": 0,
-        }, "ids, and a digest of the stored placeholder: never a value as made"
+        assert record["as_stored"] == {"calls": {"call-charge": [True]}, "lost": 0}, "ids only: never a value"
         assert record["made_in"] == stored.call_id, "where the calls are held: the span's own id"
         assert CARD not in json.dumps(record, default=str)
         assert CARD not in _stored_bytes(kind, tmp_path)
 
     @pytest.mark.parametrize("kind", KINDS)
     async def test_nothing_changed_nothing_added(self, kind, tmp_path):
-        """A pause nothing redacted: the record is what it always was (and a provider with no redactor adds none)."""
-        for provider in (_provider(kind, tmp_path / "a"), _provider(kind, tmp_path / "b", redactor=None)):
+        """A pause nothing redacted: the record is what it always was. Where the provider redacts, it says where the
+        calls are held; a provider with no redactor (and no exporter) holds nothing, and its record is main's."""
+        main = {"bindings", "tool_names", "waiting_on", "call_id"}
+        for provider, record_keys in (
+            (_provider(kind, tmp_path / "a"), {*main, "made_in"}),
+            (_provider(kind, tmp_path / "b", redactor=None), main),
+        ):
             agent = _agent(provider, _Charges(), model=_answering_model(_charge_call(card="plain")))
             first = await _run(agent, prompt="pay")
-            record = (await _stored_span(provider, _final(first).run_id)).metadata["paused_calls"]
+            stored = await _stored_span(provider, _final(first).run_id)
+            record = stored.metadata["paused_calls"]
             assert "as_stored" not in record
-            assert set(record) == {"bindings", "tool_names", "waiting_on", "call_id", "made_in"}
+            assert set(record) == record_keys
+            held = waiting_calls.held(stored.call_id, "call-charge", 0, "charge")
+            assert held == ({"card": "plain"} if "made_in" in record_keys else None)
 
 
 class TestOverHttp:
@@ -1580,6 +1584,286 @@ class TestARecordCarriedOntoALaterPause:
         assert _approvals(resumed) == [] and charges.made == [CARD]
 
 
+def _dropping(key: str):
+    """A redactor that drops every value under ``key`` (``paused_calls``: the record; ``as_stored``: its section)."""
+
+    def drop(value: Any) -> Any:
+        if isinstance(value, dict):
+            return {k: drop(v) for k, v in value.items() if k != key}
+        if isinstance(value, list):
+            return [drop(v) for v in value]
+        return value
+
+    return drop
+
+
+def _hiding_inputs(value: Any) -> Any:
+    """A redactor that stores every tool call's input as ``null`` (which loads as ``{}``)."""
+    if isinstance(value, dict):
+        if value.get("type") == "tool_use":
+            return {**value, "input": None}
+        return {k: _hiding_inputs(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_hiding_inputs(v) for v in value]
+    return value
+
+
+class TestASecondProvidersRedaction:
+    """A provider fed by an exporter compares its copy with the trace as the agent made it, not with the copy it was
+    given (review: its redactor dropped the section the first provider wrote, and its copy then said nothing of the
+    placeholder it held)."""
+
+    @pytest.mark.parametrize("kind", KINDS)
+    async def test_a_dropped_section_is_written_again(self, kind, tmp_path):
+        second = SqliteTracingProvider.configured(_path=tmp_path / "second.db", _trace_redactor=_dropping("as_stored"))
+        charges = _Charges()
+        first_provider = _provider(kind, tmp_path / "first", _exporters=[_Forward(second)])
+        agent = _agent(first_provider, charges)
+        first, asked = await _pause(agent)
+        run_id = _final(first).run_id
+        assert _changed(_section(await _stored_span(second, run_id))) == ["call-charge"]
+
+        resumed = await _run(_agent(second, charges), prompt="pay", parent_id=run_id, resume={asked.approval_id: True})
+
+        assert _approvals(resumed) == [] and charges.made == [CARD]
+
+    @pytest.mark.parametrize("kind", KINDS)
+    async def test_a_dropped_record_refuses_the_call(self, kind, tmp_path):
+        """A redactor that drops the record leaves nothing to tell which cards the call waited on: it is refused,
+        in this process too, and never asked about again on the placeholder."""
+        second = SqliteTracingProvider.configured(
+            _path=tmp_path / "second.db", _trace_redactor=_dropping("paused_calls")
+        )
+        charges = _Charges()
+        first_provider = _provider(kind, tmp_path / "first", _exporters=[_Forward(second)])
+        first, asked = await _pause(_agent(first_provider, charges))
+        run_id = _final(first).run_id
+        assert (await _stored_span(second, run_id)).metadata["paused_calls"] == {
+            "call_id": (await _stored_span(second, run_id)).call_id,
+            "as_stored": {"calls": {"call-charge": [True]}, "lost": 0},
+        }
+
+        resumed = await _run(_agent(second, charges), prompt="pay", parent_id=run_id, resume={asked.approval_id: True})
+
+        assert _approvals(resumed) == [] and charges.made == [] and len(_refused(resumed)) == 1
+
+    @pytest.mark.parametrize("elsewhere", [False, True], ids=["here", "elsewhere"])
+    @pytest.mark.parametrize("kind", KINDS)
+    async def test_only_the_second_redacts(self, kind, elsewhere, tmp_path, monkeypatch):
+        """The run's provider redacts nothing and hands the run on to one that does: the calls are held all the same
+        (review: nothing was held, and the resume through the second provider was refused in this process too)."""
+        second = SqliteTracingProvider.configured(_path=tmp_path / "second.db", _trace_redactor=_redactor())
+        charges = _Charges()
+        first_provider = _provider(kind, tmp_path / "first", redactor=None, _exporters=[_Forward(second)])
+        first, asked = await _pause(_agent(first_provider, charges))
+        if elsewhere:
+            _elsewhere(monkeypatch)
+
+        resumed = await _run(
+            _agent(second, charges), prompt="pay", parent_id=_final(first).run_id, resume={asked.approval_id: True}
+        )
+
+        assert _approvals(resumed) == []
+        assert (charges.made, len(_refused(resumed))) == (([], 1) if elsewhere else ([CARD], 0))
+
+
+class TestAStoredNullInput:
+    """A redactor that stores a call's input as ``null``, which loads as ``{}``: the ``{}`` is the store's, and the call
+    is one the store changed (review: it was taken for a caller's own input, asked about again and, approved, run on
+    the tool's defaults)."""
+
+    @pytest.mark.parametrize("elsewhere", [False, True], ids=["here", "elsewhere"])
+    @pytest.mark.parametrize("kind", KINDS)
+    async def test_approved(self, kind, elsewhere, tmp_path, monkeypatch):
+        charges = _Charges()
+        agent = _agent(_provider(kind, tmp_path, redactor=_hiding_inputs), charges)
+        first, asked = await _pause(agent)
+        if elsewhere:
+            _elsewhere(monkeypatch)
+
+        resumed = await _run(agent, prompt="pay", parent_id=_final(first).run_id, resume={asked.approval_id: True})
+
+        assert _approvals(resumed) == []
+        assert (charges.made, len(_refused(resumed))) == (([], 1) if elsewhere else ([CARD], 0))
+
+    @pytest.mark.parametrize("kind", KINDS)
+    async def test_cancelled(self, kind, tmp_path):
+        charges = _Charges()
+        agent = _agent(_provider(kind, tmp_path, redactor=_hiding_inputs), charges)
+        first, asked = await _pause(agent)
+
+        resumed = await _run(
+            agent, prompt="pay", parent_id=_final(first).run_id, resume={asked.approval_id: Cancel(reason="no")}
+        )
+
+        assert (_final(resumed).status.code, _final(resumed).status.reason) == ("cancelled", "cancelled")
+        assert charges.made == [] and _approvals(resumed) == []
+
+
+class TestACommandTheStoreLost:
+    """A slash command that paused, stored by a redactor that takes its recorded call out of the history: the resume
+    does not read the command again from the stored text (review: it parsed the masked text and asked about the
+    placeholder)."""
+
+    @pytest.mark.parametrize("kind", KINDS)
+    async def test_a_cancel_ends_the_run_before_any_model_call(self, kind, tmp_path):
+        charges = _Charges()
+        model = TestModel(responses=["done"])
+        agent = Agent(
+            name="agent",
+            model=model,
+            tools=[charges.tool(command="charge")],
+            tracing_provider=_provider(kind, tmp_path, redactor=_dropping_the_call()),
+        )
+        first = await _run(agent, prompt=f"/charge {CARD}")
+        (asked,) = _approvals(first)
+
+        resumed = await _run(
+            agent, prompt=f"/charge {CARD}", parent_id=_final(first).run_id, resume={asked.approval_id: Cancel()}
+        )
+
+        assert (_final(resumed).status.code, _final(resumed).status.reason) == ("cancelled", "cancelled")
+        assert charges.made == [] and _approvals(resumed) == [] and model.call_count == 0
+
+    @pytest.mark.parametrize("kind", KINDS)
+    async def test_its_approval_runs_nothing(self, kind, tmp_path):
+        charges = _Charges()
+        provider = _provider(kind, tmp_path, redactor=_dropping_the_call())
+        agent = Agent(
+            name="agent",
+            model=TestModel(responses=["done"]),
+            tools=[charges.tool(command="charge")],
+            tracing_provider=provider,
+        )
+        first = await _run(agent, prompt=f"/charge {CARD}")
+        (asked,) = _approvals(first)
+
+        resumed = await _run(
+            agent, prompt=f"/charge {CARD}", parent_id=_final(first).run_id, resume={asked.approval_id: True}
+        )
+
+        assert _approvals(resumed) == [] and charges.made == []
+        stored = await _stored_span(provider, _final(resumed).run_id)
+        assert [entry["not_stored"] for entry in stored.metadata["calls_not_resumed"]] == [True]
+
+
+class TestAStopGivenElsewhere:
+    """A ``Cancel`` given for a call the store changed is claimed before it ends the run, as at the call's gate: a
+    resume of the same turn that would run the call as made then stops at the claim (review: the refusing run ended
+    before claiming, and the approval that came after ran the call)."""
+
+    @pytest.mark.parametrize("redacted", [True, False])
+    @pytest.mark.parametrize("cancel_here", [False, True], ids=["cancel_elsewhere", "cancel_here"])
+    @pytest.mark.parametrize("kind", CLAIMING)
+    async def test_only_the_first_answer_counts(self, kind, cancel_here, redacted, tmp_path, monkeypatch):
+        charges = _Charges()
+        agent = _agent(_provider(kind, tmp_path, redactor=... if redacted else None), charges)
+        first, asked = await _pause(agent)
+        parent = _final(first).run_id
+        held = waiting_calls._HELD
+        if not cancel_here:
+            _elsewhere(monkeypatch)
+
+        cancelled = await _run(agent, prompt="pay", parent_id=parent, resume={asked.approval_id: Cancel(reason="no")})
+        monkeypatch.setattr(waiting_calls, "_HELD", held)
+        _again()
+        approved = await _run(agent, prompt="pay", parent_id=parent, resume={asked.approval_id: True})
+
+        assert (_final(cancelled).status.code, _final(cancelled).status.reason) == ("cancelled", "cancelled")
+        assert (_final(approved).status.code, _final(approved).status.reason) == (
+            "cancelled",
+            "approval_already_claimed",
+        )
+        assert charges.made == []
+
+    @pytest.mark.parametrize("kind", CLAIMING)
+    async def test_a_stop_after_the_call_ran_here(self, kind, tmp_path, monkeypatch):
+        charges = _Charges()
+        agent = _agent(_provider(kind, tmp_path), charges)
+        first, asked = await _pause(agent)
+        parent = _final(first).run_id
+
+        approved = await _run(agent, prompt="pay", parent_id=parent, resume={asked.approval_id: True})
+        _elsewhere(monkeypatch)
+        _again()
+        cancelled = await _run(agent, prompt="pay", parent_id=parent, resume={asked.approval_id: Cancel(reason="no")})
+
+        assert charges.made == [CARD] and _final(approved).status.code == "success"
+        assert (_final(cancelled).status.code, _final(cancelled).status.reason) == (
+            "cancelled",
+            "approval_already_claimed",
+        )
+
+
+class TestAnApprovalStateThatCannotBeRead:
+    """The run continued cannot be read when the resume claims the answer of a call the store changed: the call fails
+    as at its gate (not run, not claimed) and the turn goes on (review: ``ApprovalStateUnreadable`` failed the run)."""
+
+    @pytest.mark.parametrize("elsewhere", [False, True], ids=["here", "elsewhere"])
+    @pytest.mark.parametrize("kind", CLAIMING)
+    async def test_the_call_fails_and_the_turn_goes_on(self, kind, elsewhere, tmp_path, monkeypatch):
+        charges = _Charges()
+        provider = _provider(kind, tmp_path)
+        model = _answering_model(_charge_call())
+        agent = _agent(provider, charges, model=model)
+        first, asked = await _pause(agent)
+        if elsewhere:
+            _elsewhere(monkeypatch)
+
+        async def unreadable(*_):
+            raise ApprovalStateUnreadable("store away")
+
+        monkeypatch.setattr(RunContext, "_left_waiting", unreadable)
+        calls = model.call_count
+        resumed = await _run(agent, prompt="pay", parent_id=_final(first).run_id, resume={asked.approval_id: True})
+
+        # The model is called again (it may make the call again: its gate cannot read the state either, and fails).
+        assert _final(resumed).status.code == "success" and model.call_count > calls
+        assert charges.made == [] and _approvals(resumed) == []
+        result = next(e for e in resumed if isinstance(e, OutputEvent) and e.path == "agent.charge")
+        assert result.status.reason == ("arguments_redacted" if elsewhere else "approval_state_unreadable")
+        assert not _shows(resumed)
+
+
+class TestAQuestionBeforeTheToolLoop:
+    """A turn whose calls the store changed, then a resume that pauses before it has a history of its own (its
+    system prompt asks a question), then the run that answers both (review: the record it is bound by is None, and
+    the resume failed reading it)."""
+
+    @pytest.mark.parametrize("elsewhere", [False, True], ids=["here", "elsewhere"])
+    @pytest.mark.parametrize("redacted", [True, False])
+    @pytest.mark.parametrize("kind", KINDS)
+    async def test_the_answer_to_both(self, kind, redacted, elsewhere, tmp_path, monkeypatch):
+        asking: list[bool] = []
+
+        def system_prompt() -> str:
+            return f"Use account {suspend({'question': 'Which account?'})}." if asking else "You pay."
+
+        charges = _Charges()
+        agent = _agent(
+            _provider(kind, tmp_path, redactor=... if redacted else None), charges, system_prompt=system_prompt
+        )
+        first, asked = await _pause(agent)
+        asking.append(True)
+        _again()
+        second = await _run(agent, prompt="pay", parent_id=_final(first).run_id, resume={asked.approval_id: True})
+        (question,) = [e for e in second if isinstance(e, InteractionEvent)]
+        if elsewhere:
+            _elsewhere(monkeypatch)
+        _again()
+
+        third = await _run(
+            agent,
+            prompt="pay",
+            parent_id=_final(second).run_id,
+            resume={asked.approval_id: True, question.interaction_id: "main"},
+        )
+
+        assert _final(third).status.code == "success" and _approvals(third) == []
+        refused = elsewhere and redacted
+        assert (charges.made, len(_refused(third))) == (([], 1) if refused else ([CARD], 0))
+
+
 class _Span:
     def __init__(self, call_id, metadata, dump):
         self.call_id, self.metadata, self._memory_dump = call_id, metadata, dump
@@ -1591,8 +1875,26 @@ def _batch_dump(*calls):
 
 
 class TestWaitingCalls:
+    def test_holds_at_most_its_bytes(self, monkeypatch):
+        """The latest turns up to ``_MAX_BYTES`` of inputs in all; a turn larger than that alone is not held."""
+        monkeypatch.setattr(waiting_calls, "_HELD", OrderedDict())
+        monkeypatch.setattr(waiting_calls, "_held_bytes", 0)
+        monkeypatch.setattr(waiting_calls, "_MAX_BYTES", 40)
+        for turn in ("a", "b", "c"):
+            waiting_calls.hold(turn, [ToolUseContent(id="call", name="charge", input={"card": turn * 4})])
+        assert waiting_calls._held_bytes <= 40
+        assert waiting_calls.held("a", "call", 0, "charge") is None, "the oldest went first"
+        assert waiting_calls.held("c", "call", 0, "charge") == {"card": "cccc"}
+        waiting_calls.hold("big", [ToolUseContent(id="call", name="charge", input={"card": "x" * 50})])
+        assert waiting_calls.held("big", "call", 0, "charge") is None
+        assert waiting_calls.held("c", "call", 0, "charge") == {"card": "cccc"}, "and pushed nothing out"
+        waiting_calls.hold("c", [])
+        waiting_calls.release("b")
+        assert waiting_calls._held_bytes == 0 and not waiting_calls._HELD
+
     def test_holds_the_latest_turns(self, monkeypatch):
         monkeypatch.setattr(waiting_calls, "_HELD", OrderedDict())
+        monkeypatch.setattr(waiting_calls, "_held_bytes", 0)
         monkeypatch.setattr(waiting_calls, "_MAX_TURNS", 2)
         for turn in ("a", "b", "c"):
             waiting_calls.hold(turn, [ToolUseContent(id="call", name="charge", input={"card": turn})])
@@ -1603,6 +1905,7 @@ class TestWaitingCalls:
 
     def test_a_copy_by_id_place_and_name(self, monkeypatch):
         monkeypatch.setattr(waiting_calls, "_HELD", OrderedDict())
+        monkeypatch.setattr(waiting_calls, "_held_bytes", 0)
         made = {"card": {"number": CARD}}
         waiting_calls.hold(
             "turn",
@@ -1626,6 +1929,7 @@ class TestWaitingCalls:
 
     def test_a_forked_child_holds_nothing(self, monkeypatch):
         monkeypatch.setattr(waiting_calls, "_HELD", OrderedDict())
+        monkeypatch.setattr(waiting_calls, "_held_bytes", 0)
         waiting_calls.hold("turn", [ToolUseContent(id="call", name="charge", input={"card": CARD})])
         lock = waiting_calls._LOCK
         monkeypatch.setattr(waiting_calls, "_LOCK", lock)  # put back at teardown
@@ -1633,25 +1937,41 @@ class TestWaitingCalls:
         assert waiting_calls.held("turn", "call", 0, "charge") is None and waiting_calls._LOCK is not lock
 
     def test_what_a_resume_does_with_each_call(self):
-        section = waiting_calls.StoredAs({"kept": (None,), "masked": (waiting_calls.digest({"card": PLACEHOLDER}),)}, 0)
+        section = waiting_calls.StoredAs({"kept": (False,), "masked": (True,)}, 0)
         sections = [section]
-        assert waiting_calls.stored_call(sections, "kept", 0, {"card": "x"}) == "given"
-        assert waiting_calls.stored_call(sections, "masked", 0, {"card": PLACEHOLDER}) == "changed"
-        assert waiting_calls.stored_call(sections, "masked", 0, {"card": CARD}) == "given", "a caller's own input"
-        assert waiting_calls.stored_call(sections, "masked", 1, {"card": PLACEHOLDER}) == "unplaced"
+        placeholder = {"card": PLACEHOLDER}
+        stored = waiting_calls.stored_inputs(_batch_dump(("kept", "charge", "x"), ("masked", "charge", PLACEHOLDER)))
+        assert waiting_calls.stored_call(sections, "kept", 0, {"card": "x"}, stored) == "given"
+        assert waiting_calls.stored_call(sections, "masked", 0, placeholder, stored) == "changed"
+        assert waiting_calls.stored_call(sections, "masked", 0, {"card": CARD}, stored) == "given", "a caller's own"
+        assert waiting_calls.stored_call(sections, "masked", 0, {"card": CARD}) == "changed", "nothing to tell it by"
+        assert waiting_calls.stored_call(sections, "masked", 1, placeholder) == "unplaced"
         assert waiting_calls.stored_call(sections, "other", 0, {}) == "given", "nothing lost: not one that waited"
         assert waiting_calls.stored_call([section._replace(lost=1)], "other", 0, {}) == "unplaced"
         unreadable = waiting_calls.stored_as({"as_stored": {"calls": [], "lost": 0}})
         assert waiting_calls.stored_call([unreadable], "kept", 0, {}) == "unplaced", "a section it cannot read"
-        other = waiting_calls.StoredAs({"kept": (waiting_calls.digest({"card": "x"}),)}, 1)
-        assert waiting_calls.stored_call([section, other], "kept", 0, {"card": "x"}) == "changed", "any copy's change"
+        other = waiting_calls.StoredAs({"kept": (True,)}, 1)
+        assert waiting_calls.stored_call([section, other], "kept", 0, {"card": "x"}, stored) == "changed", "any copy's"
         assert waiting_calls.stored_call([section, other], "gone", 0, {}) == "unplaced", "a call a copy lost"
+
+    def test_the_stored_history_is_read_as_the_resume_loads_it(self):
+        """A stored ``null`` input loads as ``{}``: that ``{}`` is the store's, not a caller's own (review: it was taken
+        for a caller's input and run as given)."""
+        dump = _batch_dump(("call", "charge", PLACEHOLDER))
+        dump[-1]["content"][0]["input"] = None
+        stored = waiting_calls.stored_inputs(dump)
+        assert stored == {"call": ("{}",)}
+        section = waiting_calls.StoredAs({"call": (True,)}, 0)
+        assert waiting_calls.stored_call([section], "call", 0, {}, stored) == "changed"
+        unreadable = [
+            {"role": "assistant", "content": [{"type": "tool_use", "id": {"x": 1}, "name": "c", "input": {}}]}
+        ]
+        assert waiting_calls.stored_inputs(unreadable) is None, "a history it cannot load: not known"
 
     def test_a_section_carried_on_keeps_what_was_lost_lost(self):
         """A copy of a copy (an exporter's second provider): a call the first copy lost is never placed by the
         second, one it changed stays changed, and one the second changes is changed."""
-        masked = waiting_calls.digest({"card": "y"})
-        section = {"calls": {"call-a": [None], "call-b": [masked]}, "lost": 1}
+        section = {"calls": {"call-a": [None], "call-b": [True]}, "lost": 1}
         record = {"bindings": {}, "call_id": "span", "as_stored": section}
         dump = _batch_dump(("call-a", "charge", "x"), ("call-b", "charge", "y"), ("call-c", "charge", "z"))
         first_copy = _Span("span", {"paused_calls": record}, dump)
@@ -1659,7 +1979,7 @@ class TestWaitingCalls:
         second_copy = _Span("span", {"paused_calls": dict(record)}, second_dump)
         waiting_calls.mark_stored(first_copy, second_copy)
         assert second_copy.metadata["paused_calls"]["as_stored"] == {
-            "calls": {"call-a": [waiting_calls.digest({"card": "x2"})], "call-b": [masked]},
+            "calls": {"call-a": [True], "call-b": [True]},
             "lost": 1,
         }
         assert first_copy.metadata["paused_calls"]["as_stored"] is section, "what it reads is never written"
@@ -1685,5 +2005,5 @@ class TestWaitingCalls:
         waiting_calls.mark_stored(live, stored)
         assert stored.metadata["paused_calls"] == {
             "call_id": "span",
-            "as_stored": {"calls": {"c": [waiting_calls.digest({"card": PLACEHOLDER})]}, "lost": 0},
+            "as_stored": {"calls": {"c": [True]}, "lost": 0},
         }

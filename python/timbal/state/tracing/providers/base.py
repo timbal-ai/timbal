@@ -28,11 +28,22 @@ class _RedactedRunContextView:
         return getattr(self._original, name)
 
 
+def _as_made(run_context: Any) -> Trace | None:
+    """The trace as the run made it, behind any redacted views of it (an exporter that hands a view on to a second
+    provider): what that provider's copy is compared with (``mark_stored``), never what is stored. None when it
+    cannot be reached."""
+    while isinstance(run_context, _RedactedRunContextView):
+        run_context = run_context._original
+    trace = getattr(run_context, "_trace", None)
+    return trace if isinstance(trace, Trace) else None
+
+
 _SPAN_DUMP_ATTRS = ("_input_dump", "_output_dump", "_memory_dump", "_prev_memory_dump", "_session_dump")
 
 
-def _redacted_trace(trace: Trace, redact: Callable[[Any], Any]) -> Trace:
-    """Copy every span with its serialized surfaces passed through ``redact``."""
+def _redacted_trace(trace: Trace, redact: Callable[[Any], Any], made: Trace | None = None) -> Trace:
+    """Copy every span with its serialized surfaces passed through ``redact``. ``made``: the trace as the run made it,
+    when ``trace`` is another provider's copy of it (``trace`` itself by default)."""
     from ....core.llm.prompt_cache import SystemPrompt
 
     out = Trace()
@@ -68,8 +79,10 @@ def _redacted_trace(trace: Trace, redact: Callable[[Any], Any]) -> Trace:
         if hasattr(copied, "_memory_dump"):
             copied.memory = copied._memory_dump
         # A paused turn's record says which of its waiting calls this copy no longer holds as made, by id: the run
-        # that resumes it gives those back where this process holds them, and runs none of them elsewhere.
-        mark_stored(span, copied)
+        # that resumes it gives those back where this process holds them, and runs none of them elsewhere. Compared
+        # with the span as made (what another provider's redactor did to the copy it was given counts too).
+        baseline = made.get(call_id) if made is not None else None
+        mark_stored(baseline if isinstance(baseline, Span) else span, copied)
         out[call_id] = copied
     return out
 
@@ -93,7 +106,7 @@ class TraceRedactionError(RuntimeError):
         return type(self), (self.error_type,), self.__dict__
 
 
-def _redacted_or_refused(trace: Trace, redact: Callable[[Any], Any]) -> Trace:
+def _redacted_or_refused(trace: Trace, redact: Callable[[Any], Any], made: Trace | None = None) -> Trace:
     """``_redacted_trace``, or a :class:`TraceRedactionError` when the redactor raises."""
 
     def redact_value(value: Any) -> Any:
@@ -104,7 +117,7 @@ def _redacted_or_refused(trace: Trace, redact: Callable[[Any], Any]) -> Trace:
         # Raise outside the handler to keep the redactor's message out of the exception chain.
         raise TraceRedactionError(error_type)
 
-    return _redacted_trace(trace, redact_value)
+    return _redacted_trace(trace, redact_value, made)
 
 
 class Exporter(ABC):
@@ -372,7 +385,7 @@ class TracingProvider(ABC):
                          keyed by ``run_context.id``.
         """
         if cls._trace_redactor is not None:
-            trace = _redacted_or_refused(run_context._trace, cls._trace_redactor)
+            trace = _redacted_or_refused(run_context._trace, cls._trace_redactor, _as_made(run_context))
             run_context = _RedactedRunContextView(run_context, trace)
         await cls._store(run_context)
         for exporter in cls._exporters:

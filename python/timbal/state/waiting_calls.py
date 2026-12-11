@@ -6,30 +6,32 @@ redacted: run as stored, a call would be asked about again (its approval id hash
 there, run on the placeholder. Three pieces, each with one owner:
 
 - **What the agent made** (:func:`hold`, called by ``Agent._note_pause`` and by nothing else, and only for a run
-  whose provider redacts): the calls a pause leaves waiting, as made, by the agent span they were made in. In this
-  process only: never stored, never exported. The latest ``_MAX_TURNS`` paused turns, each until a resume has used
-  it (:func:`release`). Emptied in a forked child, which then refuses them like any other process.
-  The record says where they are held (``made_in``, the span that paused with them), which a record carried onto a
-  later turn keeps.
-- **What a store holds** (:func:`mark_stored`, where a provider redacts its copy of a run): the ``as_stored`` section
-  of the copy's ``paused_calls`` record. For each waiting call, by id and by its place among the calls of that id
-  (``calls``): ``None`` where the copy holds it as made, else a digest of the input the copy holds instead; and a
-  count of the calls the copy lost (an id or a name changed, a call gone). Ids and digests of stored values only:
-  never a value as made. Compared with the live span's own history, which a provider reads and never writes, so a
-  second provider fed by an exporter, or a turn no longer held, never leaves a stored copy unmarked; and written
-  after the copy's redactor ran, from what the copy holds, so nothing it took out comes back. No section when
-  nothing changed: a record is then what it always was.
+  whose provider redacts or exports): the calls a pause leaves waiting, as made, by the agent span they were made
+  in. In this process only: never stored, never exported. The latest ``_MAX_TURNS`` paused turns, at most
+  ``_MAX_BYTES`` of inputs in all, each until a resume has used it (:func:`release`). Emptied in a forked child,
+  which then refuses them like any other process. The record says where they are held (``made_in``, the span that
+  paused with them), which a record carried onto a later turn keeps.
+- **What a store holds** (:func:`mark_stored`, where a provider redacts its copy of a run): the ``as_stored``
+  section of the copy's ``paused_calls`` record. For each waiting call, by id and by its place among the calls of
+  that id (``calls``): ``None`` where the copy holds it as made (as the resume will read it back), ``True`` where it
+  holds another input; and a count of the calls the copy lost (an id or a name changed, a call gone). Ids only, as
+  the copy holds them, and written after the copy's redactor ran: nothing it took out comes back. Compared with the
+  span as the agent made it, which a provider reads and never writes, also for a provider fed by an exporter (the
+  copy it is given is not the baseline). A section the span's own record carries (a record carried onto a later
+  turn) is carried on: changed stays changed, lost stays lost. No section when nothing changed: a record is then
+  what it always was.
 - **What a resume runs** (:func:`stored_as`, :func:`stored_call`, read by the agent's resume, from the record of the
-  span whose history it continues and the record its calls are bound by): a call the copy holds as made, or whose
-  input is not the one the copy holds (a caller's own history), runs as given, through the usual checks; one whose
-  input is the copy's changed one is given back as made where this process holds it (to a resume that answers the
-  turn), and is not run anywhere else; one the record cannot place is not run.
+  span whose history it continues and the record its calls are bound by): a call whose input is not the one the
+  stored history holds (a caller's own history), or that the copy holds as made, runs as given, through the usual
+  checks; one the copy changed is given back as made where this process holds it (to a resume that answers the
+  turn), and is not run anywhere else; one the record cannot place is not run. The stored history is read as the
+  resume reads it (:func:`stored_inputs`), so a value its loading turns into another (``null`` into ``{}``) is
+  still the store's.
 
 Inputs are compared as JSON, the way an approval id hashes them (sorted keys): ``1`` and ``true`` differ.
 """
 
 import copy
-import hashlib
 import json
 import os
 import threading
@@ -39,41 +41,58 @@ from typing import Any, Literal, NamedTuple
 
 import structlog
 
+from ..utils.serialization import coerce_to_dict
+
 logger = structlog.get_logger("timbal.state.waiting_calls")
 
 # Agent span metadata: what a paused turn leaves for the run that resumes it (Agent._note_pause).
 PAUSED_CALLS_KEY = "paused_calls"
-# In that record: the call id of the agent span that paused with the calls and holds them (hold). Its absence says
-# the record is older than this module (Agent._recorded_command_input).
+# In that record: the call id of the agent span that paused with the calls and holds them (hold). Written only where
+# they are held; its absence on a record with no section says the record is as a version before this wrote it
+# (Agent's command resume reads the typed text again, as that version did).
 MADE_IN_KEY = "made_in"
 # In that record, on a stored copy only: what the copy holds of the calls that wait (mark_stored).
 AS_STORED_KEY = "as_stored"
-# The paused turns held, the latest ones (by when they paused or were last read back).
+# The paused turns held, the latest ones (by when they paused or were last read back), and how much of their inputs
+# (their JSON's length) in all. A turn larger than that alone is not held: its changed calls are refused everywhere.
 _MAX_TURNS = 1024
+_MAX_BYTES = 64 * 1024 * 1024
 
 _LOCK = threading.Lock()
-# made_in -> call id -> one entry per call of that id, in the order of the turn's last assistant message:
-# (tool name, input as made), or None for one that could not be held.
-_HELD: OrderedDict[str, dict[str, list[tuple[str, dict] | None]]] = OrderedDict()
+# made_in -> (bytes, call id -> one entry per call of that id, in the order of the turn's last assistant message:
+# (tool name, input as made), or None for one that could not be held).
+_HELD: OrderedDict[str, tuple[int, dict[str, list[tuple[str, dict] | None]]]] = OrderedDict()
+_held_bytes = 0
 
 
 def _forget_after_fork() -> None:
     """A forked child holds nothing of its parent's: its resumes refuse what they cannot give back, as any other
     process's do (the lock is replaced too, as another thread may have held it at the fork)."""
-    global _LOCK, _HELD
+    global _LOCK, _HELD, _held_bytes
     _LOCK = threading.Lock()
     _HELD = OrderedDict()
+    _held_bytes = 0
 
 
 if hasattr(os, "register_at_fork"):
     os.register_at_fork(after_in_child=_forget_after_fork)
 
 
+def _drop(made_in: str) -> None:
+    """Under ``_LOCK``."""
+    global _held_bytes
+    dropped = _HELD.pop(made_in, None)
+    if dropped is not None:
+        _held_bytes -= dropped[0]
+
+
 def hold(made_in: str, calls: Iterable[Any]) -> None:
     """Hold ``calls`` (``ToolUseContent``), the ones a pause leaves waiting, as made, under the call id of the agent
     span they were made in (``made_in``): written whole, as each note of the pause is. Deep copies: nothing that
     later changes the turn's memory changes what is held."""
+    global _held_bytes
     entry: dict[str, list[tuple[str, dict] | None]] = {}
+    size = 0
     for call in calls:
         call_id, name, made = getattr(call, "id", None), getattr(call, "name", None), getattr(call, "input", None)
         if not isinstance(call_id, str):
@@ -82,15 +101,23 @@ def hold(made_in: str, calls: Iterable[Any]) -> None:
             held_as = (name, copy.deepcopy(made)) if isinstance(name, str) and isinstance(made, dict) else None
         except Exception:
             held_as = None  # not copyable: never given back
+        if held_as is not None:
+            size += len(_canonical(made) or "")
         entry.setdefault(call_id, []).append(held_as)
+    too_large = size > _MAX_BYTES
     with _LOCK:
-        if entry:
-            _HELD[made_in] = entry
-            _HELD.move_to_end(made_in)
-            while len(_HELD) > _MAX_TURNS:
-                _HELD.popitem(last=False)
-        else:
-            _HELD.pop(made_in, None)
+        _drop(made_in)
+        if entry and not too_large:
+            _HELD[made_in] = (size, entry)
+            _held_bytes += size
+            while len(_HELD) > _MAX_TURNS or _held_bytes > _MAX_BYTES:
+                _drop(next(iter(_HELD)))
+    if too_large:
+        logger.warning(
+            "A paused turn's waiting calls are too large to hold; where the store changes them, they will not run.",
+            size=size,
+            limit=_MAX_BYTES,
+        )
 
 
 def held(made_in: str | None, call_id: str, occurrence: int, name: str) -> dict | None:
@@ -103,7 +130,7 @@ def held(made_in: str | None, call_id: str, occurrence: int, name: str) -> dict 
         if turn is None:
             return None
         _HELD.move_to_end(made_in)
-        entries = turn.get(call_id) or ()
+        entries = turn[1].get(call_id) or ()
         entry = entries[occurrence] if 0 <= occurrence < len(entries) else None
     if entry is None or entry[0] != name:
         return None
@@ -115,7 +142,7 @@ def release(made_in: str | None) -> None:
     still waits under its own span."""
     if isinstance(made_in, str):
         with _LOCK:
-            _HELD.pop(made_in, None)
+            _drop(made_in)
 
 
 def _canonical(value: Any) -> str | None:
@@ -127,14 +154,6 @@ def _canonical(value: Any) -> str | None:
         return None
 
 
-def digest(value: Any) -> str:
-    """What a section records of an input a stored copy holds in place of the one made: a digest of its JSON (the
-    stored value, already redacted), so the resume can tell that input from one the caller supplied. ``""`` when
-    it cannot be taken, which matches any input."""
-    text = _canonical(value)
-    return "" if text is None else hashlib.sha256(text.encode()).hexdigest()[:16]
-
-
 def held_in(record: Any) -> str | None:
     """Where a paused turn's waiting calls are held (:func:`hold`): the span its record names."""
     value = record.get(MADE_IN_KEY) if isinstance(record, Mapping) else None
@@ -144,7 +163,7 @@ def held_in(record: Any) -> str | None:
 class StoredAs(NamedTuple):
     """The ``as_stored`` section of a paused turn's record, read."""
 
-    calls: Mapping[str, tuple[str | None, ...]]  # call id -> per call of that id: None (as made) or a digest
+    calls: Mapping[str, tuple[bool, ...]]  # call id -> per call of that id: whether the copy changed it
     lost: int  # calls the copy lost
 
 
@@ -160,13 +179,13 @@ def _section(value: Any) -> StoredAs | None:
         return None
     if isinstance(lost, bool) or not isinstance(lost, int) or lost < 0:
         return None
-    read: dict[str, tuple[str | None, ...]] = {}
+    read: dict[str, tuple[bool, ...]] = {}
     for call_id, entries in calls.items():
         if not isinstance(call_id, str) or not isinstance(entries, list | tuple):
             return None
-        if not all(entry is None or isinstance(entry, str) for entry in entries):
+        if not all(entry is None or entry is True for entry in entries):
             return None
-        read[call_id] = tuple(entries)
+        read[call_id] = tuple(entry is True for entry in entries)
     return StoredAs(read, lost)
 
 
@@ -178,20 +197,55 @@ def stored_as(record: Any) -> StoredAs | None:
     return _section(record[AS_STORED_KEY]) or _UNREADABLE
 
 
+def stored_inputs(memory: Any) -> dict[str, tuple[str | None, ...]] | None:
+    """The inputs of a stored history's last assistant message's client tool calls, by id and in order, read as a
+    resume reads them (each message validated, so a value its loading turns into another is what the resume gets),
+    each as its JSON (:func:`_canonical`). None when the history cannot be read so."""
+    if not isinstance(memory, list):
+        return None
+    from ..types.content import ToolUseContent
+    from ..types.message import Message
+
+    for item in reversed(memory):
+        try:
+            message = Message.validate(item)
+        except Exception:
+            return None
+        if message.role != "assistant":
+            continue
+        inputs: dict[str, list[str | None]] = {}
+        for block in message.content:
+            if isinstance(block, ToolUseContent) and not block.is_server_tool_use and isinstance(block.id, str):
+                inputs.setdefault(block.id, []).append(_canonical(block.input))
+        return {call_id: tuple(texts) for call_id, texts in inputs.items()}
+    return None
+
+
 def stored_call(
-    sections: Iterable[StoredAs], call_id: str, occurrence: int, given: Any
+    sections: Iterable[StoredAs],
+    call_id: str,
+    occurrence: int,
+    given: Any,
+    stored: Mapping[str, tuple[str | None, ...]] | None = None,
 ) -> Literal["given", "changed", "unplaced"]:
     """What a resume does with a waiting call, by what the stored copies hold of it (``sections``: of the history the
-    resume continues, and of the record its calls are bound by, when that is another turn's).
+    resume continues, and of the record its calls are bound by, when that is another turn's) and what the stored
+    history holds (``stored``, :func:`stored_inputs`; None when not known).
 
-    ``"given"``: run as given, through the usual checks (the copy holds it as made; or its input is not the one the
-    copy holds, so not the redactor's: a caller's own history). ``"changed"``: its input is the one a copy holds in
-    place of the one made: run as made where this process holds it, else not at all. ``"unplaced"``: a record cannot
-    place it (a call a copy lost may be this one): not run.
+    ``"given"``: run as given, through the usual checks (the copy holds it as made; or it is not the call the stored
+    history holds at its place, so not the redactor's: a caller's own history). ``"changed"``: it is the call a copy
+    holds in place of the one made: run as made where this process holds it, else not at all. ``"unplaced"``: a
+    record cannot place it (a call a copy lost may be this one): not run. Without ``stored``, every call at a place
+    a section marks is taken for the store's.
     """
+    if stored is not None:
+        texts = stored.get(call_id) or ()
+        text = texts[occurrence] if 0 <= occurrence < len(texts) else None
+        if text is None or text != _canonical(given):
+            return "given"
     how = "given"
     for section in sections:
-        one = _stored_call(section, call_id, occurrence, given)
+        one = _stored_call(section, call_id, occurrence)
         if one == "changed":
             return one
         if one == "unplaced":
@@ -199,16 +253,13 @@ def stored_call(
     return how
 
 
-def _stored_call(section: StoredAs, call_id: str, occurrence: int, given: Any) -> str:
+def _stored_call(section: StoredAs, call_id: str, occurrence: int) -> str:
     entries = section.calls.get(call_id)
     if entries is None:
         return "unplaced" if section.lost else "given"
     if not 0 <= occurrence < len(entries):
         return "unplaced"
-    entry = entries[occurrence]
-    if entry is None:
-        return "given"
-    return "changed" if entry == "" or digest(given) == entry else "given"
+    return "changed" if entries[occurrence] else "given"
 
 
 def _blocks(message: Any) -> list:
@@ -250,11 +301,14 @@ def _waiting(dump: Any) -> dict[str, list[tuple[Any, Any]]]:
     return {call_id: made for call_id, made in calls.items() if call_id not in answered}
 
 
-def _same(a: Any, b: Any) -> bool:
-    """Whether two inputs are the same JSON (``1`` is not ``true``, ``1`` is not ``1.0``): what the approval id
-    tells apart."""
-    text = _canonical(a)
-    return text is not None and text == _canonical(b)
+def _as_made(stored: Any, made: Any) -> bool:
+    """Whether the input a copy holds reads back as the one made: loaded as the resume loads it (``null`` is
+    ``{}``), and the same plain JSON (``1`` is not ``true``; a value that is not plain JSON may not read back as
+    itself, so it is taken for a change)."""
+    try:
+        return json.dumps(coerce_to_dict(stored), sort_keys=True) == json.dumps(made, sort_keys=True)
+    except Exception:
+        return False
 
 
 def _own_record(span: Any) -> Mapping | None:
@@ -281,19 +335,21 @@ def _write(live: Any, stored: Any, section: dict) -> None:
 def _mark(live: Any, stored: Any) -> None:
     waiting = _waiting(getattr(live, "_memory_dump", None))
     if not waiting:
+        return  # nothing waits in a history of its own (a turn that paused before it had one): its record stays
+    # A section the span's own record carries (a record carried onto a later turn; or, where the span is a copy, the
+    # copy's): what it says changed stays changed, what it says was lost stays lost.
+    base = stored_as(_own_record(live))
+    if base is _UNREADABLE:
+        _write(live, stored, {"calls": {}, "lost": 1})
         return
     _, kept = _calls_of_last_assistant(getattr(stored, "_memory_dump", None))
-    copy_record = _own_record(stored)
-    previous = stored_as(copy_record) if copy_record is not None else None
-    if previous is _UNREADABLE:
-        return  # a section that cannot be read refuses every call already
-    calls: dict[str, list[str | None]] = {}
-    lost = previous.lost if previous is not None else 0
-    # Ids only from what the copy holds (its history, its own section): nothing its redactor took out is written back.
+    calls: dict[str, list[bool | None]] = {}
+    lost = base.lost if base is not None else 0
+    # Ids only as the copy holds them (its history): nothing its redactor took out is written back.
     for call_id, made in waiting.items():
-        before = previous.calls.get(call_id) if previous is not None else None
-        if previous is not None and before is None:
-            continue  # a call an earlier copy lost (here under another id): it stays lost, and counted once
+        before = base.calls.get(call_id) if base is not None else None
+        if base is not None and before is None:
+            continue  # a call the carried section has lost (counted there): it stays lost
         held_as = kept.get(call_id)
         if (
             held_as is None
@@ -304,21 +360,20 @@ def _mark(live: Any, stored: Any) -> None:
             lost += len(made)
             continue
         calls[call_id] = [
-            None if (before is None or before[k] is None) and _same(h[1], m[1]) else digest(h[1])
+            None if not (before is not None and before[k]) and _as_made(h[1], m[1]) else True
             for k, (h, m) in enumerate(zip(held_as, made, strict=True))
         ]
-    if previous is not None:
-        lost += sum(len(entries) for call_id, entries in previous.calls.items() if call_id not in waiting)
+    if base is not None:
+        lost += sum(len(entries) for call_id, entries in base.calls.items() if call_id not in waiting)
     elif not lost and all(entry is None for entries in calls.values() for entry in entries):
         return  # held as made, all of it: the record stays what it always was
     _write(live, stored, {"calls": calls, "lost": lost})
 
 
 def mark_stored(live: Any, stored: Any) -> None:
-    """Say on ``stored`` (a provider's redacted copy of the span ``live``) which of the calls the paused turn leaves
-    waiting the copy no longer holds as made. Only for a span with its own ``paused_calls`` record (a paused
-    agent's); reads ``live`` and never writes it. A copy of a copy (a provider fed by an exporter) carries the
-    earlier section on: a call it changed stays changed, one it lost stays lost.
+    """Say on ``stored`` (a provider's redacted copy of the span ``live``, the span as the agent made it where it can
+    be reached) which of the calls the paused turn leaves waiting the copy no longer holds as made. Only for a span
+    with its own ``paused_calls`` record (a paused agent's); reads ``live`` and never writes it.
 
     Never fails the save: a history it cannot read marks every waiting call as lost, which refuses them all."""
     if _own_record(live) is None:
