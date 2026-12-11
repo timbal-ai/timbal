@@ -196,6 +196,10 @@ def set_parent_call_id(parent_call_id: str | None) -> None:
     _parent_call_id.set(parent_call_id)
 
 
+# A default ToolSet identity whose public fields changed while it resolved its catalog.
+_VOLATILE_PROVIDER_PREFIX = "volatile:"
+
+
 def _call_bindings(span: Any, trace: Any) -> dict[str, str] | None:
     """Whose tools the calls are that ``span`` runs in, by path: the binding each agent stamped on a call it made
     (``Span._binding``: a tool set's provider, or a tool of the agent's own), from ``span`` up to its run's root.
