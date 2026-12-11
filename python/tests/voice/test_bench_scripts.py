@@ -267,6 +267,9 @@ class TestSupportScenarios:
             "Espero que tengas un buen viaje.",
             "Te deseo que tengas suerte.",
             "Adiós.\nQue tengas buenas noches.",
+            "Bueno… que tengas un buen día.",
+            "«Que tenga un buen día»",
+            "“Que tengas buenas noches”",
         ]
         for text in goodbyes:
             assert support.FAREWELL.search(text), text
@@ -275,6 +278,9 @@ class TestSupportScenarios:
             "Le aviso para que tenga noticias en unos días.",
             "Lo dejo anotado hasta que tenga noticias en unos días.",
             "Le llega esta semana.",
+            # A time the wish is placed in, not a part of the day it wishes well.
+            "Espero que tenga noticias en unos días.",
+            "Espero que tenga tiempo esta tarde.",
         ]
         for text in not_goodbyes:
             assert not support.FAREWELL.search(text), text

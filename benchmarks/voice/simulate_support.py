@@ -83,14 +83,16 @@ STALE_1002 = re.compile(
     r"(?<!\d)1002(?!\d)|\b(?:mil dos|Girona|Jordi|procesando|processing)\b|\b(?:etiqueta|label)", re.IGNORECASE
 )
 # A goodbye phrase, whole. ``que tenga(s)`` only as a wish of its own and with the wish it closes a few words on
-# (``un día estupendo``, ``un buen resto del día``, ``un buen fin de semana``). A wish of its own opens a sentence
-# or a clause, or follows ``y``, ``pues`` or a wishing verb (``espero``, ``ojalá``, ``le deseo``): ``para que tenga
-# noticias en unos días`` and ``que tenga en cuenta`` are not goodbyes.
+# (``un día estupendo``, ``un buen resto del día``, ``un buen fin de semana``). A wish of its own opens a sentence,
+# a clause or a quote, or follows ``y``, ``pues`` or a wishing verb (``espero``, ``ojalá``, ``le deseo``): ``para
+# que tenga noticias en unos días`` and ``que tenga en cuenta`` are not goodbyes. Nor is a time the wish is placed
+# in (``espero que tenga noticias en unos días``, ``… tiempo esta tarde``): no goodbye puts a preposition or
+# ``esta``/``este`` before the part of the day it wishes well.
 FAREWELL = re.compile(
     r"\b(?:adi[oó]s|hasta luego|hasta pronto|nos vemos|good[\s-]*bye|bye)\b"
-    r"|(?:^\s*|(?<=[.!?¡¿,;:\n—])\s*|\b(?:y|pues|espero|ojal[aá]|dese(?:o|a|amos))\s+)"
-    r"que teng(?:as?|an|áis) (?:\w+ ){0,3}(?:resto (?:del?|de la) )?"
-    r"(?:d[ií]as?|tardes?|noches?|fin de semana|suerte|viaje)\b",
+    r"|(?:^\s*|(?<=[.!?…¡¿,;:\n—«\"“])\s*|\b(?:y|pues|espero|ojal[aá]|dese(?:o|a|amos))\s+)"
+    r"que teng(?:as?|an|áis) (?:(?!(?:en|a|con|para|por|esta|este|estos|estas)\b)\w+ ){0,3}"
+    r"(?:resto (?:del?|de la) )?(?:d[ií]as?|tardes?|noches?|fin de semana|suerte|viaje)\b",
     re.IGNORECASE,
 )
 REACTION_SECS = 0.6
