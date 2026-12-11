@@ -551,10 +551,16 @@ class ElevenLabsRealtimeSTT(SpeechToText):
         self._receiver = None
 
 
-# ``voice_settings`` travel in a context's first message; ElevenLabs ignores
-# them on the WebSocket query string. Eleven v4 ignores ``speed`` entirely —
-# use ``VoiceConfig.tts_tempo`` there.
+# Voice settings, read from ``tts_extra``. They never go on the WebSocket query
+# string, which ElevenLabs ignores for them. Flash, Turbo and Multilingual take
+# all five as ``voice_settings`` on each context's first text message. The
+# dialogue models (Eleven v3, v4) take only ``stability`` and
+# ``similarity_boost``, on each context's voice registration. ``style``,
+# ``speed`` and ``use_speaker_boost`` are not sent there, and ``connect`` logs
+# ``el_tts_voice_settings_dropped`` once; ``VoiceConfig.tts_tempo`` sets the
+# speed on any model.
 _VOICE_SETTING_KEYS = ("stability", "similarity_boost", "style", "speed", "use_speaker_boost")
+_DIALOGUE_VOICE_SETTING_KEYS = ("stability", "similarity_boost")
 
 
 class ElevenLabsStreamTTS(TextToSpeech):
@@ -612,6 +618,20 @@ class ElevenLabsStreamTTS(TextToSpeech):
         # v4 and v3 are served only by the text-to-dialogue socket: the
         # per-voice multi-stream-input endpoint answers them with HTTP 400.
         self._dialogue = effective_tts_model(config).startswith(_DIALOGUE_MODEL_PREFIXES)
+        if self._dialogue:
+            dropped = [
+                key
+                for key in _VOICE_SETTING_KEYS
+                if key not in _DIALOGUE_VOICE_SETTING_KEYS and config.extra.get(key) is not None
+            ]
+            if dropped:
+                logger.warning(
+                    "el_tts_voice_settings_dropped",
+                    model=effective_tts_model(config),
+                    dropped=dropped,
+                    reason="the dialogue models take only stability and similarity_boost",
+                    **({"speed": "set VoiceConfig.tts_tempo instead"} if "speed" in dropped else {}),
+                )
         # Pre-open the multi-context WS in the background so the first
         # synthesize of the session doesn't pay the TCP+TLS+WS handshake
         # (~0.5-1s of the first reply's audio latency). Failures are logged
@@ -727,7 +747,7 @@ class ElevenLabsStreamTTS(TextToSpeech):
                     init: dict[str, Any] = {"context_id": context_id, "voices": [self._out.voice]}
                     settings = {
                         key: self._out.extra[key]
-                        for key in ("stability", "similarity_boost")
+                        for key in _DIALOGUE_VOICE_SETTING_KEYS
                         if self._out.extra.get(key) is not None
                     }
                     if settings:

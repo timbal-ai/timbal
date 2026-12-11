@@ -9,6 +9,7 @@ from typing import Any
 from urllib.parse import parse_qs, urlsplit
 
 import pytest
+from structlog.testing import capture_logs
 from timbal.voice import elevenlabs as el
 from timbal.voice.providers import AudioInputConfig, AudioOutputConfig, TranscriptEvent
 
@@ -888,6 +889,56 @@ async def test_dialogue_omits_unset_voice_settings(tts_factory):
     await stream.feed("Hello")
     assert "voice_settings" not in ws.sent[0]
     await stream.end()
+
+
+_ALL_VOICE_SETTINGS = {"stability": 0.4, "similarity_boost": 0.8, "style": 0.2, "speed": 1.1, "use_speaker_boost": True}
+
+
+@pytest.mark.parametrize("model", ["eleven_flash_v2_5", "eleven_multilingual_v2"])
+async def test_multi_stream_voice_settings_ride_each_contexts_first_text_not_url(tts_factory, model):
+    p, ws, seen = await tts_factory(model, **_ALL_VOICE_SETTINGS)
+    query = parse_qs(urlsplit(seen["uri"]).query)
+    assert not set(_ALL_VOICE_SETTINGS) & set(query)
+    for _ in range(2):
+        stream = p.open_stream()
+        await stream.feed("Checking.")
+        await stream.feed(" Done.")
+        await stream.end()
+    for context_id in ("ctx_1", "ctx_2"):
+        texts = [m for m in ws.sent if m["context_id"] == context_id and "text" in m]
+        assert len(texts) >= 2
+        assert texts[0]["voice_settings"] == _ALL_VOICE_SETTINGS
+        assert all("voice_settings" not in m for m in texts[1:])
+    assert all("voice_settings" not in m for m in ws.sent if "text" not in m)
+
+
+@pytest.mark.parametrize("model", ["eleven_v4_turbo", "eleven_v3_conversational"])
+async def test_dialogue_names_the_voice_settings_it_cannot_send_once(tts_factory, model):
+    with capture_logs() as logs:
+        p, ws, _ = await tts_factory(model, **_ALL_VOICE_SETTINGS)
+        for _ in range(2):
+            stream = p.open_stream()
+            await stream.feed("Hello.")
+            await stream.end()
+    dropped = [log for log in logs if log["event"] == "el_tts_voice_settings_dropped"]
+    assert len(dropped) == 1
+    assert dropped[0]["log_level"] == "warning"
+    assert dropped[0]["dropped"] == ["style", "speed", "use_speaker_boost"]
+    assert "VoiceConfig.tts_tempo" in dropped[0]["speed"]
+    registrations = [m for m in ws.sent if "voices" in m]
+    assert [m["voice_settings"] for m in registrations] == [{"stability": 0.4, "similarity_boost": 0.8}] * 2
+    for key in ("style", "speed", "use_speaker_boost"):
+        assert key not in json.dumps(ws.sent)
+
+
+async def test_dialogue_warns_only_about_settings_that_are_set(tts_factory):
+    with capture_logs() as logs:
+        await tts_factory("eleven_v4_turbo", stability=0.4, similarity_boost=0.8, speed=None)
+        await tts_factory("eleven_v4_turbo", style=0.3)
+        await tts_factory("eleven_flash_v2_5", **_ALL_VOICE_SETTINGS)
+    dropped = [log for log in logs if log["event"] == "el_tts_voice_settings_dropped"]
+    assert [log["dropped"] for log in dropped] == [["style"]]
+    assert "speed" not in dropped[0]
 
 
 async def test_stream_flush_is_idempotent_until_more_text_is_fed(tts_factory):
