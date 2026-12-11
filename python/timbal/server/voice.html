@@ -713,7 +713,7 @@
           <div id="launcher-box" class="target-fields" hidden>
             <label class="field">
               <span class="field-label">Agent</span>
-              <input type="text" id="launcher-spec" placeholder="path/to/agent.py::agent" title="Spawned automatically on Start: runs `python -m timbal.server --import_spec …` from the file's directory, under `uv run` when its project is locked and declares the server and voice extras, else on the launcher's interpreter (relative paths resolve against the launcher's cwd).">
+              <input type="text" id="launcher-spec" placeholder="path/to/agent.py::agent" title="Spawned automatically on Start: runs `python -m timbal.server --import_spec …` from the file's directory, in the agent's own environment: `uv run --frozen` for a locked uv project (with the server, voice and, for LiveKit, voice-livekit extras it declares), else its nearest .venv, else the launcher's interpreter (relative paths resolve against the launcher's cwd).">
             </label>
             <label class="field">
               <span class="field-label">Port</span>

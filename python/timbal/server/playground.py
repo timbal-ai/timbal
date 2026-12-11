@@ -7,12 +7,15 @@ where you pick a target:
 * **Local server** — pick an agent file (``path/to/agent.py::object``) and
   press Start: the page asks *this* launcher to spawn ``python -m
   timbal.server --import_spec … --port …`` from the agent file's directory,
-  waits for the healthcheck, and dials it. When the agent's project (the
-  nearest ``pyproject.toml``) declares the ``server`` and ``voice`` extras
-  and has a ``uv.lock``, as this repository does, the child runs under
-  ``uv run --frozen`` with those extras, so ``uv`` resolves that project's
-  environment and ``.env``. Any other agent runs on the launcher's own
-  interpreter, with the agent's ``.env`` folded in. The port is picked
+  waits for the healthcheck, and dials it. The child runs in the agent's own
+  environment whenever it has one. A uv project with a ``uv.lock`` (beside
+  its ``pyproject.toml``, or at the root of its uv workspace) runs under
+  ``uv run --frozen``, with ``--extra`` for each of ``server`` and ``voice``
+  (and ``voice-livekit`` for LiveKit) that the project declares, as this
+  repository does. Without a lock, the nearest ``.venv`` runs it, and only
+  an agent with neither runs on the launcher's own interpreter. The
+  launch directory's ``.env`` and then the agent's ``.env`` are folded into
+  the child's environment, under what is already set. The port is picked
   automatically unless fixed in the form. Changing the agent or port
   respawns on the next Start. Transport **LiveKit** is local-only: the
   launcher mints a room + caller JWT (stdlib HMAC, no PyJWT) from
@@ -21,7 +24,9 @@ where you pick a target:
   launch directory's ``.env`` (cwd of ``python -m timbal.server.playground``),
   or the agent's ``.env``. Use ``wss://lk.timbal.ai`` — port 7880 is VPC-only. The child
   gets ``TIMBAL_VOICE_SINGLE_SESSION=1`` so Stop/Start respawns a fresh
-  driver. Agent extra: ``timbal[voice-livekit]``.
+  driver. The agent's environment needs ``timbal[voice-livekit]``: a uv
+  project that declares a ``voice-livekit`` extra gets it installed by the
+  launcher's ``uv run``, any other has to have it installed already.
 * **Platform** — a deployed workforce through ``api.timbal.ai`` /
   ``api.dev.timbal.ai``. The page talks to the platform directly (ticket mint
   for WS, bearer-authenticated POST for RTC); the launcher is not involved.
@@ -34,6 +39,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import fnmatch
 import hashlib
 import hmac
 import json
@@ -210,6 +216,8 @@ def _healthy(port: int) -> bool:
 
 _CHILD_EXTRAS = ("server", "voice")
 _LIVEKIT_EXTRA = "voice-livekit"
+# Where a virtual environment keeps its interpreter.
+_VENV_PYTHON = ("Scripts", "python.exe") if os.name == "nt" else ("bin", "python")
 
 
 def _normalize_extra(name: str) -> str:
@@ -217,33 +225,122 @@ def _normalize_extra(name: str) -> str:
     return re.sub(r"[-_.]+", "-", name).lower()
 
 
-def _uv_project_for(agent_dir: Path, extras: tuple[str, ...]) -> Path | None:
-    """The directory of the agent's project, when ``uv run --frozen --extra …`` can serve it.
+def _read_pyproject(path: Path) -> dict | None:
+    """``path`` parsed, or ``None`` when it cannot be read.
 
-    The project is the nearest ``pyproject.toml`` at or above ``agent_dir``. It
-    must declare every extra in ``extras`` and have a ``uv.lock`` beside it.
-    This repository does. Another project usually does not, and ``uv run``
-    would fail there: on an extra it does not declare, or on ``--frozen``
-    without a lock. ``None`` means the launcher's own interpreter runs the child.
+    Not valid TOML and not UTF-8 are both ``ValueError``s, which ``spawn`` would
+    answer as a bad request: a file uv rejects is not the launcher's to refuse.
+    """
+    try:
+        with path.open("rb") as fh:
+            return tomllib.load(fh)
+    except (OSError, ValueError):
+        return None
+
+
+def _table(data: object, *keys: str) -> dict | None:
+    for key in keys:
+        if not isinstance(data, dict):
+            return None
+        data = data.get(key)
+    return data if isinstance(data, dict) else None
+
+
+def _glob_matches(pattern: list[str], parts: tuple[str, ...]) -> bool:
+    """``parts`` (a relative path) matches ``pattern`` segment by segment, ``**`` standing for any number."""
+    if not pattern:
+        return not parts
+    head, *rest = pattern
+    if head == "**":
+        return any(_glob_matches(rest, parts[index:]) for index in range(len(parts) + 1))
+    return bool(parts) and fnmatch.fnmatchcase(parts[0], head) and _glob_matches(rest, parts[1:])
+
+
+def _listed(patterns: object, parts: tuple[str, ...]) -> bool:
+    if not isinstance(patterns, list):
+        return False
+    return any(
+        _glob_matches([segment for segment in re.split(r"[/\\]", pattern) if segment not in ("", ".")], parts)
+        for pattern in patterns
+        if isinstance(pattern, str)
+    )
+
+
+def _workspace_root(project: Path) -> Path | None:
+    """The root of the uv workspace ``project`` is a member of, or ``None``.
+
+    As uv decides it: the first ``pyproject.toml`` above the project is the
+    root when its ``[tool.uv.workspace]`` lists the project in ``members`` and
+    not in ``exclude``. Any other file there leaves the project on its own.
+    """
+    for directory in project.parents:
+        pyproject = directory / "pyproject.toml"
+        if not pyproject.is_file():
+            continue
+        workspace = _table(_read_pyproject(pyproject), "tool", "uv", "workspace")
+        if workspace is None:
+            return None
+        parts = project.relative_to(directory).parts
+        listed = _listed(workspace.get("members"), parts) and not _listed(workspace.get("exclude"), parts)
+        return directory if listed else None
+    return None
+
+
+def _locked_project(agent_dir: Path) -> dict | None:
+    """The agent's uv project, parsed, when ``uv run --frozen`` can run it.
+
+    The project is the nearest ``pyproject.toml`` at or above ``agent_dir``,
+    as uv finds it. Its lock is the ``uv.lock`` beside it, or the one at the
+    root of the uv workspace it is a member of. ``None`` without that lock,
+    where ``--frozen`` fails, or when the file cannot be read.
     """
     for directory in (agent_dir, *agent_dir.parents):
         pyproject = directory / "pyproject.toml"
         if not pyproject.is_file():
             continue
-        if not (directory / "uv.lock").is_file():
+        data = _read_pyproject(pyproject)
+        if data is None:
             return None
-        try:
-            with pyproject.open("rb") as fh:
-                data = tomllib.load(fh)
-        except (OSError, tomllib.TOMLDecodeError):
-            return None
-        project = data.get("project")
-        declared = project.get("optional-dependencies") if isinstance(project, dict) else None
-        if not isinstance(declared, dict):
-            return None
-        names = {_normalize_extra(str(name)) for name in declared}
-        return directory if all(_normalize_extra(extra) in names for extra in extras) else None
+        root = directory
+        if _table(data, "tool", "uv", "workspace") is None:
+            root = _workspace_root(directory) or directory
+        return data if (root / "uv.lock").is_file() else None
     return None
+
+
+def _venv_python(agent_dir: Path) -> Path | None:
+    """The interpreter of the nearest ``.venv`` at or above ``agent_dir``, where ``uv run`` finds one too.
+
+    Not resolved: a virtual environment's interpreter is often a link to the
+    base one, which run by its own path does not see the environment.
+    """
+    for directory in (agent_dir, *agent_dir.parents):
+        python = directory.joinpath(".venv", *_VENV_PYTHON)
+        if python.is_file():
+            return python
+    return None
+
+
+def _child_command(agent_dir: Path, extras: tuple[str, ...]) -> list[str]:
+    """How the child's ``python`` starts: in the agent's own environment whenever it has one.
+
+    A locked uv project runs under ``uv run --frozen``, with ``--extra`` for
+    each of ``extras`` the project declares: naming one it does not declare
+    fails, and a project that depends on ``timbal[all]`` declares none.
+    Otherwise the nearest ``.venv`` runs it, and only an agent with neither
+    runs on the launcher's own interpreter.
+    """
+    project = _locked_project(agent_dir)
+    if project is not None:
+        table = _table(project, "project", "optional-dependencies") or {}
+        declared = {_normalize_extra(str(name)) for name in table}
+        cmd = ["uv", "run", "--frozen"]
+        for extra in extras:
+            if _normalize_extra(extra) in declared:
+                cmd.extend(["--extra", extra])
+        return [*cmd, "python"]
+    python = _venv_python(agent_dir)
+    return [str(python) if python is not None else sys.executable or "python3"]
 
 
 class ChildServer:
@@ -285,8 +382,8 @@ class ChildServer:
         resolved_spec = f"{spec_path}::{parts[1]}"
         kind = (transport or "ws").strip().lower()
         extras = (*_CHILD_EXTRAS, _LIVEKIT_EXTRA) if kind == "livekit" else _CHILD_EXTRAS
-        uv_project = _uv_project_for(spec_path.parent, extras)
-        if uv_project is not None and shutil.which("uv") is None:
+        python = _child_command(spec_path.parent, extras)
+        if python[0] == "uv" and shutil.which("uv") is None:
             raise ValueError("'uv' was not found on PATH — install uv or start the server manually.")
         livekit_plan: tuple[str, str, str] | None = None
         if kind == "livekit":
@@ -303,20 +400,12 @@ class ChildServer:
         with self._lock:
             self._stop_locked()
             child_port = port or _free_port()
-            if uv_project is not None:
-                # ``--frozen`` keeps a dirty uv.lock untouched. These extras are
-                # outside the default sync set, so a fresh ``uv run`` does not
-                # install livekit.rtc unless named here. ``UV_NO_SYNC`` still wins
-                # when the caller has already synced and must not let this child
-                # rewrite the environment.
-                cmd = ["uv", "run", "--frozen"]
-                for extra in extras:
-                    cmd.extend(["--extra", extra])
-                cmd.append("python")
-            else:
-                # Not a project ``uv run`` can serve with these extras: the
-                # timbal this launcher runs on serves the agent.
-                cmd = [sys.executable or "python3"]
+            # Under uv, ``--frozen`` keeps a dirty uv.lock untouched. The extras
+            # are outside the default sync set, so a fresh ``uv run`` does not
+            # install livekit.rtc unless named. ``UV_NO_SYNC`` still wins when
+            # the caller has already synced and must not let this child
+            # rewrite the environment.
+            cmd = [*python]
             cmd.extend(
                 [
                     "-u",
@@ -333,14 +422,13 @@ class ChildServer:
             self._logs.clear()
             self._logs.append(f"$ {' '.join(cmd)}  (cwd: {spec_path.parent})")
             # cwd = the agent file's directory: `uv run` walks up from there to
-            # find the agent project's pyproject/venv, and the child's
-            # load_dotenv picks up *that* .env (it looks above the timbal
-            # package the child imports, which lives in that project). On the
-            # launcher's own interpreter it would not, so the agent's .env is
-            # folded in below, under the launch directory's. The playground
-            # itself is often launched from a different tree (the monorepo root) whose .env
-            # holds LIVEKIT_* / provider keys — fold those in here so Play
-            # sees them without exporting anything. Process env still wins.
+            # find the agent project's pyproject/venv. Neither uv nor the
+            # child's load_dotenv (it looks above the timbal package the child
+            # imports) reads the agent's .env, so it is folded in below. The
+            # playground itself is often launched from a different tree (the
+            # monorepo root) whose .env holds LIVEKIT_* / provider keys: that
+            # one is folded in first and wins, so Play sees them without
+            # exporting anything. Process env still wins over both.
             # TIMBAL_VOICE_WARMUP=1: playground children pre-load the voice
             # stack so picking "Smart Turn" on first Start doesn't eat the
             # ONNX/HuggingFace cold path; production servers gate warmup on
@@ -351,9 +439,8 @@ class ChildServer:
             env = {**os.environ, "TIMBAL_VOICE_WARMUP": "1", "PYTHONUNBUFFERED": "1"}
             for k, v in _read_dotenv(Path.cwd() / ".env").items():
                 env.setdefault(k, v)
-            if uv_project is None:
-                for k, v in _read_dotenv(spec_path.parent / ".env").items():
-                    env.setdefault(k, v)
+            for k, v in _read_dotenv(spec_path.parent / ".env").items():
+                env.setdefault(k, v)
             for k in _LIVEKIT_CHILD_ENV_KEYS:
                 env.pop(k, None)
             livekit: dict[str, str] | None = None
