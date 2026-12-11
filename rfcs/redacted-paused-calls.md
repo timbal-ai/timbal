@@ -97,14 +97,19 @@ own execution, at the point where its first approval gate would run.
   normally. Its gates compute the same approval ids and claim exactly as on `main`, in the order calls run. No
   up-front claim.
 - **Refused (not held, or the record cannot place it):** do not answer it before the batch. Run it through
-  `_multiplex_tools` like any call, with a marker on its span. A check in `Runnable._stream`, where the approval gate
-  runs (after validation, before the handler), sees the marker. It claims the cards the record says the call waited
-  on (ids from `waiting_on`, never recomputed from the placeholder), and ends the call with `arguments_redacted`
-  without running its handler. The check must sit outside the `requires_approval` fast path: a call that waited on a
-  `suspend()` question has no gate.
+  `_multiplex_tools` like any call, with a marker on its span. A check in `Runnable._stream` sees the marker. It
+  claims the cards the record says the call waited on (ids from `waiting_on`, never recomputed from the placeholder),
+  and ends the call with `arguments_redacted` without running its handler.
+  - **Where the check sits:** right after the turn's admission and session data, before `_resolve_input_params`.
+    Everything after that point can end the call before the cards are claimed, leaving them free for a later resume:
+    validation, which a placeholder can fail (`amount: int` stored as `"[REDACTED]"`); the `tool_args` rails; the
+    approval gate's own fast path; and `pre_hook`.
+  - It must run for any runnable, not only one with a gate: a call that waited on a `suspend()` question has none.
   - A lost claim ends the call `approval_already_claimed`, which the agent already handles after the batch.
   - A `Cancel` among those cards ends it `cancelled`, which the agent already turns into a stop at the event.
-- **Slash commands:** the same marker on the command's span. The command branch keeps no claims of its own.
+- **Slash commands:** the same marker on the command's span. The command branch keeps no claims of its own. A command
+  given back runs from its recorded call's input (`_recorded_command_input`), as in #402. `main` parses the user's
+  message again, which the redactor may have masked.
 - **Claims that cannot be made:** handled by the gate's existing failure path (`ApprovalStateUnreadable`).
 
 **What goes away.** The batch-wide claim loop and the pre-batch stop over every card of the turn: `_claim_answers`,
@@ -153,6 +158,9 @@ call exactly as made, and the redacted path differs from `main` in one step: put
   (`stored_inputs`, as in #402), open its sealed value and put it back. From there everything is `main`: the same
   approval id, the gate's own claim, the same grant key. A caller's own history whose input differs runs as given, as
   now.
+- **Slash commands, the one exception to `main`.** A command taken back out (`_reopen_command`) runs from its recorded
+  call's input, opened, as #402 does (`_recorded_command_input`). `main` parses the user's message again, and that
+  message is what the redactor masked, so parsing it would run the command on the placeholder.
 - **Fails closed.** In all of these cases the call is refused with `arguments_redacted`, everywhere, through option
   A's refusal check:
   - no key configured;
@@ -163,8 +171,11 @@ call exactly as made, and the redacted path differs from `main` in one step: put
 **What goes away, compared with #402.**
 
 - The process memory: `_HELD`, its limits, `made_in`, the fork handling, and the here/elsewhere split.
-- All up-front claims, `release_approval`, and the pre-batch stop: given-back calls run through their gates, and
-  refusals use option A's check.
+- All up-front claims and the pre-batch stop: opened calls run through their gates, and refusals use option A's
+  check.
+- `release_approval`, except where A still needs it. A refused call that waited on several cards (a sub-agent or a
+  workflow refused as a whole) claims them at one point. It keeps all-or-nothing with `release_approval`, unless open
+  question 4 settles on another rule. Under B this happens only where no key opens the call.
 - The `as_stored` sections stay. They are written by the provider, hold ids only, and tell a keyless resume which
   calls to refuse.
 
@@ -194,7 +205,7 @@ call exactly as made, and the redacted path differs from `main` in one step: put
 
 **Effort.** Larger than A: sealing and opening, key configuration, redaction lifting the sealed field out, exporters,
 plus option A's refusal check, and then deleting #402's process memory and up-front claims. It ends with less code than
-A, and with one claim mechanism.
+A. The gate's claim is the only mechanism, apart from multi-card refusals.
 
 ## Comparison
 
@@ -202,9 +213,9 @@ A, and with one claim mechanism.
 |---|---|---|---|
 | Resume on another worker | Refused | Refused | Runs as made (with the key) |
 | Resume in the same process | Runs as made | Runs as made | Runs as made with the key; refused without |
-| Claim mechanisms | Gate's plus up-front | Gate's (plus multi-card refusals) | Gate's |
+| Claim mechanisms | Gate's plus up-front | Gate's (plus multi-card refusals) | Gate's (plus multi-card refusals, keyless only) |
 | Process memory | Yes | Yes | None |
-| `release_approval` | Needed | Multi-card refusals only | Not needed |
+| `release_approval` | Needed | Multi-card refusals only | Multi-card refusals only, unless question 4 drops it |
 | Values stored | Ids of changed calls | Same | Arguments, encrypted |
 | New configuration | None | None | Seal keys |
 | Main open question | None | `Cancel` semantics | Storing encrypted arguments |
@@ -216,7 +227,7 @@ A, and with one claim mechanism.
 3. If it may, build B in this order:
    - option A's refusal check, without process memory, so keyless deployments refuse everywhere;
    - then sealing and opening;
-   - then delete `waiting_calls`' holding, the up-front claims and `release_approval`.
+   - then delete `waiting_calls`' holding and the up-front claims, and `release_approval` if question 4 lets it go.
 4. If it may not, build A.
 5. Either way, agree the case list and a merge bar before the first review round: the rule #341 and #402 were frozen
    with at the end (only the PR's own regressions block; everything else goes to an issue).
@@ -228,5 +239,6 @@ A, and with one claim mechanism.
    keeps the process memory and the two-behaviour split. Dropping it is what makes B simple.
 3. Under A or B: a `Cancel` stops at its event (as on `main`), or before anything of the batch runs (as in #402)?
 4. A refused call that waited on several cards: claim them all or nothing (with `release_approval`), or claim one key
-   for the call?
+   for the call? One key per call only protects the call if every gate inside it also checks that key, so it is not
+   free either. Under A and B alike, this is what decides whether `release_approval` stays.
 5. Should exporters ever receive the sealed field, for example to replicate traces to a second store that resumes runs?
