@@ -9,6 +9,8 @@ agent's own tools had when the turn paused are kept for the turn; a call whose t
 such and not run.
 """
 
+import itertools
+
 import pytest
 from pydantic import PrivateAttr
 from timbal import Agent, Tool
@@ -1717,18 +1719,31 @@ class TestAnAnswerIsBoundToTheToolItWasGivenFor:
 
 
 def asks_first(where: str, asking: list) -> tuple[type, dict]:
-    """An agent class and its arguments for a turn that pauses before its tool loop once ``asking`` holds a question
-    (#389): an override of ``resolve_memory`` that asks the user something after ``super()``, or a ``system_prompt``
-    that does. Each question in ``asking`` is asked in turn: one answered already lets the next one be asked."""
-    if where == "override":
-        return asks_in(override=asking)
-    return asks_in(system_prompt=asking, override=None)
+    """An agent class and its arguments for a turn that pauses before it gets to its waiting calls once ``asking``
+    holds a question (#389): an override of ``resolve_memory`` that asks the user something after ``super()``, a
+    ``system_prompt`` that does, or a tool set that does as the step's tools are resolved. Each question in
+    ``asking`` is asked in turn: one answered already lets the next one be asked."""
+    return asks_in(**{where: asking})
 
 
-def asks_in(override: list | None = None, system_prompt: list | None = None) -> tuple[type, dict]:
+class AsksForItsTools(ToolSet):
+    """A tool set that asks the user something before it lists its tools (it has none)."""
+
+    _questions: list = PrivateAttr(default_factory=list)
+
+    async def resolve(self):
+        for question in self._questions:
+            suspend({"question": question})
+        return []
+
+
+def asks_in(
+    override: list | None = None, system_prompt: list | None = None, tool_set: list | None = None
+) -> tuple[type, dict]:
     """An agent class and its arguments that ask the questions in ``override`` in an override of
-    ``resolve_memory`` (after ``super()``) and those in ``system_prompt`` in its system prompt. ``override=None``:
-    a plain ``Agent`` (the handler resolves its memory itself)."""
+    ``resolve_memory`` (after ``super()``), those in ``system_prompt`` in its system prompt, and those in
+    ``tool_set`` in a tool set's ``resolve()``, which the class adds to the agent's tools. ``override=None``: the
+    handler resolves the memory itself."""
     kwargs: dict = {}
     if system_prompt is not None:
 
@@ -1738,16 +1753,26 @@ def asks_in(override: list | None = None, system_prompt: list | None = None) -> 
             return "You help."
 
         kwargs["system_prompt"] = prompt
-    if override is None:
-        return Agent, kwargs
+    cls = Agent
+    if override is not None:
 
-    class AsksFirst(Agent):
-        async def resolve_memory(self):
-            await super().resolve_memory()
-            for question in override:
-                suspend({"question": question})
+        class AsksFirst(Agent):
+            async def resolve_memory(self):
+                await super().resolve_memory()
+                for question in override:
+                    suspend({"question": question})
 
-    return AsksFirst, kwargs
+        cls = AsksFirst
+    if tool_set is not None:
+        asks = AsksForItsTools()
+        asks._questions = tool_set
+
+        class WithAToolSetThatAsks(cls):
+            def __init__(self, **data):
+                super().__init__(**{**data, "tools": [*data.get("tools", ()), asks]})
+
+        cls = WithAToolSetThatAsks
+    return cls, kwargs
 
 
 def root_span():
@@ -1756,14 +1781,18 @@ def root_span():
     return next(s for s in get_run_context()._trace.values() if s.parent_call_id is None)
 
 
+# Where a turn that resumes a paused one asks the user something before it gets to the calls that wait.
+PLACES = ["override", "system_prompt", "tool_set"]
+
+
 class TestATurnThatPausesBeforeItsToolLoop:
-    """#389: a turn that resumes a paused one can pause again before its tool loop (a question in a
-    ``resolve_memory`` override, or in the ``system_prompt``), and then leaves no record of its own of the calls
-    that wait (``paused_calls``). They are still the calls of the turn they waited in, and the run that answers
-    checks them against that turn's record: carried onto the span of a turn that paused out of
-    ``resolve_memory``, and read from the turn the memory is rebuilt from for one that paused with no memory. A
-    call is not run by another provider's tool of its name, whether that tool asks for an answer or not, and the
-    agent's own tools keep the names they had."""
+    """#389: a turn that resumes a paused one can pause again before it gets to the calls that wait (a question in
+    a ``resolve_memory`` override, in the ``system_prompt``, or in a tool set's ``resolve()`` as the first step's
+    tools are resolved), and then leaves no record of its own of those calls (``paused_calls``). They are still
+    the calls of the turn they waited in, and the run that answers checks them against that turn's record: carried
+    onto the span of a turn that paused with memory, and read from the turn the memory is rebuilt from for one
+    that paused with none. A call is not run by another provider's tool of its name, whether that tool asks for an
+    answer or not, and the agent's own tools keep the names they had."""
 
     async def pause_twice(self, where, *, ran, second_asks=True):
         asking = []
@@ -1782,7 +1811,7 @@ class TestATurnThatPausesBeforeItsToolLoop:
         asking.append("Go on?")
         return agent, approval, parked, (catalog, other, second)
 
-    @pytest.mark.parametrize("where", ["override", "system_prompt"])
+    @pytest.mark.parametrize("where", PLACES)
     @pytest.mark.parametrize("provider", ["other", "same"])
     async def test_an_approval_is_not_taken_by_another_providers_tool(self, provider, where):
         ran = []
@@ -1802,7 +1831,7 @@ class TestATurnThatPausesBeforeItsToolLoop:
             assert not cards(events)
             assert_not_resumed(out)
 
-    @pytest.mark.parametrize("where", ["override", "system_prompt"])
+    @pytest.mark.parametrize("where", PLACES)
     @pytest.mark.parametrize("provider", ["other", "same"])
     async def test_a_call_is_not_run_by_another_providers_tool_that_asks_nothing(self, provider, where):
         ran = []
@@ -1821,20 +1850,12 @@ class TestATurnThatPausesBeforeItsToolLoop:
             assert ran == [] and out.status.code == "success"
             assert_not_resumed(out)
 
-    @pytest.mark.parametrize(
-        "first_pause, second_pause",
-        [
-            ("override", "override"),
-            ("system_prompt", "system_prompt"),
-            ("override", "system_prompt"),
-            ("system_prompt", "override"),
-        ],
-    )
+    @pytest.mark.parametrize("first_pause, second_pause", list(itertools.product(PLACES, PLACES)))
     @pytest.mark.parametrize("provider", ["other", "same"])
     async def test_a_chain_of_pauses_before_the_loop(self, provider, first_pause, second_pause):
         """The turn that resumes pauses before its loop, then the turn that answers that pauses before its loop
         again, in either place: the record still comes from the turn the calls waited in."""
-        asking = {"override": [], "system_prompt": []}
+        asking = {where: [] for where in PLACES}
         cls, kwargs = asks_in(**asking)
         ran = []
         catalog, other = Catalog(), OtherCatalog()
@@ -2001,7 +2022,7 @@ class TestATurnThatPausesBeforeItsToolLoop:
         assert ran == [] and out.status.code == "success"
         assert_not_resumed(out)
 
-    @pytest.mark.parametrize("where", ["override", "system_prompt"])
+    @pytest.mark.parametrize("where", PLACES)
     async def test_the_agents_own_call_keeps_its_tool(self, where):
         """The salience tool's mark waited for approval; meanwhile an application's ``mark_salient`` came. The
         mark is still the salience tool's, which keeps its name for the turn, and the application's tool, which
@@ -2039,7 +2060,7 @@ class TestATurnThatPausesBeforeItsToolLoop:
         assert out.status.code == "success"
         assert root.metadata["memory"]["salient"] == ["User is vegetarian."] and app_ran == []
 
-    @pytest.mark.parametrize("where", ["override", "system_prompt"])
+    @pytest.mark.parametrize("where", PLACES)
     async def test_an_applications_call_is_not_taken_by_the_agents_own_tool(self, where):
         """An application's ``mark_salient`` waited for approval, and the salience tool took another name in that
         turn. The application's tool is gone when the turn is answered: the salience tool, which asks for nothing,

@@ -6064,6 +6064,9 @@ If the file is relevant for the user query, USE the `read_skill` tool to get its
         # against (_note_pause).
         tools: list[Tool] = []
         providers: Mapping[int, str] = _NO_PROVIDERS
+        # Until the first step gets to its tool calls (the calls that wait, a command), what this turn would record of
+        # them is the record of the turn it resumes (see the except below).
+        before_replay = paused_calls is not None
         try:
             while True:
                 need_retry = False
@@ -6147,6 +6150,7 @@ If the file is relevant for the user query, USE the `read_skill` tool to get its
                     tool_result_limits[t.name] = resolved_limit
                     if not getattr(t, "_guardrails_exempt", False):
                         tool_guardrail_runners[t.name] = t._resolve_guardrail_runner(self._guardrail_runner)
+                before_replay = False
                 if commands:
                     # Commands will only be user messages with a single text content (none in a history an
                     # override emptied; never a message of the assistant's, whatever its text)
@@ -7020,7 +7024,7 @@ If the file is relevant for the user query, USE the `read_skill` tool to get its
                     if delivered is not None:
                         yield delivered
                         break
-        except BaseException:
+        except BaseException as left:
             # A pause, a cut, a failure: the next turn (or the resume) compacts as it finds the history. Not in
             # the background while a strategy of this one is still running on a thread (see _drop_prepared).
             if prepared is not None:
@@ -7031,7 +7035,14 @@ If the file is relevant for the user query, USE the `read_skill` tool to get its
                 # Left before the step got to run a command for the call it took out (its tools could not be
                 # resolved, a cancellation): the call goes back, so the history this turn stores still has it.
                 self._run_as_pending(current_span, reopened)
-            if _left_waiting(current_span):
+            if before_replay and (isinstance(left, Suspend) or _left_waiting(current_span)):
+                # Paused before the first step got to the calls that wait (a tool set that asked the user something
+                # as the step's tools were resolved): they are still those of the turn this one resumes, and so is
+                # the record of what they were made for, carried onto this span as for a pause out of
+                # resolve_memory (#389). The step's tools are not known yet, so there is nothing to record them
+                # against here, and without a record the run that answers would replay them by name.
+                current_span.metadata[_PAUSED_CALLS_KEY] = {**paused_calls, "call_id": current_span.call_id}
+            elif _left_waiting(current_span):
                 # Here, not where the pause is raised: a caller that stops reading at the approval or the
                 # question leaves the run waiting too (GeneratorExit), and its resume must know the same.
                 pending = self._find_pending_tool_uses(current_span.memory)
