@@ -1649,7 +1649,9 @@ class VoiceSession:
         self._transfer_outcome: asyncio.Future[CallTransferOutcome] | None = None
         # The transfer once it has been asked of the provider. Its outcome is then the provider's answer: the
         # carrier ends the media stream as it dials, and the ``close()`` that follows does not cancel the request.
+        # Its deadline: ``TRANSFER_TIMEOUT_SECS``, brought forward to ``TRANSFER_CLOSE_GRACE_SECS`` by that close.
         self._transfer_request: asyncio.Task[None] | None = None
+        self._transfer_deadline: asyncio.Timeout | None = None
         # ``on_close()``: each callback with the context it was registered in.
         self._close_callbacks: list[tuple[Callable[[], Any], contextvars.Context]] = []
         self._close_callbacks_due = False
@@ -2095,14 +2097,18 @@ class VoiceSession:
         ``to`` is what the provider dials: a phone number in E.164
         (``"+34931234567"``) or a ``sip:`` address.
 
-        Returns at once. The future says how it went: ``"transferred"``;
-        ``"failed"``, the provider refused (logged as ``call_transfer_failed``)
+        Returns at once. The future always settles, with how it went:
+        ``"transferred"``; ``"failed"``, the provider refused or did not answer
+        within :attr:`TRANSFER_TIMEOUT_SECS` (logged as ``call_transfer_failed``)
         and the call stays with the agent, who has said it would be put
         through, so say otherwise or hang up; ``"cancelled"``, the caller asked
         for something else first; ``"closed"``, the call ended first. Once the
         provider has been asked, its answer is the outcome: the carrier ending
-        the media stream as it dials does not cancel the request. Calling
-        it again while one waits changes the number and returns the same future.
+        the media stream as it dials, and the session closing on that, do not
+        cancel the request. From that close the request has
+        :attr:`TRANSFER_CLOSE_GRACE_SECS` left to be answered; past it, it is
+        cancelled and the outcome is ``"closed"``. Calling it again while one
+        waits changes the number and returns the same future.
 
         Raises ``RuntimeError`` on a call that cannot be transferred
         (:attr:`can_transfer`), and ``ValueError`` for an empty ``to``.
@@ -2145,10 +2151,20 @@ class VoiceSession:
             future.set_result(outcome)
 
     def _settle_unsent_transfer(self) -> None:
-        """The wait ended before the transfer was asked of the provider: the caller asked for something else, or
-        the call ended. A request already sent answers for itself."""
+        """The wait for the transfer ended: the caller asked for something else, or the call ended.
+
+        A request already sent answers for itself, within ``TRANSFER_CLOSE_GRACE_SECS`` from now.
+        """
         if self._transfer_request is None:
             self._settle_transfer("closed" if self._closed else "cancelled")
+            return
+        deadline = self._transfer_deadline
+        if deadline is None:
+            return  # not started yet: it sees ``_closed`` when it does
+        when = asyncio.get_running_loop().time() + self.TRANSFER_CLOSE_GRACE_SECS
+        current = deadline.when()
+        if current is None or when < current:
+            deadline.reschedule(when)
 
     async def _hang_up_or_transfer(self) -> None:
         """What ``end_call`` / ``transfer_call`` asked for, now that it has been heard."""
@@ -2169,7 +2185,11 @@ class VoiceSession:
         try:
             if transferer is None:
                 raise RuntimeError("the transport no longer has a call_transferer")
-            await transferer(to)
+            bound = self.TRANSFER_CLOSE_GRACE_SECS if self._closed else self.TRANSFER_TIMEOUT_SECS
+            # A provider that never answers (or a host's transferer that never returns) is a refusal at the bound.
+            async with asyncio.timeout(bound) as deadline:
+                self._transfer_deadline = deadline
+                await transferer(to)
         except Exception as e:  # noqa: BLE001 - a refused transfer must not end the call
             logger.warning("call_transfer_failed", to=to, error=str(e), error_type=type(e).__name__)
             # A call that ended meanwhile ended first, whatever the provider said about it.
@@ -2181,7 +2201,7 @@ class VoiceSession:
             logger.info("call_transferred", to=to)
             outcome = "transferred"
         finally:
-            self._transfer_request = None
+            self._transfer_request = self._transfer_deadline = None
             self._settle_transfer(outcome)
         # The agent's part is over. A provider that keeps the stream open after the transfer would
         # otherwise have it listening to, and answering, the caller and the person who took the call.
@@ -5835,6 +5855,12 @@ class VoiceSession:
     # ``end_call()`` hangs up anyway after this, should the goodbye never finish.
     END_CALL_MAX_WAIT_SECS = 20.0
     END_CALL_TAIL_SECS = 0.4
+    #: ``transfer_call()``: how long the provider has to answer the request before its silence is a refusal.
+    TRANSFER_TIMEOUT_SECS = 15.0
+    #: ``transfer_call()``: how long a request still out when the session closes has left to be answered (the
+    #: carrier ends the media stream as it dials, often before the request has its answer). The telephony bridge
+    #: gives its own request 10 s.
+    TRANSFER_CLOSE_GRACE_SECS = 10.0
 
     def _spawn_session_task(self, coro: Coroutine[Any, Any, None], *, name: str | None = None) -> asyncio.Task[None]:
         """Start a task from the session's own context (see ``_session_context``)."""

@@ -46,6 +46,24 @@ class _Line:
         self.answered = True
 
 
+class _Unanswered:
+    """A transferer whose provider never answers (a host's own ``call_transferer``): it waits until cancelled."""
+
+    def __init__(self) -> None:
+        self.dialled: list[str] = []
+        self.started = asyncio.Event()
+        self.cancelled = False
+
+    async def transfer(self, to: str) -> None:
+        self.dialled.append(to)
+        self.started.set()
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            self.cancelled = True
+            raise
+
+
 async def transfer() -> str:
     session = current_voice_session()
     assert session is not None
@@ -554,6 +572,52 @@ class TestTransferCall:
 
         assert await asyncio.wait_for(outcome, timeout=5.0) == "closed"
         assert line.dialled == [NUMBER] and session.closed
+        await asyncio.wait_for(call, timeout=3.0)
+
+    async def test_a_provider_that_never_answers_fails_the_transfer_within_its_bound(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The caller is waiting to be put through. Silence from the provider is a refusal once the bound is
+        over: the call stays with the agent, who can say so."""
+        session, stt, _tts = _session(_transfers_with(HANDOFF), tools=[transfer], tracker=FakePlaybackTracker())
+        monkeypatch.setattr(type(session), "TRANSFER_TIMEOUT_SECS", 0.3, raising=False)
+        line = _Unanswered()
+        session.call_transferer = line.transfer
+        events: list[VoiceSessionEvent] = []
+        call = await _call(session, events)
+
+        await stt.inject(TranscriptEvent(type="committed", text="Quiero hablar con una persona."))
+        await _until(lambda: HANDOFF in _texts(events))
+        outcome = _outcome(session)
+
+        assert await asyncio.wait_for(outcome, timeout=5.0) == "failed"
+        assert line.dialled == [NUMBER] and line.cancelled
+        assert session._transfer_to is None and session._transfer_request is None
+        assert not session.closed and session.can_transfer
+        await stt.finish()
+        await asyncio.wait_for(call, timeout=3.0)
+
+    async def test_a_request_still_out_when_the_call_ends_is_closed_after_its_grace(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A request the call's end does not answer is not left out for good: past the grace it is cancelled."""
+        session, stt, _tts = _session(_transfers_with(HANDOFF), tools=[transfer], tracker=FakePlaybackTracker())
+        monkeypatch.setattr(type(session), "TRANSFER_CLOSE_GRACE_SECS", 0.3, raising=False)
+        line = _Unanswered()
+        session.call_transferer = line.transfer
+        events: list[VoiceSessionEvent] = []
+        call = await _call(session, events)
+
+        await stt.inject(TranscriptEvent(type="committed", text="Quiero hablar con una persona."))
+        await _until(lambda: HANDOFF in _texts(events))
+        outcome = _outcome(session)
+        await asyncio.wait_for(line.started.wait(), timeout=5.0)
+        await asyncio.wait_for(session.close(), timeout=3.0)
+        assert not outcome.done(), "the close answered for a request still out"
+
+        assert await asyncio.wait_for(outcome, timeout=5.0) == "closed"
+        assert line.cancelled
+        assert session._transfer_to is None and session._transfer_request is None
         await asyncio.wait_for(call, timeout=3.0)
 
     async def test_a_call_that_cannot_be_transferred_says_so(self) -> None:
