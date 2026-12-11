@@ -725,7 +725,7 @@ def _span_binding(tool: Any, providers: Mapping[int, str]) -> str | None:
 
 # Each tool set's provider key, taken the first time the agent saw it: by id, with a weak reference to the set
 # (a model of it is not hashable) that removes the entry when the set goes.
-_PROVIDER_KEYS: dict[int, tuple[Any, tuple[str, str]]] = {}
+_PROVIDER_KEYS: dict[int, tuple[Any, tuple[str, str, bool]]] = {}
 
 
 def _provider_key(tool_set: Any) -> str:
@@ -743,9 +743,11 @@ def _ordered_provider_fields(value: Any) -> Any:
     return value
 
 
-def _provider_keys(tool_set: Any) -> tuple[str, str]:
-    """Canonical digest and the digest older paused-call records can contain: the identity dumped in insertion
-    order, or the identity the set had before it changed (``ToolSet._previous_provider_identity``).
+def _provider_keys(tool_set: Any) -> tuple[str, str, bool]:
+    """Return the current digest, the legacy digest, and whether a legacy match requires explicit approval.
+
+    Older records hold the identity dumped in insertion order, or the identity the set had before it changed
+    (``ToolSet._previous_provider_identity``).
 
     A set that says who it is (a ``_provider_identity`` of its own: an MCP server, a skill) is asked every time:
     that is its configuration as it is now, and an MCP server reconfigured while it runs is another backend. One
@@ -764,7 +766,9 @@ def _provider_keys(tool_set: Any) -> tuple[str, str]:
     recorded = json.dumps(identity if previous is None else previous, default=str, separators=(",", ":"))
     canonical = json.dumps(_ordered_provider_fields(identity), default=str, separators=(",", ":"))
     key = hashlib.sha256(canonical.encode()).hexdigest()[:16]
-    keys = (key, key if canonical == recorded else hashlib.sha256(recorded.encode()).hexdigest()[:16])
+    old_key = key if canonical == recorded else hashlib.sha256(recorded.encode()).hexdigest()[:16]
+    # Sorting fields preserves identity. An older identity that omitted information needs a fresh decision.
+    keys = (key, old_key, previous is not None and key != old_key)
     if own:
         # Its configuration, read as it is now (an MCP server reconfigured while running is another backend).
         return keys
@@ -780,33 +784,55 @@ def _forget_provider_key(set_id: int, _ref: Any) -> None:
     _PROVIDER_KEYS.pop(set_id, None)
 
 
+@dataclass(slots=True)
+class _ReplayApproval:
+    """Keep a legacy replay pending until the operator approves its current route."""
+
+    issued_cards: Sequence[str] = ()
+    approved: bool = False
+
+
 class _StepProviders(dict[int, str]):
-    """Canonical provider keys by tool, with readable bindings from before mapping keys were sorted."""
+    """Canonical provider keys by tool and the legacy bindings this step can resume."""
 
     def __init__(self) -> None:
         super().__init__()
-        self.legacy: dict[str, str | None] = {}
+        self.legacy: dict[str, tuple[str, bool] | None] = {}
+        # Per waiting call, the route-bound cards a previous replay actually showed. Empty on first migration.
+        self.reapproval: dict[str, _ReplayApproval] = {}
 
-    def remember(self, key: str, old_key: str) -> None:
-        binding, old_binding = f"tool@{key}", f"tool@{old_key}"
-        if self.legacy.setdefault(binding, old_binding) != old_binding:
+    def remember(self, key: str, old_key: str, needs_approval: bool) -> None:
+        binding, legacy = f"tool@{key}", (f"tool@{old_key}", needs_approval)
+        if self.legacy.setdefault(binding, legacy) != legacy:
             # Canonicalization combined previously distinct groups. Their old positions cannot be verified.
             self.legacy[binding] = None
 
 
-def _matches_binding(current: str | None, recorded: str | None, providers: Mapping[int, str]) -> bool:
-    if current == recorded:
-        return True
-    if current is None or recorded is None or not isinstance(providers, _StepProviders):
+def _matches_binding(current: str | None, paused: dict, call_id: str, providers: Mapping[int, str]) -> bool:
+    """Match the recorded provider and restore any requirement to answer a card for the current route."""
+    bindings = paused["bindings"]
+    if call_id not in bindings:
         return False
-    # Keep both the dispatcher prefix and the exact place/catalog suffix of an indistinguishable set.
-    prefix, _, target = current.rpartition(">")
-    key, separator, layout = target.partition("#")
-    old_target = providers.legacy.get(key)
-    if old_target is None:
-        return False
-    expected = f"{old_target}{separator}{layout}"
-    return recorded == (f"{prefix}>{expected}" if prefix else expected)
+    recorded = bindings[call_id]
+    if current != recorded:
+        if current is None or recorded is None or not isinstance(providers, _StepProviders):
+            return False
+        # Keep the dispatcher prefix and the place/catalog suffix of an indistinguishable set.
+        prefix, _, target = current.rpartition(">")
+        key, separator, layout = target.partition("#")
+        legacy = providers.legacy.get(key)
+        if legacy is None:
+            return False
+        old_target, needs_approval = legacy
+        expected = f"{old_target}{separator}{layout}"
+        if recorded != (f"{prefix}>{expected}" if prefix else expected):
+            return False
+        if needs_approval:
+            providers.reapproval[call_id] = _ReplayApproval()
+            return True
+    if isinstance(providers, _StepProviders) and call_id in paused.get("reapproval", ()):
+        providers.reapproval[call_id] = _ReplayApproval((paused.get("waiting_on") or {}).get(call_id, ()))
+    return True
 
 
 def _paused_record(span: Any) -> dict[str, Any] | None:
@@ -3552,8 +3578,8 @@ If the file is relevant for the user query, USE the `read_skill` tool to get its
         for t in self.tools:
             if isinstance(t, ToolSet):
                 # Who the set's tools are (see _note_pause): the same set in another process.
-                key, legacy_key = _provider_keys(t)
-                tool_providers.remember(key, legacy_key)
+                key, legacy_key, needs_approval = _provider_keys(t)
+                tool_providers.remember(key, legacy_key, needs_approval)
                 offered, kept = [], []
                 for tool in await t.resolve():
                     tool.nest(self._path)
@@ -4899,6 +4925,10 @@ If the file is relevant for the user query, USE the `read_skill` tool to get its
             # of it) is not one, and a turn that paused before its handler ran (the agent's own gate) has none.
             "call_id": current_span.call_id,
         }
+        if isinstance(providers, _StepProviders) and providers.reapproval:
+            current_span.metadata[_PAUSED_CALLS_KEY]["reapproval"] = [
+                call.id for call in calls if (replay := providers.reapproval.get(call.id)) and not replay.approved
+            ]
 
     def _unbound_call_event(self, tool_call: ToolUseContent, binding: str | None) -> OutputEvent:
         """The result of a waiting call whose tool is gone at the resume (:meth:`_note_pause`): not run. A
@@ -4938,7 +4968,7 @@ If the file is relevant for the user query, USE the `read_skill` tool to get its
         bindings = paused_calls.get("bindings")
         if not isinstance(bindings, dict) or not bindings:
             return True
-        return call_id in bindings and _matches_binding(_binding(tool, providers), bindings[call_id], providers)
+        return _matches_binding(_binding(tool, providers), paused_calls, call_id, providers)
 
     @staticmethod
     def _stop_answer(run_context: Any, answering: Collection[str]) -> str | None:
@@ -5029,6 +5059,7 @@ If the file is relevant for the user query, USE the `read_skill` tool to get its
         result_runners: Mapping[str, Any],
         batch_index: int | None = None,
         binding: str | None = None,
+        reapproval: _ReplayApproval | None = None,
     ) -> tuple[Any, str | None, str | None]:
         """Link tool_call_id, capture the tool span, adopt foreign native events.
 
@@ -5051,6 +5082,8 @@ If the file is relevant for the user query, USE the `read_skill` tool to get its
                         span.metadata["tool_call_index"] = batch_index
                     if binding is not None:
                         span._binding = binding
+                    if reapproval is not None:
+                        span._reapproval = reapproval
                     return event, span.call_id, span.parent_call_id
                 return event, tool_span_call_id, tool_span_parent_call_id
             # Foreign START (not in this run's trace).
@@ -5103,6 +5136,7 @@ If the file is relevant for the user query, USE the `read_skill` tool to get its
         """
         if self.tool_search == "dispatch":
             tool_calls = [self._dispatched(tools, tool_call) for tool_call in tool_calls]
+        reapproval = providers.reapproval if isinstance(providers, _StepProviders) else None
         # Fast path: a single tool call needs no queue/task fan-in — iterate the
         # tool directly, exactly like Workflow consumes its steps. This is the
         # common case for most agent iterations. A cuttable batch needs the tasks.
@@ -5121,6 +5155,7 @@ If the file is relevant for the user query, USE the `read_skill` tool to get its
             tool_span_call_id: str | None = None
             tool_span_parent_call_id: str | None = None
             binding = _span_binding(tool, providers)
+            replay = reapproval.get(tool_call.id) if reapproval else None
             tool_stream = tool._stream(**tool_call.input)
             try:
                 # Raw stream: the collector wrapper is only needed at the public
@@ -5136,6 +5171,7 @@ If the file is relevant for the user query, USE the `read_skill` tool to get its
                         result_runners,
                         None,
                         binding,
+                        replay,
                     )
                     yield tool_call, event
             except (asyncio.CancelledError, GeneratorExit, InterruptError):
@@ -5161,6 +5197,7 @@ If the file is relevant for the user query, USE the `read_skill` tool to get its
                     return
                 current_task = asyncio.current_task()
                 binding = _span_binding(tool, providers)
+                replay = reapproval.get(tool_call.id) if reapproval else None
                 tool_stream = tool._stream(**tool_call.input)
                 try:
                     async for event in tool_stream:
@@ -5176,6 +5213,7 @@ If the file is relevant for the user query, USE the `read_skill` tool to get its
                             result_runners,
                             batch_index,
                             binding,
+                            replay,
                         )
                         queue.put_nowait((tool_call, event))
                 finally:
@@ -6077,6 +6115,10 @@ If the file is relevant for the user query, USE the `read_skill` tool to get its
                                     tool_input[field_name] = args[arg_idx]
                                 # Craft a fake tool_use so we can keep this interaction in the agent memory
                                 tool_use_id = uuid7(as_type="hex")
+                                if reopened is not None and isinstance(providers, _StepProviders):
+                                    old_id = reopened[0].content[0].id
+                                    if old_id in providers.reapproval:
+                                        providers.reapproval[tool_use_id] = providers.reapproval[old_id]
                                 current_span._memory_dump.append(
                                     {
                                         "role": "assistant",
@@ -6122,6 +6164,8 @@ If the file is relevant for the user query, USE the `read_skill` tool to get its
                                             # ids (see _multiplex_tools).
                                             if (binding := _span_binding(tool, providers)) is not None:
                                                 span._binding = binding
+                                            if isinstance(providers, _StepProviders):
+                                                span._reapproval = providers.reapproval.get(tool_use_id)
                                     await _process_tool_event(event, tool_use_id, append_to_messages=False)
                                     for pending_event in pending_guardrail_events:
                                         yield pending_event
@@ -6222,9 +6266,8 @@ If the file is relevant for the user query, USE the `read_skill` tool to get its
                             call
                             for call in tool_calls
                             if unverified
-                            or call.id not in bindings
                             or not _matches_binding(
-                                self._call_binding(tools, providers, call), bindings[call.id], providers
+                                self._call_binding(tools, providers, call), paused_calls, call.id, providers
                             )
                         ]
                         waiting_on = paused_calls.get("waiting_on")

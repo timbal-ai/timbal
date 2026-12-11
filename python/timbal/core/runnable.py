@@ -1723,7 +1723,8 @@ class Runnable(ABC, BaseModel):
         approval_resolution = None
         approval_cancel: Cancel | None = None
         granted_by: ApprovalGrant | None = None
-        if approval_id in run_context._resume_values:
+        reapproval = span._reapproval
+        if approval_id in run_context._resume_values and (reapproval is None or approval_id in reapproval.issued_cards):
             run_context._used_resume_ids.add(approval_id)
             raw_resume = run_context._resume_values[approval_id]
             # A Cancel value aborts the whole run rather than approving or
@@ -1750,7 +1751,12 @@ class Runnable(ABC, BaseModel):
         # No explicit answer for this call: an earlier "don't ask again" in this
         # session may cover it. An explicit resume value always wins — a human who
         # declined *this* call after remembering the tool meant this call.
-        if approval_resolution is None and approval_cancel is None and approval_decision.grantable:
+        if (
+            reapproval is None
+            and approval_decision.grantable
+            and approval_resolution is None
+            and approval_cancel is None
+        ):
             granted_by = await self._find_approval_grant(run_context, grant_key)
             if granted_by is not None:
                 approval_resolution = ApprovalResolution(
@@ -1823,7 +1829,7 @@ class Runnable(ABC, BaseModel):
 
         # Nobody answered this call yet: the agent's reviewer (if it has one) may, before a person is asked.
         review = None
-        if approval_resolution is None:
+        if approval_resolution is None and reapproval is None:
             hidden = redaction_active and await dump(redacted_input) != input_dump
             review = await self._review_gate(approval_decision, redacted_input, span, run_context, hidden=hidden)
             if review is not None:
@@ -1973,6 +1979,9 @@ class Runnable(ABC, BaseModel):
             span._input_dump = await dump(span.input)
             span.metadata["approval"]["effective_input"] = span.input
 
+        if reapproval is not None:
+            reapproval.approved = True
+            span._reapproval = None
         return True, None, validated_input
 
     async def _review_gate(
@@ -2760,6 +2769,12 @@ class Runnable(ABC, BaseModel):
                             )
                     if not proceed:
                         return
+
+            if span._reapproval is not None:
+                raise ValueError(
+                    "This paused call did not record its project endpoint or caller. The current tool does not "
+                    "require approval, so the call was not run. Make a new call if it is still needed."
+                )
 
             # One foreground budget covers both hooks and the handler. The
             # approval gate and runs spawned directly in the background are

@@ -2054,8 +2054,8 @@ class MCPServer(ToolSet):
         return self._configured_identity()
 
     def _previous_provider_identity(self) -> tuple | None:
-        # A project server's identity is the route and caller it resolves to; a call paused before that recorded its
-        # configuration alone, and is still this server's (its gate is bound to the caller now, so it asks again).
+        # Older project calls recorded only the service configuration. A match permits asking for approval on
+        # the current route. It cannot authorize execution under the current credential.
         return self._configured_identity() if self.service is not None else None
 
     def _configured_identity(self) -> tuple:

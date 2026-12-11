@@ -215,7 +215,7 @@ class TestAgentToolDoubleResume:
         with monkeypatch.context() as legacy:
             ordered = json.dumps(catalog._provider_identity(), separators=(",", ":"))
             old_key = hashlib.sha256(ordered.encode()).hexdigest()[:16]
-            legacy.setattr(agent_module, "_provider_keys", lambda _: (old_key, old_key))
+            legacy.setattr(agent_module, "_provider_keys", lambda _: (old_key, old_key, False))
             legacy.setattr(runnable, "_call_bindings", lambda *_: None)
             events = [event async for event in agent(prompt="status")]
         old_card = _approval_event(events)

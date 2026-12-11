@@ -53,6 +53,8 @@ class Span(SlotModel):
         # Folded into the call's approval and question ids (state._call_bindings), so an answer given for one tool
         # is not taken by another of the same name. Never dumped; unset for an application's own tool.
         "_binding",
+        # For a legacy call whose recorded provider omitted its route: the replacement cards already issued.
+        "_reapproval",
     )
 
     _FIELDS = (
@@ -130,6 +132,7 @@ class Span(SlotModel):
         # background spawn rebinds it). Must be initialized so the streaming
         # hot path can do `span._emit_sink is not None` without AttributeError.
         self._emit_sink = None
+        self._reapproval = None
 
     @property
     def elapsed(self) -> int | None:
