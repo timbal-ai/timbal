@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import importlib.util
 import sys
 from pathlib import Path
@@ -14,6 +15,24 @@ assert _SPEC and _SPEC.loader
 demo = importlib.util.module_from_spec(_SPEC)
 sys.modules["voice_retos_demo"] = demo
 _SPEC.loader.exec_module(demo)
+
+
+def _committed(text: str):
+    from timbal.voice import TranscriptEvent
+
+    return TranscriptEvent(type="committed", text=text)
+
+
+def _texts(events: list) -> list[str]:
+    from timbal.voice.events import AgentTextDone
+
+    return [e.text for e in events if isinstance(e, AgentTextDone)]
+
+
+async def _until(predicate, timeout: float = 5.0) -> None:
+    async with asyncio.timeout(timeout):
+        while not predicate():
+            await asyncio.sleep(0.01)
 
 
 def _use(session_id: str):
@@ -175,25 +194,61 @@ async def test_reclamacion_lleva_referencia() -> None:
     assert "referencia R 1" in await demo.confirmar_cambio()
 
 
-async def test_pasar_a_persona_termina_la_llamada_sin_esperar_al_modelo() -> None:
-    """El modelo colgaba un turno después con end_call, que se niega si el cliente solo ha dicho «vale»."""
-    from timbal.voice.session import _current_voice_session
+class TestPasarAPersonaEnUnaLlamada:
+    """La transferencia simulada de la demo en una sesión de voz de verdad, con su ``hangup_grace_secs``."""
 
-    colgados: list[bool] = []
+    PETICION = "Quiero hablar con una persona."
+    PASO = "Te paso con una compañera, un momento."
 
-    class _Session:
-        session_id = "llamada-3"
+    async def _llamada(self, *despues: str):
+        from timbal.types.content import ToolUseContent
+        from timbal.types.message import Message
 
-        def end_call(self) -> None:
-            colgados.append(True)
+        from .test_end_call import _call
+        from .test_session import FakePlaybackTracker
+        from .test_voice_events import _Model, _session
 
-    token = _current_voice_session.set(_Session())
-    try:
-        dicho = await demo.pasar_a_persona("contador a cero")
-    finally:
-        _current_voice_session.reset(token)
-    assert colgados == [True]
-    assert "no llames a end_call" in dicho
+        pasa = Message(
+            role="assistant",
+            content=[ToolUseContent(id="c1", name="pasar_a_persona", input={"motivo": "contador a cero"})],
+            stop_reason="tool_use",
+        )
+        model = _Model(pasa, self.PASO, *despues)
+        tracker = FakePlaybackTracker()
+        session, stt, _tts = _session(
+            model,
+            tools=[demo.pasar_a_persona],
+            tracker=tracker,
+            ignore_backchannels=True,
+            hangup_grace_secs=demo.voice_config["hangup_grace_secs"],
+        )
+        events: list = []
+        call = await _call(session, events)
+        tracker.playing = True
+        await stt.inject(_committed(self.PETICION))
+        await _until(lambda: self.PASO in _texts(events) and not session._is_speaking)
+        await _until(lambda: not session._active_turn_user_text)
+        return session, stt, tracker, model, events, call
+
+    async def test_un_vale_que_la_sesion_descarta_no_deja_la_llamada_abierta(self) -> None:
+        """«Vale» a "te paso con una compañera" es escuchar, no pedir otra cosa: la llamada se pasa igual."""
+        session, stt, tracker, model, _events, call = await self._llamada()
+        await stt.inject(_committed("Vale."))
+        await _until(lambda: session._dropped_commit_text == "Vale.")
+        tracker.playing = False
+        await asyncio.wait_for(call, timeout=5.0)
+        assert session.closed
+        assert len(model.calls) == 2, "el modelo tuvo que hablar otra vez para colgar"
+
+    async def test_una_peticion_nueva_se_queda_con_el_agente(self) -> None:
+        session, stt, tracker, _model, events, call = await self._llamada("Claro, dime.")
+        await stt.inject(_committed("Espera, antes dime cuánto debo."))
+        await _until(lambda: "Claro, dime." in _texts(events))
+        tracker.playing = False
+        await asyncio.sleep(session.END_CALL_TAIL_SECS + 0.5)
+        assert not session.closed
+        await stt.finish()
+        await asyncio.wait_for(call, timeout=3.0)
 
 
 async def test_pasar_a_persona_sin_llamada_no_falla() -> None:
