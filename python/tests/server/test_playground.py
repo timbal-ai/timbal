@@ -8,8 +8,15 @@ import hmac
 import json
 import subprocess
 import sys
+from pathlib import Path
 
+import pytest
 from timbal.server.playground import ChildServer, livekit_creds, mint_livekit_jwt
+
+ROOT = Path(__file__).resolve().parents[3]
+_REPO_EXTRAS = ("server", "voice", "voice-livekit")
+_SERVER_ARGS = ["-u", "-m", "timbal.server", "--import_spec"]
+_LIVEKIT_CREDS = (("TIMBAL_LIVEKIT_URL", "wss://x"), ("LIVEKIT_API_KEY", "k"), ("LIVEKIT_API_SECRET", "s"))
 
 _LIVEKIT_ENV = (
     "TIMBAL_LIVEKIT_URL",
@@ -19,6 +26,15 @@ _LIVEKIT_ENV = (
     "LIVEKIT_API_SECRET",
     "TIMBAL_LIVEKIT_API_SECRET",
 )
+
+
+def _project(root: Path, extras: tuple[str, ...], *, lock: bool = True) -> None:
+    """A ``pyproject.toml`` declaring ``extras`` at ``root``, with a ``uv.lock`` unless ``lock`` is false."""
+    lines = ["[project]", 'name = "demo"', 'version = "0.1.0"', "", "[project.optional-dependencies]"]
+    lines += [f'"{extra}" = []' for extra in extras]
+    (root / "pyproject.toml").write_text("\n".join(lines) + "\n", encoding="utf-8")
+    if lock:
+        (root / "uv.lock").write_text("version = 1\n", encoding="utf-8")
 
 
 class _FakeProc:
@@ -169,17 +185,17 @@ class TestLivekitCreds:
         )
 
 
-class TestSpawnLoadsLaunchDotenv:
-    """Play folds the launch-cwd ``.env`` into the child — that's the path
-    that was dropping LIVEKIT_* when the agent file lived in ``examples/``."""
-
-    def _agent(self, tmp_path):
+class _Spawner:
+    def _agent(self, tmp_path, extras: tuple[str, ...] | None = None, *, lock: bool = True):
+        """``agent/demo.py`` under ``tmp_path``. With ``extras``, ``tmp_path`` is its project."""
+        if extras is not None:
+            _project(tmp_path, extras, lock=lock)
         agent = tmp_path / "agent" / "demo.py"
         agent.parent.mkdir()
         agent.write_text("agent = None\n", encoding="utf-8")
         return agent
 
-    def _spawn(self, monkeypatch, agent, *, transport: str = "ws") -> dict:
+    def _spawn(self, monkeypatch, agent, *, transport: str = "ws", uv: str | None = "/usr/bin/uv") -> dict:
         captured: dict = {}
 
         def fake_popen(cmd, cwd=None, env=None, **kwargs):
@@ -189,12 +205,17 @@ class TestSpawnLoadsLaunchDotenv:
             captured["stderr"] = kwargs.get("stderr")
             return _FakeProc()
 
-        monkeypatch.setattr("timbal.server.playground.shutil.which", lambda _: "/usr/bin/uv")
+        monkeypatch.setattr("timbal.server.playground.shutil.which", lambda _: uv)
         monkeypatch.setattr("timbal.server.playground.subprocess.Popen", fake_popen)
         child = ChildServer()
         child.spawn(f"{agent}::agent", port=59999, transport=transport)
         child.stop()
         return captured
+
+
+class TestSpawnLoadsLaunchDotenv(_Spawner):
+    """Play folds the launch-cwd ``.env`` into the child — that's the path
+    that was dropping LIVEKIT_* when the agent file lived in ``examples/``."""
 
     def test_cwd_env_reaches_the_child(self, tmp_path, monkeypatch) -> None:
         for n in _LIVEKIT_ENV:
@@ -227,7 +248,7 @@ class TestSpawnLoadsLaunchDotenv:
             encoding="utf-8",
         )
         monkeypatch.chdir(launch)
-        captured = self._spawn(monkeypatch, self._agent(tmp_path), transport="livekit")
+        captured = self._spawn(monkeypatch, self._agent(tmp_path, _REPO_EXTRAS), transport="livekit")
         assert captured["env"]["TIMBAL_LIVEKIT_URL"] == "wss://lk.timbal.ai"
         assert captured["env"]["TIMBAL_LIVEKIT_TOKEN"]
         assert captured["env"]["TIMBAL_VOICE_TRANSPORT"] == "livekit"
@@ -244,6 +265,112 @@ class TestSpawnLoadsLaunchDotenv:
         assert cmd[cmd.index("python") : cmd.index("python") + 3] == ["python", "-u", "-m"]
         assert captured["env"]["PYTHONUNBUFFERED"] == "1"
         assert captured["stderr"] is subprocess.STDOUT
+
+
+class TestSpawnPicksTheInterpreter(_Spawner):
+    """``uv run --frozen --extra …`` only for a locked project that declares those extras.
+
+    Anywhere else ``uv`` fails on the unknown extras or on ``--frozen`` without a lock, so the
+    child runs on the launcher's own interpreter and its installed timbal.
+    """
+
+    def _assert_interpreter(self, cmd: list[str]) -> None:
+        assert cmd[0] == sys.executable
+        assert cmd[1:5] == _SERVER_ARGS
+        assert "uv" not in cmd and "--frozen" not in cmd and "--extra" not in cmd
+
+    def test_an_agent_outside_any_project_runs_without_uv(self, tmp_path, monkeypatch) -> None:
+        monkeypatch.chdir(tmp_path)
+        agent = self._agent(tmp_path)
+        captured = self._spawn(monkeypatch, agent, uv=None)
+        self._assert_interpreter(captured["cmd"])
+        assert captured["cmd"][5] == f"{agent.resolve()}::agent"
+        assert captured["cwd"] == agent.resolve().parent
+
+    @pytest.mark.parametrize("transport", ["ws", "livekit"])
+    def test_a_project_without_these_extras_runs_on_the_launcher_interpreter(
+        self, tmp_path, monkeypatch, transport: str
+    ) -> None:
+        monkeypatch.chdir(tmp_path)
+        for name, value in _LIVEKIT_CREDS:
+            monkeypatch.setenv(name, value)
+        captured = self._spawn(monkeypatch, self._agent(tmp_path, ("dev",)), transport=transport)
+        self._assert_interpreter(captured["cmd"])
+
+    def test_a_project_without_a_lock_runs_on_the_launcher_interpreter(self, tmp_path, monkeypatch) -> None:
+        monkeypatch.chdir(tmp_path)
+        captured = self._spawn(monkeypatch, self._agent(tmp_path, _REPO_EXTRAS, lock=False))
+        self._assert_interpreter(captured["cmd"])
+
+    def test_livekit_needs_the_livekit_extra_too(self, tmp_path, monkeypatch) -> None:
+        monkeypatch.chdir(tmp_path)
+        for name, value in _LIVEKIT_CREDS:
+            monkeypatch.setenv(name, value)
+        agent = self._agent(tmp_path, ("server", "voice"))
+        self._assert_interpreter(self._spawn(monkeypatch, agent, transport="livekit")["cmd"])
+        ws = self._spawn(monkeypatch, agent, transport="ws")["cmd"]
+        assert ws[: ws.index("python")] == ["uv", "run", "--frozen", "--extra", "server", "--extra", "voice"]
+
+    def test_a_locked_project_with_the_extras_runs_under_uv(self, tmp_path, monkeypatch) -> None:
+        """What ``--frozen`` and the extras were added for. Extra names compare normalized."""
+        monkeypatch.chdir(tmp_path)
+        for name, value in _LIVEKIT_CREDS:
+            monkeypatch.setenv(name, value)
+        agent = self._agent(tmp_path, ("Server", "voice", "voice_livekit"))
+        ws = self._spawn(monkeypatch, agent)["cmd"]
+        assert ws[: ws.index("python") + 5] == [
+            "uv",
+            "run",
+            "--frozen",
+            "--extra",
+            "server",
+            "--extra",
+            "voice",
+            "python",
+            *_SERVER_ARGS,
+        ]
+        livekit = self._spawn(monkeypatch, agent, transport="livekit")["cmd"]
+        assert livekit[: livekit.index("python")] == [
+            "uv",
+            "run",
+            "--frozen",
+            "--extra",
+            "server",
+            "--extra",
+            "voice",
+            "--extra",
+            "voice-livekit",
+        ]
+
+    def test_a_locked_project_with_the_extras_still_needs_uv(self, tmp_path, monkeypatch) -> None:
+        monkeypatch.chdir(tmp_path)
+        agent = self._agent(tmp_path, _REPO_EXTRAS)
+        monkeypatch.setattr("timbal.server.playground.shutil.which", lambda _: None)
+        with pytest.raises(ValueError, match="'uv' was not found"):
+            ChildServer().spawn(f"{agent}::agent", port=59999)
+
+    def test_this_repository_s_examples_run_under_uv(self, monkeypatch) -> None:
+        monkeypatch.chdir(ROOT)
+        captured = self._spawn(monkeypatch, ROOT / "examples" / "voice_support_demo.py")
+        cmd = captured["cmd"]
+        assert cmd[: cmd.index("python")] == ["uv", "run", "--frozen", "--extra", "server", "--extra", "voice"]
+        assert captured["cwd"] == ROOT / "examples"
+
+    def test_an_interpreter_child_gets_the_agent_env_under_the_launch_env(self, tmp_path, monkeypatch) -> None:
+        """Under uv the child's ``load_dotenv`` finds the project's ``.env``. Here it would not."""
+        monkeypatch.delenv("TIMBAL_PG_TEST_SHARED", raising=False)
+        monkeypatch.delenv("TIMBAL_PG_TEST_AGENT", raising=False)
+        launch = tmp_path / "launch"
+        launch.mkdir()
+        (launch / ".env").write_text("TIMBAL_PG_TEST_SHARED=from-launch\n", encoding="utf-8")
+        monkeypatch.chdir(launch)
+        agent = self._agent(tmp_path)
+        (agent.parent / ".env").write_text(
+            "TIMBAL_PG_TEST_SHARED=from-agent\nTIMBAL_PG_TEST_AGENT=from-agent\n", encoding="utf-8"
+        )
+        env = self._spawn(monkeypatch, agent)["env"]
+        assert env["TIMBAL_PG_TEST_SHARED"] == "from-launch"
+        assert env["TIMBAL_PG_TEST_AGENT"] == "from-agent"
 
 
 def test_reader_streams_redacted_events_and_keeps_errors(capsys) -> None:

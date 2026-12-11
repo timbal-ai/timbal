@@ -379,6 +379,13 @@ def test_launcher_spawn_returns_a_dial(monkeypatch: pytest.MonkeyPatch, tmp_path
 
     agent = tmp_path / "agent.py"
     agent.write_text("agent = None\n", encoding="utf-8")
+    # A locked project with this repository's extras, so the child runs under ``uv run --extra voice-livekit``.
+    (tmp_path / "pyproject.toml").write_text(
+        '[project]\nname = "demo"\nversion = "0.1.0"\n\n'
+        '[project.optional-dependencies]\nserver = []\nvoice = []\n"voice-livekit" = []\n',
+        encoding="utf-8",
+    )
+    (tmp_path / "uv.lock").write_text("version = 1\n", encoding="utf-8")
     monkeypatch.chdir(tmp_path)
     for name in (
         "TIMBAL_LIVEKIT_URL",
