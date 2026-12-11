@@ -1195,6 +1195,42 @@ class TestACallTheStoreLost:
 class TestATraceFromBefore:
     """A turn paused by a version before calls were held as made: its record has no ``made_in`` and no section."""
 
+    async def test_a_command_main_left_waiting(self, tmp_path):
+        """A JSONL trace ``origin/main`` (85367a0a) wrote: ``/charge original`` paused at its approval, stored by a
+        redactor that masked the command's recorded call (``python/tests/fixtures/paused_command_main.jsonl``). Resumed by this
+        version, with the same redactor, it runs as it would have on ``main``: once, on what the user typed, and
+        without asking again."""
+
+        def mask_the_call(value: Any) -> Any:
+            if isinstance(value, dict):
+                if value.get("type") == "tool_use":
+                    return {**value, "input": {"card": "[hidden]"}}
+                return {key: mask_the_call(item) for key, item in value.items()}
+            if isinstance(value, list):
+                return [mask_the_call(item) for item in value]
+            return value
+
+        path = tmp_path / "traces.jsonl"
+        path.write_text((Path(__file__).parent.parent / "fixtures" / "paused_command_main.jsonl").read_text())
+        (paused,) = [json.loads(line) for line in path.read_text().splitlines()]
+        (record,) = [span["metadata"]["paused_calls"] for span in paused["spans"] if span["path"] == "agent"]
+        assert "made_in" not in record and "as_stored" not in record, "written before either existed"
+        ((approval_id,),) = record["waiting_on"].values()
+        charges = _Charges()
+        model = TestModel(responses=["must not be requested"])
+        agent = Agent(
+            name="agent",
+            model=model,
+            tools=[charges.tool(command="charge")],
+            tracing_provider=JsonlTracingProvider.configured(_path=path, _trace_redactor=mask_the_call),
+        )
+
+        resumed = await _run(agent, prompt="/charge original", parent_id=paused["run_id"], resume={approval_id: True})
+
+        assert _approvals(resumed) == [] and charges.made == ["original"]
+        assert (_final(resumed).status.code, _final(resumed).output) == ("success", "charged original")
+        assert model.call_count == 0
+
     @pytest.mark.parametrize("written_by", ["main", "this"])
     @pytest.mark.parametrize("kind", KINDS)
     async def test_a_command_whose_call_was_masked(self, kind, written_by, tmp_path, monkeypatch):
