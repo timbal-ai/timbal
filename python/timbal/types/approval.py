@@ -62,6 +62,9 @@ class ApprovalPolicyDecision(BaseModel):
     metadata: dict[str, Any] = Field(default_factory=dict)
 
 
+GrantKeyOrigin = Literal["application", "bound", "explicit"]
+
+
 class ApprovalGrant(BaseModel):
     """A remembered approval: what a ``scope="session"`` resolution leaves behind.
 
@@ -72,6 +75,8 @@ class ApprovalGrant(BaseModel):
     """
 
     key: str
+    key_origin: GrantKeyOrigin | None = None
+    """How the gate derived the stored key. Older grants have no origin."""
     runnable_path: str
     """The path of the tool it was given for. ``key`` may say more: whose tool it is, for a tool
     set's tool or one of the agent's own."""
@@ -85,6 +90,15 @@ class ApprovalGrant(BaseModel):
     """Copied from the resolution. An expired grant is ignored and the gate asks again."""
     approver_id: str | None = None
     comment: str | None = None
+
+    def matches_origin(self, path: str, origin: GrantKeyOrigin) -> bool:
+        """Check the provenance of a grant already found under the requested key."""
+        if self.key_origin is None:
+            # In the old format only an explicitly named key could differ from the granting runnable's path.
+            return origin == "explicit" and self.key != self.runnable_path
+        if origin == "explicit" or self.key_origin == "explicit":
+            return True
+        return origin == self.key_origin and path == self.runnable_path
 
     def is_expired(self, now_ms: int | None = None) -> bool:
         if self.expires_at is None:

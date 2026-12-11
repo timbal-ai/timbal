@@ -198,7 +198,9 @@ Rules:
 - A `scope="session"` resolution on a gate that is not `grantable` approves that call only and sets `span.metadata["approval"]["grant_refused"] = True`.
 - `expires_at` on the resolution bounds the grant too; an expired grant is ignored and the gate asks again.
 - A key you set (`approval_grant_key`, a decision's `grant_key`) is used as given: every tool that resolves to it shares one grant, whichever tool set it comes from.
-- A tool set's grant holds while the tool set is the same one. A tool set whose identity changes, such as an MCP server whose headers carry a rotated token, asks again once. So does a tool set's tool remembered before grants were bound to their tool.
+- A tool set's grant follows its current configuration. Switching tenants on a reused tool set or rotating a token in an MCP server's headers requires approval for the new configuration.
+- After upgrading, a grant stored under a plain runnable path requires fresh approval once, even for an application tool. Older records cannot identify the tool that received the grant. A gate that explicitly requests an older key can still use it when the key differs from the original runnable path.
+- A custom `ToolSet` that changes its public configuration inside `resolve()` can approve a single call. To offer session approval, keep runtime bookkeeping in private attributes, define a stable `_provider_identity()` that includes the tenant or backend, or set an explicit grant key.
 - A project MCP server's grant (`MCPServer(service="api")`) also follows the endpoint and the caller's credential, as its approvals do. It approves later calls made under the same credential, and a call made under another credential, a refreshed token of the same account included, asks again once.
 - `scope="call"` is the default and is what a bare `True` means. Other scopes (a user across sessions, an org) may be added later; they will be additive.
 

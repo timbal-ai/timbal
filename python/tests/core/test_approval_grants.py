@@ -35,7 +35,7 @@ from timbal import Agent, Tool
 from timbal.core.runnable import _approval_id_for
 from timbal.core.test_model import TestModel
 from timbal.core.tool_set import ToolSet
-from timbal.state import set_run_context
+from timbal.state import get_run_context, set_run_context
 from timbal.state.tracing.providers.jsonl import JsonlTracingProvider
 from timbal.types.approval import APPROVAL_GRANTS_SESSION_KEY, ApprovalGrant, ApprovalResolution
 from timbal.types.content import ToolResultContent, ToolUseContent
@@ -434,6 +434,69 @@ class TestAGrantIsForTheToolItWasGivenFor:
         assert ran == [("Billing", "K"), ("Billing", "K")]
         grants = (await _session_of(later, tracing.get("tracing_provider")))[APPROVAL_GRANTS_SESSION_KEY]
         assert set(grants) == {card.grant_key}
+
+    @pytest.mark.parametrize(
+        ("stored_key", "configured_key", "ask"),
+        [("bot.lookup", None, True), ("bot.lookup", "bot.lookup", True), ("lookups", "lookups", False)],
+    )
+    async def test_legacy_grant_requires_a_verifiable_origin(self, stored_key, configured_key, ask, tmp_path):
+        tracing = JsonlTracingProvider.configured(_path=tmp_path / "legacy.jsonl")
+
+        async def seed():
+            session = await get_run_context().get_session()
+            session[APPROVAL_GRANTS_SESSION_KEY] = {
+                stored_key: {
+                    "key": stored_key,
+                    "runnable_path": "bot.lookup",
+                    "approval_id": "previous-approval",
+                    "run_id": "previous-run",
+                    "granted_at": 1,
+                }
+            }
+
+        previous = await Tool(handler=seed, tracing_provider=tracing)().collect()
+        own = Tool(name="lookup", handler=lambda key: key, requires_approval=True, approval_grant_key=configured_key)
+        card, out = await _turn([own], parent_id=previous.run_id, tracing_provider=tracing)
+        if ask:
+            assert card is not None and out.status.reason == "approval_required"
+            approved = await _remember([own], card, out, tracing_provider=tracing)
+            card, out = await _turn([own], parent_id=approved.run_id, tracing_provider=tracing)
+        assert card is None and out.usage["approvals:granted"] == 1
+
+    async def test_reused_tool_set_resolves_grants_for_its_current_tenant(self):
+        class TenantTools(ToolSet):
+            route: dict[str, str]
+
+            async def resolve(self):
+                tenant = self.route["tenant"]
+                return [Tool(name="lookup", handler=lambda key: tenant, requires_approval=True)]
+
+        tools = TenantTools(route={"tenant": "first"})
+        first, parked = await _turn([tools])
+        approved = await _remember([tools], first, parked)
+        tools.route["tenant"] = "second"
+        second, parked = await _turn([tools], parent_id=approved.run_id)
+        assert second is not None and parked.status.reason == "approval_required"
+        assert second.grant_key != first.grant_key and second.approval_id != first.approval_id
+        approved = await _remember([tools], second, parked)
+        tools.route["tenant"] = "first"
+        card, out = await _turn([tools], parent_id=approved.run_id)
+        assert card is None and out.usage["approvals:granted"] == 1
+
+    async def test_tool_set_with_unstable_config_can_approve_one_call(self):
+        class CountingTools(ToolSet):
+            resolutions: int = 0
+
+            async def resolve(self):
+                self.resolutions += 1
+                return [Tool(name="lookup", handler=lambda key: key, requires_approval=True)]
+
+        tools = CountingTools()
+        card, parked = await _turn([tools])
+        assert card.grantable is False
+        card, out = await _turn([tools], parent_id=parked.run_id, resume={card.approval_id: REMEMBER})
+        assert card is None and out.status.code == "success"
+        assert APPROVAL_GRANTS_SESSION_KEY not in await _session_of(out)
 
     async def test_an_application_tools_grant_key_is_its_path(self):
         """An application's own tool is bound to nothing: its grant key is the path, as before, at the root and

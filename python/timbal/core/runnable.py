@@ -44,6 +44,7 @@ from ..errors import (
     WorkflowStepError,
 )
 from ..state import (
+    _VOLATILE_PROVIDER_PREFIX,
     _answered_unbound,
     _call_bindings,
     get_call_id,
@@ -73,6 +74,7 @@ from ..types.approval import (
     ApprovalPolicyDecision,
     ApprovalResolution,
     Cancel,
+    GrantKeyOrigin,
 )
 from ..types.events import (
     ApprovalEvent,
@@ -1714,7 +1716,15 @@ class Runnable(ABC, BaseModel):
         tool_call_id = span.metadata.get("tool_call_id")
         # "This tool" unless the decision named something narrower: for a tool set's tool or one of the agent's
         # own, bound to whose tool it is (an application's own tool keeps its path).
-        grant_key = approval_decision.grant_key or _grant_key_for(span.path, bound)
+        key_origin: GrantKeyOrigin
+        if approval_decision.grant_key:
+            grant_key = approval_decision.grant_key
+            key_origin = "explicit"
+        else:
+            grant_key = _grant_key_for(span.path, bound)
+            key_origin = "bound" if bound else "application"
+            if bound and any(binding.startswith(f"tool@{_VOLATILE_PROVIDER_PREFIX}") for binding in bound.values()):
+                approval_decision = approval_decision.model_copy(update={"grantable": False})
         span.metadata["approval"] = {
             "id": approval_id,
             "required": True,
@@ -1778,6 +1788,8 @@ class Runnable(ABC, BaseModel):
             and approval_cancel is None
         ):
             granted_by = await self._find_approval_grant(run_context, grant_key)
+            if granted_by is not None and not granted_by.matches_origin(span.path, key_origin):
+                granted_by = None
             if granted_by is not None:
                 approval_resolution = ApprovalResolution(
                     approved=True,
@@ -1791,7 +1803,7 @@ class Runnable(ABC, BaseModel):
                 )
                 span.metadata["approval"]["granted"] = granted_by.model_dump(mode="json")
                 run_context.update_usage("approvals:granted", 1)
-            elif bound and not approval_decision.grant_key:
+            elif key_origin == "bound":
                 # A grant under the path alone is one an application's own tool of this name was given, or this
                 # tool before grants were bound to their tool (#398): it may be another tool's, and is not used.
                 unbound = await self._find_approval_grant(run_context, span.path)
@@ -1979,6 +1991,7 @@ class Runnable(ABC, BaseModel):
                     run_context,
                     ApprovalGrant(
                         key=grant_key,
+                        key_origin=key_origin,
                         runnable_path=span.path,
                         approval_id=approval_id,
                         run_id=str(run_context.id),

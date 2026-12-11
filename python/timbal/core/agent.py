@@ -13,11 +13,10 @@ import secrets
 import threading
 import time
 import traceback
-import weakref
 from collections import Counter, defaultdict
 from collections.abc import AsyncGenerator, Awaitable, Callable, Collection, Coroutine, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
-from functools import cached_property, partial
+from functools import cached_property
 from pathlib import Path
 from types import MappingProxyType, MethodType
 from typing import TYPE_CHECKING, Any, ClassVar, Literal
@@ -62,7 +61,7 @@ from ..guardrails.apply import (
 )
 from ..guardrails.presets import build_guardrail_runner, coerce_rail, default_safety
 from ..guardrails.types import GuardrailContext, GuardrailStage, Verdict
-from ..state import emit, get_run_context
+from ..state import _VOLATILE_PROVIDER_PREFIX, emit, get_run_context
 from ..state.background import (
     CANCEL_BACKGROUND_TASK_DESCRIPTION,
     DEFAULT_BG_LOG_MAX_BYTES,
@@ -728,13 +727,8 @@ def _span_binding(tool: Any, providers: Mapping[int, str]) -> str | None:
     return f"tool@{provider}" if provider else None
 
 
-# Each tool set's provider key, taken the first time the agent saw it: by id, with a weak reference to the set
-# (a model of it is not hashable) that removes the entry when the set goes.
-_PROVIDER_KEYS: dict[int, tuple[Any, tuple[str, str, bool]]] = {}
-
-
-def _provider_key(tool_set: Any) -> str:
-    """Canonical provider digest used by new calls."""
+def _provider_key(tool_set: ToolSet) -> str:
+    """Canonical provider digest for the set's current configuration."""
     return _provider_keys(tool_set)[0]
 
 
@@ -748,45 +742,37 @@ def _ordered_provider_fields(value: Any) -> Any:
     return value
 
 
-def _provider_keys(tool_set: Any) -> tuple[str, str, bool]:
-    """Return the current digest, the legacy digest, and whether a legacy match requires explicit approval.
-
-    Older records hold the identity dumped in insertion order, or the identity the set had before it changed
-    (``ToolSet._previous_provider_identity``).
-
-    A set that says who it is (a ``_provider_identity`` of its own: an MCP server, a skill) is asked every time:
-    that is its configuration as it is now, and an MCP server reconfigured while it runs is another backend. One
-    read by the default (its JSON fields) is taken the first time the agent sees it and kept for that object: such
-    a set may keep what it does in its fields, and the call that waited for an answer is still that set's when it
-    resumes. A new process takes it again from the set as it is configured, before it has done anything."""
-    own = type(tool_set)._provider_identity is not ToolSet._provider_identity
-    if not own:
-        entry = _PROVIDER_KEYS.get(id(tool_set))
-        if entry is not None and entry[0]() is tool_set:
-            return entry[1]
+def _provider_keys(tool_set: ToolSet) -> tuple[str, str, bool]:
+    """Current digest, legacy digest, and whether a legacy match requires explicit approval."""
     identity = tool_set._provider_identity()
-    # What older records hold: the identity as it was dumped then, in insertion order, and the identity it had then
-    # where it has changed since (a project MCP server's now holds its resolved caller).
     previous = tool_set._previous_provider_identity()
     recorded = json.dumps(identity if previous is None else previous, default=str, separators=(",", ":"))
     canonical = json.dumps(_ordered_provider_fields(identity), default=str, separators=(",", ":"))
     key = hashlib.sha256(canonical.encode()).hexdigest()[:16]
     old_key = key if canonical == recorded else hashlib.sha256(recorded.encode()).hexdigest()[:16]
     # Sorting fields preserves identity. An older identity that omitted information needs a fresh decision.
-    keys = (key, old_key, previous is not None and key != old_key)
-    if own:
-        # Its configuration, read as it is now (an MCP server reconfigured while running is another backend).
-        return keys
-    try:
-        ref = weakref.ref(tool_set, partial(_forget_provider_key, id(tool_set)))
-    except TypeError:  # not weakly referable: taken again each time
-        return keys
-    _PROVIDER_KEYS[id(tool_set)] = (ref, keys)
-    return keys
+    return key, old_key, previous is not None and key != old_key
 
 
-def _forget_provider_key(set_id: int, _ref: Any) -> None:
-    _PROVIDER_KEYS.pop(set_id, None)
+async def _resolve_tool_set(tool_set: ToolSet) -> tuple[list[Runnable], tuple[str, str, bool]]:
+    """Capture the configuration that produced this catalog, including changes on a reused instance."""
+    keys = _provider_keys(tool_set)
+    tools = await tool_set.resolve()
+    if type(tool_set)._provider_identity is ToolSet._provider_identity:
+        # Some sets keep counters or other runtime state in public fields as they resolve.
+        # Keep their single-call replay stable. Only a stable provider can receive a default session grant.
+        before_key = keys[0]
+        after_key = _provider_key(tool_set)
+        if before_key != after_key:
+            # Continue the same pause only while the next resolution starts where the previous one ended.
+            # Store digests outside the model fields so neither credentials nor runtime state enter a dump.
+            last_end, replay_key = tool_set.__dict__.get("_volatile_replay", (None, None))
+            if last_end != before_key:
+                replay_key = before_key
+            tool_set.__dict__["_volatile_replay"] = (after_key, replay_key)
+            key = f"{_VOLATILE_PROVIDER_PREFIX}{replay_key}"
+            return tools, (key, key, False)
+    return tools, keys
 
 
 @dataclass(slots=True)
@@ -3583,10 +3569,10 @@ If the file is relevant for the user query, USE the `read_skill` tool to get its
         for t in self.tools:
             if isinstance(t, ToolSet):
                 # Who the set's tools are (see _note_pause): the same set in another process.
-                key, legacy_key, needs_approval = _provider_keys(t)
+                resolved, (key, legacy_key, needs_approval) = await _resolve_tool_set(t)
                 tool_providers.remember(key, legacy_key, needs_approval)
                 offered, kept = [], []
-                for tool in await t.resolve():
+                for tool in resolved:
                     tool.nest(self._path)
                     self._wire_tool_guardrails(tool)
                     offered.append(tool.name)
