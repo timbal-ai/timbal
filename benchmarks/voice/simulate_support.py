@@ -93,8 +93,6 @@ FAREWELL = re.compile(
     r"(?:d[ií]as?|tardes?|noches?|fin de semana|suerte|viaje)\b",
     re.IGNORECASE,
 )
-# Sentence ends. A turn's text holds every model call of the turn, so two goodbyes can share one reply.
-SENTENCE_END = re.compile(r"[.!?…\n]+")
 REACTION_SECS = 0.6
 
 
@@ -231,6 +229,8 @@ class Call:
     metrics: list[dict[str, Any]] = field(default_factory=list)
     timeouts: list[str] = field(default_factory=list)
     ended: bool = False
+    # The agent's traces by run id, as its tracing provider stores them.
+    storage: dict[str, Any] = field(default_factory=dict)
 
     def now(self) -> float:
         return round(time.monotonic() - self.t0, 3)
@@ -248,19 +248,30 @@ class Call:
         return " ".join(e["text"] for e in self.items("agent_done", after) if e["text"])
 
     def farewells_after(self, after: float) -> list[str]:
-        """Goodbye sentences in agent replies finished after ``after``.
+        """The goodbyes of agent replies finished after ``after``: one per model call that said one.
 
-        One sentence is one farewell: ``Adiós, que tengas un buen día.`` has two goodbye
-        phrases and is a single goodbye. A reply is not: its text runs over every model
-        call of the turn, so ``¡Adiós! ¡Hasta luego!`` (a goodbye, an ``end_call`` that
-        refused, a second goodbye) is two.
+        A reply's text runs over every model call of its turn, so ``¡Adiós! ¡Hasta luego!`` can be
+        two goodbyes (one, an ``end_call`` that refused, another) and ``¡Adiós! Que tengas un buen
+        día.`` one. So each reply's run is read in the trace and each of its model calls whose text
+        says goodbye is one. A reply no model call of its run said goodbye in, though it does (the
+        session's own goodbye when the model hung up without one, a cut reply's end spoken later),
+        is one. A speculative run that was discarded sent no reply, so it is never read.
         """
-        return [
-            sentence.strip()
-            for e in self.items("agent_done", after)
-            for sentence in SENTENCE_END.split(e["text"] or "")
-            if FAREWELL.search(sentence)
-        ]
+        said: dict[str, list[str]] = {}
+        for run in trace_summary(self.storage, self.wall0):
+            said[run["run_id"]] = [
+                unicodedata.normalize("NFC", span["output"] or "").strip()
+                for span in run["spans"]
+                if span["kind"] == "llm" and span["path"].count(".") == 1
+            ]
+        found: list[str] = []
+        for reply in self.items("agent_done", after):
+            goodbyes = [text for text in said.get(reply.get("run_id") or "", []) if FAREWELL.search(text)]
+            if goodbyes:
+                found.extend(goodbyes)
+            elif FAREWELL.search(reply["text"] or ""):
+                found.append(reply["text"].strip())
+        return found
 
     def commit_after(self, after: float) -> float | None:
         commits = self.items("commit", after)
@@ -353,7 +364,7 @@ def observe(event: Any, call: Call) -> None:
     elif isinstance(event, TranscriptCommitted):
         call.mark("commit", text=event.text or "", replace=event.replace)
     elif isinstance(event, AgentTextDone):
-        call.mark("agent_done", text=event.text or "")
+        call.mark("agent_done", text=event.text or "", run_id=event.run_id)
     elif isinstance(event, FillerSpoken):
         call.mark("filler", text=event.text or "")
     elif isinstance(event, SessionInterrupted):
@@ -381,8 +392,16 @@ def _record_provider_messages(stt: Any, call: Call) -> None:
     stt._handle_message = recorded
 
 
+def _model_text(output: Any) -> str | None:
+    """The text a model call returned. Its tool calls and thinking are not text."""
+    if output is None:
+        return None
+    collect = getattr(output, "collect_text", None)
+    return collect() if callable(collect) else str(output)
+
+
 def trace_summary(storage: dict[str, Any], wall0: float) -> list[dict[str, Any]]:
-    """LLM and tool spans of every run, as offsets from the call start."""
+    """LLM and tool spans of every run, as offsets from the call start. A model call keeps its text whole."""
     runs: list[dict[str, Any]] = []
     for run_id, trace in storage.items():
         spans = []
@@ -400,7 +419,7 @@ def trace_summary(storage: dict[str, Any], wall0: float) -> list[dict[str, Any]]
                     "t1": None if span.t1 is None else round(span.t1 / 1000 - wall0, 3),
                     "status": None if status is None else f"{status.code}/{getattr(status, 'reason', None)}",
                     "ttft": (span.metadata or {}).get("ttft"),
-                    "output": None if is_llm else str(span.output)[:120],
+                    "output": _model_text(span.output) if is_llm else str(span.output)[:120],
                 }
             )
         spans.sort(key=lambda s: s["t0"])
@@ -654,7 +673,7 @@ async def run_scenario(name: str, clips: dict[str, bytes], args: argparse.Namesp
 
     speaker = Speaker()
     line = Line(speaker, noise_dbfs=args.noise_dbfs, echo_db=args.echo_db)
-    call = Call(name=name, t0=time.monotonic(), wall0=time.time(), speaker=speaker, line=line)
+    call = Call(name=name, t0=time.monotonic(), wall0=time.time(), speaker=speaker, line=line, storage=storage)
     _record_provider_messages(session.stt, call)
     _configure_logs(dest / f"{name}.log.jsonl", args.log_level)
     bursts = [noise_burst(0.3, -14, seed) for seed in (1, 2)]

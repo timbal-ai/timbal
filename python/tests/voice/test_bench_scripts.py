@@ -15,6 +15,8 @@ from types import ModuleType, SimpleNamespace
 
 import pytest
 from timbal.core.speculative_gate import SpeculativeGate, install_speculative_gate, reset_speculative_gate
+from timbal.types.content import TextContent, ToolUseContent
+from timbal.types.message import Message
 from timbal.voice import AudioOutput, SessionStarted
 from timbal.voice.session import _current_voice_session
 
@@ -235,16 +237,50 @@ class TestSupportScenarios:
         for text in not_goodbyes:
             assert not support.FAREWELL.search(text), text
 
-    def test_each_goodbye_sentence_is_one_farewell(self, support: ModuleType) -> None:
-        call = support.Call(name="t", t0=0.0, wall0=0.0, speaker=support.Speaker(), line=None)
-        call.timeline = [
-            {"t": 1.0, "kind": "agent_done", "text": "El pedido está en tránsito."},
-            {"t": 3.0, "kind": "agent_done", "text": "Adiós, que tengas un buen día."},
-            # One turn, two model calls: a goodbye, end_call refused, a second goodbye.
-            {"t": 5.0, "kind": "agent_done", "text": "¡Adiós! ¡Hasta luego!"},
-        ]
-        assert call.farewells_after(2.0) == ["Adiós, que tengas un buen día", "¡Adiós", "¡Hasta luego"]
-        assert len(call.farewells_after(4.0)) == 2
+    def test_a_goodbye_is_one_per_model_call_that_says_it(self, support: ModuleType) -> None:
+        def run(t0_ms: float, *texts: str) -> SimpleNamespace:
+            """A run's trace: one model call per text, a second apart. An empty text only called a tool."""
+            spans = []
+            for i, text in enumerate(texts):
+                content = [TextContent(text=text)] if text else [ToolUseContent(id=f"c{i}", name="end_call", input={})]
+                output = Message(role="assistant", content=content)
+                spans.append(
+                    SimpleNamespace(
+                        path="a.llm", t0=t0_ms + i * 1000, t1=t0_ms + i * 1000 + 500, metadata={}, output=output
+                    )
+                )
+            return SimpleNamespace(as_records=lambda: spans)
+
+        def call(storage: dict, replies: list[tuple[str, str]]) -> object:
+            c = support.Call(name="t", t0=0.0, wall0=0.0, speaker=support.Speaker(), line=None, storage=storage)
+            c.timeline = [
+                {"t": 1.0 + 2 * i, "kind": "agent_done", "text": text, "run_id": run_id}
+                for i, (run_id, text) in enumerate(replies)
+            ]
+            return c
+
+        # One model call: one goodbye, however many sentences it says it in.
+        for text in ("¡Adiós! Que tengas un buen día.", "¡Hasta luego! Que tenga un buen día.", "Adiós. Hasta pronto."):
+            assert call({"r": run(500, text)}, [("r", text)]).farewells_after(0.0) == [text]
+        storage = {
+            "order": run(500, "El pedido está en tránsito."),
+            # A goodbye, an end_call the caller's "wait" refused, a second goodbye: one reply, two model calls.
+            "refused": run(2500, "¡Adiós!", "¡Hasta luego!"),
+            # The model hung up without a word: the session said goodbye for it.
+            "silent": run(4500, ""),
+            # A speculative run that was discarded: its goodbye was never spoken.
+            "discarded": run(6500, "¡Adiós!"),
+        }
+        c = call(
+            storage,
+            [
+                ("order", "El pedido está en tránsito."),
+                ("refused", "¡Adiós! ¡Hasta luego!"),
+                ("silent", "Adiós."),
+            ],
+        )
+        assert c.farewells_after(0.0) == ["¡Adiós!", "¡Hasta luego!", "Adiós."]
+        assert c.farewells_after(4.0) == ["Adiós."]
         assert support.FAREWELL.sub("", "Adiós, que tengas un buen día.").strip(" .,!¡") == ""
 
     def test_an_open_end_call_span_bounds_the_hangup_by_its_start(self, support: ModuleType) -> None:
