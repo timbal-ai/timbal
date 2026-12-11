@@ -714,9 +714,8 @@ _FAREWELL_INTERJECTIONS = (
 )
 # Farewells made of a phrase and when the two will talk again: "see you", "see you later", "talk to you
 # soon", "nos vemos mañana", "hasta mañana", "fins aviat". The same words also run on inside a sentence
-# ("I want to see you later", "tengo hasta mañana"), so one closes a turn only after words that close one
-# too (``_may_precede_farewell``). Each phrase: whether it parts on its own, and the language of its
-# "when". Accents are folded, as in ``_normalize_spoken``.
+# ("I want to see you later", "tengo hasta mañana"), so the words before one in its clause decide whether it
+# parts (``_farewell_phrase_parts``). Accents are folded, as in ``_normalize_spoken``.
 _WEEKDAYS_EN = ("monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday")
 _WEEKDAYS_ES = ("lunes", "martes", "miercoles", "jueves", "viernes", "sabado", "domingo")
 _FAREWELL_WHEN = {
@@ -730,7 +729,6 @@ _FAREWELL_WHEN = {
         "tonight",
         "then",
         "around",
-        "again",
         "next time",
         "next week",
         "in a bit",
@@ -753,25 +751,35 @@ _FAREWELL_WHEN = {
     ),
     "ca": ("aviat", "dema", "despres", "ara", "la propera", "llavors"),
 }
+# Each phrase: whether it parts on its own, its "when"s, and what may come before it in its clause:
+# ``"tie_ins"``: anything but a word that makes it part of a sentence ("thanks mate see you", not "I want to
+# see you"); ``"leads"``: a closing, another farewell, a time, a first-person subject (``_FAREWELL_LEADS``);
+# ``"closing_words"``: an acknowledgement, thanks or a farewell word only (``_FAREWELL_CLOSING_WORDS``), for
+# prepositions ("gracias hasta mañana", not "no tengo nada hasta mañana"). "again" is a "when" for "see you"
+# only: "speak again" asks the agent to talk.
 _FAREWELL_PHRASES = {
-    "see you": (True, "en"),
-    "see ya": (True, "en"),
-    "talk to you": (False, "en"),
-    "speak to you": (False, "en"),
-    "talk": (False, "en"),
-    "speak": (False, "en"),
-    "catch you": (False, "en"),
-    "nos vemos": (True, "es"),
-    "hablamos": (False, "es"),
-    "hasta": (False, "es"),
-    "fins": (False, "ca"),
+    "see you": (True, (*_FAREWELL_WHEN["en"], "again"), "tie_ins"),
+    "see ya": (True, (*_FAREWELL_WHEN["en"], "again"), "tie_ins"),
+    "talk to you": (False, _FAREWELL_WHEN["en"], "leads"),
+    "speak to you": (False, _FAREWELL_WHEN["en"], "leads"),
+    "talk": (False, _FAREWELL_WHEN["en"], "leads"),
+    "speak": (False, _FAREWELL_WHEN["en"], "leads"),
+    "catch you": (False, _FAREWELL_WHEN["en"], "leads"),
+    "nos vemos": (True, _FAREWELL_WHEN["es"], "leads"),
+    "hablamos": (False, _FAREWELL_WHEN["es"], "leads"),
+    "hasta": (False, _FAREWELL_WHEN["es"], "closing_words"),
+    "fins": (False, _FAREWELL_WHEN["ca"], "closing_words"),
 }
-_FAREWELL_PHRASE_FORMS = frozenset(
-    form
-    for lead, (alone, language) in _FAREWELL_PHRASES.items()
-    for form in ((lead,) if alone else ()) + tuple(f"{lead} {when}" for when in _FAREWELL_WHEN[language])
+# Forms that also mean "so far" ("molt bé fins ara"): a farewell only as a clause of their own.
+_FAREWELL_CLAUSE_ONLY = frozenset({"fins ara"})
+# Every farewell phrase form, with the rule for what may come before it.
+_FAREWELL_PHRASE_RULES = {
+    form: rule
+    for lead, (alone, whens, rule) in _FAREWELL_PHRASES.items()
+    for form in ((lead,) if alone else ()) + tuple(f"{lead} {when}" for when in whens)
     if form not in _FAREWELL_INTERJECTIONS
-)
+}
+_FAREWELL_PHRASE_FORMS = frozenset(_FAREWELL_PHRASE_RULES)
 # Every form a caller's turn can close on. Longest first, so "good bye" wins over "bye" and "see you later"
 # over "see you".
 _HANGUP_GOODBYE_TAILS = tuple(
@@ -858,15 +866,15 @@ _HANGUP_NON_RETRACT = frozenset(
     | {
         f"{prefix} {tail}"
         for prefix in _HANGUP_GOODBYE_PREFIXES
-        for tail in (*_FAREWELL_INTERJECTIONS, *(lead for lead, (alone, _) in _FAREWELL_PHRASES.items() if alone))
+        for tail in (*_FAREWELL_INTERJECTIONS, *(lead for lead, (alone, _, _) in _FAREWELL_PHRASES.items() if alone))
     }
 )
-# What a farewell phrase may follow in its clause, without punctuation between: a closing ("thanks a lot see
-# you later", "muchas gracias hasta mañana", "have a good day see you", "eso es todo nos vemos"), another
-# farewell ("bye see you later"), a time said first ("mañana nos vemos"), or a first-person subject ("I'll see
-# you tomorrow"). Anything else ties the phrase into a sentence: "I want to see you later", "tengo hasta
-# mañana", "the doctor will see you tomorrow". Matched on the words right before the phrase. "si" is left
-# out: with its accent folded it is also "if" ("te lo doy si nos vemos mañana").
+# What a ``"leads"`` farewell phrase may follow in its clause, without punctuation between: a closing ("thanks a
+# lot talk to you later", "have a good day talk soon", "eso es todo nos vemos"), another farewell ("bye talk to
+# you later"), a time said first ("mañana nos vemos"), or a first-person subject ("I'll talk to you tomorrow").
+# Anything else ties the phrase into a sentence: "I need to talk to you later", "lo hablamos mañana". Matched on
+# the words right before the phrase. "si" is left out: with its accent folded it is also "if" ("te lo doy si
+# nos vemos mañana").
 _FAREWELL_LEADS = frozenset(
     (_HANGUP_ACKS | _BACKCHANNEL_WORDS | _BACKCHANNEL_PHRASES) - {"si"}
     | set(_FAREWELL_INTERJECTIONS)
@@ -878,16 +886,64 @@ _FAREWELL_LEADS = frozenset(
     | {"day", "night", "weekend", "muchas", "mil", "pues", "bueno", "nada", "venga", "entonces", "ya", "todo"}
     | {"perfecto", "genial", "estupendo", "igualmente", "ayuda", "dia", "noche"}
 )
-_FAREWELL_LEAD_MAX_WORDS = max(len(lead.split()) for lead in _FAREWELL_LEADS)
+# What a ``"closing_words"`` farewell ("hasta mañana", "fins demà") may follow in its clause: "hasta" and
+# "fins" are prepositions, so after anything but an acknowledgement, thanks or a farewell word they run on
+# inside a sentence ("no pasa nada hasta mañana", "trabajo de noche hasta el lunes").
+_FAREWELL_CLOSING_WORDS = frozenset(
+    (_HANGUP_ACKS | _BACKCHANNEL_WORDS | _BACKCHANNEL_PHRASES) - {"si"}
+    | set(_FAREWELL_INTERJECTIONS)
+    | {"gracies", "merci", "cheers"}
+)
+# Where a transcript breaks a turn into clauses. "?" is left out: a question is never a goodbye.
+_CLAUSE_BREAK_RE = re.compile(r"[.,;:!¡…\n]+")
+# The word before a closing goodbye that makes it a mention of one, not a goodbye:
+# "me dijo adiós", "don't say goodbye", "it was a goodbye".
+_GOODBYE_MENTION_LEADS = frozenset(
+    {"say", "says", "said", "saying", "a", "the", "my", "your", "his", "her", "not", "is", "was", "of", "without"}
+    | {"decir", "digo", "dice", "dices", "dijo", "dije", "dijiste", "dijeron", "diga", "digas", "di", "dicho"}
+    | {"diciendo", "un", "el", "mi", "tu", "su", "es", "era", "fue", "de", "del", "sin"}
+)
+# Words right before "see you" that make it part of a sentence: a verb it is the object of ("want to", "will",
+# "let me", "come and"), a subject ("I", "she'll"), a conjunction ("if", "when"), or a mention ("said").
+# "I'll" and "we'll" are left out: "I'll see you tomorrow" parts.
+_FAREWELL_TIE_INS = (
+    frozenset(
+        {"to", "want", "wants", "wanted", "wanna", "gonna", "gotta", "need", "needs", "needed", "hope", "hoping"}
+        | {"can", "could", "will", "would", "should", "shall", "must", "might", "may", "cannot", "can't", "cant"}
+        | {"won't", "wont", "wouldn't", "wouldnt", "couldn't", "couldnt", "shouldn't", "shouldnt"}
+        | {"do", "does", "did", "don't", "dont", "doesn't", "doesnt", "didn't", "didnt", "never", "rather"}
+        | {"i", "we", "they", "he", "she", "who", "i'd", "we'd", "they'd", "he'd", "she'd", "you'd"}
+        | {"he'll", "she'll", "they'll", "you'll", "it'll", "who'll", "let", "lets", "me", "us", "him", "them"}
+        | {"come", "go", "came", "went", "if", "when", "until", "till", "unless", "before", "after", "where"}
+        | {"why", "how", "or", "also", "just", "still", "always", "usually", "often", "sometimes"}
+    )
+    | _GOODBYE_MENTION_LEADS
+)
+_FAREWELL_TIE_IN_PAIRS = frozenset({"come and", "go and", "by and", "over and", "round and", "around and"})
+_FIRST_PERSON_FUTURE = frozenset({"i will", "we will", "i shall", "we shall"})
+_FAREWELL_LEAD_MAX_WORDS = max(len(lead.split()) for lead in _FAREWELL_LEADS | _FAREWELL_CLOSING_WORDS)
 
 
-def _may_precede_farewell(words: list[str]) -> bool:
-    """``words`` (a clause up to a farewell phrase) end on something a farewell phrase may follow."""
+def _ends_on(words: list[str], leads: frozenset[str]) -> bool:
+    """The last one or more of ``words`` are one of ``leads``."""
+    return any(" ".join(words[-size:]) in leads for size in range(1, min(len(words), _FAREWELL_LEAD_MAX_WORDS) + 1))
+
+
+def _farewell_phrase_parts(form: str, words: list[str]) -> bool:
+    """The farewell phrase ``form`` parts after ``words``, the rest of its clause before it."""
     if not words:
         return True
-    return any(
-        " ".join(words[-size:]) in _FAREWELL_LEADS for size in range(1, min(len(words), _FAREWELL_LEAD_MAX_WORDS) + 1)
-    )
+    if form in _FAREWELL_CLAUSE_ONLY:
+        return False
+    rule = _FAREWELL_PHRASE_RULES[form]
+    if rule == "tie_ins":
+        pair = " ".join(words[-2:])
+        if pair in _FIRST_PERSON_FUTURE:
+            return True
+        return words[-1] not in _FAREWELL_TIE_INS and pair not in _FAREWELL_TIE_IN_PAIRS
+    if rule == "closing_words":
+        return _ends_on(words, _FAREWELL_CLOSING_WORDS)
+    return _ends_on(words, _FAREWELL_LEADS)
 
 
 def _repeats_consumed(consumed: str, text: str) -> bool:
@@ -937,25 +993,17 @@ def _is_hangup_goodbye(norm: str) -> bool:
     for tail in _HANGUP_GOODBYE_TAILS:
         if norm == tail:
             return True
-        prefix, sep, rest = norm.rpartition(" ")
-        if sep and rest == tail and _goodbye_prefix(prefix):
-            return True
-        # "good bye" / "hasta luego" are two words; the partition above only
-        # strips one. Match the tail as a suffix of the whole line.
-        if norm.endswith(" " + tail) and _goodbye_prefix(norm[: -(len(tail) + 1)].strip()):
+        if not norm.endswith(" " + tail):
+            continue
+        prefix = norm[: -(len(tail) + 1)].strip()
+        if tail not in _FAREWELL_PHRASE_FORMS:
+            if _goodbye_prefix(prefix):
+                return True
+        # A farewell phrase after acknowledgements only, if its rule allows them ("molt bé fins ara" is "so
+        # far"). Not after "please": "please speak later" asks for something.
+        elif _is_ack_only(prefix) and _farewell_phrase_parts(tail, prefix.split()):
             return True
     return False
-
-
-# Where a transcript breaks a turn into clauses. "?" is left out: a question is never a goodbye.
-_CLAUSE_BREAK_RE = re.compile(r"[.,;:!¡…\n]+")
-# The word before a closing goodbye that makes it a mention of one, not a goodbye:
-# "me dijo adiós", "don't say goodbye", "it was a goodbye".
-_GOODBYE_MENTION_LEADS = frozenset(
-    {"say", "says", "said", "saying", "a", "the", "my", "your", "his", "her", "not", "is", "was", "of", "without"}
-    | {"decir", "digo", "dice", "dices", "dijo", "dije", "dijiste", "dijeron", "diga", "digas", "di", "dicho"}
-    | {"diciendo", "un", "el", "mi", "tu", "su", "es", "era", "fue", "de", "del", "sin"}
-)
 
 
 def _closes_with_goodbye(text: str) -> bool:
@@ -967,7 +1015,7 @@ def _closes_with_goodbye(text: str) -> bool:
     for. The last clause ending on a goodbye is enough, with acknowledgements allowed after
     it ("Hasta luego, gracias."). The word before a farewell word must not make it a mention ("me
     dijo adiós"). A farewell phrase ("see you later", "hasta mañana", "nos vemos") must follow a
-    closing or open its clause (``_may_precede_farewell``): the same words run on inside a sentence.
+    closing or open its clause (``_farewell_phrase_parts``): the same words run on inside a sentence.
     Only goodbyes count: "that's all" closing a request is not one.
     """
     clauses = [clause for clause in (_normalize_spoken(part) for part in _CLAUSE_BREAK_RE.split(text)) if clause]
@@ -983,7 +1031,7 @@ def _closes_with_goodbye(text: str) -> bool:
             continue
         before = last[: -(len(tail) + 1)].split()
         if tail in _FAREWELL_PHRASE_FORMS:
-            return _may_precede_farewell(before)
+            return _farewell_phrase_parts(tail, before)
         return before[-1] not in _GOODBYE_MENTION_LEADS
     return False
 
@@ -1238,11 +1286,15 @@ def _caller_ends_call(text: str, last_assistant: str = "") -> bool:
         return False
     if _asks_for_hangup(norm):
         return True
+    # A goodbye with acknowledgements only around it; a farewell phrase only where its rule lets it part.
     for tail in _HANGUP_GOODBYE_TAILS:
-        if _hangup_marker_in(norm, tail):
-            rest = " ".join(f" {norm} ".replace(f" {tail} ", " ", 1).split())
-            if not rest or _is_ack_only(rest):
-                return True
+        if not _hangup_marker_in(norm, tail):
+            continue
+        phrase = tail in _FAREWELL_PHRASE_FORMS
+        before, _, after = f" {norm} ".partition(f" {tail} ")
+        rest = " ".join((before + " " + after).split())
+        if (not rest or _is_ack_only(rest)) and (not phrase or _farewell_phrase_parts(tail, before.split())):
+            return True
     words = _drop_hangup_politeness(norm).split() or norm.split()
     return (
         bool(words)
