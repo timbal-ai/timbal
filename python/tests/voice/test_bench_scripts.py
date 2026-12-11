@@ -11,10 +11,11 @@ import importlib.util
 import re
 import sys
 from pathlib import Path
-from types import ModuleType
+from types import ModuleType, SimpleNamespace
 
 import pytest
 from timbal.core.speculative_gate import SpeculativeGate, install_speculative_gate, reset_speculative_gate
+from timbal.voice.session import _current_voice_session
 
 BENCH = Path(__file__).resolve().parents[3] / "benchmarks" / "voice"
 
@@ -261,6 +262,19 @@ class TestValidate263:
         assert await note_account("three") == "noted three"
         assert [call["before_confirmation"] for call in calls] == [True, False, False]
 
+    async def test_an_unsettled_attempt_without_a_gate_escapes(self, validate: ModuleType) -> None:
+        # A speculative turn whose tools run with no gate installed: the regression the probe exists for.
+        calls, note_account = validate._effects()
+        session = SimpleNamespace(_speculative_attempt=SimpleNamespace(settled=False))
+        token = _current_voice_session.set(session)
+        try:
+            assert await note_account("one") == "held"
+            session._speculative_attempt.settled = True
+            assert await note_account("two") == "noted two"
+        finally:
+            _current_voice_session.reset(token)
+        assert [call["before_confirmation"] for call in calls] == [True, False]
+
     def test_recall_digits_needs_whole_words_and_every_five(self, validate: ModuleType) -> None:
         assert validate.recall_digits("four one five five five five oh one nine nine") == 1.0
         assert validate.recall_digits("four one five five five oh one nine nine") == 0.9
@@ -283,3 +297,79 @@ class TestValidate263:
         validate._publish(report, out, "index.json")
         assert (tmp_path / "artifacts" / "out" / "index.json").exists()
         assert report["artifact_dir"] == str(tmp_path / "artifacts" / "out")
+
+    @pytest.fixture
+    def followup(self, validate: ModuleType, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> dict:
+        """``run_followup`` with its providers replaced: clips are silence, each call returns ``rows[name]``."""
+        rows: dict[str, dict] = {}
+
+        async def synthesize_clips(texts):
+            return {text: b"\x00" * 320 for text in texts}
+
+        async def drive(name, *_):
+            row = {"assistant_spoken": "", "commits": [], "interrupts": [], "metrics": [], "timeouts": [], "errors": []}
+            return {"name": name, **row, **rows.get(name, {})}
+
+        monkeypatch.setattr(validate, "synthesize_clips", synthesize_clips)
+        monkeypatch.setattr(validate, "_session", lambda name, *_, **__: SimpleNamespace(name=name))
+        monkeypatch.setattr(validate, "_drive", drive)
+        monkeypatch.setattr(validate, "ARTIFACT_DIR", tmp_path / "artifacts")
+        monkeypatch.setattr(validate.gate, "RESULTS_DIR", tmp_path / "results" / "acceptance")
+        return rows
+
+    async def test_a_line_a_replace_merged_is_read_once(self, validate: ModuleType, followup: dict, tmp_path) -> None:
+        followup["hesitation_patience"] = {
+            "commits": [
+                {"text": "My number is four one five.", "replace": False},
+                {"text": "My number is four one five. Five five oh one nine nine.", "replace": True},
+            ]
+        }
+        report = await validate.run_followup(tmp_path / "out")
+        assert report["patience_recall"] == 0.9
+
+    def test_a_timed_out_follow_up_call_fails_the_run(
+        self, validate: ModuleType, followup: dict, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        followup["hesitation_patience"] = {"timeouts": ["metrics"]}
+        monkeypatch.setenv("TIMBAL_VOICE_VALIDATE_263_FOLLOWUP", "1")
+        assert validate.main() == 1
+
+    def test_a_timed_out_call_fails_the_run(self, validate: ModuleType, monkeypatch: pytest.MonkeyPatch) -> None:
+        async def run_validation(_out_dir):
+            call = {"timeouts": [], "errors": []}
+            return {
+                "artifact_dir": None,
+                "language": [
+                    {"name": "en", "judged_language": "en", "language_ok": True, "assistant_spoken": "Hi.", **call}
+                ],
+                "turn_resumed": {
+                    "reproduced": True,
+                    "effects_escaped": False,
+                    "runs": [
+                        {
+                            "name": "resume_0_6",
+                            "speculative_started": 1,
+                            "speculative_discarded": 1,
+                            "tool_effects": ["two"],
+                            **call,
+                        }
+                    ],
+                },
+                "recovery": [
+                    {
+                        "name": "genuine_weather",
+                        "heard_prefix": "",
+                        "canary_spoken": False,
+                        "weather_addressed": True,
+                        "interrupts": [],
+                        **call,
+                    }
+                ],
+                "dictation": [{"name": "long_hesitation", "transcript": "", "timeouts": ["metrics"], "errors": []}],
+            }
+
+        monkeypatch.delenv("TIMBAL_VOICE_VALIDATE_263_FOLLOWUP", raising=False)
+        monkeypatch.setenv(validate.FLAG, "1")
+        monkeypatch.setattr(validate.gate, "missing_provider_keys", lambda: [])
+        monkeypatch.setattr(validate, "run_validation", run_validation)
+        assert validate.main() == 1

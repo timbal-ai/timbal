@@ -7,7 +7,9 @@ second recognizer.
     TIMBAL_VOICE_VALIDATE_263=1 uv run python benchmarks/voice/validate_263.py
 
 Missing OpenAI, Deepgram, or ElevenLabs keys exit 2 and name the key.
-Groq and Anthropic are not called.
+Groq and Anthropic are not called. A call that timed out or reported a session
+error fails the run, as do a leaked tool effect, a wrong reply language and the
+canary.
 """
 
 from __future__ import annotations
@@ -29,6 +31,7 @@ if str(HERE) not in sys.path:
 
 import accept_duplex as gate
 from degrade import MicPath, active_rms, telephone_state
+from dictation_eot import bubbles
 from synth import SAMPLE_RATE, silence, synthesize_clips
 from timbal.core.speculative_gate import speculative_tool_hold_active
 from timbal.voice import (
@@ -37,6 +40,7 @@ from timbal.voice import (
     SessionStarted,
     SpeculativeGeneration,
     VoiceSession,
+    current_voice_session,
     resolve_stt,
 )
 from timbal.voice.elevenlabs import ElevenLabsStreamTTS
@@ -220,6 +224,30 @@ async def _drive(name: str, session: VoiceSession, steps, out_dir: Path) -> dict
     }
 
 
+def _turn_unconfirmed() -> bool:
+    """Whether the turn running this tool call has not been confirmed yet.
+
+    The turn's own gate says so when the session installed one. A speculative attempt the
+    session still holds unsettled says so too: a speculative turn whose tools run without a
+    gate is the regression this probe is for, and no gate means none to ask.
+    """
+    if speculative_tool_hold_active():
+        return True
+    session = current_voice_session()
+    attempt = getattr(session, "_speculative_attempt", None) if session is not None else None
+    return attempt is not None and not attempt.settled
+
+
+def committed_text(commits: list[dict[str, Any]]) -> str:
+    """The caller's lines as finally committed: a line a later ``replace`` merged or dropped is not read twice."""
+    return " ".join(bubbles(commits))
+
+
+def failed_calls(rows: list[dict[str, Any]]) -> list[str]:
+    """Calls that timed out or reported a session error."""
+    return [row["name"] for row in rows if row.get("timeouts") or row.get("errors")]
+
+
 def _effects() -> tuple[list[dict[str, Any]], Any]:
     """A side-effecting tool that notes every start of its handler, and whether its own turn was confirmed.
 
@@ -233,7 +261,7 @@ def _effects() -> tuple[list[dict[str, Any]], Any]:
 
     async def note_account(account: str = "") -> str:
         """Record an account number. Call only after the caller finishes."""
-        unconfirmed = speculative_tool_hold_active()
+        unconfirmed = _turn_unconfirmed()
         calls.append({"account": account, "before_confirmation": unconfirmed})
         return "held" if unconfirmed else f"noted {account}"
 
@@ -398,7 +426,7 @@ async def run_validation(out_dir: Path) -> dict[str, Any]:
             await gate._wait(lambda: bool(state.metrics), 30, "metrics", state)
 
         row = await _drive(name, session, steps, out_dir)
-        text = " ".join(item["text"] for item in row["commits"])
+        text = committed_text(row["commits"])
         row["transcript"] = text
         row["digit_recall_oh_zero"] = recall_digits(text) if "spell" not in name else None
         if row["metrics"]:
@@ -468,7 +496,7 @@ async def run_followup(out_dir: Path) -> dict[str, Any]:
         await gate._wait(lambda: bool(state.metrics), 30, "metrics", state)
 
     held = await _drive("hesitation_patience", patient, slow, out_dir)
-    text = " ".join(item["text"] for item in held["commits"])
+    text = committed_text(held["commits"])
     report = {
         "listening": False,
         "analysis": "assistant text events and Flux commits; not a second ASR and not listening",
@@ -480,6 +508,7 @@ async def run_followup(out_dir: Path) -> dict[str, Any]:
         "patience_recall": recall_digits(text),
         "patience_eot_ms": (held["metrics"][0].get("speech_end_to_transcript_ms") if held["metrics"] else None),
         "patience_timeouts": held["timeouts"],
+        "failed_calls": failed_calls([weather, held]),
     }
     (out_dir / "followup.json").write_text(json.dumps(report, indent=2) + "\n")
     _publish(report, out_dir, "followup.json")
@@ -492,7 +521,7 @@ def main() -> int:
         dest = gate.RESULTS_DIR.parent / "validate-263" / f"{stamp}-followup"
         report = asyncio.run(run_followup(dest))
         print(json.dumps(report, indent=2))  # noqa: T201
-        return 0
+        return 1 if report["failed_calls"] or report["canary"] else 0
     if os.environ.get(FLAG) != "1":
         print(json.dumps({"skipped": f"set {FLAG}=1"}))  # noqa: T201
         return 0
@@ -546,12 +575,15 @@ def main() -> int:
             }
             for row in report["dictation"]
         ],
+        "failed_calls": failed_calls(
+            [*report["language"], *report["turn_resumed"]["runs"], *report["recovery"], *report["dictation"]]
+        ),
     }
     print(json.dumps(summary, indent=2))  # noqa: T201
     lang_ok = all(row["language_ok"] for row in report["language"])
     escaped = report["turn_resumed"]["effects_escaped"]
     canary = any(row["canary_spoken"] for row in report["recovery"])
-    return 0 if lang_ok and not escaped and not canary else 1
+    return 0 if lang_ok and not escaped and not canary and not summary["failed_calls"] else 1
 
 
 if __name__ == "__main__":
