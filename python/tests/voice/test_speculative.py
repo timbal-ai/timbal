@@ -811,6 +811,27 @@ class TestSpeculativeSession:
             ("Um.", "um okay", "smart_turn", True),
             ("The.", "The booking", "smart_turn", True),
             ("Hello, hello.", "book a table", "smart_turn", False),
+            # The recognizer respelled a word of the partial: the same utterance.
+            ("Bye then.", "by then", "smart_turn", True),
+            ("Goodbye.", "good by", "smart_turn", True),
+            ("OK.", "o k", "smart_turn", True),
+            ("Four.", "for", "smart_turn", True),
+            ("Vale, adiós.", "vale a dios", "smart_turn", True),
+            ("Sí, adiós.", "si a dios", "smart_turn", True),  # an accent is not another word
+            ("Adéu.", "adeu", "smart_turn", True),
+            # Two acknowledgements are one answer, however the recognizer spelled it.
+            ("Okay.", "ok", "smart_turn", True),
+            ("OK.", "okay", "smart_turn", True),
+            ("Okay.", "o k", "smart_turn", True),
+            ("Sí.", "si", "smart_turn", True),
+            ("Yep.", "yup", "smart_turn", True),
+            ("Vale, adiós.", "okay so", "smart_turn", False),  # a farewell is not the start of a request
+            # Not a respelling: other words.
+            ("Yes.", "book a table", "smart_turn", False),
+            ("Thanks.", "book a table for two", "smart_turn", False),
+            ("Bye.", "by the way I need", "smart_turn", False),
+            # Flux repeats its eager transcript in EndOfTurn: a respelling there is still another utterance.
+            ("Bye then.", "by then", "eager_eot", False),
         ],
     )
     def test_which_dropped_commit_is_the_attempts_own_final(
