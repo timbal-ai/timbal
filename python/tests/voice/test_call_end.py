@@ -23,16 +23,27 @@ NUMBER = "+34930000000"
 
 
 class _Line:
-    """The transport's side of a transfer: what it was asked to dial, and whether it takes it."""
+    """The transport's side of a transfer: what it was asked to dial, and whether it takes it.
 
-    def __init__(self, *, refuses: bool = False) -> None:
+    ``ends_stream``: the carrier ends the media stream as it dials, before the request has its answer, and the
+    transport closes that session on it (the telephony bridge does, on the provider's ``stop``).
+    """
+
+    def __init__(self, *, refuses: bool = False, ends_stream=None) -> None:
         self.dialled: list[str] = []
         self.refuses = refuses
+        self.ends_stream = ends_stream
+        self.answered = False
 
     async def transfer(self, to: str) -> None:
         self.dialled.append(to)
+        if self.ends_stream is not None:
+            # The bridge's reader closes the session on its own task while this request waits for its answer.
+            closing = asyncio.get_running_loop().create_task(self.ends_stream.close())
+            await asyncio.wait_for(asyncio.shield(closing), timeout=3.0)
         if self.refuses:
             raise RuntimeError("HTTP 422 number not allowed")
+        self.answered = True
 
 
 async def transfer() -> str:
@@ -508,6 +519,41 @@ class TestTransferCall:
 
         assert await asyncio.wait_for(outcome, timeout=1.0) == "closed"
         assert line.dialled == []
+        await asyncio.wait_for(call, timeout=3.0)
+
+    async def test_the_stream_the_carrier_ends_as_it_dials_does_not_undo_the_transfer(self) -> None:
+        """Twilio and Telnyx end the media stream once the call's instructions are a ``<Dial>``, often before the
+        request that asked for it has its answer, and the bridge closes the session on that. The transfer went
+        through: the close neither cancels the request nor answers for it."""
+        session, stt, _tts = _session(_transfers_with(HANDOFF), tools=[transfer], tracker=FakePlaybackTracker())
+        line = _Line(ends_stream=session)
+        session.call_transferer = line.transfer
+        events: list[VoiceSessionEvent] = []
+        call = await _call(session, events)
+
+        await stt.inject(TranscriptEvent(type="committed", text="Quiero hablar con una persona."))
+        await _until(lambda: HANDOFF in _texts(events))
+        outcome = _outcome(session)
+
+        assert await asyncio.wait_for(outcome, timeout=5.0) == "transferred"
+        assert line.dialled == [NUMBER] and line.answered
+        assert session.closed
+        await asyncio.wait_for(call, timeout=3.0)
+
+    async def test_a_refusal_that_comes_after_the_call_ended_is_closed(self) -> None:
+        """The call is over either way: nothing stays with the agent to say otherwise."""
+        session, stt, _tts = _session(_transfers_with(HANDOFF), tools=[transfer], tracker=FakePlaybackTracker())
+        line = _Line(refuses=True, ends_stream=session)
+        session.call_transferer = line.transfer
+        events: list[VoiceSessionEvent] = []
+        call = await _call(session, events)
+
+        await stt.inject(TranscriptEvent(type="committed", text="Quiero hablar con una persona."))
+        await _until(lambda: HANDOFF in _texts(events))
+        outcome = _outcome(session)
+
+        assert await asyncio.wait_for(outcome, timeout=5.0) == "closed"
+        assert line.dialled == [NUMBER] and session.closed
         await asyncio.wait_for(call, timeout=3.0)
 
     async def test_a_call_that_cannot_be_transferred_says_so(self) -> None:
