@@ -100,7 +100,7 @@ class TestOnClose:
 
         async def save() -> None:
             seen.append("started")
-            await release.wait()
+            await asyncio.wait_for(release.wait(), timeout=5.0)
             seen.append("saved")
 
         session.on_close(save)
@@ -120,7 +120,7 @@ class TestOnClose:
 
         async def save() -> None:
             seen.append("started")
-            await release.wait()
+            await asyncio.wait_for(release.wait(), timeout=5.0)
             seen.append("saved")
 
         session.on_close(save)

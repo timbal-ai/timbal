@@ -321,7 +321,7 @@ class TestEndCall:
             async def on_committed(self, text: str, state: TurnState) -> CommitDecision:
                 if "Wait" in text or "noise" in text:
                     entered.set()
-                    await release.wait()
+                    await asyncio.wait_for(release.wait(), timeout=5.0)
                 if "noise" in text:
                     return CommitDecision(action=CommitAction.IGNORE, reason="noise")
                 return await super().on_committed(text, state)
@@ -2341,7 +2341,7 @@ class TestCommittedHangupEndsTheTurn:
             async def on_committed(self, text: str, state: TurnState) -> CommitDecision:
                 if text == final:
                     entered.set()
-                    await release.wait()
+                    await asyncio.wait_for(release.wait(), timeout=5.0)
                 return await super().on_committed(text, state)
 
         model = _Model(_tool_only(), "Sure, what else?")
