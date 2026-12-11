@@ -693,6 +693,25 @@ async def _explore(seed: int, mode: str, windows: _AnswerWindows) -> tuple[list[
             return None
         return f"patience {stt.patient_thresholds_live}, Flux at {model.thresholds['eot_threshold']}"
 
+    async def fresh_refusal() -> None:
+        """A fresh message Flux refuses is sent at most twice, and then nothing waits."""
+        sent = len(stt._ws.sent)
+        await stt.update_keyterms(["ZZBAD"])
+        await quiet()
+        copies = sum("ZZBAD" in line for line in stt._ws.sent[sent:])
+        if copies > (2 if lost else 1):
+            problems.append(f"a fresh refused message went out {copies} times")
+        if stt._configure_waiting or stt._configure_timeout is not None:
+            problems.append("a fresh refused message left something waiting")
+
+    async def fresh_update() -> None:
+        """A fresh thresholds update settles patience, whatever came before."""
+        patient = not stt.patient_thresholds_live
+        await stt.configure_turn(eot_threshold=1.0 if patient else 0.8, eot_timeout_ms=2000, patient=patient)
+        await quiet()
+        if wrong := patience_wrong():
+            problems.append(f"after a fresh update: {wrong}")
+
     with capture_logs() as logs:
         for step in range(14):
             acts = ["A", "B", "K", "KBAD", "process", "process"]
@@ -746,21 +765,11 @@ async def _explore(seed: int, mode: str, windows: _AnswerWindows) -> tuple[list[
             if keyterms and "BAD" not in keyterms[0] and "keyterms" not in dropped:
                 if model.keyterms != keyterms:
                     problems.append("keyterms update never applied")
-        # A fresh thresholds update settles patience, whatever came before.
-        patient = not stt.patient_thresholds_live
-        await stt.configure_turn(eot_threshold=1.0 if patient else 0.8, eot_timeout_ms=2000, patient=patient)
-        await quiet()
-        if wrong := patience_wrong():
-            problems.append(f"after a fresh update: {wrong}")
-        # A fresh message Flux refuses is sent at most twice, and then nothing waits.
-        sent = len(stt._ws.sent)
-        await stt.update_keyterms(["ZZBAD"])
-        await quiet()
-        copies = sum("ZZBAD" in line for line in stt._ws.sent[sent:])
-        if copies > (2 if lost else 1):
-            problems.append(f"a fresh refused message went out {copies} times")
-        if stt._configure_waiting or stt._configure_timeout is not None:
-            problems.append("a fresh refused message left something waiting")
+        # The first of these meets the given-up messages the run left behind
+        # and settles them all, so each goes first in half the runs.
+        fresh = [fresh_refusal, fresh_update]
+        for check_fresh in fresh if seed % 2 else reversed(fresh):
+            await check_fresh()
     stt._ws = None
     await stt.close()
     return problems, trail
