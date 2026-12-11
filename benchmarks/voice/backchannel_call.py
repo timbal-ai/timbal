@@ -168,6 +168,7 @@ async def one_call(name: str, audio: bytes, pauses: list[tuple[float, float]], a
     chunks: list[dict[str, Any]] = []  # every agent audio chunk: when, and whether it was a listening sound
     marks: dict[str, float] = {}
     turn_ends: list[float] = []
+    finished = False
 
     async def acks() -> None:
         while True:
@@ -175,6 +176,7 @@ async def one_call(name: str, audio: bytes, pauses: list[tuple[float, float]], a
             session.playback.on_playback_ack(playback.played_ms)
 
     async def drive() -> None:
+        nonlocal finished
         try:
             # The greeting, heard to its end, and the clips ready (a real caller takes longer to start).
             while not chunks or time.monotonic() < playback._playing_until + 0.4:
@@ -195,6 +197,7 @@ async def one_call(name: str, audio: bytes, pauses: list[tuple[float, float]], a
             # Its reply, heard to the end.
             while time.monotonic() < min(playback._playing_until + 0.5, deadline + 20):
                 await asyncio.sleep(0.05)
+            finished = True
         finally:
             feeder.stop()
             if not session.closed:
@@ -224,7 +227,19 @@ async def one_call(name: str, audio: bytes, pauses: list[tuple[float, float]], a
         for task in (driver, acker):
             if task is not None and not task.done():
                 task.cancel()
-        await asyncio.gather(*(t for t in (driver, acker) if t is not None), return_exceptions=True)
+        # A task that raised is this call's failure, not a quiet row: the summary counts errors.
+        raised: set[str] = set()
+        for label, task in (("driver", driver), ("playback acks", acker)):
+            if task is None:
+                continue
+            (outcome,) = await asyncio.gather(task, return_exceptions=True)
+            if isinstance(outcome, BaseException) and not isinstance(outcome, asyncio.CancelledError):
+                raised.add(label)
+                state.errors.append(f"{label} raised {type(outcome).__name__}: {outcome}")
+        if driver is None:
+            state.errors.append("the session never started, so the caller never spoke")
+        elif not finished and "driver" not in raised and not state.timeouts:
+            state.errors.append("the caller's script did not finish")
         if not session.closed:
             await session.close()
 
@@ -334,7 +349,8 @@ async def main() -> int:
         print(line)  # noqa: T201
     if args.json:
         Path(args.json).write_text(json.dumps(rows, ensure_ascii=False, indent=2))
-    return 0
+    # The summary marks these FAILED; the exit status says so too.
+    return 1 if any(row["errors"] or row["timeouts"] for row in rows) else 0
 
 
 if __name__ == "__main__":

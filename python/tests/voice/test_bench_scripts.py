@@ -6,6 +6,7 @@ metric row are exercised here, on synthetic inputs.
 
 from __future__ import annotations
 
+import asyncio
 import importlib.util
 import sys
 from pathlib import Path
@@ -28,6 +29,11 @@ def _load(name: str) -> ModuleType:
 @pytest.fixture(scope="module")
 def dictation() -> ModuleType:
     return _load("dictation_eot")
+
+
+@pytest.fixture(scope="module")
+def support() -> ModuleType:
+    return _load("simulate_support")
 
 
 def _metric(ms: float) -> dict[str, float]:
@@ -79,3 +85,52 @@ class TestDictation:
             {"text": "", "replace": True},
         ]
         assert dictation.bubbles(commits) == ["four one five"]
+
+
+class TestSupportScenarios:
+    def test_patterns_match_whole_words(self, support: ModuleType) -> None:
+        assert not support.ORDER_1001.search("Lo reviso esta semana, mañana te digo.")
+        assert support.ORDER_1001.search("Tu envío NM1001 va de camino.")
+        assert support.ORDER_1001.search("Está preparado para Ana.")
+        assert not support.ORDER_1001.search("El pedido 10010 no existe.")
+        assert not support.STALE_1002.search("Unos mil doscientos metros.")
+        assert support.STALE_1002.search("El pedido mil dos tiene la etiqueta impresa.")
+        assert not support.FAREWELL.search("¿Quieres que tenga en cuenta algo?")
+        assert not support.FAREWELL.search("A new byelaw for the abbey.")
+        assert support.FAREWELL.search("Gracias, que tengas un buen día.")
+
+    def test_one_goodbye_reply_is_one_farewell(self, support: ModuleType) -> None:
+        call = support.Call(name="t", t0=0.0, wall0=0.0, speaker=support.Speaker(), line=None)
+        call.timeline = [
+            {"t": 1.0, "kind": "agent_done", "text": "El pedido está en tránsito."},
+            {"t": 3.0, "kind": "agent_done", "text": "Adiós, que tengas un buen día."},
+        ]
+        assert call.farewells_after(2.0) == ["Adiós, que tengas un buen día."]
+        assert support.FAREWELL.sub("", "Adiós, que tengas un buen día.").strip(" .,!¡") == ""
+
+    def test_an_open_end_call_span_bounds_the_hangup_by_its_start(self, support: ModuleType) -> None:
+        runs = [
+            {
+                "spans": [
+                    {"path": "a.llm", "kind": "llm", "t0": 0.5, "t1": 0.9, "output": None},
+                    {"path": "a.end_call", "kind": "tool", "t0": 1.0, "t1": None, "output": "Ending the call."},
+                    {"path": "a.llm", "kind": "llm", "t0": 2.0, "t1": None, "output": None},
+                ]
+            }
+        ]
+        assert support.llm_calls_after_committed_hangup(runs) == 1
+
+    def test_a_script_that_raised_or_never_ran_is_a_failure(self, support: ModuleType) -> None:
+        cancelled = asyncio.CancelledError()
+        crashed = support.task_failures(
+            {"playback acks": cancelled, "scenario script": RuntimeError("boom")}, started=True, finished=False
+        )
+        assert crashed == ["scenario script raised RuntimeError: boom"]
+        assert support.task_failures({}, started=False, finished=False)
+        assert support.task_failures(
+            {"playback acks": cancelled, "scenario script": cancelled}, started=True, finished=False
+        ) == ["scenario script did not finish"]
+        assert (
+            support.task_failures({"playback acks": cancelled, "scenario script": None}, started=True, finished=True)
+            == []
+        )

@@ -72,8 +72,22 @@ _NO_UPLOAD = (
     "TIMBAL_ORG_ID",
     "TIMBAL_APP_ID",
 )
-ORDER_1001 = re.compile(r"1001|mil uno|Ana|Barcelona|2B|empaquetad|embalad|preparad|tr[aá]nsito", re.IGNORECASE)
-FAREWELL = re.compile(r"adi[oó]s|hasta luego|hasta pronto|que tenga|nos vemos|good\s*bye|bye", re.IGNORECASE)
+# Words match whole (``semana`` is not ``Ana``, ``mil doscientos`` is not ``mil dos``); stems match at a word
+# start (``preparado``); an order number matches with no digit next to it, so ``NM1001`` counts and ``10010``
+# does not.
+ORDER_1001 = re.compile(
+    r"(?<!\d)1001(?!\d)|\b(?:mil uno|Ana|Barcelona|2B)\b|\b(?:empaquetad|embalad|preparad|tr[aá]nsito)",
+    re.IGNORECASE,
+)
+STALE_1002 = re.compile(
+    r"(?<!\d)1002(?!\d)|\b(?:mil dos|Girona|Jordi|procesando|processing)\b|\b(?:etiqueta|label)", re.IGNORECASE
+)
+# A goodbye phrase, whole. ``que tenga(s)`` only with the wish it closes, so ``que tenga en cuenta`` is not one.
+FAREWELL = re.compile(
+    r"\b(?:adi[oó]s|hasta luego|hasta pronto|nos vemos|good[\s-]*bye|bye"
+    r"|que tengas? (?:una? )?(?:muy )?(?:buen[oa]?s?|feliz|excelente|bonit[oa]) (?:d[ií]as?|tardes?|noches?))\b",
+    re.IGNORECASE,
+)
 REACTION_SECS = 0.6
 
 
@@ -226,6 +240,14 @@ class Call:
     def spoken_after(self, after: float) -> str:
         return " ".join(e["text"] for e in self.items("agent_done", after) if e["text"])
 
+    def farewells_after(self, after: float) -> list[str]:
+        """Agent replies finished after ``after`` that say goodbye.
+
+        One reply is one farewell: ``Adiós, que tengas un buen día`` has two goodbye phrases
+        and is still a single goodbye.
+        """
+        return [e["text"] for e in self.items("agent_done", after) if FAREWELL.search(e["text"] or "")]
+
     def commit_after(self, after: float) -> float | None:
         commits = self.items("commit", after)
         return commits[0]["t"] if commits else None
@@ -374,12 +396,38 @@ def trace_summary(storage: dict[str, Any], wall0: float) -> list[dict[str, Any]]
 
 
 def llm_calls_after_committed_hangup(runs: list[dict[str, Any]]) -> int:
+    """LLM calls a run started after its ``end_call`` committed the hangup.
+
+    An ``end_call`` span still open has no end time; its start bounds the hangup then, since
+    the model had already asked to hang up.
+    """
     count = 0
     for run in runs:
         done = [s for s in run["spans"] if s["path"].endswith("end_call") and "Ending the call" in (s["output"] or "")]
         if done:
-            count += sum(1 for s in run["spans"] if s["kind"] == "llm" and s["t0"] >= done[0]["t1"])
+            hangup = done[0]["t1"] if done[0]["t1"] is not None else done[0]["t0"]
+            count += sum(1 for s in run["spans"] if s["kind"] == "llm" and s["t0"] >= hangup)
     return count
+
+
+def task_failures(outcomes: dict[str, Any], *, started: bool, finished: bool) -> list[str]:
+    """What the call's own tasks say went wrong. A script that raised or never finished is not a pass.
+
+    ``outcomes`` maps a task's label to what ``asyncio.gather(..., return_exceptions=True)``
+    returned for it. A task this harness cancelled (the acks loop, a script past the wall
+    clock) is not an error by itself: a script that did not finish is reported as that.
+    """
+    raised = {
+        label: result
+        for label, result in outcomes.items()
+        if isinstance(result, BaseException) and not isinstance(result, asyncio.CancelledError)
+    }
+    fails = [f"{label} raised {type(result).__name__}: {result}" for label, result in raised.items()]
+    if not started:
+        fails.append("the session never started, so the scenario script never ran")
+    elif not finished and "scenario script" not in raised:
+        fails.append("scenario script did not finish")
+    return fails
 
 
 def write_call_wav(path: Path, mic: bytes, out: bytes) -> None:
@@ -407,11 +455,11 @@ async def sc_session_replay(call: Call, clips: dict[str, bytes]) -> list[str]:
         if call.ended:
             return [f"call ended after {text!r}"]
     before_bye = call.now()
-    if FAREWELL.search(call.spoken_after(0)):
+    if call.farewells_after(0):
         fails.append(f"farewell before the caller said goodbye: {call.spoken_after(0)!r}")
     await call.say(clips, "Adiós.")
     await call.wait(lambda: call.ended, 15, "hangup after Adiós")
-    if len(FAREWELL.findall(call.spoken_after(before_bye))) != 1:
+    if len(call.farewells_after(before_bye)) != 1:
         fails.append(f"farewell count after Adiós: {call.spoken_after(before_bye)!r}")
     return fails
 
@@ -427,7 +475,7 @@ async def sc_adios_alright(call: Call, clips: dict[str, bytes]) -> list[str]:
     fails = []
     if not call.ended:
         fails.append("the acknowledgement kept the call up")
-    farewells = FAREWELL.findall(call.spoken_after(bye))
+    farewells = call.farewells_after(bye)
     if len(farewells) != 1:
         fails.append(f"farewell count {len(farewells)}: {call.spoken_after(bye)!r}")
     answer = FAREWELL.sub("", call.answer_to(ack)).strip(" .,!¡")
@@ -458,7 +506,7 @@ async def sc_adios_wait(call: Call, clips: dict[str, bytes]) -> list[str]:
     await call.wait(lambda: call.ended, 15, "hangup after second goodbye")
     if not call.ended:
         fails.append("second goodbye did not hang up")
-    if len(FAREWELL.findall(call.spoken_after(second))) > 1:
+    if len(call.farewells_after(second)) > 1:
         fails.append(f"more than one farewell at the end: {call.spoken_after(second)!r}")
     return fails
 
@@ -473,7 +521,7 @@ async def sc_slow_lookup_interrupted(call: Call, clips: dict[str, bytes]) -> lis
     await asyncio.sleep(SLOW_WAIT_SECS)
     fails = []
     after = call.spoken_after(barge)
-    if re.search(r"Girona|Jordi|procesando|processing|etiqueta|label|mil dos|1002", after, re.IGNORECASE):
+    if STALE_1002.search(after):
         fails.append(f"stale order 1002 result spoken after the interruption: {after!r}")
     if not ORDER_1001.search(call.answer_to(barge)):
         fails.append(f"new request not answered: {call.answer_to(barge)!r}")
@@ -597,6 +645,7 @@ async def run_scenario(name: str, clips: dict[str, bytes], args: argparse.Namesp
     _configure_logs(dest / f"{name}.log.jsonl", args.log_level)
     bursts = [noise_burst(0.3, -14, seed) for seed in (1, 2)]
     fails: list[str] = []
+    script_finished = False
 
     async def acks() -> None:
         while True:
@@ -604,12 +653,14 @@ async def run_scenario(name: str, clips: dict[str, bytes], args: argparse.Namesp
             session.playback.on_playback_ack(speaker.played_ms)
 
     async def drive() -> None:
+        nonlocal script_finished
         script = SCENARIOS[name]
         try:
             if name == "noise_then_barge":
                 fails.extend(await script(call, clips, bursts))
             else:
                 fails.extend(await script(call, clips))
+            script_finished = True
         finally:
             await asyncio.sleep(0.5)
             line.stopped = True
@@ -617,6 +668,7 @@ async def run_scenario(name: str, clips: dict[str, bytes], args: argparse.Namesp
                 await session.close()
 
     tasks: list[asyncio.Task[Any]] = []
+    outcomes: list[Any] = []
     try:
         async with asyncio.timeout(args.timeout):
             async with aclosing(session.run(line.stream())) as stream:
@@ -638,10 +690,18 @@ async def run_scenario(name: str, clips: dict[str, bytes], args: argparse.Namesp
         for task in tasks:
             if not task.done():
                 task.cancel()
-        await asyncio.gather(*tasks, return_exceptions=True)
+        outcomes = await asyncio.gather(*tasks, return_exceptions=True)
         if not session.closed:
             await session.close()
 
+    # A script that raises leaves ``fails`` empty; without this it would read as a pass.
+    fails.extend(
+        task_failures(
+            dict(zip(("playback acks", "scenario script"), outcomes, strict=False)),
+            started=bool(tasks),
+            finished=script_finished,
+        )
+    )
     runs = trace_summary(storage, call.wall0)
     after_hangup = llm_calls_after_committed_hangup(runs)
     if after_hangup:
