@@ -100,6 +100,15 @@ class _SentConfigure:
 
     message: _PendingConfigure
     expired: int = _IN_FLIGHT
+    # A refusal attributed to an older, given-up message may have been this
+    # one's answer. If its own answer does not come within one more window, it
+    # was: it is settled then, not given up.
+    maybe_answered: bool = False
+
+
+# Stands for a Configure Flux is still working on that the adapter has settled
+# already (an answer was taken for it that was another's). Nothing rules it out.
+_UNKNOWN_CONFIGURE = _PendingConfigure(kind="unknown", body={})
 
 
 def _configure_matches(message: _PendingConfigure, msg: dict[str, Any]) -> bool:
@@ -229,9 +238,9 @@ class _DeepgramSTTBase(SpeechToText):
         # Flux processes one ``Configure`` at a time and answers each once, in
         # the order they were sent. One sent while another is pending is refused
         # at once ("Too many pending `Configure` messages"), so a refused restore
-        # would leave patient thresholds on the socket. Answers carry no id. So:
-        #
-        #   sent == answered + lost + len(_configure_sent)
+        # would leave patient thresholds on the socket. Answers carry no id. So
+        # every Configure written is answered, lost, or still in
+        # ``_configure_sent``, exactly one of the three:
         #
         # * ``_configure_sent`` holds, oldest first, every Configure written to
         #   the socket (a failed write leaves at once: it never reached Flux)
@@ -239,9 +248,17 @@ class _DeepgramSTTBase(SpeechToText):
         #   attributed to exactly one entry, which leaves: a busy refusal to the
         #   newest, any other answer as ``_answered_entry`` decides. Entries
         #   ahead of that one are lost, since their answers would have come
-        #   first, and leave with it.
+        #   first, and leave with it. A refusal taken for a given-up entry's
+        #   may have been a newer one's: those leave, answered by it, if their
+        #   own answer does not come within one more window
+        #   (``maybe_answered``). After a busy refusal with no entry left, a
+        #   stand-in (``_UNKNOWN_CONFIGURE``) takes the place of the one Flux
+        #   is still working on.
         # * ``expired`` never grows from oldest to newest: given-up entries,
-        #   then overdue ones, then at most one in flight, the newest.
+        #   then overdue ones, then at most one in flight, the newest. A busy
+        #   refusal proves an older message is still pending, so one entry is
+        #   left overdue after it: nothing more goes out before an answer or
+        #   a window running out.
         # * The answer timer runs exactly while an entry is in flight or
         #   overdue, for the newest such entry and its current window.
         # * ``_configure_waiting`` holds the latest unsent message per kind. One
@@ -444,11 +461,14 @@ class _DeepgramSTTBase(SpeechToText):
             unanswered=self._configure_unanswered,
         )
         # Everything sent before it has now waited two windows or more.
-        for older in self._configure_sent:
+        for older in list(self._configure_sent):
             if older is entry:
                 break
-            older.expired = _GIVEN_UP
-        entry.expired = expired + 1
+            self._give_up(older)
+        if expired == _OVERDUE:
+            self._give_up(entry)
+        else:
+            entry.expired = _OVERDUE
         # Overdue: its answer keeps its place, so it is not taken for the next
         # message's, and the next message goes out past it (if Flux still has
         # it pending, that one is refused as busy and requeued). With nothing
@@ -471,29 +491,49 @@ class _DeepgramSTTBase(SpeechToText):
         if not self._configure_sent:
             logger.info("dg_flux_configure_answer_unmatched", ok=ok)
             return
-        alone = len(self._configure_sent) == 1
         if not ok and _configure_busy(msg):
-            # Refused on arrival because an older one is still pending: the newest one.
+            # Refused on arrival because an older one is still pending: the
+            # newest one. The next message waits one window for that older
+            # answer: the newest one left is waited for again, or, with none
+            # left, one that stands for it.
             self._requeue_configure(self._configure_sent.pop().message)
+            if not self._configure_sent:
+                self._configure_sent.append(_SentConfigure(_UNKNOWN_CONFIGURE))
+            self._configure_sent[-1].expired = _OVERDUE
         else:
-            answered = self._answered_entry(ok, msg)
+            answered, sole = self._answered_entry(ok, msg)
             while (entry := self._configure_sent.popleft()) is not answered:
                 # Its answer would have come before this one: it will not come.
                 logger.info("dg_flux_configure_answer_lost", kind=entry.message.kind)
             if not ok and answered.expired == _GIVEN_UP:
                 # A refusal names no message, and this one's answer was presumed
-                # lost: the refusal may be a newer message's. Each newer one gets
-                # one more window for its own answer, then goes out again.
-                # Repeating an update is harmless, losing one is not.
-                for newer in reversed(self._configure_sent):
+                # lost: the refusal may be a newer one's. Each newer one goes out
+                # again; one still waited for gets one more window for its own
+                # answer, and if none comes, the refusal was it (one given up on
+                # is settled now). Repeating an update is harmless, losing one
+                # is not.
+                for newer in reversed(list(self._configure_sent)):
                     self._requeue_configure(newer.message)
-                    newer.expired = max(newer.expired, _OVERDUE)
-            self._settle_thresholds(ok, msg, answered.message, alone=alone)
+                    newer.maybe_answered = True
+                    if newer.expired == _GIVEN_UP:
+                        self._give_up(newer)
+                    else:
+                        newer.expired = _OVERDUE
+            self._settle_thresholds(ok, msg, answered.message, sole=sole)
         self._sync_configure_timer()
         await self._send_next_configure()
 
-    def _answered_entry(self, ok: bool, msg: dict[str, Any]) -> _SentConfigure:
-        """The sent message this answer is for.
+    def _give_up(self, entry: _SentConfigure) -> None:
+        """Its answer has had its windows: settled if a refusal may have been it, else presumed lost."""
+        if entry.maybe_answered:
+            # Its copy is queued: what Flux makes of it is that copy's answer.
+            logger.info("dg_flux_configure_refusal_taken_as_its_answer", kind=entry.message.kind)
+            self._configure_sent.remove(entry)
+        else:
+            entry.expired = _GIVEN_UP
+
+    def _answered_entry(self, ok: bool, msg: dict[str, Any]) -> tuple[_SentConfigure, bool]:
+        """The sent message this answer is for, and whether no other one still waited for could have had it.
 
         A refusal names none, so order decides: the oldest. A success reports
         the config Flux has active, which rules out a message it contradicts:
@@ -501,19 +541,20 @@ class _DeepgramSTTBase(SpeechToText):
         out, else for the oldest given-up one (their answers are presumed lost),
         else, ruling out all of them, for the oldest.
         """
+        waited = [entry for entry in self._configure_sent if entry.expired < _GIVEN_UP]
+        given_up = [entry for entry in self._configure_sent if entry.expired == _GIVEN_UP]
         if ok:
-            waited = [entry for entry in self._configure_sent if entry.expired < _GIVEN_UP]
-            given_up = [entry for entry in self._configure_sent if entry.expired == _GIVEN_UP]
-            for entry in (*waited, *given_up):
-                if _configure_matches(entry.message, msg):
-                    return entry
-        return self._configure_sent[0]
+            for candidates in (waited, given_up):
+                fit = [entry for entry in candidates if _configure_matches(entry.message, msg)]
+                if fit:
+                    return fit[0], len(fit) == 1
+        return self._configure_sent[0], len(self._configure_sent) == 1
 
-    def _settle_thresholds(self, ok: bool, msg: dict[str, Any], message: _PendingConfigure, *, alone: bool) -> None:
+    def _settle_thresholds(self, ok: bool, msg: dict[str, Any], message: _PendingConfigure, *, sole: bool) -> None:
         if message.kind != "thresholds":
             return
         if ok:
-            if alone and not _configure_thresholds(msg):
+            if sole and not _configure_thresholds(msg):
                 # A success that reports no thresholds stands for this message's
                 # only when no other one could have received it.
                 self.patient_thresholds_live = message.patient
@@ -533,7 +574,7 @@ class _DeepgramSTTBase(SpeechToText):
             self.patient_thresholds_live = float(eot) >= _PATIENT_EOT_THRESHOLD
 
     def _requeue_configure(self, message: _PendingConfigure) -> None:
-        if message.kind in self._configure_waiting:
+        if message is _UNKNOWN_CONFIGURE or message.kind in self._configure_waiting:
             return
         if message.attempts >= _CONFIGURE_MAX_ATTEMPTS:
             logger.warning("dg_flux_configure_dropped", kind=message.kind, attempts=message.attempts)
