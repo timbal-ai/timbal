@@ -5170,11 +5170,11 @@ If the file is relevant for the user query, USE the `read_skill` tool to get its
         return _AsStored(sections, made_in, waiting_on, stored)
 
     @staticmethod
-    def _answers_the_turn(run_context: Any, as_stored: _AsStored) -> bool:
-        """Whether this run answers the paused turn: a resume value for one of the cards it waits on. Only such a
-        resume is given back a call's arguments as made (state/waiting_calls.py)."""
-        values = run_context._resume_values
-        return bool(values) and bool(_card_ids(as_stored.waiting_on) & set(values))
+    def _answers_the_turn(run_context: Any) -> bool:
+        """Whether this run answers the paused turn, a resume: any answer given (for a card the calls wait on, or for
+        a question a resume of it asked before its tool loop). Only such a run is given back a call's arguments as
+        made (state/waiting_calls.py); a run that continues the turn with a new prompt is not."""
+        return bool(run_context._resume_values)
 
     async def _not_stored(
         self, run_context: Any, current_span: Any, as_stored: _AsStored, reopened: tuple[Message, Any] | None
@@ -5231,7 +5231,13 @@ If the file is relevant for the user query, USE the `read_skill` tool to get its
             return True
         waiting = await run_context._left_waiting()
         for card in answered:
-            claim_run, claim_id = waiting.get((card, call_id)) or (str(run_context.parent_id), card)
+            key = waiting.get((card, call_id))
+            if key is None:
+                # A gate inside the call (a command's step, a sub-agent's tool) waits under its own span's call id:
+                # its key, where the card waits under one.
+                keys = {claim for (approval_id, _), claim in waiting.items() if approval_id == card}
+                key = next(iter(keys)) if len(keys) == 1 else (str(run_context.parent_id), card)
+            claim_run, claim_id = key
             if not await provider.claim_approval(claim_run, claim_id, str(run_context.id)):
                 return False
         return True
@@ -6254,7 +6260,7 @@ If the file is relevant for the user query, USE the `read_skill` tool to get its
         lost_answered = False
         # Whether this run answers the paused turn, read before any answer is retired: only such a resume is given back
         # what a store changed (state/waiting_calls.py).
-        turn_answered = as_stored is not None and self._answers_the_turn(run_context, as_stored)
+        turn_answered = as_stored is not None and self._answers_the_turn(run_context)
         try:
             if as_stored is not None:
                 lost_answered = await self._not_stored(run_context, current_span, as_stored, reopened)
@@ -6394,7 +6400,11 @@ If the file is relevant for the user query, USE the `read_skill` tool to get its
                                     if won is False:
                                         raise RunCancelled(_CLAIMED_ELSEWHERE, reason="approval_already_claimed")
                                     if won is not True:
-                                        command, tool_input, release_after = None, None, None
+                                        # Its answers are not acted on, as at its gate, which decides on it again.
+                                        self._retire_answers(
+                                            run_context,
+                                            _card_ids({reopened_call.id: as_stored.waiting_on.get(reopened_call.id)}),
+                                        )
                             elif content.text.startswith("/") and not (lost_answered and reopened is None):
                                 # (A resume that answered calls its stored history lost does not read a command
                                 # from the text: it may be the one whose recorded call was lost, and its text what
@@ -6664,6 +6674,29 @@ If the file is relevant for the user query, USE the `read_skill` tool to get its
                             if isinstance(waiting_on, Mapping)
                             else set()
                         )
+                        if (refused or unclaimed or claimed) and isinstance(waiting_on, Mapping):
+                            # A stop below acts on a Cancel given for any call of the batch, one that would have run
+                            # as given too: it is claimed first, as its gate would claim it, or set aside where it
+                            # cannot be (that call then goes on to its gate).
+                            from ..types.approval import Cancel
+
+                            values = run_context._resume_values or {}
+                            for call in tool_calls:
+                                if id(call) in redacted or id(call) in as_made or id(call) in claimed:
+                                    continue
+                                if id(call) in unclaimed:
+                                    continue
+                                its_cards = waiting_on.get(call.id)
+                                if not isinstance(its_cards, list | tuple) or not any(
+                                    card in values and Cancel.matches(values[card]) for card in its_cards
+                                ):
+                                    continue
+                                won = await self._claim_or_unreadable(run_context, waiting_on, call.id)
+                                if won is False:
+                                    claimed[id(call)] = call
+                                elif won is not True:
+                                    not_acted_on |= _card_ids({call.id: its_cards})
+                            refused = [call for call in refused if id(call) not in claimed]
                         refused_answers = (
                             self._answers_of_refused(
                                 run_context,
