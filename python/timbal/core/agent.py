@@ -674,6 +674,20 @@ def _alike(binding: Any) -> bool:
     return isinstance(binding, str) and _LAYOUT in binding
 
 
+async def _let_go(provider: Any, keys: list[tuple[str, str]], run_id: str) -> None:
+    """Let go of the claims ``keys`` that ``run_id`` took and will not act on (see ``Agent._claim_answers``). One that
+    cannot be let go of stays claimed, and is logged."""
+    for claim_run, claim_id in keys:
+        try:
+            await provider.release_approval(claim_run, claim_id, run_id)
+        except Exception as e:
+            logger.warning(
+                "An approval claim could not be let go of: no run continuing the turn can act on its card.",
+                approval_id=claim_id,
+                error_type=type(e).__name__,
+            )
+
+
 def _card_ids(waiting_on: Any) -> set[str]:
     """Every card id a pause record waited on (by call; a list in a record of an earlier commit of this PR)."""
     if isinstance(waiting_on, dict):
@@ -5214,42 +5228,60 @@ If the file is relevant for the user query, USE the `read_skill` tool to get its
         return True
 
     @staticmethod
-    async def _claim_answers(run_context: Any, waiting_on: Any, call_id: str) -> bool:
+    async def _claim_answers(run_context: Any, waiting_on: Any, call_id: str, *, every: bool = False) -> bool:
         """Claim the answers this resume gives for the call ``call_id`` (its cards, ``waiting_on``), as a gate claims
         an approval: under the run each gate first waited in, or under the run continued and the card's id for one it
         cannot place there (``runnable._apply_approval_gate``). False when another run continuing the same turn
         claimed one first. A question's answer is claimed too: a call whose arguments a store changed runs in one
-        run at most, whatever it waited on. Nothing with a provider that keeps no claims. Raises
-        :class:`~timbal.errors.ApprovalStateUnreadable` where the gate would."""
-        values = run_context._resume_values
+        run at most, whatever it waited on. ``every``: every card the call waits on, answered or not, for a call
+        refused for what a store did to it (the refusal decides on all of them: none runs after the model was told
+        the call did not run). Nothing with a provider that keeps no claims. Raises
+        :class:`~timbal.errors.ApprovalStateUnreadable` where the gate would.
+
+        All or nothing: where one card is lost or its claim fails, the claims this made for the call are let go of
+        (``release_approval``) before it says so, so no card stays claimed by a run that does not act on it. A key
+        another call of this run claimed and kept is not let go of (two identical calls share one)."""
+        values = run_context._resume_values or {}
         provider = run_context._tracing_provider
         cards = waiting_on.get(call_id) if isinstance(waiting_on, Mapping) else None
-        if not values or provider is None or not run_context.parent_id or not isinstance(cards, list | tuple):
+        if provider is None or not run_context.parent_id or not isinstance(cards, list | tuple):
             return True
-        answered = [card for card in cards if card in values]
-        if not answered:
+        claiming = list(dict.fromkeys(card for card in cards if every or card in values))
+        if not claiming:
             return True
         waiting = await run_context._left_waiting()
-        for card in answered:
-            key = waiting.get((card, call_id))
-            if key is None:
-                # A gate inside the call (a command's step, a sub-agent's tool) waits under its own span's call id:
-                # its key, where the card waits under one.
-                keys = {claim for (approval_id, _), claim in waiting.items() if approval_id == card}
-                key = next(iter(keys)) if len(keys) == 1 else (str(run_context.parent_id), card)
-            claim_run, claim_id = key
-            if not await provider.claim_approval(claim_run, claim_id, str(run_context.id)):
-                return False
+        kept = run_context.__dict__.setdefault("_answers_claimed", set())
+        taken: list[tuple[str, str]] = []
+        run_id = str(run_context.id)
+        try:
+            for card in claiming:
+                key = waiting.get((card, call_id))
+                if key is None:
+                    # A gate inside the call (a command's step, a sub-agent's tool) waits under its own span's call
+                    # id: its key, where the card waits under one.
+                    keys = {claim for (approval_id, _), claim in waiting.items() if approval_id == card}
+                    key = next(iter(keys)) if len(keys) == 1 else (str(run_context.parent_id), card)
+                if not await provider.claim_approval(key[0], key[1], run_id):
+                    await _let_go(provider, taken, run_id)
+                    return False
+                if key not in kept:
+                    taken.append(key)
+        except BaseException:
+            await asyncio.shield(_let_go(provider, taken, run_id))
+            raise
+        kept.update(taken)
         return True
 
     @classmethod
-    async def _claim_or_unreadable(cls, run_context: Any, waiting_on: Any, call_id: str) -> bool | Exception:
+    async def _claim_or_unreadable(
+        cls, run_context: Any, waiting_on: Any, call_id: str, *, every: bool = False
+    ) -> bool | Exception:
         """:meth:`_claim_answers`, with a claim that could not be made given back instead of raised (the state of
         the run continued cannot be read, ``ApprovalStateUnreadable``, or the provider's claim failed): its answers
         are not acted on and the call it is for is not run, as at its gate, where such a failure fails the call
         alone, and the turn goes on."""
         try:
-            return await cls._claim_answers(run_context, waiting_on, call_id)
+            return await cls._claim_answers(run_context, waiting_on, call_id, every=every)
         except Exception as e:
             return e
 
@@ -6655,7 +6687,9 @@ If the file is relevant for the user query, USE the `read_skill` tool to get its
                         for call in tool_calls:
                             if id(call) not in redacted and id(call) not in as_made:
                                 continue
-                            won = await self._claim_or_unreadable(run_context, waiting_on, call.id)
+                            won = await self._claim_or_unreadable(
+                                run_context, waiting_on, call.id, every=id(call) in redacted
+                            )
                             if won is False:
                                 claimed[id(call)] = call
                                 as_made.pop(id(call), None)
@@ -6779,6 +6813,11 @@ If the file is relevant for the user query, USE the `read_skill` tool to get its
                                 and id(call) not in claimed
                                 and id(call) not in unreadable
                             ]
+                    if as_made:
+                        # Only the calls that run get their arguments back: one refused or answered as lost keeps,
+                        # in this run's history too, what the store holds.
+                        running = {id(call) for call in tool_calls}
+                        as_made = {key: call for key, call in as_made.items() if key in running}
                     if as_made:
                         released = [held_at[id(call)] for call in tool_calls if id(call) in as_made]
                         tool_calls = await self._put_as_made(current_span, tool_calls, as_made)

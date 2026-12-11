@@ -411,6 +411,17 @@ class TracingProvider(ABC):
         return True
 
     @classmethod
+    async def release_approval(cls, parent_id: str | None, approval_id: str, run_id: str) -> None:
+        """Let go of a claim :meth:`claim_approval` gave ``run_id``, which that run has not acted on.
+
+        A run that resumes calls whose arguments a store changed claims each call's answers together, before any
+        gate runs, and lets go of those it took when it loses another or a claim fails, so the card stays free for
+        the run that does act on it. A claim another run holds is left alone. The default keeps no claims, so there
+        is nothing to let go of; a provider that overrides :meth:`claim_approval` should override this as well.
+        """
+        _ = (parent_id, approval_id, run_id)
+
+    @classmethod
     @abstractmethod
     async def _store(cls, run_context: "RunContext") -> None:
         """Persist the completed run's trace (provider-specific storage).

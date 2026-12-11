@@ -511,6 +511,23 @@ class SqliteTracingProvider(TracingProvider):
 
     @classmethod
     @override
+    async def release_approval(cls, parent_id: str | None, approval_id: str, run_id: str) -> None:
+        """Delete ``run_id``'s claim of ``(parent_id, approval_id)``, if it holds it."""
+        if parent_id is None:
+            return
+
+        def _release() -> None:
+            db = cls._db()
+            with db.lock, db.conn:
+                db.conn.execute(
+                    "DELETE FROM approval_claims WHERE parent_id = ? AND approval_id = ? AND claimed_by_run_id = ?",
+                    (str(parent_id), approval_id, run_id),
+                )
+
+        await asyncio.to_thread(_release)
+
+    @classmethod
+    @override
     async def _store(cls, run_context: "RunContext") -> None:
         """Store the spans of the current run that changed since its last save.
 

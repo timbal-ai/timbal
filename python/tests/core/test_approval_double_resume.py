@@ -73,6 +73,30 @@ def _claim_count(backend: _Backend) -> int:
         conn.close()
 
 
+class TestReleaseApproval:
+    """``release_approval`` lets go of a claim its run holds, and of no other run's."""
+
+    async def test_a_released_claim_can_be_claimed_by_another_run(self, backend):
+        provider = backend.provider
+        assert await provider.claim_approval("parent", "card", "run-a")
+        await provider.release_approval("parent", "card", "run-a")
+        assert _claim_count(backend) == 0
+        assert await provider.claim_approval("parent", "card", "run-b")
+        assert not await provider.claim_approval("parent", "card", "run-a")
+
+    async def test_another_runs_claim_is_left_alone(self, backend):
+        provider = backend.provider
+        assert await provider.claim_approval("parent", "card", "run-a")
+        await provider.release_approval("parent", "card", "run-b")
+        await provider.release_approval("parent", "other", "run-a")
+        assert _claim_count(backend) == 1
+        assert not await provider.claim_approval("parent", "card", "run-b")
+
+    async def test_nothing_to_let_go_of(self, backend):
+        await backend.provider.release_approval("parent", "card", "run-a")
+        await backend.provider.release_approval(None, "card", "run-a")
+
+
 class TestDirectToolDoubleResume:
     @pytest.mark.asyncio
     async def test_second_resume_does_not_execute_handler(self, backend):

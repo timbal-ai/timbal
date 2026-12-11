@@ -2322,78 +2322,67 @@ class TestACancelOfAnotherCallOfTheBatch:
         assert _final(resumed).status.code != "cancelled"
 
 
-def _paying_workflow(made: dict[str, list[str]]) -> Workflow:
-    def charge_a(card: str) -> str:
-        made["a"].append(card)
-        return "a"
+class TestACommandsStep:
+    """A slash command whose workflow step asks, its card waiting in two turns: a resume that gives an answer for
+    something else is a resume all the same, so the command is given back and its step asks again (now waiting in
+    the first turn and that one). The command's claim is made under the key the step's gate uses (the run the card
+    first waited in), so whichever resume acts on the card first, through either turn, the other stops at the claim
+    (review: the command claimed under its own call id, which its step's gate does not wait under)."""
 
-    def charge_b(card: str) -> str:
-        made["b"].append(card)
-        return "b"
-
-    return (
-        Workflow(name="pay", command="pay")
-        .step(Tool(name="charge_a", handler=charge_a, requires_approval=True))
-        .step(Tool(name="charge_b", handler=charge_b, requires_approval=True))
-    )
-
-
-class TestACommandsSteps:
-    """A slash command whose steps ask, partly resumed (one step approved, the other asked again, so it waits in both
-    turns): the command's claim is made under the key its step's gate uses, so only one resume acts on the step's
-    card (review: the command claimed under its own call id, which its steps' gates do not wait under). On SQLite:
-    a first run stops at its first pause, and SQLite's threaded saves let both cards out, which this needs."""
-
-    async def _partly(self, agent):
+    async def _waiting_twice(self, agent):
         first = await _run(agent, prompt=f"/pay {CARD}")
-        cards = {event.path.rsplit(".", 1)[-1]: event.approval_id for event in _approvals(first)}
-        assert set(cards) == {"charge_a", "charge_b"}
+        (asked,) = _approvals(first)
         _again()
-        partly = await _run(
-            agent, prompt=f"/pay {CARD}", parent_id=_final(first).run_id, resume={cards["charge_a"]: True}
-        )
-        assert [event.path.rsplit(".", 1)[-1] for event in _approvals(partly)] == ["charge_b"]
-        return _final(first).run_id, _final(partly).run_id, cards["charge_b"]
+        between = await _run(agent, prompt=f"/pay {CARD}", parent_id=_final(first).run_id, resume={"other": True})
+        assert [event.approval_id for event in _approvals(between)] == [asked.approval_id]
+        return _final(first).run_id, _final(between).run_id, asked.approval_id
 
-    def _agent(self, made, tmp_path, redacted) -> Agent:
+    def _agent(self, made, kind, tmp_path, redacted) -> Agent:
+        def charge(card: str) -> str:
+            made.append(card)
+            return "charged"
+
+        pay = Workflow(name="pay", command="pay").step(Tool(name="charge", handler=charge, requires_approval=True))
         return Agent(
             name="agent",
             model=TestModel(responses=["the model answered"]),
-            tools=[_paying_workflow(made)],
-            tracing_provider=_provider("sqlite", tmp_path, redactor=... if redacted else None),
+            tools=[pay],
+            tracing_provider=_provider(kind, tmp_path, redactor=... if redacted else None),
         )
 
     @pytest.mark.parametrize("redacted", [True, False], ids=["redacted", "unredacted"])
-    async def test_a_cancel_elsewhere_then_an_approval_here(self, redacted, tmp_path, monkeypatch):
-        made: dict[str, list[str]] = {"a": [], "b": []}
-        agent = self._agent(made, tmp_path, redacted)
-        first, between, b_card = await self._partly(agent)
+    @pytest.mark.parametrize("kind", CLAIMING)
+    async def test_a_cancel_elsewhere_then_an_approval_here(self, kind, redacted, tmp_path, monkeypatch):
+        made: list[str] = []
+        agent = self._agent(made, kind, tmp_path, redacted)
+        first, between, card = await self._waiting_twice(agent)
         held = waiting_calls._HELD
         _elsewhere(monkeypatch)
         _again()
-        stopped = await _run(agent, prompt=f"/pay {CARD}", parent_id=between, resume={b_card: Cancel(reason="no")})
+        stopped = await _run(agent, prompt=f"/pay {CARD}", parent_id=between, resume={card: Cancel(reason="no")})
         assert _final(stopped).status.code == "cancelled"
 
         monkeypatch.setattr(waiting_calls, "_HELD", held)
         _again()
-        approved = await _run(agent, prompt=f"/pay {CARD}", parent_id=first, resume={b_card: True})
-        assert made["b"] == []
+        approved = await _run(agent, prompt=f"/pay {CARD}", parent_id=first, resume={card: True})
+        assert made == []
         assert _final(approved).status.reason == "approval_already_claimed"
 
     @pytest.mark.parametrize("redacted", [True, False], ids=["redacted", "unredacted"])
-    async def test_an_approval_here_then_one_elsewhere(self, redacted, tmp_path, monkeypatch):
-        made: dict[str, list[str]] = {"a": [], "b": []}
-        agent = self._agent(made, tmp_path, redacted)
-        first, between, b_card = await self._partly(agent)
+    @pytest.mark.parametrize("kind", CLAIMING)
+    async def test_an_approval_here_then_one_elsewhere(self, kind, redacted, tmp_path, monkeypatch):
+        made: list[str] = []
+        agent = self._agent(made, kind, tmp_path, redacted)
+        first, between, card = await self._waiting_twice(agent)
         _again()
-        await _run(agent, prompt=f"/pay {CARD}", parent_id=first, resume={b_card: True})
-        assert made["b"] == [CARD]
+        await _run(agent, prompt=f"/pay {CARD}", parent_id=first, resume={card: True})
+        assert made == [CARD]
 
         _elsewhere(monkeypatch)
         _again()
-        there = await _run(agent, prompt=f"/pay {CARD}", parent_id=between, resume={b_card: True})
+        there = await _run(agent, prompt=f"/pay {CARD}", parent_id=between, resume={card: True})
         assert (_final(there).status.code, _final(there).status.reason) == ("cancelled", "approval_already_claimed")
-        assert made["b"] == [CARD]
+        assert made == [CARD]
 
 
 class TestASubAgentsAnswers:
@@ -2467,6 +2456,113 @@ class TestASubAgentsAnswers:
         monkeypatch.setattr(waiting_calls, "_HELD", held)
         here = await _run(agent, prompt="pay", parent_id=first, resume={card: True})
         assert inner.made == []
+        assert _final(here).status.reason == "approval_already_claimed"
+
+
+class TestACallWithTwoCards:
+    """A sub-agent call (its prompt changed by the store) waiting on the cards of its two gated calls: the claims a
+    resume makes for it are all or nothing, so a card is never left claimed by a run that does not act on it."""
+
+    def _setup(self, kind, tmp_path, redacted):
+        inner = _Charges()
+
+        def payer_model(messages):
+            if messages[-1].role == "tool":
+                return "paid"
+            card = messages[-1].collect_text().split()[-1]
+            return Message(
+                role="assistant",
+                content=[
+                    ToolUseContent(id="call-i1", name="charge", input={"card": card}),
+                    ToolUseContent(id="call-i2", name="charge", input={"card": card + "-2"}),
+                ],
+                stop_reason="tool_use",
+            )
+
+        payer = Agent(name="payer", description="Pays.", model=TestModel(handler=payer_model), tools=[inner.tool()])
+        batch = Message(
+            role="assistant",
+            content=[ToolUseContent(id="call-pay", name="payer", input={"prompt": f"pay with {CARD}"})],
+            stop_reason="tool_use",
+        )
+        provider = _provider(kind, tmp_path, redactor=... if redacted else None)
+        agent = Agent(
+            name="agent",
+            model=TestModel(handler=lambda messages: "done" if messages[-1].role == "tool" else batch),
+            tools=[payer],
+            tracing_provider=provider,
+        )
+        return agent, inner, provider
+
+    @pytest.mark.parametrize("redacted", [True, False], ids=["redacted", "unredacted"])
+    @pytest.mark.parametrize("kind", CLAIMING)
+    async def test_a_claim_that_fails_on_the_second_card(self, kind, redacted, tmp_path, monkeypatch):
+        """Rule 19: the resume whose second claim fails acts on neither card and leaves both free, so a later resume
+        decides on both as if its answers never came (review: the first card stayed claimed, and never ran)."""
+        agent, inner, provider = self._setup(kind, tmp_path, redacted)
+        first = await _run(agent, prompt="pay")
+        cards = [event.approval_id for event in _approvals(first)]
+        assert len(cards) == 2
+        real = provider.claim_approval.__func__
+        calls = {"n": 0}
+
+        async def flaky(cls, *args):
+            calls["n"] += 1
+            if calls["n"] == 2:
+                raise RuntimeError("database is locked")
+            return await real(cls, *args)
+
+        monkeypatch.setattr(provider, "claim_approval", classmethod(flaky))
+        _again()
+        await _run(agent, prompt="pay", parent_id=_final(first).run_id, resume=dict.fromkeys(cards, True))
+
+        monkeypatch.setattr(provider, "claim_approval", classmethod(real))
+        _again()
+        await _run(agent, prompt="pay", parent_id=_final(first).run_id, resume=dict.fromkeys(cards, True))
+        assert sorted(inner.made) == [CARD, CARD + "-2"]
+
+    @pytest.mark.parametrize("redacted", [True, False], ids=["redacted", "unredacted"])
+    @pytest.mark.parametrize("kind", CLAIMING)
+    async def test_a_run_that_loses_one_card(self, kind, redacted, tmp_path):
+        """P answers the second card only (its charge runs, the first is asked again); Q, a resume of the first turn,
+        answers both and loses the second; R, a resume of P, answers the first: each charge runs once (review: Q
+        kept the first card claimed and stopped, and R lost it, so it never ran)."""
+        agent, inner, _ = self._setup(kind, tmp_path, redacted)
+        first = await _run(agent, prompt="pay")
+        by_card = {event.input["card"]: event.approval_id for event in _approvals(first)}
+        c1, c2 = by_card[CARD], by_card[CARD + "-2"]
+        _again()
+        p = await _run(agent, prompt="pay", parent_id=_final(first).run_id, resume={c2: True})
+        assert inner.made == [CARD + "-2"] and [event.approval_id for event in _approvals(p)] == [c1]
+        _again()
+        await _run(agent, prompt="pay", parent_id=_final(first).run_id, resume={c1: True, c2: True})
+        _again()
+        await _run(agent, prompt="pay", parent_id=_final(p).run_id, resume={c1: True})
+        assert sorted(inner.made) == [CARD, CARD + "-2"]
+
+
+class TestACallToldItDidNotRun:
+    """Rule 9: a call refused elsewhere (the model is told it did not run) is decided on there, answered or not: its
+    cards are claimed, so a resume in the process that holds it does not run it after (review: a card it was not
+    answered on stayed free, and the call ran here after the other run told its model it had not)."""
+
+    @pytest.mark.parametrize("kind", CLAIMING)
+    async def test_then_an_approval_here(self, kind, tmp_path, monkeypatch):
+        charges = _Charges()
+        agent = _agent(_provider(kind, tmp_path), charges, model=_answering_model(_batch_of_two()))
+        first = await _run(agent, prompt="pay")
+        cards = {event.input["card"]: event.approval_id for event in _approvals(first)}
+        held = waiting_calls._HELD
+        _elsewhere(monkeypatch)
+        _again()
+        told = await _run(agent, prompt="pay", parent_id=_final(first).run_id, resume={cards["plain"]: True})
+        assert [event.status.reason for event in _refused(told)] == ["arguments_redacted"]
+        assert charges.made == ["plain"]
+
+        monkeypatch.setattr(waiting_calls, "_HELD", held)
+        _again()
+        here = await _run(agent, prompt="pay", parent_id=_final(first).run_id, resume={cards[CARD]: True})
+        assert CARD not in charges.made
         assert _final(here).status.reason == "approval_already_claimed"
 
 

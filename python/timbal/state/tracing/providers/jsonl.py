@@ -245,6 +245,33 @@ class JsonlTracingProvider(TracingProvider):
 
     @classmethod
     @override
+    async def release_approval(cls, parent_id: str | None, approval_id: str, run_id: str) -> None:
+        """Remove ``run_id``'s claim of ``(parent_id, approval_id)`` from the sidecar file, if it holds it."""
+        if parent_id is None or cls._path is None:
+            return
+
+        def _release() -> None:
+            claims_path = cls._approval_claims_path()
+            lock_path = cls._approval_claims_lock_path()
+            if not claims_path.exists():
+                return
+            with lock_path.open("a+", encoding="utf-8") as lock_file, _file_lock(lock_file):
+                try:
+                    claims = json.loads(claims_path.read_text(encoding="utf-8"))
+                except (FileNotFoundError, json.JSONDecodeError):
+                    return
+                key = f"{parent_id}:{approval_id}"
+                if (claims.get(key) or {}).get("claimed_by_run_id") != run_id:
+                    return
+                del claims[key]
+                tmp_path = claims_path.with_suffix(claims_path.suffix + ".tmp")
+                tmp_path.write_text(json.dumps(claims, sort_keys=True), encoding="utf-8")
+                tmp_path.replace(claims_path)
+
+        await asyncio.to_thread(_release)
+
+    @classmethod
+    @override
     async def _store(cls, run_context: "RunContext") -> None:
         """Append the current run's trace as a JSON line.
 
