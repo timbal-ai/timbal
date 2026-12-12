@@ -3227,10 +3227,17 @@ class VoiceSession:
             and self._last_partial_at > self._taken_commit_at
             and now - self._commit_event_at < self.CALL_ENDING_LEFT_REPLY_SECS
             and _goes_on_past(partial, dropped)
-            # Unless what it goes on with is more of an answer to the agent's goodbye or handoff («bye bye» in «okay
-            # bye bye» past «Okay.»), read as the wait reads the caller (``_caller_retracted_since``): no request is
-            # coming. Those words alone: all of «vale no» reads as an answer, «no» past «Vale.» takes the end back.
-            and not _answers_farewell(" ".join(_words_past(partial, dropped) or ()), self._hangup_line())
+            # Unless it answers the agent's goodbye or handoff, read as the wait reads the caller
+            # (``_caller_retracted_since``): no request is coming. A goodbye all of it is ends the call however it goes
+            # on («bye take care» past «Bye.»). One still pending is read by the words past the commit: «bye bye» in
+            # «okay bye bye» past «Okay.» answers, «no» in «vale no» past «Vale.» takes the end back.
+            and not (
+                _answers_farewell(partial, self._hangup_line())
+                and (
+                    _hangup_utterance_kind(partial) != "pending"
+                    or _answers_farewell(" ".join(_words_past(partial, dropped) or ()), self._hangup_line())
+                )
+            )
             and not _likely_stt_echo(partial, self._hangup_echo_reference())
         ):
             # The last commit, dropped (an answer to the goodbye, a backchannel), is the start of what the caller

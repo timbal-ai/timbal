@@ -3375,8 +3375,9 @@ class TestAReplyLeftWhileTheCallEnds:
     # that does not wait for it (about 0.3 s with the tail below): ``HOLD_BOUND`` where the case tells the two apart.
     SHORT_BOUND = 0.5
     HOLD_BOUND = 1.0
-    # An idle prompt, then the idle hangup, end a call a reply held for good: soon, and the prompt first.
-    USER_IDLE = {"timeout_secs": 0.3, "text": "¿Sigue ahí?", "max_count": 1, "hangup_after_secs": 0.7}
+    # An idle prompt, then the idle hangup, end a call a reply held for good: soon, and the prompt first, about 0.8 s
+    # before the hangup. At 0.7 s that was 0.15 s to 0.4 s, which a slow runner's late timers can take.
+    USER_IDLE = {"timeout_secs": 0.3, "text": "¿Sigue ahí?", "max_count": 1, "hangup_after_secs": 1.2}
 
     async def _ending(
         self,
@@ -3812,11 +3813,15 @@ class TestAReplyLeftWhileTheCallEnds:
                     ("gracias adios", "Gracias."),
                     ("vale vale", "Vale."),
                     ("sí sí", "Sí."),
+                    # The words past the goodbye are no goodbye of their own, but the whole partial is one.
+                    ("bye take care", "Bye."),
+                    ("adiós muchas gracias", "Adiós."),
+                    ("okay bye then", "Okay, bye."),
                 )
                 for filtered in (False, True)
             ),
-            # Over a handoff the session drops these as backchannels; «Gracias.» is a turn, and so is «Okay.» after
-            # «okay bye bye» unless filtered.
+            # Over a handoff the session drops these as backchannels; «Gracias.» and «Bye.» are turns, and so is
+            # «Okay.» after «okay bye bye» unless filtered.
             *(("transfer", "vale vale", "Vale.", filtered) for filtered in (False, True)),
             *(("transfer", "sí sí", "Sí.", filtered) for filtered in (False, True)),
             ("transfer", "okay bye bye", "Okay.", True),
