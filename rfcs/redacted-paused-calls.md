@@ -2,6 +2,7 @@
 
 Status: **draft, for a decision**.
 Written against #402 at `a8c2d0d3` (frozen after seven review rounds) and `main` at `85367a0a`, on 2026-12-11.
+Revised on 2026-12-12: what other frameworks do, options C and D, measured costs, and backend changes.
 Follow-ups already filed from #402 are in #406.
 
 ## Decision in brief
@@ -16,6 +17,10 @@ which found a real bug. Two things in its design produced almost all of them:
 2. **What a process holds in memory splits every case in two.** Each way of resuming behaves one way in the process
    that paused the turn and another way everywhere else.
 
+Underneath both: Timbal resumes from its trace store, so a redactor meant for observability also redacts the state a
+resume needs. None of the frameworks surveyed below does that: they keep the state they resume from apart from the
+traces they mask.
+
 This RFC proposes:
 
 - **Option B, sealed arguments (recommended):** store each waiting call's arguments encrypted under a deployment key,
@@ -23,6 +28,11 @@ This RFC proposes:
   key, a changed call is refused everywhere, and there is no process memory at all.
 - **Option A, let the gate decide:** keep #402's process memory, but move both "give back" and "refuse" into the
   call's own execution, so its gate's claim is the only one. This is the fallback if sealed storage is not acceptable.
+- **Option D, keep secrets out of the model's calls (a complement):** for card numbers and credentials, the model
+  passes a reference and the tool resolves it when it runs, so nothing in a gated call needs redacting.
+- **Option C, a resume state apart from the trace (3.0, only if measured):** B extended from waiting calls to the
+  whole conversation and session data. The cleanest end state, but most of its value over B is in later turns' history
+  and prompt caching, which should be measured first.
 
 Either way, merge #402 first. A safe refusal is far better than `main`, which runs tools on placeholders. Nothing is
 published from `main` until 3.0, so changing #402's behaviour later breaks no released user.
@@ -41,6 +51,33 @@ A resumed turn runs its waiting tool calls with the arguments it reads back from
 
 This affects every way of resuming: `parent_id` + `resume=`, HTTP `/run` and `/stream`, a durable `ChatSession`, a
 `suspend()` question, a slash command, and a caller's own `messages=`.
+
+## What other frameworks do
+
+From their documentation:
+
+- **LangGraph.** Interrupts resume from checkpoints, which hold the full state. To protect them,
+  [`EncryptedSerializer`](https://reference.langchain.com/python/langgraph.checkpoint/serde/encrypted/EncryptedSerializer)
+  encrypts checkpoints at rest (AES). On LangSmith deployments, setting `LANGGRAPH_AES_KEY` does it for every
+  checkpoint, and a [custom encryption module](https://docs.langchain.com/langsmith/custom-encryption) supports
+  per-tenant keys or a key service. Tracing is a separate system.
+- **Temporal.** Workflow state is stored in full. A [payload codec](https://docs.temporal.io/payload-codec) encrypts
+  every payload in the application's own process, so the server only holds ciphertext and the keys stay with the
+  application. The web UI and CLI call a [codec server](https://docs.temporal.io/self-hosted-guide/data-encryption)
+  that the application hosts, to show decrypted values to authorized viewers. Nothing is encrypted by default.
+- **OpenAI Agents SDK.** A paused run is a `RunState` the application serializes itself and stores where it likes,
+  then resumes once the interruptions are approved or rejected
+  ([human-in-the-loop](https://openai.github.io/openai-agents-python/human_in_the_loop)).
+- **Pydantic AI** ([deferred tools](https://ai.pydantic.dev/deferred-tools)) **and the Vercel AI SDK**
+  ([tool approvals](https://ai-sdk.dev/docs/agents/tool-approvals)). A pause ends the run with the pending approvals,
+  identified by tool call id. The application resumes by sending the message history back with the answers. It owns
+  that history; the frameworks do not redact it.
+- **Langfuse** ([masking](https://langfuse.com/docs/observability/features/masking)). Masking is a function the SDK
+  runs over trace data before export. It changes only what Langfuse stores; the application keeps the raw data.
+
+The pattern: the state a run resumes from keeps the real values, encrypted where that matters, and redaction applies
+to observability only. Timbal uses one store for both. That is why a redactor breaks resumes here, and also why other
+code has to cope with a store that hands back altered values (prompt sections' `_pin_as_written`, for example).
 
 ## What #402 does, and what it costs
 
@@ -207,18 +244,105 @@ call exactly as made, and the redacted path differs from `main` in one step: put
 plus option A's refusal check, and then deleting #402's process memory and up-front claims. It ends with less code than
 A. The gate's claim is the only mechanism, apart from multi-card refusals.
 
+## Option C: a resume state apart from the trace
+
+B extended from the waiting calls' arguments to all the state a resume reads: the conversation memory and the session
+data. Sealed at a turn's end and at a pause (not at every mid-run save), next to the redacted trace. A deployment with
+no redactor needs none of it: its trace already is the state.
+
+**What it buys over B.**
+
+- Later turns read the real conversation. Today they load the redacted history: CLAUDE.md documents it as intended, so
+  this is a behaviour change, and with C it becomes a policy the application chooses (real or redacted history).
+- Warmer prompt caches in a redacting deployment (expected, not measured). Within a turn the model reads the live
+  memory, with the real values. The next turn loads the redacted history, so its prompt differs from the cached one
+  from the first redacted value on, and the cache is written again from there, once per redacted value.
+- Code that copes with a redacted store being read back as state could go: `_pin_as_written` for prompt sections, and
+  #402's `as_stored` sections.
+
+**What it costs over B.**
+
+- Every reader of memory or session data from the trace must prefer the sealed state: memory resolution
+  (`resolve_memory`, `_previous_memory`), prepared compaction records (`__prepared_compaction` in session data),
+  durable `ChatSession` recovery, and session keys such as `__loaded_tools` and `__prompt_sections`.
+- A wider exposure: the key plus the store reveal every redacted value of the conversation, not only waiting calls'
+  arguments.
+- One more copy of the conversation per turn in storage (see "Costs, measured").
+
+## Option D: keep secrets out of the model's calls
+
+For the most sensitive values, the standard practice is tokenization. The model never sees the value: it passes a
+reference (a payment-method id, a vault handle), and the tool resolves it when it runs. Then a gated call holds
+nothing that needs redacting, and the problem this RFC is about does not arise for those tools.
+
+- **Why it matters.** Storing card numbers, even encrypted, brings the store into PCI DSS scope. B and C store them
+  encrypted; D stores none.
+- **In Timbal.** A "secret reference" parameter type. The application registers the secret where it gets it (a form,
+  a vault, a payment provider) and the model sees a handle. The handler receives the value. Neither memory nor traces
+  hold it, and the approval card shows the handle or a masked display string.
+- **Limits.** It is application design plus a framework helper, not a fix for arbitrary redactors. A redactor that
+  masks an email address in `send_email(to=...)` still needs A or B.
+- **Effort.** A framework helper and application changes. No claim machinery.
+
+## Costs, measured
+
+Measured on an Apple Silicon Mac with `cryptography`'s `AESGCM` (AES-256-GCM), over JSON shaped like conversation
+memory. x86 servers with AES instructions are expected to be in the same range.
+
+| Size | Encrypt | Decrypt | Base64 (to store it in JSON) | JSON round trip (already paid today) |
+|---|---:|---:|---:|---:|
+| 100 KB | 0.02 ms | 0.02 ms | 0.1 ms | 0.4 ms |
+| 1 MB | 0.17 ms | 0.16 ms | 1.1 ms | 3.8 ms |
+| 10 MB | 2.4 ms | 1.9 ms | 11 ms | 49 ms |
+
+- **CPU.** Small next to what a save already costs: the JSON dump of the same data takes longer, and a save to the
+  platform is about 85 ms of network.
+- **Storage.** The sealed copy is a third larger than the plain data (base64). B seals only waiting calls' arguments,
+  which is tiny. C adds one copy of the conversation per turn; the trace already holds about one copy per model call
+  (82–92 % of a trace is model calls repeating their input, `rfcs/platform-trace-storage.md`).
+- **Import.** `cryptography` takes 48 ms to import cold. Import it only when keys are configured.
+- **Reads.** A resume already reads the root span and the pause record, so the sealed data comes back in the same
+  request, plus milliseconds to decrypt.
+- **Keys.** Load the key at startup (an environment variable or a mounted secret). Calling a cloud key service on every
+  save would add a network round trip each time.
+
+## Backend changes
+
+For B or C, the sealed data can be an opaque field inside the trace the platform already stores (the pause record, the
+root span). No new endpoint and no schema change. The platform needs:
+
+1. a key per app, from its secrets store into the runtime, with rotation;
+2. its UI and any indexing to ignore the field;
+3. nothing that decrypts on the server: the platform never sees plaintext, as with Temporal.
+
+Not checked here, since the platform's code is outside this repo: whether it parses or indexes root metadata, and any
+field size limits. A value that `_shrink` cuts after a 413 only fails closed.
+
+Optional and larger: a separate state store with its own retention and access control, or decrypted views in the UI
+(Temporal's codec-server model). Neither is needed for correctness.
+
 ## Comparison
 
-| | #402 as merged | A: gate decides | B: sealed arguments |
-|---|---|---|---|
-| Resume on another worker | Refused | Refused | Runs as made (with the key) |
-| Resume in the same process | Runs as made | Runs as made | Runs as made with the key; refused without |
-| Claim mechanisms | Gate's plus up-front | Gate's (plus multi-card refusals) | Gate's (plus multi-card refusals, keyless only) |
-| Process memory | Yes | Yes | None |
-| `release_approval` | Needed | Multi-card refusals only | Multi-card refusals only, unless question 4 drops it |
-| Values stored | Ids of changed calls | Same | Arguments, encrypted |
-| New configuration | None | None | Seal keys |
-| Main open question | None | `Cancel` semantics | Storing encrypted arguments |
+| | #402 as merged | A: gate decides | B: sealed arguments | C: sealed resume state |
+|---|---|---|---|---|
+| Resume on another worker | Refused | Refused | Runs as made (with the key) | Same as B |
+| Resume in the same process | Runs as made | Runs as made | Runs as made with the key; refused without | Same as B |
+| Later turns' history | Redacted | Redacted | Redacted | Real or redacted, by policy |
+| Claim mechanisms | Gate's plus up-front | Gate's (plus multi-card refusals) | Gate's (plus multi-card refusals, keyless only) | Same as B |
+| Process memory | Yes | Yes | None | None |
+| `release_approval` | Needed | Multi-card refusals only | Multi-card refusals only, unless question 4 drops it | Same as B |
+| Values stored | Ids of changed calls | Same | Arguments, encrypted | Conversation and session data, encrypted |
+| New configuration | None | None | Seal keys | Seal keys |
+| Timbal effort | Done | Moderate | Larger | Largest |
+| Main open question | None | `Cancel` semantics | Storing encrypted arguments | Worth it over B? |
+
+D is not in the table: it is a pattern for the most sensitive tools, used alongside A or B.
+
+| Goal | Option |
+|---|---|
+| Fix the bug with the least risk | B, or A if encrypted storage is not acceptable |
+| Strictest privacy (nothing stored, in any form) | D for payment and secret tools, A for the rest |
+| Cleanest architecture | C, if its gains over B are measured and wanted |
 
 ## Recommendation
 
@@ -229,7 +353,11 @@ A. The gate's claim is the only mechanism, apart from multi-card refusals.
    - then sealing and opening;
    - then delete `waiting_calls`' holding and the up-front claims, and `release_approval` if question 4 lets it go.
 4. If it may not, build A.
-5. Either way, agree the case list and a merge bar before the first review round: the rule #341 and #402 were frozen
+5. Consider D as a feature for payment and secret tools, whichever of A or B is built.
+6. Treat C as a 3.0 option. Measure the prompt-cache effect of redacted history on a redacting deployment first, and
+   decide whether later turns should see the real conversation. B's sealing and key handling are C's first slice, so
+   nothing of B is thrown away.
+7. Either way, agree the case list and a merge bar before the first review round: the rule #341 and #402 were frozen
    with at the end (only the PR's own regressions block; everything else goes to an issue).
 
 ## Open questions
@@ -242,3 +370,6 @@ A. The gate's claim is the only mechanism, apart from multi-card refusals.
    for the call? One key per call only protects the call if every gate inside it also checks that key, so it is not
    free either. Under A and B alike, this is what decides whether `release_approval` stays.
 5. Should exporters ever receive the sealed field, for example to replicate traces to a second store that resumes runs?
+6. How much does redacted history cost in prompt caching on a redacting deployment? This decides most of C's value.
+7. Should later turns see the real conversation (C), or is today's redacted history the behaviour we want?
+8. Should Timbal offer secret references (D), and which tools ship with them first (payments, credentials)?
