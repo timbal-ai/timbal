@@ -83,21 +83,6 @@ class TestReap:
         assert waiter.cancelled()
         assert child.cancelled()
 
-    async def test_a_worker_that_clears_its_cancellation_does_not_clear_the_waiters(self) -> None:
-        started = asyncio.Event()
-
-        async def worker() -> None:
-            started.set()
-            try:
-                await asyncio.Event().wait()
-            except asyncio.CancelledError:
-                asyncio.current_task().uncancel()
-
-        child = asyncio.create_task(worker())
-        waiter = await _cancel_once(asyncio.create_task(reap(child)), started)
-        assert child.done() and not child.cancelled()
-        assert waiter.cancelled()
-
     async def test_the_cancellation_of_the_task_waited_for_ends_there(self) -> None:
         other = _Unwinds()
         await asyncio.wait_for(other.started.wait(), DEADLINE)
@@ -112,20 +97,33 @@ class TestReap:
         waiter = await _cancel_once(asyncio.create_task(reap(other.task)), other.cancelled)
         assert waiter.cancelled()
 
-    async def test_one_the_task_waited_for_absorbs_goes_on_too(self) -> None:
-        started = asyncio.Event()
+    @pytest.mark.parametrize("clear_request", [False, True])
+    async def test_waiter_stays_cancelled_when_a_worker_absorbs_cancellation(self, clear_request: bool) -> None:
+        started, unwinding, finish = asyncio.Event(), asyncio.Event(), asyncio.Event()
 
         async def absorbs() -> str:
             started.set()
             try:
                 await asyncio.Event().wait()
             except asyncio.CancelledError:
+                if clear_request:
+                    asyncio.current_task().uncancel()
+                unwinding.set()
+                await finish.wait()
                 return "absorbed"
             return "done"
 
-        other = asyncio.create_task(absorbs())
-        waiter = await _cancel_once(asyncio.create_task(reap(other)), started)
-        assert other.result() == "absorbed"
+        child = asyncio.create_task(absorbs())
+        waiter = asyncio.create_task(reap(child))
+        try:
+            await asyncio.wait_for(started.wait(), DEADLINE)
+            waiter.cancel()
+            await asyncio.wait_for(unwinding.wait(), DEADLINE)
+            assert not waiter.done(), "the waiter must drain the worker before exiting"
+        finally:
+            finish.set()
+            await asyncio.wait_for(asyncio.gather(child, waiter, return_exceptions=True), DEADLINE)
+        assert child.result() == "absorbed"
         assert waiter.cancelled()
 
     async def test_a_cancelled_task_tearing_down_still_waits_its_tasks_out(self) -> None:
