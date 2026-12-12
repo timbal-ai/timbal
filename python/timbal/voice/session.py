@@ -4669,7 +4669,9 @@ class VoiceSession:
         self._consumed_utterance = (text or "").strip()
         self._consumed_utterance_at = now
         self._stale_commit_sent_at = max(self._stale_commit_sent_at, now)
-        self._last_commit_at = max(self._last_commit_at, now)
+        # A caller event: after the partial before it also in that partial's tick of a coarse clock, where ``now``
+        # would read as older, the caller still speaking (and a hangup taken back on the words just dropped).
+        self._last_commit_at = max(self._last_commit_at, self._event_stamp())
         self._dropped_commit_text = self._consumed_utterance
 
     def _is_replay_of_consumed(self, text: str) -> bool:

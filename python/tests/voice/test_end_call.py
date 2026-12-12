@@ -3437,15 +3437,22 @@ class TestAReplyLeftWhileTheCallEnds:
         """No reply was started on ``partial`` (Smart Turn off, or it did not fire), and the session drops ``final``
         after it. Returns when ``final`` was dropped, and when it was sent."""
         session, stt, events, call, tracker = await self._ending(ending, speculative=False, **config)
-        await stt.inject(TranscriptEvent(type="partial", text=partial))
-        await _until(lambda: session._latest_partial_text == partial)
-        # A dropped commit in the partial's own tick of the coarse clock reads as older than the partial
-        # (``_settle_consumed_commit`` stamps the clock), which takes the call's end back: the caller is speaking.
-        await _until(lambda: _session_now() > session._last_partial_at)
-        tracker.playing = False
+        # The partial alone takes the call's end back (the caller is speaking a request), so both come between two
+        # of the teardown's looks, 0.1 s apart: as the final comes on the heels of its partial.
+        looked = asyncio.Event()
+        release_left_reply = session._release_left_reply
+
+        async def look() -> None:
+            looked.set()
+            await release_left_reply()
+
+        session._release_left_reply = look  # type: ignore[method-assign]
+        await asyncio.wait_for(looked.wait(), timeout=5.0)
         sent = time.monotonic()
+        await stt.inject(TranscriptEvent(type="partial", text=partial))
         await stt.inject(TranscriptEvent(type="committed", text=final))
         await _until(lambda: session._dropped_commit_text == final and not session._caller_commit_undecided())
+        tracker.playing = False
         return session, stt, events, call, sent
 
     @pytest.mark.parametrize(
@@ -3648,8 +3655,6 @@ class TestAReplyLeftWhileTheCallEnds:
         await _until(lambda: not session._is_speaking and not session._active_turn_user_text)
         await stt.inject(TranscriptEvent(type="partial", text="okay so"))
         await _until(lambda: session._latest_partial_text == "okay so")
-        # In the coarse clock's same tick as the hangup, the dropped commit would not read as after it.
-        await _until(lambda: _session_now() > session._last_partial_at)
         tracker.playing = False
         await session._maybe_start_speculative("okay so", source="smart_turn")
         await _until(lambda: session._speculative_attempt is not None and session._is_speaking)
