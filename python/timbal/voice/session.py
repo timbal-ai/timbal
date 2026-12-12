@@ -792,10 +792,11 @@ _CLAUSE_BREAK_RE = re.compile(r"[.,;:!¡…\n]+")
 _PARA_DE_COMMAND_RE = re.compile(
     r"\bpara de (?!(?:ante)?ayer\b)(?:una vez|[a-z]*[aei]r(?:me|te|se|nos|os|les?)?(?:l[oa]s?)?)\b"
 )
-# Consume "para un momento" as one phrase so "un momento" cannot independently
-# retract the hangup when it is a duration ("solo era para un momento").
+# A break after "para" leaves a complete stop command. A break after "un"
+# can be a hesitation within a request or a duration ("solo era para un… momento").
 _HANGUP_PAUSE_RE = re.compile(
-    r"\b(?:para(?: un (?:segundo|segundito|instante|minuto|momento|momentito))?|un momento)\b"
+    r"\b(?:para(?P<duration> un\s+(?:segundo|segundito|instante|minuto|momento|momentito))?"
+    r"|(?P<hold>un\s+momento))\b"
 )
 _PAUSE_LEAD_RE = re.compile(r"\b(?:por favor|porfa|oye|eh|pero|no|mira|perdon|perdona|disculpa|a ver)$")
 # The word before a closing goodbye that makes it a mention of one, not a goodbye:
@@ -896,22 +897,24 @@ def _has_hangup_retract(text: str, norm: str) -> bool:
         return True
     if not _hangup_marker_in(norm, "para") and not _hangup_marker_in(norm, "un momento"):
         return False
-    for clause in _CLAUSE_BREAK_RE.split(text):
-        words = _normalize_spoken(clause)
-        if _PARA_DE_COMMAND_RE.search(words):
+    if _PARA_DE_COMMAND_RE.search(norm):
+        return True
+    # A hesitation can split a phrase ("Un… momento"). Keep clause breaks as
+    # whitespace inside the match and as boundaries for its surrounding words.
+    clauses = (_normalize_spoken(part) for part in _CLAUSE_BREAK_RE.split(text))
+    words = "\n".join(clause for clause in clauses if clause)
+    for pause in _HANGUP_PAUSE_RE.finditer(words):
+        if pause["hold"]:
             return True
-        for pause in _HANGUP_PAUSE_RE.finditer(words):
-            if pause[0] == "un momento":
-                return True
-            # "Oye para un segundo" is a request. "Solo era para un segundo"
-            # describes a duration, even when the next word is a goodbye.
-            lead = words[: pause.start()].strip()
-            if pause[0] != "para" and lead and not (_PAUSE_LEAD_RE.search(lead) or _is_ack_only(lead)):
-                continue
-            # A following noun can make "para" a preposition ("para un segundo pedido").
-            tail = _drop_hangup_politeness(words[pause.end() :])
-            if not tail or _is_hangup_goodbye(tail) or (pause[0] != "para" and tail.startswith("que ")):
-                return True
+        # "Oye para un segundo" is a request. "Solo era para un segundo"
+        # describes a duration, even when the next word is a goodbye.
+        lead = words[: pause.start()].rpartition("\n")[2].strip()
+        if pause["duration"] and lead and not (_PAUSE_LEAD_RE.search(lead) or _is_ack_only(lead)):
+            continue
+        # A following noun can make "para" a preposition ("para un segundo pedido").
+        tail = _drop_hangup_politeness(words[pause.end() :].partition("\n")[0])
+        if not tail or _is_hangup_goodbye(tail) or (pause["duration"] and tail.startswith("que ")):
+            return True
     return False
 
 

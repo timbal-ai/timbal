@@ -885,6 +885,7 @@ class TestCommitHangup:
             ("Te llamaba solo para un instante, hasta luego.", True),
             ("Me queda saldo para un minuto adiós", True),
             ("Era para un momento. Adiós.", True),
+            ("Era para un… momento. Adiós.", True),
             ("Lo guardo para de camino a casa. Adiós.", True),
             ("Lo programé para de hoy en ocho, hasta luego.", True),
             ("Son las cifras para de ayer a hoy. Adiós.", True),
@@ -893,6 +894,7 @@ class TestCommitHangup:
             ("See you soon!", True),
             ("See you later, thanks.", True),
             ("Para, adiós.", False),
+            ("Para. Un segundo pedido. Adiós.", False),
             ("Para ya. Hasta luego.", False),
             ("Para un momento, adiós.", False),
             ("Por favor para de hablar. Adiós.", False),
@@ -906,6 +908,8 @@ class TestCommitHangup:
             ("Para un momento que te pregunto. Adiós.", False),
             ("A ver para un segundo, adiós.", False),
             ("Un momento. Adiós.", False),
+            ("Un, momento. Adiós.", False),
+            ("Era para un momento. Un… momento, adiós.", False),
             ("Para de una vez. Adiós.", False),
             ("Me estás interrumpiendo para de hablar. Adiós.", False),
             ("Oye para de repetírmelo, adiós.", False),
@@ -975,6 +979,22 @@ _HANGUP_FILLER = {
 
 
 class TestHangupUtterance:
+    @pytest.mark.parametrize("gap", [", ", "…", "... ", ", … "])
+    @pytest.mark.parametrize(
+        ("utterance", "kind"),
+        [
+            ("Por favor un{}momento. Adiós.", "retract"),
+            ("Para un{}momento, hasta luego.", "retract"),
+            ("Te lo agradezco. Para un{}segundo adiós", "retract"),
+            ("Oye para de{}hablar. Adiós.", "retract"),
+            ("Era solo para un{}momento. Adiós.", "goodbye"),
+            ("Es para un{}segundo pedido. Adiós.", "goodbye"),
+            ("Lo guardo para de{}camino a casa. Adiós.", "goodbye"),
+        ],
+    )
+    def test_hesitation_within_a_phrase_preserves_its_meaning(self, utterance: str, gap: str, kind: str) -> None:
+        assert _hangup_utterance_kind(utterance.format(gap)) == kind
+
     @pytest.mark.parametrize(
         ("text", "kind"),
         [
@@ -1091,7 +1111,9 @@ class TestHangupFillerAndRearm:
         assert await session.commit_hangup() is True
         assert session._end_call_task is not None
 
-    @pytest.mark.parametrize("text", ["Wait. One more thing.", "Por favor para de hablar. Adiós."])
+    @pytest.mark.parametrize(
+        "text", ["Wait. One more thing.", "Por favor para de hablar. Adiós.", "Un… momento. Adiós."]
+    )
     async def test_wait_partial_cancels_commit(self, text: str) -> None:
         session, _stt, _tts = _session(_Model(), hangup_grace_secs=1.0)
 
