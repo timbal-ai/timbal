@@ -325,7 +325,9 @@ agent = Agent(
 
 `number` is what the carrier dials: a phone number in E.164, or a `sip:` address. `session.can_transfer` is true when the call's transport knows how to transfer it. The Twilio and Telnyx routes do when the carrier's API credentials are set (see [Transports](/voice/transports#twilio-and-telnyx)); a browser call never does, and there `transfer_call` raises `RuntimeError`.
 
-A new request from the caller before the transfer keeps the call with the agent ("wait, one more thing"). A short acknowledgement or a goodbye does not ("okay, thanks"), and neither does a later `end_call()`: the caller was told they are being put through. Calling `transfer_call` again while one waits changes the number.
+A new request from the caller before the transfer keeps the call with the agent ("wait, one more thing"). A short acknowledgement, a goodbye ("okay, thanks") or a later `end_call()` leaves the transfer in place.
+
+While the handoff message is playing, calling `transfer_call` again changes the destination and returns the same future. Once the carrier request starts, repeating the same destination returns the original future. Changing the destination at that point raises `RuntimeError`.
 
 `transfer_call` returns a future with what became of it: `"transferred"`, `"cancelled"` (the caller asked for something else first), `"closed"` (the call ended first) or `"failed"` (the carrier refused; logged as `call_transfer_failed`). After a failure the call is still with the agent, which has said it would transfer it. Tell it so:
 

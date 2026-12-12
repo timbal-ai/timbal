@@ -518,20 +518,20 @@ def _sanitize_entity_patience(updates: dict[str, Any]) -> None:
         del updates["entity_patience_secs"]
 
 
-def _drop_invalid_client_language(server: VoiceConfig, updates: dict[str, Any]) -> None:
+def _drop_invalid_client_transcription(server: VoiceConfig, updates: dict[str, Any]) -> None:
     """Drop a hello that would send a hint the resolved transcriber rejects.
 
     ``model_copy`` does not re-run ``VoiceConfig`` validators. An untrusted
     ``language`` of ``ca`` on Flux multilingual used to replace a valid agent
     hint. A bad value is removed and the agent's language stays. A provider
-    switch that would make the agent's language or ``stt_languages`` illegal
+    switch that would make the agent's language, ``stt_languages`` or keyterms illegal
     is removed too. This does not raise: the call still starts.
 
     The least is dropped, in this order: nothing; the hello's language; the
     hello's transcriber (``stt_provider`` and ``stt_model`` together), keeping
     its language for the agent's transcriber; both.
     """
-    from ..voice.config import flux_transcription_error
+    from ..voice.config import accepts_keyterms, flux_transcription_error
     from ..voice.language import normalize_language_tag
 
     if "language" in updates:
@@ -542,6 +542,22 @@ def _drop_invalid_client_language(server: VoiceConfig, updates: dict[str, Any]) 
             del updates["language"]
         else:
             updates["language"] = tag
+
+    if server.keyterms and ("stt_provider" in updates or "stt_model" in updates):
+        # A provider-only switch can leave a foreign model id. Check the actual
+        # adapter and model (e.g. Nova-3 for a switch from Flux to deepgram-nova).
+        from ..voice.deepgram import effective_stt_model, resolve_stt, stt_provider_id
+
+        model = str(updates.get("stt_model", server.stt_model) or "")
+        try:
+            stt = resolve_stt(str(updates.get("stt_provider", server.stt_provider) or ""), model=model)
+            compatible = accepts_keyterms(stt_provider_id(stt), effective_stt_model(stt, model) or "")
+        except ValueError:
+            compatible = False
+        if not compatible:
+            logger.info("voice_client_stt_rejected", reason="incompatible keyterms")
+            updates.pop("stt_provider", None)
+            updates.pop("stt_model", None)
 
     def _error(*, keep_language: bool, keep_stt: bool) -> str | None:
         hello = updates if keep_stt else {}
@@ -675,7 +691,7 @@ def merge_client_voice_overrides(server_defaults: VoiceConfig, client: dict[str,
         _merge_client_greeting(server_defaults, updates, "outbound_greeting")
     if "user_idle" in updates:
         _merge_client_user_idle(server_defaults, updates)
-    _drop_invalid_client_language(server_defaults, updates)
+    _drop_invalid_client_transcription(server_defaults, updates)
     # ``model_copy`` marks every update key as set, so a client ``""`` on
     # ``outbound_greeting`` reads as "declared: silence" in
     # :func:`greeting_for_direction`, exactly like the agent's own ``""``.
@@ -1171,7 +1187,7 @@ def build_voice_session(
         resolve_stt,
         stt_provider_id,
     )
-    from ..voice.providers import AudioInputConfig, AudioOutputConfig, resolve_tts
+    from ..voice.providers import AudioInputConfig, AudioOutputConfig, is_gemini_tts_provider, resolve_tts
     from ..voice.turn_detection import ProviderTurnDetector, resolve_turn_detector
 
     merged = merge_client_voice_overrides(defaults, client_config)
@@ -1244,9 +1260,10 @@ def build_voice_session(
         # ElevenLabs and Deepgram forward unknown keys into their query string: what a call set for Gemini
         # (``language_code``, ``accent``) and a Gemini agent's ``director_notes``, ``prefetch`` and ``hold_ms``
         # must not reach them. An agent of theirs keeps the ``language_code`` it set for its own provider.
+        gemini_defaults = is_gemini_tts_provider(defaults.tts_provider)
         for key in _GEMINI_TTS_KEYS:
             tts_extra.pop(key, None)
-            if defaults.tts_provider != "gemini" and isinstance(defaults.tts_extra, dict) and key in defaults.tts_extra:
+            if not gemini_defaults and isinstance(defaults.tts_extra, dict) and key in defaults.tts_extra:
                 tts_extra[key] = defaults.tts_extra[key]
     if stt_native_eou:
         # Scribe-tuned VAD knobs don't apply to a provider-side turn machine

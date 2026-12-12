@@ -219,6 +219,99 @@ class TestFluxEventMapping:
         assert stt.patient_thresholds_live is False
         assert len(stt._ws.sent) == 3
 
+    async def test_configure_cancelled_before_the_wire_never_waits_for_an_answer(self) -> None:
+        stt = DeepgramFluxSTT()
+        stt._ws = _FakeWs()
+        async with stt._wire_lock:
+            send = asyncio.create_task(stt.configure_turn(eot_threshold=1.0, patient=True))
+            await asyncio.sleep(0)
+            send.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await send
+        assert await stt.configure_turn(eot_threshold=0.8)
+        assert [json.loads(raw)["thresholds"] for raw in stt._ws.sent] == [{"eot_threshold": 0.8}]
+        await stt._handle_message({"type": "ConfigureSuccess"})
+        assert stt._configure_unanswered == 0
+
+    async def test_configure_waiting_for_audio_cannot_overwrite_a_later_patch(self) -> None:
+        started, release = asyncio.Event(), asyncio.Event()
+
+        class Draining(_FakeWs):
+            async def send(self, payload) -> None:
+                await super().send(payload)
+                started.set()
+                await release.wait()
+
+        stt = DeepgramFluxSTT()
+        stt._ws = Draining()
+        async with stt._wire_lock:
+            first = asyncio.create_task(stt.configure_turn(eot_threshold=0.7))
+            second = asyncio.create_task(stt.configure_turn(eot_threshold=0.8))
+            await asyncio.sleep(0)
+        await asyncio.wait_for(started.wait(), timeout=2.0)
+        third = asyncio.create_task(stt.configure_turn(eot_threshold=0.9))
+        await asyncio.sleep(0)
+        release.set()
+        await asyncio.gather(first, second, third)
+        await stt._handle_message({"type": "ConfigureSuccess"})
+        assert [json.loads(raw)["thresholds"]["eot_threshold"] for raw in stt._ws.sent] == [0.7, 0.9]
+        await stt._handle_message({"type": "ConfigureSuccess"})
+
+    async def test_configure_cancelled_during_drain_keeps_its_answer_window(self) -> None:
+        sent = asyncio.Event()
+
+        class Draining(_FakeWs):
+            async def send(self, payload) -> None:
+                await super().send(payload)
+                sent.set()
+                await asyncio.Event().wait()
+
+        stt = DeepgramFluxSTT()
+        stt._ws = Draining()
+        send = asyncio.create_task(stt.configure_turn(eot_threshold=1.0, patient=True))
+        await asyncio.wait_for(sent.wait(), timeout=2.0)
+        send.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await send
+        assert stt._configure_timeout is not None
+        await stt._handle_message({"type": "ConfigureSuccess"})
+        assert stt.patient_thresholds_live
+        assert stt._configure_unanswered == 0
+
+    @pytest.mark.parametrize("patient", [True, False])
+    async def test_waiting_threshold_patches_keep_other_fields(self, patient) -> None:
+        stt = DeepgramFluxSTT()
+        stt._ws = _FakeWs()
+        stt._input_config = AudioInputConfig(model="flux-general-multi")
+        await stt.update_keyterms(["Acme"])
+        eot = 1.0 if patient else 0.8
+        await stt.configure_turn(eager_eot_threshold=0.9, eot_timeout_ms=2000)
+        await stt.configure_turn(eot_threshold=eot, patient=patient)
+        await stt.configure_turn(eot_timeout_ms=3000)
+        await stt._handle_message({"type": "ConfigureSuccess"})
+        assert json.loads(stt._ws.sent[-1])["thresholds"] == {
+            "eot_threshold": eot,
+            "eager_eot_threshold": min(0.9, eot),
+            "eot_timeout_ms": 3000,
+        }
+        await stt._handle_message({"type": "ConfigureSuccess"})
+        assert stt.patient_thresholds_live is patient
+
+    async def test_restore_retry_merges_with_a_queued_timeout_change(self) -> None:
+        stt = DeepgramFluxSTT()
+        stt._ws = _FakeWs()
+        await stt.configure_turn(eot_threshold=1.0, patient=True)
+        await stt._handle_message({"type": "ConfigureSuccess"})
+        await stt.configure_turn(eot_timeout_ms=2500)
+        await stt._handle_message({"type": "ConfigureSuccess"})
+        assert stt.patient_thresholds_live
+        await stt.configure_turn(eot_threshold=0.8, eot_timeout_ms=2000)
+        await stt.configure_turn(eot_timeout_ms=3000)
+        await stt._handle_message({"type": "ConfigureFailure", "description": "invalid"})
+        assert json.loads(stt._ws.sent[-1])["thresholds"] == {"eot_threshold": 0.8, "eot_timeout_ms": 3000}
+        await stt._handle_message({"type": "ConfigureSuccess"})
+        assert not stt.patient_thresholds_live
+
     async def test_a_failed_send_does_not_block_later_configures(self) -> None:
         class _BrokenOnceWs(_FakeWs):
             broken = True

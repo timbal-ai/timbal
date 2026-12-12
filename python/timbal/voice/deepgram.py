@@ -87,6 +87,20 @@ class _PendingConfigure:
     patient: bool = False
     attempts: int = 0
 
+    def followed_by(self, newer: _PendingConfigure) -> _PendingConfigure:
+        """Vocabulary and language hints replace whole lists. Turn settings are patches."""
+        if self.kind != "thresholds":
+            return newer
+        patch = newer.body["thresholds"]
+        thresholds = self.body["thresholds"] | patch
+        if "eager_eot_threshold" in thresholds and "eot_threshold" in thresholds:
+            thresholds["eager_eot_threshold"] = min(thresholds["eager_eot_threshold"], thresholds["eot_threshold"])
+        return dataclasses.replace(
+            newer,
+            body={"thresholds": thresholds},
+            patient=newer.patient if "eot_threshold" in patch else self.patient,
+        )
+
 
 # How long a sent Configure has waited for its answer (``_SentConfigure.expired``).
 _IN_FLIGHT = 0  # its first answer window is open
@@ -386,17 +400,6 @@ class _DeepgramSTTBase(SpeechToText):
             with contextlib.suppress(Exception):
                 await self._ws.send(json.dumps(payload))
 
-    async def _try_send_json(self, payload: dict[str, Any]) -> bool:
-        async with self._wire_lock:
-            if self._ws is None:
-                return False
-            try:
-                await self._ws.send(json.dumps(payload))
-            except Exception as e:  # noqa: BLE001 — a dead socket is reported by the receive loop
-                logger.warning("dg_flux_configure_send_failed", error=str(e))
-                return False
-            return True
-
     @property
     def _configure_inflight(self) -> _PendingConfigure | None:
         """The message whose first answer window is open, if any."""
@@ -415,17 +418,40 @@ class _DeepgramSTTBase(SpeechToText):
         False when it could not be sent (no socket, a failed send); True once
         it is on the wire or waiting its turn.
         """
-        message = _PendingConfigure(kind=kind, body=body, patient=patient)
-        if self._configure_unanswered:
-            self._configure_waiting[kind] = message
-            return True
-        return await self._send_configure(message)
+        return await self._send_configure(_PendingConfigure(kind=kind, body=body, patient=patient))
 
-    async def _send_configure(self, message: _PendingConfigure) -> bool:
-        entry = _SentConfigure(message)
-        # Recorded before the send: its answer can be read while ``send`` is still draining.
-        self._configure_sent.append(entry)
-        sent = await self._try_send_json({"type": "Configure", **message.body})
+    def _queue_configure(self, message: _PendingConfigure, *, retry: bool = False) -> None:
+        queued = self._configure_waiting.get(message.kind)
+        if queued is not None:
+            message = message.followed_by(queued) if retry else queued.followed_by(message)
+        self._configure_waiting[message.kind] = message
+
+    async def _send_configure(self, message: _PendingConfigure | None = None, *, force: bool = False) -> bool:
+        # Serialize queue decisions with writes so a later patch cannot overtake
+        # one waiting behind mic audio. Cancellation here leaves no entry to time out.
+        async with self._wire_lock:
+            if message is not None and (self._configure_unanswered or self._configure_waiting):
+                self._queue_configure(message)
+                return True
+            if message is None:
+                if not self._can_send_next_configure(force):
+                    return True
+                message = self._configure_waiting.pop(next(iter(self._configure_waiting)))
+            if self._ws is None:
+                return False
+            entry = _SentConfigure(message)
+            # Record before send. An answer can arrive while the socket drains.
+            self._configure_sent.append(entry)
+            try:
+                await self._ws.send(json.dumps({"type": "Configure", **message.body}))
+                sent = True
+            except asyncio.CancelledError:
+                # The frame may already be on the wire. Bound the wait for its answer.
+                self._sync_configure_timer()
+                raise
+            except Exception as e:
+                logger.warning("dg_flux_configure_send_failed", error=str(e))
+                sent = False
         if entry not in self._configure_sent:
             # Answered while the send drained: already settled, nothing left to wait for.
             return sent
@@ -551,21 +577,16 @@ class _DeepgramSTTBase(SpeechToText):
         return self._configure_sent[0], len(self._configure_sent) == 1
 
     def _settle_thresholds(self, ok: bool, msg: dict[str, Any], message: _PendingConfigure, *, sole: bool) -> None:
-        if message.kind != "thresholds":
+        if message.kind != "thresholds" or "eot_threshold" not in message.body["thresholds"]:
             return
         if ok:
             if sole and not _configure_thresholds(msg):
                 # A success that reports no thresholds stands for this message's
                 # only when no other one could have received it.
                 self.patient_thresholds_live = message.patient
-        elif (
-            not message.patient
-            and self.patient_thresholds_live
-            and message.attempts == 0
-            and "thresholds" not in self._configure_waiting
-        ):
+        elif not message.patient and self.patient_thresholds_live and message.attempts == 0:
             # A rejected restore leaves the patient thresholds applied. Try once more.
-            self._configure_waiting["thresholds"] = dataclasses.replace(message, attempts=1)
+            self._queue_configure(dataclasses.replace(message, attempts=1), retry=True)
 
     def _apply_configure_success(self, msg: dict[str, Any]) -> None:
         thresholds = _configure_thresholds(msg)
@@ -574,21 +595,26 @@ class _DeepgramSTTBase(SpeechToText):
             self.patient_thresholds_live = float(eot) >= _PATIENT_EOT_THRESHOLD
 
     def _requeue_configure(self, message: _PendingConfigure) -> None:
-        if message is _UNKNOWN_CONFIGURE or message.kind in self._configure_waiting:
+        if message is _UNKNOWN_CONFIGURE:
             return
         if message.attempts >= _CONFIGURE_MAX_ATTEMPTS:
             logger.warning("dg_flux_configure_dropped", kind=message.kind, attempts=message.attempts)
             return
-        self._configure_waiting[message.kind] = dataclasses.replace(message, attempts=message.attempts + 1)
+        self._queue_configure(dataclasses.replace(message, attempts=message.attempts + 1), retry=True)
+
+    def _can_send_next_configure(self, force: bool) -> bool:
+        """Only a timeout can advance past an overdue answer."""
+        return (
+            bool(self._configure_waiting)
+            and self._configure_inflight is None
+            and (force or not self._configure_unanswered)
+        )
 
     async def _send_next_configure(self, *, force: bool = False) -> None:
-        """Send the oldest waiting kind once nothing is in flight; past an overdue answer only when ``force``."""
-        if self._configure_inflight is not None or not self._configure_waiting:
-            return
-        if self._configure_unanswered and not force:
-            return
-        kind = next(iter(self._configure_waiting))
-        await self._send_configure(self._configure_waiting.pop(kind))
+        # An answer can arrive before send returns. Avoid waiting on the wire
+        # unless a message is ready, then recheck under the lock.
+        if self._can_send_next_configure(force):
+            await self._send_configure(force=force)
 
     def _cancel_configure_timeout(self) -> None:
         task, self._configure_timeout = self._configure_timeout, None
@@ -762,8 +788,8 @@ class DeepgramFluxSTT(_DeepgramSTTBase):
         (``patient`` is the fallback when it reports none and no other Configure
         was waiting for an answer); a rejection leaves
         it as it was, and a rejected restore is retried once. Sent after Flux
-        answers any earlier ``Configure``; a newer call replaces one that is
-        still waiting. A send that fails or an answer that does not come
+        answers any earlier ``Configure``. Waiting updates combine, taking
+        the latest value of each field. A send that fails or an answer that does not come
         within a few seconds releases the queue. False when it could not be
         sent; True when sent or queued.
 

@@ -53,7 +53,8 @@ def test_scribe_turn_commit_threshold_is_checked_at_config_time() -> None:
             stt_provider="elevenlabs",
             stt_extra={"turn_commit_threshold": 0.75, "commit_strategy": "turn_prediction"},
         )
-    assert VoiceConfig(stt_provider="elevenlabs", stt_extra={"turn_commit_threshold": 0}).stt_extra["turn_commit_threshold"] == 0
+    disabled = VoiceConfig(stt_provider="elevenlabs", stt_extra={"turn_commit_threshold": 0})
+    assert disabled.stt_extra["turn_commit_threshold"] == 0
     off = {"turn_commit_threshold": 0, "commit_strategy": "turn_prediction"}
     assert VoiceConfig(stt_provider="elevenlabs", stt_extra=off).stt_extra == off
     for bad in (-0.1, 1.5, "0.75", True):
@@ -365,6 +366,52 @@ def test_hello_drops_its_language_before_its_transcriber() -> None:
     assert flux.stt_model == "flux-general-multi"
     assert flux.language == "es"
     assert flux.stt_languages == ["es", "en"]
+
+
+@pytest.mark.parametrize(
+    "hello",
+    [
+        {"stt_model": "nova-2"},
+        {"stt_provider": "deepgram-nova", "stt_model": "nova-2"},
+        {"stt_provider": "munsit"},
+        {"stt_provider": "openai"},
+    ],
+)
+def test_hello_preserves_a_transcriber_that_accepts_the_agents_keyterms(monkeypatch, hello) -> None:
+    from timbal.server.voice import build_voice_session
+
+    monkeypatch.setenv("DEEPGRAM_API_KEY", "fake")
+    defaults = VoiceConfig(keyterms=["Acme"], turn_detector="heuristic")
+    session, _ = build_voice_session(_agent(), defaults, {**hello, "language": "fr"})
+    assert isinstance(session.stt, DeepgramFluxSTT)
+    assert session.audio_input.language == "fr"
+    assert _flux_query(session.audio_input)["keyterm"] == ["Acme"]
+
+
+def test_hello_can_switch_to_a_transcriber_whose_default_model_accepts_keyterms(monkeypatch) -> None:
+    from timbal.server.voice import build_voice_session
+
+    monkeypatch.setenv("DEEPGRAM_API_KEY", "fake")
+    defaults = VoiceConfig(keyterms=["Acme"], turn_detector="heuristic")
+    nova, _ = build_voice_session(_agent(), defaults, {"stt_provider": "deepgram-nova"})
+    assert isinstance(nova.stt, DeepgramNovaSTT)
+    assert parse_qs(urlparse(nova.stt._build_uri(nova.audio_input)).query)["keyterm"] == ["Acme"]
+
+
+@pytest.mark.parametrize("language", [None, "es"])
+async def test_set_language_replaces_a_hint_list_even_when_the_single_tag_matches(language) -> None:
+    config = AudioInputConfig(model="flux-general-multi", language=language, languages=["es", "en"])
+    stt = DeepgramFluxSTT()
+    stt._ws = _Ws()
+    stt._input_config = config
+    session = VoiceSession(_agent(), stt, MockTTS(), audio_input=config, turn_detector="heuristic")
+
+    assert await session.set_language(language)
+    hints = [language] if language else []
+    assert session.audio_input.languages == hints
+    assert await session.set_language(language) is False
+    assert [json.loads(raw) for raw in stt._ws.sent] == [{"type": "Configure", "language_hints": hints}]
+    await stt._handle_message({"type": "ConfigureSuccess"})
 
 
 async def test_set_language_rejects_catalan_on_flux_before_any_change() -> None:

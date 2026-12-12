@@ -660,6 +660,9 @@ _HANGUP_GOODBYE_EXACT = frozenset(
 )
 # Longest first so "good bye" wins over "bye".
 _HANGUP_GOODBYE_TAILS = (
+    "see you later",
+    "see you soon",
+    "nos vemos",
     "goodbye",
     "good bye",
     "bye bye",
@@ -707,9 +710,7 @@ _HANGUP_ACKS = frozenset(
     }
 )
 _HANGUP_GOODBYE_PREFIXES = _HANGUP_ACKS | {"never mind", "please", "ok then", "alright then"}
-# A follow-up that keeps the call up. Matched on word boundaries so "para" does
-# not fire inside an unrelated word, and checked before goodbye tails so
-# "bye, wait" stays a retract.
+# Check for a follow-up before accepting a goodbye tail.
 _HANGUP_RETRACT_MARKERS = (
     "wait",
     "hold on",
@@ -717,7 +718,6 @@ _HANGUP_RETRACT_MARKERS = (
     "another thing",
     "espera",
     "esperate",
-    "para",
     "stop",
     "actually",
     "not yet",
@@ -789,6 +789,7 @@ _CLAUSE_BREAK_RE = re.compile(r"[.,;:!¡…\n]+")
 # "me dijo adiós", "don't say goodbye", "it was a goodbye".
 _GOODBYE_MENTION_LEADS = frozenset(
     {"say", "says", "said", "saying", "a", "the", "my", "your", "his", "her", "not", "is", "was", "of", "without"}
+    | {"read", "write", "to", "if", "when", "whether", "si", "cuando"}
     | {"decir", "digo", "dice", "dices", "dijo", "dije", "dijiste", "dijeron", "diga", "digas", "di", "dicho"}
     | {"diciendo", "un", "el", "mi", "tu", "su", "es", "era", "fue", "de", "del", "sin"}
 )
@@ -877,6 +878,22 @@ def _is_ack_only(norm: str) -> bool:
     return True
 
 
+def _has_hangup_retract(text: str, norm: str) -> bool:
+    if any(_hangup_marker_in(norm, marker) for marker in _HANGUP_RETRACT_MARKERS):
+        return True
+    # Spanish "para" can mean stop ("Para, por favor") or for ("Eso es todo para hoy").
+    # Require a command of its own or an explicit stop phrase.
+    if not _hangup_marker_in(norm, "para"):
+        return False
+    for clause in _CLAUSE_BREAK_RE.split(text):
+        words = _normalize_spoken(clause)
+        if words == "para" or words.endswith(" para") or words.startswith(("para de ", "para por favor")):
+            return True
+        if _hangup_marker_in(words, "para ya"):
+            return True
+    return False
+
+
 def _hangup_utterance_kind(text: str) -> str:
     """``goodbye``, ``ack``, ``pending``, or ``retract``.
 
@@ -891,7 +908,7 @@ def _hangup_utterance_kind(text: str) -> str:
     norm = _normalize_spoken(text)
     if not norm:
         return "retract"
-    if any(_hangup_marker_in(norm, marker) for marker in _HANGUP_RETRACT_MARKERS):
+    if _has_hangup_retract(text, norm):
         return "retract"
     if norm in _INTERRUPT_COMMANDS:
         return "retract"
@@ -1053,10 +1070,12 @@ def _caller_ends_call(text: str, last_assistant: str = "") -> bool:
     if _hangup_utterance_kind(text) == "goodbye":
         return True
     norm = _normalize_spoken(text)
-    if not norm or any(_hangup_marker_in(norm, marker) for marker in _HANGUP_RETRACT_MARKERS):
+    if not norm or _has_hangup_retract(text, norm):
         return False
     if _asks_for_hangup(norm):
         return True
+    if "?" in text or "？" in text:
+        return False
     for tail in _HANGUP_GOODBYE_TAILS:
         if _hangup_marker_in(norm, tail):
             rest = " ".join(f" {norm} ".replace(f" {tail} ", " ", 1).split())
@@ -1431,6 +1450,7 @@ class VoiceSession:
         self.filler = FillerConfig.model_validate(filler) if isinstance(filler, dict) else filler
         self._filler_agent: Agent | None = None
         self._turn_filler_task: asyncio.Task[None] | None = None
+        self._filler_beats: set[asyncio.Task[None]] = set()
         self._turn_filler_count = 0
         self._turn_filler_spoken: list[str] = []
         self._turn_filler_spoke_at = 0.0
@@ -2108,7 +2128,9 @@ class VoiceSession:
         cancel the request. From that close the request has
         :attr:`TRANSFER_CLOSE_GRACE_SECS` left to be answered; past it, it is
         cancelled and the outcome is ``"closed"``. Calling it again while one
-        waits changes the number and returns the same future.
+        waits for playback changes the number and returns the same future.
+        Once the request has been sent, a different destination raises
+        ``RuntimeError``. The same destination still returns the original future.
 
         Raises ``RuntimeError`` on a call that cannot be transferred
         (:attr:`can_transfer`), and ``ValueError`` for an empty ``to``.
@@ -2127,6 +2149,8 @@ class VoiceSession:
                 "TWILIO_AUTH_TOKEN with the account SID)."
             )
         if self._transfer_outcome is not None and self._end_call_task is not None and not self._end_call_task.done():
+            if self._transfer_request is not None and target != self._transfer_to:
+                raise RuntimeError("The transfer has already been dispatched to a different destination.")
             self._transfer_to = target
             return self._transfer_outcome
         self._stop_end_call()
@@ -2338,7 +2362,7 @@ class VoiceSession:
         """
         if self._closed or self._hangup_farewell_text:
             return
-        phrase = _hangup_farewell_phrase(self.audio_input.language)
+        phrase = _hangup_farewell_phrase(self._filler_language())
         self._hangup_farewell_text = phrase
         self._turn_assistant_text = f"{self._turn_assistant_text} {phrase}".strip()
         logger.info("hangup_farewell", phrase=phrase)
@@ -2355,6 +2379,9 @@ class VoiceSession:
     def _block_hangup_filler(self) -> None:
         """Stop a waiting or in-flight filler. A hangup is not a slow lookup."""
         self._hangup_filler_blocked = True
+        # A completed phrase can leave a separate pause on the TTS chain.
+        for beat in self._filler_beats:
+            beat.cancel()
         task = self._turn_filler_task
         if task is not None and not task.done() and task is not asyncio.current_task():
             task.cancel()
@@ -2384,6 +2411,8 @@ class VoiceSession:
         """
         if self._closed:
             return False
+        # Even a refused attempt lets a later clear goodbye end the call.
+        self._hangup_attempted = True
         # The model decides to call this. Thanks, "vamos", and a new question
         # are not a goodbye, even when the transcript is wrong. A clear goodbye
         # still proceeds. An empty turn (tests, no caller text yet) is unchanged.
@@ -2392,7 +2421,6 @@ class VoiceSession:
         if caller and not _caller_ends_call(caller, asked):
             logger.info("end_call_refused", reason="not_a_goodbye", text_preview=caller[:80])
             return False
-        self._hangup_attempted = True
         self._hangup_open = True
         self._block_hangup_filler()
         baseline = self._last_commit_at
@@ -2504,7 +2532,9 @@ class VoiceSession:
         # often says "Goodbye." again after "Ending the call." Waiting on this
         # turn would play that second line and hold the disconnect for it.
         if self._hangup_committed:
-            return self._hangup_audio_pending()
+            # The tool batch can still be saving data and a final transcript
+            # can still be awaiting the detector before it counts as a retract.
+            return self._turn_tool_batch_inflight > 0 or self._commits_in_flight > 0 or self._hangup_audio_pending()
         turn = self._current_turn_task
         if (turn is not None and not turn.done()) or self._is_speaking or self._tts_tasks or self.playback.is_playing:
             return True
@@ -2752,9 +2782,13 @@ class VoiceSession:
         if raw is not None and raw.strip() and normalize_language_tag(raw) is None:
             raise ValueError(f"language must be a BCP-47 tag, got {language!r}")
         tag = normalize_language_tag(raw)
-        if tag == normalize_language_tag(self.audio_input.language):
+        hints = [tag] if tag else []
+        if tag == normalize_language_tag(self.audio_input.language) and (
+            not self.audio_input.languages or self.audio_input.languages == hints
+        ):
             return False
-        if self._flux_multi_live() and tag:
+        flux_multi = self._flux_multi_live()
+        if flux_multi and tag:
             from .config import FLUX_MULTI_LANGUAGES, language_key
 
             if language_key(tag) not in FLUX_MULTI_LANGUAGES:
@@ -2763,7 +2797,11 @@ class VoiceSession:
                     "flux-general-multi accepts en, es, fr, de, hi, ru, pt, ja, it, and nl. "
                     "The call is unchanged. Set reply_language if only the reply should change."
                 )
-        self.audio_input.language = tag
+        # A configured hint list takes precedence over the single tag at connect,
+        # including when the socket has not opened yet.
+        self.audio_input = self.audio_input.model_copy(
+            update={"language": tag, "languages": hints if flux_multi else []}
+        )
         update = getattr(self.stt, "update_language", None)
         if update is None:
             logger.info("voice_language_set", language=tag, stt_live=False)
@@ -2777,8 +2815,6 @@ class VoiceSession:
         except Exception as e:  # noqa: BLE001 — a language change must not drop the call
             logger.warning("voice_stt_language_update_failed", language=tag, error=str(e))
             return False
-        if applied:
-            self.audio_input = self.audio_input.model_copy(update={"language": tag, "languages": [tag] if tag else []})
         logger.info("voice_language_set", language=tag, stt_live=applied, reply_language=self.reply_language)
         return applied
 
@@ -8536,6 +8572,8 @@ class VoiceSession:
             await self._await_tool_beat()
 
         task = asyncio.create_task(beat())
+        self._filler_beats.add(task)
+        task.add_done_callback(self._filler_beats.discard)
         self._tts_tasks.add(task)
         task.add_done_callback(lambda done: self._tts_tasks.discard(done))
         self._tts_tail = task

@@ -271,6 +271,11 @@ class TextToSpeech(VoiceUsageEmitter, ABC):
     async def close(self) -> None: ...
 
 
+def is_gemini_tts_provider(provider: str | None) -> bool:
+    """Use the same Gemini aliases for session overrides and the adapter factory."""
+    return (provider or "").strip().lower() in ("gemini", "gemini-tts", "google")
+
+
 def resolve_tts(
     provider: str | None = None,
     *,
@@ -309,7 +314,7 @@ def resolve_tts(
         from .deepgram_tts import DeepgramStreamTTS
 
         return DeepgramStreamTTS(api_key=api_key)
-    if p in ("gemini", "gemini-tts", "google"):
+    if is_gemini_tts_provider(p):
         from .gemini_tts import GeminiStreamTTS
 
         return GeminiStreamTTS(api_key=api_key)

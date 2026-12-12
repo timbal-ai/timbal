@@ -14,6 +14,7 @@ from timbal.core.tool import Tool
 from timbal.types.content import TextContent, ToolResultContent, ToolUseContent
 from timbal.types.message import Message
 from timbal.voice import (
+    AudioInputConfig,
     CommitAction,
     CommitDecision,
     HeuristicTurnDetector,
@@ -875,6 +876,23 @@ class TestCommitHangup:
             ("Muchas gracias por la ayuda, que tengas buen día. Adiós.", True),
             ("Muchas gracias hasta luego", True),
             ("That's everything, thank you. Goodbye.", True),
+            ("Eso es todo para hoy. Adiós.", True),
+            ("Para mí está bien, gracias. Nos vemos.", True),
+            ("Para Yago, adiós.", True),
+            ("Gracias, nos vemos.", True),
+            ("Thanks, see you later.", True),
+            ("See you soon!", True),
+            ("See you later, thanks.", True),
+            ("Para, adiós.", False),
+            ("Para ya. Hasta luego.", False),
+            ("He said see you later.", False),
+            ("The note should read see you later.", False),
+            ("Quería saber si nos vemos.", False),
+            ("I don't want to see you later.", False),
+            ("See you soon. Wait!", False),
+            ("¿Nos vemos?", False),
+            ("See you later?", False),
+            ("Nos vemos mañana para la cita.", False),
             ("Perfect, thank you so much. Bye bye.", True),
             # Done or thanks without a goodbye still does not end the call.
             ("Eso era todo, gracias.", False),
@@ -1003,6 +1021,37 @@ class TestHangupUtterance:
 
 
 class TestHangupFillerAndRearm:
+    @pytest.mark.parametrize(("reply", "spoken", "expected"), [("ca", None, "Adéu."), ("follow", "en", "Goodbye.")])
+    async def test_fallback_farewell_uses_the_reply_language(self, reply, spoken, expected) -> None:
+        session, _, tts = _session(
+            _Model(), tracker=FakePlaybackTracker(), audio_input=AudioInputConfig(language="es"), reply_language=reply
+        )
+        if spoken:
+            session.set_spoken_language(spoken)
+        session._active_turn_user_text = "Adéu."
+        assert await session.commit_hangup()
+        assert tts.synthesized_texts == [expected]
+        await session.close()
+
+    async def test_hangup_stops_a_filler_beat_already_waiting(self, monkeypatch) -> None:
+        session, _, _ = _session(_Model(), tracker=FakePlaybackTracker(), tool_beat_secs=5.0, hangup_grace_secs=0.05)
+        waiting = asyncio.Event()
+        wait_for_beat = session._await_tool_beat
+
+        async def beat() -> None:
+            waiting.set()
+            await wait_for_beat()
+
+        monkeypatch.setattr(session, "_await_tool_beat", beat)
+        session._turn_tool_seen_at = time.monotonic()
+        await session._speak_filler("One moment.", "lookup")
+        await asyncio.wait_for(waiting.wait(), timeout=2.0)
+        session._active_turn_user_text = "Goodbye."
+        try:
+            assert await asyncio.wait_for(session.commit_hangup(), timeout=2.0)
+        finally:
+            await session.close()
+
     async def test_ack_partial_does_not_cancel_commit(self) -> None:
         session, _stt, _tts = _session(_Model(), hangup_grace_secs=0.35)
 
@@ -1654,11 +1703,58 @@ class TestCommittedHangupEndsTheTurn:
         await stt.finish()
         await asyncio.wait_for(call, timeout=3.0)
 
+    async def test_a_goodbye_after_an_initial_refusal_needs_no_second_tool(self) -> None:
+        model = _Model(_tool_only(), "Anything else?", "Goodbye.")
+        session, stt, _ = _session(
+            model, tools=[Tool(name="end_call", handler=_committing_end_call)], tracker=FakePlaybackTracker()
+        )
+        events = []
+        call = await _call(session, events)
+        try:
+            await stt.inject(TranscriptEvent(type="committed", text="Thank you so much."))
+            await _until(lambda: "Anything else?" in _texts(events) and _turn_over(session))
+            assert session._end_call_task is None
+            await stt.inject(TranscriptEvent(type="committed", text="Bye."))
+            await _until(lambda: "Goodbye." in _texts(events) and _turn_over(session))
+            assert session.closed or session._end_call_task is not None
+            await asyncio.wait_for(call, timeout=3.0)
+            assert session.closed
+        finally:
+            await stt.finish()
+            await call
+
+    async def test_committed_hangup_waits_for_a_final_without_a_partial(self) -> None:
+        from .test_speculative_settling import _gate_decisions
+
+        session, stt, _ = _session(
+            _Model(_tool_only(), "Go ahead."),
+            tools=[Tool(name="end_call", handler=_committing_end_call)],
+            tracker=FakePlaybackTracker(),
+        )
+        hangup = _Hangup(session)
+        events = []
+        call = await _call(session, events)
+        await stt.inject(TranscriptEvent(type="committed", text="Please hang up."))
+        await _until(lambda: "Goodbye." in _texts(events) and _turn_over(session))
+        deciding, release = _gate_decisions(session)
+        try:
+            await stt.inject(TranscriptEvent(type="committed", text="Wait, one more question."))
+            await asyncio.wait_for(deciding.wait(), timeout=2.0)
+            await hangup.held("closed before the turn detector decided", for_secs=session.END_CALL_TAIL_SECS + 0.1)
+            release.set()
+            await _until(lambda: "Go ahead." in _texts(events))
+            await hangup.dropped()
+        finally:
+            release.set()
+            await stt.finish()
+            await asyncio.wait_for(call, timeout=3.0)
+
     async def test_a_parallel_tool_finishes_before_the_turn_stops(self) -> None:
         saved: list[str] = []
 
         async def apply_pending() -> str:
-            await asyncio.sleep(0.25)
+            # Longer than the disconnect tail. A shorter save can win the race with teardown.
+            await asyncio.sleep(1.0)
             saved.append("ticket")
             return "Saved."
 

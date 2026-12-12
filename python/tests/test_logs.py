@@ -80,6 +80,22 @@ def _then_logs(method):
 
 
 class TestSetupLoggingTwice:
+    @pytest.mark.usefixtures("root_logging")
+    @pytest.mark.parametrize("immutable", [False, True])
+    def test_setup_leaves_preexisting_processors_and_bound_loggers_alone(self, immutable):
+        stream = io.StringIO()
+        renderer = structlog.processors.JSONRenderer()
+        chain = (renderer,) if immutable else [renderer]
+        structlog.configure(processors=chain, logger_factory=structlog.PrintLoggerFactory(file=stream))
+        existing = structlog.get_logger().bind(app="host")
+
+        setup_logging()
+        setup_logging()
+
+        existing.info("still here")
+        assert json.loads(stream.getvalue()) == {"event": "still here", "app": "host"}
+        assert list(chain) == [renderer]
+
     def test_one_handler_and_one_line_per_record(self, root_logging, monkeypatch):
         root, before = root_logging
         out = io.StringIO()

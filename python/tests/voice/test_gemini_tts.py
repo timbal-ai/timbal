@@ -512,7 +512,8 @@ def test_client_accent_and_language_code_reach_only_gemini(provider, kept):
 
 
 @pytest.mark.parametrize(("provider", "kept"), [("gemini", True), ("elevenlabs", False), ("deepgram", False)])
-def test_server_gemini_extras_do_not_follow_a_call_to_another_provider(provider, kept):
+@pytest.mark.parametrize("configured", ["gemini", "Gemini", "gemini-tts", " google "])
+def test_server_gemini_extras_do_not_follow_a_call_to_another_provider(provider, kept, configured):
     """A Gemini agent's ``director_notes`` / ``prefetch`` / ``hold_ms`` are server config: a client that picks ElevenLabs or
     Deepgram must not carry them into that provider's query string."""
     from timbal import Agent
@@ -524,7 +525,7 @@ def test_server_gemini_extras_do_not_follow_a_call_to_another_provider(provider,
         Agent(name="voice_test", model=TestModel(responses=["Hola"]), tools=[]),
         VoiceConfig(
             turn_detector="heuristic",
-            tts_provider="gemini",
+            tts_provider=configured,
             tts_extra={"accent": "rioplatense", "director_notes": "Habla despacio.", "prefetch": 3, "hold_ms": 0},
         ),
         {"tts_provider": provider},

@@ -201,7 +201,7 @@ def _flux_multi(provider: str, model: str) -> bool:
     return True
 
 
-def _accepts_keyterms(provider: str, model: str) -> bool:
+def accepts_keyterms(provider: str, model: str) -> bool:
     if provider in ("deepgram", "deepgram-flux"):
         chosen = (model or "").strip()
         return not chosen.startswith("nova-2")
@@ -1424,7 +1424,7 @@ class VoiceConfig(BaseModel):
             )
         if self.keyterms and model.startswith("nova-2"):
             raise ValueError("Nova-2 does not accept keyterms. Use nova-3, or leave keyterms unset.")
-        if self.keyterms and not _accepts_keyterms(provider, model):
+        if self.keyterms and not accepts_keyterms(provider, model):
             raise ValueError(
                 f"{provider or 'this speech provider'} {model or ''}".strip()
                 + " does not accept keyterms. Use Deepgram Flux, Nova-3, or ElevenLabs Scribe."

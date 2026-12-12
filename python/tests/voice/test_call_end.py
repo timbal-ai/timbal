@@ -522,6 +522,29 @@ class TestTransferCall:
         await asyncio.wait_for(call, timeout=3.0)
         assert line.dialled == ["sip:cola@centralita.example"] and outcome.result() == "transferred"
 
+    async def test_cannot_change_the_destination_after_dispatch(self) -> None:
+        started, release = asyncio.Event(), asyncio.Event()
+        dialled = []
+
+        async def dial(number: str) -> None:
+            dialled.append(number)
+            started.set()
+            await release.wait()
+
+        session, _, _ = _session(_Model(), tracker=FakePlaybackTracker())
+        session.call_transferer = dial
+        outcome = session.transfer_call(NUMBER)
+        try:
+            await asyncio.wait_for(started.wait(), timeout=3.0)
+            assert session.transfer_call(NUMBER) is outcome
+            with pytest.raises(RuntimeError, match="already"):
+                session.transfer_call("sip:other@example.org")
+        finally:
+            release.set()
+            await asyncio.wait_for(outcome, timeout=3.0)
+        assert outcome.result() == "transferred"
+        assert dialled == [NUMBER]
+
     async def test_the_caller_hanging_up_first_ends_it_as_closed(self) -> None:
         tracker, line = FakePlaybackTracker(), _Line()
         session, stt, _tts = _session(_transfers_with(HANDOFF), tools=[transfer], tracker=tracker)
