@@ -803,6 +803,109 @@ async def test_synthesis_error_depends_on_its_final_frame(tts_factory, model, fi
             await anext(speech)
 
 
+async def test_provider_close_while_dialogue_registration_finishes(tts_factory, monkeypatch):
+    p, ws, _ = await tts_factory()
+    stream = p.open_stream()
+    registering, closing, resume = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    send, teardown = ws.send, p._teardown_ws
+
+    async def register(raw):
+        await send(raw)
+        if "voices" in json.loads(raw):
+            registering.set()
+            await closing.wait()
+
+    async def delay_teardown():
+        closing.set()
+        await resume.wait()
+        await teardown()
+
+    monkeypatch.setattr(ws, "send", register)
+    monkeypatch.setattr(p, "_teardown_ws", delay_teardown)
+    feed = asyncio.create_task(stream.feed("Too late."))
+    await asyncio.wait_for(registering.wait(), 2)
+    close = asyncio.create_task(p.close())
+    try:
+        await asyncio.wait_for(feed, 2)
+    finally:
+        resume.set()
+        await asyncio.wait_for(close, 2)
+    assert ws.closed and not p._dialogue_contexts
+    assert ws.sent == [{"context_id": "ctx_1", "voices": ["test-voice"]}]
+    assert await _collect(stream) == b""
+
+
+@pytest.mark.parametrize("streaming", [False, True])
+@pytest.mark.parametrize("stage", ["queued", "connecting"])
+async def test_provider_close_during_connection_cannot_reopen_socket(tts_factory, monkeypatch, streaming, stage):
+    p, old, _ = await tts_factory()
+    await p._teardown_ws()
+    assert old.closed
+    ws = _TTSWs()
+    entered, resume = asyncio.Event(), asyncio.Event()
+    ensure = p._ensure_ws
+
+    async def delayed_ensure():
+        if stage == "queued":
+            entered.set()
+            await resume.wait()
+        return await ensure()
+
+    async def connect(*_args, **_kwargs):
+        entered.set()
+        await resume.wait()
+        return ws
+
+    monkeypatch.setattr(p, "_ensure_ws", delayed_ensure)
+    monkeypatch.setattr(el, "ws_connect", connect)
+    stream = p.open_stream()
+
+    async def speak():
+        if streaming:
+            await stream.feed("Too late.")
+            return await _collect(stream)
+        return b"".join([chunk async for chunk in p.synthesize("Too late.")])
+
+    speaking = asyncio.create_task(speak())
+    await asyncio.wait_for(entered.wait(), 2)
+    await asyncio.wait_for(p.close(), 2)
+    resume.set()
+    assert await asyncio.wait_for(speaking, 2) == b""
+    assert not ws.sent and (stage == "queued" or ws.closed)
+    assert p._ws is None and not p._audio_queues and not p._active_contexts
+
+
+async def test_late_handshake_cannot_replace_reconnected_socket(tts_factory, monkeypatch):
+    p, _, _ = await tts_factory()
+    cfg = p._out
+    await p._teardown_ws()
+    stale, current = _TTSWs(), _TTSWs()
+    entered, resume = asyncio.Event(), asyncio.Event()
+
+    async def connect(*_args, **_kwargs):
+        if not entered.is_set():
+            entered.set()
+            await resume.wait()
+            return stale
+        return current
+
+    monkeypatch.setattr(el, "ws_connect", connect)
+    stream = p.open_stream()
+    feed = asyncio.create_task(stream.feed("Old call."))
+    await asyncio.wait_for(entered.wait(), 2)
+    await p.close()
+    await p.connect(cfg)
+    resume.set()
+    await asyncio.wait_for(asyncio.gather(feed, p._preconnect_task), 2)
+    assert await _collect(stream) == b""
+    assert stale.closed and not stale.sent
+    assert p._ws is current and not current.sent
+    fresh = p.open_stream()
+    await fresh.feed("New call.")
+    assert current.sent[-1]["inputs"][0]["text"] == "New call."
+    await fresh.abort()
+
+
 async def test_abort_during_registration_closes_without_sending_text(tts_factory, monkeypatch):
     p, ws, _ = await tts_factory()
     stream = p.open_stream()

@@ -71,6 +71,33 @@ def _bare_session() -> VoiceSession:
 
 
 class TestReap:
+    async def test_cancellation_requested_before_the_wait_is_delivered(self) -> None:
+        child = asyncio.create_task(asyncio.Event().wait())
+
+        async def caller() -> None:
+            asyncio.current_task().cancel()
+            await reap(child)
+
+        waiter = asyncio.create_task(caller())
+        await asyncio.wait({waiter}, timeout=DEADLINE)
+        assert waiter.cancelled()
+        assert child.cancelled()
+
+    async def test_a_worker_that_clears_its_cancellation_does_not_clear_the_waiters(self) -> None:
+        started = asyncio.Event()
+
+        async def worker() -> None:
+            started.set()
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                asyncio.current_task().uncancel()
+
+        child = asyncio.create_task(worker())
+        waiter = await _cancel_once(asyncio.create_task(reap(child)), started)
+        assert child.done() and not child.cancelled()
+        assert waiter.cancelled()
+
     async def test_the_cancellation_of_the_task_waited_for_ends_there(self) -> None:
         other = _Unwinds()
         await asyncio.wait_for(other.started.wait(), DEADLINE)
@@ -242,6 +269,18 @@ class TestASessionTaskStoppedWhileItWaits:
 
         session._speak = speak
         task = await _cancel_once(asyncio.create_task(session._speak_idle_prompt("¿Sigue ahí?")), speaking)
+        assert task.cancelled()
+        assert not session._idle_prompt_speaking
+
+    async def test_an_idle_watch_cancelled_before_the_prompt_does_not_continue(self) -> None:
+        session = _bare_session()
+
+        async def idle_watch() -> None:
+            asyncio.current_task().cancel()
+            await session._speak_idle_prompt("¿Sigue ahí?")
+
+        task = asyncio.create_task(idle_watch())
+        await asyncio.wait({task}, timeout=DEADLINE)
         assert task.cancelled()
         assert not session._idle_prompt_speaking
 
@@ -543,6 +582,23 @@ class TestAProviderClosedWhileItWaits:
             for child in children.values():
                 child.cancel()
             await asyncio.gather(*children.values(), return_exceptions=True)
+
+    async def test_cancellation_requested_before_openai_close_still_closes_the_socket(self) -> None:
+        from timbal.voice.openai import OpenAIRealtimeSTT
+
+        stt = OpenAIRealtimeSTT(api_key="k")
+        stt._ws = ws = _WS()
+        _plant_running(stt, "_receiver")
+        receiver = stt._receiver
+
+        async def caller() -> None:
+            asyncio.current_task().cancel()
+            await stt.close()
+
+        task = asyncio.create_task(caller())
+        await asyncio.wait({task}, timeout=DEADLINE)
+        assert task.cancelled()
+        assert receiver.done() and ws.closed.is_set()
 
     async def test_a_deepgram_feed_cancelled_in_an_aborted_handshake(self, monkeypatch) -> None:
         import timbal.voice.deepgram_tts as deepgram_tts

@@ -76,7 +76,7 @@ from ..types.events import ApprovalEvent, GuardrailEvent, InteractionEvent, Outp
 from ..types.events.delta import DeltaEvent, Text, TextDelta, ToolUse
 from ..types.message import Message
 from ..utils import dump
-from ._tasks import cancel_requests, reap
+from ._tasks import reap
 from .adaptive_tempo import CallerPace
 from .audio_tags import AudioTagPolicy, audio_tags_note
 from .backchannel import Backchanneler, prepare_clip
@@ -8983,24 +8983,19 @@ class VoiceSession:
         self._tts_tail = speak_task
         self._tts_tasks.add(speak_task)
         speak_task.add_done_callback(lambda t: self._tts_tasks.discard(t))
-        cancels = cancel_requests()
         try:
-            await speak_task
-        except asyncio.CancelledError:
-            # Barged in. ``interrupt()`` has mapped the played bytes to the heard
-            # prefix and rewritten (or dropped) the transcript entry; seal the
-            # client's open bubble the same way the opener does.
-            await self._emit(AgentTextDone(text=self._last_interruption_heard_text or ""))
-            # Or the idle watch was stopped, which ends it: back in its loop, ``run()`` would wait for it for good.
-            if cancel_requests() > cancels:
-                raise
-            return
+            # Barge-in stops just the prompt. Cancelling the watch must stop its loop too.
+            await reap(speak_task)
         finally:
             self._idle_prompt_speaking = False
             self._is_speaking = False
             self._idle_record = None
             self._idle_entry = None
-        await self._emit(AgentTextDone(text=text))
+            if speak_task.cancelled():
+                # interrupt() mapped playback to the heard prefix. Seal the client's open bubble.
+                await self._emit(AgentTextDone(text=self._last_interruption_heard_text or ""))
+        if not speak_task.cancelled():
+            await self._emit(AgentTextDone(text=text))
 
     def _truncate_idle_prompt(self) -> None:
         """Align the idle prompt's transcript entry with what the caller heard.

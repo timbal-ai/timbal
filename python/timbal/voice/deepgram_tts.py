@@ -14,7 +14,7 @@ import structlog
 from pydantic import SecretStr
 from websockets.asyncio.client import connect as ws_connect
 
-from ._tasks import cancel_requests, reap
+from ._tasks import reap
 from .deepgram import _resolve_api_key
 from .providers import AudioOutputConfig, TextToSpeech, TTSStream
 
@@ -122,10 +122,9 @@ class _DeepgramTTSStream(TTSStream):
         async with self._wire_lock:
             if self._ended or self._aborted or self._finished or not text.strip():
                 return
-            cancels = cancel_requests()
             try:
                 if self._ws is None:
-                    self._opening = asyncio.ensure_future(
+                    opening = self._opening = asyncio.ensure_future(
                         ws_connect(
                             self._uri,
                             additional_headers={"Authorization": f"Token {self._api_key}"},
@@ -134,7 +133,17 @@ class _DeepgramTTSStream(TTSStream):
                         )
                     )
                     try:
-                        self._ws = await self._opening
+                        # abort() cancels just the handshake. Cancellation of feed still raises.
+                        await reap(opening)
+                        if self._aborted and opening.cancelled():
+                            return
+                        self._ws = opening.result()
+                    except asyncio.CancelledError:
+                        # The socket may have opened just before cancellation reached gather.
+                        if opening.done() and not opening.cancelled() and opening.exception() is None:
+                            with contextlib.suppress(Exception):
+                                await opening.result().close()
+                        raise
                     finally:
                         self._opening = None
                     self._reader = asyncio.create_task(self._read_loop())
@@ -144,9 +153,7 @@ class _DeepgramTTSStream(TTSStream):
                 await self._send({"type": "Speak", "text": text})
             except asyncio.CancelledError:
                 self._queue.put_nowait(None)
-                # abort() cancelling the handshake ends here; a cancellation of this task goes on.
-                if not self._aborted or cancel_requests() > cancels:
-                    raise
+                raise
             except Exception as exc:
                 self._queue.put_nowait(exc)
                 raise

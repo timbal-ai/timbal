@@ -8,32 +8,19 @@ from contextlib import suppress
 from typing import Any
 
 
-def cancel_requests() -> int:
-    """How many cancellations of the running task are pending (``Task.cancelling()``); 0 outside a task."""
-    task = asyncio.current_task()
-    return task.cancelling() if task is not None else 0
+async def reap(*awaitables: Awaitable[Any]) -> None:
+    """Wait for children to stop. Propagate child errors and cancellation of the caller.
 
-
-async def reap(awaitable: Awaitable[Any]) -> None:
-    """Wait for ``awaitable`` (most often a task just cancelled, still unwinding) to end. Its result and its own
-    cancellation end here; its errors propagate.
-
-    A cancellation of the task that waits is not swallowed with it. ``Task.cancel()`` on a task waiting for another
-    passes the request on, so the waiter sees the other task's ``CancelledError``: when cancellations were requested
-    of the waiter meanwhile (``Task.cancelling()`` went up), that one is the waiter's and is raised, also when the
-    task waited for absorbed it and returned. Swallowed, it leaves a loop told to stop running, and whoever waits for
-    the loop (``VoiceSession.run()`` gathering its tasks) waiting for good. A cancellation pending already when the
-    wait started is not one of those: a ``finally`` tearing a cancelled task down still waits its tasks out.
+    With return_exceptions, gather treats a cancelled child as a result. Cancelling
+    the caller still cancels the group and raises, including a request made before
+    the first await. A caller already unwinding in a finally can still finish cleanup.
     """
-    before = cancel_requests()
-    try:
-        await awaitable
-    except asyncio.CancelledError:
-        if cancel_requests() > before:
-            raise
-        return
-    if cancel_requests() > before:
-        raise asyncio.CancelledError
+    children = [asyncio.ensure_future(awaitable) for awaitable in awaitables]
+    if any(not child.done() for child in children):
+        await asyncio.gather(*children, return_exceptions=True)
+    for child in children:
+        if not child.cancelled():
+            child.result()
 
 
 async def cancel_and_reap(*tasks: asyncio.Future[Any] | None) -> None:
@@ -41,11 +28,7 @@ async def cancel_and_reap(*tasks: asyncio.Future[Any] | None) -> None:
     pending = [task for task in tasks if task is not None and not task.done()]
     for task in pending:
         task.cancel()
-    if len(pending) > 1:
-        # Wait for all workers even if one fails. Re-raise worker errors below.
-        await asyncio.gather(*pending, return_exceptions=True)
-    for task in pending:
-        await reap(task)
+    await reap(*pending)
 
 
 async def close_ws_receiver(ws: Any, receiver: asyncio.Task[None] | None, *, drain: bool) -> None:

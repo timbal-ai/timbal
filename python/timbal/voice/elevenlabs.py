@@ -608,7 +608,9 @@ class ElevenLabsStreamTTS(TextToSpeech):
         self._api_key = _resolve_api_key(self._api_key_explicit)
         if not config.voice:
             raise ValueError("AudioOutputConfig.voice (ElevenLabs voice_id) is required.")
-        self._out = config
+        # A distinct config per connection lets a pending handshake detect close and
+        # reconnect even when the caller reuses the same AudioOutputConfig.
+        self._out = config.model_copy()
         # v4 and v3 are served only by the text-to-dialogue socket: the
         # per-voice multi-stream-input endpoint answers them with HTTP 400.
         self._dialogue = effective_tts_model(config).startswith(_DIALOGUE_MODEL_PREFIXES)
@@ -650,13 +652,14 @@ class ElevenLabsStreamTTS(TextToSpeech):
             await self._ensure_ws_locked()
 
     async def _ensure_ws_locked(self) -> None:
-        if self._ws is not None and self._ws_open:
+        cfg = self._out
+        if cfg is None or (self._ws is not None and self._ws_open):
             return
         if self._ws is not None:
             await self._teardown_ws()
+            if self._out is not cfg:
+                return
 
-        cfg = self._out
-        assert cfg is not None
         extra = dict(cfg.extra)
         host = str(extra.pop("tts_host", "api.elevenlabs.io"))
         model_id = effective_tts_model(cfg)
@@ -690,10 +693,15 @@ class ElevenLabsStreamTTS(TextToSpeech):
         uri = f"wss://{host}{path}?{urlencode(params)}"
 
         logger.debug("el_tts_ws_connecting", uri=uri[:160])
-        self._ws = await ws_connect(
+        ws = await ws_connect(
             uri,
             additional_headers={"xi-api-key": self._api_key},
         )
+        if self._out is not cfg:
+            with contextlib.suppress(Exception):
+                await ws.close()
+            return
+        self._ws = ws
         self._ws_open = True
         self._last_ws_error = None
         self._stop.clear()
@@ -728,38 +736,38 @@ class ElevenLabsStreamTTS(TextToSpeech):
             # Absence from the registered set must not reopen a closed context.
             if context_id not in self._active_contexts:
                 return
-            assert self._ws is not None and self._out is not None
+            ws, cfg = self._ws, self._out
+            if ws is None or cfg is None:
+                return
             msg: dict[str, Any] = {"context_id": context_id}
             if self._dialogue:
                 if context_id not in self._dialogue_contexts:
-                    init: dict[str, Any] = {"context_id": context_id, "voices": [self._out.voice]}
+                    init: dict[str, Any] = {"context_id": context_id, "voices": [cfg.voice]}
                     settings = {
-                        key: self._out.extra[key]
-                        for key in _DIALOGUE_VOICE_SETTING_KEYS
-                        if self._out.extra.get(key) is not None
+                        key: cfg.extra[key] for key in _DIALOGUE_VOICE_SETTING_KEYS if cfg.extra.get(key) is not None
                     }
                     if settings:
                         init["voice_settings"] = settings
-                    await self._ws.send(json.dumps(init))
+                    await ws.send(json.dumps(init))
+                    if self._ws is not ws or self._out is not cfg:
+                        return
                     self._dialogue_contexts.add(context_id)
                     # abort() can invalidate input while registration awaits
                     # the socket; it will close the registration under this lock.
                     if context_id not in self._active_contexts:
                         return
                 if text.strip():
-                    msg["inputs"] = [{"text": text, "voice_id": self._out.voice}]
+                    msg["inputs"] = [{"text": text, "voice_id": cfg.voice}]
             else:
                 msg["text"] = text
                 if context_id not in self._settings_sent:
-                    settings = {
-                        key: self._out.extra[key] for key in _VOICE_SETTING_KEYS if self._out.extra.get(key) is not None
-                    }
+                    settings = {key: cfg.extra[key] for key in _VOICE_SETTING_KEYS if cfg.extra.get(key) is not None}
                     if settings:
                         msg["voice_settings"] = settings
                     self._settings_sent.add(context_id)
             if flush:
                 msg["flush"] = True
-            await self._ws.send(json.dumps(msg))
+            await ws.send(json.dumps(msg))
 
     async def _close_context(self, context_id: str) -> None:
         async with self._context_send_lock:
@@ -841,8 +849,10 @@ class ElevenLabsStreamTTS(TextToSpeech):
         if not stripped:
             return
 
+        cfg = self._out
         await self._ensure_ws()
-
+        if self._out is not cfg:
+            return
         self._ctx_counter += 1
         ctx_id = f"ctx_{self._ctx_counter}"
         queue: asyncio.Queue[dict | None] = asyncio.Queue()
@@ -889,11 +899,13 @@ class ElevenLabsStreamTTS(TextToSpeech):
             )
 
     async def close(self) -> None:
+        # Invalidate pending connection attempts and sends before the first await.
+        self._out = None
+        self._active_contexts.clear()
         try:
             await cancel_and_reap(self._preconnect_task)
         finally:
             self._preconnect_task = None
-            self._out = None
             await self._teardown_ws()
 
 
@@ -925,9 +937,13 @@ class _ElevenLabsTTSStream(TTSStream):
         tts = self._tts
         if not tts._api_key or not tts._out:
             raise RuntimeError("Call connect() before open_stream().")
+        cfg = tts._out
         await tts._ensure_ws()
         # The first feed can be interrupted or ended during the handshake.
         if self._ended or self._aborted:
+            return
+        if tts._out is not cfg:
+            await self.abort()
             return
         tts._ctx_counter += 1
         self._ctx_id = f"ctx_{tts._ctx_counter}"
@@ -942,7 +958,6 @@ class _ElevenLabsTTSStream(TTSStream):
             await self._open_context()
         if self._ctx_id is None:
             return
-        assert self._tts._ws is not None
         logger.debug(
             "el_tts_stream_feed",
             context_id=self._ctx_id,
