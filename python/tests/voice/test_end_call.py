@@ -879,12 +879,19 @@ class TestCommitHangup:
             ("Eso es todo para hoy. Adiós.", True),
             ("Para mí está bien, gracias. Nos vemos.", True),
             ("Para Yago, adiós.", True),
+            ("Lo dejo para después. Adiós.", True),
+            ("Es para un segundo pedido. Hasta luego.", True),
             ("Gracias, nos vemos.", True),
             ("Thanks, see you later.", True),
             ("See you soon!", True),
             ("See you later, thanks.", True),
             ("Para, adiós.", False),
             ("Para ya. Hasta luego.", False),
+            ("Para un momento, adiós.", False),
+            ("Por favor para de hablar. Adiós.", False),
+            ("Oye para por favor, hasta luego.", False),
+            ("Para un segundo adiós", False),
+            ("Por favor para un instante. Adiós.", False),
             ("He said see you later.", False),
             ("The note should read see you later.", False),
             ("Quería saber si nos vemos.", False),
@@ -1065,12 +1072,13 @@ class TestHangupFillerAndRearm:
         assert await session.commit_hangup() is True
         assert session._end_call_task is not None
 
-    async def test_wait_partial_cancels_commit(self) -> None:
+    @pytest.mark.parametrize("text", ["Wait. One more thing.", "Por favor para de hablar. Adiós."])
+    async def test_wait_partial_cancels_commit(self, text: str) -> None:
         session, _stt, _tts = _session(_Model(), hangup_grace_secs=1.0)
 
         async def retract() -> None:
             await asyncio.sleep(0.05)
-            session._latest_partial_text = "Wait. One more thing."
+            session._latest_partial_text = text
             session._last_partial_at = time.monotonic()
 
         session._last_commit_at = time.monotonic()

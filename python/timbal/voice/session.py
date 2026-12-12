@@ -718,6 +718,9 @@ _HANGUP_RETRACT_MARKERS = (
     "another thing",
     "espera",
     "esperate",
+    "para de",
+    "para por favor",
+    "para ya",
     "stop",
     "actually",
     "not yet",
@@ -785,6 +788,7 @@ def _is_hangup_goodbye(norm: str) -> bool:
 
 # Where a transcript breaks a turn into clauses. "?" is left out: a question is never a goodbye.
 _CLAUSE_BREAK_RE = re.compile(r"[.,;:!¡…\n]+")
+_PARA_PAUSE_RE = re.compile(r"\bpara(?: un (?:segundo|segundito|instante|minuto|momentito))?\b")
 # The word before a closing goodbye that makes it a mention of one, not a goodbye:
 # "me dijo adiós", "don't say goodbye", "it was a goodbye".
 _GOODBYE_MENTION_LEADS = frozenset(
@@ -881,16 +885,16 @@ def _is_ack_only(norm: str) -> bool:
 def _has_hangup_retract(text: str, norm: str) -> bool:
     if any(_hangup_marker_in(norm, marker) for marker in _HANGUP_RETRACT_MARKERS):
         return True
-    # Spanish "para" can mean stop ("Para, por favor") or for ("Eso es todo para hoy").
-    # Require a command of its own or an explicit stop phrase.
+    # A pause can end a clause or lead straight into a goodbye without punctuation.
+    # A following noun can make "para" a preposition ("para un segundo pedido").
     if not _hangup_marker_in(norm, "para"):
         return False
     for clause in _CLAUSE_BREAK_RE.split(text):
         words = _normalize_spoken(clause)
-        if words == "para" or words.endswith(" para") or words.startswith(("para de ", "para por favor")):
-            return True
-        if _hangup_marker_in(words, "para ya"):
-            return True
+        for pause in _PARA_PAUSE_RE.finditer(words):
+            tail = _drop_hangup_politeness(words[pause.end() :])
+            if not tail or _is_hangup_goodbye(tail):
+                return True
     return False
 
 
