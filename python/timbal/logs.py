@@ -16,6 +16,10 @@ _HANDLER_MARK = "_timbal_setup_logging"
 # `setup_logging()` runs one call at a time: two at once could each find no handler of timbal's and both add one.
 _SETUP_LOCK = threading.Lock()
 
+# Bound loggers keep the processor list they were created with. Reuse our own
+# list across setup calls without editing a host application's processors.
+_PROCESSORS: list[Any] = []
+
 
 def _new_setup_lock() -> None:
     global _SETUP_LOCK
@@ -82,8 +86,9 @@ def _setup_logging() -> None:
     else:
         processors.append(structlog.processors.format_exc_info)
 
+    _PROCESSORS[:] = [*processors, structlog.stdlib.ProcessorFormatter.wrap_for_formatter]
     structlog.configure(
-        processors=processors + [structlog.stdlib.ProcessorFormatter.wrap_for_formatter],
+        processors=_PROCESSORS,
         logger_factory=structlog.stdlib.LoggerFactory(),
         cache_logger_on_first_use=True,
     )

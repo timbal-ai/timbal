@@ -11,10 +11,12 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
+import time
 from collections.abc import AsyncIterator
 from pathlib import Path
 
 import pytest
+from fastapi import FastAPI, WebSocket
 from fastapi.testclient import TestClient
 from timbal.server.http import create_app
 from timbal.voice import (
@@ -129,6 +131,90 @@ def _collect_ws_messages(ws, *, until: str = "session_ended") -> list[dict]:
 
 class TestVoiceWsRoundTrip:
     """Full round-trip: config frame → session → JSON events over WS."""
+
+    @pytest.mark.parametrize("first", ["My wife will see you later.", "Un… momento. Adiós."])
+    def test_refused_hangup_then_a_real_goodbye(self, first: str, monkeypatch: pytest.MonkeyPatch) -> None:
+        """The client stays connected after a false goodbye, then hears the real one before teardown."""
+        from timbal import Agent
+        from timbal.core.test_model import TestModel
+        from timbal.server.voice import voice_ws
+        from timbal.types.content import ToolUseContent
+        from timbal.types.message import Message
+        from timbal.voice import current_voice_session
+        from timbal.voice.config import VoiceConfig
+
+        for key in VOICE_ENV_KEYS:
+            monkeypatch.delenv(key, raising=False)
+        first_frame, last_frame = b"\x01\x00" * 320, b"\x02\x00" * 320
+        last = "That's everything, thank you. Goodbye."
+        heard = {first_frame: first, last_frame: last}
+        closed = []
+
+        class OpenLine(_make_stt_class()):
+            async def connect(self, config: AudioInputConfig) -> None:
+                # Only the hangup can end this call. No automatic end-of-stream.
+                pass
+
+            async def push_audio(self, chunk: bytes) -> None:
+                await self._queue.put(TranscriptEvent(type="committed", text=heard[chunk]))
+
+            async def close(self) -> None:
+                closed.append("stt")
+
+        class Speaker(_make_tts_class()):
+            async def close(self) -> None:
+                closed.append("tts")
+
+        monkeypatch.setattr("timbal.voice.elevenlabs.ElevenLabsRealtimeSTT", OpenLine)
+        monkeypatch.setattr("timbal.voice.elevenlabs.ElevenLabsStreamTTS", Speaker)
+        decisions = []
+
+        async def end_call() -> str:
+            session = current_voice_session()
+            assert session is not None
+            decisions.append(await session.commit_hangup())
+            return "Ending the call." if decisions[-1] else "Keep helping."
+
+        def request(call_id: str) -> Message:
+            return Message(
+                role="assistant",
+                content=[ToolUseContent(id=call_id, name="end_call", input={})],
+                stop_reason="tool_use",
+            )
+
+        replies = iter([request("first"), "I'm still here.", request("last")])
+        app = FastAPI()
+        app.state.runnable = Agent(name="goodbye", model=TestModel(handler=lambda _: next(replies)), tools=[end_call])
+        app.state.voice_config = VoiceConfig(turn_detector="heuristic", language="en", reply_language="en")
+
+        @app.websocket("/voice/ws")
+        async def endpoint(ws: WebSocket) -> None:
+            await asyncio.wait_for(voice_ws(ws), timeout=10)
+
+        with TestClient(app) as client, client.websocket_connect("/voice/ws") as ws:
+            ws.send_json({})
+            assert ws.receive_json()["type"] == "session_started"
+            ws.send_bytes(first_frame)
+            before = _collect_ws_messages(ws, until="agent_text_done")
+            assert before[-1]["text"] == "I'm still here."
+            # A playback ack cannot advance the server clock. Play out the PCM before talking
+            # again so a fast client does not interrupt the last word of the first reply.
+            pcm_bytes = sum(len(base64.b64decode(m["data"])) for m in before if m["type"] == "audio")
+            assert pcm_bytes == 64
+            duration = pcm_bytes / (2 * app.state.voice_config.sample_rate)
+            time.sleep(duration)
+            ws.send_json({"type": "playback", "played_ms": duration * 1000})
+            ws.send_json({"type": "audio", "data": base64.b64encode(last_frame).decode("ascii")})
+            after = _collect_ws_messages(ws)
+            close = ws.receive()
+            assert close["type"] == "websocket.close" and close["code"] == 1000
+
+        assert decisions == [False, True]
+        assert any(m["type"] == "audio" for m in after)
+        assert not any(m["type"] == "error" for m in before + after)
+        assert [m["type"] for m in after[-2:]] == ["session_transcript", "session_ended"]
+        assert [entry["text"] for entry in after[-2]["entries"]] == [first, "I'm still here.", last, "Goodbye."]
+        assert sorted(closed) == ["stt", "tts"]
 
     def test_single_turn_produces_correct_event_sequence(
         self,

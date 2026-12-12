@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import asyncio
+import time
 from collections.abc import AsyncIterator
 from contextlib import aclosing
 from pathlib import Path
@@ -34,7 +35,7 @@ from timbal.voice import (
     VoiceSessionEvent,
 )
 from timbal.voice.metrics import TurnMetricsEvent
-from timbal.voice.playback import PlaybackTracker
+from timbal.voice.playback import PlaybackTracker, map_played_bytes_to_text
 from timbal.voice.session import _flush_segment, _strip_markdown
 from timbal.voice.turn_detection import (
     CommitAction,
@@ -1135,6 +1136,34 @@ class TestTurnMetrics:
         assert m.speech_end_to_transcript_ms is not None
         assert 150 <= m.speech_end_to_transcript_ms <= 600
 
+    async def test_a_repeated_partial_does_not_move_the_end_of_speech(self) -> None:
+        """Deepgram Flux keeps sending the unchanged transcript while it decides the turn is over.
+        Stamping end of speech on those repeats hid that wait from the number."""
+        stt = DelayedMockSTT()
+        agent = Agent(name="t", model=TestModel(responses=["Hi!"]), tools=[])
+        session = VoiceSession(agent=agent, stt=stt, tts=MockTTS(), turn_detector="heuristic")
+
+        async def drive() -> None:
+            await asyncio.sleep(0.05)
+            await stt.inject(TranscriptEvent(type="partial", text="hola"))
+            await asyncio.sleep(0.05)
+            await stt.inject(TranscriptEvent(type="partial", text="Hola, qué tal"))
+            for _ in range(4):  # the end-of-turn wait: same words, new punctuation at most
+                await asyncio.sleep(0.1)
+                await stt.inject(TranscriptEvent(type="partial", text="Hola, ¿qué tal?"))
+            await asyncio.sleep(0.05)
+            await stt.inject(TranscriptEvent(type="committed", text="Hola, ¿qué tal?"))
+            await asyncio.sleep(0.3)
+            await stt.finish()
+
+        driver = asyncio.create_task(drive())
+        events = await _collect_events(session)
+        await driver
+        m = next(e for e in events if isinstance(e, TurnMetricsEvent)).metrics
+        assert m.speech_end_source == "partial"
+        assert m.speech_end_to_transcript_ms is not None
+        assert 400 <= m.speech_end_to_transcript_ms <= 900
+
     async def test_ignored_commits_do_not_steal_the_pending_asr_latency(self) -> None:
         """A noise commit the detector IGNOREs (mid-HOLD, say) must not overwrite
         the measurement of the utterance that will actually open the turn."""
@@ -1481,6 +1510,29 @@ class TestInterruptionTruncation:
                 break
         assert len(remaining) == 1
         assert isinstance(remaining[0], AgentTextDone)
+
+    async def test_interrupt_drops_queued_audio_as_the_line_is_cleared(self) -> None:
+        """The transport keeps reading events while interrupt() waits for its TTS tasks to stop. Audio
+        still queued then would go out after the transport's clear and fade, at full volume."""
+        agent = Agent(name="t", model=TestModel(responses=["ok"]), tools=[])
+        session = VoiceSession(agent=agent, stt=MockSTT(), tts=MockTTS(), turn_detector="heuristic")
+        await session._emit(AudioOutput(data=b"\x00" * 64))
+        await session._emit(AudioOutput(data=b"\x01" * 64))
+        queued_while_stopping: list[int] = []
+
+        async def tts() -> None:
+            try:
+                await asyncio.sleep(10)
+            finally:
+                queue = list(session._event_queue._queue)  # type: ignore[attr-defined]
+                queued_while_stopping.append(sum(isinstance(e, AudioOutput) for e in queue))
+
+        task = asyncio.create_task(tts())
+        await asyncio.sleep(0)
+        session._tts_tasks.add(task)
+        session._is_speaking = True
+        await session.interrupt()
+        assert queued_while_stopping == [0]
 
     async def test_completed_turn_barge_in_resaves_serialized_trace(self) -> None:
         """Regression: interrupt() after AgentTextDone must re-persist the
@@ -1979,6 +2031,153 @@ class TestInterruptionTruncation:
 
         assistant_entries = [e for e in session.transcript if e.role == "assistant"]
         assert assistant_entries[0].text == self.RESPONSE
+
+
+# ---------------------------------------------------------------------------
+# Tests: STT/TTS providers are closed
+# ---------------------------------------------------------------------------
+
+
+class TestResumedTailMemory:
+    """A resumed tail is heard: the next turn's history holds the reply through it.
+
+    Invariant: after a barge-in, the interrupted reply in memory (live, and as stored) is everything the
+    caller heard of it, the resumed tail included, and no more. A barge-in over the tail cuts it there.
+    """
+
+    RESPONSE = "Hello world how are you doing today my friend"
+    TAIL_BYTES = 400  # MockTTS below: 4 chunks of 100 bytes per synthesized line
+
+    async def _resume(
+        self,
+        tmp_path: Path,
+        provider_kind: str,
+        *,
+        resume_played: int | None,
+        ack: bool = True,
+    ) -> tuple[VoiceSession, list[VoiceSessionEvent], list[list], str, str]:
+        """Turn one; a barge-in after it was half heard; "Yeah." resumes the tail (unless not ``ack``);
+        ``resume_played`` bytes of it play before another barge-in (None: none); then a new request.
+
+        Returns the session, its events, every model call's messages, the first heard prefix and the tail.
+        """
+        from timbal.state.tracing.providers import InMemoryTracingProvider, JsonlTracingProvider
+
+        provider = (
+            JsonlTracingProvider.configured(_path=tmp_path / "traces.jsonl")
+            if provider_kind == "jsonl"
+            else InMemoryTracingProvider
+        )
+        calls: list[list] = []
+        replies = iter([self.RESPONSE, "Second reply"])
+
+        def handler(messages: list) -> str:
+            calls.append(list(messages))
+            return next(replies)
+
+        agent = Agent(name="t", model=TestModel(handler=handler), tools=[], tracing_provider=provider)
+        stt = DelayedMockSTT()
+        tracker = FakePlaybackTracker()
+        tts = MockTTS(chunk=b"\x00\x01" * 50, num_chunks=4)
+        session = VoiceSession(agent=agent, stt=stt, tts=tts, turn_detector="heuristic", playback_tracker=tracker)
+        events: list[VoiceSessionEvent] = []
+        seen: dict[str, str] = {}
+
+        def done() -> int:
+            return sum(1 for e in events if isinstance(e, AgentTextDone))
+
+        async def until(predicate) -> None:
+            deadline = asyncio.get_running_loop().time() + 5.0
+            while not predicate():
+                assert asyncio.get_running_loop().time() < deadline, "condition not met"
+                await asyncio.sleep(0.01)
+
+        async def _drive() -> None:
+            await until(lambda: any(isinstance(e, SessionStarted) for e in events))
+            await stt.inject(TranscriptEvent(type="committed", text="Hello there"))
+            # The reply is finished and its turn over: the barge-in is over buffered audio.
+            await until(
+                lambda: done() == 1 and (session._current_turn_task is None or session._current_turn_task.done())
+            )
+            tracker.playing, tracker.played = True, 200
+            await session.interrupt()
+            tracker.playing = False
+            assert session._unheard_tail_resumable
+            seen["heard"] = session.transcript[-1].text
+            seen["tail"] = session._unheard_tail
+            baseline = tracker.played
+            if ack:
+                await stt.inject(TranscriptEvent(type="committed", text="Yeah."))
+                await until(lambda: done() == 2)
+            if resume_played is not None:
+                tracker.playing, tracker.played = True, baseline + resume_played
+                await session.interrupt()
+                tracker.playing = False
+            await stt.inject(TranscriptEvent(type="committed", text="And then what?"))
+            await until(lambda: done() == (3 if ack else 2))
+            await stt.finish()
+
+        async def _no_audio() -> AsyncIterator[bytes]:
+            return
+            yield  # noqa: RET504
+
+        async def _run() -> None:
+            async with aclosing(session.run(_no_audio())) as stream:
+                driver = asyncio.create_task(_drive())
+                async for ev in stream:
+                    events.append(ev)
+                await asyncio.wait_for(driver, timeout=5.0)
+
+        await asyncio.wait_for(_run(), timeout=10)
+        return session, events, calls, seen["heard"], seen["tail"]
+
+    @staticmethod
+    def _replies(messages: list) -> list[str]:
+        return [m.collect_text() for m in messages if m.role == "assistant"]
+
+    @pytest.mark.parametrize("provider_kind", ["jsonl", "in_memory"])
+    async def test_the_next_turn_remembers_the_resumed_tail(self, tmp_path, provider_kind: str) -> None:
+        session, _events, calls, heard, tail = await self._resume(tmp_path, provider_kind, resume_played=None)
+        assert heard and tail
+        assert len(calls) == 2
+        assert self._replies(calls[1]) == [self.RESPONSE]
+        assert [e.text for e in session.transcript if e.role == "assistant"][:2] == [heard, tail]
+
+    @pytest.mark.parametrize("provider_kind", ["jsonl", "in_memory"])
+    async def test_a_resumed_tail_cut_again_keeps_what_was_heard_of_it(self, tmp_path, provider_kind: str) -> None:
+        session, events, calls, heard, tail = await self._resume(
+            tmp_path, provider_kind, resume_played=self.TAIL_BYTES // 2
+        )
+        heard_tail = map_played_bytes_to_text([(tail, self.TAIL_BYTES)], self.TAIL_BYTES // 2)
+        assert heard_tail and heard_tail != tail
+        assert self._replies(calls[1]) == [f"{heard} {heard_tail}"]
+        assert [e.text for e in session.transcript if e.role == "assistant"][:2] == [heard, heard_tail]
+        assert [e.heard_text for e in events if isinstance(e, SessionInterrupted)][1] == heard_tail
+
+    @pytest.mark.parametrize("provider_kind", ["jsonl", "in_memory"])
+    async def test_a_resumed_tail_cut_before_a_word_of_it_leaves_the_first_cut(
+        self, tmp_path, provider_kind: str
+    ) -> None:
+        session, _events, calls, heard, tail = await self._resume(tmp_path, provider_kind, resume_played=0)
+        assert self._replies(calls[1]) == [heard]
+        assert tail not in [e.text for e in session.transcript]
+
+    @pytest.mark.parametrize("provider_kind", ["jsonl", "in_memory"])
+    async def test_a_request_instead_of_an_ack_leaves_the_tail_unsaid(self, tmp_path, provider_kind: str) -> None:
+        # Guard: no ack, no resume. The history holds the heard start and nothing of the tail.
+        session, _events, calls, heard, tail = await self._resume(
+            tmp_path, provider_kind, resume_played=None, ack=False
+        )
+        assert self._replies(calls[1]) == [heard]
+        assert tail not in [e.text for e in session.transcript]
+
+    @pytest.mark.parametrize("provider_kind", ["jsonl", "in_memory"])
+    async def test_a_barge_in_after_the_tail_was_heard_keeps_all_of_it(self, tmp_path, provider_kind: str) -> None:
+        # Guard: the tail had played to its end, so the barge-in cuts nothing of it.
+        session, events, calls, heard, tail = await self._resume(tmp_path, provider_kind, resume_played=self.TAIL_BYTES)
+        assert self._replies(calls[1]) == [self.RESPONSE]
+        assert [e.text for e in session.transcript if e.role == "assistant"][:2] == [heard, tail]
+        assert [e.heard_text for e in events if isinstance(e, SessionInterrupted)][1] is None
 
 
 # ---------------------------------------------------------------------------
@@ -2654,6 +2853,72 @@ class TestStalePartialSweeper:
         assert session.transcript[0].role == "user"
         assert session.transcript[0].text == "What are you doing?"
 
+    async def test_ignored_acks_are_not_resurrected_by_the_sweeper(self) -> None:
+        """The live sequence: Yeah. then Yeah. Okay. are consumed while the
+        reply is still in the ear. The stale-partial watchdog must not turn
+        that caption into a model turn once the backchannel window closes.
+        The next real request runs once. The same words later are a new turn.
+        """
+        agent = Agent(name="t", model=TestModel(responses=["moon", "again"]), tools=[])
+        stt = DelayedMockSTT()
+        session = VoiceSession(agent=agent, stt=stt, tts=MockTTS(), turn_detector="provider")
+        session._stale_partial_poll_secs = 0.05
+        session._stale_partial_commit_secs = 0.25
+
+        events: list[VoiceSessionEvent] = []
+
+        async def _empty_audio() -> AsyncIterator[bytes]:
+            return
+            yield  # noqa: RET504
+
+        def _user_texts() -> list[str]:
+            return [entry.text for entry in session.transcript if entry.role == "user"]
+
+        async def _drive() -> None:
+            while not any(isinstance(e, SessionStarted) for e in events):
+                await asyncio.sleep(0.01)
+            session._is_speaking = True
+            session._last_assistant_active_at = time.monotonic()
+            await stt.inject(TranscriptEvent(type="partial", text="Yeah."))
+            await stt.inject(TranscriptEvent(type="committed", text="Yeah."))
+            await stt.inject(TranscriptEvent(type="partial", text="Yeah. Okay."))
+            await stt.inject(TranscriptEvent(type="committed", text="Yeah. Okay."))
+            await asyncio.sleep(0.05)
+            # Trailing caption of the ack we already handled.
+            await stt.inject(TranscriptEvent(type="partial", text="Yeah. Okay."))
+            session._is_speaking = False
+            session._last_assistant_active_at = time.monotonic() - 10
+            await asyncio.sleep(0.8)
+            # The provider's late final of the same acknowledgement is not a new turn.
+            await stt.inject(TranscriptEvent(type="committed", text="Yeah. Okay."))
+            await asyncio.sleep(0.1)
+            assert _user_texts() == []
+            await stt.inject(TranscriptEvent(type="partial", text="Tell me about the moon."))
+            await stt.inject(TranscriptEvent(type="committed", text="Tell me about the moon."))
+            while _user_texts() != ["Tell me about the moon."]:
+                await asyncio.sleep(0.01)
+            # Over as the caller hears it: an "Okay." while the reply's audio still plays is a backchannel.
+            while session._assistant_active:
+                await asyncio.sleep(0.01)
+            session._last_assistant_active_at = time.monotonic() - 10
+            # A later provider commit of the same acknowledgement is new speech.
+            await stt.inject(TranscriptEvent(type="partial", text="Yeah. Okay."))
+            await stt.inject(TranscriptEvent(type="committed", text="Yeah. Okay."))
+            while _user_texts() != ["Tell me about the moon.", "Yeah. Okay."]:
+                await asyncio.sleep(0.01)
+            await stt.finish()
+
+        async def _run() -> None:
+            async with aclosing(session.run(_empty_audio())) as stream:
+                driver = asyncio.create_task(_drive())
+                async for ev in stream:
+                    events.append(ev)
+                await driver
+
+        await asyncio.wait_for(_run(), timeout=10)
+        assert _user_texts() == ["Tell me about the moon.", "Yeah. Okay."]
+        assert sum(isinstance(event, AgentTextDone) for event in events) == 2
+
     async def _run_churn_scenario(self, endpointer: object) -> tuple[_StuckPartialSTT, VoiceSession]:
         """Stranded partial while the provider keeps emitting *new* partials
         faster than the stale threshold, so transcript staleness never accrues.
@@ -2915,6 +3180,137 @@ class TestToolSpeech:
         await asyncio.wait_for(session.interrupt(), 1)
         assert "Must not be heard." not in tts.synthesized_texts
         assert not any(not task.done() for task in session._tts_tasks)
+
+    @pytest.mark.parametrize("tool_delay", [0, 0.9])
+    async def test_beat_follows_a_filler_spoken_for_the_tool(self, tool_delay):
+        """The model said nothing before the tool, so the wait phrase is the
+        pre-tool speech: the result waits for the beat after it, and a tool
+        slower than the phrase plus the beat waits for nothing."""
+        from timbal.types.content import ToolUseContent
+        from timbal.types.message import Message
+        from timbal.voice import FillerConfig
+
+        times = {}
+
+        async def lookup() -> str:
+            await asyncio.sleep(tool_delay)
+            times["tool_done"] = time.monotonic()
+            return "done"
+
+        class TimedTTS(MockTTS):
+            async def synthesize(self, text):
+                times["filler" if "moment" in text else "post"] = time.monotonic()
+                async for chunk in super().synthesize(text):
+                    yield chunk
+
+        call = Message(
+            role="assistant",
+            content=[ToolUseContent(id="c1", name="lookup", input={})],
+            stop_reason="tool_use",
+        )
+        tts = TimedTTS(chunk=b"\x00" * 3200, num_chunks=1)
+        session = VoiceSession(
+            agent=Agent(name="desk", tools=[lookup], model=TestModel(responses=[call, "Done."])),
+            stt=MockSTT(),
+            tts=tts,
+            turn_detector="heuristic",
+            filler=FillerConfig(phrases=["One moment."], delay_secs=0.0),
+            tool_beat_secs=0.5,
+        )
+        await asyncio.wait_for(session._run_turn("check"), 5)
+        assert tts.synthesized_texts == ["One moment.", "Done."]
+        if tool_delay:
+            # The beat (over 0.6 s after the call) ran out while the tool worked.
+            assert times["post"] - times["tool_done"] < 0.4
+        else:
+            # 0.1 s of phrase audio, then the 0.5 s beat (minus a coarse clock tick).
+            assert times["post"] - times["filler"] >= 0.58
+
+    @pytest.mark.parametrize(
+        "calls,spoken",
+        [
+            (["lookup"], ["One moment.", "Done."]),
+            (["transfer"], ["Done."]),
+            (["transfer", "lookup"], ["Done."]),  # no filler from the unlisted call on
+            (["lookup", "transfer"], ["One moment.", "Done."]),
+        ],
+    )
+    async def test_filler_tools_names_the_calls_that_get_one(self, calls, spoken):
+        """``delay_secs=0`` speaks the phrase at the call, so a tool that says
+        its own line has to be left out by name."""
+        from timbal.types.content import ToolUseContent
+        from timbal.types.message import Message
+        from timbal.voice import FillerConfig
+
+        async def lookup() -> str:
+            await asyncio.sleep(0.1)  # long enough for the phrase to go out while it works
+            return "found"
+
+        async def transfer() -> str:
+            return "say: Done."
+
+        steps = [
+            Message(role="assistant", content=[ToolUseContent(id=f"c{i}", name=name, input={})], stop_reason="tool_use")
+            for i, name in enumerate(calls)
+        ]
+        tts = MockTTS()
+        session = VoiceSession(
+            agent=Agent(name="desk", tools=[lookup, transfer], model=TestModel(responses=[*steps, "Done."])),
+            stt=MockSTT(),
+            tts=tts,
+            turn_detector="heuristic",
+            filler=FillerConfig(phrases=["One moment."], delay_secs=0.0, tools=["lookup"]),
+        )
+        await asyncio.wait_for(session._run_turn("check"), 5)
+        assert tts.synthesized_texts == spoken
+
+    async def test_filler_that_covered_thinking_alone_gets_no_beat(self):
+        session, _, tts = _make_session()
+        session.tool_beat_secs = 60
+        await session._speak_filler("One moment.", "")
+        session._schedule_tts("Answer.")
+        await asyncio.wait_for(session._await_tts_chain(), 5)
+        assert tts.synthesized_texts == ["One moment.", "Answer."]
+
+    async def test_interrupt_cancels_the_beat_after_a_filler(self):
+        session, _, tts = _make_session()
+        session.tool_beat_secs = 60
+        session._turn_tool_seen_at = time.monotonic()
+        await session._speak_filler("One moment.", "lookup")
+        session._schedule_tts("Must not be heard.")
+        session._current_turn_task = asyncio.create_task(session._await_tts_chain())
+        await asyncio.sleep(0.02)
+        await asyncio.wait_for(session.interrupt(), 1)
+        assert tts.synthesized_texts == ["One moment."]
+        assert not any(not task.done() for task in session._tts_tasks)
+
+    async def test_filler_cut_by_a_hangup_leaves_no_beat_before_the_farewell(self):
+        started = asyncio.Event()
+
+        class HeldTTS(MockTTS):
+            async def synthesize(self, text):
+                self.synthesized_texts.append(text)
+                yield self._chunk
+                if "moment" in text:
+                    started.set()
+                    await asyncio.Event().wait()
+
+        tts = HeldTTS()
+        session = VoiceSession(
+            agent=Agent(name="desk", model=TestModel(responses=["done"])),
+            stt=MockSTT(),
+            tts=tts,
+            turn_detector="heuristic",
+            tool_beat_secs=60,
+        )
+        session._turn_tool_seen_at = time.monotonic()
+        session._turn_filler_task = asyncio.create_task(session._speak_filler("One moment.", "lookup"))
+        await asyncio.wait_for(started.wait(), 5)
+        assert session._turn_audio_bytes  # the phrase was cut after some of it went out
+        session._block_hangup_filler()
+        session._schedule_tts("Goodbye.")
+        await asyncio.wait_for(session._await_tts_chain(), 5)
+        assert tts.synthesized_texts == ["One moment.", "Goodbye."]
 
 
 class TestEmptyCallerTurnRecovery:

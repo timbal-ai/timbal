@@ -6,6 +6,7 @@ import pytest
 from timbal.voice.telephony import (
     TELEPHONY_SAMPLE_RATE,
     ULAW_SILENCE,
+    LinePosition,
     PcmResampler,
     TelephonyPlaybackTracker,
     ulaw_decode,
@@ -135,3 +136,78 @@ class TestTelephonyPlaybackTracker:
         # immediately so that snapshot is not a false "marks broken".
         tracker = TelephonyPlaybackTracker(32_000, on_clear=lambda: None)
         assert tracker.ack_received is True
+
+
+def _line(now: list[float]) -> LinePosition:
+    return LinePosition(clock=lambda: now[0])
+
+
+_LOUD_ULAW = ulaw_encode(_pcm([12_000] * TELEPHONY_SAMPLE_RATE))  # 1s
+
+
+class TestLinePosition:
+    def test_position_follows_the_schedule_of_what_was_sent(self) -> None:
+        now = [0.0]
+        line = _line(now)
+        line.on_sent(_LOUD_ULAW)
+        now[0] = 0.25
+        assert line.position == 2_000
+        now[0] = 5.0
+        assert line.position == line.sent == 8_000
+
+    def test_a_mark_echo_holds_the_position_back(self) -> None:
+        now = [0.0]
+        line = _line(now)
+        line.on_sent(_LOUD_ULAW)
+        now[0] = 0.5
+        line.acked(1_000)  # the carrier started late: only 125ms played
+        assert line.position == 1_000
+        now[0] = 0.6
+        assert line.position == 1_800
+
+    def test_cut_is_the_next_100ms_from_the_carrier_position_faded(self) -> None:
+        now = [0.0]
+        line = _line(now)
+        line.on_sent(_LOUD_ULAW)
+        now[0] = 0.25
+        fade = _samples(ulaw_decode(line.cut()))
+        assert len(fade) == 800  # 100ms at 8kHz
+        assert fade[0] > 10_000
+        assert all(a >= b for a, b in zip(fade, fade[1:], strict=False))
+        assert abs(fade[-1]) < 100
+        # The carrier holds nothing now: what is sent next plays at once.
+        assert line.position == line.sent
+        line.on_sent(ULAW_SILENCE * 800)
+        now[0] = 0.30
+        assert line.position == 8_000 + 400
+
+    def test_cut_reaches_into_what_was_not_sent_yet(self) -> None:
+        now = [0.0]
+        line = _line(now)
+        line.on_sent(_LOUD_ULAW[:400])  # 50ms
+        now[0] = 0.04  # 10ms of it left
+        fade = _samples(ulaw_decode(line.cut(_LOUD_ULAW[:4_000])))
+        assert len(fade) == 800
+        assert fade[0] > 10_000
+
+    def test_nothing_to_fade_when_the_line_is_quiet(self) -> None:
+        now = [0.0]
+        line = _line(now)
+        line.on_sent(_LOUD_ULAW[:800])
+        now[0] = 1.0
+        assert line.cut() == b""
+        assert LinePosition().cut() == b""
+
+    def test_no_fade_when_asked_for_none(self) -> None:
+        now = [0.0]
+        line = _line(now)
+        line.on_sent(_LOUD_ULAW)
+        assert line.cut(fade_secs=0) == b""
+
+    def test_played_audio_is_not_kept(self) -> None:
+        now = [0.0]
+        line = _line(now)
+        line.on_sent(_LOUD_ULAW)
+        now[0] = 0.9
+        line.acked(7_000)
+        assert len(line._unplayed) == 1_000

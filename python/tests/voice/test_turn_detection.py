@@ -56,6 +56,56 @@ class TestContentlessSingleToken:
         for text in ("I need help.", "The blue one.", "To account 448."):
             assert not _is_contentless_single_token(text), text
 
+    def test_spanish_function_words_are_dropped(self) -> None:
+        for text in ("de", "De.", "del", "la", "El.", "en", "un"):
+            assert _is_contentless_single_token(text), text
+
+    def test_spanish_one_word_turns_survive(self) -> None:
+        # "¿Y?" asks for more, "o"/"u" can be a spelled letter, "una" answers a count, "con" and "sin" answer
+        # "¿Con hielo o sin hielo?", the rest are plain answers.
+        for text in (
+            "Sí.",
+            "No.",
+            "Vale.",
+            "Hola.",
+            "¿Y?",
+            "O.",
+            "U.",
+            "Una.",
+            "Con.",
+            "con",
+            "Sin.",
+            "Gracias.",
+            "Dígame.",
+            "¿Qué?",
+        ):
+            assert not _is_contentless_single_token(text), text
+
+    async def test_provider_answers_con_to_a_choice(self) -> None:
+        """'Con.' answers "¿Con hielo o sin hielo?". It is a whole answer, not a fragment."""
+        decision = await ProviderTurnDetector().on_committed("Con.", _state())
+        assert decision.action is CommitAction.NEW_TURN
+
+    def test_a_bare_de_is_dropped_even_as_the_letter_d(self) -> None:
+        """A deliberate choice, not an oversight. "De." is also the letter D ("¿Y la letra del DNI?" "De."),
+        but text cannot tell it from the ghost "de" Flux commits after an entity hold, which is why the set
+        exists. That answer goes unanswered; said in more words it gets through."""
+        assert _is_contentless_single_token("De.")
+        for text in ("La de.", "De de Dinamarca.", "La letra de."):
+            assert not _is_contentless_single_token(text), text
+
+    def test_a_spanish_function_word_inside_an_utterance_survives(self) -> None:
+        for text in ("Es de Sevilla.", "De nada.", "La de octubre.", "Sí, de acuerdo."):
+            assert not _is_contentless_single_token(text), text
+
+    async def test_provider_ignores_the_ghost_de_after_a_dictated_dni(self) -> None:
+        """Flux commits "de" on the silence after the patient thresholds are restored."""
+        det = ProviderTurnDetector()
+        for _ in range(3):
+            decision = await det.on_committed("de", _state())
+            assert decision.action is CommitAction.IGNORE
+            assert decision.reason == "contentless"
+
     async def test_provider_ignores_a_lone_pronoun(self) -> None:
         """Observed on flux/heuristic: 'I' committing its own turn after a finished one,
         which is a ghost turn — the assistant answers a word the user did not say."""

@@ -14,6 +14,7 @@ import structlog
 from pydantic import SecretStr
 from websockets.asyncio.client import connect as ws_connect
 
+from ._tasks import reap
 from .deepgram import _resolve_api_key
 from .providers import AudioOutputConfig, TextToSpeech, TTSStream
 
@@ -123,7 +124,7 @@ class _DeepgramTTSStream(TTSStream):
                 return
             try:
                 if self._ws is None:
-                    self._opening = asyncio.ensure_future(
+                    opening = self._opening = asyncio.ensure_future(
                         ws_connect(
                             self._uri,
                             additional_headers={"Authorization": f"Token {self._api_key}"},
@@ -132,7 +133,17 @@ class _DeepgramTTSStream(TTSStream):
                         )
                     )
                     try:
-                        self._ws = await self._opening
+                        # abort() cancels just the handshake. Cancellation of feed still raises.
+                        await reap(opening)
+                        if self._aborted and opening.cancelled():
+                            return
+                        self._ws = opening.result()
+                    except asyncio.CancelledError:
+                        # The socket may have opened just before cancellation reached gather.
+                        if opening.done() and not opening.cancelled() and opening.exception() is None:
+                            with contextlib.suppress(Exception):
+                                await opening.result().close()
+                        raise
                     finally:
                         self._opening = None
                     self._reader = asyncio.create_task(self._read_loop())
@@ -142,8 +153,7 @@ class _DeepgramTTSStream(TTSStream):
                 await self._send({"type": "Speak", "text": text})
             except asyncio.CancelledError:
                 self._queue.put_nowait(None)
-                if not self._aborted:
-                    raise
+                raise
             except Exception as exc:
                 self._queue.put_nowait(exc)
                 raise
@@ -191,16 +201,17 @@ class _DeepgramTTSStream(TTSStream):
             self._queue.put_nowait(None)
 
     async def _cleanup(self) -> None:
-        if self._reader is not None and self._reader is not asyncio.current_task():
-            self._reader.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await self._reader
-            self._reader = None
-        if self._ws is not None:
-            with contextlib.suppress(Exception):
-                await self._ws.close()
-            self._ws = None
-        self._tts._streams.discard(self)
+        reader, self._reader = self._reader, None
+        try:
+            if reader is not None and reader is not asyncio.current_task():
+                reader.cancel()
+                await reap(reader)
+        finally:
+            self._tts._streams.discard(self)
+            ws, self._ws = self._ws, None
+            if ws is not None:
+                with contextlib.suppress(Exception):
+                    await ws.close()
 
     async def abort(self) -> None:
         # Mark/drop queued audio before awaiting the wire lock so audio()
