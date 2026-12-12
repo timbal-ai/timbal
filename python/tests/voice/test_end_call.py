@@ -2691,7 +2691,8 @@ class TestHangupFillerAndRearm:
         assert session._end_call_task is not None
 
     async def test_ack_partial_that_turns_into_a_retract_cancels(self) -> None:
-        session, _stt, _tts = _session(_Model(), hangup_grace_secs=0.8)
+        # The window is long so that returning before it ends proves the cancel, with room for a stalled runner.
+        session, _stt, _tts = _session(_Model(), hangup_grace_secs=10.0)
         session._last_commit_at = time.monotonic()
         started = time.monotonic()
 
@@ -2704,11 +2705,12 @@ class TestHangupFillerAndRearm:
 
         asyncio.create_task(partials())
         assert await session.commit_hangup() is False
-        assert time.monotonic() - started < 0.5
+        assert time.monotonic() - started < 5.0
         assert session._end_call_task is None
 
     async def test_retract_partial_cancels_before_the_commit(self) -> None:
-        session, _stt, _tts = _session(_Model(), hangup_grace_secs=1.0)
+        # The window is long so that returning before it ends proves the cancel, with room for a stalled runner.
+        session, _stt, _tts = _session(_Model(), hangup_grace_secs=10.0)
         session._last_commit_at = time.monotonic()
         started = time.monotonic()
 
@@ -2719,7 +2721,7 @@ class TestHangupFillerAndRearm:
 
         asyncio.create_task(partials())
         assert await session.commit_hangup() is False
-        assert time.monotonic() - started < 0.4
+        assert time.monotonic() - started < 5.0
 
     async def test_post_tool_goodbye_is_not_spoken_again(self) -> None:
         class _SlowAfterFirst(MockTTS):
@@ -2914,10 +2916,10 @@ class TestHangupEventSequences:
         call = await _call(session, events)
         await stt.inject(TranscriptEvent(type="committed", text="Please hang up."))
         await _until(lambda: tracker.playing and session._hangup_open)
-        marked = time.monotonic()
         await stt.inject(TranscriptEvent(type="partial", text="Wait"))
+        # The goodbye keeps playing until the test lets it end, so only the "Wait" can end the wait within
+        # ``_until``'s 5 s (the playback cap is END_CALL_MAX_WAIT_SECS, 20 s): no wall-clock bound needed.
         await _until(lambda: results == [False] or "Sure, go ahead." in _texts(events))
-        assert time.monotonic() - marked < 0.5
         assert results == [False]
         tracker.playing = False
         await _until(lambda: "Sure, go ahead." in _texts(events))
@@ -2932,16 +2934,21 @@ class TestHangupEventSequences:
         session._last_commit_at = time.monotonic()
         started = time.monotonic()
 
+        # "Al" stays on the line for 3 s: a window it held open would end only after that, so the bound below
+        # tells the two apart with room for a stalled runner.
         async def hold_prefix() -> None:
-            while time.monotonic() - started < 0.45:
+            while time.monotonic() - started < 3.0:
                 session._latest_partial_text = "Al"
                 session._last_partial_at = time.monotonic()
                 await asyncio.sleep(0.02)
 
-        asyncio.create_task(hold_prefix())
-        assert await session.commit_hangup() is True
-        elapsed = time.monotonic() - started
-        assert 0.2 < elapsed < 0.7
+        holding = asyncio.create_task(hold_prefix())
+        try:
+            assert await session.commit_hangup() is True
+            elapsed = time.monotonic() - started
+        finally:
+            holding.cancel()
+        assert 0.2 < elapsed < 2.5
 
     async def test_a_hangup_the_caller_retracts_no_longer_ends_the_turn(self) -> None:
         # commit_hangup passed the gate, so the turn was ending the call; the caller's "wait" takes that back, and a
@@ -2968,20 +2975,43 @@ class TestHangupEventSequences:
         assert await session.commit_hangup() is True
         assert session._turn_call_ending.is_set()
 
-    async def test_retract_in_the_last_moment_of_grace_still_cancels(self) -> None:
-        session, _stt, _tts = _session(_Model(), hangup_grace_secs=0.3)
-        session._last_commit_at = time.monotonic()
-        started = time.monotonic()
+    async def test_retract_in_the_last_moment_of_grace_still_cancels(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        # The session's clock moves only when the test moves it, so the window is 10 ms from its end when the
+        # "Wait" comes, on any runner. On wall time a stalled runner (0.8 s on Windows CI) could carry the window
+        # past its end before the "Wait" was written. (This replaces the coarse clock too: both runs are the same.)
+        now = [time.monotonic()]
+        manual = SimpleNamespace(**{name: getattr(time, name) for name in dir(time) if not name.startswith("_")})
+        manual.monotonic = lambda: now[0]
+        monkeypatch.setattr(voice_session_module, "time", manual)
+        grace = 0.3
+        # Playback never plays here, so the farewell is pending only while its TTS task runs: that changes in a
+        # done-callback, never between two reads in one step. The real tracker's playback ends on its own clock,
+        # which could end it between the audio wait's read and ``counted``'s, counting a look before the window.
+        session, _stt, _tts = _session(_Model(), hangup_grace_secs=grace, tracker=FakePlaybackTracker())
+        session._last_commit_at = session._event_stamp()
+        looks = 0
+        retracted_since = session._caller_retracted_since
 
-        async def late_retract() -> None:
-            await asyncio.sleep(0.22)
-            session._latest_partial_text = "Wait"
-            session._last_partial_at = time.monotonic()
+        def counted(commit_at: float) -> bool:
+            nonlocal looks
+            # Before the window the session asks only while the farewell is still going out.
+            if not session._hangup_audio_pending():
+                looks += 1
+            return retracted_since(commit_at)
 
-        asyncio.create_task(late_retract())
-        assert await session.commit_hangup() is False
-        elapsed = time.monotonic() - started
-        assert elapsed < 0.4
+        session._caller_retracted_since = counted
+        committing = asyncio.create_task(session.commit_hangup())
+        await _until(lambda: looks > 0)
+        now[0] += grace - 0.01
+        # At its last moment the window is still open: the session looks again and keeps waiting. (It looks once
+        # more after the window too, so a "Wait" written before this look would cancel even a window that had
+        # closed early.)
+        looked = looks
+        await _until(lambda: looks > looked)
+        assert not committing.done()
+        session._latest_partial_text = "Wait"
+        session._last_partial_at = session._event_stamp()
+        assert await asyncio.wait_for(committing, timeout=5.0) is False
 
     async def test_streamed_second_goodbye_does_not_play_or_delay_disconnect(self) -> None:
         from timbal.types.events.delta import DeltaEvent, TextDelta
@@ -3028,7 +3058,7 @@ class TestHangupEventSequences:
                             ):
                                 text = event.output.collect_text() or ""
                             if text.strip():
-                                await asyncio.sleep(2.0)
+                                await asyncio.sleep(6.0)
                                 for piece in (text[:4], text[4:]):
                                     if piece:
                                         yield DeltaEvent(
@@ -3046,10 +3076,11 @@ class TestHangupEventSequences:
         call = await _call(session, events)
         started = time.monotonic()
         await stt.inject(TranscriptEvent(type="committed", text="Please hang up."))
-        await asyncio.wait_for(call, timeout=1.8)
+        await asyncio.wait_for(call, timeout=5.0)
         elapsed = time.monotonic() - started
         assert session.closed
-        assert elapsed < 1.5, elapsed
+        # The late goodbye would come at 6 s: the call ends well before it, with room for a stalled runner.
+        assert elapsed < 4.0, elapsed
         assert tts.synthesized_texts.count("Goodbye.") == 1
 
     async def test_bare_end_call_still_cancels_when_the_caller_says_alright(self) -> None:
