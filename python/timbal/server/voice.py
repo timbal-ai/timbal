@@ -16,7 +16,7 @@ import base64
 import json
 import os
 import time
-from contextlib import aclosing
+from contextlib import aclosing, suppress
 from pathlib import Path
 from typing import Any
 
@@ -1818,3 +1818,7 @@ async def _serve_voice_ws(ws: WebSocket, runnable: Any) -> None:
         except Exception as e:
             logger.debug("voice_session_close_suppressed", error=str(e))
         logger.info("voice_ws_disconnected")
+    # Returning from the ASGI handler without a close frame looks like a network failure
+    # to a client still listening after session_ended. The peer may already have left.
+    with suppress(WebSocketDisconnect, RuntimeError, OSError):
+        await ws.close()

@@ -66,7 +66,10 @@ The default is `None` (disabled); `0` also disables the pause. A positive value
 sets the minimum silence after pre-tool playback and before post-tool synthesis.
 Tool execution continues during playback and the pause, so a sufficiently slow
 tool adds no extra wait. There is no pause before the first spoken response when
-the model called the tool without an acknowledgement.
+the model called the tool without an acknowledgement. When the call is ending,
+`end_call`, `transfer_call`, and an accepted `commit_hangup` skip the pause.
+The session still waits for the goodbye or handoff to play. If the session
+refuses the hangup or the caller changes their mind, the pause still applies.
 
 A [spoken filler](/voice/fillers) said for the tool call counts as the
 acknowledgement: the result waits the same pause after the filler has played.
@@ -248,7 +251,24 @@ agent = Agent(
 
 Give the model a tool that ends the call, and have it say goodbye in that same reply, before the tool runs. Two calls do different jobs.
 
-`await session.commit_hangup()` is the one to use when `hangup_grace_secs` is set. It waits until any goodbye already playing has finished, then for that many quiet seconds. If this reply has not spoken yet, the session says a short farewell first and waits on that audio. A real follow-up in that span ("wait", "one more thing", a new request) returns false and does not hang up. A short acknowledgement ("alright", "okay") or another goodbye does not, including a repetition ("Alright. Alright."). An unfinished partial that can still become one of those does not either ("Al" or "Alri" on the way to "Alright"). `commit_hangup` returns false without starting the window when this turn's caller words do not end the call. Thanks, "vamos", "vámonos", and "don't hang up" do not. A turn that closes on a goodbye does, whatever the caller said before it ("Vale, gracias. Adiós.", "Eso era todo, muchas gracias. Hasta luego."), also with acknowledgements after it ("Bye, thank you."), and so does an explicit request ("Can you hang up?", "¿Puedes colgar?") or a plain yes to the agent's question whether to end the call. A turn that only mentions a goodbye ("he said goodbye") or hanging up ("I don't want to hang up", "Did you hang up on me?") does not end the call, and a yes to a question that offers another option or a condition does not count. A partial that is already a retract ("wait", "no") cancels immediately. True means the window already passed: it then calls `end_call(grace_secs=0)`, so there is no second quiet window after the tool returns. Until the line drops, an acknowledgement or another goodbye that arrives late still does not keep the call up; a real follow-up does. Return a short "Ending the call." Do not ask for a goodbye in that success result. Once the tool and any tool called alongside it have returned, the model is not asked for another step. Any line it still produces after True is not played. Filler and soft-timeout lines do not play on this wait. After a false result, a later clear goodbye still hangs up, including when the model only says goodbye and does not call the tool again.
+Use `await session.commit_hangup()` to check whether the caller wants to hang up. It returns `False` immediately if the caller's words leave the call open. The caller can still end the call later with a clear goodbye, even if the model skips a second tool call.
+
+| Caller says | What happens |
+| --- | --- |
+| “That's all, goodbye.” or “Gracias, adiós.” | The session accepts the goodbye. |
+| “Can you hang up?” or “Yes” after “Should I hang up?” | The session accepts the request. A yes to a question with other options is ambiguous and keeps the call open. |
+| “My wife will see you later.” or “He said goodbye.” | Mentioning a farewell keeps the call open. |
+| “Hasta el viernes, gracias.” after “¿Hasta qué día necesita la reserva?” | The session treats the date as an answer. “Hasta el viernes, adiós.” ends the call. |
+| “See you tomorrow?” or “¿Nos vemos el lunes?” | The agent can answer the question. |
+| “Wait,” “one more thing,” or “don't hang up” | The session cancels the hangup. |
+
+If the caller interrupted a question, the session uses the rest of that sentence from the generated reply for context. After a question, even “Gracias, nos vemos” can be an answer. The session keeps the line open until the caller gives a clearer goodbye.
+
+Once the session accepts a hangup, it waits for the goodbye to play and then for `hangup_grace_secs` of quiet. If the agent has yet to speak, the session supplies a short farewell using the configured reply language, the caller's language, or the speech hint, in that order. Fillers and soft-timeout prompts are silent during this wait.
+
+A follow-up request during the wait returns `False`. A partial such as “wait” or “no” cancels immediately. An acknowledgement, a repeated goodbye, or an unfinished acknowledgement such as “alri…” lets the hangup proceed.
+
+A `True` result means the session has already requested `end_call(grace_secs=0)`. Return a short confirmation such as “Ending the call.” The agent skips the next model step after the tool and any tools called alongside it finish. The session suppresses further speech from that reply. A new request before disconnection can still keep the call open.
 
 ```python agent.py
 from timbal import Agent, Tool

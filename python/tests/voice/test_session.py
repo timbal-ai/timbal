@@ -35,7 +35,7 @@ from timbal.voice import (
     VoiceSessionEvent,
 )
 from timbal.voice.metrics import TurnMetricsEvent
-from timbal.voice.playback import PlaybackTracker
+from timbal.voice.playback import PlaybackTracker, map_played_bytes_to_text
 from timbal.voice.session import _flush_segment, _strip_markdown
 from timbal.voice.turn_detection import (
     CommitAction,
@@ -2031,6 +2031,153 @@ class TestInterruptionTruncation:
 
         assistant_entries = [e for e in session.transcript if e.role == "assistant"]
         assert assistant_entries[0].text == self.RESPONSE
+
+
+# ---------------------------------------------------------------------------
+# Tests: STT/TTS providers are closed
+# ---------------------------------------------------------------------------
+
+
+class TestResumedTailMemory:
+    """A resumed tail is heard: the next turn's history holds the reply through it.
+
+    Invariant: after a barge-in, the interrupted reply in memory (live, and as stored) is everything the
+    caller heard of it, the resumed tail included, and no more. A barge-in over the tail cuts it there.
+    """
+
+    RESPONSE = "Hello world how are you doing today my friend"
+    TAIL_BYTES = 400  # MockTTS below: 4 chunks of 100 bytes per synthesized line
+
+    async def _resume(
+        self,
+        tmp_path: Path,
+        provider_kind: str,
+        *,
+        resume_played: int | None,
+        ack: bool = True,
+    ) -> tuple[VoiceSession, list[VoiceSessionEvent], list[list], str, str]:
+        """Turn one; a barge-in after it was half heard; "Yeah." resumes the tail (unless not ``ack``);
+        ``resume_played`` bytes of it play before another barge-in (None: none); then a new request.
+
+        Returns the session, its events, every model call's messages, the first heard prefix and the tail.
+        """
+        from timbal.state.tracing.providers import InMemoryTracingProvider, JsonlTracingProvider
+
+        provider = (
+            JsonlTracingProvider.configured(_path=tmp_path / "traces.jsonl")
+            if provider_kind == "jsonl"
+            else InMemoryTracingProvider
+        )
+        calls: list[list] = []
+        replies = iter([self.RESPONSE, "Second reply"])
+
+        def handler(messages: list) -> str:
+            calls.append(list(messages))
+            return next(replies)
+
+        agent = Agent(name="t", model=TestModel(handler=handler), tools=[], tracing_provider=provider)
+        stt = DelayedMockSTT()
+        tracker = FakePlaybackTracker()
+        tts = MockTTS(chunk=b"\x00\x01" * 50, num_chunks=4)
+        session = VoiceSession(agent=agent, stt=stt, tts=tts, turn_detector="heuristic", playback_tracker=tracker)
+        events: list[VoiceSessionEvent] = []
+        seen: dict[str, str] = {}
+
+        def done() -> int:
+            return sum(1 for e in events if isinstance(e, AgentTextDone))
+
+        async def until(predicate) -> None:
+            deadline = asyncio.get_running_loop().time() + 5.0
+            while not predicate():
+                assert asyncio.get_running_loop().time() < deadline, "condition not met"
+                await asyncio.sleep(0.01)
+
+        async def _drive() -> None:
+            await until(lambda: any(isinstance(e, SessionStarted) for e in events))
+            await stt.inject(TranscriptEvent(type="committed", text="Hello there"))
+            # The reply is finished and its turn over: the barge-in is over buffered audio.
+            await until(
+                lambda: done() == 1 and (session._current_turn_task is None or session._current_turn_task.done())
+            )
+            tracker.playing, tracker.played = True, 200
+            await session.interrupt()
+            tracker.playing = False
+            assert session._unheard_tail_resumable
+            seen["heard"] = session.transcript[-1].text
+            seen["tail"] = session._unheard_tail
+            baseline = tracker.played
+            if ack:
+                await stt.inject(TranscriptEvent(type="committed", text="Yeah."))
+                await until(lambda: done() == 2)
+            if resume_played is not None:
+                tracker.playing, tracker.played = True, baseline + resume_played
+                await session.interrupt()
+                tracker.playing = False
+            await stt.inject(TranscriptEvent(type="committed", text="And then what?"))
+            await until(lambda: done() == (3 if ack else 2))
+            await stt.finish()
+
+        async def _no_audio() -> AsyncIterator[bytes]:
+            return
+            yield  # noqa: RET504
+
+        async def _run() -> None:
+            async with aclosing(session.run(_no_audio())) as stream:
+                driver = asyncio.create_task(_drive())
+                async for ev in stream:
+                    events.append(ev)
+                await asyncio.wait_for(driver, timeout=5.0)
+
+        await asyncio.wait_for(_run(), timeout=10)
+        return session, events, calls, seen["heard"], seen["tail"]
+
+    @staticmethod
+    def _replies(messages: list) -> list[str]:
+        return [m.collect_text() for m in messages if m.role == "assistant"]
+
+    @pytest.mark.parametrize("provider_kind", ["jsonl", "in_memory"])
+    async def test_the_next_turn_remembers_the_resumed_tail(self, tmp_path, provider_kind: str) -> None:
+        session, _events, calls, heard, tail = await self._resume(tmp_path, provider_kind, resume_played=None)
+        assert heard and tail
+        assert len(calls) == 2
+        assert self._replies(calls[1]) == [self.RESPONSE]
+        assert [e.text for e in session.transcript if e.role == "assistant"][:2] == [heard, tail]
+
+    @pytest.mark.parametrize("provider_kind", ["jsonl", "in_memory"])
+    async def test_a_resumed_tail_cut_again_keeps_what_was_heard_of_it(self, tmp_path, provider_kind: str) -> None:
+        session, events, calls, heard, tail = await self._resume(
+            tmp_path, provider_kind, resume_played=self.TAIL_BYTES // 2
+        )
+        heard_tail = map_played_bytes_to_text([(tail, self.TAIL_BYTES)], self.TAIL_BYTES // 2)
+        assert heard_tail and heard_tail != tail
+        assert self._replies(calls[1]) == [f"{heard} {heard_tail}"]
+        assert [e.text for e in session.transcript if e.role == "assistant"][:2] == [heard, heard_tail]
+        assert [e.heard_text for e in events if isinstance(e, SessionInterrupted)][1] == heard_tail
+
+    @pytest.mark.parametrize("provider_kind", ["jsonl", "in_memory"])
+    async def test_a_resumed_tail_cut_before_a_word_of_it_leaves_the_first_cut(
+        self, tmp_path, provider_kind: str
+    ) -> None:
+        session, _events, calls, heard, tail = await self._resume(tmp_path, provider_kind, resume_played=0)
+        assert self._replies(calls[1]) == [heard]
+        assert tail not in [e.text for e in session.transcript]
+
+    @pytest.mark.parametrize("provider_kind", ["jsonl", "in_memory"])
+    async def test_a_request_instead_of_an_ack_leaves_the_tail_unsaid(self, tmp_path, provider_kind: str) -> None:
+        # Guard: no ack, no resume. The history holds the heard start and nothing of the tail.
+        session, _events, calls, heard, tail = await self._resume(
+            tmp_path, provider_kind, resume_played=None, ack=False
+        )
+        assert self._replies(calls[1]) == [heard]
+        assert tail not in [e.text for e in session.transcript]
+
+    @pytest.mark.parametrize("provider_kind", ["jsonl", "in_memory"])
+    async def test_a_barge_in_after_the_tail_was_heard_keeps_all_of_it(self, tmp_path, provider_kind: str) -> None:
+        # Guard: the tail had played to its end, so the barge-in cuts nothing of it.
+        session, events, calls, heard, tail = await self._resume(tmp_path, provider_kind, resume_played=self.TAIL_BYTES)
+        assert self._replies(calls[1]) == [self.RESPONSE]
+        assert [e.text for e in session.transcript if e.role == "assistant"][:2] == [heard, tail]
+        assert [e.heard_text for e in events if isinstance(e, SessionInterrupted)][1] is None
 
 
 # ---------------------------------------------------------------------------
