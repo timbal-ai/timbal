@@ -27,6 +27,7 @@ from pydantic import SecretStr
 from websockets.asyncio.client import connect as ws_connect
 from websockets.exceptions import ConnectionClosed
 
+from ._tasks import reap
 from .config import SCRIBE_REALTIME_KEYTERM_MAX_CHARS, SCRIBE_REALTIME_KEYTERMS_MAX
 from .providers import (
     AudioInputConfig,
@@ -533,8 +534,7 @@ class ElevenLabsRealtimeSTT(SpeechToText):
         self._stop.set()
         if self._flusher and not self._flusher.done():
             self._flusher.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await self._flusher
+            await reap(self._flusher)
         self._flusher = None
         with contextlib.suppress(Exception):
             await self._flush_audio(commit=False)
@@ -543,8 +543,8 @@ class ElevenLabsRealtimeSTT(SpeechToText):
                 await self._ws.close()
             self._ws = None
         if self._receiver and not self._receiver.done():
-            with contextlib.suppress(asyncio.CancelledError, Exception):
-                await self._receiver
+            with contextlib.suppress(Exception):
+                await reap(self._receiver)
         self._receiver = None
 
 
@@ -711,13 +711,11 @@ class ElevenLabsStreamTTS(TextToSpeech):
         self._ws_open = False
         if self._keepalive_task and not self._keepalive_task.done():
             self._keepalive_task.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await self._keepalive_task
+            await reap(self._keepalive_task)
         self._keepalive_task = None
         if self._reader_task and not self._reader_task.done():
             self._reader_task.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await self._reader_task
+            await reap(self._reader_task)
         self._reader_task = None
         if self._ws is not None:
             with contextlib.suppress(Exception):
@@ -900,8 +898,7 @@ class ElevenLabsStreamTTS(TextToSpeech):
     async def close(self) -> None:
         if self._preconnect_task is not None and not self._preconnect_task.done():
             self._preconnect_task.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await self._preconnect_task
+            await reap(self._preconnect_task)
         self._preconnect_task = None
         await self._teardown_ws()
         self._out = None

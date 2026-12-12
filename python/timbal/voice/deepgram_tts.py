@@ -14,6 +14,7 @@ import structlog
 from pydantic import SecretStr
 from websockets.asyncio.client import connect as ws_connect
 
+from ._tasks import cancel_requests, reap
 from .deepgram import _resolve_api_key
 from .providers import AudioOutputConfig, TextToSpeech, TTSStream
 
@@ -121,6 +122,7 @@ class _DeepgramTTSStream(TTSStream):
         async with self._wire_lock:
             if self._ended or self._aborted or self._finished or not text.strip():
                 return
+            cancels = cancel_requests()
             try:
                 if self._ws is None:
                     self._opening = asyncio.ensure_future(
@@ -142,7 +144,8 @@ class _DeepgramTTSStream(TTSStream):
                 await self._send({"type": "Speak", "text": text})
             except asyncio.CancelledError:
                 self._queue.put_nowait(None)
-                if not self._aborted:
+                # abort() cancelling the handshake ends here; a cancellation of this task goes on.
+                if not self._aborted or cancel_requests() > cancels:
                     raise
             except Exception as exc:
                 self._queue.put_nowait(exc)
@@ -193,8 +196,7 @@ class _DeepgramTTSStream(TTSStream):
     async def _cleanup(self) -> None:
         if self._reader is not None and self._reader is not asyncio.current_task():
             self._reader.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await self._reader
+            await reap(self._reader)
             self._reader = None
         if self._ws is not None:
             with contextlib.suppress(Exception):

@@ -34,6 +34,7 @@ from websockets.asyncio.client import connect as ws_connect
 from websockets.exceptions import ConnectionClosed
 
 from .._openai_audio import is_openai_stt_model
+from ._tasks import reap
 from .providers import (
     AudioInputConfig,
     SpeechToText,
@@ -606,8 +607,7 @@ class _DeepgramSTTBase(SpeechToText):
         self._stop.set()
         if self._flusher and not self._flusher.done():
             self._flusher.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await self._flusher
+            await reap(self._flusher)
         self._flusher = None
         with contextlib.suppress(Exception):
             await self._flush_audio()
@@ -617,8 +617,8 @@ class _DeepgramSTTBase(SpeechToText):
                 await self._ws.close()
             self._ws = None
         if self._receiver and not self._receiver.done():
-            with contextlib.suppress(asyncio.CancelledError, Exception):
-                await self._receiver
+            with contextlib.suppress(Exception):
+                await reap(self._receiver)
         self._receiver = None
 
 
@@ -974,8 +974,7 @@ class DeepgramNovaSTT(_DeepgramSTTBase):
     async def close(self) -> None:
         if self._keepalive and not self._keepalive.done():
             self._keepalive.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await self._keepalive
+            await reap(self._keepalive)
         self._keepalive = None
         await super().close()
 

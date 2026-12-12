@@ -26,6 +26,7 @@ from pydantic import SecretStr
 from websockets.asyncio.client import connect as ws_connect
 from websockets.exceptions import ConnectionClosed, InvalidStatus
 
+from ._tasks import reap
 from .config import DEFAULT_VOICE_ID as _ELEVENLABS_DEFAULT_VOICE_ID
 from .providers import (
     AudioOutputConfig,
@@ -284,8 +285,7 @@ class _FishAudioTTSStream(TTSStream):
         finally:
             if self._reader_task and not self._reader_task.done():
                 self._reader_task.cancel()
-                with contextlib.suppress(asyncio.CancelledError):
-                    await self._reader_task
+                await reap(self._reader_task)
             self._reader_task = None
             if self._ws is not None:
                 with contextlib.suppress(Exception):

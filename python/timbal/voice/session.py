@@ -76,6 +76,7 @@ from ..types.events import ApprovalEvent, GuardrailEvent, InteractionEvent, Outp
 from ..types.events.delta import DeltaEvent, Text, TextDelta, ToolUse
 from ..types.message import Message
 from ..utils import dump
+from ._tasks import cancel_requests, reap
 from .adaptive_tempo import CallerPace
 from .audio_tags import AudioTagPolicy, audio_tags_note
 from .backchannel import Backchanneler, prepare_clip
@@ -3708,10 +3709,9 @@ class VoiceSession:
         await self._emit(AgentTextDelta(text=text))
         await self._speak(text, resumed=True)
         if ctx is not None:
+            # Shielded: the save finishes even when this task is cancelled meanwhile, and that cancellation goes on.
             try:
                 await asyncio.shield(self._save_turn_trace(ctx, rewritten=True))
-            except asyncio.CancelledError:
-                pass
             except Exception as e:
                 logger.debug("unheard_tail_trace_save_failed", error=str(e))
         await self._emit(AgentTextDone(text=text if resumed.heard is None else resumed.heard))
@@ -4170,10 +4170,8 @@ class VoiceSession:
         await self._abort_tts_stream()
         if has_turn:
             self._current_turn_task.cancel()
-            try:
-                await self._current_turn_task
-            except (asyncio.CancelledError, Exception):
-                pass
+            with contextlib.suppress(Exception):
+                await reap(self._current_turn_task)
             self._rewind_discarded_speculative_head()
         # Long replies synthesize faster than the WS can drain: dozens of
         # AudioOutput frames sit in ``_event_queue``. Drop them *before*
@@ -4201,17 +4199,15 @@ class VoiceSession:
                 logger.warning("turn_truncation_failed", error=str(e), exc_info=True)
             ctx = self._last_run_context
             if ctx is not None:
+                # Shielded: the save finishes even when this task is cancelled meanwhile, and that cancellation
+                # goes on (the STT loop that interrupts is stopped that way).
                 try:
                     await asyncio.shield(self._save_turn_trace(ctx, rewritten=truncated))
-                except asyncio.CancelledError:
-                    pass
                 except Exception as e:
                     logger.debug("interrupt_trace_resave_failed", error=str(e))
         if resumed_ctx is not None:
             try:
                 await asyncio.shield(self._save_turn_trace(resumed_ctx, rewritten=True))
-            except asyncio.CancelledError:
-                pass
             except Exception as e:
                 logger.debug("interrupt_trace_resave_failed", error=str(e))
         self._turn_finalized_ok = False
@@ -4268,8 +4264,12 @@ class VoiceSession:
         if self._greeting_task is not None and not self._greeting_task.done():
             self._greeting_task.cancel()
         try:
-            await self.interrupt(truncate_completed=False)
-            await self._emit(None)  # sentinel stops the run() iterator
+            try:
+                await self.interrupt(truncate_completed=False)
+            finally:
+                # The sentinel stops the run() iterator, also after a close cancelled in the interrupt: nothing else
+                # would. The queue is unbounded, so this does not wait.
+                self._event_queue.put_nowait(None)
             if self._prepared and self.started_at is None:
                 # ``prepare()`` opened the provider sockets but ``run()`` never
                 # started, so its ``finally`` (``_cleanup``) will never close them.
@@ -5206,10 +5206,8 @@ class VoiceSession:
         self._settle_eager_gate(confirm=False)
         # Wait for the last turn to finish before closing so AgentTextDone is emitted.
         if self._current_turn_task is not None and not self._current_turn_task.done():
-            try:
-                await self._current_turn_task
-            except (asyncio.CancelledError, Exception):
-                pass
+            with contextlib.suppress(Exception):
+                await reap(self._current_turn_task)
         await self.close()
 
     def _turn_state(self) -> TurnState:
@@ -6252,10 +6250,9 @@ class VoiceSession:
         task = attempt.task
         if task is not None and not task.done() and task is not asyncio.current_task():
             task.cancel()
-            try:
-                await task
-            except (asyncio.CancelledError, Exception):
-                pass
+            # The attempt's cancellation ends here, not this task's: the STT loop stopped while it waits ends.
+            with contextlib.suppress(Exception):
+                await reap(task)
             # The task's done callback drops the hold too, a loop step later: here it is gone before the
             # next turn can start, whatever order the loop runs them in.
             self._drop_discarded_hold(attempt.hold)
@@ -8736,10 +8733,8 @@ class VoiceSession:
         self._tts_tasks.clear()
         await self._abort_tts_stream()
         self._current_turn_task.cancel()
-        try:
-            await self._current_turn_task
-        except (asyncio.CancelledError, Exception):
-            pass
+        with contextlib.suppress(Exception):
+            await reap(self._current_turn_task)
         self._rewind_discarded_speculative_head()
         self._active_turn_user_text = ""
         self._turn_finalized_ok = False
@@ -8917,6 +8912,7 @@ class VoiceSession:
         self._tts_tail = speak_task
         self._tts_tasks.add(speak_task)
         speak_task.add_done_callback(lambda t: self._tts_tasks.discard(t))
+        cancels = cancel_requests()
         try:
             await speak_task
         except asyncio.CancelledError:
@@ -8924,6 +8920,9 @@ class VoiceSession:
             # prefix and rewritten (or dropped) the transcript entry; seal the
             # client's open bubble the same way the opener does.
             await self._emit(AgentTextDone(text=self._last_interruption_heard_text or ""))
+            # Or the idle watch was stopped, which ends it: back in its loop, ``run()`` would wait for it for good.
+            if cancel_requests() > cancels:
+                raise
             return
         finally:
             self._idle_prompt_speaking = False
@@ -10009,10 +10008,8 @@ class VoiceSession:
                 logger.debug("tts_stream_abort_failed", error=str(e))
         if pump is not None and not pump.done():
             pump.cancel()
-            try:
-                await pump
-            except (asyncio.CancelledError, Exception):
-                pass
+            with contextlib.suppress(Exception):
+                await reap(pump)
 
     async def _speak(
         self,
@@ -10160,10 +10157,9 @@ class VoiceSession:
             if (last.collect_text() or "") == fragment_user_text:
                 root.memory.pop()
                 popped = True
+        # Shielded: the save finishes even when this task is cancelled meanwhile, and that cancellation goes on.
         try:
             await asyncio.shield(self._save_turn_trace(ctx, rewritten=popped))
-        except asyncio.CancelledError:
-            pass
         except Exception as e:
             logger.debug("continue_memory_resave_failed", error=str(e))
 
@@ -10436,10 +10432,9 @@ class VoiceSession:
         await self._abort_tts_stream()
         if self._current_turn_task and not self._current_turn_task.done():
             self._current_turn_task.cancel()
-            try:
-                await self._current_turn_task
-            except (asyncio.CancelledError, Exception):
-                pass
+            # A run whose consumer was cancelled still closes its providers: that cancellation was pending before.
+            with contextlib.suppress(Exception):
+                await reap(self._current_turn_task)
             self._rewind_discarded_speculative_head()
         await self.stt.close()
         await self.tts.close()

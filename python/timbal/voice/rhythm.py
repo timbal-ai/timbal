@@ -50,6 +50,8 @@ from typing import Any
 
 import structlog
 
+from ._tasks import reap
+
 logger = structlog.get_logger("timbal.voice.rhythm")
 
 FRAME_SECS = 0.010
@@ -498,8 +500,8 @@ async def shape_pauses(
     finally:
         if pending is not None and not pending.done():
             pending.cancel()
-            with contextlib.suppress(asyncio.CancelledError, StopAsyncIteration):
-                await pending
+            with contextlib.suppress(StopAsyncIteration):
+                await reap(pending)
         close = getattr(agen, "aclose", None)
         if close is not None:
             with contextlib.suppress(Exception):

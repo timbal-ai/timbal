@@ -22,6 +22,7 @@ from websockets.asyncio.client import connect as ws_connect
 from websockets.exceptions import ConnectionClosed
 
 from .._openai_audio import STT_MODELS, TTS_MODELS, VOICES, is_openai_stt_model, validate_speech
+from ._tasks import reap
 from .events import VoiceUsageEvent
 from .providers import AudioInputConfig, AudioOutputConfig, SpeechToText, TextToSpeech, TranscriptEvent
 from .telephony import PcmResampler
@@ -303,8 +304,7 @@ class OpenAIRealtimeSTT(SpeechToText):
         self._closed = True
         if self._receiver is not None:
             self._receiver.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await self._receiver
+            await reap(self._receiver)
             self._receiver = None
         if self._ws is not None:
             with contextlib.suppress(Exception):

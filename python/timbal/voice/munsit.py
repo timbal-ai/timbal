@@ -44,6 +44,7 @@ from urllib.parse import urlencode
 import structlog
 from pydantic import SecretStr
 
+from ._tasks import reap
 from .config import DEFAULT_VOICE_ID as _ELEVENLABS_DEFAULT_VOICE_ID
 from .providers import (
     AudioInputConfig,
@@ -438,8 +439,7 @@ class MunsitStreamSTT(SpeechToText):
         for task in (self._flusher, self._keepalive):
             if task and not task.done():
                 task.cancel()
-                with contextlib.suppress(asyncio.CancelledError):
-                    await task
+                await reap(task)
         self._flusher = None
         self._keepalive = None
         with contextlib.suppress(Exception):
@@ -449,16 +449,16 @@ class MunsitStreamSTT(SpeechToText):
         # first aborts finalization and loses the final Results + billing
         # Metadata (documented). Bounded so a wedged server can't hang teardown.
         if self._receiver and not self._receiver.done():
-            with contextlib.suppress(TimeoutError, asyncio.TimeoutError, asyncio.CancelledError, Exception):
-                await asyncio.wait_for(asyncio.shield(self._receiver), timeout=_STT_CLOSE_DRAIN_TIMEOUT)
+            with contextlib.suppress(TimeoutError, asyncio.TimeoutError, Exception):
+                await reap(asyncio.wait_for(asyncio.shield(self._receiver), timeout=_STT_CLOSE_DRAIN_TIMEOUT))
         if self._ws is not None:
             with contextlib.suppress(Exception):
                 await self._ws.close()
             self._ws = None
         if self._receiver and not self._receiver.done():
             self._receiver.cancel()
-            with contextlib.suppress(asyncio.CancelledError, Exception):
-                await self._receiver
+            with contextlib.suppress(Exception):
+                await reap(self._receiver)
         self._receiver = None
 
 

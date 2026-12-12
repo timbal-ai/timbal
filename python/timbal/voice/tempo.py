@@ -22,6 +22,8 @@ import fractions
 import math
 from collections.abc import AsyncIterable, AsyncIterator
 
+from ._tasks import reap
+
 FRAME_MS = 20
 MAX_BUFFER_MS = 50
 IDLE_FLUSH_SECS = 0.25
@@ -251,8 +253,8 @@ async def change_tempo(
     finally:
         if pending is not None and not pending.done():
             pending.cancel()
-            with contextlib.suppress(asyncio.CancelledError, StopAsyncIteration):
-                await pending
+            with contextlib.suppress(StopAsyncIteration):
+                await reap(pending)
         close = getattr(agen, "aclose", None)
         if close is not None:
             with contextlib.suppress(Exception):

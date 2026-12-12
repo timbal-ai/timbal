@@ -29,6 +29,7 @@ from collections.abc import AsyncIterator, Callable
 
 import structlog
 
+from ._tasks import reap
 from .playback import INTERRUPT_FADE_SECS, PlaybackTracker, fade_out
 
 logger = structlog.get_logger("timbal.voice.livekit")
@@ -171,10 +172,9 @@ class LkPacedSource:
         if self._task is not None:
             self._task.cancel()
             try:
-                await self._task
-            except asyncio.CancelledError:
-                pass
-            self._task = None
+                await reap(self._task)
+            finally:
+                self._task = None
 
     async def _push_loop(self) -> None:
         next_at = self._clock()
