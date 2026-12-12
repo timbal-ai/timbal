@@ -3824,7 +3824,14 @@ class TestAReplyLeftWhileTheCallEnds:
 
     @pytest.mark.parametrize(
         ("partial", "final", "said"),
-        [("okay so", "Okay.", "Okay so one more thing."), ("vale pero", "Vale.", "Vale, pero una cosa más.")],
+        [
+            ("okay so", "Okay.", "Okay so one more thing."),
+            ("vale pero", "Vale.", "Vale, pero una cosa más."),
+            # The words past the acknowledgement take the call's end back. All of the partial («vale no») read as an
+            # answer to the goodbye or handoff, and the call ended 0.5 s on.
+            ("vale no", "Vale.", "No, espera, prefiero que me ayudes tú."),
+            ("okay no", "Okay.", "No, wait, I'd rather you help me."),
+        ],
     )
     @pytest.mark.parametrize("filtered", [False, True])
     @pytest.mark.parametrize("ending", ["hangup", "transfer"])

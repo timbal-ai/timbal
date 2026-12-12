@@ -302,19 +302,26 @@ def _closes_utterance(commit: str, attempt: str, source: str) -> bool:
     )
 
 
-def _goes_on_past(attempt: str, commit: str) -> bool:
-    """Whether ``attempt`` starts with ``commit``'s words and goes on past them with more than hesitations, a sound
-    before either aside: «okay so» past «Okay.», not «okay um», «pues vale» or «um okay» past «Um.».
-    :func:`_closes_utterance` ties the two (a final may trim its partial), but the commit may as well be another,
-    shorter utterance that starts the same: an acknowledgement of the goodbye before a request."""
+def _words_past(attempt: str, commit: str) -> list[str] | None:
+    """``attempt``'s words after ``commit``'s, normalized, when it starts with them, a sound before either aside
+    («no» in «vale no» past «Vale.», «okay» in «um okay» past «Um.»); ``None`` when it does not."""
     words, said = _normalize_spoken(attempt).split(), _normalize_spoken(commit).split()
     while words and words[0] in _LEADING_SOUNDS:
         words.pop(0)
     while said and said[0] in _LEADING_SOUNDS:
         said.pop(0)
     if not said or words[: len(said)] != said:
-        return False
-    return any(word not in _HESITATION_TOKENS for word in words[len(said) :])
+        return None
+    return words[len(said) :]
+
+
+def _goes_on_past(attempt: str, commit: str) -> bool:
+    """Whether ``attempt`` starts with ``commit``'s words and goes on past them with more than hesitations, a sound
+    before either aside: «okay so» past «Okay.», not «okay um», «pues vale» or «um okay» past «Um.».
+    :func:`_closes_utterance` ties the two (a final may trim its partial), but the commit may as well be another,
+    shorter utterance that starts the same: an acknowledgement of the goodbye before a request."""
+    past = _words_past(attempt, commit)
+    return past is not None and any(word not in _HESITATION_TOKENS for word in past)
 
 
 # How alike two transcripts' letters must be for one to respell the other: "by then" / "Bye then." is 0.92,
@@ -3220,9 +3227,10 @@ class VoiceSession:
             and self._last_partial_at > self._taken_commit_at
             and now - self._commit_event_at < self.CALL_ENDING_LEFT_REPLY_SECS
             and _goes_on_past(partial, dropped)
-            # What it goes on with is more of an answer to the agent's goodbye or handoff («okay bye bye» past
-            # «Okay.»), read as the wait reads the caller (``_caller_retracted_since``): no request is coming.
-            and not _answers_farewell(partial, self._hangup_line())
+            # Unless what it goes on with is more of an answer to the agent's goodbye or handoff («bye bye» in «okay
+            # bye bye» past «Okay.»), read as the wait reads the caller (``_caller_retracted_since``): no request is
+            # coming. Those words alone: all of «vale no» reads as an answer, «no» past «Vale.» takes the end back.
+            and not _answers_farewell(" ".join(_words_past(partial, dropped) or ()), self._hangup_line())
             and not _likely_stt_echo(partial, self._hangup_echo_reference())
         ):
             # The last commit, dropped (an answer to the goodbye, a backchannel), is the start of what the caller
