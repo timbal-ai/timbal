@@ -3213,8 +3213,14 @@ class VoiceSession:
             partial
             and dropped
             and self._taken_commit_at < self._commit_event_at
+            # The partial is the dropped commit's utterance, not that of the turn taken before it (the caller's own
+            # goodbye, whose last partial stays the latest one).
+            and self._last_partial_at > self._taken_commit_at
             and now - self._commit_event_at < self.CALL_ENDING_LEFT_REPLY_SECS
             and _goes_on_past(partial, dropped)
+            # What it goes on with is more of an answer to the agent's goodbye or handoff («okay bye bye» past
+            # «Okay.»), read as the wait reads the caller (``_caller_retracted_since``): no request is coming.
+            and not _answers_farewell(partial, self._hangup_line())
             and not _likely_stt_echo(partial, self._hangup_echo_reference())
         ):
             # The last commit, dropped (an answer to the goodbye, a backchannel), is the start of what the caller
