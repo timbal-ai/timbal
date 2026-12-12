@@ -3371,6 +3371,13 @@ class TestAReplyLeftWhileTheCallEnds:
     HANDOFF = "Le paso con ventas."
     TRANSFER_TO = "+34930000000"
 
+    # ``CALL_ENDING_LEFT_REPLY_SECS`` (1.5 s) for the cases that only wait the bound out. Still well past an ending
+    # that does not wait for it (about 0.3 s with the tail below): ``HOLD_BOUND`` where the case tells the two apart.
+    SHORT_BOUND = 0.5
+    HOLD_BOUND = 1.0
+    # An idle prompt, then the idle hangup, end a call a reply held for good: soon, and the prompt first.
+    USER_IDLE = {"timeout_secs": 0.3, "text": "¿Sigue ahí?", "max_count": 1, "hangup_after_secs": 0.7}
+
     async def _ending(
         self,
         ending: str,
@@ -3379,12 +3386,13 @@ class TestAReplyLeftWhileTheCallEnds:
         request: str | None = None,
         before: str | None = None,
         held_at: int | None = None,
+        bound: float | None = None,
         **config,
     ):
         """The call ends (``"hangup"``: a committed goodbye) or is put through (``"transfer"``) on the caller's
         ``request`` (``before`` its last partial), and the teardown waits for the agent's last line, which still
         plays once the turn that said it is over. With ``held_at``, that model call is the session's agent's
-        ``_UnwindsSlowly`` one."""
+        ``_UnwindsSlowly`` one; ``bound`` is the session's ``CALL_ENDING_LEFT_REPLY_SECS``."""
         tracker = FakePlaybackTracker()
         replies = (self.UNHEARD, self.REPLY) if speculative else (self.REPLY,)
         if ending == "transfer":
@@ -3416,6 +3424,10 @@ class TestAReplyLeftWhileTheCallEnds:
             session.call_transferer = line
         # Down from 20 s: a teardown that waits it out fails sooner.
         session.END_CALL_MAX_WAIT_SECS = 8.0
+        # Down from 0.4 s: the tail only delays every ending, and no case here turns on it.
+        session.END_CALL_TAIL_SECS = 0.1
+        if bound is not None:
+            session.CALL_ENDING_LEFT_REPLY_SECS = bound
         events: list[VoiceSessionEvent] = []
         call = await _call(session, events)
         if before is not None:
@@ -3494,7 +3506,7 @@ class TestAReplyLeftWhileTheCallEnds:
         ],
     )
     async def test_a_reply_on_the_goodbye_respelled_lets_the_call_end(self, attempt: str, final: str) -> None:
-        session, _stt, events, call, release = await self._left(attempt, final)
+        session, _stt, events, call, release = await self._left(attempt, final, bound=self.SHORT_BOUND)
         started = time.monotonic()
         release.set()
         await asyncio.wait_for(call, timeout=10.0)
@@ -3506,7 +3518,9 @@ class TestAReplyLeftWhileTheCallEnds:
     @pytest.mark.parametrize("reason", ["early_duplicate", "refinement"])
     async def test_a_reply_left_by_a_twin_of_the_last_commit_lets_the_call_end(self, reason: str) -> None:
         # The detector drops the final as a twin of the caller's goodbye, which settles nothing about the reply.
-        session, _stt, events, call, release = await self._left("si a dios", "Sí, adiós.", dropped_as=reason)
+        session, _stt, events, call, release = await self._left(
+            "si a dios", "Sí, adiós.", dropped_as=reason, bound=self.SHORT_BOUND
+        )
         started = time.monotonic()
         release.set()
         await asyncio.wait_for(call, timeout=10.0)
@@ -3521,8 +3535,8 @@ class TestAReplyLeftWhileTheCallEnds:
             # Later than the bound: the dropped final does not start the way the request does, so it is not that
             # utterance respelled, and the request keeps the call until its own final, up to the cap. The bound
             # hung up on it.
-            ("Vale, adiós.", 3.0),
-            ("Bye.", 3.0),
+            ("Vale, adiós.", 2.0),
+            ("Bye.", 2.0),
         ],
     )
     async def test_a_late_goodbye_leaves_the_request_its_reply_was_started_on(
@@ -3543,7 +3557,7 @@ class TestAReplyLeftWhileTheCallEnds:
         await stt.finish()
         await asyncio.wait_for(call, timeout=10.0)
 
-    @pytest.mark.parametrize("gap", [0.5, 0.7, 1.0])
+    @pytest.mark.parametrize("gap", [0.35, 0.5, 0.7])
     # Filtered, the acknowledgement is a backchannel the detector drops; else the session drops it, as an answer to
     # the goodbye or as a backchannel over the agent's line.
     @pytest.mark.parametrize("filtered", [False, True])
@@ -3553,22 +3567,22 @@ class TestAReplyLeftWhileTheCallEnds:
     ) -> None:
         # «Okay.» answers the agent's last line (or is a late final), and «okay so» is the start of a request: it starts
         # with the acknowledgement's words and goes on past them. The request's partials come ``gap`` apart, its final
-        # 1.5 s after the acknowledgement: the call is still up, and the final is a turn. Taken for the request's own
-        # final, the acknowledgement took the reply with it, and the call ended about 0.5 s later.
+        # the bound after the acknowledgement: the call is still up, and the final is a turn. Taken for the request's
+        # own final, the acknowledgement took the reply with it, and the call ended about 0.5 s later (0.3 s here).
         session, stt, events, call, release = await self._left(
-            "okay so", "Okay.", ending=ending, ignore_backchannels=filtered
+            "okay so", "Okay.", ending=ending, ignore_backchannels=filtered, bound=self.HOLD_BOUND
         )
         release.set()
         await _until(lambda: not session._caller_commit_undecided())
         dropped = time.monotonic()
         partials = iter(("okay so one", "okay so one more", "okay so one more thing"))
         at = gap
-        while at < 1.5:
+        while at < self.HOLD_BOUND:
             await _until(lambda at=at: time.monotonic() - dropped >= at, timeout=at + 5.0)
             assert not session.closed
             await stt.inject(TranscriptEvent(type="partial", text=next(partials)))
             at += gap
-        await _until(lambda: time.monotonic() - dropped >= 1.5, timeout=6.5)
+        await _until(lambda: time.monotonic() - dropped >= self.HOLD_BOUND, timeout=6.5)
         assert not session.closed
         await stt.inject(TranscriptEvent(type="committed", text="Okay so one more thing."))
         await _until(lambda: self.REPLY in _texts(events))
@@ -3586,7 +3600,7 @@ class TestAReplyLeftWhileTheCallEnds:
         # at the bound and the call with it (about 1.9 s on), before a request final 3 s on would come: the price of
         # not holding a call that is over to the cap.
         session, _stt, events, call, release = await self._left(
-            "okay so", "Okay.", ending=ending, ignore_backchannels=filtered
+            "okay so", "Okay.", ending=ending, ignore_backchannels=filtered, bound=self.HOLD_BOUND
         )
         started = time.monotonic()
         release.set()
@@ -3640,7 +3654,7 @@ class TestAReplyLeftWhileTheCallEnds:
             final,
             ending=ending,
             ignore_backchannels=filtered,
-            user_idle={"timeout_secs": 1.0, "text": "¿Sigue ahí?", "max_count": 1, "hangup_after_secs": 4.0},
+            user_idle=self.USER_IDLE,
         )
         release.set()
         await _until(lambda: not session._caller_commit_undecided())
@@ -3668,6 +3682,7 @@ class TestAReplyLeftWhileTheCallEnds:
             ignore_backchannels=filtered,
             **config,
         )
+        session.END_CALL_TAIL_SECS = 0.1  # as in ``_ending``
         events: list[VoiceSessionEvent] = []
         call = await _call(session, events)
         tracker.playing = True
@@ -3693,9 +3708,7 @@ class TestAReplyLeftWhileTheCallEnds:
         # The reply on «okay so» was left to its utterance because the call was ending; once it goes on, nothing would
         # release it, and the turn held the line for good: no idle prompt, no idle hangup. It goes as it would have
         # with the call going on.
-        session, _stt, events, call = await self._bare_left(
-            filtered, user_idle={"timeout_secs": 1.0, "text": "¿Sigue ahí?", "max_count": 1, "hangup_after_secs": 4.0}
-        )
+        session, _stt, events, call = await self._bare_left(filtered, user_idle=self.USER_IDLE)
         await _until(lambda: session._speculative_attempt is None)
         await asyncio.wait_for(call, timeout=15.0)
         assert session.closed
@@ -3745,7 +3758,7 @@ class TestAReplyLeftWhileTheCallEnds:
         from .test_speculative_settling import _record_decisions
 
         session, stt, events, call, release = await self._left(
-            attempt, final, ending=ending, held_at=2 if ending == "transfer" else 1
+            attempt, final, ending=ending, held_at=2 if ending == "transfer" else 1, bound=self.SHORT_BOUND
         )
         held = session.agent.model
         try:
@@ -3839,13 +3852,14 @@ class TestAReplyLeftWhileTheCallEnds:
         self, partial: str, final: str, said: str, filtered: bool, ending: str
     ) -> None:
         # No reply was started on «okay so»: Smart Turn is off, or did not fire. The dropped «Okay.» is newer than that
-        # partial, so the partial no longer counts as the caller speaking, and the call ended 0.5 s on, before the
-        # request's final 1 s later. The call now waits as for a left reply, and the final is a turn.
+        # partial, so the partial no longer counts as the caller speaking, and the call ended 0.5 s on (0.3 s here),
+        # before the request's final 1 s later (0.7 s here). The call now waits as for a left reply, and the final is
+        # a turn.
         session, stt, events, call, _sent = await self._dropped(
             partial, final, ending=ending, ignore_backchannels=filtered
         )
         dropped = time.monotonic()
-        await _until(lambda: time.monotonic() - dropped >= 1.0, timeout=6.0)
+        await _until(lambda: time.monotonic() - dropped >= 0.7, timeout=6.0)
         assert not session.closed
         await stt.inject(TranscriptEvent(type="committed", text=said))
         await _until(lambda: self.REPLY in _texts(events))
@@ -3861,7 +3875,7 @@ class TestAReplyLeftWhileTheCallEnds:
     ) -> None:
         # Nothing more: the call ends at the bound (about 1.9 s on), before a request final 3 s on would come.
         session, _stt, _events, call, sent = await self._dropped(
-            "okay so", "Okay.", ending=ending, ignore_backchannels=filtered
+            "okay so", "Okay.", ending=ending, ignore_backchannels=filtered, bound=self.HOLD_BOUND
         )
         await asyncio.wait_for(call, timeout=10.0)
         assert session.closed
