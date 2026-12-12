@@ -1,15 +1,17 @@
 # RFC: resuming paused calls when the trace store redacts their arguments
 
-Status: **draft, for a decision**.
+Status: **deferred to 3.0**, as workstream 4 (resume state) of `rfcs/3.0-consolidation.md`.
 Written against #402 at `a8c2d0d3` (frozen after seven review rounds) and `main` at `85367a0a`, on 2026-12-11.
-Revised on 2026-12-12: what other frameworks do, options C and D, measured costs, and backend changes.
+Revised on 2026-12-12: what other frameworks do, options C and D, measured costs, and backend changes. Later the same
+day, #402 was closed without merging, and this decision moved into the consolidation RFC.
 Follow-ups already filed from #402 are in #406.
 
 ## Decision in brief
 
-#402 makes resuming safe when a trace redactor masks a waiting call's arguments: the call runs as the model made it
+#402 made resuming safe when a trace redactor masks a waiting call's arguments: the call runs as the model made it
 in the process that paused it, and is refused anywhere else. It was frozen after seven review rounds, every one of
-which found a real bug. Two things in its design produced almost all of them:
+which found a real bug, and then closed without merging: about 1,000 lines of production code and a new provider
+method, for a case no deployment reports. Two things in its design produced almost all of them:
 
 1. **It decides about a call before the call's own gate runs, so it carries a second claim mechanism.** Approval
    claims on `main` are made at each gate, in the order calls run. #402 has to give a call back or refuse it before
@@ -34,11 +36,14 @@ This RFC proposes:
   whole conversation and session data. The cleanest end state, but most of its value over B is in later turns' history
   and prompt caching, which should be measured first.
 
-Either way, merge #402 first. A safe refusal is far better than `main`, which runs tools on placeholders. Nothing is
-published from `main` until 3.0, so changing #402's behaviour later breaks no released user.
+What is in place instead: option 0. The docs (`docs/agents/guardrails.mdx`) say not to combine a trace redactor with
+gated tools whose arguments it would match, and #402's branch (`fix/redacted-paused-calls-as-made`) keeps its code and
+test cases.
 
-The decision needed: **may a deployment store gated calls' arguments encrypted in its trace store?** Yes means B. No
-means A.
+No decision is needed now. Before 3.0, the consolidation RFC decides whether a resume reads its state from a record
+kept apart from the trace (C, generalised), which removes this bug with the rest of the trace-as-state problems. If a
+deployment needs to redact gated arguments before then, the question here applies: **may it store gated calls'
+arguments encrypted in its trace store?** Yes means B. No means A.
 
 ## The problem
 
@@ -81,6 +86,8 @@ code has to cope with a store that hands back altered values (prompt sections' `
 
 ## What #402 does, and what it costs
 
+#402 was closed without merging. This section describes its branch, which A and B below are measured against.
+
 **Design.**
 
 - `Agent._note_pause` holds each waiting call's input as made in process memory: `state/waiting_calls.py`, `_HELD`,
@@ -118,10 +125,11 @@ redaction, which defeats the point when those arguments are what needs redacting
 
 ## Option 0: do not redact what a resume needs
 
-Leave #402 as it is and document an exemption: a redactor never touches waiting calls' inputs.
+Document an exemption: a redactor never touches waiting calls' inputs. This is what is in place now that #402 is
+closed: the docs say not to combine a trace redactor with gated tools whose arguments it would match.
 
-Rejected as the answer. The arguments of gated tools are often exactly the sensitive values (the card being charged,
-the account being deleted). An exemption means storing them in clear.
+Rejected as the long-term answer. The arguments of gated tools are often exactly the sensitive values (the card being
+charged, the account being deleted). An exemption means storing them in clear.
 
 ## Option A: let the gate decide
 
@@ -323,7 +331,7 @@ Optional and larger: a separate state store with its own retention and access co
 
 ## Comparison
 
-| | #402 as merged | A: gate decides | B: sealed arguments | C: sealed resume state |
+| | #402 (closed) | A: gate decides | B: sealed arguments | C: sealed resume state |
 |---|---|---|---|---|
 | Resume on another worker | Refused | Refused | Runs as made (with the key) | Same as B |
 | Resume in the same process | Runs as made | Runs as made | Runs as made with the key; refused without | Same as B |
@@ -346,19 +354,18 @@ D is not in the table: it is a pattern for the most sensitive tools, used alongs
 
 ## Recommendation
 
-1. Merge #402 as it is.
-2. Decide whether a deployment may store gated calls' arguments encrypted in its trace store.
-3. If it may, build B in this order:
+1. #402 is closed. Keep its branch and its test cases (2,756 lines in `test_trace_redaction_resume.py`) for whichever
+   option is built.
+2. Until 3.0: option 0, documented in `docs/agents/guardrails.mdx`.
+3. For 3.0: decide under workstream 4 of `rfcs/3.0-consolidation.md`. There, C is weighed for what it removes from
+   every resume, not only for this bug, and adopted only if a prototype removes more code than it adds.
+4. If a deployment needs redacted gated arguments before then, build B if it may store them encrypted, else A. Build
+   B in this order:
    - option A's refusal check, without process memory, so keyless deployments refuse everywhere;
    - then sealing and opening;
-   - then delete `waiting_calls`' holding and the up-front claims, and `release_approval` if question 4 lets it go.
-4. If it may not, build A.
-5. Consider D as a feature for payment and secret tools, whichever of A or B is built.
-6. Treat C as a 3.0 option. Measure the prompt-cache effect of redacted history on a redacting deployment first, and
-   decide whether later turns should see the real conversation. B's sealing and key handling are C's first slice, so
-   nothing of B is thrown away.
-7. Either way, agree the case list and a merge bar before the first review round: the rule #341 and #402 were frozen
-   with at the end (only the PR's own regressions block; everything else goes to an issue).
+   - then `release_approval` only if question 4 keeps it.
+5. Consider D as a feature for payment and secret tools, whichever is built.
+6. Whatever is built, agree the case list and the merge bar of the consolidation RFC before the first review round.
 
 ## Open questions
 
