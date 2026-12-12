@@ -3378,11 +3378,13 @@ class TestAReplyLeftWhileTheCallEnds:
         speculative: bool = True,
         request: str | None = None,
         before: str | None = None,
+        held_at: int | None = None,
         **config,
     ):
         """The call ends (``"hangup"``: a committed goodbye) or is put through (``"transfer"``) on the caller's
         ``request`` (``before`` its last partial), and the teardown waits for the agent's last line, which still
-        plays once the turn that said it is over."""
+        plays once the turn that said it is over. With ``held_at``, that model call is the session's agent's
+        ``_UnwindsSlowly`` one."""
         tracker = FakePlaybackTracker()
         replies = (self.UNHEARD, self.REPLY) if speculative else (self.REPLY,)
         if ending == "transfer":
@@ -3399,6 +3401,10 @@ class TestAReplyLeftWhileTheCallEnds:
             )
         else:
             model, tool = _Model(_tool_only(), *replies), Tool(name="end_call", handler=_committing_end_call)
+        if held_at is not None:
+            from .test_speculative_settling import _UnwindsSlowly
+
+            model.model = _UnwindsSlowly(handler=model._reply, at=held_at)
         session, stt, _tts = _session(
             model, tools=[tool], tracker=tracker, hangup_grace_secs=0.2, speculative_generation=speculative, **config
         )
@@ -3644,12 +3650,18 @@ class TestAReplyLeftWhileTheCallEnds:
         assert session.closed
         assert self.UNHEARD not in _texts(events)
 
-    async def _bare_left(self, filtered: bool, **config):
+    async def _bare_left(self, filtered: bool, *, held: bool = False, **config):
         """A bare ``end_call()`` waits for the goodbye, Smart Turn starts a reply on the partial «okay so», and the
-        caller's «Okay.» comes: a commit, dropped, which takes a bare ``end_call()`` back. Returns once it has."""
+        caller's «Okay.» comes: a commit, dropped, which takes a bare ``end_call()`` back. Returns once it has.
+        ``held``: the reply's model call is the session's agent's ``_UnwindsSlowly`` one."""
         tracker = FakePlaybackTracker()
+        model = _hangs_up_with(GOODBYE, self.UNHEARD, self.REPLY)
+        if held:
+            from .test_speculative_settling import _UnwindsSlowly
+
+            model.model = _UnwindsSlowly(handler=model._reply, at=2)
         session, stt, _tts = _session(
-            _hangs_up_with(GOODBYE, self.UNHEARD, self.REPLY),
+            model,
             tools=[Tool(name="end_call", handler=end_call)],
             tracker=tracker,
             speculative_generation=True,
@@ -3694,21 +3706,64 @@ class TestAReplyLeftWhileTheCallEnds:
     async def test_the_request_whose_reply_went_as_the_call_went_on_is_answered(self, filtered: bool) -> None:
         # The reply on «okay so» went with the call's end taken back. The request's own final after it, the words the
         # reply was started on, is a turn: the reply is generated again, and the call stays up.
-        session, stt, events, call = await self._bare_left(filtered)
-        # Gone, its turn too: until then the detector reads that turn's words as the caller's, and drops «Okay so.»
-        # as a refinement of them.
-        await _until(
-            lambda: (
-                session._speculative_attempt is None and not session._is_speaking and not session._active_turn_user_text
-            )
+        from .test_speculative_settling import _record_decisions
+
+        session, stt, events, call = await self._bare_left(filtered, held=True)
+        held = session.agent.model
+        try:
+            # The final comes while the reply's task is still unwinding. Until that had ended the detector read the
+            # reply's words as the caller's turn, and dropped «Okay so.» as a refinement of them.
+            await asyncio.wait_for(held.cancelled.wait(), timeout=5.0)
+            assert session._speculative_attempt is None
+            decisions = _record_decisions(session)
+            await stt.inject(TranscriptEvent(type="committed", text="Okay so."))
+            await _until(lambda: decisions)
+            held.unwound.set()
+            await _until(lambda: self.REPLY in _texts(events))
+            assert any(e.role == "user" and e.text == "Okay so." for e in session.transcript)
+            assert self.UNHEARD not in _texts(events)
+            assert not session.closed
+        finally:
+            held.unwound.set()
+            await stt.finish()
+            await asyncio.wait_for(call, timeout=10.0)
+
+    @pytest.mark.parametrize(
+        ("ending", "attempt", "final", "said"),
+        [
+            ("hangup", "okay but", "Okay, bye.", "Okay, but one more thing."),
+            ("transfer", "okay so", "Okay.", "Okay so one more thing."),
+        ],
+    )
+    async def test_the_request_whose_reply_went_at_the_bound_is_answered(
+        self, ending: str, attempt: str, final: str, said: str
+    ) -> None:
+        # The bound took the reply on ``attempt`` for one on ``final`` respelled, and the request it was started on
+        # comes while that reply's task is still unwinding: a turn, and the call stays up. Until the task had ended
+        # the detector read the reply's words as the caller's turn and dropped the request as a refinement of them:
+        # the call ended on it.
+        from .test_speculative_settling import _record_decisions
+
+        session, stt, events, call, release = await self._left(
+            attempt, final, ending=ending, held_at=2 if ending == "transfer" else 1
         )
-        await stt.inject(TranscriptEvent(type="committed", text="Okay so."))
-        await _until(lambda: self.REPLY in _texts(events))
-        assert any(e.role == "user" and e.text == "Okay so." for e in session.transcript)
-        assert self.UNHEARD not in _texts(events)
-        assert not session.closed
-        await stt.finish()
-        await asyncio.wait_for(call, timeout=10.0)
+        held = session.agent.model
+        try:
+            decisions = _record_decisions(session)
+            release.set()
+            await asyncio.wait_for(held.cancelled.wait(), timeout=5.0)
+            assert session._speculative_attempt is None and not session.closed
+            await stt.inject(TranscriptEvent(type="committed", text=said))
+            await _until(lambda: decisions)
+            held.unwound.set()
+            await _until(lambda: self.REPLY in _texts(events))
+            assert any(e.role == "user" and e.text == said for e in session.transcript)
+            assert self.UNHEARD not in _texts(events)
+            assert not session.closed
+        finally:
+            held.unwound.set()
+            await stt.finish()
+            await asyncio.wait_for(call, timeout=10.0)
 
     @pytest.mark.parametrize(
         ("ending", "before", "goodbye", "final"),

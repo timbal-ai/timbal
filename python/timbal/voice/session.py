@@ -2539,9 +2539,11 @@ class VoiceSession:
         """The assistant is speaking as the caller hears it.
 
         An unconfirmed speculative reply is silence: its audio is held until the caller's words are final, so a
-        "sí" to the question they just heard is an answer to it, not a backchannel over the agent.
+        "sí" to the question they just heard is an answer to it, not a backchannel over the agent. So is a discarded
+        one whose task is still unwinding: its audio went with it.
         """
-        return self._assistant_audio_playing or (self._is_speaking and not self._speculative_unconfirmed())
+        hold = self._audio_hold
+        return self._assistant_audio_playing or (self._is_speaking and (hold is None or hold.released))
 
     # -- Public API ---------------------------------------------------------
 
@@ -6186,6 +6188,9 @@ class VoiceSession:
             return
         attempt.settled = True
         self._speculative_attempt = None
+        # Its words are no longer the caller's turn, from now and not once its task has unwound: a commit decided
+        # meanwhile (the rest of that utterance) would be dropped as a refinement of them.
+        self._active_turn_user_text = ""
         self.speculative_generations_discarded += 1
         attempt.gate.discard()
         attempt.hold.discard()
