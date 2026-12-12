@@ -27,6 +27,7 @@ from pydantic import SecretStr
 from websockets.asyncio.client import connect as ws_connect
 from websockets.exceptions import ConnectionClosed
 
+from ._tasks import cancel_and_reap, close_ws_receiver
 from .config import SCRIBE_REALTIME_KEYTERM_MAX_CHARS, SCRIBE_REALTIME_KEYTERMS_MAX
 from .providers import (
     AudioInputConfig,
@@ -531,21 +532,17 @@ class ElevenLabsRealtimeSTT(SpeechToText):
 
     async def close(self) -> None:
         self._stop.set()
-        if self._flusher and not self._flusher.done():
-            self._flusher.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await self._flusher
-        self._flusher = None
-        with contextlib.suppress(Exception):
-            await self._flush_audio(commit=False)
-        if self._ws is not None:
+        drain = False
+        try:
+            await cancel_and_reap(self._flusher)
             with contextlib.suppress(Exception):
-                await self._ws.close()
-            self._ws = None
-        if self._receiver and not self._receiver.done():
-            with contextlib.suppress(asyncio.CancelledError, Exception):
-                await self._receiver
-        self._receiver = None
+                await self._flush_audio(commit=False)
+            drain = True
+        finally:
+            self._flusher = None
+            ws, self._ws = self._ws, None
+            receiver, self._receiver = self._receiver, None
+            await close_ws_receiver(ws, receiver, drain=drain)
 
 
 # Voice settings, read from ``tts_extra``. They never go on the WebSocket query
@@ -709,27 +706,21 @@ class ElevenLabsStreamTTS(TextToSpeech):
     async def _teardown_ws(self) -> None:
         self._stop.set()
         self._ws_open = False
-        if self._keepalive_task and not self._keepalive_task.done():
-            self._keepalive_task.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await self._keepalive_task
-        self._keepalive_task = None
-        if self._reader_task and not self._reader_task.done():
-            self._reader_task.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await self._reader_task
-        self._reader_task = None
-        if self._ws is not None:
-            with contextlib.suppress(Exception):
-                await self._ws.close()
-            self._ws = None
-        for q in list(self._audio_queues.values()):
-            with contextlib.suppress(Exception):
-                q.put_nowait(None)
-        self._audio_queues.clear()
-        self._active_contexts.clear()
-        self._dialogue_contexts.clear()
-        self._settings_sent.clear()
+        try:
+            await cancel_and_reap(self._keepalive_task, self._reader_task)
+        finally:
+            self._keepalive_task = self._reader_task = None
+            for q in list(self._audio_queues.values()):
+                with contextlib.suppress(Exception):
+                    q.put_nowait(None)
+            self._audio_queues.clear()
+            self._active_contexts.clear()
+            self._dialogue_contexts.clear()
+            self._settings_sent.clear()
+            ws, self._ws = self._ws, None
+            if ws is not None:
+                with contextlib.suppress(Exception):
+                    await ws.close()
 
     async def _send_text(self, context_id: str, text: str, *, flush: bool = False) -> None:
         async with self._context_send_lock:
@@ -898,13 +889,12 @@ class ElevenLabsStreamTTS(TextToSpeech):
             )
 
     async def close(self) -> None:
-        if self._preconnect_task is not None and not self._preconnect_task.done():
-            self._preconnect_task.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await self._preconnect_task
-        self._preconnect_task = None
-        await self._teardown_ws()
-        self._out = None
+        try:
+            await cancel_and_reap(self._preconnect_task)
+        finally:
+            self._preconnect_task = None
+            self._out = None
+            await self._teardown_ws()
 
 
 class _ElevenLabsTTSStream(TTSStream):

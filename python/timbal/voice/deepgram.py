@@ -34,6 +34,7 @@ from websockets.asyncio.client import connect as ws_connect
 from websockets.exceptions import ConnectionClosed
 
 from .._openai_audio import is_openai_stt_model
+from ._tasks import cancel_and_reap, close_ws_receiver
 from .providers import (
     AudioInputConfig,
     SpeechToText,
@@ -238,6 +239,7 @@ class _DeepgramSTTBase(SpeechToText):
         self._wire_lock = asyncio.Lock()
         self._stop = asyncio.Event()
         self._flusher: asyncio.Task[None] | None = None
+        self._keepalive: asyncio.Task[None] | None = None  # Nova only
         self._receiver: asyncio.Task[None] | None = None
         self._queue: asyncio.Queue[TranscriptEvent | None] = asyncio.Queue()
         self._input_config: AudioInputConfig | None = None
@@ -630,22 +632,18 @@ class _DeepgramSTTBase(SpeechToText):
     async def close(self) -> None:
         self._reset_configure()
         self._stop.set()
-        if self._flusher and not self._flusher.done():
-            self._flusher.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await self._flusher
-        self._flusher = None
-        with contextlib.suppress(Exception):
-            await self._flush_audio()
-        await self._send_json({"type": "CloseStream"})
-        if self._ws is not None:
+        drain = False
+        try:
+            await cancel_and_reap(self._flusher, self._keepalive)
             with contextlib.suppress(Exception):
-                await self._ws.close()
-            self._ws = None
-        if self._receiver and not self._receiver.done():
-            with contextlib.suppress(asyncio.CancelledError, Exception):
-                await self._receiver
-        self._receiver = None
+                await self._flush_audio()
+            await self._send_json({"type": "CloseStream"})
+            drain = True
+        finally:
+            self._flusher = self._keepalive = None
+            ws, self._ws = self._ws, None
+            receiver, self._receiver = self._receiver, None
+            await close_ws_receiver(ws, receiver, drain=drain)
 
 
 class DeepgramFluxSTT(_DeepgramSTTBase):
@@ -897,7 +895,6 @@ class DeepgramNovaSTT(_DeepgramSTTBase):
         # ``(words, language)`` of the longest final segment of the utterance being put together. Nova reports
         # a language per segment with ``language="multi"``, and a longer segment is the better guess.
         self._segment_language: tuple[int, str] | None = None
-        self._keepalive: asyncio.Task[None] | None = None
 
     def _build_uri(self, config: AudioInputConfig) -> str:
         extra = dict(config.extra)
@@ -996,14 +993,6 @@ class DeepgramNovaSTT(_DeepgramSTTBase):
             err = msg.get("description") or msg.get("message") or "Unknown Nova error"
             logger.error("dg_nova_error", error=err)
             await self._queue.put(TranscriptEvent(type="error", text=f"STT error: {err}"))
-
-    async def close(self) -> None:
-        if self._keepalive and not self._keepalive.done():
-            self._keepalive.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await self._keepalive
-        self._keepalive = None
-        await super().close()
 
 
 def is_flux_model(model: str | None) -> bool:

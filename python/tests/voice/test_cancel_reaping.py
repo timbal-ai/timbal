@@ -361,3 +361,305 @@ class TestTheRunEnds:
             await asyncio.wait({drive._task}, timeout=DEADLINE)
             assert drive._task.cancelled()
         assert closed == ["stt", "tts"]
+
+
+class _WS:
+    def __init__(self) -> None:
+        self.sent, self.closed = asyncio.Event(), asyncio.Event()
+
+    async def send(self, _data) -> None:
+        self.sent.set()
+
+    async def close(self) -> None:
+        self.closed.set()
+
+
+def _plant(obj, attribute: str) -> asyncio.Event:
+    """A task the teardown cancels, then waits for while it unwinds: cancelled again, it ends."""
+    other = _Unwinds()
+    setattr(obj, attribute, other.task)
+    return other.cancelled
+
+
+def _plant_running(obj, attribute: str) -> None:
+    """A task the teardown waits for without cancelling it: cancelled, it ends."""
+    setattr(obj, attribute, asyncio.create_task(asyncio.Event().wait()))
+
+
+def _deepgram_flux(_monkeypatch):
+    from timbal.voice.deepgram import DeepgramFluxSTT
+
+    stt = DeepgramFluxSTT(api_key="k")
+    return stt.close, _plant(stt, "_flusher")
+
+
+def _deepgram_flux_receiver(_monkeypatch):
+    from timbal.voice.deepgram import DeepgramFluxSTT
+
+    stt = DeepgramFluxSTT(api_key="k")
+    stt._ws = ws = _WS()
+    _plant_running(stt, "_receiver")
+    return stt.close, ws.closed
+
+
+def _deepgram_nova(_monkeypatch):
+    from timbal.voice.deepgram import DeepgramNovaSTT
+
+    stt = DeepgramNovaSTT(api_key="k")
+    _plant_running(stt, "_flusher")
+    return stt.close, _plant(stt, "_keepalive")
+
+
+def _elevenlabs_stt(_monkeypatch):
+    from timbal.voice.elevenlabs import ElevenLabsRealtimeSTT
+
+    stt = ElevenLabsRealtimeSTT(api_key="k")
+    return stt.close, _plant(stt, "_flusher")
+
+
+def _elevenlabs_stt_receiver(_monkeypatch):
+    from timbal.voice.elevenlabs import ElevenLabsRealtimeSTT
+
+    stt = ElevenLabsRealtimeSTT(api_key="k")
+    stt._ws = ws = _WS()
+    _plant_running(stt, "_receiver")
+    return stt.close, ws.closed
+
+
+def _elevenlabs_tts_preconnect(_monkeypatch):
+    from timbal.voice.elevenlabs import ElevenLabsStreamTTS
+
+    tts = ElevenLabsStreamTTS(api_key="k")
+    _plant_running(tts, "_keepalive_task")
+    _plant_running(tts, "_reader_task")
+    return tts.close, _plant(tts, "_preconnect_task")
+
+
+def _elevenlabs_tts_keepalive(_monkeypatch):
+    from timbal.voice.elevenlabs import ElevenLabsStreamTTS
+
+    tts = ElevenLabsStreamTTS(api_key="k")
+    _plant_running(tts, "_reader_task")
+    return tts.close, _plant(tts, "_keepalive_task")
+
+
+def _elevenlabs_tts_reader(_monkeypatch):
+    from timbal.voice.elevenlabs import ElevenLabsStreamTTS
+
+    tts = ElevenLabsStreamTTS(api_key="k")
+    return tts.close, _plant(tts, "_reader_task")
+
+
+def _openai_stt(_monkeypatch):
+    from timbal.voice.openai import OpenAIRealtimeSTT
+
+    stt = OpenAIRealtimeSTT(api_key="k")
+    return stt.close, _plant(stt, "_receiver")
+
+
+def _munsit_stt(_monkeypatch):
+    from timbal.voice.munsit import MunsitStreamSTT
+
+    stt = MunsitStreamSTT(api_key="k")
+    _plant_running(stt, "_keepalive")
+    return stt.close, _plant(stt, "_flusher")
+
+
+def _munsit_stt_drain(_monkeypatch):
+    from timbal.voice.munsit import MunsitStreamSTT
+
+    stt = MunsitStreamSTT(api_key="k")
+    stt._ws = ws = _WS()
+    _plant_running(stt, "_receiver")
+    return stt.close, ws.sent
+
+
+def _munsit_stt_receiver(monkeypatch):
+    import timbal.voice.munsit as munsit
+
+    monkeypatch.setattr(munsit, "_STT_CLOSE_DRAIN_TIMEOUT", 0.01)
+    stt = munsit.MunsitStreamSTT(api_key="k")
+    stt._ws = _WS()
+    return stt.close, _plant(stt, "_receiver")
+
+
+def _deepgram_tts_stream(_monkeypatch):
+    from timbal.voice.deepgram_tts import DeepgramStreamTTS, _DeepgramTTSStream
+
+    stream = _DeepgramTTSStream(DeepgramStreamTTS(api_key="k"), "wss://example.invalid", "k")
+    stream._tts._streams.add(stream)
+    return stream._cleanup, _plant(stream, "_reader")
+
+
+def _livekit_source(_monkeypatch):
+    from timbal.voice.livekit import LkPacedSource
+
+    source = LkPacedSource(16_000, source=object())
+    return source.aclose, _plant(source, "_task")
+
+
+ADAPTERS = {
+    "deepgram_flux_flusher": _deepgram_flux,
+    "deepgram_flux_receiver": _deepgram_flux_receiver,
+    "deepgram_nova_keepalive": _deepgram_nova,
+    "elevenlabs_stt_flusher": _elevenlabs_stt,
+    "elevenlabs_stt_receiver": _elevenlabs_stt_receiver,
+    "elevenlabs_tts_preconnect": _elevenlabs_tts_preconnect,
+    "elevenlabs_tts_keepalive": _elevenlabs_tts_keepalive,
+    "elevenlabs_tts_reader": _elevenlabs_tts_reader,
+    "openai_stt_receiver": _openai_stt,
+    "munsit_stt_flusher": _munsit_stt,
+    "munsit_stt_drain": _munsit_stt_drain,
+    "munsit_stt_receiver": _munsit_stt_receiver,
+    "deepgram_tts_reader": _deepgram_tts_stream,
+    "livekit_pusher": _livekit_source,
+}
+
+
+class TestAProviderClosedWhileItWaits:
+    """A provider's teardown, cancelled while it waits for one of its tasks, is cancelled: the session's own
+    teardown (or a barge-in aborting a TTS stream) waits for it."""
+
+    @pytest.mark.parametrize("case", list(ADAPTERS))
+    async def test_its_close(self, case: str, monkeypatch) -> None:
+        close, reached = ADAPTERS[case](monkeypatch)
+        provider = close.__self__
+        ws = None
+        if hasattr(provider, "_ws"):
+            provider._ws = ws = provider._ws or _WS()
+        children = {name: task for name, task in vars(provider).items() if isinstance(task, asyncio.Task)}
+        try:
+            task = await _cancel_once(asyncio.create_task(close()), reached)
+            assert task.cancelled()
+            if ws is not None:
+                assert ws.closed.is_set()
+                assert provider._ws is None
+            for name, child in children.items():
+                assert child.done(), name
+                assert getattr(provider, name) is None, name
+            if case == "deepgram_tts_reader":
+                assert provider not in provider._tts._streams
+        finally:
+            for child in children.values():
+                child.cancel()
+            await asyncio.gather(*children.values(), return_exceptions=True)
+
+    async def test_a_deepgram_feed_cancelled_in_an_aborted_handshake(self, monkeypatch) -> None:
+        import timbal.voice.deepgram_tts as deepgram_tts
+
+        connecting = asyncio.Event()
+
+        async def ws_connect(*_args, **_kwargs):
+            connecting.set()
+            await asyncio.Event().wait()
+
+        monkeypatch.setattr(deepgram_tts, "ws_connect", ws_connect)
+        stream = deepgram_tts._DeepgramTTSStream(deepgram_tts.DeepgramStreamTTS(api_key="k"), "wss://x", "k")
+        feed = asyncio.create_task(stream.feed("Hola."))
+        await asyncio.wait_for(connecting.wait(), DEADLINE)
+        stream._aborted = True
+        task = await _cancel_once(feed, connecting)
+        assert task.cancelled()
+
+    async def test_a_deepgram_handshake_cut_by_abort_ends_the_feed_quietly(self, monkeypatch) -> None:
+        # Guard: abort() cancelling the handshake is not the feeding task's own cancellation.
+        import timbal.voice.deepgram_tts as deepgram_tts
+
+        connecting = asyncio.Event()
+
+        async def ws_connect(*_args, **_kwargs):
+            connecting.set()
+            await asyncio.Event().wait()
+
+        monkeypatch.setattr(deepgram_tts, "ws_connect", ws_connect)
+        stream = deepgram_tts._DeepgramTTSStream(deepgram_tts.DeepgramStreamTTS(api_key="k"), "wss://x", "k")
+        feed = asyncio.create_task(stream.feed("Hola."))
+        await asyncio.wait_for(connecting.wait(), DEADLINE)
+        stream._aborted = True
+        stream._opening.cancel()
+        assert await asyncio.wait_for(feed, DEADLINE) is None
+
+    async def test_a_fish_audio_stream_closed_while_its_reader_unwinds(self) -> None:
+        from timbal.voice.fish_audio import FishAudioStreamTTS, _FishAudioTTSStream
+
+        stream = _FishAudioTTSStream(FishAudioStreamTTS(api_key="k"))
+        stream._ws = ws = _WS()
+        reached = _plant(stream, "_reader_task")
+        stream._queue.put_nowait({"audio": b"\x00\x01"})
+        audio = stream.audio()
+        assert await asyncio.wait_for(audio.__anext__(), DEADLINE) == b"\x00\x01"
+        task = await _cancel_once(asyncio.create_task(audio.aclose()), reached)
+        assert task.cancelled()
+        assert ws.closed.is_set()
+        assert stream._ws is stream._reader_task is None
+
+
+class TestAShapedStreamClosedWhileItsReadUnwinds:
+    """A pacing filter closed while its next read from the provider unwinds: the closer, cancelled, is."""
+
+    @staticmethod
+    def _source(first: bytes):
+        """Yields ``first``, then stalls; its read, cancelled, unwinds like :class:`_Unwinds`."""
+        stalled = asyncio.Event()
+        unwinding = types.SimpleNamespace(cancelled=asyncio.Event(), unwound=asyncio.Event(), closed=False)
+
+        async def source():
+            yield first
+            stalled.set()
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                unwinding.cancelled.set()
+                await unwinding.unwound.wait()
+                raise
+
+        class Reader:
+            def __init__(self) -> None:
+                self.stream = source()
+
+            def __aiter__(self):
+                return self
+
+            async def __anext__(self):
+                return await anext(self.stream)
+
+            async def aclose(self) -> None:
+                await self.stream.aclose()
+                unwinding.closed = True
+
+        return Reader(), stalled, unwinding
+
+    async def _closed_while_reading(self, shaped, stalled: asyncio.Event, unwinding) -> None:
+        try:
+            # The first chunk yielded once the source stalled comes with its next read in flight.
+            async def stalled_chunk() -> None:
+                async for _chunk in shaped:
+                    if stalled.is_set():
+                        return
+
+            await asyncio.wait_for(stalled_chunk(), DEADLINE)
+            task = await _cancel_once(asyncio.create_task(shaped.aclose()), unwinding.cancelled)
+            assert task.cancelled()
+            assert unwinding.closed
+        finally:
+            unwinding.unwound.set()
+
+    async def test_the_pause_shaper(self) -> None:
+        import numpy as np
+        from timbal.voice.rhythm import shape_pauses
+
+        sr = 16_000
+        word = (np.sin(2 * np.pi * 220 * np.arange(int(0.1 * sr)) / sr) * 8000).astype("<i2").tobytes()
+        source, stalled, unwinding = self._source(word + b"\x00\x00" * int(0.2 * sr))
+        shaped = shape_pauses(source, sample_rate=sr, stretch_pauses=1.0, seed=1)
+        await self._closed_while_reading(shaped, stalled, unwinding)
+
+    async def test_the_tempo_filter(self) -> None:
+        import numpy as np
+        from timbal.voice.tempo import change_tempo
+
+        sr = 16_000
+        tone = (np.sin(2 * np.pi * 440 * np.arange(int(0.4 * sr)) / sr) * 8000).astype("<i2").tobytes()
+        source, stalled, unwinding = self._source(tone)
+        shaped = change_tempo(source, sample_rate=sr, tempo=2.0)
+        await self._closed_while_reading(shaped, stalled, unwinding)

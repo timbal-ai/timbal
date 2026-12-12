@@ -42,13 +42,14 @@ released as it is as well.
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import math
 import random
 from collections.abc import AsyncIterable, AsyncIterator
 from typing import Any
 
 import structlog
+
+from ._tasks import close_audio_source
 
 logger = structlog.get_logger("timbal.voice.rhythm")
 
@@ -496,14 +497,7 @@ async def shape_pauses(
         if tail:
             yield tail
     finally:
-        if pending is not None and not pending.done():
-            pending.cancel()
-            with contextlib.suppress(asyncio.CancelledError, StopAsyncIteration):
-                await pending
-        close = getattr(agen, "aclose", None)
-        if close is not None:
-            with contextlib.suppress(Exception):
-                await close()
+        await close_audio_source(agen, pending)
         stats = shaper.stats
         if stats["gaps"] or stats["released"]:
             # INFO on purpose: it is the only record of what was done to the

@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Awaitable
+from collections.abc import AsyncIterator, Awaitable
+from contextlib import suppress
 from typing import Any
 
 
@@ -33,3 +34,44 @@ async def reap(awaitable: Awaitable[Any]) -> None:
         return
     if cancel_requests() > before:
         raise asyncio.CancelledError
+
+
+async def cancel_and_reap(*tasks: asyncio.Future[Any] | None) -> None:
+    """Stop sibling workers together so cancellation during the first wait cannot strand another."""
+    pending = [task for task in tasks if task is not None and not task.done()]
+    for task in pending:
+        task.cancel()
+    if len(pending) > 1:
+        # Wait for all workers even if one fails. Re-raise worker errors below.
+        await asyncio.gather(*pending, return_exceptions=True)
+    for task in pending:
+        await reap(task)
+
+
+async def close_ws_receiver(ws: Any, receiver: asyncio.Task[None] | None, *, drain: bool) -> None:
+    """Close the socket and finish its reader, even if a flush or the close handshake was cancelled."""
+    closed = False
+    try:
+        if ws is not None:
+            with suppress(Exception):
+                await ws.close()
+                closed = True
+    finally:
+        if receiver is not None and not receiver.done():
+            # Only a graceful shutdown can rely on the socket ending iteration.
+            if not (closed and drain):
+                receiver.cancel()
+            with suppress(Exception):
+                await reap(receiver)
+
+
+async def close_audio_source(source: AsyncIterator[bytes], pending: asyncio.Future[bytes] | None) -> None:
+    """Stop the outstanding read before closing the upstream audio iterator."""
+    try:
+        with suppress(StopAsyncIteration):
+            await cancel_and_reap(pending)
+    finally:
+        close = getattr(source, "aclose", None)
+        if close is not None:
+            with suppress(Exception):
+                await close()
