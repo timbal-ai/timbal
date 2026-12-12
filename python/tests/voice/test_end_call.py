@@ -3667,7 +3667,12 @@ class TestAReplyLeftWhileTheCallEnds:
         tracker.playing = False
         await session._maybe_start_speculative("okay so", source="smart_turn")
         await _until(lambda: session._speculative_attempt is not None and session._is_speaking)
+        # Over the goodbye's last audio: a backchannel however long the reply took to start (past the backchannel
+        # window after the goodbye, «Okay.» is a turn).
+        tracker.playing = True
         await stt.inject(TranscriptEvent(type="committed", text="Okay."))
+        await _until(lambda: session._dropped_commit_text == "Okay." and not session._caller_commit_undecided())
+        tracker.playing = False
         await _until(lambda: session._end_call_task is None)
         return session, stt, events, call
 
@@ -3690,7 +3695,13 @@ class TestAReplyLeftWhileTheCallEnds:
         # The reply on «okay so» went with the call's end taken back. The request's own final after it, the words the
         # reply was started on, is a turn: the reply is generated again, and the call stays up.
         session, stt, events, call = await self._bare_left(filtered)
-        await _until(lambda: session._speculative_attempt is None)
+        # Gone, its turn too: until then the detector reads that turn's words as the caller's, and drops «Okay so.»
+        # as a refinement of them.
+        await _until(
+            lambda: (
+                session._speculative_attempt is None and not session._is_speaking and not session._active_turn_user_text
+            )
+        )
         await stt.inject(TranscriptEvent(type="committed", text="Okay so."))
         await _until(lambda: self.REPLY in _texts(events))
         assert any(e.role == "user" and e.text == "Okay so." for e in session.transcript)
