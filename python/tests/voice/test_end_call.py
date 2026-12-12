@@ -3367,27 +3367,56 @@ class TestAReplyLeftWhileTheCallEnds:
     UNHEARD = "Unheard reply."
     REPLY = "Claro, dígame."
 
-    async def _left(self, attempt: str, final: str, *, dropped_as: str | None = None, **config):
-        from .test_speculative_settling import _gate_decisions
+    # A transfer instead of a hangup: what the agent says putting the caller through, and where.
+    HANDOFF = "Le paso con ventas."
+    TRANSFER_TO = "+34930000000"
 
+    async def _ending(self, ending: str, *, speculative: bool = True, **config):
+        """The call ends (``"hangup"``: a committed goodbye) or is put through (``"transfer"``), and the teardown
+        waits for the agent's last line, which still plays once the turn that said it is over."""
         tracker = FakePlaybackTracker()
+        replies = (self.UNHEARD, self.REPLY) if speculative else (self.REPLY,)
+        if ending == "transfer":
+
+            async def transfer() -> str:
+                session = current_voice_session()
+                assert session is not None
+                session.transfer_call(self.TRANSFER_TO)
+                return "ok"
+
+            model, tool = (
+                _Model(_tool_only("transfer"), self.HANDOFF, *replies),
+                Tool(name="transfer", handler=transfer),
+            )
+        else:
+            model, tool = _Model(_tool_only(), *replies), Tool(name="end_call", handler=_committing_end_call)
         session, stt, _tts = _session(
-            _Model(_tool_only(), self.UNHEARD, self.REPLY),
-            tools=[Tool(name="end_call", handler=_committing_end_call)],
-            tracker=tracker,
-            hangup_grace_secs=0.2,
-            speculative_generation=True,
-            **config,
+            model, tools=[tool], tracker=tracker, hangup_grace_secs=0.2, speculative_generation=speculative, **config
         )
+        if ending == "transfer":
+
+            async def line(_to: str) -> None:
+                pass
+
+            session.call_transferer = line
         # Down from 20 s: a teardown that waits it out fails sooner.
         session.END_CALL_MAX_WAIT_SECS = 8.0
         events: list[VoiceSessionEvent] = []
         call = await _call(session, events)
-        await stt.inject(TranscriptEvent(type="committed", text="Vale, gracias, adiós."))
-        await _until(lambda: session._hangup_committed and session._end_call_task is not None)
-        # The goodbye still plays (the teardown waits for it) until the turn that said it is over.
+        if ending == "transfer":
+            await stt.inject(TranscriptEvent(type="committed", text="Pásame con ventas."))
+            await _until(lambda: session._transfer_to is not None and session._end_call_task is not None)
+        else:
+            await stt.inject(TranscriptEvent(type="committed", text="Vale, gracias, adiós."))
+            await _until(lambda: session._hangup_committed and session._end_call_task is not None)
         tracker.playing = True
         await _until(lambda: not session._is_speaking and not session._active_turn_user_text)
+        return session, stt, events, call, tracker
+
+    async def _left(self, attempt: str, final: str, *, ending: str = "hangup", dropped_as: str | None = None, **config):
+        from .test_speculative_settling import _gate_decisions
+
+        session, stt, events, call, tracker = await self._ending(ending, **config)
         if dropped_as is not None:
 
             async def drop(text: str, _state: TurnState) -> CommitDecision:
@@ -3403,6 +3432,21 @@ class TestAReplyLeftWhileTheCallEnds:
         await session._maybe_start_speculative(attempt, source="smart_turn")
         await _until(lambda: session._speculative_attempt is not None and session._is_speaking)
         return session, stt, events, call, release
+
+    async def _dropped(self, partial: str, final: str, *, ending: str, **config):
+        """No reply was started on ``partial`` (Smart Turn off, or it did not fire), and the session drops ``final``
+        after it. Returns when ``final`` was dropped, and when it was sent."""
+        session, stt, events, call, tracker = await self._ending(ending, speculative=False, **config)
+        await stt.inject(TranscriptEvent(type="partial", text=partial))
+        await _until(lambda: session._latest_partial_text == partial)
+        # A dropped commit in the partial's own tick of the coarse clock reads as older than the partial
+        # (``_settle_consumed_commit`` stamps the clock), which takes the call's end back: the caller is speaking.
+        await _until(lambda: _session_now() > session._last_partial_at)
+        tracker.playing = False
+        sent = time.monotonic()
+        await stt.inject(TranscriptEvent(type="committed", text=final))
+        await _until(lambda: session._dropped_commit_text == final and not session._caller_commit_undecided())
+        return session, stt, events, call, sent
 
     @pytest.mark.parametrize(
         ("attempt", "final"),
@@ -3476,16 +3520,20 @@ class TestAReplyLeftWhileTheCallEnds:
         await asyncio.wait_for(call, timeout=10.0)
 
     @pytest.mark.parametrize("gap", [0.5, 0.7, 1.0])
-    # Filtered, the acknowledgement is a backchannel the detector drops; else it answers the goodbye.
+    # Filtered, the acknowledgement is a backchannel the detector drops; else the session drops it, as an answer to
+    # the goodbye or as a backchannel over the agent's line.
     @pytest.mark.parametrize("filtered", [False, True])
+    @pytest.mark.parametrize("ending", ["hangup", "transfer"])
     async def test_an_acknowledgement_a_request_starts_with_leaves_the_request_its_reply(
-        self, gap: float, filtered: bool
+        self, gap: float, filtered: bool, ending: str
     ) -> None:
-        # «Okay.» answers the goodbye (or is a late final), and «okay so» is the start of a request: its first word is
-        # the acknowledgement's, but it goes on past it. The request's partials come ``gap`` apart, its final 1.5 s
-        # after the acknowledgement: the call is still up, and the final is a turn. Taken for the request's own final,
-        # the acknowledgement took the reply with it, and the call went about 0.5 s later.
-        session, stt, events, call, release = await self._left("okay so", "Okay.", ignore_backchannels=filtered)
+        # «Okay.» answers the agent's last line (or is a late final), and «okay so» is the start of a request: it starts
+        # with the acknowledgement's words and goes on past them. The request's partials come ``gap`` apart, its final
+        # 1.5 s after the acknowledgement: the call is still up, and the final is a turn. Taken for the request's own
+        # final, the acknowledgement took the reply with it, and the call ended about 0.5 s later.
+        session, stt, events, call, release = await self._left(
+            "okay so", "Okay.", ending=ending, ignore_backchannels=filtered
+        )
         release.set()
         await _until(lambda: not session._caller_commit_undecided())
         dropped = time.monotonic()
@@ -3506,11 +3554,16 @@ class TestAReplyLeftWhileTheCallEnds:
         await asyncio.wait_for(call, timeout=10.0)
 
     @pytest.mark.parametrize("filtered", [False, True])
-    async def test_an_acknowledgement_a_request_starts_with_holds_the_call_only_the_bound(self, filtered: bool) -> None:
+    @pytest.mark.parametrize("ending", ["hangup", "transfer"])
+    async def test_an_acknowledgement_a_request_starts_with_holds_the_call_only_the_bound(
+        self, filtered: bool, ending: str
+    ) -> None:
         # Nothing more of «okay so» after the «Okay.»: it may have been that utterance's final, trimmed. The reply goes
         # at the bound and the call with it (about 1.9 s on), before a request final 3 s on would come: the price of
         # not holding a call that is over to the cap.
-        session, _stt, events, call, release = await self._left("okay so", "Okay.", ignore_backchannels=filtered)
+        session, _stt, events, call, release = await self._left(
+            "okay so", "Okay.", ending=ending, ignore_backchannels=filtered
+        )
         started = time.monotonic()
         release.set()
         await asyncio.wait_for(call, timeout=10.0)
@@ -3519,20 +3572,133 @@ class TestAReplyLeftWhileTheCallEnds:
         assert session.CALL_ENDING_LEFT_REPLY_SECS - COARSE_TICK <= time.monotonic() - started < 5.0
         assert self.UNHEARD not in _texts(events)
 
-    @pytest.mark.parametrize(("attempt", "final"), [("okay um", "Okay."), ("vale eh", "Vale.")])
+    @pytest.mark.parametrize(
+        ("attempt", "final"),
+        [
+            # Only a hesitation past the acknowledgement's words: the acknowledgement is the reply's final.
+            ("okay um", "Okay."),
+            ("vale eh", "Vale."),
+            # Words before the acknowledgement's: it is no start of the reply's utterance, which it ends («pues
+            # vale» → «Vale.»). Left, the reply waited out the cap, as no bound runs for a commit that starts
+            # otherwise.
+            ("pues vale", "Vale."),
+            ("muy bien gracias", "Gracias."),
+        ],
+    )
     @pytest.mark.parametrize("filtered", [False, True])
-    async def test_an_acknowledgement_takes_a_reply_that_only_hesitates_past_it(
-        self, attempt: str, final: str, filtered: bool
+    @pytest.mark.parametrize("ending", ["hangup", "transfer"])
+    async def test_an_acknowledgement_the_reply_does_not_go_on_past_takes_it_at_once(
+        self, attempt: str, final: str, filtered: bool, ending: str
     ) -> None:
-        # Past the acknowledgement's words the reply's partial has only a hesitation: the acknowledgement is its final,
-        # and the reply goes with it at once.
-        session, _stt, events, call, release = await self._left(attempt, final, ignore_backchannels=filtered)
+        session, _stt, events, call, release = await self._left(
+            attempt, final, ending=ending, ignore_backchannels=filtered
+        )
+        started = time.monotonic()
         release.set()
         await _until(lambda: not session._caller_commit_undecided())
         assert session._speculative_attempt is None
         await asyncio.wait_for(call, timeout=10.0)
         assert session.closed
+        assert time.monotonic() - started < 5.0
         assert self.UNHEARD not in _texts(events)
+
+    @pytest.mark.parametrize(("attempt", "final"), [("um okay", "Um."), ("eh vale", "Eh.")])
+    @pytest.mark.parametrize("filtered", [False, True])
+    @pytest.mark.parametrize("ending", ["hangup", "transfer"])
+    async def test_a_hesitation_the_reply_starts_with_takes_it_at_once(
+        self, attempt: str, final: str, filtered: bool, ending: str
+    ) -> None:
+        # «Um.» is all of «um okay» but its sound: no words the reply goes on past, so the reply goes with it. Left, no
+        # bound ran for it (no first word to match), the hesitation took the hangup back, and the turn held the line
+        # for good: no idle prompt, no idle hangup.
+        session, stt, events, call, release = await self._left(
+            attempt,
+            final,
+            ending=ending,
+            ignore_backchannels=filtered,
+            user_idle={"timeout_secs": 1.0, "text": "¿Sigue ahí?", "max_count": 1, "hangup_after_secs": 4.0},
+        )
+        release.set()
+        await _until(lambda: not session._caller_commit_undecided())
+        assert session._speculative_attempt is None
+        # The call ends: the hangup or transfer goes through, or, taken back, the idle hangup ends it.
+        await asyncio.wait_for(call, timeout=15.0)
+        assert session.closed
+        assert self.UNHEARD not in _texts(events)
+
+    @pytest.mark.parametrize("filtered", [False, True])
+    async def test_a_reply_left_while_the_call_ended_goes_when_the_call_goes_on(self, filtered: bool) -> None:
+        # A bare ``end_call()`` is taken back by any commit, the dropped «Okay.» too. The reply on «okay so» was left
+        # to its utterance because the call was ending; once it goes on, nothing would release it, and the turn held
+        # the line for good: no idle prompt, no idle hangup. It goes as it would have with the call going on.
+        tracker = FakePlaybackTracker()
+        session, stt, _tts = _session(
+            _hangs_up_with(GOODBYE, self.UNHEARD, self.REPLY),
+            tools=[Tool(name="end_call", handler=end_call)],
+            tracker=tracker,
+            speculative_generation=True,
+            ignore_backchannels=filtered,
+            user_idle={"timeout_secs": 1.0, "text": "¿Sigue ahí?", "max_count": 1, "hangup_after_secs": 4.0},
+        )
+        events: list[VoiceSessionEvent] = []
+        call = await _call(session, events)
+        tracker.playing = True
+        await stt.inject(TranscriptEvent(type="committed", text="Vale, gracias, adiós."))
+        await _until(lambda: session._end_call_task is not None and GOODBYE in _texts(events))
+        await _until(lambda: not session._is_speaking and not session._active_turn_user_text)
+        await stt.inject(TranscriptEvent(type="partial", text="okay so"))
+        await _until(lambda: session._latest_partial_text == "okay so")
+        # In the coarse clock's same tick as the hangup, the dropped commit would not read as after it.
+        await _until(lambda: _session_now() > session._last_partial_at)
+        tracker.playing = False
+        await session._maybe_start_speculative("okay so", source="smart_turn")
+        await _until(lambda: session._speculative_attempt is not None and session._is_speaking)
+        await stt.inject(TranscriptEvent(type="committed", text="Okay."))
+        await _until(lambda: session._end_call_task is None)
+        await _until(lambda: session._speculative_attempt is None)
+        await asyncio.wait_for(call, timeout=15.0)
+        assert session.closed
+        assert "¿Sigue ahí?" in _texts(events)
+        assert self.UNHEARD not in _texts(events)
+
+    @pytest.mark.parametrize(
+        ("partial", "final", "said"),
+        [("okay so", "Okay.", "Okay so one more thing."), ("vale pero", "Vale.", "Vale, pero una cosa más.")],
+    )
+    @pytest.mark.parametrize("filtered", [False, True])
+    @pytest.mark.parametrize("ending", ["hangup", "transfer"])
+    async def test_an_acknowledgement_the_last_partial_goes_on_past_keeps_the_call_for_the_request(
+        self, partial: str, final: str, said: str, filtered: bool, ending: str
+    ) -> None:
+        # No reply was started on «okay so»: Smart Turn is off, or did not fire. The dropped «Okay.» is newer than that
+        # partial, so the partial no longer counts as the caller speaking, and the call ended 0.5 s on, before the
+        # request's final 1 s later. The call now waits as for a left reply, and the final is a turn.
+        session, stt, events, call, _sent = await self._dropped(
+            partial, final, ending=ending, ignore_backchannels=filtered
+        )
+        dropped = time.monotonic()
+        await _until(lambda: time.monotonic() - dropped >= 1.0, timeout=6.0)
+        assert not session.closed
+        await stt.inject(TranscriptEvent(type="committed", text=said))
+        await _until(lambda: self.REPLY in _texts(events))
+        assert any(e.role == "user" and e.text == said for e in session.transcript)
+        assert not session.closed
+        await stt.finish()
+        await asyncio.wait_for(call, timeout=10.0)
+
+    @pytest.mark.parametrize("filtered", [False, True])
+    @pytest.mark.parametrize("ending", ["hangup", "transfer"])
+    async def test_an_acknowledgement_the_last_partial_goes_on_past_holds_the_call_only_the_bound(
+        self, filtered: bool, ending: str
+    ) -> None:
+        # Nothing more: the call ends at the bound (about 1.9 s on), before a request final 3 s on would come.
+        session, _stt, _events, call, sent = await self._dropped(
+            "okay so", "Okay.", ending=ending, ignore_backchannels=filtered
+        )
+        await asyncio.wait_for(call, timeout=10.0)
+        assert session.closed
+        # The coarse clock reads up to a tick early.
+        assert session.CALL_ENDING_LEFT_REPLY_SECS - COARSE_TICK <= time.monotonic() - sent < 5.0
 
     async def test_a_reply_on_a_respelled_goodbye_keeps_the_call_while_the_request_goes_on(self) -> None:
         # The words were "Okay, but…": partials go on past the bound, then the final is a request.

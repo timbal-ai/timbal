@@ -303,13 +303,18 @@ def _closes_utterance(commit: str, attempt: str, source: str) -> bool:
 
 
 def _goes_on_past(attempt: str, commit: str) -> bool:
-    """Whether ``attempt`` has ``commit``'s words and more that are not hesitations: «okay so» past «Okay.», not «okay
-    um». :func:`_closes_utterance` ties the two (a final may trim its partial), but the commit may as well be another,
+    """Whether ``attempt`` starts with ``commit``'s words and goes on past them with more than hesitations, a sound
+    before either aside: «okay so» past «Okay.», not «okay um», «pues vale» or «um okay» past «Um.».
+    :func:`_closes_utterance` ties the two (a final may trim its partial), but the commit may as well be another,
     shorter utterance that starts the same: an acknowledgement of the goodbye before a request."""
-    if not _contains_spoken_words(attempt, commit) or _contains_spoken_words(commit, attempt):
+    words, said = _normalize_spoken(attempt).split(), _normalize_spoken(commit).split()
+    while words and words[0] in _LEADING_SOUNDS:
+        words.pop(0)
+    while said and said[0] in _LEADING_SOUNDS:
+        said.pop(0)
+    if not said or words[: len(said)] != said:
         return False
-    rest = _normalize_spoken(_without_spoken_words(attempt, commit)).split()
-    return any(word not in _HESITATION_TOKENS for word in rest)
+    return any(word not in _HESITATION_TOKENS for word in words[len(said) :])
 
 
 # How alike two transcripts' letters must be for one to respell the other: "by then" / "Bye then." is 0.92,
@@ -1926,6 +1931,8 @@ class VoiceSession:
         self._speculative_attempt: SpeculativeAttempt | None = None
         # An attempt a dropped commit left to its own utterance, and when (``_note_left_attempt``).
         self._left_attempt: tuple[SpeculativeAttempt, float] | None = None
+        # One left only because the call was ending (``_discard_speculative_on``): it goes if the call goes on.
+        self._left_for_ending: SpeculativeAttempt | None = None
         self._speculative_gate: SpeculativeGate | None = None
         self._audio_hold: AudioHold | None = None
         self._speculative_tts_stash: list[tuple[str, str]] = []
@@ -3201,6 +3208,19 @@ class VoiceSession:
             # for the stranded-partial window. A real retract still does.
             if not (self._hangup_committed and _answers_farewell(partial, self._hangup_line())):
                 return True
+        dropped = (self._dropped_commit_text or "").strip()
+        if (
+            partial
+            and dropped
+            and self._taken_commit_at < self._commit_event_at
+            and now - self._commit_event_at < self.CALL_ENDING_LEFT_REPLY_SECS
+            and _goes_on_past(partial, dropped)
+            and not _likely_stt_echo(partial, self._hangup_echo_reference())
+        ):
+            # The last commit, dropped (an answer to the goodbye, a backchannel), is the start of what the caller
+            # was saying before it: «Okay.» after the partial «okay so». It may be another utterance, the request's
+            # final still to come, so the call waits as for a left reply (:meth:`_release_left_reply`).
+            return True
         if self._endpointer is not None:
             speech_secs = self._endpointer.speech_secs_in_window(self.HOLD_VAD_SPEECH_WINDOW_SECS)
             if speech_secs is not None and speech_secs >= self.MIN_HOLD_VAD_SPEECH_SECS:
@@ -3436,6 +3456,8 @@ class VoiceSession:
             if self._end_call_task is asyncio.current_task():
                 self._end_call_task = None
                 self._settle_unsent_transfer()
+                if not self._closed:
+                    self._release_left_for_ending()
                 if ending is not None and not self._closed:
                     # The call goes on: a turn still running waits its tool beats again.
                     self._take_back_call_ending(ending)
@@ -6096,20 +6118,38 @@ class VoiceSession:
         While a hangup or a transfer waits to go through, a reply whose words go on past ``text``'s
         (:func:`_goes_on_past`: «okay so» after the caller's «Okay.» to the goodbye) is left to its utterance too:
         discarded, the call would end on the request it was started on. The left reply's bound
-        (:meth:`_release_left_reply`) ends the call should ``text`` have been that utterance's final, trimmed.
+        (:meth:`_release_left_reply`) ends the call should ``text`` have been that utterance's final, trimmed, and
+        should the call go on instead, the reply goes then (:meth:`_release_left_for_ending`).
         """
         async with self._user_turn_lock:
             attempt = self._speculative_attempt
             if attempt is None or attempt.settled:
                 return
-            if not _closes_utterance(text, attempt.text, attempt.source) or (
-                (self._hangup_open or self._call_ending_task_live()) and _goes_on_past(attempt.text, text)
-            ):
+            if not _closes_utterance(text, attempt.text, attempt.source):
                 # Another utterance's, or this one respelled past what the match catches ("okay but" → "Okay,
-                # bye."), or, as the call ends, one the reply's words go on past ("Okay." during "okay so").
+                # bye.").
+                self._note_left_attempt(text)
+                return
+            if self._call_ending_task_live() and _goes_on_past(attempt.text, text):
+                self._left_for_ending = attempt
                 self._note_left_attempt(text)
                 return
             await self._discard_speculative_held(reason=reason)
+
+    def _release_left_for_ending(self) -> None:
+        """The call's end was taken back: a reply left only because the call was ending goes, as it would have
+        then. Left, nothing would settle it should its utterance have been the commit that left it (no bound runs
+        once the call goes on), and the turn would keep the line busy for good."""
+        attempt, self._left_for_ending = self._left_for_ending, None
+        if attempt is None or attempt is not self._speculative_attempt or attempt.settled:
+            return
+
+        async def release() -> None:
+            async with self._user_turn_lock:
+                if attempt is self._speculative_attempt and not attempt.settled:
+                    await self._discard_speculative_held(reason="call_goes_on")
+
+        self._spawn_session_task(release(), name="voice-release-left-reply")
 
     def _note_left_attempt(self, commit: str) -> None:
         """A dropped ``commit`` left the live attempt, if any, to its own utterance.
@@ -6673,7 +6713,20 @@ class VoiceSession:
         # next turn. The detector may have glued it onto the in-flight prompt
         # (CONTINUE_TURN); that prompt already has a turn, so only the new words
         # are carried.
-        if self._speculative_attempt is not None and not self._speculative_matches(final_text):
+        attempt = self._speculative_attempt
+        if (
+            attempt is not None
+            and not self._speculative_matches(final_text)
+            and not (
+                # An acknowledgement the attempt goes on past, while the call ends, dropped just below: the
+                # backchannel branch leaves the attempt to its utterance (``_discard_speculative_on``).
+                self._call_ending_task_live()
+                and not self._interruptions_suppressed()
+                and _goes_on_past(attempt.text, final_text)
+                and false_interrupt_followup(final_text)
+                and self._pure_ack_keeps_the_reply(final_text)
+            )
+        ):
             # A different final for an unconfirmed attempt: drop it first. Its tools wait on its gate, and the
             # protection below would otherwise defer this transcript behind the very tool that waits for it.
             await self._discard_speculative(reason="transcript_changed")
