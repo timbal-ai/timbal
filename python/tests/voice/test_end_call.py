@@ -2947,12 +2947,14 @@ class TestHangupEventSequences:
         # commit_hangup passed the gate, so the turn was ending the call; the caller's "wait" takes that back, and a
         # later tool in the turn keeps its beat.
         session, _stt, _tts = _session(_Model(), hangup_grace_secs=0.3)
-        session._last_commit_at = time.monotonic()
+        # Stamped the way the session stamps caller events: the "Wait" can come in the same clock tick as the
+        # commit (Windows' 15.6 ms before Python 3.13), and a raw ``time.monotonic()`` would then read as not newer.
+        session._last_commit_at = session._event_stamp()
 
         async def retract() -> None:
             await _until(lambda: session._turn_call_ending.is_set())
             session._latest_partial_text = "Wait"
-            session._last_partial_at = time.monotonic()
+            session._last_partial_at = session._event_stamp()
 
         retracting = asyncio.create_task(retract())
         assert await session.commit_hangup() is False
