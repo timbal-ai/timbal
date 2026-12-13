@@ -2084,6 +2084,12 @@ class VoiceSession:
         # (provider mode on Flux). Unused when the detector already has audio.
         self._predict_pcm: deque[bytes] = deque()
         self._predict_pcm_bytes = 0
+        # Stream positions in that buffer, as the local detector keeps them: the end of the newest
+        # chunk, and where the caller's current turn starts.
+        self._predict_pcm_end = 0
+        self._predict_turn_start = 0
+        # The gate of the eager turn last taken: the audio windows move when EndOfTurn confirms it.
+        self._audio_window_gate: SpeculativeGate | None = None
         self._predict_audio_model: Any = None
         self._predict_audio_model_loaded = False
         self._predict_audio_load_task: asyncio.Task[None] | None = None
@@ -4931,9 +4937,38 @@ class VoiceSession:
         limit = int(rate * 2 * 12)
         self._predict_pcm.append(chunk)
         self._predict_pcm_bytes += len(chunk)
+        self._predict_pcm_end += len(chunk)
         while self._predict_pcm_bytes > limit and self._predict_pcm:
             dropped = self._predict_pcm.popleft()
             self._predict_pcm_bytes -= len(dropped)
+
+    def _predict_window(self) -> bytes:
+        """The Flux vote's mic audio of the caller's current turn (see :meth:`_move_caller_audio_window`)."""
+        pcm = b"".join(self._predict_pcm)
+        skip = self._predict_turn_start - (self._predict_pcm_end - len(pcm))
+        skip += skip & 1  # whole PCM16 samples, counted from the buffer's start
+        return pcm[skip:] if skip > 0 else pcm
+
+    def _move_caller_audio_window(self) -> None:
+        """A caller turn was taken: Smart Turn scores the next one on its own audio.
+
+        Both windows Smart Turn reads start again here: the local detector's and the
+        one kept for the Flux vote. See :meth:`LocalAudioTurnDetector.caller_turn_taken`.
+        A turn on Flux's eager words waits for ``EndOfTurn`` (:meth:`_settle_eager_gate`).
+
+        Speech used up without a turn (a backchannel, an answered goodbye, an
+        acknowledgement that resumes the reply) does not move them: the caller may
+        already be going on past those words, and only a take says they stopped.
+        """
+        self._predict_turn_start = self._predict_pcm_end
+        taken = getattr(self.turn_detector, "caller_turn_taken", None)
+        if not callable(taken):
+            return
+        try:
+            taken()
+        except Exception as exc:
+            # A detector's bookkeeping must not cost the caller the turn being started.
+            logger.warning("turn_detector_turn_taken_failed", error=str(exc))
 
     async def _preload_predict_audio(self) -> None:
         """Load Smart Turn before the first Flux eager event. Never raises."""
@@ -4972,7 +5007,7 @@ class VoiceSession:
         model = self._predict_audio_model
         if model is None or not self._predict_pcm:
             return None
-        pcm = b"".join(self._predict_pcm)
+        pcm = self._predict_window()
         rate = int(self.audio_input.sample_rate or 16_000)
         if len(pcm) < rate:
             return None
@@ -5166,6 +5201,11 @@ class VoiceSession:
         gate, self._eager_gate = self._eager_gate, None
         if gate is None:
             return
+        if gate is self._audio_window_gate:
+            # A turn was taken on these words (see ``_begin_user_turn``): it is over now, or it was not the turn.
+            self._audio_window_gate = None
+            if confirm:
+                self._move_caller_audio_window()
         if confirm:
             gate.confirm()
         else:
@@ -5714,6 +5754,12 @@ class VoiceSession:
         # Busy from here, not from the task's first step: a turn queued behind a cut one would slip in between.
         self._scheduler.turn_started()
         gate = self._eager_gate_for(final_text)
+        if gate is None:
+            self._move_caller_audio_window()
+        else:
+            # On Flux's eager words: ``TurnResumed`` may take this turn back while the caller goes on with the
+            # same utterance, whose next vote needs all of it. The windows move when EndOfTurn confirms the gate.
+            self._audio_window_gate = gate
         # Only an eager turn passes the gate, so an override of ``_run_turn(user_text)`` keeps working.
         task = self._spawn_session_task(
             self._run_turn(final_text, tool_gate=gate) if gate is not None else self._run_turn(final_text)
@@ -6387,6 +6433,7 @@ class VoiceSession:
         if attempt is None or attempt.settled:
             return
         attempt.settled = True
+        self._move_caller_audio_window()
         self._speculative_attempt = None
         self._left_attempt = None
         self._left_for_ending = None

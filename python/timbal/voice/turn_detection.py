@@ -142,6 +142,14 @@ class TurnDetector(ABC):
     def push_audio(self, chunk: bytes) -> None:  # noqa: B027
         """Raw mic PCM, for detectors that run local VAD / audio models."""
 
+    def caller_turn_taken(self) -> None:  # noqa: B027
+        """The session gave the caller's turn to the agent.
+
+        Audio pushed so far belongs to that turn. A detector that scores buffered
+        audio starts its next window here, so the next turn is not scored with
+        this one's speech still in it.
+        """
+
     _echo_leak_seen: bool = False
     """This session has produced verbatim echo, so its AEC demonstrably leaks."""
 
@@ -1545,7 +1553,8 @@ class LocalAudioTurnDetector(HeuristicTurnDetector):
     # The model consumes the last 8s of *speech*; the EOU backend trims the
     # trailing silence (STT commit debounce, hold pauses) before scoring, so
     # buffer extra raw PCM to keep a full 8s of signal after the trim.
-    # 12s of 16kHz PCM16 is ~384KB per session.
+    # 12s of 16kHz PCM16 is ~384KB per session. The window also starts afresh at
+    # every turn the session takes (:meth:`caller_turn_taken`), as in Pipecat.
     AUDIO_WINDOW_SECS = 12.0
 
     def __init__(
@@ -1586,6 +1595,10 @@ class LocalAudioTurnDetector(HeuristicTurnDetector):
         self._pcm: deque[bytes] = deque()
         self._pcm_bytes = 0
         self._max_pcm_bytes = 0
+        # Stream positions in bytes pushed since start(): the end of the newest chunk,
+        # and where the caller's current turn (the scored window) starts.
+        self._pcm_end = 0
+        self._turn_start = 0
 
     async def effective_text_eou(self, text: str) -> float:
         """``P(complete)`` for HOLD tiers / VAD delay — Namo with lexical rescue.
@@ -1608,8 +1621,7 @@ class LocalAudioTurnDetector(HeuristicTurnDetector):
         self._sample_rate = int(getattr(config, "sample_rate", None) or 16_000)
         # PCM16 mono: 2 bytes/sample.
         self._max_pcm_bytes = int(self._sample_rate * 2 * self.AUDIO_WINDOW_SECS)
-        self._pcm.clear()
-        self._pcm_bytes = 0
+        self._reset_pcm()
         if self.audio_eou is not None:
             await self.audio_eou.start(sample_rate=self._sample_rate)
         await self.fallback_text_eou.start()
@@ -1618,8 +1630,12 @@ class LocalAudioTurnDetector(HeuristicTurnDetector):
         if self.audio_eou is not None:
             await self.audio_eou.close()
         await self.fallback_text_eou.close()
+        self._reset_pcm()
+
+    def _reset_pcm(self) -> None:
         self._pcm.clear()
         self._pcm_bytes = 0
+        self._pcm_end = self._turn_start = 0
 
     def clone(self) -> LocalAudioTurnDetector:
         """Fresh PCM buffer per session; the ``audio_eou`` model stays shared."""
@@ -1641,14 +1657,31 @@ class LocalAudioTurnDetector(HeuristicTurnDetector):
             return
         self._pcm.append(chunk)
         self._pcm_bytes += len(chunk)
+        self._pcm_end += len(chunk)
         while self._pcm_bytes > self._max_pcm_bytes and self._pcm:
             dropped = self._pcm.popleft()
             self._pcm_bytes -= len(dropped)
 
+    def caller_turn_taken(self) -> None:
+        """Score the next turn on its own audio, as Pipecat does.
+
+        Smart Turn was trained on one utterance left-padded with silence. With the
+        caller's previous line still in the window it reads a short finished reply
+        as unfinished: "Do you open on Sundays?" scores 0.92 alone and 0.47 with
+        the line before it 3s earlier, "Obriu els diumenges?" 0.51 and 0.08. Under
+        0.5 the turn is held for 1.2s or more. A hold is not a taken turn, so a
+        held fragment stays in the window with the words that finish it.
+        """
+        self._turn_start = self._pcm_end
+
     def _recent_pcm(self) -> bytes:
+        """Mic audio of the caller's current turn: since the last take, at most the buffer."""
         if not self._pcm:
             return b""
-        return b"".join(self._pcm)
+        pcm = b"".join(self._pcm)
+        skip = self._turn_start - (self._pcm_end - len(pcm))
+        skip += skip & 1  # whole PCM16 samples, counted from the buffer's start
+        return pcm[skip:] if skip > 0 else pcm
 
     async def score_recent_audio(self) -> float | None:
         """``P(complete)`` for the buffered mic window, or ``None``.
