@@ -102,6 +102,57 @@ _NUMBER_WORDS = frozenset(
     }
 )
 
+# Numbers said as tens, hundreds or thousands ("forty five", "seiscientos doce", "mil novecientos"). Each counts as
+# one spoken digit, so one alone ("Twenty.", "Once.") is not a dictation either. Catalan writes compounds with
+# hyphens ("vint-i-tres", "tres-cents"): each part counts (see ``_atom``).
+_GROUP_NUMBER_WORDS = frozenset(
+    {
+        "ten", "eleven", "twelve", "thirteen", "fourteen", "fifteen", "sixteen", "seventeen", "eighteen",
+        "nineteen", "twenty", "thirty", "forty", "fifty", "sixty", "seventy", "eighty", "ninety", "hundred",
+        "thousand",
+        "diez", "once", "doce", "trece", "catorce", "quince", "dieciseis", "diecisiete", "dieciocho", "diecinueve",
+        "veinte", "treinta", "cuarenta", "cincuenta", "sesenta", "setenta", "ochenta", "noventa", "cien", "ciento",
+        "doscientos", "doscientas", "trescientos", "trescientas", "cuatrocientos", "cuatrocientas", "quinientos",
+        "quinientas", "seiscientos", "seiscientas", "setecientos", "setecientas", "ochocientos", "ochocientas",
+        "novecientos", "novecientas", "mil",
+        "deu", "onze", "dotze", "tretze", "catorze", "quinze", "setze", "disset", "divuit", "dinou", "vint",
+        "trenta", "quaranta", "cinquanta", "seixanta", "setanta", "vuitanta", "noranta",
+    }
+)  # fmt: skip
+# Catalan hundreds only inside a compound ("tres-cents", "nou-centes"): alone, "cents" is money.
+_COMPOUND_NUMBER_PARTS = frozenset({"cent", "cents", "centes"})
+# "veintitrés", "dieciséis": one word in Spanish.
+_GROUP_NUMBER_PREFIXES = ("veinti", "dieci")
+# "Cuarenta y cinco", "thirty and five", "trenta-i-u": a joining word between two number words is part of the number.
+_NUMBER_JOINERS = frozenset({"y", "i", "and"})
+# The words a joining word may follow: "cuarenta y cinco", "trenta i u", "a hundred and five". After any other number
+# it is a list or a range ("between one and two", "seven and nine").
+_JOINER_HEADS = {
+    "and": frozenset({"hundred", "thousand"}),
+    "y": frozenset({"treinta", "cuarenta", "cincuenta", "sesenta", "setenta", "ochenta", "noventa"}),
+    "i": frozenset({"vint", "trenta", "quaranta", "cinquanta", "seixanta", "setanta", "vuitanta", "noranta"}),
+}
+# Whole words that also begin a number word ("on" -> "one", "sí" -> "six"): never read as one cut off without a
+# hyphen. Accents kept: "se" (a clitic, never last) is a cut "seis"/"set"; "sé" (I know) is a word.
+_WORDS_NOT_CUT = frozenset({"si", "sí", "sé", "no", "on", "for", "do", "vi", "él", "fort"})
+_NUMBER_WORD_FORMS = _NUMBER_WORDS | _GROUP_NUMBER_WORDS
+
+
+def _number_word(folded: str) -> bool:
+    return folded in _NUMBER_WORD_FORMS or (folded.startswith(_GROUP_NUMBER_PREFIXES) and len(folded) > 5)
+
+
+def _cut_number_word(token: str) -> bool:
+    """``token`` is the start of a number word the provider cut off ("se" for "set", "cuar" for "cuarenta")."""
+    folded = _fold_token(token)
+    return (
+        len(folded) >= 2
+        and folded.isalpha()
+        and not _number_word(folded)
+        and any(w.startswith(folded) and len(w) > len(folded) for w in _NUMBER_WORD_FORMS)
+    )
+
+
 # Letter names that are not also everyday words ("a", "i", "de", "en",
 # "te"). A single one of these opens a spelling hold. Bare letters still need
 # two, so a sentence ending in "o" or "a" does not.
@@ -140,7 +191,7 @@ _DOUBLE = "double"
 # Spoken numbers past nine (English, Spanish, Catalan): a number dictated in groups ("six one two, twenty-three")
 # ends a group on them. Only for :func:`ends_in_number`; "once" and "deu" are words too, which costs that sentence
 # an early end, never a cut.
-_GROUP_NUMBER_WORDS = frozenset(
+_SPOKEN_GROUP_WORDS = frozenset(
     {
         "ten", "eleven", "twelve", "thirteen", "fourteen", "fifteen", "sixteen", "seventeen", "eighteen",
         "nineteen", "twenty", "thirty", "forty", "fifty", "sixty", "seventy", "eighty", "ninety", "hundred",
@@ -176,7 +227,7 @@ def ends_in_number(text: str) -> bool:
         return not (asked and _opens_a_question(raw))
     if asked:
         return False  # "Which one?", "Is it seven?": asked, not dictated
-    if not _number_word(last):
+    if not _dictated_word(last):
         return False
     # A number word is also a word ("The blue one.", "We're all set.", "Just once."): dictated when it stands alone
     # ("Six."), follows another number or letter ("six one two", "J O"), or what a number is said after ("The code
@@ -184,7 +235,7 @@ def ends_in_number(text: str) -> bool:
     if len(tokens) == 1:
         return True
     prev = tokens[-2].strip(".,;:!?¿¡\"'()").lower()
-    return tokens[-2].endswith(":") or any(c.isdigit() for c in prev) or _number_word(prev) or prev in _NUMBER_CUES
+    return tokens[-2].endswith(":") or any(c.isdigit() for c in prev) or _dictated_word(prev) or prev in _NUMBER_CUES
 
 
 # How a question opens: a question word or an auxiliary first. Only for :func:`ends_in_number`.
@@ -224,14 +275,14 @@ _NUMBER_CUES = frozenset(
 )  # fmt: skip
 
 
-def _number_word(token: str) -> bool:
+def _dictated_word(token: str) -> bool:
     """A spoken digit or number, or a lone letter: "twenty-three", "vint-i-tres", "veintitrés", "u", "B"."""
     if len(token) == 1 or token == "u":
         return True
     parts = [p for p in token.replace("-", " ").split() if p]
     return any(
         p in _NUMBER_WORDS
-        or p in _GROUP_NUMBER_WORDS
+        or p in _SPOKEN_GROUP_WORDS
         or p.startswith(("veinti", "dieci"))
         or p.endswith(("ientos", "ientas", "cents", "centes"))  # "quinientos", "tres-cents"
         or p in ("million", "millions", "millón", "millones", "milió", "milions", "billion")
@@ -266,6 +317,49 @@ def entity_capture(text: str) -> str | None:
     if email == "open":
         return "email"
 
+    kind = _span_kind(tokens)
+    if kind is not None:
+        return kind
+    # A commit the provider made in the middle of a word ("…cinc, sis-", "…cinc, se"): the caller is saying the
+    # next group. The cut word is the last thing in the transcript, with no punctuation and no filler after it, or
+    # a hyphen; it counts only when the words before it are a number of their own ("ese ele" is a spelling, though
+    # "ele" begins "eleven"), a joining word left before it included ("cuarenta y ci").
+    said = (text or "").strip()
+    last = tokens[-1]
+    hyphen = said.endswith(("-", "–", "—"))
+    cut_off = hyphen or (said == raw and said[-1:].isalnum() and last.casefold() not in _WORDS_NOT_CUT)
+    stem = last.rstrip("-–—")
+    # Cut inside a Catalan compound ("vint-i-", "quaranta-ci"): its finished parts are the number said so far.
+    head = _compound_head(stem) if cut_off else None
+    if head is not None:
+        kind = _span_kind([*tokens[:-1], head])
+        return kind if kind in ("digits", "code") else None
+    if len(tokens) >= 2 and cut_off and _cut_number_word(stem):
+        before = tokens[:-1]
+        if len(before) >= 2 and _fold_token(before[-1]) in _NUMBER_JOINERS:
+            before = before[:-1]
+        kind = _span_kind(before)
+        return kind if kind in ("digits", "code") else None
+    return None
+
+
+def _compound_head(stem: str) -> str | None:
+    """The finished number of a compound cut in its last part ("vint-i" -> "vint", "quaranta-ci" -> "quaranta")."""
+    parts = _fold_token(stem).split("-")
+    if len(parts) < 2:
+        return None
+    *done, tail = parts
+    if not tail or not (tail in _NUMBER_JOINERS or _cut_number_word(tail)):
+        return None
+    while done and done[-1] in _NUMBER_JOINERS:
+        done.pop()
+    if not done or not all(_number_word(p) or p in _NUMBER_JOINERS or p in _COMPOUND_NUMBER_PARTS for p in done):
+        return None
+    return "-".join(done)
+
+
+def _span_kind(tokens: list[str]) -> str | None:
+    """What the entity span at the end of ``tokens`` is, if any (see :func:`entity_capture`)."""
     digits = 0
     letters = 0
     letter_names = 0
@@ -273,14 +367,28 @@ def entity_capture(text: str) -> str | None:
     saw_code = False
     consumed = 0
     follower: str | None = None
-    for tok in reversed(tokens):
+    for i in range(len(tokens) - 1, -1, -1):
+        tok = tokens[i]
+        if (
+            follower in ("digit", "group")
+            and _fold_token(tok) in _NUMBER_JOINERS
+            and i > 0
+            and _fold_token(tokens[i - 1].strip(".,;:")) in _JOINER_HEADS[_fold_token(tok)]
+        ):
+            consumed += 1  # "cuarenta y cinco": the joining word is part of the number
+            continue
+        if follower == "group" and _fold_token(tok) in ("a", "an"):
+            # "a hundred": the article of the number, not a spelled letter. The span ends with it: in Spanish and
+            # Catalan "a" is "to" ("de diez a doce"), a range.
+            consumed += 1
+            break
         if _fold_token(tok) == _DOUBLE:
             # "double u" is a letter name, "double five" two digits. Nothing
             # spelled after it: the span ends here.
             if follower in ("letter", "letter_name", "word_letter"):
                 letters += 1
                 letter_names += 1
-            elif follower == "digit":
+            elif follower in ("digit", "group"):
                 digits += 1
             else:
                 break
@@ -300,6 +408,10 @@ def entity_capture(text: str) -> str | None:
         saw_code = saw_code or kind == "code"
         consumed += 1
         follower = kind
+        if kind == "digit" and any(
+            part in _GROUP_NUMBER_WORDS for part in _fold_token(tok.strip().rstrip("-–—")).split("-")
+        ):
+            follower = "group"
     if consumed == 0:
         return None
     if saw_code or (digits >= 1 and letters >= 1):
@@ -447,21 +559,32 @@ def _contains_held(held: str, piece: str) -> bool:
     return bool(h) and (p == h or p.startswith(h + " "))
 
 
+# Words a caller fills a pause with after a comma ("seis uno dos, este…", "612, o sea", "six one two, like"). Words
+# too ("Bueno." is an answer), so only here, after a comma, and never as a commit of their own.
+_COMMA_FILLERS = frozenset(
+    {"este", "esto", "o sea", "pues", "bueno", "a ver", "doncs", "be", "like", "you know", "i mean", "well", "so"}
+)
+_COMMA_TAIL = re.compile(r",\s*([^,]+?)[\s.,;:…]*$")
+
+
 def _strip_trailing_hesitation(text: str) -> str:
     """Drop trailing filled pauses so ``415 um`` is still an open number.
 
-    Uses the same token set as turn detection. A hesitation-only utterance
-    strips to empty and is not an entity (the detector already ignores it).
+    Uses the same token set as turn detection, plus ``_COMMA_FILLERS`` after a
+    comma. A hesitation-only utterance strips to empty and is not an entity
+    (the detector already ignores it).
     """
     s = text.rstrip()
     while s:
         m = _HESITATION_TAIL.search(s)
-        if m is None:
-            break
-        word = m.group(1).lower().strip("'")
-        if word not in _HESITATION_TOKENS:
-            break
-        s = s[: m.start()].rstrip(" ,;:")
+        if m is not None and m.group(1).lower().strip("'") in _HESITATION_TOKENS:
+            s = s[: m.start()].rstrip(" ,;:")
+            continue
+        m = _COMMA_TAIL.search(s)
+        if m is not None and _normalize_spoken(m.group(1)) in _COMMA_FILLERS:
+            s = s[: m.start()].rstrip(" ,;:")
+            continue
+        break
     return s
 
 
@@ -482,14 +605,27 @@ def _fold_token(token: str) -> str:
 
 def _atom(token: str) -> tuple[str, int, int] | None:
     """``(kind, n_digits, n_letters)`` or ``None`` when the token ends the span."""
-    core = token.strip().strip(".,;:|#*_/")
+    # A trailing hyphen is a word the provider cut off ("6-", "sis-"): read what was said of it.
+    core = token.strip().strip(".,;:|#*_/").rstrip("-–—")
     if not core or "@" in core:
         return None
     if _DIGIT_RUN.fullmatch(core):
         return ("digit", sum(c.isdigit() for c in core), 0)
     folded = _fold_token(core)
-    if folded in _NUMBER_WORDS:
+    if _number_word(folded):
         return ("digit", 1, 0)
+    # "vint-i-tres", "tres-cents", "twenty-five": every part a number word (or the joining "i"). Each counts, as
+    # "twenty five" and "seiscientos doce" do: a group said whole while dictating.
+    parts = [p for p in folded.split("-") if p]
+    numeric = [p for p in parts if _number_word(p) or p in _COMPOUND_NUMBER_PARTS]
+    # "fifty-fifty" is an idiom, not a number.
+    if (
+        len(parts) >= 2
+        and all(p in numeric or p in _NUMBER_JOINERS for p in parts)
+        and parts[-1] in numeric
+        and len(set(parts)) > 1
+    ):
+        return ("digit", len(numeric), 0)
     if folded in _LETTER_NAMES:
         return ("letter_name", 0, 1)
     if folded in _WORD_LETTER_NAMES or core == "I":

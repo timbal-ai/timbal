@@ -917,6 +917,7 @@ _HANGUP_RETRACT_MARKERS = (
     "do not hang",
     "no cuelgues",
     "todavia",
+    "aun no",
     "still need",
 )
 _HANGUP_RETRACT_NEGATORS = frozenset({"ninguna", "ninguno", "ningun", "ni"})
@@ -938,6 +939,7 @@ _HANGUP_MORE_CLITICS = frozenset({"me", "te", "nos", "le", "les", "se"})
 # para.", "Ok, stop.", "Actually, ..."). Inside a sentence they are everyday words: "eso era todo para hoy",
 # "I'll stop by tomorrow", "that's actually all".
 _HANGUP_RETRACT_COMMANDS = frozenset({"para", "stop", "actually"})
+_HANGUP_STOP_COMMANDS = frozenset({"para", "stop"})
 # What a command clause may hold besides commands and acknowledgements.
 _HANGUP_COMMAND_FILLERS = frozenset({"no", "oh", "ah", "eh", "oye", "hey", "but", "pero", "and", "y"})
 # What "actually" may open instead of a retract: the caller is done ("Actually, that's all. Bye.").
@@ -1404,6 +1406,82 @@ def _has_spanish_pause(text: str, norm: str) -> bool:
     return False
 
 
+# How a caller withdraws "wait" / "one more thing" before saying goodbye after all ("Una cosa más. No, déjalo.
+# Adiós.", "Wait. Never mind. Bye.", "Una cosa més. No, és igual. Adeu.").
+# Commits dropped as turns that are still the caller speaking: they restart a hold's wait (see the IGNORE branch).
+_HOLD_RESTARTING_DROPS = frozenset({"hesitation", "contentless", "backchannel"})
+_RETRACT_WITHDRAWALS = frozenset(
+    _normalize_spoken(p)
+    for p in (
+        "never mind", "nevermind", "forget it", "it's fine", "it's okay", "that's fine", "nothing",
+        "no worries", "not important", "all good", "it doesn't matter", "doesn't matter",
+        "nada", "déjalo", "da igual", "no importa", "olvídalo", "no pasa nada", "es igual", "ya está", "mejor no",
+        "res", "deixa-ho", "és igual", "oblida-ho", "tant se val", "ja està", "millor no",
+    )
+)  # fmt: skip
+# After any clause mark: "Una cosa más, no, déjalo, adiós." is the same as with full stops.
+_RETRACT_PIECE_RE = re.compile(r"(?<=[.,;:!?…])\s+")
+# Words a withdrawal may open with ("Actually, never mind.", "Bueno, da igual.").
+_WITHDRAWAL_LEADS = frozenset({"actually", "well", "oh", "ah", "bueno", "pues", "vale", "doncs", "be", "ok", "okay"})
+# A "no" clause of its own may lead into one ("No, déjalo."), never stand for one: alone it repeats a negation ("No
+# cuelgues, no.") or objects. Run into the next words it negates them: "No es igual" is not "es igual".
+_WITHDRAWAL_NOS = frozenset({"no", "nope"})
+# Retractions nothing withdraws: the caller asked to stay on the line, not for one more thing.
+_UNWITHDRAWABLE_RETRACTS = (
+    "not yet", "todavia no", "aun no", "dont hang", "don't hang", "do not hang", "no cuelgues", "para por favor",
+    "para ya",
+)  # fmt: skip
+# A withdrawal and its goodbye are a few clauses at the end; older text is not searched (each step reads a suffix).
+_WITHDRAWAL_MAX_PIECES = 12
+
+
+def _retract_withdrawn(text: str) -> bool:
+    """After its last retraction, ``text`` withdraws it and says goodbye ("Una cosa más. No, déjalo. Adiós.").
+
+    What follows the last clause that retracts must open with a withdrawal (``_RETRACT_WITHDRAWALS``), hold
+    nothing but withdrawals, acknowledgements and goodbyes, and close the call on its own. A goodbye with nothing
+    withdrawn ("Espera. Adiós.") or a new request ("Una cosa más. No, cambia la dirección. Adiós.") is not enough:
+    hanging up cannot be undone.
+    """
+    pieces = [p for p in _RETRACT_PIECE_RE.split(text.strip()) if _normalize_spoken(p)]
+    # The last clause a retraction starts in, read with what follows it ("Actually, never mind. Bye." is not one).
+    last = next(
+        (
+            i
+            for i in range(len(pieces) - 1, max(-1, len(pieces) - 1 - _WITHDRAWAL_MAX_PIECES), -1)
+            if _has_hangup_retract(" ".join(pieces[i:]), _normalize_spoken(" ".join(pieces[i:])))
+        ),
+        None,
+    )
+    if last is None or last + 1 >= len(pieces):
+        return False
+    # "Para" / "stop" asks the agent to stop, and "no cuelgues" / "not yet" to stay: not for one more thing, so
+    # nothing after them withdraws it ("Para, nada, adiós.", "No cuelgues, no. Adiós."). Read from the last
+    # retraction on: an earlier "todavía no he cenado" is another sentence.
+    tail = _normalize_spoken(" ".join(pieces[last:]))
+    if any(word in _HANGUP_STOP_COMMANDS for word in tail.split()) or any(
+        _hangup_marker_in(tail, marker) for marker in _UNWITHDRAWABLE_RETRACTS
+    ):
+        return False
+    rest = " ".join(pieces[last + 1 :])
+    clauses = [c for c in (_normalize_spoken(part) for part in _CLAUSE_BREAK_RE.split(rest)) if c]
+    withdrawn = False
+    for clause in clauses:
+        if all(word in _WITHDRAWAL_NOS for word in clause.split()):
+            continue  # "No, déjalo, no.", "No no. Never mind.": a "no" of its own adds nothing
+        words = clause.split()
+        while words and words[0] in _WITHDRAWAL_LEADS:
+            words = words[1:]
+        clause = " ".join(words)
+        if not clause:
+            continue
+        if clause in _RETRACT_WITHDRAWALS:
+            withdrawn = True
+        elif not withdrawn or not (_is_ack_only(clause) or _is_hangup_goodbye(clause)):
+            return False
+    return withdrawn and _hangup_utterance_kind(rest) == "goodbye"
+
+
 def _hangup_utterance_kind(text: str) -> str:
     """``goodbye``, ``ack``, ``pending``, or ``retract``.
 
@@ -1418,7 +1496,7 @@ def _hangup_utterance_kind(text: str) -> str:
     norm = _normalize_spoken(text)
     if not norm:
         return "retract"
-    if _has_hangup_retract(text, norm):
+    if _has_hangup_retract(text, norm) and not _retract_withdrawn(text):
         return "retract"
     if norm in _INTERRUPT_COMMANDS:
         return "retract"
@@ -2410,6 +2488,7 @@ class VoiceSession:
         self._caller_commit_at = 0.0
         self._caller_commit_text = ""
         self._empty_commit_at = 0.0  # the last empty commit: it answers a commit request as much as a full one
+        self._hold_deadline = 0.0  # when the hold armed last expires, before any extension for resumed speech
         # Serializes interrupt + _begin_user_turn. Speech commits run on the
         # STT loop (one at a time); taps arrive as fire-and-forget tasks and
         # would otherwise both pass interrupt() and orphan the first turn.
@@ -5745,6 +5824,7 @@ class VoiceSession:
         self._held_user_text = text
         self._hold_armed_timeout_secs = timeout_secs
         self._hold_release_for = text if release_on_audio else None
+        self._hold_deadline = time.monotonic() + timeout_secs
         self._stamp_taken_commit()
         if quiet_since is None:
             quiet_since = self._commit_quiet_anchor(
@@ -7033,17 +7113,27 @@ class VoiceSession:
             # Timer was cancelled at the top of this method; re-arm so a noise/
             # hesitation commit mid-hold does not freeze the fragment forever.
             if self._held_user_text is not None and (self._hold_task is None or self._hold_task.done()):
-                await self._arm_hold(
-                    self._held_user_text,
+                full = (
                     self._hold_armed_timeout_secs
                     if self._hold_armed_timeout_secs is not None
-                    else self.hold_timeout_secs,
+                    else self.hold_timeout_secs
+                )
+                # Caller speech dropped as a turn ("um", a lone "the", "mm-hmm") is the caller still going: the wait
+                # starts again. Anything else dropped (noise, an echo, a hallucination with no voice behind it) is
+                # not: the hold keeps its deadline, so a run of them cannot keep the turn from starting.
+                timeout = full
+                if decision.reason not in _HOLD_RESTARTING_DROPS and self._hold_deadline > 0:
+                    timeout = max(0.0, min(full, self._hold_deadline - time.monotonic()))
+                await self._arm_hold(
+                    self._held_user_text,
+                    timeout,
                     # Only for the very text the release was granted on, and still needing quiet since it was held.
                     release_on_audio=self._hold_release_for is not None
                     and self._hold_release_for == self._held_user_text,
                     quiet_since=self._hold_quiet_since,
                     partial_since=self._hold_partial_since,
                 )
+                self._hold_armed_timeout_secs = full
             else:
                 self._settle_consumed_commit(text)
             return
