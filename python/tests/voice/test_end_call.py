@@ -2929,6 +2929,138 @@ class TestHangupEventSequences:
         await stt.finish()
         await asyncio.wait_for(call, timeout=3.0)
 
+    async def test_a_goodbye_after_the_caller_cut_the_hangup_wait_ends_the_call(self) -> None:
+        # Live Flux run: the caller's "Wait" barged in on the goodbye while commit_hangup waited for it to play, so
+        # the turn running the tool was cancelled and the tool never returned. The hangup it had opened stayed open:
+        # every later "bye" was taken for an answer to it, so no turn started and nothing hung up. A silent line.
+        results: list[bool] = []
+        held = [True]
+
+        class _HoldFirstDrain(MockTTS):
+            async def synthesize(self, text: str):
+                self.synthesized_texts.append(text)
+                tracker.playing = held[0]
+                yield self._chunk
+
+        async def end_call() -> str:
+            session = current_voice_session()
+            assert session is not None
+            ok = await session.commit_hangup()
+            results.append(ok)
+            return "Ending the call." if ok else "The caller spoke again. Do not hang up. Keep helping."
+
+        tracker = FakePlaybackTracker()
+        session, stt, _tts = _session(
+            _Model(_tool_only(), "Goodbye."),
+            tools=[end_call],
+            tts=_HoldFirstDrain(),
+            tracker=tracker,
+            hangup_grace_secs=0.3,
+        )
+        events: list[VoiceSessionEvent] = []
+        call = await _call(session, events)
+        await stt.inject(TranscriptEvent(type="committed", text="Please hang up."))
+        await _until(lambda: tracker.playing and session._hangup_open)
+        # What a barge-in partial does once the detector says so: the turn running the tool is cut mid-wait.
+        await asyncio.wait_for(session.interrupt(), 1.0)
+        held[0] = tracker.playing = False
+        await _until(lambda: not session._assistant_active)
+        assert results == []
+        assert not session._hangup_open
+        await stt.inject(TranscriptEvent(type="committed", text="Bye bye."))
+        await asyncio.wait_for(call, timeout=5.0)
+        assert session.closed
+
+    async def test_a_goodbye_after_a_speculative_retract_of_a_committed_hangup_ends_the_call(self) -> None:
+        # The same silent line from the teardown side: commit_hangup committed, the caller's "wait" cancelled the
+        # teardown, and the turn that took the "wait" was a speculative one (Flux's eager end of turn, the default),
+        # which leaves the hangup state alone. Nothing closed it, so the later "bye" was swallowed as an answer.
+        results: list[bool] = []
+
+        async def end_call() -> str:
+            session = current_voice_session()
+            assert session is not None
+            ok = await session.commit_hangup()
+            results.append(ok)
+            if ok:
+                # The goodbye is still on the wire: the teardown waits for it, so the caller can still take it back.
+                tracker.playing = True
+            return "Ending the call." if ok else "The caller spoke again. Do not hang up. Keep helping."
+
+        tracker = FakePlaybackTracker()
+        session, stt, tts = _session(
+            _Model(_tool_only(), "Sure, go ahead.", "Goodbye."),
+            tools=[end_call],
+            tracker=tracker,
+            hangup_grace_secs=0.3,
+            speculative_generation=True,
+        )
+        events: list[VoiceSessionEvent] = []
+        call = await _call(session, events)
+        await stt.inject(TranscriptEvent(type="committed", text="Please hang up."))
+        await _until(lambda: results == [True] and session._end_call_task is not None)
+        # As on Flux: the "Wait" partial takes the hangup back and barges in on the goodbye, then the eager end of
+        # turn starts the reply speculatively and the final confirms it.
+        await stt.inject(TranscriptEvent(type="partial", text="Wait"))
+        await _until(lambda: session._end_call_task is None)
+        await asyncio.wait_for(session.interrupt(), 1.0)
+        tracker.playing = False
+        await stt.inject(TranscriptEvent(type="eager", text="Wait, one more thing.", confidence=0.9))
+        await _until(lambda: session.speculative_generations_started == 1)
+        await stt.inject(TranscriptEvent(type="committed", text="Wait, one more thing."))
+        await _until(lambda: "Sure, go ahead." in _texts(events))
+        await _until(lambda: not session._assistant_active)
+        assert not session.closed
+        assert not session._hangup_open
+        await stt.inject(TranscriptEvent(type="committed", text="Bye bye."))
+        await asyncio.wait_for(call, timeout=5.0)
+        assert session.closed
+
+    async def test_an_ack_does_not_take_back_a_committed_hangup_kept_on_a_bare_teardown(self) -> None:
+        # One batch calls a tool that only asks ``end_call()`` and the commit_hangup tool. The bare teardown was
+        # running first, so commit_hangup's own request kept it. "Alright." answers the goodbye: it is swallowed as
+        # no turn, and that teardown read it as the caller speaking again and gave up. No turn, no hangup.
+        results: list[bool] = []
+
+        async def plain_end() -> str:
+            session = current_voice_session()
+            assert session is not None
+            session.end_call()
+            return "Ending the call."
+
+        async def end_call() -> str:
+            session = current_voice_session()
+            assert session is not None
+            ok = await session.commit_hangup()
+            results.append(ok)
+            if ok:
+                # The goodbye is still on the wire, so the teardown is still waiting when the caller answers it.
+                tracker.playing = True
+            return "Ending the call." if ok else "The caller spoke again. Do not hang up. Keep helping."
+
+        batch = Message(
+            role="assistant",
+            content=[
+                ToolUseContent(id="c0", name="plain_end", input={}),
+                ToolUseContent(id="c1", name="end_call", input={}),
+            ],
+            stop_reason="tool_use",
+        )
+        tracker = FakePlaybackTracker()
+        session, stt, _tts = _session(
+            _Model(batch, "Still here."), tools=[plain_end, end_call], tracker=tracker, hangup_grace_secs=0.3
+        )
+        events: list[VoiceSessionEvent] = []
+        call = await _call(session, events)
+        await stt.inject(TranscriptEvent(type="committed", text="Please hang up."))
+        await _until(lambda: results == [True] and session._end_call_task is not None)
+        await stt.inject(TranscriptEvent(type="committed", text="Alright."))
+        await _until(lambda: session._consumed_utterance == "Alright.")
+        tracker.playing = False
+        await asyncio.wait_for(call, timeout=5.0)
+        assert session.closed
+        assert "Still here." not in _texts(events)
+
     async def test_grace_expires_on_an_unfinished_ack_partial(self) -> None:
         session, _stt, _tts = _session(_Model(), hangup_grace_secs=0.28)
         session._last_commit_at = time.monotonic()

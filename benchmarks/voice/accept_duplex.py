@@ -383,7 +383,12 @@ def _hangup_tools(log: list[dict[str, Any]]) -> list[Any]:
         if session is None:
             log.append({"tool": "end_call", "phase": "exit", "ok": False, "t": time.monotonic()})
             return "No live call. Do not hang up."
-        ok = await session.commit_hangup()
+        try:
+            ok = await session.commit_hangup()
+        except asyncio.CancelledError:
+            # The caller barged in on the goodbye before the wait saw the retract: the turn, tool included, is cut.
+            log.append({"tool": "end_call", "phase": "cancelled", "t": time.monotonic()})
+            raise
         log.append({"tool": "end_call", "phase": "exit", "ok": bool(ok), "t": time.monotonic()})
         if not ok:
             return "The caller spoke again. Do not hang up. Keep helping."
@@ -630,8 +635,12 @@ def _check_retract_rearm(report: dict[str, Any]) -> list[str]:
     _providers_ok(report, failures)
     enters = [item for item in report.get("tool_log", []) if item["tool"] == "end_call" and item["phase"] == "enter"]
     exits = [item for item in report.get("tool_log", []) if item["tool"] == "end_call" and item["phase"] == "exit"]
-    if not exits or exits[0].get("ok") is not False:
-        failures.append(f"Wait did not cancel the hangup: {exits}")
+    # Either way the hangup is taken back: the wait sees the "Wait" and returns False, or the "Wait" barges in on
+    # the goodbye first and the turn running the tool is cut.
+    cut = [item for item in report.get("tool_log", []) if item["tool"] == "end_call" and item["phase"] == "cancelled"]
+    retracted = (bool(exits) and exits[0].get("ok") is False) or (bool(cut) and not exits)
+    if not retracted:
+        failures.append(f"Wait did not cancel the hangup: {exits or cut}")
     bye_t = (report.get("marks") or {}).get("bye_start")
     ended = report.get("ended_t")
     if bye_t is None:
@@ -650,7 +659,8 @@ def _check_retract_rearm(report: dict[str, Any]) -> list[str]:
     spoken = report.get("assistant_spoken") or ""
     report["outcomes"] = {
         "end_call_invocations": len(enters),
-        "rearm_without_second_tool": len(enters) == 1 and bool(exits) and exits[0].get("ok") is False,
+        "rearm_without_second_tool": len(enters) == 1 and retracted,
+        "retracted_by": "barge_in" if cut and not exits else "tool_wait",
         "model_said_sure": "sure, go ahead" in spoken.lower(),
     }
     if len(enters) > 1:
@@ -834,7 +844,12 @@ async def _script_retract(
     await _wait(lambda: bool(state.tool_events("end_call", "enter")), 25, "end_call enter", state)
     state.marks["wait_start"] = time.monotonic()
     await _say(feeder, clips["Wait, one more thing."])
-    await _wait(lambda: bool(state.tool_events("end_call", "exit")), 12, "end_call return", state)
+    await _wait(
+        lambda: bool(state.tool_events("end_call", "exit") or state.tool_events("end_call", "cancelled")),
+        12,
+        "end_call return or cut",
+        state,
+    )
     await _wait(lambda: any("sure" in item["text"].lower() for item in state.dones), 15, "retract reply", state)
     await asyncio.sleep(0.4)
     state.marks["bye_start"] = time.monotonic()

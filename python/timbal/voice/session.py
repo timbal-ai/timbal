@@ -2324,6 +2324,9 @@ class VoiceSession:
         self._end_call_task: asyncio.Task[None] | None = None
         self._end_call_commit_at: float = 0.0
         self._end_call_grace_secs: float = 0.0
+        # The task in the slot now serves a commit_hangup that passed its gate: started bare, then kept by
+        # ``end_call()`` for it. A caller answering the goodbye ("Alright.") then no longer takes it back.
+        self._end_call_committed = False
         #: Hands this call to another number: ``await call_transferer(to)``, raising when the provider refuses.
         #: Set by the transport that can (the telephony bridge, with the provider's credentials in the
         #: environment); a host with its own credentials sets its own. ``None``: the call cannot be transferred.
@@ -2343,7 +2346,10 @@ class VoiceSession:
         self._close_callback_tasks: set[asyncio.Task[None]] = set()
         # commit_hangup is in flight (or teardown was requested and not retracted).
         # An acknowledgement during that window is not a new request.
+        # ``_settle_hangup_open`` closes it once neither is left.
         self._hangup_open = False
+        # commit_hangup calls still waiting (a model may call the tool twice in one batch).
+        self._hangup_commits = 0
         # True once commit_hangup has requested teardown. Later assistant text
         # in this turn is not spoken: the farewell already went out.
         self._hangup_committed = False
@@ -2754,6 +2760,15 @@ class VoiceSession:
         ):
             # Also while a transfer waits: the caller was told they are being put through, and a model
             # that answers their "thanks, bye" with a hangup tool must not drop them instead.
+            if self._hangup_committed:
+                # commit_hangup passed its gate and keeps this task (started by a bare ``end_call()``): it now waits
+                # as commit_hangup's own would. An acknowledgement of the goodbye, swallowed as no turn, is not a
+                # retraction, and the quiet window commit_hangup already waited out is not opened again (the task
+                # has not opened its own: it waits while the turn running commit_hangup is alive).
+                kept_grace = None if grace_secs is None else normalize_hangup_grace_secs(grace_secs)
+                self._end_call_committed = True
+                if kept_grace is not None:
+                    self._end_call_grace_secs = min(self._end_call_grace_secs, kept_grace)
             return
         # Resolve before touching the in-flight task so a bad override leaves it alone.
         grace = self.hangup_grace_secs if grace_secs is None else normalize_hangup_grace_secs(grace_secs)
@@ -3094,13 +3109,33 @@ class VoiceSession:
             logger.info("end_call_refused", reason=reason, text_preview=caller[:80])
             return False
         self._hangup_open = True
+        self._hangup_commits += 1
         self._block_hangup_filler()
         ending = self._turn_call_ending
         ending.set()
-        committed = await self._commit_hangup_past_gate()
-        if not committed and not self._call_ending_task_live():
-            self._take_back_call_ending(ending)
+        committed = False
+        try:
+            committed = await self._commit_hangup_past_gate()
+        except asyncio.CancelledError:
+            # Cut before the hangup was committed: the caller barged in on the goodbye, a timeout, or the call closed.
+            logger.info("end_call_cancelled", reason="cancelled")
+            raise
+        finally:
+            self._hangup_commits -= 1
+            if not committed and not self._call_ending_task_live():
+                self._take_back_call_ending(ending)
+            self._settle_hangup_open()
         return committed
+
+    def _settle_hangup_open(self) -> None:
+        """Close the hangup window once nothing is left to carry it out.
+
+        Open only while a ``commit_hangup`` waits or the teardown it requested runs. Left open past both (a turn
+        cancelled mid-wait, a teardown the caller took back), it would take the caller's next "bye" or "okay" for an
+        answer to a goodbye no one is acting on: no turn, no hangup, a silent line.
+        """
+        if not self._hangup_commits and not self._call_ending_task_live():
+            self._hangup_open = False
 
     def _call_ending_task_live(self) -> bool:
         """A teardown or transfer this turn started elsewhere (``end_call``, ``transfer_call``) is under way."""
@@ -3221,6 +3256,7 @@ class VoiceSession:
             # Replaced or torn down before it ran its course. (Its own ``finally`` no longer owns the slot.)
             self._settle_unsent_transfer()
         self._end_call_task = None
+        self._end_call_committed = False
 
     def _stamp_taken_commit(self) -> None:
         """Stamp a commit the session takes as caller speech: a turn, a hold, a confirmed speculative turn."""
@@ -3483,7 +3519,7 @@ class VoiceSession:
         # "Alright." or another goodbye answers the farewell; only a real
         # follow-up keeps the call up. Bare end_call() cancels on any speech.
         def caller_spoke() -> bool:
-            if committed:
+            if committed or self._end_call_committed:
                 return self._caller_retracted_since(commit_at)
             return self._last_commit_at > commit_at
 
@@ -3544,6 +3580,8 @@ class VoiceSession:
                 self._settle_unsent_transfer()
                 if not self._closed:
                     self._release_left_for_ending()
+                    # The call goes on: an open hangup has no teardown left to carry it out.
+                    self._settle_hangup_open()
                 if ending is not None and not self._closed:
                     # The call goes on: a turn still running waits its tool beats again.
                     self._take_back_call_ending(ending)
