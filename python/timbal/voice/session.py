@@ -5467,7 +5467,13 @@ class VoiceSession:
                     self._note_heard_language(event.language, event.text)
                     await self._handle_provider_commit(event.text.strip())
                 elif event.type == "committed":
-                    self._empty_commit_at = self._event_stamp()
+                    stamp = self._event_stamp()
+                    if self._commit_asked_at(max(self._commit_event_at, self._empty_commit_at), stamp) is not None:
+                        # A request that got nothing back: the score that ended its pause decides no later commit.
+                        clear = getattr(self.turn_detector, "anytime_clear", None)
+                        if callable(clear):
+                            clear()
+                    self._empty_commit_at = stamp
                     await self._on_empty_commit()
                 elif event.type == "language":
                     self._note_heard_language(event.language, event.text)
@@ -7000,6 +7006,7 @@ class VoiceSession:
             return
         self._caller_commit_at, self._caller_commit_text = commit_at, text
         state = self._turn_state()
+        state.answers_commit_request = asked_at is not None
         # Captured before the detector await. A resume can discard the attempt
         # while ``on_committed`` yields, and the decision was scored against
         # this utterance.

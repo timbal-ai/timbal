@@ -97,6 +97,9 @@ class TurnState(BaseModel):
     """Session is debouncing an incomplete commit (:attr:`CommitAction.HOLD`)."""
     assistant_asked: bool = False
     """The assistant's last spoken line ends in a question: "sí" / "okay" now answer it."""
+    answers_commit_request: bool | None = None
+    """The commit being decided answers a commit request sent since the previous commit (an endpoint the session
+    asked for), or not (one the provider made by itself). ``None``: not known."""
 
 
 class PartialDecision(StrEnum):
@@ -2314,9 +2317,12 @@ class StreamingAudioTurnDetector(LocalAudioTurnDetector):
     async def on_committed(self, text: str, state: TurnState) -> CommitDecision:
         # Whatever the decision, the score that ended this commit's pause is used here or not at all. Per commit (a
         # context variable, not the detector): two commits decided at once each read their own.
-        token = _STREAMING_COMMIT.set(
-            _StreamingCommit(fired=self._stream.take_fired() if self._stream is not None else None)
-        )
+        # The score that ended a pause stands for the commit that answers its request: a commit the provider made
+        # by itself meanwhile leaves it to that answer.
+        fired = None
+        if self._stream is not None and state.answers_commit_request is not False:
+            fired = self._stream.take_fired()
+        token = _STREAMING_COMMIT.set(_StreamingCommit(fired=fired))
         try:
             decision = await super().on_committed(text, state)
         finally:

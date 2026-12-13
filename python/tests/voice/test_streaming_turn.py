@@ -359,6 +359,58 @@ class TestTurnMiniStream:
         release.set()
 
 
+class TestTurnMiniDownload:
+    @pytest.fixture
+    def hub(self, monkeypatch: pytest.MonkeyPatch, tmp_path):
+        import hashlib
+
+        import huggingface_hub
+        from huggingface_hub.errors import LocalEntryNotFoundError
+
+        state = SimpleNamespace(cached=None, calls=[], served=b"good")
+        monkeypatch.setattr(turn_mini, "SHA256", hashlib.sha256(b"good").hexdigest())
+
+        def fake(*, filename, local_files_only=False, force_download=False, **_):
+            state.calls.append(("cache" if local_files_only else "fetch", force_download))
+            path = tmp_path / filename.replace("/", "_")
+            if local_files_only:
+                if state.cached is None:
+                    raise LocalEntryNotFoundError("not cached")
+                path.write_bytes(state.cached)
+                return str(path)
+            if state.cached is not None and not force_download:
+                return str(path)  # the hub returns what it already has
+            path.write_bytes(state.served)
+            state.cached = state.served
+            return str(path)
+
+        monkeypatch.setattr(huggingface_hub, "hf_hub_download", fake)
+        return state
+
+    def test_a_good_cached_copy_is_used(self, hub) -> None:
+        hub.cached = b"good"
+        turn_mini._download()
+        assert hub.calls == [("cache", False)]
+
+    def test_a_missing_copy_is_fetched(self, hub) -> None:
+        turn_mini._download()
+        assert hub.calls == [("cache", False), ("fetch", False)]
+
+    def test_a_corrupt_cached_copy_is_fetched_again(self, hub) -> None:
+        hub.cached = b"go"  # cut short
+        turn_mini._download()
+        assert hub.calls == [("cache", False), ("fetch", True)]
+        assert hub.cached == b"good"
+        hub.calls.clear()
+        turn_mini._download()  # the next load uses the good copy
+        assert hub.calls == [("cache", False)]
+
+    def test_a_bad_download_still_fails(self, hub) -> None:
+        hub.served = b"tampered"
+        with pytest.raises(RuntimeError, match="pinned checksum"):
+            turn_mini._download()
+
+
 class TestTurnMiniModelLoad:
     async def test_a_failed_load_is_not_retried_by_every_call(self, monkeypatch: pytest.MonkeyPatch) -> None:
         attempts = []
@@ -648,6 +700,17 @@ class TestStreamingAudioTurnDetector:
         decision = await det.on_committed("I want to change my order", _state())
         assert decision.action is CommitAction.NEW_TURN
         assert stream.fired is None  # used once
+        await det.close()
+
+    async def test_a_commit_the_provider_made_by_itself_leaves_the_score_to_the_answer(self) -> None:
+        det, stream = await _detector(0.2)
+        det.anytime_fired(0.8)
+        own = await det.on_committed("I want to change my order", _state(answers_commit_request=False))
+        assert own.action is CommitAction.HOLD  # its own audio (0.2), not the score of a pause it does not answer
+        assert stream.fired == 0.8
+        answer = await det.on_committed("I want to change my order", _state(answers_commit_request=True))
+        assert answer.action is CommitAction.NEW_TURN
+        assert stream.fired is None
         await det.close()
 
     async def test_unfinished_audio_holds_and_may_be_released(self) -> None:
@@ -1106,8 +1169,8 @@ class TestStreamingAudioTurnDetector:
 # ---------------------------------------------------------------------------
 
 
-async def _session(det: StreamingAudioTurnDetector, text: str):
-    stt = EndpointSTT()
+async def _session(det: StreamingAudioTurnDetector, text: str, stt: EndpointSTT | None = None):
+    stt = stt or EndpointSTT()
     endpointer = VadEndpointer(FakeVad(), stop_silence_secs=STOP, min_speech_secs=0.064, min_commit_interval_secs=0.0)
     session = VoiceSession(
         agent=Agent(name="t", model=TestModel(responses=["Sure thing."]), tools=[]),
@@ -1180,6 +1243,62 @@ class TestSessionStreaming:
         await _until(lambda: any(isinstance(e, TurnMetricsEvent) for e in events), timeout=5.0)
         assert [e.text for e in session.transcript if e.role == "user"] == ["I want to change my order"]
         await stop()
+
+
+class _EmptyAnswerSTT(EndpointSTT):
+    """Answers a commit request with an empty commit: the transcriber had nothing to commit."""
+
+    async def commit(self) -> None:
+        self.commit_calls += 1
+        self.pending_text = ""
+        await self._queue.put(TranscriptEvent(type="committed", text=""))
+
+    async def events(self) -> AsyncIterator[TranscriptEvent]:
+        while (item := await self._queue.get()) is not None:
+            yield item
+
+
+class TestFiredScoreAndItsCommit:
+    async def test_a_request_answered_with_nothing_leaves_no_score(self) -> None:
+        # The endpointer ended the pause on 0.9 and asked for a commit, which came back empty: that score must not
+        # decide the caller's next commit.
+        model = FakeStreamModel(0.9)
+        det = StreamingAudioTurnDetector(
+            audio_eou=model, anytime_min_silence_secs=0.15, anytime_max_silence_secs=2.0, anytime_poll_secs=0.02
+        )
+        fired: list[float] = []
+        mark = model.stream_obj.mark_fired
+        model.stream_obj.mark_fired = lambda p: (fired.append(p), mark(p))
+        session, stt, events, stop = await _session(det, "I want to change my order", stt=_EmptyAnswerSTT())
+        try:
+            await _until(lambda: session._empty_commit_at > 0)
+            assert fired == [0.9] and stt.commit_calls == 1
+            assert model.stream_obj.fired is None
+        finally:
+            await stop()
+
+    async def test_the_session_says_whether_a_commit_answers_a_request(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        seen: list[bool | None] = []
+        original = StreamingAudioTurnDetector.on_committed
+
+        async def spy(self, text, state):
+            seen.append(state.answers_commit_request)
+            return await original(self, text, state)
+
+        monkeypatch.setattr(StreamingAudioTurnDetector, "on_committed", spy)
+        model = FakeStreamModel(0.9)
+        det = StreamingAudioTurnDetector(
+            audio_eou=model, anytime_min_silence_secs=0.15, anytime_max_silence_secs=2.0, anytime_poll_secs=0.02
+        )
+        session, stt, events, stop = await _session(det, "I want to change my order")
+        try:
+            await _until(lambda: len(seen) == 1)
+            assert seen == [True]  # the endpointer asked for it
+            await stt._queue.put(TranscriptEvent(type="committed", text="and the address"))  # no request out
+            await _until(lambda: len(seen) == 2)
+            assert seen[1] is False
+        finally:
+            await stop()
 
 
 class TestHoldReArm:
