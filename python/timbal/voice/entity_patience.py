@@ -62,10 +62,11 @@ _TOKEN_RE = re.compile(r"\S+")
 _HESITATION_TAIL = re.compile(r"([^\s,.;:!?]+)(?:[,.;:!?]+)?\s*$")
 
 # Spoken digits. AssemblyAI holds formatted entities; callers say the digits
-# as words, and Flux then commits words rather than numerals. English and
-# Spanish are both in the set because those are the languages the voice
-# stack already endpoints. One word is not enough (see ``entity_capture``):
-# a sentence that merely ends in "one" or "una" stays a normal turn.
+# as words, and Flux then commits words rather than numerals. English,
+# Spanish and Catalan (on Scribe: Flux has no Catalan) are all in the set.
+# One word is not enough (see ``entity_capture``): a sentence that merely
+# ends in "one", "una" or "set" stays a normal turn. Catalan "u" (one) is
+# left out: a lone "u" is also a spelled letter ("R U I").
 _NUMBER_WORDS = frozenset(
     {
         "zero",
@@ -91,6 +92,13 @@ _NUMBER_WORDS = frozenset(
         "siete",
         "ocho",
         "nueve",
+        "dues",
+        "quatre",
+        "cinc",
+        "sis",
+        "set",
+        "vuit",
+        "nou",
     }
 )
 
