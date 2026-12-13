@@ -362,33 +362,41 @@ class TestTurnMiniStream:
 class TestTurnMiniDownload:
     @pytest.fixture
     def hub(self, monkeypatch: pytest.MonkeyPatch, tmp_path):
+        """A hub cache without symlinks (Windows by default): the snapshot file is a copy, made only when missing."""
         import hashlib
 
         import huggingface_hub
         from huggingface_hub.errors import LocalEntryNotFoundError
 
-        state = SimpleNamespace(cached=None, calls=[], served=b"good")
+        snapshot = tmp_path / "snapshot" / "turn-1-mini.step.onnx"
+        state = SimpleNamespace(calls=[], served=b"good", snapshot=snapshot)
         monkeypatch.setattr(turn_mini, "SHA256", hashlib.sha256(b"good").hexdigest())
 
-        def fake(*, filename, local_files_only=False, force_download=False, **_):
+        def cache(content: bytes) -> None:
+            snapshot.parent.mkdir(exist_ok=True)
+            snapshot.write_bytes(content)
+
+        state.cache = cache
+
+        def fake(*, local_files_only=False, force_download=False, **_):
             state.calls.append(("cache" if local_files_only else "fetch", force_download))
-            path = tmp_path / filename.replace("/", "_")
             if local_files_only:
-                if state.cached is None:
+                if not snapshot.exists():
                     raise LocalEntryNotFoundError("not cached")
-                path.write_bytes(state.cached)
-                return str(path)
-            if state.cached is not None and not force_download:
-                return str(path)  # the hub returns what it already has
-            path.write_bytes(state.served)
-            state.cached = state.served
-            return str(path)
+                return str(snapshot)
+            if snapshot.exists() and not force_download:
+                return str(snapshot)
+            blob = tmp_path / "blob"
+            blob.write_bytes(state.served)
+            if not snapshot.exists():
+                cache(blob.read_bytes())
+            return str(snapshot)
 
         monkeypatch.setattr(huggingface_hub, "hf_hub_download", fake)
         return state
 
     def test_a_good_cached_copy_is_used(self, hub) -> None:
-        hub.cached = b"good"
+        hub.cache(b"good")
         turn_mini._download()
         assert hub.calls == [("cache", False)]
 
@@ -397,10 +405,10 @@ class TestTurnMiniDownload:
         assert hub.calls == [("cache", False), ("fetch", False)]
 
     def test_a_corrupt_cached_copy_is_fetched_again(self, hub) -> None:
-        hub.cached = b"go"  # cut short
+        hub.cache(b"go")  # cut short
         turn_mini._download()
         assert hub.calls == [("cache", False), ("fetch", True)]
-        assert hub.cached == b"good"
+        assert hub.snapshot.read_bytes() == b"good"
         hub.calls.clear()
         turn_mini._download()  # the next load uses the good copy
         assert hub.calls == [("cache", False)]

@@ -64,8 +64,11 @@ def _download() -> str:
     except LocalEntryNotFoundError:
         path = None
     if path is None or not _matches_checksum(path):
-        # Not cached, or a cached copy that is corrupt or cut short: fetched (again, over it). Left in place, a bad
-        # copy would fail every later load the same way.
+        # Not cached, or a cached copy that is corrupt or cut short: fetched (again). Left in place, a bad copy would
+        # fail every later load the same way; removed first, since a cache without symlinks (Windows by default)
+        # keeps the snapshot file a forced download finds there.
+        if path is not None:
+            os.remove(path)
         path = hf_hub_download(repo_id=REPO_ID, filename=FILENAME, revision=REVISION, force_download=path is not None)
         if not _matches_checksum(path):
             raise RuntimeError(f"{REPO_ID}/{FILENAME} at {REVISION[:12]} does not match its pinned checksum")
