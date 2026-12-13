@@ -136,6 +136,69 @@ class TestTurnMiniStream:
         assert stream._state is state_before and len(stream._buf) == 3 * FRAME + 100
         await stream.close()
 
+    async def test_a_step_that_lands_during_a_peek_is_read_instead(self) -> None:
+        # The peek reads the partial step padded with silence. A step on the real samples that lands meanwhile heard
+        # those frames and what came after them (the caller resuming): its reading wins.
+        class PeekBlocks(FakeStepModel):
+            def __init__(self) -> None:
+                super().__init__()
+                self.block = False
+                self.entered = threading.Event()
+                self.release = threading.Event()
+
+            def step(self, audio, state):
+                if self.block and not self.entered.is_set():
+                    self.entered.set()
+                    self.release.wait(5.0)
+                return super().step(audio, state)
+
+        model = PeekBlocks()
+        stream = TurnMiniStream(model, 16_000)
+        stream.push(_pcm(np.full(STEP, 0.2)))
+        await _until(lambda: stream.score() is not None and stream._drain.done())
+        stream.push(_pcm(np.full(3 * FRAME, 0.1)))  # the pause so far: a partial step
+        state = stream._state
+        model.block = True
+        peek = asyncio.create_task(stream.score_now())
+        try:
+            await _until(model.entered.is_set)
+            model.block = False
+            stream.push(_pcm(np.full(STEP - 3 * FRAME, 0.9)))  # the caller resumes: a full step to run
+            await _until(lambda: stream._state is not state)
+        finally:
+            model.release.set()
+        p = await asyncio.wait_for(peek, 5.0)
+        assert p == pytest.approx(0.9, abs=1e-3)  # the landed step's last frame, not the padded peek's 0.1
+        await stream.close()
+
+    async def test_a_stream_closed_during_a_peek_reads_nothing(self) -> None:
+        class PeekBlocks(FakeStepModel):
+            def __init__(self) -> None:
+                super().__init__()
+                self.block = False
+                self.entered = threading.Event()
+                self.release = threading.Event()
+
+            def step(self, audio, state):
+                if self.block and not self.entered.is_set():
+                    self.entered.set()
+                    self.release.wait(5.0)
+                return super().step(audio, state)
+
+        model = PeekBlocks()
+        stream = TurnMiniStream(model, 16_000)
+        stream.push(_pcm(np.full(STEP, 0.2)))
+        await _until(lambda: stream.score() is not None and stream._drain.done())
+        stream.push(_pcm(np.full(3 * FRAME, 0.1)))
+        model.block = True
+        peek = asyncio.create_task(stream.score_now())
+        try:
+            await _until(model.entered.is_set)
+            await stream.close()
+        finally:
+            model.release.set()
+        assert await asyncio.wait_for(peek, 5.0) is None  # not the last step's 0.2: the stream is gone
+
     async def test_falling_behind_drops_the_backlog_and_starts_over(self) -> None:
         class Stuck(FakeStepModel):
             """The first step blocks until released (a starved executor)."""
@@ -443,6 +506,20 @@ class TestAnytimeEndpointer:
         ep.push(b"\x00\x00")
         await _until(lambda: len(rec.commits) == 1)
         assert rec.commits[0] - policy.reads[0] >= 0.35 - 0.005
+        await ep.close()
+
+    async def test_a_commit_that_fails_clears_the_latch(self) -> None:
+        # The score is latched before the commit goes out. A commit that raises sent nothing for it to decide: the
+        # next transcript is judged as any other.
+        class Failing(_Rec):
+            async def commit(self) -> None:
+                self.commits.append(time.monotonic())
+                raise RuntimeError("socket closed")
+
+        policy, rec = FakePolicy(lambda n: 0.9), Failing()
+        ep = await _anytime(policy, rec)
+        await _until(lambda: len(rec.commits) == 1)
+        await _until(lambda: policy.fired is None)  # latched at 0.9 before the commit, cleared when it failed
         await ep.close()
 
     async def test_resumed_speech_cancels_the_pause_and_clears_the_latch(self) -> None:

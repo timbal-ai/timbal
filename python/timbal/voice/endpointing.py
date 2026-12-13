@@ -607,6 +607,13 @@ class VadEndpointer:
         if fired:
             # Marked before the commit goes out: the commit can come back before _send_commit returns.
             policy.anytime_fired(p)
-        if not await self._send_commit(p if p is not None else 0.0, early=False) and fired:
+        try:
+            sent = await self._send_commit(p if p is not None else 0.0, early=False)
+        except BaseException:
+            # The commit failed or was cut: the next transcript is judged as any other, not on this score.
+            if fired:
+                policy.anytime_clear()
+            raise
+        if not sent and fired:
             policy.anytime_clear()  # no commit went out for that score to decide
         return True

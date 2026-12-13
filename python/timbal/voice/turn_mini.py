@@ -319,14 +319,20 @@ class TurnMiniStream:
             return self._latest
         padded = np.zeros(STEP, np.float32)
         padded[: frames * FRAME] = self._buf[: frames * FRAME]
-        gen = self._gen
+        gen, state = self._gen, self._state
         try:
-            probs, _ = await asyncio.get_running_loop().run_in_executor(None, self.model.step, padded, self._state)
+            probs, _ = await asyncio.get_running_loop().run_in_executor(None, self.model.step, padded, state)
         except Exception as e:
             logger.warning("turn_mini_peek_failed", error=str(e))
             return self._latest
-        if gen != self._gen or not self.available:
+        if not self.available:
+            return None  # closed or given up meanwhile: it reads nothing, as before the peek
+        if gen != self._gen:
             return self._latest  # the audio it read was dropped meanwhile
+        if self._state is not state:
+            # A step on the real samples landed meanwhile: it heard those frames and what came after them (a word
+            # the caller resumed with), where this peek heard silence.
+            return self._latest
         return float(probs[frames - 1])
 
     # The endpointer ends a pause on a score; the detector deciding that commit must not read a later, lower one.
