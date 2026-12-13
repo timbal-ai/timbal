@@ -1002,15 +1002,23 @@ class TestMultiTurn:
             while not any(isinstance(e, SessionStarted) for e in events):
                 await asyncio.sleep(0.01)
 
+            # Each reply's turn ends before the next line (its text is out before its turn ends): a line in between
+            # is the caller talking over the reply, not a second turn.
             await stt.inject(TranscriptEvent(type="committed", text="First question"))
-            while sum(1 for e in events if isinstance(e, AgentTextDone)) < 1:
+            while (
+                sum(1 for e in events if isinstance(e, AgentTextDone)) < 1
+                or session._is_speaking
+                or session._active_turn_user_text
+            ):
                 await asyncio.sleep(0.01)
-            await asyncio.sleep(0.05)
 
             await stt.inject(TranscriptEvent(type="committed", text="Second question"))
-            while sum(1 for e in events if isinstance(e, AgentTextDone)) < 2:
+            while (
+                sum(1 for e in events if isinstance(e, AgentTextDone)) < 2
+                or session._is_speaking
+                or session._active_turn_user_text
+            ):
                 await asyncio.sleep(0.01)
-            await asyncio.sleep(0.05)
 
             await stt.finish()
 

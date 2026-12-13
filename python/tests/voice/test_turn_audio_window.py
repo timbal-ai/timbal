@@ -137,6 +137,17 @@ class TestSessionWindow:
         await line.queue.put(pcm)
         await _until(lambda: session.turn_detector._pcm_end >= heard)
 
+    @staticmethod
+    async def _answered(session: VoiceSession, events: list[VoiceSessionEvent], reply: str) -> None:
+        """``reply`` was said and its turn is over: the caller's next line is a turn of its own, not speech over it.
+
+        The reply's text is out before its turn ends (playback, trace save). A line committed in between is read as
+        the caller talking over the agent, which is slower to settle on some CI runners (Windows, Python < 3.13).
+        """
+        await _until(
+            lambda: reply in _texts(events) and not session._is_speaking and not session._active_turn_user_text
+        )
+
     async def _hang_up(self, stt: DelayedMockSTT, line: _Line, call: asyncio.Task[None]) -> None:
         await stt.finish()
         await line.queue.put(None)
@@ -150,7 +161,7 @@ class TestSessionWindow:
 
         await self._say(session, line, FIRST)
         await stt.inject(TranscriptEvent(type="committed", text="Where is my parcel?"))
-        await _until(lambda: "It is on its way." in _texts(events))
+        await self._answered(session, events, "It is on its way.")
         await self._say(session, line, SECOND)
         await stt.inject(TranscriptEvent(type="committed", text="Do you open on Sundays?"))
         await _until(lambda: "We do." in _texts(events))
@@ -186,7 +197,7 @@ class TestSessionWindow:
         await stt.inject(TranscriptEvent(type="eager", text="Do you open on Sundays?", confidence=0.9))
         await _until(lambda: session.speculative_generations_started == 1)
         await stt.inject(TranscriptEvent(type="committed", text="Do you open on Sundays?"))
-        await _until(lambda: "We do." in _texts(events))
+        await self._answered(session, events, "We do.")
         assert [e.metrics.speculative for e in events if isinstance(e, TurnMetricsEvent)] == [True]
         await self._say(session, line, SECOND)
         await stt.inject(TranscriptEvent(type="committed", text="And on Saturdays?"))
