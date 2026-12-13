@@ -680,8 +680,8 @@ class DeepgramFluxSTT(_DeepgramSTTBase):
         if config.keyterms:
             extra.pop("keyterm", None)
             extra.pop("keyterms", None)
-        # Ignore foreign model ids (e.g. env default scribe_v2_realtime left in
-        # place when only TIMBAL_STT_PROVIDER was switched).
+        # Ignore foreign model ids (e.g. a scribe_* id left in TIMBAL_STT_MODEL
+        # when only TIMBAL_STT_PROVIDER was switched).
         model = config.model if is_flux_model(config.model) else DEFAULT_FLUX_MODEL
 
         params: list[tuple[str, str]] = [

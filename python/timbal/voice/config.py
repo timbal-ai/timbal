@@ -3,7 +3,8 @@
 ``Agent(voice_config=...)`` — a dict, callable, or :class:`VoiceConfig` — is
 validated against this model at server boot, so a typo'd key fails fast
 instead of silently falling back to defaults on the first call. Defaults are
-the ElevenLabs realtime stack.
+Deepgram Flux for speech-to-text (ElevenLabs Scribe when ``DEEPGRAM_API_KEY``
+is unset) and ElevenLabs for text-to-speech.
 
 Kept import-light on purpose: the server imports this at module load, while
 provider SDKs stay behind ``timbal.voice``'s lazy ``__getattr__``.
@@ -41,6 +42,8 @@ def normalize_hangup_grace_secs(value: float | None) -> float:
 
 
 def _default_stt_extra() -> dict[str, Any]:
+    # Tuned for ElevenLabs Scribe. A session drops them on a transcriber that
+    # detects end of turn itself (Flux, the default, and Munsit).
     return {
         "commit_strategy": "vad",
         # 100ms is what ElevenLabs' own realtime examples use. 300ms made
