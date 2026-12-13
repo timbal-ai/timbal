@@ -685,12 +685,24 @@ CORPUS = [
     # "todavía" / "still need" ask for one more thing, which can be withdrawn.
     ("Todavía me queda una duda. No, da igual. Adiós.", "goodbye", True),
     ("I still need one thing. Actually, never mind. Bye.", "goodbye", True),
-    ("Gracias, todavía no he cenado. Una cosa más. No, déjalo. Adiós.", "goodbye", True),
+
     # "Not yet" keeps the call up in every language, withdrawn or not.
     ("Todavía no. Da igual. Adiós.", "retract", False),
     ("Todavía no. Nada. Adiós.", "retract", False),
     ("Not yet. Never mind. Bye.", "retract", False),
     ("Aún no. Da igual. Adiós.", "retract", False),
+    # A stay or stop request anywhere in the turn is not withdrawn by a later "never mind" (wrong hang-ups first: an
+    # unrelated "todavía no" costs a second goodbye).
+    ("No cuelgues. Una cosa más. No, déjalo. Adiós.", "retract", False),
+    ("Not yet. One more thing. Actually, never mind. Bye.", "retract", False),
+    ("Para. Una cosa más. No, nada. Adiós.", "retract", False),
+    ("Don't hang up, one more thing. Never mind. Bye.", "retract", False),
+    ("Gracias, todavía no he cenado. Una cosa más. No, déjalo. Adiós.", "retract", False),
+    ("Para un segundo. Espera. No, nada. Adiós.", "retract", False),
+    ("Please stop talking. Wait. Never mind. Bye.", "retract", False),
+    # "para" as a preposition is no stop request.
+    ("Es para mi madre. Espera. No, nada. Adiós.", "goodbye", True),
+    ("Lo quiero para mañana. Una cosa más. No, déjalo. Adiós.", "goodbye", True),
     # An emphatic "no" next to a withdrawal adds nothing.
     ("Una cosa más. No, déjalo, no. Adiós.", "goodbye", True),
     ("Wait. No no. Never mind. Bye.", "goodbye", True),

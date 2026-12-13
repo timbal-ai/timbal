@@ -109,7 +109,7 @@ async def _until(predicate, timeout: float = 5.0) -> None:
 
 class TestDroppedCommitDuringAHold:
     async def _deadline_after_drop(self, reason: str) -> tuple[float, float, float | None]:
-        """The hold's deadline set just before the drop, and the one after it."""
+        """The hold's deadline set just before the drop, and the one after it (anchors in ``self.anchors``)."""
         detector = _HoldThenDrop(reason)
         stt = DelayedMockSTT()
         session = VoiceSession(
@@ -133,6 +133,7 @@ class TestDroppedCommitDuringAHold:
             # As if most of the hold had already gone by: 2 s of the 30 left.
             session._hold_deadline = time.monotonic() + 2.0
             result["before"] = session._hold_deadline
+            result["anchor_before"] = session._hold_anchor
             hold = session._hold_task
             await stt.inject(TranscriptEvent(type="committed", text="and the address too"))
             # The session runs a clone of the detector it was given.
@@ -143,6 +144,7 @@ class TestDroppedCommitDuringAHold:
             )
             result["after"] = session._hold_deadline
             result["armed"] = session._hold_armed_timeout_secs
+            result["anchor_after"] = session._hold_anchor
             # Nothing else to check: the hold is not left to expire into a turn.
             session._cancel_hold()
             session._held_user_text = None
@@ -156,6 +158,7 @@ class TestDroppedCommitDuringAHold:
                 await driver
 
         await asyncio.wait_for(_run(), timeout=10)
+        self.anchors = (result["anchor_before"], result["anchor_after"])
         return result["before"], result["after"], result["armed"]
 
     @pytest.mark.parametrize("reason", ["noise", "echo", "hallucination_no_vad", "garbage"])
@@ -165,9 +168,67 @@ class TestDroppedCommitDuringAHold:
         assert after <= before + 0.05
         # The full timeout stays the hold's own, for the next re-arm.
         assert armed == 30.0
+        # Speech since the held fragment still extends it: measured from its own commit, not the dropped one.
+        assert self.anchors[0] == self.anchors[1] > 0
 
     @pytest.mark.parametrize("reason", ["hesitation", "contentless", "backchannel"])
     async def test_the_caller_still_speaking_restarts_the_wait(self, reason: str) -> None:
         # "um", a lone "the", "mm-hmm": the caller is still going.
         before, after, _ = await self._deadline_after_drop(reason)
         assert after > before + 20.0
+        assert self.anchors[1] > self.anchors[0]
+
+    async def test_a_dropped_commit_does_not_end_a_hold_the_callers_speech_extended(self) -> None:
+        # The caller went on speaking after the held fragment, past the hold's deadline. A noise commit in the middle
+        # re-arms the hold with nothing left of the deadline: it must still see that speech and wait for it.
+        detector = _HoldThenDrop("noise")
+        stt = DelayedMockSTT()
+        session = VoiceSession(
+            agent=Agent(name="t", model=TestModel(responses=["ok"]), tools=[]),
+            stt=stt,
+            tts=MockTTS(),
+            turn_detector=detector,
+            hold_timeout_secs=30.0,
+        )
+        events: list[VoiceSessionEvent] = []
+        asked: list[float] = []
+
+        def _speech_since(anchor: float) -> bool:
+            asked.append(anchor)
+            return True
+
+        session._vad_confirms_speech_since = _speech_since
+        session._vad_hears_speech_now = lambda anchor: False  # noqa: ARG005
+
+        async def _empty():
+            return
+            yield  # noqa: RET504
+
+        async def _drive() -> None:
+            await _until(lambda: any(getattr(e, "type", None) == "session_started" for e in events))
+            await stt.inject(TranscriptEvent(type="committed", text="I would like to change the"))
+            await _until(lambda: session._held_user_text is not None and session._hold_task is not None)
+            try:
+                held_anchor = session._hold_anchor
+                # Partials extended the hold past its deadline: the caller is speaking now.
+                session._hold_deadline = time.monotonic() - 1.0
+                session._last_partial_at = time.monotonic()
+                await stt.inject(TranscriptEvent(type="committed", text="mm"))
+                await _until(lambda: session.turn_detector.n == 2)
+                # Either the re-armed hold sees the caller's speech, or it expires into a turn.
+                await _until(lambda: bool(asked) or session._held_user_text is None)
+                assert session._held_user_text == "I would like to change the"
+                assert asked[-1] == held_anchor
+            finally:
+                session._cancel_hold()
+                session._held_user_text = None
+                await stt.finish()
+
+        async def _run() -> None:
+            async with aclosing(session.run(_empty())) as stream:
+                driver = asyncio.create_task(_drive())
+                async for ev in stream:
+                    events.append(ev)
+                await driver
+
+        await asyncio.wait_for(_run(), timeout=10)
