@@ -307,6 +307,13 @@ _HESITATION_TOKENS = frozenset(
         "ahh",
         "ahhh",
         "aah",
+        # Spanish and Catalan sounds
+        "ee",
+        "eee",
+        "eeh",
+        "emm",
+        "ehmm",
+        "mmmm",
     }
 )
 _HESITATION_WORD_RE = re.compile(r"[a-zà-öø-ÿ']+")
@@ -751,8 +758,19 @@ _UNFINISHED_TRAILING = frozenset(
         "su",
         "este",
         "pues",
+        # Catalan, held only written lowercase (``_LOWERCASE_TRAILING``). "i" (and) is checked on its own in
+        # ``_ends_unfinished``: "I" is also a ghost one-word commit. Not "doncs": "D'acord, doncs." closes.
+        "però",
+        "perquè",
+        "quan",
+        "mentre",
+        "amb",
+        "per",
+        "els",
     }
 )
+# Phrases a caller fills a pause with mid-sentence ("Quiero cambiar la fecha, o sea", "és a dir").
+_UNFINISHED_PHRASES = (("o", "sea"), ("es", "decir"), ("o", "sigui"), ("és", "a", "dir"))
 # A one-word commit is a turn unless the word cannot stand alone. "because" is
 # held; "él" (normalized "el") and "sí" are not. "para" is a command, so it is
 # absent here even though the multi-word phrase "lo necesito para" still holds.
@@ -805,8 +823,15 @@ _UNFINISHED_SINGLE = frozenset(
         "en",
         "este",
         "pues",
+        "però",
+        "perquè",
+        "amb",
     }
 )
+# Catalan words that are English names too ("My name is Per.", "Hi. Per.", "Dr. Quan."): open only lowercase.
+_LOWERCASE_TRAILING = frozenset({"quan", "per", "els"})
+# Before a lowercase "i" these make it the letter ("la letra i", "with an i"), not Catalan "and".
+_LETTER_I_LEADS = frozenset({"a", "an", "the", "with", "con", "amb", "una", "la", "letra", "lletra", "en", "in", "de"})
 _SPOKEN_PUNCT_RE = re.compile(r"[^\w\s']+", re.UNICODE)
 
 
@@ -1041,6 +1066,14 @@ def _ends_unfinished(text: str) -> bool:
     if not stripped or stripped.endswith(("?", "？")):
         return False
     words = _normalize_spoken(stripped, strip_accents=False).split()
+    if any(len(words) > len(p) and tuple(words[-len(p) :]) == p for p in _UNFINISHED_PHRASES):
+        return True
+    raw_last = _RAW_WORD_RE.findall(stripped)[-1:]
+    # Catalan "i" (and), written lowercase: "I" is the English pronoun or a spelled letter ("So do I.").
+    if len(words) >= 2 and raw_last == ["i"]:
+        return words[-2] not in _LETTER_I_LEADS and words[-2] not in _LETTER_LABELS
+    if words and words[-1] in _LOWERCASE_TRAILING and raw_last != [words[-1]]:
+        return False
     if not words or words[-1] not in _UNFINISHED_TRAILING:
         return False
     if len(words) == 1:

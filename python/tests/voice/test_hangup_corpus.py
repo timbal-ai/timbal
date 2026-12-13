@@ -641,6 +641,59 @@ CORPUS = [
     ("Bye, thanks for the info on the refund", "retract", False),
     ("Adiós, gracias por la ayuda con la factura", "retract", False),
     ("See you tomorrow for the appointment", "retract", False),
+    # A retraction the caller withdraws before the goodbye (replayed calls: "Una cosa más. No, déjalo. Adiós." kept
+    # the call up). Only withdrawals, acknowledgements and goodbyes may follow it; a new request or a goodbye alone
+    # does not withdraw it.
+    ("Una cosa más. No, déjalo. Adiós.", "goodbye", True),
+    ("Una cosa más, no, déjalo, adiós.", "goodbye", True),
+    ("Espera, una cosa más. No, déjalo. Adiós.", "goodbye", True),
+    ("Una cosa más. Bueno, da igual. Gracias, adiós.", "goodbye", True),
+    ("Espera. No, nada. Hasta luego.", "goodbye", True),
+    ("Una cosa més. No, és igual. Adeu.", "goodbye", True),
+    ("One more thing. Actually, never mind. Bye.", "goodbye", True),
+    ("Wait. No, it's fine. Bye.", "goodbye", True),
+    ("Wait, never mind, bye.", "goodbye", True),
+    ("Wait. Never mind, thanks. Bye.", "goodbye", True),
+    ("Espera. Adiós.", "retract", False),
+    ("Espera, adiós.", "retract", False),
+    ("Una cosa más. Adiós.", "retract", False),
+    ("Una cosa más, adiós.", "retract", False),
+    ("Una cosa más: ¿cuánto cuesta? Adiós.", "retract", False),
+    ("Una cosa más. No, cambia la dirección. Adiós.", "retract", False),
+    ("Una cosa más, no, cambia la dirección, adiós.", "retract", False),
+    ("Una cosa más. No, déjalo, espera. Adiós.", "retract", False),
+    ("Espera. No, déjalo. Una cosa más.", "retract", False),
+    ("One more thing. No, wait, the address. Bye.", "retract", False),
+    ("Wait. No, the other order. Bye.", "retract", False),
+    ("Wait. Never mind. One more thing. Bye.", "retract", False),
+    ("Wait, no, never mind, wait. Bye.", "retract", False),
+    # A bare "no" withdraws nothing: it repeats a negation or objects. Nor is "don't hang up" or "stop" withdrawn.
+    ("Wait. No. Bye.", "retract", False),
+    ("Espera, no. Adiós.", "retract", False),
+    ("Don't hang up, no. Bye.", "retract", False),
+    ("No, no cuelgues, no. Adiós.", "retract", False),
+    ("Todavía no, no. Adiós.", "retract", False),
+    ("Not yet, no. Bye.", "retract", False),
+    ("Wait. Nothing. Bye.", "goodbye", True),
+    # "No" run into the next words negates them; as its own clause it only leads into a withdrawal.
+    ("Una cosa más. No es igual. Adiós.", "retract", False),
+    ("Espera. No da igual. Adiós.", "retract", False),
+    ("Una cosa més. No és igual. Adeu.", "retract", False),
+    ("Una cosa más. No importa. Adiós.", "goodbye", True),
+    ("Espera. No pasa nada. Adiós.", "goodbye", True),
+    ("Hold on. No worries. Bye.", "goodbye", True),
+    # "todavía" / "still need" ask for one more thing, which can be withdrawn.
+    ("Todavía me queda una duda. No, da igual. Adiós.", "goodbye", True),
+    ("I still need one thing. Actually, never mind. Bye.", "goodbye", True),
+    ("Gracias, todavía no he cenado. Una cosa más. No, déjalo. Adiós.", "goodbye", True),
+    # "Not yet" keeps the call up in every language, withdrawn or not.
+    ("Todavía no. Da igual. Adiós.", "retract", False),
+    ("Todavía no. Nada. Adiós.", "retract", False),
+    ("Not yet. Never mind. Bye.", "retract", False),
+    ("Aún no. Da igual. Adiós.", "retract", False),
+    # An emphatic "no" next to a withdrawal adds nothing.
+    ("Una cosa más. No, déjalo, no. Adiós.", "goodbye", True),
+    ("Wait. No no. Never mind. Bye.", "goodbye", True),
 ]
 
 # Wrong today, with the label they should have: each a goodbye missed, which keeps the call up until the caller says
