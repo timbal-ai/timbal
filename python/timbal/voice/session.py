@@ -1204,6 +1204,28 @@ def _has_hangup_retract(text: str, norm: str) -> bool:
     return False
 
 
+def _has_stop_command(text: str, norm: str) -> bool:
+    """``text`` asks the agent to stop, read as :func:`_has_hangup_retract` reads a command.
+
+    "Para, para.", "Stop.", "Please stop talking", "Para un segundo"; not "para" as a preposition ("Es para mi
+    madre") or "stop by".
+    """
+    if _has_spanish_pause(text, norm):
+        return True
+    for part in _CLAUSE_BREAK_RE.split(text):
+        words = _normalize_spoken(part).split()
+        if not any(word in _HANGUP_STOP_COMMANDS for word in words):
+            continue
+        if "stop" in words and all(
+            w in _HANGUP_COMMAND_FILLERS or w in _HANGUP_ACKS or w == "please" for w in words[: words.index("stop")]
+        ):
+            return True
+        rest = [w for w in words if w not in _HANGUP_STOP_COMMANDS and w not in _HANGUP_COMMAND_FILLERS]
+        if not rest or _is_ack_only(" ".join(rest)):
+            return True
+    return False
+
+
 def _retract_negated(marker: str, words: list[str], start: int) -> bool:
     """The retract marker at ``words[start]`` is negated in its clause."""
     before = words[:start]
@@ -1443,6 +1465,12 @@ def _retract_withdrawn(text: str) -> bool:
     withdrawn ("Espera. Adiós.") or a new request ("Una cosa más. No, cambia la dirección. Adiós.") is not enough:
     hanging up cannot be undone.
     """
+    # "Para" / "stop" asks the agent to stop, and "no cuelgues" / "not yet" to stay: not for one more thing, so
+    # nothing withdraws it ("Para, nada, adiós.", "No cuelgues, no. Adiós.", "Not yet. One more thing. Never mind.
+    # Bye."), wherever in the turn it was said. A caller who also mentioned "todavía no he cenado" says bye again.
+    norm = _normalize_spoken(text)
+    if _has_stop_command(text, norm) or any(_hangup_marker_in(norm, marker) for marker in _UNWITHDRAWABLE_RETRACTS):
+        return False
     pieces = [p for p in _RETRACT_PIECE_RE.split(text.strip()) if _normalize_spoken(p)]
     # The last clause a retraction starts in, read with what follows it ("Actually, never mind. Bye." is not one).
     last = next(
@@ -1454,14 +1482,6 @@ def _retract_withdrawn(text: str) -> bool:
         None,
     )
     if last is None or last + 1 >= len(pieces):
-        return False
-    # "Para" / "stop" asks the agent to stop, and "no cuelgues" / "not yet" to stay: not for one more thing, so
-    # nothing after them withdraws it ("Para, nada, adiós.", "No cuelgues, no. Adiós."). Read from the last
-    # retraction on: an earlier "todavía no he cenado" is another sentence.
-    tail = _normalize_spoken(" ".join(pieces[last:]))
-    if any(word in _HANGUP_STOP_COMMANDS for word in tail.split()) or any(
-        _hangup_marker_in(tail, marker) for marker in _UNWITHDRAWABLE_RETRACTS
-    ):
         return False
     rest = " ".join(pieces[last + 1 :])
     clauses = [c for c in (_normalize_spoken(part) for part in _CLAUSE_BREAK_RE.split(rest)) if c]
@@ -2489,6 +2509,10 @@ class VoiceSession:
         self._caller_commit_text = ""
         self._empty_commit_at = 0.0  # the last empty commit: it answers a commit request as much as a full one
         self._hold_deadline = 0.0  # when the hold armed last expires, before any extension for resumed speech
+        # What the hold armed last measures resumed speech from, and the VAD extension it has used: a hold that
+        # continues after a dropped commit keeps both.
+        self._hold_anchor = 0.0
+        self._hold_vad_extended_secs = 0.0
         # Serializes interrupt + _begin_user_turn. Speech commits run on the
         # STT loop (one at a time); taps arrive as fire-and-forget tasks and
         # would otherwise both pass interrupt() and orphan the first turn.
@@ -5809,6 +5833,7 @@ class VoiceSession:
         release_on_audio: bool = False,
         quiet_since: float | None = None,
         partial_since: float | None = None,
+        continues: bool = False,
     ) -> None:
         """Defer starting a turn until more speech arrives or ``timeout_secs`` elapses.
 
@@ -5819,6 +5844,8 @@ class VoiceSession:
         (:meth:`_commit_quiet_anchor`; re-arming the same fragment, the time it was first measured from).
         ``partial_since``: re-arming the same fragment, the commit it was first held on: words captioned after that
         commit stop the release even when a commit of theirs was ignored meanwhile.
+        ``continues``: the hold armed last goes on (a commit dropped while it ran): speech since its own commit
+        still extends it, and its VAD extension budget is not given back.
         """
         self._cancel_hold()
         self._held_user_text = text
@@ -5836,7 +5863,12 @@ class VoiceSession:
         # event are the held fragment's own trailing refinements and must not
         # stretch the hold (they otherwise floor every expiry at the grace
         # window instead of ``timeout_secs``).
-        anchor = self._commit_event_at if self._commit_event_at > 0 else time.monotonic()
+        if continues and self._hold_anchor > 0:
+            anchor = self._hold_anchor
+        else:
+            anchor = self._commit_event_at if self._commit_event_at > 0 else time.monotonic()
+            self._hold_vad_extended_secs = 0.0
+        self._hold_anchor = anchor
         release_partial_since = anchor if partial_since is None else partial_since
         self._hold_partial_since = release_partial_since
         # Flux has no local VAD, so the grace below would never see "the caller
@@ -5852,7 +5884,6 @@ class VoiceSession:
             me = asyncio.current_task()
             try:
                 remaining = timeout_secs
-                vad_extended_secs = 0.0
                 released = False
                 while True:
                     if await self._hold_wait(remaining, release and not released, quiet_since, release_partial_since):
@@ -5907,16 +5938,17 @@ class VoiceSession:
                     # committed the fragment and the next one's audio was in
                     # flight ~1.3s before any partial existed to extend on, so
                     # a 1.2s hold fired mid-sentence and split the utterance.
+                    vad_extended_secs = self._hold_vad_extended_secs
                     if vad_extended_secs < self.HOLD_VAD_MAX_EXTENSION_SECS and self._vad_hears_speech_now(anchor):
                         remaining = min(
                             self.HOLD_VAD_SPEECH_WINDOW_SECS,
                             self.HOLD_VAD_MAX_EXTENSION_SECS - vad_extended_secs,
                         )
-                        vad_extended_secs += remaining
+                        self._hold_vad_extended_secs = vad_extended_secs + remaining
                         logger.debug(
                             "stt_hold_extended_vad",
                             remaining=round(remaining, 3),
-                            extended_secs=round(vad_extended_secs, 3),
+                            extended_secs=round(self._hold_vad_extended_secs, 3),
                             timeout_secs=timeout_secs,
                         )
                         continue
@@ -7120,9 +7152,11 @@ class VoiceSession:
                 )
                 # Caller speech dropped as a turn ("um", a lone "the", "mm-hmm") is the caller still going: the wait
                 # starts again. Anything else dropped (noise, an echo, a hallucination with no voice behind it) is
-                # not: the hold keeps its deadline, so a run of them cannot keep the turn from starting.
+                # not: the hold goes on as it was, with its deadline and what it measures resumed speech from, so a
+                # run of them neither keeps the turn from starting nor ends a hold the caller's speech extended.
                 timeout = full
-                if decision.reason not in _HOLD_RESTARTING_DROPS and self._hold_deadline > 0:
+                continues = decision.reason not in _HOLD_RESTARTING_DROPS and self._hold_deadline > 0
+                if continues:
                     timeout = max(0.0, min(full, self._hold_deadline - time.monotonic()))
                 await self._arm_hold(
                     self._held_user_text,
@@ -7132,6 +7166,7 @@ class VoiceSession:
                     and self._hold_release_for == self._held_user_text,
                     quiet_since=self._hold_quiet_since,
                     partial_since=self._hold_partial_since,
+                    continues=continues,
                 )
                 self._hold_armed_timeout_secs = full
             else:
