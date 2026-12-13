@@ -1190,9 +1190,9 @@ def _has_stop_command(text: str, norm: str) -> bool:
     """``text`` asks the agent to stop, read as :func:`_has_hangup_retract` reads a command.
 
     "Para, para.", "Stop.", "Please stop talking", "Para un segundo"; not "para" as a preposition ("Es para mi
-    madre") or "stop by".
+    madre"), and not a wait ("Un momento", like "espera").
     """
-    if _has_spanish_pause(text, norm):
+    if _has_spanish_pause(text, norm, stops_only=True):
         return True
     for part in _CLAUSE_BREAK_RE.split(text):
         words = _normalize_spoken(part).split()
@@ -1381,7 +1381,12 @@ def _is_ack_only(norm: str) -> bool:
     return True
 
 
-def _has_spanish_pause(text: str, norm: str) -> bool:
+def _has_spanish_pause(text: str, norm: str, *, stops_only: bool = False) -> bool:
+    """A Spanish stop or wait request: "Para un segundo", "para de repetirlo", "Un… momento".
+
+    ``stops_only``: only those that ask the agent to stop ("para …"), not a wait ("Un momento"), which asks for
+    one more thing like "espera".
+    """
     if not _hangup_marker_in(norm, "para") and not _hangup_marker_in(norm, "un momento"):
         return False
     if _PARA_DE_COMMAND_RE.search(norm):
@@ -1393,7 +1398,7 @@ def _has_spanish_pause(text: str, norm: str) -> bool:
     for pause in _HANGUP_PAUSE_RE.finditer(words):
         lead = words[: pause.start()].rpartition("\n")[2].strip()
         if pause["hold"]:
-            if lead.rpartition(" ")[2] in _HANGUP_RETRACT_NEGATORS:
+            if stops_only or lead.rpartition(" ")[2] in _HANGUP_RETRACT_NEGATORS:
                 continue
             return True
         # "Oye para un segundo" is a request. "Solo era para un segundo"

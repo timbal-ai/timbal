@@ -699,6 +699,10 @@ CORPUS = [
     ("Don't hang up, one more thing. Never mind. Bye.", "retract", False),
     ("Gracias, todavía no he cenado. Una cosa más. No, déjalo. Adiós.", "retract", False),
     ("Para un segundo. Espera. No, nada. Adiós.", "retract", False),
+    # "Un momento" is a wait, like "espera": it can be withdrawn.
+    ("Un momento. No, nada. Adiós.", "goodbye", True),
+    ("Un momento. No, déjalo. Gracias, adiós.", "goodbye", True),
+    ("Para un momento. No, nada. Adiós.", "retract", False),
     ("Please stop talking. Wait. Never mind. Bye.", "retract", False),
     # "para" as a preposition is no stop request.
     ("Es para mi madre. Espera. No, nada. Adiós.", "goodbye", True),
