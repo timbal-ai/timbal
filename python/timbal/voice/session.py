@@ -1009,6 +1009,19 @@ _HANGUP_PAUSE_RE = re.compile(
     r"\b(?:para(?P<duration> un\s+(?:segundo|segundito|instante|minuto|momento|momentito))?"
     r"|(?P<hold>un\s+momento))\b"
 )
+# The words a plain wait is said with in its own clause, accents folded: "Espera un momento", "Un momento, por favor",
+# "Dame un momento", "No, un momento", "Un momento, que me lío".
+_PLAIN_WAIT_WORDS = frozenset(
+    {
+        "espera", "esperate", "espere", "esperame", "aguanta", "aguarda", "aguardame", "dame", "deme", "solo",
+        "por", "favor", "porfa", "oye", "eh", "pero", "no", "mira", "perdon", "perdona", "disculpa", "a", "ver",
+        "vale", "bueno", "pues", "que", "me", "lio",
+    }
+)  # fmt: skip
+# Asking for one more thing after the wait, which the caller takes back with it ("Un momento, una cosa más. No, nada.").
+_ONE_MORE_THING = frozenset(
+    {"una cosa mas", "una cosa", "otra cosa", "una ultima cosa", "una pregunta", "otra pregunta", "one more thing"}
+)
 _PAUSE_LEAD_RE = re.compile(r"\b(?:por favor|porfa|oye|eh|pero|no|mira|perdon|perdona|disculpa|a ver)$")
 # The word before a closing goodbye that makes it a mention of one, not a goodbye:
 # "me dijo adiós", "don't say goodbye", "it was a goodbye".
@@ -1399,11 +1412,41 @@ def _is_ack_only(norm: str) -> bool:
     return True
 
 
+def _plain_wait(words: str) -> bool:
+    """Every "un momento" in ``words`` (normalized clauses, one per line) is a plain wait, like "espera".
+
+    Read from what a turn of plain waits is made of, not from the ways to ask the agent to stop, which never end
+    ("Para ahí, un momento", "Cállate un momento", "No hables, un momento", "Corta el rollo", "Pon pausa"): wait words
+    (``_PLAIN_WAIT_WORDS``) in its own clause, acknowledgements before it, and after it also withdrawals, goodbyes and
+    one more thing. A turn with anything else ("Es para mi madre. Un momento.") counts as a stop, which only keeps
+    the call up, as every "un momento" did before a wait could be withdrawn.
+    """
+    marked = _HANGUP_PAUSE_RE.sub(lambda pause: " \x00 " if pause["hold"] else pause[0], words)
+    seen = False
+    for clause in marked.split("\n"):
+        clause_words = clause.split()
+        if "\x00" in clause_words:
+            seen = True
+            if not all(word == "\x00" or word in _PLAIN_WAIT_WORDS for word in clause_words):
+                return False
+            continue
+        clause = " ".join(clause_words)
+        if not clause or all(word in _PLAIN_WAIT_WORDS for word in clause_words) or _is_ack_only(clause):
+            continue
+        while clause_words and clause_words[0] in _WITHDRAWAL_LEADS:
+            clause_words = clause_words[1:]
+        bare = " ".join(clause_words)
+        if seen and (not bare or bare in _RETRACT_WITHDRAWALS or bare in _ONE_MORE_THING or _is_hangup_goodbye(clause)):
+            continue
+        return False
+    return True
+
+
 def _has_spanish_pause(text: str, norm: str, *, stops_only: bool = False) -> bool:
     """A Spanish stop or wait request: "Para un segundo", "para de repetirlo", "Un… momento".
 
-    ``stops_only``: only those that ask the agent to stop ("para …"), not a wait ("Un momento"), which asks for
-    one more thing like "espera".
+    ``stops_only``: only those that ask the agent to stop ("para …", a "un momento" in a turn that is not a plain
+    wait, :func:`_plain_wait`), not a wait ("Un momento"), which asks for one more thing like "espera".
     """
     if not _hangup_marker_in(norm, "para") and not _hangup_marker_in(norm, "un momento"):
         return False
@@ -1416,7 +1459,8 @@ def _has_spanish_pause(text: str, norm: str, *, stops_only: bool = False) -> boo
     for pause in _HANGUP_PAUSE_RE.finditer(words):
         lead = words[: pause.start()].rpartition("\n")[2].strip()
         if pause["hold"]:
-            if stops_only or lead.rpartition(" ")[2] in _HANGUP_RETRACT_NEGATORS:
+            # Negated, it asks for nothing ("No tengo ni un momento").
+            if lead.rpartition(" ")[2] in _HANGUP_RETRACT_NEGATORS or (stops_only and _plain_wait(words)):
                 continue
             return True
         # "Oye para un segundo" is a request. "Solo era para un segundo"
