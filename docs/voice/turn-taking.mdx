@@ -49,6 +49,7 @@ agent.voice_config["turn_detector"] = "lexical"
 Available modes are:
 
 - `local`: combines audio and text evidence and can hold an unfinished thought. Install the voice extra; explicitly choosing this mode without its dependencies loses audio detection.
+- `local_streaming` (experimental): `local`, plus a streaming end-of-turn model ([turn-1-mini](https://huggingface.co/p99lab/turn-1-mini), Apache-2.0) that reads the audio every 80 ms during a pause. The turn ends as soon as the model reads the pause as done, after at least 0.5 seconds of silence. A held fragment whose words read finished can also end early. The 57 MB model is downloaded from Hugging Face on first use; set `TIMBAL_TURN_MINI_PATH` to use a local copy. In replayed calls on ElevenLabs Scribe, replies started about 0.2 seconds sooner than with `local` in English, Spanish and Catalan. Flux and Munsit use `provider` mode either way.
 - `lexical`: uses punctuation and unfinished phrases to decide whether to hold a committed transcript.
 - `provider`: trusts the provider's committed transcript as the boundary.
 - `heuristic`: lightweight text filtering without holding unfinished thoughts.

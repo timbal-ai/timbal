@@ -938,7 +938,13 @@ def voice_onnx_warmup_intended(voice_config: VoiceConfig) -> bool:
     )
     if isinstance(spec, LocalAudioTurnDetector):
         return True
-    if isinstance(spec, str) and spec.strip().lower() in ("local", "audio", "smart_turn"):
+    if isinstance(spec, str) and spec.strip().lower() in (
+        "local",
+        "audio",
+        "smart_turn",
+        "local_streaming",
+        "streaming",
+    ):
         return True
     return False
 
@@ -1013,7 +1019,13 @@ async def warmup_voice_stack(voice_config: VoiceConfig, *, livekit: bool | None 
         detector = None
         if isinstance(td, LocalAudioTurnDetector):
             detector = td
-        elif isinstance(td, str) and td.strip().lower() in ("local", "audio", "smart_turn"):
+        elif isinstance(td, str) and td.strip().lower() in (
+            "local",
+            "audio",
+            "smart_turn",
+            "local_streaming",
+            "streaming",
+        ):
             detector = resolve_turn_detector(td)
         elif td is None:
             # "local" is the default for non-Flux STT (see the session setup), and
@@ -1137,7 +1149,7 @@ def select_turn_detector_spec(server_spec: Any, client_spec: Any, *, stt_native_
         # add a second HOLD tax; they also disable the useful Provider path.
         # Force provider unless the caller explicitly picked heuristic/raw/
         # provider.
-        if mode is None or mode in ("local", "audio", "smart_turn", "lexical"):
+        if mode is None or mode in ("local", "audio", "smart_turn", "local_streaming", "streaming", "lexical"):
             if spec is not None:
                 # Includes an instance or factory from voice_config, which this
                 # overrides too — worth saying so rather than silently ignoring.
