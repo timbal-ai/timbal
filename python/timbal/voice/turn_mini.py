@@ -6,9 +6,9 @@ audio model. It hears the caller's audio as it arrives, 160 ms at a time, and ke
 pause; this model is meant to be read again and again while the pause grows (see
 :class:`~timbal.voice.turn_detection.StreamingAudioTurnDetector`).
 
-Measured on LiveKit's eot-bench (English and Spanish), read every 100 ms inside our Scribe pipeline: about 190 ms less
-mean wait in English and 170 ms in Spanish than Smart Turn at the same 5% cut-off rate, with settings picked on other
-conversations. The model card says English only; Spanish scored better than Smart Turn all the same.
+In a five-fold simulation on LiveKit's eot-bench with Scribe transcripts and 100 ms polling, a streaming policy
+reduced mean wait by 189 ms in English and 171 ms in Spanish compared with Smart Turn scored once. Both policies
+targeted 5% cut-offs on the training folds and cut 5.0–5.1% of mid-turn pauses on held-out conversations.
 
 The graph is one 160 ms step with fixed shapes: 2,560 samples of 16 kHz mono in, 7 state tensors in and out, 8 values
 of ``P(end of turn)`` out (one per 20 ms frame, the last is "now"). The 4 kHz low-pass and the log-mel run inside the

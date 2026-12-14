@@ -189,11 +189,15 @@ class VadEndpointer:
         # _SPEECH_HISTORY_SECS. Lets the session corroborate STT partials with
         # real mic energy (hallucination veto for barge-ins).
         self._recent_speech: deque[float] = deque()
+        # A hold can outlive the barge-in window. Its two-frame speech check only needs these two stamps.
+        self._last_speech_frames: deque[float] = deque(maxlen=2)
+        self._started_at = 0.0
         self._last_frame_at = 0.0
         # Opt-in during-speech prediction. None keeps the silence-then-score path.
         self._predictor: Any = None
         # Opt-in streaming audio model read through the pause (StreamingAudioTurnDetector).
         self._anytime: Any = None
+        self._pause_id = 0
         self._resume_pending = False
         self.last_predictive = False
         """True when the commit just sent used the short during-speech confirmation."""
@@ -261,6 +265,7 @@ class VadEndpointer:
 
             self._vad = SileroVad()
         await self._vad.start(sample_rate=sample_rate)
+        self._started_at = time.monotonic()
         self._started = True
 
     async def close(self) -> None:
@@ -285,6 +290,7 @@ class VadEndpointer:
         for p in probs:
             if p >= self.speech_threshold:
                 self._recent_speech.append(now)
+                self._last_speech_frames.append(now)
                 leaving_pause = self._silence_run > 0.0
                 self._speech_run += _FRAME_SECS
                 self._silence_run = 0.0
@@ -362,11 +368,15 @@ class VadEndpointer:
     def heard_speech_since(self, t: float, frames: int = 1) -> bool | None:
         """Whether Silero called at least ``frames`` frames speech at or after monotonic time ``t``.
 
-        ``None`` when it cannot tell: not started, starved (as :meth:`speech_secs_in_window`), or ``t`` older than
-        the speech history it keeps.
+        The last two speech frames are kept for the call, so long holds can still check their entire pause.
+        ``None`` when starved or when the requested history is unavailable.
         """
         now = time.monotonic()
-        if not self._started or now - self._last_frame_at > 1.0 or now - t > self._SPEECH_HISTORY_SECS:
+        if not self._started or now - self._last_frame_at > 1.0 or t < self._started_at:
+            return None
+        if frames in (1, 2):
+            return len(self._last_speech_frames) >= frames and self._last_speech_frames[-frames] >= t
+        if now - t > self._SPEECH_HISTORY_SECS:
             return None
         heard = 0
         for stamp in reversed(self._recent_speech):
@@ -409,6 +419,7 @@ class VadEndpointer:
             self.last_predictive = False
             if self._anytime is not None:
                 # A new pause: a score that ended an earlier one no longer applies, whatever became of its commit.
+                self._pause_id += 1
                 self._anytime.anytime_clear()
             if not self._should_commit():
                 logger.debug("vad_endpoint_skipped", reason="session_gate")
@@ -607,11 +618,13 @@ class VadEndpointer:
         if fired:
             # Marked before the commit goes out: the commit can come back before _send_commit returns.
             policy.anytime_fired(p)
+        pause_id = self._pause_id
         try:
             sent = await self._send_commit(p if p is not None else 0.0, early=False)
         except BaseException:
             # The commit failed or was cut: the next transcript is judged as any other, not on this score.
-            if fired:
+            # A cancelled send can finish unwinding after the next pause has already fired.
+            if fired and self._pause_id == pause_id:
                 policy.anytime_clear()
             raise
         if not sent and fired:

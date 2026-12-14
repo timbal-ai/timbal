@@ -1410,6 +1410,82 @@ class TestEmptyAnswersThatAreNot:
 
 
 class TestFiredScoreAndItsCommit:
+    @pytest.mark.parametrize("earlier", [" ", "um"])
+    @pytest.mark.parametrize("adapter_stamp", [False, True])
+    async def test_a_queued_answer_does_not_consume_the_next_request(self, earlier: str, adapter_stamp: bool) -> None:
+        model = FakeStreamModel(0.1)
+        det = StreamingAudioTurnDetector(audio_eou=model, anytime_min_silence_secs=30.0)
+        text = "I want to change my order"
+        session, stt, events, stop = await _session(det, text)
+        try:
+            await _until(lambda: session._endpointer.last_speech_at() is not None)
+            # Queue both replies before the session reads either. The audio score is low by the time the
+            # second reply is read, so only the second pause's latched score can start the turn at once.
+            stt.pending_text = earlier
+            session.turn_detector.anytime_fired(0.7)
+            await session._endpoint_commit()
+            stt.pending_text = text
+            session.turn_detector.anytime_fired(0.9)
+            await session._endpoint_commit()
+            if adapter_stamp:
+                # Scribe records the send itself, slightly after the endpointer requested it.
+                stt.last_commit_requested_at = session._event_stamp()
+            await _until(
+                lambda: session._held_user_text is not None or any(isinstance(e, TurnMetricsEvent) for e in events)
+            )
+            assert session._held_user_text is None
+            assert [e.text for e in session.transcript if e.role == "user"] == [text]
+        finally:
+            await stop()
+
+    @pytest.mark.parametrize("empty_first", [False, True])
+    async def test_a_queued_commit_does_not_hide_words_since_a_later_request(self, empty_first: bool) -> None:
+        text = "I want to change my order"
+        det = StreamingAudioTurnDetector(audio_eou=FakeStreamModel(0.1), anytime_min_silence_secs=30.0)
+        session, stt, _, stop = await _session(det, text)
+        try:
+            await _until(lambda: session._endpointer.last_speech_at() is not None)
+            stt._queue.put_nowait(TranscriptEvent(type="committed", text="um"))
+            stt.pending_text = ""
+            await session._endpoint_commit()
+            asked = session._endpoint_commit_sent_at
+            if empty_first:
+                stt._queue.put_nowait(TranscriptEvent(type="committed", text=" "))
+            await stt.inject_partial("and the date")
+            stt._queue.put_nowait(TranscriptEvent(type="committed", text=text))
+            await _until(lambda: session._held_user_text == text)
+            assert session._hold_quiet_since == (session._commit_event_at if empty_first else asked)
+            assert session._hold_partial_since == asked < session._last_partial_at
+        finally:
+            await stop()
+
+    async def test_a_cancelled_send_does_not_clear_a_newer_pause(self) -> None:
+        finish = asyncio.Event()
+
+        class Delayed(_Rec):
+            async def commit(self) -> None:
+                await super().commit()
+                if len(self.commits) == 1:
+                    try:
+                        await asyncio.wait_for(finish.wait(), 3.0)
+                    except asyncio.CancelledError:
+                        await asyncio.wait_for(finish.wait(), 3.0)
+                        raise
+
+        policy, rec = FakePolicy(lambda n: 0.9), Delayed()
+        ep = await _anytime(policy, rec)
+        try:
+            await _until(lambda: len(rec.commits) == 1)
+            first = ep._pending
+            ep.push(b"SSS\x00\x00")
+            await _until(lambda: len(rec.commits) == 2)
+            finish.set()
+            await _until(first.done)
+            assert policy.fired == 0.9
+        finally:
+            finish.set()
+            await ep.close()
+
     async def test_a_request_answered_with_nothing_leaves_no_score(self) -> None:
         # The endpointer ended the pause on 0.9 and asked for a commit, which came back empty: that score must not
         # decide the caller's next commit.
@@ -1475,6 +1551,28 @@ class TestFiredScoreAndItsCommit:
 
 
 class TestHoldReArm:
+    async def test_a_repeated_caption_does_not_erase_a_continuation(self) -> None:
+        text = "I want to change my order"
+        model = FakeStreamModel(0.1)
+        det = StreamingAudioTurnDetector(audio_eou=model, anytime_min_silence_secs=30.0, anytime_poll_secs=0.02)
+        session, stt, _, stop = await _session(det, text)
+        try:
+            await _until(lambda: session._endpointer.last_speech_at() is not None)
+            stt._queue.put_nowait(TranscriptEvent(type="committed", text=text))
+            await _until(lambda: session._held_user_text == text)
+            session._cancel_hold()
+            await stt.inject_partial("and the date")
+            await stt.inject_partial("my order")
+            await _until(lambda: session._latest_partial_text == "my order")
+            session.turn_detector.anytime_min_silence_secs = 0.0
+            session._caller_quiet_since = lambda t: True
+            model.stream_obj.p = 0.9
+            assert not await asyncio.wait_for(
+                session._hold_wait(0.2, True, session._hold_quiet_since, session._hold_partial_since), 2.0
+            )
+        finally:
+            await stop()
+
     async def test_an_ignored_filler_does_not_reset_the_check_for_new_words(self) -> None:
         model = FakeStreamModel(0.1)
         det = StreamingAudioTurnDetector(
@@ -1630,6 +1728,7 @@ class _HoldHost:
         self._assistant_audio_playing = False
         self._is_speaking = False
         self._held_user_text = self._hold_release_for = "I want to change my order"
+        self._hold_more_words = False
         self._audio_hold = None
         self._greeting_speaking = self._idle_prompt_speaking = False
         self._last_partial_at = 0.0
@@ -1642,9 +1741,7 @@ class _HoldHost:
         self.greeting_pending = 0
         self.quiet = True
         self.frames: list[float] | None = None  # VAD speech frames, when a test plays them
-        self.HOLD_QUIET_WINDOW_SECS = VoiceSession.HOLD_QUIET_WINDOW_SECS
         self.quiet_checks = 0
-        self.memory_secs: float | None = None  # the VAD's speech history, when a test bounds it
         self.silence = 1.0
 
     _reply_in_the_way = VoiceSession._reply_in_the_way
@@ -1655,8 +1752,6 @@ class _HoldHost:
 
     def _caller_quiet_since(self, t: float) -> bool:
         self.quiet_checks += 1
-        if self.memory_secs is not None and time.monotonic() - t > self.memory_secs:
-            return False  # older than the VAD remembers
         if self.frames is not None:
             return sum(1 for f in self.frames if f >= t) < 2  # two frames are speech
         return self.quiet
@@ -1666,6 +1761,33 @@ class _HoldHost:
 
 
 class TestHoldRelease:
+    @pytest.mark.parametrize("speech", [True, False])
+    async def test_retried_hold_checks_the_whole_pause(self, speech: bool, monkeypatch: pytest.MonkeyPatch) -> None:
+        from timbal.voice import endpointing, session
+
+        clock = SimpleNamespace(now=1000.0)
+        fake_time = SimpleNamespace(monotonic=lambda: clock.now)
+        monkeypatch.setattr(endpointing, "time", fake_time)
+        monkeypatch.setattr(session, "time", fake_time)
+        ep = VadEndpointer(FakeVad())
+        rec = _Rec()
+        ep.bind(score=rec.score, commit=rec.commit, should_commit=rec.should_commit)
+        await ep.start(sample_rate=16_000)
+        host = _HoldHost(await self._det(0.9))
+        host._endpointer = ep
+        host._caller_quiet_since = VoiceSession._caller_quiet_since.__get__(host)
+        try:
+            anchor = clock.now
+            clock.now += 0.1
+            ep.push(b"SS" if speech else b"S")
+            assert host._caller_quiet_since(anchor) is not speech
+            # The same hold is re-armed after the VAD has pruned these frames.
+            clock.now += ep._SPEECH_HISTORY_SECS + 1
+            ep.push(b"\x00")
+            assert await asyncio.wait_for(VoiceSession._hold_wait(host, 0.1, True, anchor), 2.0) is not speech
+        finally:
+            await ep.close()
+
     async def _det(self, p: float) -> StreamingAudioTurnDetector:
         det, _ = await _detector(p, anytime_poll_secs=0.01)
         return det
@@ -1801,16 +1923,6 @@ class TestHoldRelease:
         assert await VoiceSession._hold_wait(host, 0.2, True, t0, t0) is False
         host._caller_commit_text = "I want to change my order."  # the held words committed again: not new
         assert await VoiceSession._hold_wait(host, 5.0, True, t0, t0) is True
-
-    async def test_a_hold_longer_than_the_vads_memory_can_still_release(self) -> None:
-        det = await self._det(0.1)
-        host = _HoldHost(det)
-        host.memory_secs = 0.15  # each poll looks back as far as the VAD remembers
-        host.HOLD_QUIET_WINDOW_SECS = 0.1
-        task = asyncio.create_task(VoiceSession._hold_wait(host, 5.0, True, time.monotonic()))
-        await asyncio.sleep(0.3)
-        det._stream.p = 0.9
-        assert await asyncio.wait_for(task, 2.0) is True
 
     async def test_a_reply_that_starts_during_the_read_holds_the_release(self) -> None:
         det = await self._det(0.9)

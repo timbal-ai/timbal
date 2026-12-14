@@ -41,6 +41,7 @@ from copy import deepcopy
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from difflib import SequenceMatcher
+from time import perf_counter_ns
 from typing import TYPE_CHECKING, Any, Literal
 from urllib.parse import urlsplit
 
@@ -2270,6 +2271,7 @@ class VoiceSession:
         # time.monotonic() of the last endpointer-forced stt.commit(); the next
         # committed transcript within a short window is attributed to it.
         self._endpoint_commit_sent_at: float | None = None
+        self._endpoint_commit_sent_ns = 0  # order against transcripts already in the STT queue
         # The same, kept through the commits that answer it, empty ones included (see ``_handle_committed_inner``).
         self._endpoint_commit_asked_at = 0.0
         self._turn_vad_endpointed = False
@@ -2552,6 +2554,7 @@ class VoiceSession:
         # Since when the caller must have been quiet for that hold to end early: when its fragment ended.
         self._hold_quiet_since = 0.0
         self._hold_partial_since = 0.0  # and with no new words captioned after this (the commit it held)
+        self._hold_more_words = False  # a later repeat of the held words must not erase a continuation
         # The last commit of the caller's words (not a replay of words already taken) and when it came: new words
         # since a held fragment stop its early release.
         self._caller_commit_at = 0.0
@@ -4755,6 +4758,8 @@ class VoiceSession:
         return await text_eou.predict_eou(self._latest_partial_text)
 
     async def _endpoint_commit(self) -> None:
+        if getattr(self.turn_detector, "streams_audio_eou", False):
+            self._endpoint_commit_sent_ns = perf_counter_ns()
         self._endpoint_commit_sent_at = self._endpoint_commit_asked_at = time.monotonic()
         await self.stt.commit()
 
@@ -5147,6 +5152,9 @@ class VoiceSession:
         already be going on past those words, and only a take says they stopped.
         """
         self._predict_turn_start = self._predict_pcm_end
+        if self._endpoint_commit_sent_ns:
+            # A newer streaming request is already in flight. Its score belongs to the next transcript.
+            return
         taken = getattr(self.turn_detector, "caller_turn_taken", None)
         if not callable(taken):
             return
@@ -5408,7 +5416,7 @@ class VoiceSession:
             return gate
         return None
 
-    async def _handle_provider_commit(self, text: str) -> None:
+    async def _handle_provider_commit(self, text: str, *, created_ns: int | None = None) -> None:
         """``EndOfTurn`` / any committed transcript, confirming an eager turn.
 
         Confirmation is the same words, ignoring punctuation, of a turn that
@@ -5424,7 +5432,7 @@ class VoiceSession:
             return
         if pending:
             await self._cancel_unconfirmed_eager()
-        await self._handle_committed(text)
+        await self._handle_committed(text, created_ns=created_ns)
 
     # -- Internal: STT → turns ---------------------------------------------
 
@@ -5457,6 +5465,7 @@ class VoiceSession:
                                 self._partial_words_at = stamp
                             self._last_partial_at = stamp
                             self._latest_partial_text = text
+                            self._note_hold_words(text)
                         if self._eou_predictor is not None:
                             self._eou_predictor.note_partial(text)
                         if self._partials_since_last_commit == 1:
@@ -5514,14 +5523,24 @@ class VoiceSession:
                         await self._handle_provider_prediction(event)
                 elif event.type == "committed" and event.text.strip():
                     self._note_heard_language(event.language, event.text)
-                    await self._handle_provider_commit(event.text.strip())
+                    await self._handle_provider_commit(
+                        event.text.strip(), created_ns=getattr(event, "_created_ns", None)
+                    )
                 elif event.type == "committed":
+                    # The STT loop can be busy while the endpointer sends another request. A reply already
+                    # queued then neither answers that request nor clears the score that triggered it.
+                    if getattr(event, "_created_ns", self._endpoint_commit_sent_ns) < self._endpoint_commit_sent_ns:
+                        await self._on_empty_commit()
+                        continue
                     stamp = self._event_stamp()
                     if self._commit_asked_at(max(self._commit_event_at, self._empty_commit_at), stamp) is not None:
                         # A request that got nothing back: the score that ended its pause decides no later commit.
                         clear = getattr(self.turn_detector, "anytime_clear", None)
                         if callable(clear):
                             clear()
+                        if self._endpoint_commit_sent_ns:
+                            self._endpoint_commit_sent_ns = 0
+                            self._endpoint_commit_sent_at = None
                     self._empty_commit_at = stamp
                     await self._on_empty_commit()
                 elif event.type == "language":
@@ -5740,11 +5759,17 @@ class VoiceSession:
     def _caller_quiet_since(self, t: float) -> bool:
         """The local VAD heard no speech after monotonic time ``t``.
 
-        False whenever it cannot tell: no VAD, a starved one, or ``t`` older than the speech history it keeps.
+        False whenever it cannot tell: no VAD, a starved one, or ``t`` before it started.
         """
         heard_since = getattr(self._endpointer, "heard_speech_since", None)
         # Two frames, as the endpointer's resumed speech: one is a breath or a click.
         return callable(heard_since) and heard_since(t, frames=2) is False
+
+    def _note_hold_words(self, text: str) -> None:
+        """Remember new words even when another caption or commit replaces them before the next audio poll."""
+        held = self._hold_release_for
+        if held and self._held_user_text == held and not self._hold_more_words and not _only_held_words(held, text):
+            self._hold_more_words = True
 
     @staticmethod
     def _commit_quiet_anchor(arrived: float, asked_at: float | None) -> float:
@@ -5775,8 +5800,6 @@ class VoiceSession:
 
     # A requested commit's answer comes within this: live, Scribe and Nova answered 373 requests in at most 0.4 s.
     COMMIT_ANSWER_SECS = 1.0
-    # How far back each early-release poll looks for the caller's speech: within the VAD's speech history (3 s).
-    HOLD_QUIET_WINDOW_SECS = 2.5
 
     def _commit_asked_at(self, after: float, arrived: float) -> float | None:
         """When the commit that arrived at ``arrived`` was asked for, if it answers a request.
@@ -5789,7 +5812,12 @@ class VoiceSession:
         sent = getattr(self.stt, "last_commit_requested_at", _NO_RECORD)
         if sent is not None and not isinstance(sent, float):
             sent = self._endpoint_commit_sent_at  # the adapter keeps no record
-        if not isinstance(sent, float) or not after < sent <= arrived or arrived - sent > self.COMMIT_ANSWER_SECS:
+        if not isinstance(sent, float) or not 0 <= arrived - sent <= self.COMMIT_ANSWER_SECS:
+            return None
+        # An older queued reply can have been processed after this request went out. Scribe stamps its
+        # own send just after the endpointer requested it, sometimes in the same clock tick.
+        pending = self._endpoint_commit_sent_at
+        if sent <= after and not (self._endpoint_commit_sent_ns and pending is not None and sent >= pending):
             return None
         return sent
 
@@ -5833,12 +5861,11 @@ class VoiceSession:
                 self._held_user_text != self._hold_release_for
                 # New words since the commit, captioned or committed. A commit may come with no caption before it,
                 # and an ignored one ("um") still says the caller went on.
+                or self._hold_more_words
                 or (self._last_partial_at > partial_since and not _only_held_words(held, self._latest_partial_text))
                 or (self._caller_commit_at > partial_since and not _only_held_words(held, self._caller_commit_text))
-                # Every poll looks back to the anchor, or as far as the VAD remembers (a hold carried through
-                # re-arms can outlast it): speech found once ends the release for good, so a burst is never split
-                # between two polls' windows.
-                or not self._caller_quiet_since(max(quiet_since, time.monotonic() - self.HOLD_QUIET_WINDOW_SECS))
+                # Extensions and re-arms keep the original anchor, even after the VAD's rolling window passes.
+                or not self._caller_quiet_since(quiet_since)
             ):
                 return False
             return True
@@ -5927,6 +5954,8 @@ class VoiceSession:
             self._hold_vad_extended_secs = 0.0
         self._hold_anchor = anchor
         release_partial_since = anchor if partial_since is None else partial_since
+        if release_partial_since != self._hold_partial_since:
+            self._hold_more_words = False
         self._hold_partial_since = release_partial_since
         # Flux has no local VAD, so the grace below would never see "the caller
         # resumed" and a dictation hold would expire between digit groups.
@@ -6978,16 +7007,16 @@ class VoiceSession:
         finally:
             hold.flushing = False
 
-    async def _handle_committed(self, text: str) -> None:
+    async def _handle_committed(self, text: str, *, created_ns: int | None = None) -> None:
         if self._closed:
             return
         self._commits_in_flight += 1
         try:
-            await self._handle_committed_inner(text)
+            await self._handle_committed_inner(text, created_ns=created_ns)
         finally:
             self._commits_in_flight -= 1
 
-    async def _handle_committed_inner(self, text: str) -> None:
+    async def _handle_committed_inner(self, text: str, *, created_ns: int | None = None) -> None:
         previous_commit_at = self._commit_event_at
         self._commit_event_at = commit_at = self._event_stamp()
         # Measured now (the VAD / partial stamps are freshest here) but only
@@ -6995,12 +7024,14 @@ class VoiceSession:
         # detector ignores mid-HOLD, or a late duplicate, must not overwrite the
         # measurement of the utterance that actually opens the turn.
         stt_latency = self._measure_stt_latency(self._commit_event_at)
-        # Any commit (endpointer-forced or provider debounce) makes a pending
-        # VAD endpoint stale — the STT segment it targeted is already closed.
-        if self._endpointer is not None:
+        # Only cancel an endpoint for the segment that just closed. A queued commit can predate the next send.
+        newer_endpoint = created_ns is not None and created_ns < self._endpoint_commit_sent_ns
+        if self._endpointer is not None and not newer_endpoint:
             self._endpointer.notify_committed()
         vad_endpointed = (
-            self._endpoint_commit_sent_at is not None and time.monotonic() - self._endpoint_commit_sent_at < 2.0
+            not newer_endpoint
+            and self._endpoint_commit_sent_at is not None
+            and time.monotonic() - self._endpoint_commit_sent_at < 2.0
         )
         predictive_endpoint = self._eager_commit or bool(
             vad_endpointed and self._endpointer is not None and self._endpointer.last_predictive
@@ -7014,20 +7045,22 @@ class VoiceSession:
                 text_preview=text[:80],
             )
         # Taken now, for this commit's own hold: another commit handled meanwhile has its own.
-        asked_at = self._commit_asked_at(max(previous_commit_at, self._empty_commit_at), commit_at)
+        asked_at = (
+            None if newer_endpoint else self._commit_asked_at(max(previous_commit_at, self._empty_commit_at), commit_at)
+        )
         commit_quiet_since = self._commit_quiet_anchor(commit_at, asked_at)
         # Words captioned after a request may be new, not this commit's: from the request on, when one went out
         # since the previous commit, even one an empty commit seemed to answer (the provider's own commit can come
         # in between: which of the two answered it is not known).
-        commit_words_since = min(
-            (
-                t
-                for t in (asked_at, self._endpoint_commit_asked_at)
-                if t is not None and previous_commit_at < t <= commit_at and commit_at - t <= self.COMMIT_ANSWER_SECS
-            ),
-            default=commit_at,
-        )
-        self._endpoint_commit_sent_at = None
+        commit_words_since = commit_quiet_since
+        endpoint_asked = self._endpoint_commit_asked_at
+        if not newer_endpoint:
+            # Keep the words anchor through empty answers. Only the next nonempty response consumes it.
+            if endpoint_asked and 0 <= commit_at - endpoint_asked <= self.COMMIT_ANSWER_SECS:
+                commit_words_since = min(commit_words_since, endpoint_asked)
+            self._endpoint_commit_asked_at = 0.0
+            self._endpoint_commit_sent_at = None
+            self._endpoint_commit_sent_ns = 0
         # Late twin of a commit we already accepted (Flux EndOfTurn after a
         # session-synthesized stale rescue, or provider double-final). The
         # active-turn refinement gate misses this once the reply has finished
@@ -7056,6 +7089,7 @@ class VoiceSession:
             self._partials_since_last_commit = 0
             return
         self._caller_commit_at, self._caller_commit_text = commit_at, text
+        self._note_hold_words(text)
         state = self._turn_state()
         state.answers_commit_request = asked_at is not None
         empty_at = getattr(self.stt, "last_empty_answer_at", None)
