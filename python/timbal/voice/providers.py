@@ -128,9 +128,10 @@ class TranscriptEvent(BaseModel):
     """
 
     def model_post_init(self, context: Any) -> None:  # noqa: ARG002
-        # Local queue ordering only. Keep the stamp out of the provider payload and event equality.
+        # Local queue ordering only. Bypass field assignment and keep this out of both the provider
+        # payload and event equality (Pydantic includes PrivateAttr values in equality).
         if self.type == "committed":
-            self._created_ns = time.perf_counter_ns()
+            object.__setattr__(self, "_created_ns", time.perf_counter_ns())
 
 
 def reported_language(value: Any) -> str | None:

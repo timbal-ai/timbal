@@ -1410,6 +1410,22 @@ class TestEmptyAnswersThatAreNot:
 
 
 class TestFiredScoreAndItsCommit:
+    @pytest.mark.parametrize("text", ["", "I want to change my order"])
+    def test_commit_stamp_is_local_even_with_strict_assignment(self, text: str) -> None:
+        class StrictTranscript(TranscriptEvent):
+            def __setattr__(self, name: str, value: object) -> None:
+                if name not in type(self).model_fields:
+                    raise ValueError(f"Undeclared attribute {name}")
+                super().__setattr__(name, value)
+
+        payload = {"type": "committed", "text": text}
+        event = StrictTranscript.model_validate(payload)
+        assert isinstance(event._created_ns, int)
+        assert event.model_copy()._created_ns == event._created_ns
+        assert event.model_dump(exclude_none=True) == payload
+        assert event == StrictTranscript.model_validate_json(event.model_dump_json())
+        assert "_created_ns" not in StrictTranscript.model_json_schema()["properties"]
+
     @pytest.mark.parametrize("earlier", [" ", "um"])
     @pytest.mark.parametrize("adapter_stamp", [False, True])
     async def test_a_queued_answer_does_not_consume_the_next_request(self, earlier: str, adapter_stamp: bool) -> None:
