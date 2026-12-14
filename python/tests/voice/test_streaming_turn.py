@@ -1829,21 +1829,36 @@ class TestHoldRelease:
         assert await VoiceSession._hold_wait(host, 5.0, True, time.monotonic()) is True
         assert reads >= 2  # the first read's verdict was not used
 
-    async def test_quiet_check_asks_the_vad_and_gives_up_when_it_cannot_tell(self) -> None:
+    async def test_quiet_check_asks_the_vad_and_gives_up_when_it_cannot_tell(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # The endpointer's own clock, moved by hand: each step at a known time, on any clock resolution (Windows
+        # before Python 3.13 ticks every 15.6 ms, so "after" read right after the speech fell in its tick).
+        from timbal.voice import endpointing as endpointing_module
+
+        clock = SimpleNamespace(now=1000.0)
+        fake_time = SimpleNamespace(**{name: getattr(time, name) for name in dir(time) if not name.startswith("_")})
+        fake_time.monotonic = lambda: clock.now
+        monkeypatch.setattr(endpointing_module, "time", fake_time)
         ep = VadEndpointer(FakeVad(), stop_silence_secs=STOP, min_speech_secs=0.064)
         rec = _Rec()
         rec.allow = False  # this test is about the VAD's memory, not commits
         ep.bind(score=rec.score, commit=rec.commit, should_commit=rec.should_commit)
         await ep.start(sample_rate=16_000)
         host = type("H", (), {"_endpointer": ep})()
-        before = time.monotonic()
+        before = clock.now
+        clock.now += 0.1
         ep.push(b"SSS")
+        clock.now += 0.1
         ep.push(b"\x00")
-        after = time.monotonic()
+        clock.now += 0.1
+        after = clock.now
         assert VoiceSession._caller_quiet_since(host, before) is False
         assert VoiceSession._caller_quiet_since(host, after) is True
+        clock.now += 0.1
         ep.push(b"S\x00")  # one frame: a breath or a click, not speech
         assert VoiceSession._caller_quiet_since(host, after) is True
+        clock.now += 0.1
         ep.push(b"S")
         assert VoiceSession._caller_quiet_since(host, after) is False
         assert (
