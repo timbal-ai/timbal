@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import time
+from array import array
 from types import SimpleNamespace
 
 from timbal.voice.livekit import LkPacedPlaybackTracker, LkPacedSource, audio_stream_to_pcm
@@ -94,7 +95,7 @@ class TestLkPacedSourceClock:
 
     def test_flush_freezes_played_axis_and_clears_libwebrtc(self) -> None:
         t = [0.0]
-        src, fake = _source(clock=lambda: t[0])
+        src, fake = _source(clock=lambda: t[0], fade_secs=0)
         src.write(b"\x01\x02" * (_FRAME_BYTES // 2) * 4)
         src._started_at = 0.0
         src._emitted_bytes = _FRAME_BYTES
@@ -107,6 +108,20 @@ class TestLkPacedSourceClock:
         assert src.played_bytes == _FRAME_BYTES
         t[0] = 100.0
         assert src.played_bytes == _FRAME_BYTES  # frozen until the next burst
+
+    def test_flush_with_fade_keeps_libwebrtc_and_freezes_played_axis(self) -> None:
+        t = [0.0]
+        src, fake = _source(clock=lambda: t[0])
+        src.write(b"\x01\x02" * (_FRAME_BYTES // 2) * 4)
+        src._started_at = 0.0
+        src._emitted_bytes = _FRAME_BYTES
+        t[0] = _LEAD_SECS + 0.02
+        assert src.flush() == 4 * _FRAME_BYTES
+        assert fake.clears == 0  # what is already captured plays on, so the fade joins it without a gap
+        assert src.buffered_bytes == 0
+        assert src.played_bytes == _FRAME_BYTES
+        t[0] = 100.0
+        assert src.played_bytes == _FRAME_BYTES
 
 
 class TestLkPacedSourcePusher:
@@ -145,8 +160,28 @@ class TestLkPacedSourcePusher:
         assert src._started_at is None
         assert src.played_bytes == _FRAME_BYTES
 
+    async def test_flush_trails_off_before_the_next_audio(self) -> None:
+        loud = array("h", [10_000] * (_FRAME_BYTES // 2)).tobytes()
+        src, fake = _source(fade_secs=0.04)  # two frames of fade
+        fake.gate = asyncio.Event()
+        src.write(loud * 5)
+        await src.start()
+        await asyncio.wait_for(fake.entered.wait(), timeout=1.0)
+        src.flush()
+        src.write(b"\x01\x02" * (_FRAME_BYTES // 2))  # the next reply
+        fake.gate.set()
+        deadline = time.monotonic() + 1.0
+        while len(fake.captured) < 4 and time.monotonic() < deadline:
+            await asyncio.sleep(0.01)
+        await src.aclose()
+        first, fade1, fade2, nxt = (array("h", c) for c in fake.captured[:4])
+        assert set(first) == {10_000}  # captured before the flush: plays on as it was
+        assert 9_000 < fade1[0] and fade1[0] > fade1[-1] > fade2[0] > fade2[-1] >= 0
+        assert bytes(nxt) == b"\x01\x02" * (_FRAME_BYTES // 2)
+        assert src._emitted_bytes == _FRAME_BYTES  # only the next reply counts
+
     async def test_flush_during_capture_does_not_count_the_frame(self) -> None:
-        src, fake = _source()
+        src, fake = _source(fade_secs=0)
         fake.gate = asyncio.Event()
         src.write(b"\x01\x02" * (_FRAME_BYTES // 2) * 2)
         await src.start()
@@ -157,6 +192,45 @@ class TestLkPacedSourcePusher:
         await src.aclose()
         assert src.played_bytes == 0
         assert fake.clears >= 1
+
+    async def test_flush_during_capture_with_fade_does_not_stack_a_second_lead(self) -> None:
+        """A fade leaves libwebrtc's queue in place. Restarting the pacing clock there queued a
+        second lead behind it, so the next reply counted as played before the caller heard it."""
+        loud = array("h", [10_000] * (_FRAME_BYTES // 2)).tobytes()
+        reply = b"\x05\x06" * (_FRAME_BYTES // 2)
+        src, fake = _source(fade_secs=0.04)
+        plays: list[tuple[float, bytes]] = []  # when libwebrtc starts playing each frame, at line rate
+        frozen: list[int] = []
+
+        async def capture_frame(frame: SimpleNamespace) -> None:
+            now = time.monotonic()
+            start = max(plays[-1][0] + 0.02, now) if plays else now
+            plays.append((start, frame.data))
+            if not frozen and sum(data == loud for _, data in plays) == 3:
+                src.flush()
+                frozen.append(src.played_bytes)
+                src.write(reply * 20)
+
+        fake.capture_frame = capture_frame  # type: ignore[method-assign]
+        await src.start()
+        await asyncio.sleep(0.1)
+        src.write(loud * 10)
+        ahead = 0
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline:
+            await asyncio.sleep(0.005)
+            if not frozen:
+                continue
+            now = time.monotonic()
+            heard = sum(
+                int(min(max((now - start) / 0.02, 0.0), 1.0) * _FRAME_BYTES) for start, data in plays if data == reply
+            )
+            if heard >= 15 * _FRAME_BYTES:
+                break
+            ahead = max(ahead, src.played_bytes - frozen[0] - heard)
+        await src.aclose()
+        assert frozen
+        assert ahead < _FRAME_BYTES
 
 
 class TestLkPacedPlaybackTracker:
@@ -169,7 +243,7 @@ class TestLkPacedPlaybackTracker:
         assert tracker.played_bytes == 0
 
     async def test_interruption_flushes(self) -> None:
-        src, fake = _source()
+        src, fake = _source(fade_secs=0)
         tracker = src.tracker
         src.write(b"\x01\x02" * _FRAME_BYTES * 4)
         tracker.on_interrupted()

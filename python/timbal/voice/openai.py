@@ -22,6 +22,7 @@ from websockets.asyncio.client import connect as ws_connect
 from websockets.exceptions import ConnectionClosed
 
 from .._openai_audio import STT_MODELS, TTS_MODELS, VOICES, is_openai_stt_model, validate_speech
+from ._tasks import reap
 from .events import VoiceUsageEvent
 from .providers import AudioInputConfig, AudioOutputConfig, SpeechToText, TextToSpeech, TranscriptEvent
 from .telephony import PcmResampler
@@ -135,6 +136,11 @@ class OpenAIRealtimeSTT(SpeechToText):
         self._pending_usage: set[str] = set()
 
     async def connect(self, config: AudioInputConfig) -> None:
+        if config.keyterms or config.languages:
+            raise ValueError(
+                "OpenAI transcription does not accept keyterms or stt_languages. "
+                "Use Deepgram Flux for vocabulary and language hints."
+            )
         await self.close()
         _validate_pcm(config)
         update = build_transcription_session(config)
@@ -296,17 +302,18 @@ class OpenAIRealtimeSTT(SpeechToText):
 
     async def close(self) -> None:
         self._closed = True
-        if self._receiver is not None:
-            self._receiver.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await self._receiver
-            self._receiver = None
-        if self._ws is not None:
-            with contextlib.suppress(Exception):
-                await self._ws.close()
-            self._ws = None
-        self._report_pending_usage()
-        self._queue.put_nowait(None)
+        receiver, self._receiver = self._receiver, None
+        try:
+            if receiver is not None:
+                receiver.cancel()
+                await reap(receiver)
+        finally:
+            self._report_pending_usage()
+            self._queue.put_nowait(None)
+            ws, self._ws = self._ws, None
+            if ws is not None:
+                with contextlib.suppress(Exception):
+                    await ws.close()
 
 
 def _valid_usage(usage: Any) -> bool:

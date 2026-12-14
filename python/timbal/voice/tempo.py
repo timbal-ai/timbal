@@ -17,10 +17,11 @@ instead of sitting in the filter until the next sentence.
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import fractions
 import math
 from collections.abc import AsyncIterable, AsyncIterator
+
+from ._tasks import close_audio_source
 
 FRAME_MS = 20
 MAX_BUFFER_MS = 50
@@ -249,12 +250,7 @@ async def change_tempo(
             for out in _blocks(engine, buf, frame_n, cap_n, force=False):
                 yield out
     finally:
-        if pending is not None and not pending.done():
-            pending.cancel()
-            with contextlib.suppress(asyncio.CancelledError, StopAsyncIteration):
-                await pending
-        close = getattr(agen, "aclose", None)
-        if close is not None:
-            with contextlib.suppress(Exception):
-                await close()
-        engine.close()
+        try:
+            await close_audio_source(agen, pending)
+        finally:
+            engine.close()

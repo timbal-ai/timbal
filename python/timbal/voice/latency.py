@@ -25,7 +25,7 @@ This is the same interval other cascaded pipelines already publish:
   https://docs.livekit.io/agents/build/metrics/
 
 ``speech_end_source="vad"`` is the back-dated last speech frame, comparable to
-both of those. ``"partial"`` is the last interim transcript, which already
+both of those. ``"partial"`` is the last interim transcript that changed the words, which already
 includes some provider delay, so that sample reads low. Event turns (a greeting
 or a session event, with no caller silence) are excluded; Pipecat reports that
 connect-to-first-speech number on a separate callback.
