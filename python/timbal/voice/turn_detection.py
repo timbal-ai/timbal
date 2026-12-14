@@ -100,6 +100,9 @@ class TurnState(BaseModel):
     answers_commit_request: bool | None = None
     """The commit being decided answers a commit request sent since the previous commit (an endpoint the session
     asked for), or not (one the provider made by itself). ``None``: not known."""
+    empty_answer_at: float | None = None
+    """Monotonic time the transcriber last answered a commit request with nothing and passed on no commit
+    (``last_empty_answer_at``: Scribe, Nova, OpenAI). ``None``: never, or not known."""
 
 
 class PartialDecision(StrEnum):
@@ -2321,7 +2324,8 @@ class StreamingAudioTurnDetector(LocalAudioTurnDetector):
         # by itself meanwhile leaves it to that answer.
         fired = None
         if self._stream is not None and state.answers_commit_request is not False:
-            fired = self._stream.take_fired()
+            # Not one fired before a request the transcriber answered with nothing: that pause got no commit.
+            fired = self._stream.take_fired(answered_empty_at=state.empty_answer_at)
         token = _STREAMING_COMMIT.set(_StreamingCommit(fired=fired))
         try:
             decision = await super().on_committed(text, state)

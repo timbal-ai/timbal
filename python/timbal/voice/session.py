@@ -7056,6 +7056,8 @@ class VoiceSession:
         self._caller_commit_at, self._caller_commit_text = commit_at, text
         state = self._turn_state()
         state.answers_commit_request = asked_at is not None
+        empty_at = getattr(self.stt, "last_empty_answer_at", None)
+        state.empty_answer_at = empty_at if isinstance(empty_at, float) else None
         # Captured before the detector await. A resume can discard the attempt
         # while ``on_committed`` yields, and the decision was scored against
         # this utterance.

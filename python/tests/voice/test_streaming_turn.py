@@ -675,8 +675,9 @@ class FakeStream:
     def clear_fired(self) -> None:
         self.fired = None
 
-    def take_fired(self) -> float | None:
+    def take_fired(self, *, answered_empty_at: float | None = None) -> float | None:
         p, self.fired = self.fired, None
+        self.answered_empty_at = answered_empty_at
         return p
 
     async def close(self) -> None:
@@ -719,6 +720,13 @@ class TestStreamingAudioTurnDetector:
         answer = await det.on_committed("I want to change my order", _state(answers_commit_request=True))
         assert answer.action is CommitAction.NEW_TURN
         assert stream.fired is None
+        await det.close()
+
+    async def test_the_detector_passes_on_when_its_request_got_nothing(self) -> None:
+        det, stream = await _detector(0.2)
+        det.anytime_fired(0.8)
+        await det.on_committed("I want to change my order", _state(answers_commit_request=True, empty_answer_at=12.5))
+        assert stream.answered_empty_at == 12.5
         await det.close()
 
     async def test_unfinished_audio_holds_and_may_be_released(self) -> None:
@@ -1266,6 +1274,141 @@ class _EmptyAnswerSTT(EndpointSTT):
             yield item
 
 
+class TestFiredLatch:
+    def _stream(self) -> TurnMiniStream:
+        stream = TurnMiniStream.__new__(TurnMiniStream)
+        stream._fired = None
+        return stream
+
+    def test_a_score_fired_before_a_request_answered_with_nothing_decides_no_later_commit(self) -> None:
+        stream = self._stream()
+        stream.mark_fired(0.9)
+        fired_at = stream._fired[1]
+        assert stream.take_fired(answered_empty_at=fired_at + 0.05) is None  # its request got nothing back
+        stream.mark_fired(0.9)
+        assert stream.take_fired(answered_empty_at=stream._fired[1]) is None  # the same clock tick counts too
+
+    def test_an_empty_answer_before_the_fire_leaves_the_score(self) -> None:
+        stream = self._stream()
+        stream.mark_fired(0.9)
+        assert stream.take_fired(answered_empty_at=stream._fired[1] - 0.5) == 0.9
+        stream.mark_fired(0.7)
+        assert stream.take_fired() == 0.7
+
+
+class TestEmptyAnswersAreReported:
+    def test_scribe(self) -> None:
+        from timbal.voice.elevenlabs import ElevenLabsRealtimeSTT
+
+        stt = ElevenLabsRealtimeSTT()
+        assert stt.last_empty_answer_at is None
+        stt._empty_answer_at = 10.5
+        assert stt.last_empty_answer_at == 10.5
+
+    async def test_nova_finalize_with_no_words(self) -> None:
+        from timbal.voice.deepgram import DeepgramNovaSTT
+
+        stt = DeepgramNovaSTT(api_key="test")
+        assert stt.last_empty_answer_at is None
+        final = {"type": "Results", "is_final": True, "channel": {"alternatives": [{"transcript": ""}]}}
+        await stt._handle_message({**final, "from_finalize": False})
+        assert stt.last_empty_answer_at is None  # an empty final of its own answers no request
+        before = time.monotonic()
+        await stt._handle_message({**final, "from_finalize": True})
+        assert stt.last_empty_answer_at is not None and stt.last_empty_answer_at >= before
+        assert stt._queue.empty()
+
+    async def test_nova_finalize_with_words_is_a_commit(self) -> None:
+        from timbal.voice.deepgram import DeepgramNovaSTT
+
+        stt = DeepgramNovaSTT(api_key="test")
+        final = {"type": "Results", "is_final": True, "from_finalize": True}
+        await stt._handle_message({**final, "channel": {"alternatives": [{"transcript": "hello"}]}})
+        assert stt.last_empty_answer_at is None
+        assert (await stt._queue.get()).type == "committed"
+
+    async def test_openai_commit_with_nothing_to_send(self) -> None:
+        from timbal.voice.openai import OpenAIRealtimeSTT
+
+        stt = OpenAIRealtimeSTT(api_key="test")
+        stt._ws, stt._closed = object(), False  # connected
+        assert stt.last_empty_answer_at is None
+        await stt.commit()  # no audio since the last commit
+        first = stt.last_empty_answer_at
+        assert first is not None
+        stt._uncommitted_bytes = 10  # less than the API's 100 ms minimum
+        await stt.commit()
+        assert stt.last_empty_answer_at is not None and stt.last_empty_answer_at >= first
+
+    def test_openai_empty_commit_error_and_empty_transcript(self) -> None:
+        from timbal.voice.openai import OpenAIRealtimeSTT
+
+        stt = OpenAIRealtimeSTT(api_key="test")
+        stt._commit_ids.append("timbal_commit_1")
+        stt._handle_message(
+            {"type": "error", "error": {"code": "input_audio_buffer_commit_empty", "event_id": "timbal_commit_1"}}
+        )
+        first = stt.last_empty_answer_at
+        assert first is not None
+        stt._handle_message({"type": "input_audio_buffer.committed", "item_id": "a"})
+        stt._handle_message(
+            {"type": "conversation.item.input_audio_transcription.completed", "item_id": "a", "transcript": " "}
+        )
+        assert stt.last_empty_answer_at is not None and stt.last_empty_answer_at >= first
+        assert stt._queue.empty()
+
+
+class TestEmptyAnswersThatAreNot:
+    def test_openai_server_vad_commit_answers_for_ours(self) -> None:
+        # The server's VAD committed the pause first: our commit gets commit_empty, the server's item brings the words.
+        from timbal.voice.openai import OpenAIRealtimeSTT
+
+        stt = OpenAIRealtimeSTT(api_key="test")
+        stt._handle_message({"type": "input_audio_buffer.committed", "item_id": "srv1"})
+        stt._commit_ids.append("timbal_commit_1")
+        stt._handle_message(
+            {"type": "error", "error": {"code": "input_audio_buffer_commit_empty", "event_id": "timbal_commit_1"}}
+        )
+        assert stt.last_empty_answer_at is None
+        stt._handle_message(
+            {
+                "type": "conversation.item.input_audio_transcription.completed",
+                "item_id": "srv1",
+                "transcript": "I'd like to book a table for two.",
+            }
+        )
+        assert stt.last_empty_answer_at is None
+        assert stt._queue.get_nowait().text == "I'd like to book a table for two."
+
+    async def test_scribe_skipping_a_request_answers_it_with_nothing(self) -> None:
+        from timbal.voice.elevenlabs import ElevenLabsRealtimeSTT
+
+        class _WS:
+            async def send(self, message: str) -> None:
+                raise AssertionError("a skipped commit sends nothing")
+
+        stt = ElevenLabsRealtimeSTT()
+        stt._ws = _WS()
+        stt._committed_at = time.monotonic()  # Scribe just committed by itself
+        await stt.commit()
+        assert stt.last_empty_answer_at is not None and stt.last_empty_answer_at >= stt._committed_at
+        assert stt.last_commit_requested_at is None  # the session's request matching is unchanged
+
+    async def test_scribe_skipping_while_a_request_waits_reports_nothing(self) -> None:
+        from timbal.voice.elevenlabs import ElevenLabsRealtimeSTT
+
+        class _WS:
+            async def send(self, message: str) -> None:
+                raise AssertionError("a skipped commit sends nothing")
+
+        stt = ElevenLabsRealtimeSTT()
+        stt._ws = _WS()
+        stt._commit_requested_at = time.monotonic()  # its answer brings this pause's words
+        await stt.commit()
+        assert stt.last_empty_answer_at is None
+        assert stt.last_commit_requested_at == stt._commit_requested_at
+
+
 class TestFiredScoreAndItsCommit:
     async def test_a_request_answered_with_nothing_leaves_no_score(self) -> None:
         # The endpointer ended the pause on 0.9 and asked for a commit, which came back empty: that score must not
@@ -1282,6 +1425,28 @@ class TestFiredScoreAndItsCommit:
             await _until(lambda: session._empty_commit_at > 0)
             assert fired == [0.9] and stt.commit_calls == 1
             assert model.stream_obj.fired is None
+        finally:
+            await stop()
+
+    async def test_the_session_passes_on_the_transcribers_empty_answers(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        seen: list[float | None] = []
+        original = StreamingAudioTurnDetector.on_committed
+
+        async def spy(self, text, state):
+            seen.append(state.empty_answer_at)
+            return await original(self, text, state)
+
+        monkeypatch.setattr(StreamingAudioTurnDetector, "on_committed", spy)
+        stt = EndpointSTT()
+        stt.last_empty_answer_at = 3.25  # a request Scribe answered with nothing earlier
+        model = FakeStreamModel(0.9)
+        det = StreamingAudioTurnDetector(
+            audio_eou=model, anytime_min_silence_secs=0.15, anytime_max_silence_secs=2.0, anytime_poll_secs=0.02
+        )
+        session, stt, events, stop = await _session(det, "I want to change my order", stt=stt)
+        try:
+            await _until(lambda: len(seen) == 1)
+            assert seen == [3.25]
         finally:
             await stop()
 

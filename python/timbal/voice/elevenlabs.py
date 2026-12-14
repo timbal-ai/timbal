@@ -252,6 +252,7 @@ class ElevenLabsRealtimeSTT(SpeechToText):
         self._turn_commit_sent = False
         self._commit_requested_at = 0.0
         self._empty_answer_at = 0.0
+        self._skipped_commit_at = 0.0  # a request of the session's sent as no commit: nothing answers it
         self._committed_at = 0.0
         self._partial_text, self._partial_text_since = "", 0.0
         self._silence_ceiling = 1.5
@@ -347,6 +348,12 @@ class ElevenLabsRealtimeSTT(SpeechToText):
             return None  # none, or one Scribe answered with nothing: the next commit is its own
         return self._commit_requested_at
 
+    @property
+    def last_empty_answer_at(self) -> float | None:
+        """Monotonic time of the last commit request Scribe answered with nothing, passed on as no commit: a pause
+        score fired before it ended a pause that got no commit, and decides no later one."""
+        return max(self._empty_answer_at, self._skipped_commit_at) or None
+
     def _commit_too_soon(self, now: float) -> bool:
         """A commit now would follow the previous one too closely.
 
@@ -370,6 +377,9 @@ class ElevenLabsRealtimeSTT(SpeechToText):
             if self._commit_too_soon(now):
                 logger.info("el_stt_commit_skipped", reason="too close to the previous commit")
                 commit = False
+                if self._commit_requested_at <= max(self._committed_at, self._empty_answer_at):
+                    # No earlier request is still waiting for the words of this pause: nothing answers this one.
+                    self._skipped_commit_at = now
             else:
                 self._commit_requested_at = now
         if not raw and not commit:

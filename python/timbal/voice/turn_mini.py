@@ -353,9 +353,13 @@ class TurnMiniStream:
     def clear_fired(self) -> None:
         self._fired = None
 
-    def take_fired(self) -> float | None:
+    def take_fired(self, *, answered_empty_at: float | None = None) -> float | None:
+        """The score that ended the pause, used once; ``None`` once stale, or fired at or before
+        ``answered_empty_at``, when its commit request got nothing back."""
         fired, self._fired = self._fired, None
         if fired is None or time.monotonic() - fired[1] > FIRED_TTL_SECS:
+            return None
+        if answered_empty_at is not None and fired[1] <= answered_empty_at:
             return None
         return fired[0]
 
