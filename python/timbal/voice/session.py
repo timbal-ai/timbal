@@ -5523,9 +5523,11 @@ class VoiceSession:
                         await self._handle_provider_prediction(event)
                 elif event.type == "committed" and event.text.strip():
                     self._note_heard_language(event.language, event.text)
-                    await self._handle_provider_commit(
-                        event.text.strip(), created_ns=getattr(event, "_created_ns", None)
-                    )
+                    text = event.text.strip()
+                    if getattr(self.turn_detector, "streams_audio_eou", False):
+                        await self._handle_provider_commit(text, created_ns=getattr(event, "_created_ns", None))
+                    else:
+                        await self._handle_provider_commit(text)
                 elif event.type == "committed":
                     # The STT loop can be busy while the endpointer sends another request. A reply already
                     # queued then neither answers that request nor clears the score that triggered it.

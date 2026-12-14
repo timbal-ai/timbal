@@ -1410,6 +1410,28 @@ class TestEmptyAnswersThatAreNot:
 
 
 class TestFiredScoreAndItsCommit:
+    @pytest.mark.parametrize("mode", ["local", "provider", "local_streaming"])
+    async def test_only_streaming_commits_pass_queue_timestamps(self, mode: str) -> None:
+        from unittest.mock import AsyncMock
+
+        stt = EndpointSTT()
+        session = VoiceSession(
+            agent=Agent(name="t", model=TestModel(responses=["Sure."]), tools=[]),
+            stt=stt,
+            tts=_SilentTTS(),
+            turn_detector=mode,
+        )
+        commit = AsyncMock()
+        session._handle_provider_commit = commit
+        event = TranscriptEvent(type="committed", text="Hello there.")
+        stt._queue.put_nowait(event)
+        stt._queue.put_nowait(None)
+        await asyncio.wait_for(session._process_stt_events(), timeout=3.0)
+        if mode == "local_streaming":
+            commit.assert_awaited_once_with(event.text, created_ns=event._created_ns)
+        else:
+            commit.assert_awaited_once_with(event.text)
+
     @pytest.mark.parametrize("text", ["", "I want to change my order"])
     def test_commit_stamp_is_local_even_with_strict_assignment(self, text: str) -> None:
         class StrictTranscript(TranscriptEvent):
