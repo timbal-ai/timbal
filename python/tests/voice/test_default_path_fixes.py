@@ -11,11 +11,13 @@ from __future__ import annotations
 import asyncio
 import time
 from contextlib import aclosing
+from types import SimpleNamespace
 
 import pytest
 from timbal import Agent
 from timbal.core.test_model import TestModel
 from timbal.voice import TranscriptEvent, VoiceSession, VoiceSessionEvent
+from timbal.voice import session as voice_session_module
 from timbal.voice.turn_detection import (
     CommitAction,
     CommitDecision,
@@ -107,7 +109,25 @@ async def _until(predicate, timeout: float = 5.0) -> None:
         await asyncio.sleep(0.01)
 
 
+# Windows' ``time.monotonic()`` before Python 3.13 ticks every 15.6 ms; 100 ms makes a shared tick certain anywhere.
+COARSE_TICK = 0.1
+
+
+def _session_now() -> float:
+    """The session's clock: coarse in the ``coarse_clock`` run."""
+    return voice_session_module.time.monotonic()
+
+
 class TestDroppedCommitDuringAHold:
+    @pytest.fixture(autouse=True, params=["clock", "coarse_clock"])
+    def _session_clock(self, request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch) -> None:
+        """Also with the session's clock in coarse ticks, as on Windows with Python 3.11/3.12 (asyncio's timers
+        untouched): what the test writes into the session is read from that clock too, as the session's own is."""
+        if request.param == "coarse_clock":
+            coarse = SimpleNamespace(**{name: getattr(time, name) for name in dir(time) if not name.startswith("_")})
+            coarse.monotonic = lambda: time.monotonic() // COARSE_TICK * COARSE_TICK
+            monkeypatch.setattr(voice_session_module, "time", coarse)
+
     async def _deadline_after_drop(self, reason: str) -> tuple[float, float, float | None]:
         """The hold's deadline set just before the drop, and the one after it (anchors in ``self.anchors``)."""
         detector = _HoldThenDrop(reason)
@@ -131,7 +151,7 @@ class TestDroppedCommitDuringAHold:
             await stt.inject(TranscriptEvent(type="committed", text="I would like to change the"))
             await _until(lambda: session._held_user_text is not None and session._hold_task is not None)
             # As if most of the hold had already gone by: 2 s of the 30 left.
-            session._hold_deadline = time.monotonic() + 2.0
+            session._hold_deadline = _session_now() + 2.0
             result["before"] = session._hold_deadline
             result["anchor_before"] = session._hold_anchor
             hold = session._hold_task
@@ -211,8 +231,9 @@ class TestDroppedCommitDuringAHold:
             try:
                 held_anchor = session._hold_anchor
                 # Partials extended the hold past its deadline: the caller is speaking now.
-                session._hold_deadline = time.monotonic() - 1.0
-                session._last_partial_at = time.monotonic()
+                session._hold_deadline = _session_now() - 1.0
+                # Stamped as the session stamps a partial: after the held commit even in the same clock tick.
+                session._last_partial_at = session._event_stamp()
                 await stt.inject(TranscriptEvent(type="committed", text="mm"))
                 await _until(lambda: session.turn_detector.n == 2)
                 # Either the re-armed hold sees the caller's speech, or it expires into a turn.
