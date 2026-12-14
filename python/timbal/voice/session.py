@@ -5889,6 +5889,7 @@ class VoiceSession:
         quiet_since: float | None = None,
         partial_since: float | None = None,
         continues: bool = False,
+        deadline: float | None = None,
     ) -> None:
         """Defer starting a turn until more speech arrives or ``timeout_secs`` elapses.
 
@@ -5900,13 +5901,14 @@ class VoiceSession:
         ``partial_since``: re-arming the same fragment, the commit it was first held on: words captioned after that
         commit stop the release even when a commit of theirs was ignored meanwhile.
         ``continues``: the hold armed last goes on (a commit dropped while it ran): speech since its own commit
-        still extends it, and its VAD extension budget is not given back.
+        still extends it, and its VAD extension budget is not given back. ``deadline``: the ``_hold_deadline`` the
+        caller computed ``timeout_secs`` from, kept as it is (a second clock read would move it by a tick).
         """
         self._cancel_hold()
         self._held_user_text = text
         self._hold_armed_timeout_secs = timeout_secs
         self._hold_release_for = text if release_on_audio else None
-        self._hold_deadline = time.monotonic() + timeout_secs
+        self._hold_deadline = time.monotonic() + timeout_secs if deadline is None else deadline
         self._stamp_taken_commit()
         if quiet_since is None:
             quiet_since = self._commit_quiet_anchor(
@@ -7212,10 +7214,12 @@ class VoiceSession:
                 # starts again. Anything else dropped (noise, an echo, a hallucination with no voice behind it) is
                 # not: the hold goes on as it was, with its deadline and what it measures resumed speech from, so a
                 # run of them neither keeps the turn from starting nor ends a hold the caller's speech extended.
-                timeout = full
+                timeout, deadline = full, None
                 continues = decision.reason not in _HOLD_RESTARTING_DROPS and self._hold_deadline > 0
                 if continues:
-                    timeout = max(0.0, min(full, self._hold_deadline - time.monotonic()))
+                    now = time.monotonic()
+                    deadline = max(now, min(self._hold_deadline, now + full))
+                    timeout = deadline - now
                 await self._arm_hold(
                     self._held_user_text,
                     timeout,
@@ -7225,6 +7229,7 @@ class VoiceSession:
                     quiet_since=self._hold_quiet_since,
                     partial_since=self._hold_partial_since,
                     continues=continues,
+                    deadline=deadline,
                 )
                 self._hold_armed_timeout_secs = full
             else:
