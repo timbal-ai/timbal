@@ -184,8 +184,8 @@ class TestDroppedCommitDuringAHold:
     @pytest.mark.parametrize("reason", ["noise", "echo", "hallucination_no_vad", "garbage"])
     async def test_a_dropped_commit_keeps_the_deadline(self, reason: str) -> None:
         before, after, armed = await self._deadline_after_drop(reason)
-        # Re-armed with what was left, not with the full 30 s.
-        assert after <= before + 0.05
+        # Re-armed with what was left, not with the full 30 s: the same deadline, on any clock resolution.
+        assert after == before
         # The full timeout stays the hold's own, for the next re-arm.
         assert armed == 30.0
         # Speech since the held fragment still extends it: measured from its own commit, not the dropped one.
