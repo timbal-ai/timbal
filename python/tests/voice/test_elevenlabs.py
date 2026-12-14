@@ -466,6 +466,64 @@ class TestScribeTurnCommitAfterACommit:
     """What the probability rule does with the words after a Scribe commit."""
 
     @pytest.mark.parametrize("commit", list(_SCRIBE_COMMITS.values()), ids=list(_SCRIBE_COMMITS))
+    async def test_a_replayed_tail_does_not_commit_the_next_utterance(self, scribe, commit) -> None:
+        ws, clock = scribe
+        await ws.deliver({**commit, "text": "Eso es todo. Adiós."})
+        clock.now += 1.15
+        # On the live websocket this requested a commit in the middle of "Espera, una cosa más".
+        await ws.deliver(_partial("Adiós.", 0.83))
+        assert ws.commits() == 0
+        clock.now += 0.18
+        await ws.deliver(_partial("Espera.", 0.1))
+        clock.now += 0.7
+        await ws.deliver(_partial("Espera, una cosa más.", 0.82))
+        assert ws.commits() == 1
+
+    async def test_a_real_repeat_of_the_last_word_can_still_commit(self, scribe) -> None:
+        ws, clock = scribe
+        await ws.deliver({"message_type": "committed_transcript", "text": "I said yes."})
+        clock.now += 1.5
+        await ws.deliver(_partial("Yes!", 0.91))
+        assert ws.commits() == 0
+        clock.now += 0.2
+        await ws.deliver(_partial("Yes!", 0.94))
+        assert ws.commits() == 1
+
+    async def test_an_empty_reply_does_not_replace_the_last_spoken_words(self, scribe) -> None:
+        ws, clock = scribe
+        await ws.deliver({"message_type": "committed_transcript", "text": "Eso es todo. Adiós."})
+        await ws.deliver({"message_type": "committed_transcript_with_timestamps", "text": "Eso es todo. Adiós."})
+        await ws.deliver({"message_type": "committed_transcript", "text": ""})
+        clock.now += 1.25
+        await ws.deliver(_partial("ADiÓS", 0.91))
+        assert ws.commits() == 0
+
+    async def test_the_tail_must_start_on_a_word_boundary(self, scribe) -> None:
+        ws, clock = scribe
+        await ws.deliver({"message_type": "committed_transcript", "text": "Play the piano."})
+        clock.now += 1.5
+        await ws.deliver(_partial("No.", 0.91))
+        assert ws.commits() == 1
+
+    async def test_a_low_score_resets_confirmation_of_a_replayed_phrase(self, scribe) -> None:
+        ws, clock = scribe
+        await ws.deliver({"message_type": "committed_transcript", "text": "D'acord, fins demà."})
+        clock.now += 1.25
+        for score in (0.9, 0.2, 0.8):
+            await ws.deliver(_partial("Fins demà!", score))
+        assert ws.commits() == 0
+        await ws.deliver(_partial("Fins demà!", 0.8))
+        assert ws.commits() == 1
+
+    async def test_manual_commit_strategy_has_no_vad_backstop(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        extra = {"commit_strategy": "manual", "turn_commit_threshold": 0.75}
+        frames = [{"message_type": "committed_transcript", "text": "I said yes."}]
+        _, stt = await asyncio.wait_for(_commits_sent(monkeypatch, frames, extra), timeout=5)
+        stt._committed_at -= 2.0
+        await asyncio.wait_for(stt._maybe_commit_on_turn_probability("Yes.", 0.9), timeout=5)
+        assert sum(json.loads(frame)["commit"] for frame in stt._ws.sent) == 1
+
+    @pytest.mark.parametrize("commit", list(_SCRIBE_COMMITS.values()), ids=list(_SCRIBE_COMMITS))
     async def test_the_same_words_again_are_new_speech(self, scribe, commit) -> None:
         """A caller answering "Yes." twice: the second is not words stable since the first."""
         ws, clock = scribe
@@ -1059,7 +1117,7 @@ async def test_stream_flush_is_idempotent_until_more_text_is_fed(tts_factory):
     await stream.flush()
     assert ws.sent == sent
     await stream.end()
-    assert ws.sent[len(sent):] == [{"context_id": "ctx_1", "close_context": True}]
+    assert ws.sent[len(sent) :] == [{"context_id": "ctx_1", "close_context": True}]
 
 
 async def test_stream_drain_waits_for_all_flushed_audio_to_reach_consumer(tts_factory):

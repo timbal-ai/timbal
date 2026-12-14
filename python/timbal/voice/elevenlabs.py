@@ -17,6 +17,7 @@ import base64
 import contextlib
 import json
 import os
+import re
 import time
 from collections.abc import AsyncIterator
 from typing import Any
@@ -250,6 +251,7 @@ class ElevenLabsRealtimeSTT(SpeechToText):
         self._turn_commit_hits = 0
         self._turn_commit_text = ""
         self._turn_commit_sent = False
+        self._last_commit_words: list[str] | None = None
         self._commit_requested_at = 0.0
         self._committed_at = 0.0
         self._partial_text, self._partial_text_since = "", 0.0
@@ -273,6 +275,8 @@ class ElevenLabsRealtimeSTT(SpeechToText):
         self._turn_commit_threshold = float(threshold) if threshold else None
         self._turn_commit_partials = max(1, int(extra.pop("turn_commit_partials", 1)))
         self._turn_commit_hits, self._turn_commit_text, self._turn_commit_sent = 0, "", False
+        # A manual session may rely entirely on this rule. Only defer a replay if Scribe's VAD can also commit.
+        self._last_commit_words = [] if commit_strategy == "vad" and self._turn_commit_threshold is not None else None
         self._partial_text, self._partial_text_since = "", 0.0
         self._silence_ceiling = float(extra.get("vad_silence_threshold_secs") or 1.5)
         if self._turn_commit_threshold is not None and commit_strategy == "turn_prediction":
@@ -418,6 +422,13 @@ class ElevenLabsRealtimeSTT(SpeechToText):
         self._turn_commit_hits += 1
         if self._turn_commit_hits < self._turn_commit_partials:
             return
+        # A partial can replay just the tail of the previous commit. After "Eso es todo. Adiós.",
+        # a high-scoring "Adiós." committed the caller's next sentence at "Espera." Require a second
+        # hit on a proper suffix. A whole answer repeated ("Yes." twice) still qualifies immediately.
+        if self._turn_commit_hits == 1 and self._last_commit_words:
+            words = re.findall(r"\w+", text.casefold())
+            if 0 < len(words) < len(self._last_commit_words) and words == self._last_commit_words[-len(words) :]:
+                return
         self._turn_commit_sent = True
         logger.info("el_stt_turn_commit", turn_probability=probability, threshold=threshold, text_preview=text[:80])
         await self._flush_audio(commit=True)
@@ -429,6 +440,11 @@ class ElevenLabsRealtimeSTT(SpeechToText):
         # A caller who says the same words again ("Yes." after "Yes.") is new
         # speech: their stable time starts now, not at the last utterance.
         self._partial_text, self._partial_text_since = "", 0.0
+
+    def _remember_commit(self, text: str) -> None:
+        """Only remember words delivered to the session. Empty replies and timestamp twins add no words."""
+        if self._last_commit_words is not None:
+            self._last_commit_words = re.findall(r"\w+", text.casefold())
 
     async def _receive_loop(self) -> None:
         assert self._ws is not None
@@ -464,6 +480,7 @@ class ElevenLabsRealtimeSTT(SpeechToText):
                     self._untimed_commit = None if is_twin else (text or None)
                     self._turn_committed()
                     if text and not is_twin:
+                        self._remember_commit(text)
                         await self._queue.put(TranscriptEvent(type="committed", text=text))
 
                 elif mt == "committed_transcript_with_timestamps":
@@ -479,6 +496,7 @@ class ElevenLabsRealtimeSTT(SpeechToText):
                     self._turn_committed()
                     if text and text != already_committed:
                         self._timed_commit = text
+                        self._remember_commit(text)
                         await self._queue.put(TranscriptEvent(type="committed", text=text, language=language))
                     elif text and language:
                         # Both options on: the language is named after the commit went out.
