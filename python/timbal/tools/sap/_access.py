@@ -308,7 +308,14 @@ class SAPAccess(BaseModel):
             ) or (isinstance(exc, httpx.TimeoutException) and not isinstance(exc, httpx.PoolTimeout))
             if isinstance(exc, PlatformError):
                 http_status = exc.status_code
-                upstream = http_status is not None and (http_status == 429 or http_status >= 500)
+                # The tool proxy raises PlatformError without a response status on
+                # deadline expiry. A sanitized proposal error retains the original
+                # exception as its context. Local pool exhaustion remains local.
+                original = exc.__context__ if isinstance(exc.__context__, PlatformError) else exc
+                if http_status is None:
+                    upstream = not isinstance(original.__cause__, httpx.PoolTimeout)
+                else:
+                    upstream = http_status in (408, 429) or http_status >= 500
             if admitted and upstream:
                 with self._lock:
                     self._failures += 1

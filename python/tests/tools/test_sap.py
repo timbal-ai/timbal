@@ -1124,6 +1124,34 @@ async def test_bound_read_enforces_local_and_requested_page_sizes(backend, monke
         await tool.handler()
 
 
+@pytest.mark.parametrize("proposal", [False, True])
+@pytest.mark.parametrize("timeout", [httpx.ReadTimeout, httpx.PoolTimeout])
+async def test_bound_proxy_deadlines_are_distinct_from_local_pool_exhaustion(proposal, timeout, monkeypatch):
+    async def unavailable(*_args, **_kwargs):
+        raise PlatformError("private-status") from timeout("private-status")
+
+    access = SAPAccess(failure_threshold=1)
+    proxy = AsyncMock(side_effect=unavailable)
+    monkeypatch.setattr("timbal.tools.sap._bound.execute_tool_proxy", proxy)
+    if proposal:
+        tool = SAPBoundStatusUpdate(integration="1", operation="orders", access=access)
+    else:
+        tool = SAPBoundRead(integration="1", operation="orders", backend="odata", access=access)
+    params = _STATUS if proposal else {}
+    with pytest.raises(PlatformError) as err:
+        await tool.handler(**params)
+    if proposal:
+        assert "private-status" not in str(err.value)
+    if timeout is httpx.PoolTimeout:
+        with pytest.raises(PlatformError):
+            await tool.handler(**params)
+        assert proxy.await_count == 2
+    else:
+        with pytest.raises(RuntimeError, match="cooling"):
+            await tool.handler(**params)
+        proxy.assert_awaited_once()
+
+
 async def test_local_failures_do_not_open_the_upstream_circuit(access):
     access.failure_threshold = 1
     for exc in (
