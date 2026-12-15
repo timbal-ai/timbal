@@ -1,6 +1,7 @@
 """SAP HANA Cloud and published ABAP SQL service bindings."""
 
 import base64
+import ipaddress
 import os
 import re
 from collections.abc import Callable
@@ -10,6 +11,7 @@ from decimal import Decimal
 from typing import Annotated, Any, Literal
 
 from pydantic import Field, SecretStr, model_validator
+from pydantic.json_schema import SkipJsonSchema
 
 from ...platform.integrations import Integration
 from ._access import Ref, SAPCall, SAPTool, Scalar, json_size, parse_host
@@ -90,6 +92,8 @@ class _HANATool(SAPTool):
     password: SecretStr | None = Field(default=None, exclude=True)
     # A ``sap_hana`` connection holding host, user and password.
     integration: Annotated[str, Integration("sap_hana")] | None = None
+    # An optional deployment resolver selects a permitted IP on the same thread that connects.
+    resolve_address: SkipJsonSchema[Callable[[str], str] | None] = Field(default=None, exclude=True, repr=False)
 
     @model_validator(mode="after")
     def _check_credential_source(self):
@@ -123,9 +127,18 @@ class _HANATool(SAPTool):
                 raise ImportError("Install SAP's hdbcli package to use HANA Cloud tools.") from exc
             call.check_active()
             timeout_ms = self.access.timeout_seconds * 1_000
+            address = host
+            tls_names = {}
+            if self.resolve_address is not None:
+                if not host or "*" in host:
+                    raise ValueError("A concrete HANA host is required for certificate validation.")
+                # Never let the driver resolve the name again. Keep the original DNS name for TLS.
+                address = str(ipaddress.ip_address(self.resolve_address(host)))
+                tls_names = {"sslSNIHostname": host, "sslHostNameInCertificate": host}
+                call.check_active()
             with closing(
                 dbapi.connect(
-                    address=host,
+                    address=address,
                     port=443,
                     user=user,
                     password=password,
@@ -134,6 +147,7 @@ class _HANATool(SAPTool):
                     sslMinProtocolVersion="TLS12",
                     connectTimeout=timeout_ms,
                     communicationTimeout=timeout_ms,
+                    **tls_names,
                 )
             ) as conn:
                 conn.setautocommit(False)

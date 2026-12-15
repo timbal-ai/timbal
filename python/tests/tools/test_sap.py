@@ -160,6 +160,7 @@ async def test_hana_framework_entrypoint_pagination(access, hana):
     assert (options["address"], options["user"], options["password"]) == ("hana.example", "tech", "test")
     assert (options["port"], options["encrypt"], options["sslValidateCertificate"]) == (443, True, True)
     assert options["sslMinProtocolVersion"] == "TLS12"
+    assert "sslSNIHostname" not in options and "sslHostNameInCertificate" not in options
     # APPLICATION names the tool; no end user is invented for APPLICATIONUSER.
     assert [c.args for c in connection.setclientinfo.call_args_list] == [("APPLICATION", "sap_hana_read")]
     assert cursor.execute.call_args_list[0].args == ("SET TRANSACTION READ ONLY",)
@@ -171,6 +172,33 @@ async def test_hana_framework_entrypoint_pagination(access, hana):
     assert r.metadata["sap"] == {"selected_by": "workflow", "route": "hana_view", "object": '"REPORTING"."OPEN_ORDERS"'}
     cursor.close.assert_called_once()
     connection.close.assert_called_once()
+
+
+async def test_hana_resolves_once_in_the_worker_and_verifies_the_original_host(access, hana):
+    event_loop_thread = threading.get_ident()
+    calls = []
+
+    def resolve(host):
+        calls.append((host, threading.get_ident()))
+        return "192.0.2.1"
+
+    tool = hana_tool(access, resolve_address=resolve)
+    assert "resolve_address" not in tool.model_dump()
+    await tool.handler()
+    [(host, thread)] = calls
+    assert host == "hana.example" and thread != event_loop_thread
+    options = hana[0].call_args.kwargs
+    assert options["address"] == "192.0.2.1"
+    assert options["sslSNIHostname"] == options["sslHostNameInCertificate"] == host
+    assert options["encrypt"] is True and options["sslValidateCertificate"] is True
+
+
+async def test_hana_does_not_fall_back_to_driver_dns_on_failed_resolution(access, hana):
+    with pytest.raises(ValueError):
+        await hana_tool(access, resolve_address=lambda _host: "not-an-address.example").handler()
+    with pytest.raises(PermissionError):
+        await hana_tool(access, resolve_address=MagicMock(side_effect=PermissionError())).handler()
+    hana[0].assert_not_called()
 
 
 async def test_hana_filter_guards(access, hana):
@@ -356,6 +384,33 @@ async def test_sap_approval_keeps_audit_ids_without_persisting_payload(access, h
     [record] = get_run_context()._trace.model_dump()
     assert record["metadata"]["approval"]["resolution"]["approved"] is True
     assert payload["id"] not in str(record)
+
+
+async def test_hosted_transport_is_used_for_oauth_and_the_sap_request(monkeypatch):
+    requests = []
+
+    def dispatch(request):
+        requests.append(request)
+        if request.url.host == "auth.example":
+            return token_response()
+        return httpx.Response(200, json={"value": [{"ID": "ok"}]})
+
+    monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", AsyncMock(side_effect=AssertionError()))
+    factory = MagicMock(side_effect=lambda: httpx.MockTransport(dispatch))
+    access = SAPAccess(transport_factory=factory)
+    assert "transport_factory" not in access.model_dump()
+    assert "transport_factory" not in SAPAccess.model_json_schema()["properties"]
+    tool = odata_read(access, integration=bound(sap_creds()), token_provider=None)
+    assert await tool.handler() == {"rows": [{"ID": "ok"}]}
+    assert factory.call_count == 2
+    assert [r.url.host for r in requests] == ["auth.example", "sap.example"]
+    assert requests[1].headers["Authorization"] == "Bearer tok-1"
+
+
+async def test_hosted_transport_must_not_fall_back_to_default_http():
+    access = SAPAccess(transport_factory=lambda: None)
+    with pytest.raises(TypeError, match="transport"):
+        await odata_read(access, integration=bound(sap_creds()), token_provider=None).handler()
 
 
 async def test_client_credentials_grant_shape_and_cache(access, http):

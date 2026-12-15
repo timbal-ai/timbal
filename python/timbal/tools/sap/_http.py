@@ -53,7 +53,22 @@ def _token_key(token_url: str, client_id: str, client_secret: str) -> str:
     return hashlib.sha256("\x00".join((token_url, client_id, secret)).encode()).hexdigest()
 
 
-async def client_credentials_token(token_url: str, client_id: str, client_secret: str) -> tuple[str, str]:
+def _http_client(transport_factory: Callable[[], httpx.AsyncBaseTransport] | None, **options) -> httpx.AsyncClient:
+    if transport_factory is not None:
+        transport = transport_factory()
+        if not isinstance(transport, httpx.AsyncBaseTransport):
+            raise TypeError("The SAP transport factory must supply an asynchronous HTTP transport.")
+        options.update(transport=transport, trust_env=False)
+    return httpx.AsyncClient(follow_redirects=False, **options)
+
+
+async def client_credentials_token(
+    token_url: str,
+    client_id: str,
+    client_secret: str,
+    *,
+    transport_factory: Callable[[], httpx.AsyncBaseTransport] | None = None,
+) -> tuple[str, str]:
     """An access token from the OAuth 2.0 client-credentials grant, and its cache key.
 
     Cached in this process until shortly before it expires. Errors never carry the secret or a token.
@@ -67,7 +82,7 @@ async def client_credentials_token(token_url: str, client_id: str, client_secret
         cached = _TOKEN_CACHE.get(key)
         if cached and _clock() < cached[1]:
             return cached[0], key
-        async with httpx.AsyncClient(timeout=_TOKEN_TIMEOUT, follow_redirects=False) as client:
+        async with _http_client(transport_factory, timeout=_TOKEN_TIMEOUT) as client:
             response = await client.post(
                 token_url,
                 auth=(client_id, client_secret),
@@ -189,13 +204,17 @@ class _HTTPTool(SAPTool):
                 raise ValueError(
                     "The SAP connection needs token_url, client_id and client_secret, or configure a token_provider."
                 )
-            token, call.token_key = await client_credentials_token(str(token_url), str(client_id), str(secret))
+            token, call.token_key = await client_credentials_token(
+                str(token_url), str(client_id), str(secret), transport_factory=self.access.transport_factory
+            )
         else:
             token = None
         if not token:
             raise ValueError("Configure a provider of SAP-audience access tokens for this endpoint.")
-        return httpx.AsyncClient(
-            headers={"Authorization": f"Bearer {token}"}, follow_redirects=False, timeout=self.access.timeout_seconds
+        return _http_client(
+            self.access.transport_factory,
+            headers={"Authorization": f"Bearer {token}"},
+            timeout=self.access.timeout_seconds,
         )
 
     @staticmethod

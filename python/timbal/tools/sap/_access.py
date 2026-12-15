@@ -24,6 +24,7 @@ from pydantic import (
     StringConstraints,
     model_validator,
 )
+from pydantic.json_schema import SkipJsonSchema
 from pydantic_core import to_json
 
 from ...core.tool import Tool
@@ -206,6 +207,10 @@ class SAPAccess(BaseModel):
     timeout_seconds: PositiveInt = 60
     failure_threshold: PositiveInt = 5
     cooldown_seconds: PositiveInt = 30
+    # Hosted deployments supply a fresh policy-enforcing transport for each OAuth and SAP HTTP client.
+    transport_factory: SkipJsonSchema[Callable[[], httpx.AsyncBaseTransport] | None] = Field(
+        default=None, exclude=True, repr=False
+    )
 
     _lock: threading.Lock = PrivateAttr(default_factory=threading.Lock)
     _recent: deque = PrivateAttr(default_factory=deque)
