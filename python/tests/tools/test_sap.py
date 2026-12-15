@@ -161,7 +161,7 @@ _STATUS = {
 }
 
 
-@pytest.mark.parametrize("state", ["pending", "executing", "applied", "rejected", "reconcile", "cancelled"])
+@pytest.mark.parametrize("state", ["pending", "approved", "rejected", "cancelled"])
 async def test_bound_status_requests_only_a_receipt(state, monkeypatch, http):
     tool = SAPBoundStatusUpdate(integration="123", operation="process_order")
     receipt = {"operation": tool.operation, "event_id": _STATUS["event_id"], "state": state}
@@ -221,11 +221,16 @@ async def test_bound_status_rejects_unrelated_receipts_and_hides_proxy_error_bod
         proxy.return_value = {"output": {**receipt, key: "unexpected"}}
         with pytest.raises(ValueError, match="receipt"):
             await tool.handler(**_STATUS)
+    for state in ("executing", "applied", "reconcile"):
+        proxy.return_value = {"output": {**receipt, "state": state}}
+        with pytest.raises(ValueError, match="receipt"):
+            await tool.handler(**_STATUS)
+    proxy.reset_mock()
     proxy.side_effect = PlatformError("private-status", status_code=403)
     result = await tool(**_STATUS).collect()
     assert result.status.code == "error"
     assert "private-" not in str(result.error)
-    assert proxy.await_count == 4
+    proxy.assert_awaited_once()
 
 
 @pytest.mark.parametrize("nested", [False, True])
@@ -825,16 +830,77 @@ async def test_exchange_resolves_each_user_without_forwarding_the_subject(access
     for i in range(2):
         responses.extend(
             [
-                httpx.Response(200, json={"access_token": f"exchanged-{i}"}),
+                token_response(f"exchanged-{i}", token_type="Bearer"),
                 httpx.Response(200, json={"message": {"text": "ok"}}),
             ]
         )
         await tool.handler(text="hello")
     assert [r.url.host for r in requests] == ["identity.example", "sap.example"] * 2
+    exchange = parse_qs(requests[0].content.decode())
+    assert exchange["resource"] == ["urn:sap:example"]
+    assert exchange["requested_token_type"] == ["urn:ietf:params:oauth:token-type:access_token"]
     assert "user-one" in requests[0].content.decode()
     assert "user-two" in requests[2].content.decode()
     assert [r.headers["authorization"] for r in requests[1::2]] == ["Bearer exchanged-0", "Bearer exchanged-1"]
     assert "secret" not in provider.model_dump_json()
+
+
+def _exchange(**changes):
+    config = {
+        "endpoint": TOKEN_URL,
+        "resource": "named-api",
+        "client_id": "client",
+        "client_secret": SECRET,
+        "subject_token": AsyncMock(return_value="private-subject"),
+    }
+    return SAPTokenExchange(**{**config, **changes})
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"resource": ""},
+        {"resource": "*"},
+        {"resource": "api other"},
+        {"resource": "api,other"},
+        {"resource": "http://insecure.example"},
+        {"resource": "https://user:secret@api.example"},
+        {"endpoint": TOKEN_URL + "?resource=other"},
+        {"client_secret": " "},
+    ],
+)
+def test_exchange_requires_one_explicit_resource_and_credentials(changes):
+    with pytest.raises(ValidationError) as caught:
+        _exchange(**changes)
+    assert SECRET not in str(caught.value)
+
+
+async def test_exchange_fails_closed_before_forwarding_invalid_tokens(access, http):
+    requests, responses = http
+    access.failure_threshold = 100
+    with pytest.raises(PermissionError):
+        await _exchange(subject_token=AsyncMock(return_value="invalid subject"))()
+    assert not requests
+    tool = odata_read(access, token_provider=_exchange())
+    body = {"access_token": "private-exchanged", "token_type": "Bearer"}
+    rejected = [
+        httpx.Response(200, text=SECRET),
+        httpx.Response(401, text=SECRET),
+        httpx.Response(200, json={"access_token": "private-exchanged"}),
+        token_response("private-subject"),
+        token_response(SECRET),
+        token_response("invalid token"),
+        token_response("private-exchanged", token_type="mac"),
+        token_response("private-exchanged", expires_in=0),
+        httpx.Response(200, json={**body, "resource": "another-api"}),
+        httpx.Response(200, json={**body, "issued_token_type": "urn:ietf:params:oauth:token-type:id_token"}),
+    ]
+    for response in rejected:
+        responses.append(response)
+        with pytest.raises(RuntimeError) as caught:
+            await tool.handler()
+        assert "private-" not in str(caught.value) and SECRET not in str(caught.value)
+    assert [r.url.host for r in requests] == ["auth.example"] * len(rejected)
 
 
 async def test_local_hana_mcp_requires_read_only_manifest(access):

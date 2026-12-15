@@ -14,7 +14,7 @@ _EventID = Annotated[str, StringConstraints(strict=True, pattern=r"^[A-Za-z0-9][
 _EntityKey = Annotated[str, StringConstraints(strict=True, pattern=r"^[A-Za-z0-9_-]{1,80}$")]
 _Status = Annotated[str, StringConstraints(strict=True, pattern=r"^[A-Za-z0-9_-]{1,64}$")]
 _ETag = Annotated[str, StringConstraints(strict=True, pattern=r'^(?:W/)?"[!#-~]{1,128}"$')]
-_RECEIPT_STATES = ("pending", "executing", "applied", "rejected", "reconcile", "cancelled")
+_RECEIPT_STATES = ("pending", "approved", "rejected", "cancelled")
 
 
 class SAPBoundRead(SAPTool):
@@ -68,7 +68,7 @@ class SAPBoundRead(SAPTool):
 
 
 class SAPBoundStatusUpdate(SAPTool):
-    """Submit one status change for human review. Only the platform can apply an approved request."""
+    """Submit a status proposal for human review. Approval records a decision without changing SAP."""
 
     name: str = "sap_bound_status_update"
     description: str = "Request approval of a named SAP status change from a deterministic workflow."

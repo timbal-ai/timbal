@@ -3,6 +3,7 @@
 import asyncio
 import hashlib
 import json
+import math
 import re
 import time
 import weakref
@@ -13,7 +14,16 @@ from uuid import uuid4
 from xml.etree import ElementTree as ET
 
 import httpx
-from pydantic import BaseModel, Field, JsonValue, SecretStr, StringConstraints, field_validator, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    JsonValue,
+    SecretStr,
+    StringConstraints,
+    field_validator,
+    model_validator,
+)
 
 from ...platform.integrations import Integration
 from ._access import Ref, SAPCall, SAPCustomizing, SAPHTTPError, SAPTool, Scalar, parse_host
@@ -22,6 +32,8 @@ Property = Annotated[str, StringConstraints(pattern=r"^[A-Za-z_][A-Za-z0-9_]*$")
 TokenProvider = Callable[[], Awaitable[str]]
 _SOAP = {"1.1": "http://schemas.xmlsoap.org/soap/envelope/", "1.2": "http://www.w3.org/2003/05/soap-envelope"}
 _SAP_CLIENT = re.compile(r"[0-9]{3}")
+_BEARER = re.compile(r"[A-Za-z0-9._~+/-]+=*")
+_ACCESS_TOKEN = "urn:ietf:params:oauth:token-type:access_token"
 #: Seconds before expiry at which a cached token is renewed (half the lifetime, if shorter).
 _TOKEN_MARGIN = 120
 _TOKEN_TIMEOUT = 15
@@ -62,6 +74,31 @@ def _http_client(transport_factory: Callable[[], httpx.AsyncBaseTransport] | Non
     return httpx.AsyncClient(follow_redirects=False, **options)
 
 
+def _bearer_response(response: httpx.Response) -> tuple[str, dict[str, Any]]:
+    """Check the OAuth response without including provider content in errors."""
+    try:
+        body = response.json()
+    except ValueError:
+        body = None
+    if not isinstance(body, dict) or "error" in body:
+        raise RuntimeError("SAP did not issue an access token.")
+    token = body.get("access_token")
+    if not isinstance(token, str) or not _BEARER.fullmatch(token):
+        raise RuntimeError("SAP did not issue a valid access token.")
+    token_type = body.get("token_type")
+    if not isinstance(token_type, str) or token_type.lower() != "bearer":
+        raise RuntimeError("SAP did not issue a bearer token.")
+    return token, body
+
+
+def _token_lifetime(value: Any) -> float:
+    try:
+        seconds = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return 0
+    return seconds if not isinstance(value, bool) and math.isfinite(seconds) and seconds > 0 else 0
+
+
 async def client_credentials_token(
     token_url: str,
     client_id: str,
@@ -93,21 +130,8 @@ async def client_credentials_token(
             raise RuntimeError("SAP's token endpoint answered with a redirect, which is not followed.")
         if not response.is_success:
             raise SAPHTTPError("token endpoint", response.status_code)
-        try:
-            body = response.json()
-        except ValueError:
-            body = None
-        token = body.get("access_token") if isinstance(body, dict) else None
-        if not isinstance(token, str) or not token:
-            raise RuntimeError("SAP's token endpoint did not issue an access token.")
-        token_type = body.get("token_type")
-        if not isinstance(token_type, str) or token_type.lower() != "bearer":
-            raise RuntimeError("SAP's token endpoint issued a token that is not a bearer token.")
-        lifetime = body.get("expires_in")
-        try:
-            lifetime = float(lifetime)
-        except (TypeError, ValueError):
-            lifetime = 0
+        token, body = _bearer_response(response)
+        lifetime = _token_lifetime(body.get("expires_in"))
         if lifetime > 0:
             _TOKEN_CACHE[key] = (token, _clock() + lifetime - min(_TOKEN_MARGIN, lifetime / 2))
         return token, key
@@ -146,8 +170,10 @@ def _pin_client(target: httpx.URL, client: str) -> httpx.URL:
 class SAPTokenExchange(BaseModel):
     """Obtain a SAP-audience access token for the current caller via SAP Cloud Identity Services."""
 
+    model_config = ConfigDict(hide_input_in_errors=True, frozen=True)
     endpoint: Ref
-    resource: Ref
+    # The configured dependency's API name or resource identifier, fixed by the deployment.
+    resource: str
     client_id: Ref
     client_secret: SecretStr = Field(exclude=True, repr=False)
     subject_token: TokenProvider = Field(exclude=True, repr=False)
@@ -155,11 +181,33 @@ class SAPTokenExchange(BaseModel):
         "urn:ietf:params:oauth:token-type:access_token", "urn:ietf:params:oauth:token-type:id_token"
     ] = "urn:ietf:params:oauth:token-type:access_token"
 
-    _check_endpoint = field_validator("endpoint")(https_endpoint)
+    @field_validator("endpoint")
+    @classmethod
+    def _exchange_endpoint(cls, value: str) -> str:
+        url = httpx.URL(https_endpoint(value))
+        if url.query:
+            raise ValueError("Configure the token exchange endpoint without query parameters.")
+        return value
+
+    @field_validator("resource")
+    @classmethod
+    def _one_resource(cls, value: str) -> str:
+        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._~+:/@-]*", value):
+            raise ValueError("Configure one explicit SAP API resource.")
+        if "://" in value:
+            https_endpoint(value)
+        return value
+
+    @field_validator("client_secret")
+    @classmethod
+    def _nonempty_secret(cls, value: SecretStr) -> SecretStr:
+        if not value.get_secret_value().strip():
+            raise ValueError("SAP token exchange requires a client secret.")
+        return value
 
     async def __call__(self) -> str:
         subject = await self.subject_token()
-        if not subject:
+        if not isinstance(subject, str) or not _BEARER.fullmatch(subject):
             raise PermissionError("SAP token exchange requires an authenticated user.")
         async with httpx.AsyncClient(timeout=15, follow_redirects=False) as client:
             response = await client.post(
@@ -168,15 +216,23 @@ class SAPTokenExchange(BaseModel):
                 data={
                     "grant_type": "urn:ietf:params:oauth:grant-type:token-exchange",
                     "resource": self.resource,
+                    "requested_token_type": _ACCESS_TOKEN,
                     "subject_token_type": self.subject_token_type,
                     "subject_token": subject,
                 },
             )
         if not response.is_success:
             raise SAPHTTPError("token exchange", response.status_code)
-        token = response.json().get("access_token")
-        if not isinstance(token, str) or not token or token == subject:
+        token, body = _bearer_response(response)
+        if (
+            token in (subject, self.client_secret.get_secret_value())
+            or body.get("issued_token_type", _ACCESS_TOKEN) != _ACCESS_TOKEN
+        ):
             raise RuntimeError("SAP token exchange did not issue a distinct access token.")
+        if body.get("resource", self.resource) != self.resource:
+            raise RuntimeError("SAP token exchange returned a different resource.")
+        if "expires_in" in body and not _token_lifetime(body["expires_in"]):
+            raise RuntimeError("SAP token exchange returned an invalid lifetime.")
         return token
 
 
