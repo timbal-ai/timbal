@@ -32,8 +32,15 @@ _SPAN_DUMP_ATTRS = ("_input_dump", "_output_dump", "_memory_dump", "_prev_memory
 
 def _redacted_trace(trace: Trace, redact: Callable[[Any], Any]) -> Trace:
     """Copy every span with its serialized surfaces passed through ``redact``."""
+    from ....core.llm.prompt_cache import SystemPrompt
+
     out = Trace()
     for call_id, span in trace.data.items():
+        raw_input = span.input
+        if isinstance(raw_input, dict) and isinstance(prompt := raw_input.get("system_prompt"), SystemPrompt):
+            # Redactors walk JSON fields. Expose both prompt parts on the copy, including to
+            # exporters that read span.input directly instead of its serialized dump.
+            raw_input = {**raw_input, "system_prompt": prompt.model_dump()}
         copied = Span(
             path=span.path,
             call_id=span.call_id,
@@ -42,7 +49,7 @@ def _redacted_trace(trace: Trace, redact: Callable[[Any], Any]) -> Trace:
             t1=span.t1,
             # Raw input/output may hold live objects (Messages); the walker rebuilds
             # dict/list/str values and passes everything else through untouched.
-            input=redact(span.input),
+            input=redact(raw_input),
             status=span.status,
             output=redact(span.output),
             error=redact(span.error),
@@ -61,6 +68,39 @@ def _redacted_trace(trace: Trace, redact: Callable[[Any], Any]) -> Trace:
             copied.memory = copied._memory_dump
         out[call_id] = copied
     return out
+
+
+class TraceRedactionError(RuntimeError):
+    """A provider's ``_trace_redactor`` raised, so nothing was stored or exported.
+
+    It names only the class of the redactor's exception (``error_type``). The message is left out: a
+    redactor that fails on a value can quote it (``ValueError(f"cannot scrub {text}")``), and the save's
+    failure is logged.
+    """
+
+    def __init__(self, error_type: type[BaseException]) -> None:
+        self.error_type = error_type
+        super().__init__(
+            f"The trace redactor raised {error_type.__name__}, so nothing was stored "
+            "(its message is not shown: it may quote the value being redacted)."
+        )
+
+    def __reduce__(self) -> tuple:
+        return type(self), (self.error_type,), self.__dict__
+
+
+def _redacted_or_refused(trace: Trace, redact: Callable[[Any], Any]) -> Trace:
+    """``_redacted_trace``, or a :class:`TraceRedactionError` when the redactor raises."""
+
+    def redact_value(value: Any) -> Any:
+        try:
+            return redact(value)
+        except Exception as error:
+            error_type = type(error)
+        # Raise outside the handler to keep the redactor's message out of the exception chain.
+        raise TraceRedactionError(error_type)
+
+    return _redacted_trace(trace, redact_value)
 
 
 class Exporter(ABC):
@@ -217,6 +257,23 @@ class TracingProvider(ABC):
     default_durability: str = "sync"
     """The mode when neither :attr:`durability` nor ``TIMBAL_TRACE_DURABILITY`` sets one."""
 
+    overlapping_saves: bool = False
+    """Whether ``sync`` saves of one run may be on their way at once. False: :meth:`put` is called for one
+    of them at a time, so a snapshot ``_store`` took earlier never lands after a later one (the end of the
+    root run and the end of background work that outlives it are two saves, and so are parallel calls that
+    end together); a save that waited behind another is skipped when a ``put`` that began after it was asked
+    for has returned. True for a provider that keeps that order itself or has none to keep: the platform
+    provider sends one request per run at a time and folds the saves asked for meanwhile into the next, the
+    in-memory one stores the trace in the step that copies it. A subclass of either whose ``_store`` copies
+    the trace and then awaits sets it back to False. Not while exporters are attached (``_exporters``): they
+    are awaited in :meth:`put`, and their exports are ordered by the queue like any other write.
+
+    What this does not cover: a ``put`` whose caller is cancelled returns at once, and the next save starts.
+    A provider whose write goes on without its caller (a worker thread, a shielded request) has to drop it
+    itself once a later save has landed, as ``SqliteTracingProvider`` does. And the queue is one event loop's:
+    a save of the run from another loop goes straight to :meth:`put`, ordered only by a provider that orders
+    its own writes, as ``SqliteTracingProvider`` does."""
+
     flush_interval_s: float | None = None
     """Buffered mode: the least time between the starts of two background saves of one run. ``None`` reads
     ``TIMBAL_TRACE_FLUSH_INTERVAL_MS``, else 0.5 s."""
@@ -270,6 +327,11 @@ class TracingProvider(ABC):
         memory continues from the turn before that one. Without it, that agent
         starts over from the previous turn's prompt alone.
 
+        Return the spans in the order they started (the order the run's trace
+        holds them): a durable chat session's recovery reads a tool span as the
+        call of the model call before it, which tells apart calls that share an
+        id (``ChatSession``, ``_tool_calls``).
+
         Args:
             run_context: The current run context. Use ``run_context.parent_id``
                          to look up the parent run.
@@ -298,12 +360,16 @@ class TracingProvider(ABC):
         Calls ``_store()`` first, then calls each exporter in ``_exporters``
         in order. Exporter exceptions are silenced so they never break a run.
 
+        A ``_trace_redactor`` that raises fails the save before anything is stored or
+        exported, with a :class:`TraceRedactionError` that does not carry its message.
+
         Args:
             run_context: The current run context. Persist ``run_context._trace``
                          keyed by ``run_context.id``.
         """
         if cls._trace_redactor is not None:
-            run_context = _RedactedRunContextView(run_context, _redacted_trace(run_context._trace, cls._trace_redactor))
+            trace = _redacted_or_refused(run_context._trace, cls._trace_redactor)
+            run_context = _RedactedRunContextView(run_context, trace)
         await cls._store(run_context)
         for exporter in cls._exporters:
             try:

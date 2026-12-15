@@ -192,6 +192,55 @@ class TestCancelClaim:
 
 class TestAgentToolDoubleResume:
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("reviewed", [False, True])
+    async def test_reissued_legacy_cards_share_the_original_claim(self, backend, monkeypatch, reviewed):
+        import hashlib
+
+        from timbal.core import agent as agent_module
+        from timbal.core import runnable
+
+        from .test_paused_call_binding import Catalog, call
+
+        catalog = Catalog(region="eu", account="ops")
+        catalog.offered.append(Tool(name="status", handler=lambda: "ready", requires_approval=True))
+        reviewer_approves = False
+        agent = Agent(
+            name="agent",
+            model=TestModel(responses=[call("status"), "done"]),
+            tools=[catalog],
+            tracing_provider=backend.provider,
+            approval_reviewer=lambda _request: "approve" if reviewer_approves else "escalate",
+        )
+        # Produce the stored record and public card in the pre-upgrade format.
+        with monkeypatch.context() as legacy:
+            ordered = json.dumps(catalog._provider_identity(), separators=(",", ":"))
+            old_key = hashlib.sha256(ordered.encode()).hexdigest()[:16]
+            legacy.setattr(agent_module, "_provider_keys", lambda _: (old_key, old_key, False))
+            legacy.setattr(runnable, "_call_bindings", lambda *_: None)
+            events = [event async for event in agent(prompt="status")]
+        old_card = _approval_event(events)
+        replacements = []
+        for _ in range(2):
+            resumed = agent(prompt="status", parent_id=old_card.run_id, resume={old_card.approval_id: True})
+            events = [event async for event in resumed]
+            card = _approval_event(events)
+            assert card.approval_id != old_card.approval_id
+            replacements.append(card)
+
+        first, second = replacements
+        assert first.approval_id == second.approval_id
+        if reviewed:
+            reviewer_approves = True
+            won = await agent(prompt="status", parent_id=old_card.run_id).collect()
+        else:
+            won = await agent(prompt="status", parent_id=first.run_id, resume={first.approval_id: True}).collect()
+        assert won.status.code == "success"
+        lost = await agent(prompt="status", parent_id=second.run_id, resume={second.approval_id: True}).collect()
+        assert lost.status.reason == "approval_already_claimed"
+        assert not await backend.provider.claim_approval(old_card.run_id, old_card.approval_id, "legacy-worker")
+        assert _claim_count(backend) == 1
+
+    @pytest.mark.asyncio
     async def test_duplicate_agent_resume_does_not_execute_tool_twice(self, backend):
         calls: list[int] = []
 

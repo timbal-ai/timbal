@@ -43,6 +43,7 @@
               "agents/skills",
               "agents/dynamic",
               "agents/background-tasks",
+              "agents/peers",
               "agents/commands"
             ]
           },
@@ -56,6 +57,7 @@
                 "pages": [
                   "voice/greetings",
                   "voice/tools",
+                  "voice/prompts",
                   "voice/thinking-sounds",
                   "voice/fillers",
                   "voice/background-audio",

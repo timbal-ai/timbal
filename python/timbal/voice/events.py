@@ -67,7 +67,8 @@ class TranscriptPartial(VoiceSessionEvent):
 class TranscriptCommitted(VoiceSessionEvent):
     type: Literal["transcript_committed"] = "transcript_committed"
     text: str
-    # True → rewrite last user bubble (CONTINUE_TURN merge), don't append another.
+    # True → rewrite the last user bubble instead of appending another.
+    # Empty text retracts that bubble (a cancelled early Flux turn).
     replace: bool = False
 
 
@@ -168,6 +169,19 @@ class FillerSpoken(VoiceSessionEvent):
 
     type: Literal["filler"] = "filler"
     text: str
+
+
+class BackchannelSpoken(VoiceSessionEvent):
+    """A listening sound ("ajá") was said while the caller was still talking.
+
+    Not a turn and not part of any reply: nothing follows it, and the
+    transcript does not hold it. ``reason`` is what said the caller was not
+    done: ``entity``, ``held``, ``unfinished`` or ``long``
+    (:mod:`timbal.voice.backchannel`)."""
+
+    type: Literal["backchannel"] = "backchannel"
+    text: str
+    reason: str = ""
 
 
 class EventTurnStarted(VoiceSessionEvent):

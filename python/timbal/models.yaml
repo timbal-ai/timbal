@@ -6,6 +6,9 @@
 # context_window is in tokens. null = unknown.
 # Run scripts/generate_models.py to regenerate the Model Literal in core/models.py.
 #
+# reasoning_efforts lists accepted Chat Completions levels. responses_reasoning_efforts lists Responses levels.
+# An omitted list means that endpoint has no recorded levels for the model.
+#
 # Availability flags (optional; set one at most):
 #   requires_activation: true  — model exists but must be enabled in the provider console first
 #   dedicated_only: true       — not serverless; requires a dedicated deployment/endpoint
@@ -284,6 +287,8 @@ models:
     ultrafast: 6.0
   context_window: 1050000
   capabilities: [vision, tools, reasoning]
+  reasoning_efforts: [low, medium, high, xhigh]
+  responses_reasoning_efforts: [low, medium, high, xhigh, max]
 - id: openai/gpt-6.2-sol
   provider: openai
   display_name: GPT-6.2 Sol
@@ -311,6 +316,8 @@ models:
     ultrafast: 6.0
   context_window: 1050000
   capabilities: [vision, tools, reasoning]
+  reasoning_efforts: [low, medium, high, xhigh]
+  responses_reasoning_efforts: [low, medium, high, xhigh, max]
 - id: openai/gpt-6-astra
   provider: openai
   display_name: GPT-6 Astra
@@ -338,6 +345,8 @@ models:
     ultrafast: 6.0
   context_window: 1050000
   capabilities: [vision, tools, reasoning]
+  reasoning_efforts: [low, medium, high, xhigh]
+  responses_reasoning_efforts: [low, medium, high, xhigh, max]
 - id: openai/gpt-6.1-sol
   provider: openai
   display_name: GPT-6.1 Sol
@@ -366,6 +375,8 @@ models:
     ultrafast: 6.0
   context_window: 1050000
   capabilities: [vision, tools, reasoning]
+  reasoning_efforts: [low, medium, high, xhigh]
+  responses_reasoning_efforts: [low, medium, high, xhigh, max]
 - id: openai/gpt-6.1-terra
   provider: openai
   display_name: GPT-6.1 Terra
@@ -392,6 +403,8 @@ models:
     fast: 2.0
   context_window: 1050000
   capabilities: [vision, tools, reasoning]
+  reasoning_efforts: [none, low, medium, high, xhigh]
+  responses_reasoning_efforts: [none, low, medium, high, xhigh, max]
 - id: openai/gpt-6-sol
   provider: openai
   display_name: GPT-6 Sol
@@ -416,6 +429,8 @@ models:
     fast: 2.0
   context_window: 1050000
   capabilities: [vision, tools, reasoning]
+  reasoning_efforts: [none, low, medium, high, xhigh]
+  responses_reasoning_efforts: [none, low, medium, high, xhigh, max]
 - id: openai/gpt-6-luna
   provider: openai
   display_name: GPT-6 Luna
@@ -440,6 +455,8 @@ models:
     fast: 2.0
   context_window: 1050000
   capabilities: [vision, tools, reasoning]
+  reasoning_efforts: [none, low, medium, high, xhigh]
+  responses_reasoning_efforts: [none, low, medium, high, xhigh, max]
 - id: openai/gpt-5.5
   provider: openai
   display_name: GPT-5.5
@@ -455,6 +472,7 @@ models:
     cached_input_price: 1.0
   context_window: 1050000
   capabilities: [vision, tools, reasoning]
+  reasoning_efforts: [none, low, medium, high, xhigh]
 - id: openai/gpt-5.5-pro
   provider: openai
   display_name: GPT-5.5 Pro
@@ -488,6 +506,7 @@ models:
     cache_write_price: 10.0
   context_window: 1050000
   capabilities: [vision, tools, reasoning]
+  reasoning_efforts: [none, low, medium, high, xhigh]
 - id: openai/gpt-5.6-terra
   provider: openai
   display_name: GPT-5.6 Terra
@@ -505,6 +524,7 @@ models:
     cache_write_price: 5.0
   context_window: 1050000
   capabilities: [vision, tools, reasoning]
+  reasoning_efforts: [none, low, medium, high, xhigh]
 - id: openai/gpt-5.6-luna
   provider: openai
   display_name: GPT-5.6 Luna
@@ -523,6 +543,7 @@ models:
     cache_write_price: 0.5
   context_window: 1050000
   capabilities: [vision, tools, reasoning]
+  reasoning_efforts: [none, low, medium, high, xhigh]
 - id: openai/gpt-5.4
   provider: openai
   display_name: GPT-5.4
@@ -538,6 +559,7 @@ models:
     cached_input_price: 0.5
   context_window: 1050000
   capabilities: [vision, tools, reasoning]
+  reasoning_efforts: [none, low, medium, high, xhigh]
 - id: openai/gpt-5.4-pro
   provider: openai
   display_name: GPT-5.4 Pro
@@ -560,6 +582,7 @@ models:
   cached_input_price: 0.075
   context_window: 400000
   capabilities: [vision, tools, reasoning]
+  reasoning_efforts: [none, low, medium, high, xhigh]
 - id: openai/gpt-5.4-nano
   provider: openai
   display_name: GPT-5.4 Nano
@@ -570,6 +593,7 @@ models:
   cached_input_price: 0.02
   context_window: 400000
   capabilities: [vision, tools, reasoning]
+  reasoning_efforts: [none, low, medium, high, xhigh]
 - id: openai/gpt-5.2
   provider: openai
   display_name: GPT-5.2
@@ -579,6 +603,7 @@ models:
   cached_input_price: 0.175
   context_window: 400000
   capabilities: [vision, tools, reasoning]
+  reasoning_efforts: [none, low, medium, high, xhigh]
 - id: openai/gpt-5.2-pro
   provider: openai
   display_name: GPT-5.2 Pro
@@ -597,6 +622,8 @@ models:
   cached_input_price: 0.125
   context_window: 400000
   capabilities: [vision, tools, reasoning]
+  reasoning_efforts: [none, low, medium, high]
+  responses_reasoning_efforts: [none, low, medium, high]
 - id: openai/gpt-5
   provider: openai
   display_name: GPT-5
@@ -607,6 +634,8 @@ models:
   cached_input_price: 0.125
   context_window: 400000
   capabilities: [vision, tools, reasoning]
+  reasoning_efforts: [minimal, low, medium, high]
+  responses_reasoning_efforts: [minimal, low, medium, high]
 - id: openai/gpt-5-mini
   provider: openai
   display_name: GPT-5 Mini
@@ -617,6 +646,8 @@ models:
   cached_input_price: 0.025
   context_window: 400000
   capabilities: [vision, tools, reasoning]
+  reasoning_efforts: [minimal, low, medium, high]
+  responses_reasoning_efforts: [minimal, low, medium, high]
 - id: openai/gpt-5-nano
   provider: openai
   display_name: GPT-5 Nano
@@ -627,6 +658,8 @@ models:
   cached_input_price: 0.005
   context_window: 400000
   capabilities: [vision, tools, reasoning]
+  reasoning_efforts: [minimal, low, medium, high]
+  responses_reasoning_efforts: [minimal, low, medium, high]
 - id: openai/gpt-4.1
   provider: openai
   display_name: GPT-4.1
@@ -697,6 +730,7 @@ models:
   cached_input_price: 0.5
   context_window: 200000
   capabilities: [tools, reasoning]
+  reasoning_efforts: [low, medium, high, xhigh]
 - id: openai/o3-mini
   provider: openai
   display_name: o3 Mini
@@ -741,6 +775,7 @@ models:
     cached_input_price: 1.0
   context_window: 1050000
   capabilities: [vision, tools, reasoning]
+  reasoning_efforts: [none, low, medium, high, xhigh]
 - id: togetherai/meta-llama/Llama-3.3-70B-Instruct-Turbo
   provider: togetherai
   display_name: Llama 3.3 70B Instruct Turbo
@@ -1033,6 +1068,7 @@ models:
   cached_input_price: 0.2
   context_window: 1048576
   capabilities: [vision, audio, video, tools, reasoning]
+  reasoning_efforts: [none, low, medium, high]
 - id: google/gemini-3.8-flash
   provider: google
   display_name: Gemini 3.8 Flash
@@ -1045,6 +1081,7 @@ models:
   cached_input_price: 0.15
   context_window: 1048576
   capabilities: [vision, audio, video, tools, reasoning]
+  reasoning_efforts: [none, low, medium, high]
 - id: google/gemini-3.7-flash
   provider: google
   display_name: Gemini 3.7 Flash
@@ -1057,6 +1094,7 @@ models:
   cached_input_price: 0.15
   context_window: 1048576
   capabilities: [vision, audio, video, tools, reasoning]
+  reasoning_efforts: [none, low, medium, high]
 - id: google/gemini-3.6-flash
   provider: google
   display_name: Gemini 3.6 Flash
@@ -1069,6 +1107,7 @@ models:
   cached_input_price: 0.15
   context_window: 1048576
   capabilities: [vision, audio, video, tools, reasoning]
+  reasoning_efforts: [none, minimal, low, medium, high]
 - id: google/gemini-3.5-flash
   provider: google
   display_name: Gemini 3.5 Flash
@@ -1083,6 +1122,7 @@ models:
   cached_input_price: null
   context_window: 1048576
   capabilities: [vision, audio, video, tools, reasoning]
+  reasoning_efforts: [none, minimal, low, medium, high]
 - id: google/gemini-3.5-flash-lite
   provider: google
   display_name: Gemini 3.5 Flash Lite
@@ -1093,6 +1133,7 @@ models:
   cached_input_price: 0.03
   context_window: 1048576
   capabilities: [vision, audio, video, tools, reasoning]
+  reasoning_efforts: [minimal, low, medium, high]
 - id: google/gemini-3.1-pro-preview
   provider: google
   display_name: Gemini 3.1 Pro
@@ -1110,6 +1151,7 @@ models:
     cached_input_price: 0.4
   context_window: 1048576
   capabilities: [vision, audio, video, tools, reasoning]
+  reasoning_efforts: [low, medium, high]
 - id: google/gemini-3.1-pro-preview-customtools
   provider: google
   display_name: Gemini 3.1 Pro Custom Tools
@@ -1126,6 +1168,7 @@ models:
     cached_input_price: 0.4
   context_window: 1048576
   capabilities: [vision, audio, video, tools, reasoning]
+  reasoning_efforts: [low, medium, high]
 - id: google/gemini-3.1-flash-lite
   provider: google
   display_name: Gemini 3.1 Flash Lite
@@ -1138,6 +1181,7 @@ models:
   cached_input_price: 0.025
   context_window: 1048576
   capabilities: [vision, audio, video, tools, reasoning]
+  reasoning_efforts: [none, minimal, low, medium, high]
 - id: google/gemini-3-flash-preview
   provider: google
   display_name: Gemini 3 Flash
@@ -1149,6 +1193,7 @@ models:
   cached_input_price: 0.05
   context_window: 1048576
   capabilities: [vision, audio, video, tools, reasoning]
+  reasoning_efforts: [none, minimal, low, medium, high]
 - id: google/gemini-2.5-pro
   provider: google
   display_name: Gemini 2.5 Pro
@@ -1164,6 +1209,7 @@ models:
     cached_input_price: 0.25
   context_window: 1048576
   capabilities: [vision, audio, video, tools, reasoning]
+  reasoning_efforts: [minimal, low, medium, high, xhigh]
 - id: google/gemini-2.5-pro-preview-tts
   provider: google
   display_name: Gemini 2.5 Pro TTS
@@ -1179,12 +1225,13 @@ models:
   provider: google
   display_name: Gemini 2.5 Flash
   description: Legacy Flash model for multimodal reasoning and tool use; available to previous users.
-  notes: "Shuts down December 1, 2026; requests then route to gemini-3.5-flash-lite (Gemini deprecations page, checked 2026-11-20). Not selectable in AI Studio; API access restricted to existing users since 2026-09-18. Paid Standard text/image/video rates. Audio input is $1 and cached audio $0.10 per 1M tokens, not represented by these text rates."
+  notes: "Google announced a December 1, 2026 reroute to gemini-3.5-flash-lite. A live Chat Completions probe on that date still accepted none and xhigh on the 2.5 alias, so effort mapping uses the alias's own list. Not selectable in AI Studio; API access restricted to existing users since 2026-09-18. Paid Standard text/image/video rates. Audio input is $1 and cached audio $0.10 per 1M tokens, not represented by these text rates."
   input_price: 0.3
   output_price: 2.5
   cached_input_price: 0.03
   context_window: 1048576
   capabilities: [vision, audio, video, tools, reasoning]
+  reasoning_efforts: [none, minimal, low, medium, high, xhigh]
 - id: google/gemini-2.5-flash-lite
   provider: google
   display_name: Gemini 2.5 Flash Lite
@@ -1197,6 +1244,7 @@ models:
   cached_input_price: 0.01
   context_window: 1048576
   capabilities: [vision, audio, video, tools, reasoning]
+  reasoning_efforts: [none, minimal, low, medium, high, xhigh]
 - id: google/gemini-2.5-flash-image
   provider: google
   display_name: Gemini 2.5 Flash Image
@@ -1239,7 +1287,7 @@ models:
   provider: xai
   display_name: Grok 4.7
   description: xAI's latest flagship for coding, agentic tasks, and knowledge work with configurable reasoning effort.
-  notes: 'Reasoning efforts: low, medium, high (default), xhigh. No separate text output limit. At >=200K prompt tokens,
+  notes: 'Reasoning efforts include minimal, low, medium, high (default), xhigh and max. No separate text output limit. At >=200K prompt tokens,
     the full request costs $4/$12 per 1M input/output tokens; cached input is $1 (otherwise $0.50).
     Prices are for the global API; the US regional endpoint adds 10%. Batch API is not supported.
     Grok 4.7 Fast is not available on the public API.'
@@ -1254,6 +1302,8 @@ models:
     cached_input_price: 1.0
   context_window: 500000
   capabilities: [vision, tools, reasoning]
+  reasoning_efforts: [minimal, low, medium, high, xhigh, max]
+  responses_reasoning_efforts: [minimal, low, medium, high, xhigh, max]
 - id: xai/grok-4.6
   provider: xai
   display_name: Grok 4.6
@@ -1270,6 +1320,7 @@ models:
     cached_input_price: 1.0
   context_window: 500000
   capabilities: [vision, tools, reasoning]
+  reasoning_efforts: [minimal, low, medium, high, xhigh, max]
 - id: xai/grok-4.5
   provider: xai
   display_name: Grok 4.5
@@ -1286,6 +1337,7 @@ models:
     cached_input_price: 0.6
   context_window: 500000
   capabilities: [vision, tools, reasoning]
+  reasoning_efforts: [minimal, low, medium, high, xhigh, max]
 - id: xai/grok-4.3
   provider: xai
   display_name: Grok 4.3
@@ -1303,6 +1355,7 @@ models:
     cached_input_price: 0.4
   context_window: 1000000
   capabilities: [vision, tools, reasoning]
+  reasoning_efforts: [none, minimal, low, medium, high, xhigh, max]
 - id: groq/qwen/qwen3.8-27b
   provider: groq
   display_name: Qwen3.8 27B (Groq)
@@ -1312,6 +1365,7 @@ models:
   output_price: 4.0
   context_window: 131072
   capabilities: [vision, tools, reasoning]
+  reasoning_efforts: [none, low, medium, high]
 - id: groq/openai/gpt-oss-120b
   provider: groq
   display_name: GPT OSS 120B (Groq)
@@ -1320,6 +1374,7 @@ models:
   output_price: 0.6
   context_window: 131072
   capabilities: [tools, reasoning]
+  reasoning_efforts: [low, medium, high]
   cached_input_price: 0.075
 - id: groq/openai/gpt-oss-20b
   provider: groq
@@ -1329,6 +1384,7 @@ models:
   output_price: 0.3
   context_window: 131072
   capabilities: [tools, reasoning]
+  reasoning_efforts: [low, medium, high]
   cached_input_price: 0.0375
 - id: fireworks/accounts/fireworks/models/deepseek-v4-flash-0731
   provider: fireworks
@@ -1354,6 +1410,7 @@ models:
   cached_input_price: 0.25
   context_window: null
   capabilities: [vision, tools, reasoning]
+  reasoning_efforts: [none, minimal, low, medium, high, xhigh, max]
 - id: fireworks/accounts/fireworks/models/kimi-k2p6
   provider: fireworks
   display_name: Kimi K2.6 (Fireworks)
@@ -1384,6 +1441,7 @@ models:
   output_price: 1.2
   context_window: 512000
   capabilities: [tools, reasoning]
+  reasoning_efforts: [none, minimal, low, medium, high, xhigh, max]
   cached_input_price: 0.06
   notes: Fireworks deployment does not support image input despite the multimodal upstream model. Context advertised as 512k.
     Standard prices; Priority is 1.5x.
@@ -1417,6 +1475,7 @@ models:
   output_price: 1.2
   context_window: 1000000
   capabilities: [vision, tools, reasoning]
+  reasoning_efforts: [none, minimal, low, medium, high, xhigh, max]
   cached_input_price: 0.006
   notes: Standard rates effective 2026-10-01; Priority is 1.25x. Replaces retired V4 Flash 0731. https://app.fireworks.ai/models/fireworks/deepseek-v4p1-flash
 - id: fireworks/accounts/fireworks/models/kimi-k3
@@ -1427,6 +1486,7 @@ models:
   output_price: 15.0
   context_window: 1000000
   capabilities: [vision, tools, reasoning]
+  reasoning_efforts: [none, minimal, low, medium, high, xhigh, max]
   cached_input_price: 0.3
   notes: Standard rates; Priority is 1.25x and Fast is 1.5x. US-only routing adds a separate premium. https://app.fireworks.ai/models/fireworks/kimi-k3
 - id: fireworks/accounts/fireworks/models/glm-5p3
@@ -1437,6 +1497,7 @@ models:
   output_price: 4.4
   context_window: 1000000
   capabilities: [tools, reasoning]
+  reasoning_efforts: [minimal, low, medium, high, xhigh, max]
   cached_input_price: 0.26
   notes: Standard rates; Priority is 1.25x and Fast is 1.5x. Replaces retired serverless GLM-5.2. https://app.fireworks.ai/models/fireworks/glm-5p3
 - id: fireworks/accounts/fireworks/models/glm-5p3-flash
@@ -1447,6 +1508,7 @@ models:
   output_price: 0.5
   context_window: 1000000
   capabilities: [vision, tools, reasoning]
+  reasoning_efforts: [minimal, low, medium, high, xhigh, max]
   cached_input_price: 0.03
   notes: Standard rates; Priority is 1.25x. https://app.fireworks.ai/models/fireworks/glm-5p3-flash
 - id: fireworks/accounts/fireworks/models/nemotron-lightning-3p5-30b-a3b
@@ -1457,6 +1519,7 @@ models:
   output_price: 0.2
   context_window: 262000
   capabilities: [tools, reasoning]
+  reasoning_efforts: [none, minimal, low, medium, high, xhigh, max]
   cached_input_price: 0.01
   notes: Context advertised as 262k; Standard rates, Priority is 1.25x. https://app.fireworks.ai/models/fireworks/nemotron-lightning-3p5-30b-a3b
 - id: fireworks/accounts/fireworks/models/nemotron-3-ultra-nvfp4
@@ -1467,6 +1530,7 @@ models:
   output_price: 2.4
   context_window: 262000
   capabilities: [tools, reasoning]
+  reasoning_efforts: [none, minimal, low, medium, high, xhigh, max]
   cached_input_price: 0.12
   notes: Preview; context advertised as 262k. Standard rates. Pricing docs list Priority at 1.25x despite the model page only
     listing Standard. https://app.fireworks.ai/models/fireworks/nemotron-3-ultra-nvfp4
@@ -1478,6 +1542,7 @@ models:
   output_price: 15.0
   context_window: 1000000
   capabilities: [vision, tools, reasoning]
+  reasoning_efforts: [none, minimal, low, medium, high, xhigh, max]
   cached_input_price: 0.3
   notes: Time-limited research preview; confirm ongoing availability before production use. Standard rates; pricing docs list
     Priority at 1.25x. https://app.fireworks.ai/models/fireworks/ember-1

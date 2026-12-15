@@ -188,6 +188,45 @@ async def test_handshake_failure_unblocks_audio(wire):
     assert not tts._streams
 
 
+async def test_cancellation_already_requested_when_feed_starts_survives_abort(wire):
+    socket, _ = wire
+    tts = await provider()
+    stream = tts.open_stream()
+
+    async def feed():
+        # abort() runs as soon as the handshake yields, after the cancellation request.
+        abort = asyncio.create_task(stream.abort())
+        asyncio.current_task().cancel()
+        try:
+            await stream.feed("Hello")
+        finally:
+            await abort
+
+    task = asyncio.create_task(feed())
+    await asyncio.wait({task}, timeout=2)
+    assert task.cancelled()
+    assert not socket.sent and not tts._streams
+
+
+async def test_feed_cancelled_as_handshake_completes_closes_unclaimed_socket(wire):
+    socket, connect = wire
+    tts = await provider()
+    stream = tts.open_stream()
+
+    async def handshake(*_args, **_kwargs):
+        # The handshake succeeds but the caller is cancelled before feed resumes.
+        asyncio.get_running_loop().call_soon(feed.cancel)
+        return socket
+
+    connect.side_effect = handshake
+    feed = asyncio.create_task(stream.feed("Hello"))
+    await asyncio.wait({feed}, timeout=2)
+    assert feed.cancelled()
+    assert socket.closed and not socket.sent
+    assert await asyncio.wait_for(collect(stream), 1) == []
+    assert not tts._streams
+
+
 async def test_abort_cancels_inflight_handshake(wire):
     socket, connect = wire
     started = asyncio.Event()

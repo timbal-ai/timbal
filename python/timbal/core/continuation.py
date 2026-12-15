@@ -16,6 +16,7 @@ from .session_scheduler import (
     OnBusy,
     SessionBusyError,
     SessionScheduler,
+    apply_message_options,
     take_followup,
 )
 
@@ -235,6 +236,8 @@ class AgentContinuation:
         if self._followup is not None:
             self._followup.started(context)
             context.root_span().metadata["trigger"]["continuation_index"] = self.continuations
+            if isinstance(context.trigger, dict):
+                context.trigger["continuation_index"] = self.continuations  # the run's own copy says it too
 
     def _end_run(self, output: OutputEvent) -> None:
         self._scheduler.turn_finished()
@@ -322,6 +325,8 @@ class AgentContinuation:
         self.continuations += 1
         self._followup = followup
         kwargs = {key: value for key, value in self._kwargs.items() if key not in _FOLLOWUP_DROPPED_KWARGS}
+        # A user message's options (model=, ...) are the follow-up's, over the stream's own arguments.
+        apply_message_options(kwargs, followup.options, self._agent)
         kwargs["prompt"] = followup.prompt
         kwargs["parent_id"] = context.id
         # The follow-up inherits the finished run's platform config from the ambient context.

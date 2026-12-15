@@ -350,6 +350,7 @@ if TYPE_CHECKING:
         GeminiImagesGenerateImageWithReference,
         GeminiImagesImageToBase64,
     )
+    from .generate_image import GenerateImage
     from .gmail import (
         GmailAddLabel,
         GmailCreateDraft,
@@ -1681,6 +1682,7 @@ __all__ = [
     "ParallelExtract",
     "ParallelTaskRun",
     "WebSearch",
+    "GenerateImage",
     "Write",
     "XSearch",
     "ListCharges",
@@ -3006,6 +3008,7 @@ _LAZY_IMPORTS = {
     "ParallelExtract": ".parallel",
     "ParallelTaskRun": ".parallel",
     "WebSearch": ".web_search",
+    "GenerateImage": ".generate_image",
     "Write": ".write",
     "XSearch": ".xai",
     "ListCharges": ".stripe",

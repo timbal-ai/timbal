@@ -58,6 +58,9 @@ class _ProviderConfig:
     """If True, never read a vendor API key from the environment: the model is served by the
     Timbal platform proxy (explicit ``api_key``/``base_url`` on the Agent still win)."""
 
+    supports_chat_tool_media: bool = False
+    """Whether Chat Completions accepts media parts directly in a tool message."""
+
 
 _PROVIDERS: dict[str, _ProviderConfig] = {
     "openai": _ProviderConfig(
@@ -106,6 +109,7 @@ _PROVIDERS: dict[str, _ProviderConfig] = {
         env_key="BYTEPLUS_API_KEY",
         default_base_url="https://ark.ap-southeast.bytepluses.com/api/v3",
         supports_chat_reasoning_content=True,
+        supports_chat_tool_media=True,
     ),
     "xiaomi": _ProviderConfig(
         env_key="XIAOMI_API_KEY",

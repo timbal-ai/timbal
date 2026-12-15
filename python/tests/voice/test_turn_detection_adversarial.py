@@ -50,6 +50,9 @@ class TestHesitationAdversarial:
 
         assert _is_hesitation_only("Uh...")
         assert _is_hesitation_only("Um, uh...")
+        assert _is_hesitation_only("Eee...")
+        assert _is_hesitation_only("Emm, eeh")
+        assert not _is_hesitation_only("Este.")  # Spanish "this one", an answer
         assert not _is_hesitation_only("Uh, tell me a story")
         assert not _is_hesitation_only("no")
         assert not _is_hesitation_only("Sí")

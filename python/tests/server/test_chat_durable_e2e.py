@@ -285,6 +285,62 @@ def test_two_workers_on_one_file_never_run_a_session_twice(workdir, busy_mode):
         server.stop()
 
 
+# A routine's wake, which runs the charge (every tool allowed: tool_policy null). Its prompt carries the turn's notes
+# after the text, so it is matched by what it holds.
+WAKE_AGENT = AGENT.replace('if text == "pay":', 'if text == "pay" or "pay (routine)" in text:', 1)
+
+
+def unacked_inbox_items(workdir: Path, session_id: str) -> int:
+    import sqlite3
+
+    with sqlite3.connect(workdir / "timbal.db") as conn:
+        query = "SELECT count(*) FROM chat_inbox WHERE session_id = ? AND acked_at IS NULL"
+        return conn.execute(query, (session_id,)).fetchone()[0]
+
+
+@pytest.mark.parametrize("first_to", ["the other worker", "the owner"])
+def test_a_keyed_wake_retried_through_another_worker_after_its_owner_died_is_applied_once(workdir, first_to):
+    """The first slice of the session inbox, end to end with two servers on one file. A routine posts a keyed
+    wake, and loses the answer: to the worker that does not serve the session, which queues it for the one that
+    does, or to the owner itself, which queues it in its own inbox. The owner takes the wake and dies (SIGKILL)
+    while its turn runs the tool. The routine retries with the same key through the worker still up: that is the
+    original inbox item, answered from the store, and the session is restored there (nobody serves it now): its
+    dead turn is recovered, the wake is not applied again (its tool ran once), and nothing waits in the inbox."""
+    (workdir / "wake_agent.py").write_text(WAKE_AGENT)
+    owner = Server(workdir, agent_file="wake_agent.py").start()
+    other = Server(workdir, agent_file="wake_agent.py").start()
+    try:
+        session_id = httpx.post(f"{owner.url}/chat/sessions", json={}).json()["session_id"]  # served by owner
+        (workdir / "hang").touch()
+        wake = {"text": "pay (routine)", "tool_policy": None}
+        key = {"Idempotency-Key": "routine:fire-1"}
+        to = other if first_to == "the other worker" else owner
+        first = httpx.post(f"{to.url}/chat/sessions/{session_id}/wake", json=wake, headers=key)
+        assert first.status_code == 202 and first.json()["queued"] == "inbox", first.text
+        inbox_id = first.json()["inbox_id"]  # (what the routine never read)
+        until(lambda: (workdir / "charges.log").exists(), what="the owner to take the wake and run its tool")
+        owner.kill()
+        (workdir / "hang").unlink()
+
+        again = httpx.post(f"{other.url}/chat/sessions/{session_id}/wake", json=wake, headers=key)
+        assert again.status_code == 202 and again.json()["inbox_id"] == inbox_id, again.text
+
+        base = f"{other.url}/chat/sessions/{session_id}"
+        # The retry is answered from the store, and brings the session back there all the same: its dead turn is
+        # recovered without another request.
+        until(lambda: (workdir / "notice.txt").exists(), timeout=60, what="the dead wake turn to be recovered")
+        until(lambda: not httpx.get(base).json()["busy"], what="the session to go idle")
+        assert (workdir / "charges.log").read_text().count("charged") == 1  # applied once: its tool ran once
+        assert "charge(" in (workdir / "notice.txt").read_text()
+        log = httpx.get(f"{base}/log", params={"after": 0, "limit": 2000}).json()
+        records = [e["data"] for e in log["events"] if isinstance(e["data"], dict)]
+        assert not [r for r in records if r.get("kind") == "inbox_item"], records  # not applied a second time
+        assert unacked_inbox_items(workdir, session_id) == 0
+    finally:
+        owner.stop()
+        other.stop()
+
+
 REAL_AGENT = textwrap.dedent(
     """
     import asyncio, json, os

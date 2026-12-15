@@ -1,5 +1,6 @@
 import ast
 import asyncio
+import collections
 import contextlib
 import contextvars
 import hashlib
@@ -7,12 +8,15 @@ import inspect
 import json
 import logging
 import os
+import threading
 import time
 import traceback
+import unicodedata
+import weakref
 from abc import ABC, abstractmethod
 from collections.abc import AsyncGenerator, Callable, Coroutine
 from functools import cached_property
-from types import MappingProxyType
+from types import CodeType, MappingProxyType
 from typing import Any, Literal
 
 from pydantic import (
@@ -20,6 +24,7 @@ from pydantic import (
     ConfigDict,
     Field,
     TypeAdapter,
+    ValidationError,
     computed_field,
     field_validator,
     model_serializer,
@@ -39,6 +44,9 @@ from ..errors import (
     WorkflowStepError,
 )
 from ..state import (
+    _VOLATILE_PROVIDER_PREFIX,
+    _answered_unbound,
+    _call_bindings,
     get_call_id,
     get_parent_call_id,
     get_run_context,
@@ -46,13 +54,15 @@ from ..state import (
     set_parent_call_id,
     set_run_context,
 )
-from ..state.context import (
+from ..state.context import (  # noqa: F401  (_own_copy: chat_session imports it from here)
     _DETACHED_CALLS,
+    _HOOKS_CLOSED,
     _LIVE_CALLS,
     RunContext,
     _EmitSink,
     _left_behind,
     _note_abandoned_call,
+    _own_copy,
     _running_call,
 )
 from ..state.dependency_analyzer import RunContextDependencyAnalyzer
@@ -64,6 +74,7 @@ from ..types.approval import (
     ApprovalPolicyDecision,
     ApprovalResolution,
     Cancel,
+    GrantKeyOrigin,
 )
 from ..types.events import (
     ApprovalEvent,
@@ -77,6 +88,7 @@ from ..types.events.delta import Custom, DeltaEvent, DeltaItem
 from ..types.message import Message
 from ..types.run_status import RunStatus
 from ..utils import dump, invalidate_message_dump_caches, sync_to_async_gen
+from .speculative_gate import _GATE as _SPECULATIVE_GATE
 from .tool_policy import describe_tool_policy
 
 
@@ -87,6 +99,197 @@ def _get_logger():
 
 
 _stdlib_events_logger = logging.getLogger("timbal.core.runnable")
+
+
+def _visited(node: Any) -> tuple[str, ...]:
+    """The step dependencies one function or lambda node reads; none if it cannot be read."""
+    try:
+        analyzer = RunContextDependencyAnalyzer()
+        analyzer.visit(node)
+        return tuple(analyzer.dependencies)
+    except Exception:  # noqa: BLE001 - as before: a callable whose source cannot be read reads no steps
+        _get_logger().debug("Could not determine step dependencies for runtime callable.")
+        return ()
+
+
+# A file with no step dependencies anywhere in it.
+_NO_DEPENDENCIES: tuple[dict, dict] = ({}, {})
+
+# Whether `st_ctime_ns` is the time of the file's last change. It is on POSIX;
+# on Windows it is the time the file was created.
+_CTIME_IS_CHANGE_TIME = os.name != "nt"
+
+_FileDependencies = tuple[dict[str, tuple[tuple[int, tuple[str, ...]], ...]], dict[int, tuple[str, ...]]]
+
+# What each version of a source file reads, by path and version (`_version_of`):
+# at most `_FILE_CACHE_SIZE` of them, the least recently used going first.
+_FILE_DEPENDENCIES: collections.OrderedDict[tuple[str, tuple[Any, ...]], _FileDependencies] = collections.OrderedDict()
+_FILE_CACHE_SIZE = 256
+_FILE_CACHE_LOCK = threading.Lock()
+
+
+def _version_of(stat: os.stat_result, data: bytes | None) -> tuple[Any, ...]:
+    """What tells one version of a file from another: the file it is (device and
+    inode, the file index on Windows: a path a release switch points at another
+    file), its size and mtime, and what shows a rewrite that keeps those: on
+    POSIX its change time, which moves on any rewrite; on Windows, which keeps
+    no change time, a digest of its text (`data`, the bytes read)."""
+    version = (stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns)
+    if _CTIME_IS_CHANGE_TIME:
+        return (*version, stat.st_ctime_ns)
+    return (*version, hashlib.blake2b(data or b"", digest_size=16).digest())
+
+
+def _cached_file(key: tuple[str, tuple[Any, ...]]) -> _FileDependencies | None:
+    with _FILE_CACHE_LOCK:
+        found = _FILE_DEPENDENCIES.get(key)
+        if found is not None:
+            _FILE_DEPENDENCIES.move_to_end(key)
+        return found
+
+
+def _cache_file(key: tuple[str, tuple[Any, ...]], found: _FileDependencies) -> None:
+    with _FILE_CACHE_LOCK:
+        _FILE_DEPENDENCIES[key] = found
+        _FILE_DEPENDENCIES.move_to_end(key)
+        while len(_FILE_DEPENDENCIES) > _FILE_CACHE_SIZE:
+            _FILE_DEPENDENCIES.popitem(last=False)
+
+
+def _file_dependencies(path: str) -> tuple[_FileDependencies, bool]:
+    """The step dependencies of every function in a source file, by name (with
+    the line of each definition), and of every lambda, by line. Read once per
+    version of the file: a module's tools are built one after another, and each
+    would parse the whole file again. Only what was found is kept, since a big
+    module's tree runs to tens of MB.
+
+    Kept under the version of the file that was read: the one opened, unchanged
+    from before the read to after it. Never under a version the path showed a
+    moment earlier: a release switch between that look and the read would keep
+    one release's steps under the other's key. On POSIX the version `stat`
+    shows finds what was kept without opening the file; on Windows the digest
+    needs the text, so the file is read every time.
+
+    Also whether the path showed that one file throughout (settled): what was
+    read while it moved to another is not kept for the function either."""
+    looked = None
+    if _CTIME_IS_CHANGE_TIME:
+        looked = _version_of(os.stat(path), None)
+        found = _cached_file((path, looked))
+        if found is not None:
+            return found, True
+    with open(path, "rb") as f:
+        before = os.fstat(f.fileno())
+        data = f.read()
+        after = os.fstat(f.fileno())
+    key = (path, _version_of(before, data))
+    unchanged = _version_of(after, data) == key[1]
+    found = _cached_file(key)
+    if found is None:
+        found = _read_dependencies(data)
+        if unchanged:
+            _cache_file(key, found)
+    return found, unchanged and looked in (None, key[1])
+
+
+def _read_dependencies(data: bytes) -> _FileDependencies:
+    """What a source file's functions and lambdas read, from its bytes.
+
+    The analyzer finds a dependency only at a `.step_span(...)` call, so a file
+    whose text never names `step_span` has none and is not parsed. Its text is
+    read as Python reads identifiers (NFKC), which folds look-alikes into ASCII."""
+    # As `open(path, encoding="utf-8")` reads it: universal newlines.
+    source = data.decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")
+    names = source if source.isascii() else unicodedata.normalize("NFKC", source)
+    if "step_span" not in names:
+        return _NO_DEPENDENCIES
+    tree = ast.parse(source)
+    functions: dict[str, list[tuple[int, tuple[str, ...]]]] = {}
+    lambdas: dict[int, tuple[str, ...]] = {}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef):
+            functions.setdefault(node.name, []).append((node.lineno, _visited(node)))
+        elif isinstance(node, ast.Lambda) and node.lineno not in lambdas:
+            lambdas[node.lineno] = _visited(node)
+    return {name: tuple(found) for name, found in functions.items()}, lambdas
+
+
+# A function's step dependencies, by its code object and name: the closures one
+# `def` makes (a tool built for each request) share that object, so each
+# definition is looked up once. Keyed by the object's identity, never by
+# equality: two code objects compare equal when two files hold the same body at
+# the same line, and their defaults or decorators, which are not in the code,
+# may read different steps. A wrapper (`__wrapped__`) is not kept: which
+# definition its lookup lands on depends on the function it wraps, which its
+# code does not say. An entry goes with its code object.
+class _CodeEntry(weakref.ref):
+    """A code object's entry: a weak reference to it, its id (`slot`) and what
+    its functions were found to read, by name (`kept`)."""
+
+    __slots__ = ("kept", "slot")
+
+    def __init__(self, code: CodeType, callback: Callable[[Any], None] | None = None) -> None:
+        super().__init__(code, callback)
+        self.slot = id(code)
+        self.kept: dict[str, tuple[str, ...]] = {}
+
+
+def _forget(entry: _CodeEntry) -> None:
+    # Only this code object's entry: a new one may hold its id by now.
+    if _STEP_DEPENDENCIES.get(entry.slot) is entry:
+        del _STEP_DEPENDENCIES[entry.slot]
+
+
+_STEP_DEPENDENCIES: dict[int, _CodeEntry] = {}
+
+
+def _kept_dependencies(code: CodeType) -> dict[str, tuple[str, ...]] | None:
+    entry = _STEP_DEPENDENCIES.get(id(code))
+    return entry.kept if entry is not None and entry() is code else None
+
+
+def _keep_dependencies(code: CodeType, name: str, dependencies: tuple[str, ...]) -> None:
+    entry = _STEP_DEPENDENCIES.get(id(code))
+    if entry is None or entry() is not code:
+        entry = _STEP_DEPENDENCIES[id(code)] = _CodeEntry(code, _forget)
+    entry.kept[name] = dependencies
+
+
+def _step_dependencies(fn: Any) -> list[str]:
+    """The sibling steps `fn` reads (`get_run_context().step_span(...)`), from its source."""
+    code, name = getattr(fn, "__code__", None), getattr(fn, "__name__", None)
+    kept = isinstance(code, CodeType) and isinstance(name, str) and not hasattr(fn, "__wrapped__")
+    if kept:
+        found = (_kept_dependencies(code) or {}).get(name)
+        if found is not None:
+            return list(found)
+    try:
+        source_file = inspect.getsourcefile(fn)
+    except TypeError:
+        source_file = None
+    if not source_file or source_file == "<string>":
+        return []
+    try:
+        (functions, lambdas), settled = _file_dependencies(source_file)
+        candidates = functions.get(fn.__name__, ())
+        if len(candidates) == 1:
+            dependencies = candidates[0][1]
+        elif len(candidates) > 1:
+            # Narrow by source line range when multiple definitions share the same name.
+            source_lines, start_line = inspect.getsourcelines(fn)
+            dependencies = next(
+                (found for line, found in candidates if start_line <= line <= start_line + len(source_lines)),
+                candidates[0][1],
+            )
+        else:
+            # Fallback for lambdas: match by first line number.
+            dependencies = lambdas.get(fn.__code__.co_firstlineno, ())
+    except Exception:
+        _get_logger().debug("Could not determine step dependencies for runtime callable.")
+        return []
+    if kept and settled:
+        _keep_dependencies(code, name, tuple(dependencies))
+    return list(dependencies)
 
 
 def _events_logging_enabled() -> bool:
@@ -165,6 +368,12 @@ async def _relay_until(agen: Any, deadline: float, path: str, timeout: float) ->
             raise RunTimeout(path, timeout)
 
 
+def _left_of(deadline: float | None, loop: asyncio.AbstractEventLoop | None) -> float | None:
+    """Seconds left before ``deadline``, a time of ``loop``'s clock (the loop that set it: a stream closed from another
+    loop ends there, and that loop's clock may have another origin); 0 once it has passed; None for no deadline."""
+    return None if deadline is None or loop is None else max(0.0, deadline - loop.time())
+
+
 async def _await_until(awaitable: Coroutine[Any, Any, Any], deadline: float, path: str, timeout: float) -> Any:
     """Await ``awaitable`` under ``deadline``; ``RunTimeout`` once it has passed.
 
@@ -224,6 +433,10 @@ _BLOCKING_HANDLER_WARN_MS = float(os.getenv("TIMBAL_BLOCKING_WARN_MS", "100"))
 warning suggesting offload_blocking=True / an async handler. Set to 0 to warn
 on any sync handler; raise it (or set very high) to silence."""
 
+
+# ElevenLabs Agents tool interruption modes. Set on a Tool, or on an Agent or
+# Workflow passed in ``tools``. ``allow`` leaves caller barge-in unchanged.
+InterruptionMode = Literal["allow", "disable_during_tool", "disable_during_tool_and_turn"]
 
 ApprovalPolicy = bool | Callable[..., bool | ApprovalPolicyDecision | dict[str, Any]]
 ApprovalPrompt = str | Callable[..., str | None] | None
@@ -288,16 +501,45 @@ def _coerce_approval_resolution(value: Any) -> ApprovalResolution:
     )
 
 
-def _approval_id_for(path: str, input_dump: Any) -> str:
+def _approval_id_for(path: str, input_dump: Any, bound: dict[str, str] | None = None) -> str:
     """Compute a stable approval_id for an invocation.
 
     Hashes ``(path, validated_input)`` so the same decision resumes any retry
     of the same call. Treat the returned id as opaque: the derivation is an
     internal contract and may change across SDK versions, so do not persist
     ids beyond the lifetime of a single pending run.
+
+    ``bound``: whose tools the call and the calls it runs in are (``state._call_bindings``: a tool set's provider,
+    a tool of the agent's own), so the approval given for one tool set's ``lookup`` is not taken by another's at a
+    resume, also one that has no run to check the call against (a caller's own history, no ``parent_id``). Left
+    out for an application's own tools (none bound), whose ids are unchanged.
     """
     payload = {"path": path, "input": input_dump}
+    if bound:
+        payload["bound"] = bound
     return hashlib.sha256(json.dumps(payload, sort_keys=True, default=str).encode()).hexdigest()[:32]
+
+
+def _grant_key_for(path: str, bound: dict[str, str] | None = None) -> str:
+    """What a session grant ("don't ask again") of a call is remembered under when the application named no key
+    of its own (``ApprovalPolicyDecision.grant_key``, ``Runnable.approval_grant_key``): "this tool".
+
+    An application's own tool (``bound`` None): its path, as before. A tool set's tool, or a tool of the agent's
+    own (``bound``, :func:`state._call_bindings`, as in :func:`_approval_id_for`): its path, ``@``, and a digest
+    of whose tools the call and the calls it runs in are. So a grant given for one tool set's ``lookup`` is not
+    taken by another tool set's ``lookup`` (two MCP servers), nor by a tool of the agent's own under a name an
+    application's tool had, in a later turn of the session (#398). A binding is the same in every process (a
+    tool set's provider digest, a built-in's kind), so the grant holds wherever the later turns run. A tool set
+    whose identity changes (a rotated credential in its headers) asks again once.
+    """
+    if not bound:
+        return path
+    return f"{path}@{hashlib.sha256(json.dumps(bound, sort_keys=True).encode()).hexdigest()[:16]}"
+
+
+ATTENDED_TRIGGER_KINDS = ("user_message", "resume")
+"""Root ``metadata.trigger`` kinds an approval reviewer reads as a person's turn (``ApprovalRequest.attended``;
+no trigger at all counts too). What an application starts (a wake, a routine) must not use them."""
 
 
 class Runnable(ABC, BaseModel):
@@ -367,12 +609,27 @@ class Runnable(ABC, BaseModel):
     approval_grant_key: str | Callable[..., str | None] | None = None
     """What a ``scope="session"`` approval ("yes, don't ask again") is remembered
     under, or a callable over the validated input returning it. ``None`` means
-    this runnable's path — "this tool". Set one per subcommand on a tool that
-    multiplexes them. A policy callable's ``ApprovalPolicyDecision.grant_key``
-    takes precedence."""
+    "this tool": this runnable's path, followed, inside an agent, for a tool set's
+    tool or one of the agent's own, by ``@`` and a digest of whose tool it is
+    (``_grant_key_for``). Set one per subcommand on a tool that multiplexes them.
+    A key set here is used as given. A policy callable's
+    ``ApprovalPolicyDecision.grant_key`` takes precedence."""
     approval_grantable: bool = True
     """Whether a human may remember an approval of this runnable for the rest of
     the session. ``False`` for decisions that must be taken every time."""
+    defer_until_eot: bool = False
+    """Mark a tool that must not run before a voice turn is confirmed.
+
+    Deepgram's ``defer_until_eot`` name, for work that cannot be undone (book,
+    charge, send, hang up). While speculative generation is on, every tool
+    call waits for that confirmation, flagged or not: the handler, its
+    ``pre_hook``, the approval gate, argument guardrails, and default-parameter
+    callables do not start, and a discarded attempt cancels the wait. The flag
+    records the intent (MCP sets it on tools annotated destructive). It does
+    not by itself hold or release a call. With speculative generation off
+    there is no gate, and a turn only starts after EndOfTurn, so tool timing
+    is unchanged.
+    """
 
     schema_params_mode: Literal["all", "required"] = "all"
     """Parameter inclusion mode: 'all' includes all params, 'required' only required ones."""
@@ -431,6 +688,18 @@ class Runnable(ABC, BaseModel):
     """Optional seconds without log events before a background child is
     cancelled as ``stalled``. Resets on every emitted event. Distinct from
     ``background_timeout`` (wall-clock). ``None`` / non-positive = disabled."""
+
+    interruption_mode: InterruptionMode = "allow"
+    """Whether a voice caller can barge in around this runnable when it is used as a tool.
+
+    ``allow`` (default) interrupts at any time. ``disable_during_tool`` ignores
+    barge-in only while it runs; the spoken reply after it can be interrupted.
+    ``disable_during_tool_and_turn`` also plays that reply through, including the
+    reply after an approval or ``ask_user`` pause. Speech during the protected
+    window is still transcribed and opens the next turn. When several tools run
+    together, the strictest mode applies to that batch. A mode on a tool inside
+    a nested agent applies when that agent is the one on the call.
+    """
 
     background_announce: Literal["when_idle", "silent", "interrupt"] | None = None
     """How this child's completion asks for the session's attention, overriding
@@ -542,49 +811,7 @@ class Runnable(ABC, BaseModel):
             if required_params:
                 raise ValueError(f"Callable must not have any required parameters, got required: {required_params}")
 
-        dependencies = []
-        try:
-            source_file = inspect.getsourcefile(fn)
-        except TypeError:
-            source_file = None
-        if source_file and source_file != "<string>":
-            try:
-                with open(source_file, encoding="utf-8") as f:
-                    full_file_source = f.read()
-
-                tree = ast.parse(full_file_source)
-                func_name = fn.__name__
-
-                # Collect all named function nodes matching func_name in one pass.
-                candidates = [
-                    node
-                    for node in ast.walk(tree)
-                    if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef) and node.name == func_name
-                ]
-
-                if len(candidates) == 1:
-                    target_node = candidates[0]
-                elif len(candidates) > 1:
-                    # Narrow by source line range when multiple definitions share the same name.
-                    source_lines, start_line = inspect.getsourcelines(fn)
-                    target_node = next(
-                        (n for n in candidates if start_line <= n.lineno <= start_line + len(source_lines)),
-                        candidates[0],
-                    )
-                else:
-                    # Fallback for lambdas: match by first line number.
-                    first_line = fn.__code__.co_firstlineno
-                    target_node = next(
-                        (n for n in ast.walk(tree) if isinstance(n, ast.Lambda) and n.lineno == first_line),
-                        None,
-                    )
-
-                if target_node:
-                    analyzer = RunContextDependencyAnalyzer()
-                    analyzer.visit(target_node)
-                    dependencies = analyzer.dependencies
-            except Exception:
-                _get_logger().debug("Could not determine step dependencies for runtime callable.")
+        dependencies = _step_dependencies(fn)
 
         return {
             "is_coroutine": is_coroutine,
@@ -787,7 +1014,9 @@ class Runnable(ABC, BaseModel):
         plus a ``value`` key holding the current value. Override in subclasses
         to expose additional construction-time settings.
         """
-        return self._annotate_config({"name": self.name, "description": self.description})
+        return self._annotate_config(
+            {"name": self.name, "description": self.description, "interruption_mode": self.interruption_mode}
+        )
 
     @abstractmethod
     def nest(self, parent_path: str) -> None:
@@ -1425,6 +1654,8 @@ class Runnable(ABC, BaseModel):
                 prompt=prompt,
                 description=verdict.reason,
                 kind="guardrail_escalation",
+                # (A runnable whose approvals cannot be remembered keeps that when a guardrail asks for one.)
+                grantable=self.approval_grantable,
                 metadata={"guardrail": rail.name},
             )
             return validated_input, events, forced, False
@@ -1464,7 +1695,8 @@ class Runnable(ABC, BaseModel):
         # so the resume call (which carries the full input) lands
         # on the same id as the original gate.
         input_dump = await dump(validated_input)
-        approval_id = _approval_id_for(span.path, input_dump)
+        bound = _call_bindings(span, run_context._trace)
+        approval_id = _approval_id_for(span.path, input_dump, bound)
 
         # Compute the redacted view once and use it for every
         # public surface. The unredacted ``validated_input`` is
@@ -1482,8 +1714,17 @@ class Runnable(ABC, BaseModel):
         # Set by the agent on the START event when this gate fires inside a
         # tool call (see Agent._safe_tool_dispatch). None for direct calls.
         tool_call_id = span.metadata.get("tool_call_id")
-        # "This tool" unless the decision named something narrower.
-        grant_key = approval_decision.grant_key or span.path
+        # "This tool" unless the decision named something narrower: for a tool set's tool or one of the agent's
+        # own, bound to whose tool it is (an application's own tool keeps its path).
+        key_origin: GrantKeyOrigin
+        if approval_decision.grant_key:
+            grant_key = approval_decision.grant_key
+            key_origin = "explicit"
+        else:
+            grant_key = _grant_key_for(span.path, bound)
+            key_origin = "bound" if bound else "application"
+            if bound and any(binding.startswith(f"tool@{_VOLATILE_PROVIDER_PREFIX}") for binding in bound.values()):
+                approval_decision = approval_decision.model_copy(update={"grantable": False})
         span.metadata["approval"] = {
             "id": approval_id,
             "required": True,
@@ -1500,11 +1741,20 @@ class Runnable(ABC, BaseModel):
         }
         # What this gate is, among those the run being continued left waiting: this tool call's. The approval
         # id alone is the call's path and arguments, which a second, identical call shares.
-        waited = (approval_id, tool_call_id)
+        async def _pending_claim() -> tuple[str, str] | None:
+            waiting = await run_context._left_waiting()
+            claim = waiting.get((approval_id, tool_call_id))
+            if claim is None and bound and waiting:
+                # A pre-upgrade trace can identify the outstanding call under its old id.
+                # This recovers only its durable claim. Answers still need the current public id.
+                claim = waiting.get((_approval_id_for(span.path, input_dump), tool_call_id))
+            return claim
+
         approval_resolution = None
         approval_cancel: Cancel | None = None
         granted_by: ApprovalGrant | None = None
-        if approval_id in run_context._resume_values:
+        reapproval = span._reapproval
+        if approval_id in run_context._resume_values and (reapproval is None or approval_id in reapproval.issued_cards):
             run_context._used_resume_ids.add(approval_id)
             raw_resume = run_context._resume_values[approval_id]
             # A Cancel value aborts the whole run rather than approving or
@@ -1516,6 +1766,10 @@ class Runnable(ABC, BaseModel):
                 approval_cancel = raw_resume
             else:
                 approval_resolution = _coerce_approval_resolution(raw_resume)
+        elif bound and run_context._resume_values:
+            _answered_unbound(
+                run_context._resume_values, _approval_id_for(span.path, input_dump), approval_id, span.path
+            )
         if approval_resolution is not None and approval_resolution.is_expired():
             span.metadata["approval"]["expired"] = True
             span.metadata["approval"]["expired_at"] = approval_resolution.expires_at
@@ -1527,8 +1781,15 @@ class Runnable(ABC, BaseModel):
         # No explicit answer for this call: an earlier "don't ask again" in this
         # session may cover it. An explicit resume value always wins — a human who
         # declined *this* call after remembering the tool meant this call.
-        if approval_resolution is None and approval_cancel is None and approval_decision.grantable:
+        if (
+            reapproval is None
+            and approval_decision.grantable
+            and approval_resolution is None
+            and approval_cancel is None
+        ):
             granted_by = await self._find_approval_grant(run_context, grant_key)
+            if granted_by is not None and not granted_by.matches_origin(span.path, key_origin):
+                granted_by = None
             if granted_by is not None:
                 approval_resolution = ApprovalResolution(
                     approved=True,
@@ -1542,22 +1803,40 @@ class Runnable(ABC, BaseModel):
                 )
                 span.metadata["approval"]["granted"] = granted_by.model_dump(mode="json")
                 run_context.update_usage("approvals:granted", 1)
+            elif key_origin == "bound":
+                # A grant under the path alone is one an application's own tool of this name was given, or this
+                # tool before grants were bound to their tool (#398): it may be another tool's, and is not used.
+                unbound = await self._find_approval_grant(run_context, span.path)
+                if unbound is not None:
+                    _get_logger().warning(
+                        "A session grant under this tool's path, without its tool's binding, is not used for this "
+                        "call: it was given for another tool of this name, or before an upgrade.",
+                        path=span.path,
+                        grant_key=grant_key,
+                        granted_by=unbound.approval_id,
+                    )
 
         # A decision OR a cancel claims the gate; the first claimer wins and
         # any later duplicate (resolve or cancel) stops here. A grant claims
         # only a gate that was left waiting: a fresh call it approves has
         # nothing to race for.
-        async def _claim() -> bool:
+        async def _claim(*, only_if_waiting: bool = False) -> bool:
             """Claim the gate for this run; False (and the span closed as already claimed) when another run did."""
             if run_context._tracing_provider is None:
                 return True
             # Under the run the gate first waited in, not always the one this run continues: a partial resume
             # carries an unanswered gate forward, and it then waits in both runs. Runs continuing either one
             # must be after the same claim.
-            waiting = await run_context._left_waiting()
-            claimed = await run_context._tracing_provider.claim_approval(
-                waiting.get(waited) or (str(run_context.parent_id) if run_context.parent_id else None),
+            pending = await _pending_claim()
+            if pending is None and only_if_waiting:
+                return True
+            claim_run, claim_id = pending or (
+                str(run_context.parent_id) if run_context.parent_id else None,
                 approval_id,
+            )
+            claimed = await run_context._tracing_provider.claim_approval(
+                claim_run,
+                claim_id,
                 str(run_context.id),
             )
             if not claimed:
@@ -1580,9 +1859,8 @@ class Runnable(ABC, BaseModel):
         if approval_resolution is not None or approval_cancel is not None:
             # A grant claims too when it resolves a gate the run this one continues left waiting: that call
             # is being run again here, and another run continuing the same one would find the same grant.
-            if granted_by is None or waited in await run_context._left_waiting():
-                if not await _claim():
-                    return False, None, validated_input
+            if not await _claim(only_if_waiting=granted_by is not None):
+                return False, None, validated_input
 
         if approval_cancel is not None:
             run_context.update_usage("approvals:cancelled", 1)
@@ -1595,7 +1873,7 @@ class Runnable(ABC, BaseModel):
 
         # Nobody answered this call yet: the agent's reviewer (if it has one) may, before a person is asked.
         review = None
-        if approval_resolution is None:
+        if approval_resolution is None and reapproval is None:
             hidden = redaction_active and await dump(redacted_input) != input_dump
             review = await self._review_gate(approval_decision, redacted_input, span, run_context, hidden=hidden)
             if review is not None:
@@ -1607,7 +1885,7 @@ class Runnable(ABC, BaseModel):
                     # like a person's answer, so the call runs at most once. The run that loses a claim
                     # stops there (see ``RunCancelled``), so what would follow is not done twice either.
                     # A call that waited nowhere has nothing to race for.
-                    if waited in await run_context._left_waiting() and not await _claim():
+                    if not await _claim(only_if_waiting=True):
                         return False, None, validated_input
                     approved = review.verdict == "approve"
                     approval_resolution = ApprovalResolution(
@@ -1621,9 +1899,12 @@ class Runnable(ABC, BaseModel):
         if approval_resolution is None:
             # Waiting again in a run that continues one it already waited in: it keeps the run it first
             # waited in (see ``_claim``), for whoever continues this run to claim it under.
-            carried = (await run_context._left_waiting()).get(waited)
+            carried = await _pending_claim()
             if carried is not None:
-                span.metadata["approval"]["pending_since"] = carried
+                original_run, original_id = carried
+                span.metadata["approval"]["pending_since"] = original_run
+                if original_id != approval_id:
+                    span.metadata["approval"]["claim_id"] = original_id
             # Status/output MUST be set BEFORE the caller yields the event.
             # If the consumer breaks the stream right after seeing the
             # ApprovalEvent, GeneratorExit fires at the yield and we'd
@@ -1710,6 +1991,7 @@ class Runnable(ABC, BaseModel):
                     run_context,
                     ApprovalGrant(
                         key=grant_key,
+                        key_origin=key_origin,
                         runnable_path=span.path,
                         approval_id=approval_id,
                         run_id=str(run_context.id),
@@ -1742,6 +2024,9 @@ class Runnable(ABC, BaseModel):
             span._input_dump = await dump(span.input)
             span.metadata["approval"]["effective_input"] = span.input
 
+        if reapproval is not None:
+            reapproval.approved = True
+            span._reapproval = None
         return True, None, validated_input
 
     async def _review_gate(
@@ -1826,7 +2111,7 @@ class Runnable(ABC, BaseModel):
         attended = (
             outermost is not None
             and posted_by_code is None
-            and (not isinstance(trigger, dict) or trigger.get("kind") in ("user_message", "resume"))
+            and (not isinstance(trigger, dict) or trigger.get("kind") in ATTENDED_TRIGGER_KINDS)
         )
         user_messages = user_messages[-reviewer.context_messages :] if reviewer.context_messages else []
         delegation = posted_by_code
@@ -2193,6 +2478,16 @@ class Runnable(ABC, BaseModel):
             background_handoff=background_handoff,
         )
 
+    def _holds_for_unconfirmed_turn(self, parent_call_id: str | None) -> bool:
+        """Whether this call waits until a speculative voice turn is confirmed.
+
+        False for the root agent, the internal LLM tool, and any call with no
+        speculative gate. See :func:`timbal.core.speculative_gate.holds_for_unconfirmed_turn`.
+        """
+        from .speculative_gate import holds_for_unconfirmed_turn
+
+        return holds_for_unconfirmed_turn(self, parent_call_id)
+
     async def _stream(self, _background_handoff_control: Any = None, **kwargs: Any) -> AsyncGenerator[Event, None]:
         """Raw event stream for one runnable execution (internal entry point).
 
@@ -2342,6 +2637,10 @@ class Runnable(ABC, BaseModel):
             if run_context._tool_policy is not None:
                 # What a run resuming this one restores when it does not say (see server/http.py).
                 metadata["tool_policy"] = describe_tool_policy(run_context._tool_policy)
+            if isinstance(run_context.trigger, dict):
+                # What started the run, over the runnable's own static metadata (an approval reviewer reads it). A
+                # copy: a tool's write to ``ctx.trigger`` changes nothing stored.
+                metadata["trigger"] = _own_copy(run_context.trigger)
         span = Span(
             path=self._path,
             call_id=_new_call_id,
@@ -2390,6 +2689,10 @@ class Runnable(ABC, BaseModel):
         # first so finally closes *this* object, not the child's.
         emit_sink = None
         spawned_background = False
+        # The foreground deadline, once the handler's budget starts (below), and the loop whose clock it is on: the
+        # end hooks get what is left of it.
+        deadline: float | None = None
+        deadline_loop: asyncio.AbstractEventLoop | None = None
         # Installed last, with nothing that can raise before the ``try`` whose ``finally`` takes them
         # back off: a call that fails while it is being set up leaves neither on the context.
         previous_handoff_control = getattr(run_context, "_background_handoff_control", None)
@@ -2420,6 +2723,20 @@ class Runnable(ABC, BaseModel):
             yield start_event
             _restore_context()
 
+            # Speculative generation is already inside this call. Pipecat holds
+            # the speculative reply until the turn commits and drops it on
+            # resume; Deepgram's Flux guide says to cancel on TurnResumed
+            # before any tool runs. The root agent and its LLM still run.
+            # Every other call waits here, before input defaults, guardrails,
+            # approval, pre_hook, and the handler. Discard cancels the wait,
+            # so none of those start. No gate (speculation off) skips this.
+            # Audio already held until confirm is untouched.
+            if _SPECULATIVE_GATE.get() is not None and self._holds_for_unconfirmed_turn(_new_parent_call_id):
+                from .speculative_gate import wait_for_turn_confirmation
+
+                await wait_for_turn_confirmation()
+                _restore_context()
+
             # Before param resolution and pre_hook: a turn refused here must not run either.
             if _new_parent_call_id is None:
                 session_store = run_context._bg_store
@@ -2444,7 +2761,12 @@ class Runnable(ABC, BaseModel):
             span._input_dump = await dump(input)
 
             # Pydantic model_validate() does not mutate the input dict
-            validated_input = dict(self.params_model.model_validate(input))
+            try:
+                validated_input = dict(self.params_model.model_validate(input))
+            except ValidationError:
+                # The arguments failed, so the handler never ran: Agent's schema hint may suggest a retry.
+                object.__setattr__(span, "_arguments_invalid", True)
+                raise
 
             # tool_args guardrails: after validation, before the approval gate — so an
             # escalate verdict can force that gate, and a block spends nothing.
@@ -2493,13 +2815,21 @@ class Runnable(ABC, BaseModel):
                     if not proceed:
                         return
 
+            if span._reapproval is not None:
+                raise ValueError(
+                    "This paused call did not record its project endpoint or caller. The current tool does not "
+                    "require approval, so the call was not run. Make a new call if it is still needed."
+                )
+
             # One foreground budget covers both hooks and the handler. The
             # approval gate and runs spawned directly in the background are
             # outside it; a later handoff transfers the raw, unbounded stream.
             run_timeout = self.timeout if self.timeout is not None and self.timeout > 0 else None
             if run_in_background:
                 run_timeout = None
-            deadline = None if run_timeout is None else asyncio.get_running_loop().time() + run_timeout
+            if run_timeout is not None:
+                deadline_loop = asyncio.get_running_loop()
+                deadline = deadline_loop.time() + run_timeout
 
             # pre_hook runs only when we're actually going to execute the
             # handler. We deliberately defer it past the approval gate so
@@ -2903,6 +3233,7 @@ class Runnable(ABC, BaseModel):
                 )
             output_event._input_dump = span._input_dump
             output_event._output_dump = await dump(handoff_result) if handed_off else span._output_dump
+            end_cut = False
             try:
                 if handoff_start is None:
                     # The end of the root run is stored before the caller goes on, even with background work
@@ -2933,6 +3264,7 @@ class Runnable(ABC, BaseModel):
                             else:
                                 handoff_control.complete(span.call_id, handoff_result)
             except BaseException:
+                end_cut = True
                 if _new_parent_call_id is None and run_context._foreign_turn_of is not None:
                     # The save was cut (a turn interrupted as it ended). Once more before the session
                     # lets the next turn in, which reads this run. Shielded: a second cut ends the
@@ -2947,6 +3279,24 @@ class Runnable(ABC, BaseModel):
                 if _new_parent_call_id is None and run_context._foreign_turn_of is not None:
                     scheduler, run_context._foreign_turn_of = run_context._foreign_turn_of, None
                     scheduler.foreign_finished(run_context.id, span.status)
+                if end_cut:
+                    # Cut as it ended. The run is over all the same: its end hooks run (each is called before
+                    # any is waited for, so a second cut ends only the wait), and the caller gets its context
+                    # back before the cut goes on, as below, or it would go on as the finished run.
+                    if (
+                        _new_parent_call_id is None
+                        and run_context.__dict__.setdefault("_end_hooks", _HOOKS_CLOSED) is not _HOOKS_CLOSED
+                        and (hooks := run_context._take_end_hooks())
+                    ):
+                        with contextlib.suppress(BaseException):
+                            await run_context._run_end_hooks(_new_call_id, _left_of(deadline, deadline_loop), hooks)
+                    set_parent_call_id(_parent_call_id)
+                    set_call_id(_call_id)
+                    if _entry_call_id is not None:
+                        set_run_context(_entry_run_context)
+                        if _call_id is None and run_context.__dict__.get("_invoker") is not None:
+                            set_parent_call_id(_entry_parent_call_id)
+                            set_call_id(_entry_call_id)
             # Warn about resume values that didn't match any gate or suspend()
             # so callers find typos / stale IDs instead of silently dropping
             # them. Only check the IDs introduced by THIS call; nested children
@@ -2971,26 +3321,40 @@ class Runnable(ABC, BaseModel):
                         del run_context._background_handoff_control
                 else:
                     run_context._background_handoff_control = previous_handoff_control
-            set_parent_call_id(_parent_call_id)
-            set_call_id(_call_id)
-            if _entry_call_id is not None:
-                # Nested invocation: restore the caller's run context. A
-                # top-level runnable invoked from a handler may have swapped in
-                # a fresh RunContext above; with direct in-task iteration
-                # (agent tool fast path, linear workflow steps) that swap would
-                # otherwise leak into the caller's run. Top-level invocations
-                # (entry call id None) deliberately leave their context set so
-                # sequential same-task runs chain sessions implicitly.
-                set_run_context(_entry_run_context)
-                if _call_id is None and run_context.__dict__.get("_invoker") is not None:
-                    # This was a run of its own, started by a call's code, and that code goes on: it is
-                    # still inside its call. Without its ids back, the next run it starts would look like
-                    # one nobody's code started (no link, no tool policy inherited, and an approval
-                    # reviewer reading its prompt as a person's). The context set may be one the handler
-                    # swapped in, which these ids are not from: as it was before this run started
-                    # (``RunContext.update_usage`` records on that context's root then).
-                    set_parent_call_id(_entry_parent_call_id)
-                    set_call_id(_entry_call_id)
+            try:
+                # Last: the run is over (a per-run MCP connection closes here). In the run's own context: a hook
+                # may read its credentials or record on its trace. The caller gets its context back in the finally,
+                # also when a cut ends the wait. Every finished root closes registration, hooks or not: one added
+                # later would never run. With none added, one atomic setdefault does it (on_end adds the list the
+                # same way, see _HOOKS_CLOSED); with some, _take_end_hooks takes them under the lock on_end takes.
+                if (
+                    _new_parent_call_id is None
+                    and run_context.__dict__.setdefault("_end_hooks", _HOOKS_CLOSED) is not _HOOKS_CLOSED
+                    and (hooks := run_context._take_end_hooks())
+                ):
+                    # Within what is left of the runnable's timeout (none left: not waited for at all).
+                    await run_context._run_end_hooks(_new_call_id, _left_of(deadline, deadline_loop), hooks)
+            finally:
+                set_parent_call_id(_parent_call_id)
+                set_call_id(_call_id)
+                if _entry_call_id is not None:
+                    # Nested invocation: restore the caller's run context. A
+                    # top-level runnable invoked from a handler may have swapped in
+                    # a fresh RunContext above; with direct in-task iteration
+                    # (agent tool fast path, linear workflow steps) that swap would
+                    # otherwise leak into the caller's run. Top-level invocations
+                    # (entry call id None) deliberately leave their context set so
+                    # sequential same-task runs chain sessions implicitly.
+                    set_run_context(_entry_run_context)
+                    if _call_id is None and run_context.__dict__.get("_invoker") is not None:
+                        # This was a run of its own, started by a call's code, and that code goes on: it is
+                        # still inside its call. Without its ids back, the next run it starts would look like
+                        # one nobody's code started (no link, no tool policy inherited, and an approval
+                        # reviewer reading its prompt as a person's). The context set may be one the handler
+                        # swapped in, which these ids are not from: as it was before this run started
+                        # (``RunContext.update_usage`` records on that context's root then).
+                        set_parent_call_id(_entry_parent_call_id)
+                        set_call_id(_entry_call_id)
             # Flush any still-buffered RunContext.emit() events (post_hook,
             # error paths, plain handlers) so every emission is ordered
             # before this call's OUTPUT. Close first: a racing off-loop emit

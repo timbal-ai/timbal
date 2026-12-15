@@ -29,7 +29,8 @@ from collections.abc import AsyncIterator, Callable
 
 import structlog
 
-from .playback import PlaybackTracker
+from ._tasks import reap
+from .playback import INTERRUPT_FADE_SECS, PlaybackTracker, fade_out
 
 logger = structlog.get_logger("timbal.voice.livekit")
 
@@ -65,6 +66,7 @@ class LkPacedSource:
         source: object | None = None,
         clock: Callable[[], float] = time.monotonic,
         frame_factory: Callable[[bytes], object] | None = None,
+        fade_secs: float = INTERRUPT_FADE_SECS,
     ) -> None:
         if sample_rate <= 0:
             raise ValueError("sample_rate must be positive")
@@ -73,6 +75,9 @@ class LkPacedSource:
         self._frame_bytes = self._spf * 2
         self._clock = clock
         self._frame_factory = frame_factory
+        self._fade_secs = fade_secs
+        self._fade = bytearray()
+        self._queue_cleared = False
         self._source = (
             source
             if source is not None
@@ -108,16 +113,22 @@ class LkPacedSource:
             self._buf.extend(pcm)
 
     def flush(self) -> int:
-        """Barge-in: drop queued PCM and the ≤200 ms already inside libwebrtc.
+        """Barge-in: drop queued PCM, and with no fade the frames already inside libwebrtc.
 
-        Returns bytes discarded from the Python buffer. In-flight captured
-        frames are dropped by ``clear_queue`` and never counted as played.
+        With ``fade_secs``, the frames already captured (the pacing lead, a few
+        tens of ms) play out and the next ``fade_secs`` of the buffer follow
+        them faded to silence: clearing libwebrtc's queue first would leave a
+        gap and a jump in the waveform. Returns bytes discarded from the Python
+        buffer, the faded part included. Nothing past the freeze is counted as
+        played.
         """
         self._gen += 1
         dropped = len(self._buf)
+        self._fade = bytearray(fade_out(self._buf, self._sr, self._fade_secs))
         self._buf.clear()
         clear = getattr(self._source, "clear_queue", None)
-        if clear is not None:
+        self._queue_cleared = clear is not None and self._fade_secs <= 0
+        if self._queue_cleared:
             clear()
         self._played_frozen = self._played_bytes_now()
         self._emitted_bytes = self._played_frozen
@@ -161,26 +172,35 @@ class LkPacedSource:
         if self._task is not None:
             self._task.cancel()
             try:
-                await self._task
-            except asyncio.CancelledError:
-                pass
-            self._task = None
+                await reap(self._task)
+            finally:
+                self._task = None
 
     async def _push_loop(self) -> None:
         next_at = self._clock()
         while not self._closed:
             gen = self._gen
-            chunk = bytes(self._buf[: self._frame_bytes])
-            del self._buf[: len(chunk)]
-            real_bytes = len(chunk)
-            if real_bytes < self._frame_bytes:
-                chunk = chunk + b"\x00" * (self._frame_bytes - real_bytes)
+            if self._fade:
+                chunk = bytes(self._fade[: self._frame_bytes])
+                del self._fade[: len(chunk)]
+                real_bytes = 0
+            else:
+                chunk = bytes(self._buf[: self._frame_bytes])
+                del self._buf[: len(chunk)]
+                real_bytes = len(chunk)
+            if len(chunk) < self._frame_bytes:
+                chunk = chunk + b"\x00" * (self._frame_bytes - len(chunk))
             await self._source.capture_frame(self._make_frame(chunk))
             if self._gen != gen:
-                # flushed during capture: clear_queue dropped this frame.
-                next_at = self._clock()
-                continue
-            if real_bytes:
+                # flushed during capture: this frame is past the freeze (and
+                # with no fade, clear_queue dropped it). Only an emptied queue
+                # is refilled from now: one a fade left in place still holds its
+                # lead, and restarting the clock would queue a second lead behind
+                # it, so every later frame would count as played that much early.
+                if self._queue_cleared:
+                    next_at = self._clock()
+                    continue
+            elif real_bytes:
                 if self._started_at is None:
                     self._started_at = self._clock()
                 self._emitted_bytes += real_bytes

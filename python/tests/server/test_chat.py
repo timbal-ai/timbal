@@ -126,7 +126,11 @@ setTimeout(() => {
   JSON.parse(process.argv[3]).forEach((event, n) => source.onmessage({ data: JSON.stringify(event), lastEventId: String(n + 1) }));
   const cards = byId.timeline.children.filter((node) => node.className.split(" ").includes("tool"));
   // A card's head is: icon, name, state.
-  console.log(JSON.stringify(cards.map((card) => card.children[0].children.slice(1).map((part) => part.textContent))));
+  console.log(JSON.stringify(cards.map((card) => {
+    const labels = card.children[0].children.slice(1).map((part) => part.textContent);
+    const result = card.children[1].children.at(-1);
+    return [...labels, ...result.children.filter((node) => node.tag === "img").map((img) => img.src)];
+  })));
 }, 50);
 """
 
@@ -179,6 +183,40 @@ def _run_events(run_id="r1"):
             "OUTPUT", call, f"agent.{name}", status={"code": "success"}, output="found", t0=0, t1=5
         ),
     }
+
+
+def test_playground_closes_hosted_image_card_and_serves_its_local_picture(client, tmp_path):
+    from timbal.types.content import responses_content
+    from timbal.types.events import OutputEvent
+    from timbal.types.message import Message
+    from timbal.utils import dump
+
+    session_id = open_session(client)
+    session = client.app.state.chat_sessions[session_id]
+    raw = {"id": "ig_1", "type": "image_generation_call", "status": "completed", "result": "iVBORw0KGgo="}
+    output = Message(role="assistant", content=[responses_content(raw)])
+    event = OutputEvent(
+        run_id="r1", call_id="llm1", parent_call_id="root", path="agent.llm",
+        status={"code": "success"}, output=output, t0=0, t1=1,
+    )
+    event._output_dump = client.portal.call(dump, output)
+    client.portal.call(session.log.put_nowait, event)
+    seq = session.log.cursor_end
+    url = f"/chat/sessions/{session_id}/log/{seq}/images/0"
+    shown = client.get(url)
+    assert shown.status_code == 200 and shown.headers["content-type"] == "image/png"
+    assert shown.content == bytes.fromhex("89504e470d0a1a0a")
+    assert client.get(url[:-1] + "1").status_code == 404
+    other = open_session(client)
+    assert client.get(url.replace(session_id, other)).status_code == 404
+
+    e = _run_events()
+    delta = e["llm_calls"]("llm1", "ig_1", "generate_image")
+    delta["item"]["is_server_tool_use"] = True
+    events = [e["turn"], e["root"], e["llm_start"]("llm1"), delta, event.model_dump()]
+    assert _playground_tool_cards(client, tmp_path, events) == [
+        ["generate_image", "done", "http://playground.test/chat/sessions/abc123/log/5/images/0"]
+    ]
 
 
 def test_the_playground_does_not_give_a_cut_calls_card_to_the_next_call(client, tmp_path):
@@ -238,6 +276,58 @@ def test_steer_joins_the_running_turn(client):
     assert {item["run_id"] for item in settled} == {output["run_id"]}
     state = client.get(f"/chat/sessions/{session_id}").json()
     assert state["turns"] == 1 and state["busy"] is False and state["pending"] == []
+
+
+def test_an_agent_message_starts_a_turn_and_a_repeat_is_a_duplicate(client):
+    session_id = open_session(client)
+    client.post(f"/chat/sessions/{session_id}/messages", json={"text": "hi"})
+    read_log(client, session_id, until_kind="turn_finished", count=1)
+    url = f"/chat/sessions/{session_id}/agent_messages"
+    body = {"from": "planner", "text": "the build is green", "message_id": "am_1", "hops": 1}
+    sent = client.post(url, json=body)
+    assert sent.status_code == 202, sent.text
+    assert sent.json()["duplicate"] is False and sent.json()["message_id"] == "am_1"
+    assert client.post(url, json=body).json()["duplicate"] is True
+    items = read_log(client, session_id, until_kind="turn_finished", count=2)
+    (received,) = [item for _, item in items if item.get("kind") == "agent_message"]
+    assert received["sender"] == "planner" and received["hops"] == 1
+    started = [item for _, item in items if item.get("kind") == "turn_started"]
+    assert started[-1]["trigger"]["kind"] == "session_event"
+    assert client.post(url, json={"from": "planner"}).status_code == 400
+    assert client.post(url, json={"from": "planner", "text": "x", "priority": "asap"}).status_code == 422
+    assert client.post("/chat/sessions/nope/agent_messages", json=body).status_code == 404
+
+
+def test_an_agent_message_the_answers_could_not_carry_is_a_400_and_not_queued(client):
+    session_id = open_session(client)
+    url = f"/chat/sessions/{session_id}/agent_messages"
+    for body in (
+        {"from": "planner", "text": "hi \ud800"},
+        {"from": "planner", "text": "hi", "message_id": "am_\ud800"},
+        {"from": "planner \ud800", "text": "hi"},
+    ):
+        sent = client.post(url, content=json.dumps(body), headers={"content-type": "application/json"})
+        assert sent.status_code == 400, sent.text
+    log = client.get(f"/chat/sessions/{session_id}/log", params={"after": 0, "wait_ms": 0}).json()["events"]
+    assert not [entry for entry in log if entry["data"].get("kind") == "agent_message"]
+
+
+def test_an_agent_message_refused_by_the_session_says_why(client, monkeypatch):
+    from timbal.core.chat_session import ChatSession
+    from timbal.core.peers import PeerRejected
+
+    session_id = open_session(client)
+    url = f"/chat/sessions/{session_id}/agent_messages"
+    refused = client.post(url, json={"from": "the planner", "text": "hi"})
+    assert refused.status_code == 422 and refused.json()["reason"] == "invalid"
+
+    async def blocked(_self, _text, _sender, _peer):
+        raise PeerRejected("blocked", "Blocked by the recipient's 'pii' guardrail.")
+
+    monkeypatch.setattr(ChatSession, "_screen_agent_message", blocked)
+    refused = client.post(url, json={"from": "planner", "text": "my card is 4111"})
+    assert refused.status_code == 403
+    assert refused.json() == {"detail": "Blocked by the recipient's 'pii' guardrail.", "reason": "blocked"}
 
 
 def test_followup_gets_its_own_turn_and_the_log_resumes_from_a_cursor(client):
@@ -301,6 +391,176 @@ def test_wake_validation(client):
     assert client.post(url, json={"text": "x", "tool_policy": "everything"}).status_code == 400
     assert client.post(url, json={"text": "x", "tool_policy": ["work"]}).status_code == 202
     assert client.post(url, json={"text": "x", "tool_policy": None}).status_code == 202
+
+
+def test_a_wake_a_response_cannot_carry_is_a_400(client):
+    """The wake's fields reach the session's log, its state and its run's output: NaN, Infinity or a lone
+    surrogate (the body parser takes all three) would leave answers about the session that cannot be encoded."""
+    session_id = open_session(client)
+    url = f"/chat/sessions/{session_id}/wake"
+    for body in (
+        '{"text": "x", "trigger": {"kind": "routine", "ratio": NaN}}',
+        '{"text": "x", "trigger": {"kind": "routine", "note": "\\ud800"}}',
+        '{"text": "x", "key": "k\\udc80"}',
+        '{"text": "x\\ud800"}',
+        '{"text": "x", "tool_policy": ["\\ud800"]}',
+    ):
+        refused = client.post(url, content=body, headers={"content-type": "application/json"})
+        assert refused.status_code == 400, (body, refused.text)
+    state = client.get(f"/chat/sessions/{session_id}")
+    assert state.status_code == 200 and state.json()["wakes"] == []
+
+
+def test_a_message_or_session_a_response_cannot_carry_is_a_400(client):
+    """Before: the message was queued and every answer about the session was a 500 from then on (a client's
+    retry sent it twice); a session opened on such a parent made the session list a 500 for everyone."""
+    session_id = open_session(client)
+    sent = client.post(
+        f"/chat/sessions/{session_id}/messages",
+        content='{"text": "hi \\ud800"}',
+        headers={"content-type": "application/json"},
+    )
+    assert sent.status_code == 400, sent.text
+    assert client.get(f"/chat/sessions/{session_id}").status_code == 200
+    assert client.get(f"/chat/sessions/{session_id}/log", params={"after": 0}).status_code == 200
+    opened = client.post(
+        "/chat/sessions", content='{"parent_id": "p\\ud800"}', headers={"content-type": "application/json"}
+    )
+    assert opened.status_code == 400, opened.text
+    assert client.get("/chat/sessions").status_code == 200
+    # A key no route reads is taken as before, whatever it holds.
+    unread = client.post(
+        f"/chat/sessions/{session_id}/messages",
+        content='{"text": "hi", "client_ts": NaN}',
+        headers={"content-type": "application/json"},
+    )
+    assert unread.status_code == 202, unread.text
+
+
+def test_a_wakes_silent_ok_is_taken_as_before(client):
+    """The route makes it a bool and nothing echoes it: whatever it holds, the wake is taken, as on main."""
+    session_id = open_session(client)
+    for body in ('{"text": "x", "silent_ok": NaN}', '{"text": "x", "silent_ok": "\\ud800"}'):
+        woke = client.post(
+            f"/chat/sessions/{session_id}/wake", content=body, headers={"content-type": "application/json"}
+        )
+        assert woke.status_code == 202, woke.text
+
+
+@pytest.mark.parametrize(
+    ("values", "carried"),
+    [
+        ({"ask-1": float("nan")}, True),  # an interaction's answer: the tool gets it, nothing echoes it raw
+        ({"ask-1": {"score": float("inf")}}, True),
+        ({"approval-1": True, "stale": {"x": float("nan")}}, True),
+        ({"approval-1": {"approved": True, "comment": float("nan")}}, True),
+        ({"approval-1": {"approved": True, "metadata": {"ratio": float("nan")}}}, False),  # stamped as given
+        ({"approval-1": {"approved": True, "override_input": {"amount": float("inf")}}}, False),
+        ({"approval-1": {"approved": True, "comment": "ok \ud800"}}, False),  # no UTF-8 answer carries it
+        ({"ask-1": "a\udc80"}, False),
+        # A question's answer is whatever the tool asked for, an "approved" field included: it is told from an
+        # approval's by the id it answers, not by its shape.
+        ({"ask-1": {"approved": True, "metadata": {"score": float("nan")}}}, True),
+        ({"approval-1": {"metadata": {"ratio": float("nan")}}}, False),  # an approval's, whatever it holds
+    ],
+    ids=[
+        "nan answer",
+        "infinity answer",
+        "stale id",
+        "nan comment",
+        "nan metadata",
+        "infinity override",
+        "surrogate comment",
+        "surrogate",
+        "a question's answer with an approved field",
+        "an approval's answer without one",
+    ],
+)
+def test_which_answers_a_session_can_carry(values, carried):
+    from timbal.server.chat import _answers_carried
+
+    assert _answers_carried(values, {"approval-1"}) is carried
+
+
+def test_answers_to_an_unknown_question_are_checked_as_approvals():
+    """While the session does not know what its turn waits for (it is still reading the run it continues),
+    every answer may be an approval's."""
+    from timbal.server.chat import _answers_carried
+
+    assert _answers_carried({"ask-1": {"metadata": {"score": float("nan")}}}, None) is False
+    assert _answers_carried({"ask-1": {"score": float("nan")}}, None) is True
+
+
+SURVEY_AGENT = '''
+from timbal import Agent, Tool
+from timbal.core.test_model import TestModel
+from timbal.state import suspend
+from timbal.state.tracing.providers import InMemoryTracingProvider
+from timbal.types.content import ToolUseContent
+from timbal.types.message import Message
+
+
+def survey() -> str:
+    """Ask the user to rate the answer."""
+    return f"rated {suspend({'question': 'How was it?'})!r}"
+
+
+def refund(order: str) -> str:
+    """Refund an order."""
+    return f"refunded {order}"
+
+
+def handler(messages):
+    last = messages[-1]
+    if last.role == "tool":
+        return "thanks"
+    name = "refund" if last.collect_text() == "refund" else "survey"
+    return Message(
+        role="assistant",
+        content=[ToolUseContent(id=f"c-{len(messages)}", name=name, input={"order": "A-1"} if name == "refund" else {})],
+        stop_reason="tool_use",
+    )
+
+
+agent = Agent(
+    name="agent",
+    model=TestModel(handler=handler),
+    tools=[survey, Tool(name="refund", handler=refund, requires_approval=True)],
+    tracing_provider=InMemoryTracingProvider,
+)
+'''
+
+
+def test_a_questions_answer_is_not_checked_as_an_approval(tmp_path, monkeypatch):
+    """The reported case: a survey (``suspend()``) asks for an object of its own, one with an ``approved``
+    field. Its answer, NaN in its ``metadata`` included, reaches the tool (202); an approval's answer with the
+    same body is refused (400), since its metadata is stamped on the span as given."""
+    (tmp_path / "agent.py").write_text(SURVEY_AGENT)
+    monkeypatch.setenv("TIMBAL_RUNNABLE", f"{tmp_path / 'agent.py'}::agent")
+    monkeypatch.delenv("TIMBAL_CHAT_STORE", raising=False)
+    answer = '{"approved": true, "metadata": {"score": NaN}}'
+    with TestClient(create_app()) as client:
+        for prompt, expected in (("rate", 202), ("refund", 400)):
+            session_id = open_session(client)
+            sent = client.post(f"/chat/sessions/{session_id}/messages", json={"text": prompt})
+            assert sent.status_code == 202
+            read_log(client, session_id, until_kind="turn_finished", count=1)
+            state = client.get(f"/chat/sessions/{session_id}").json()
+            assert state["parked"], state
+            (pending,) = state.get("pending_interactions") or state.get("pending_approvals")
+            pending_id = pending.get("interaction_id") or pending.get("approval_id")
+            resumed = client.post(
+                f"/chat/sessions/{session_id}/resume",
+                content=f'{{"resume": {{"{pending_id}": {answer}}}}}',
+                headers={"content-type": "application/json"},
+            )
+            assert resumed.status_code == expected, resumed.text
+            if expected == 202:
+                items = read_log(client, session_id, until_kind="turn_finished", count=2)
+                finished = [item for _, item in items if item.get("kind") == "turn_finished"]
+                assert finished[-1]["status"]["code"] == "success" and not finished[-1]["parked"]
+            else:
+                assert client.get(f"/chat/sessions/{session_id}").json()["parked"]
 
 
 def test_errors(client):

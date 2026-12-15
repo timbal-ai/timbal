@@ -6,6 +6,7 @@ from typing import TYPE_CHECKING, Any
 
 from ...types.message import Message
 from ...utils import transform_schema
+from .prompt_cache import SystemPrompt, anthropic_system_param
 
 if TYPE_CHECKING:
     from pydantic import BaseModel
@@ -53,12 +54,62 @@ def _drop_stale_tool_references(messages: list[dict[str, Any]], offered: set[str
     return messages
 
 
+def _system_cache_control(request: dict[str, Any], system_prompt: str | SystemPrompt | None) -> dict[str, Any] | None:
+    """Check tool TTLs against automatic caching and choose a marker for a split system prompt."""
+    marker = request.get("cache_control")
+    if not marker:
+        return None
+    one_hour = marker.get("ttl") == "1h"
+    split = (
+        "system" not in request
+        and isinstance(system_prompt, SystemPrompt)
+        and bool(system_prompt.static and system_prompt.dynamic)
+    )
+    if not split and not one_hour:
+        return None
+
+    count = 0
+    for tool in request.get("tools") or ():
+        earlier = tool.get("cache_control")
+        if earlier is not None:
+            # Tools precede both the system and the automatic breakpoint at the end of the request.
+            # Omitting our system marker cannot repair conflicting caller-supplied TTLs.
+            if one_hour and earlier.get("ttl") != "1h":
+                raise ValueError(
+                    "Anthropic's one-hour automatic cache cannot follow a five-minute tool breakpoint. "
+                    "Set the tool's cache_control.ttl to '1h' or use '5m' for the request."
+                )
+            count += 1
+    # Automatic caching already reserves one of the four slots.
+    if not split or count >= 3:
+        return None
+    messages = request["messages"]
+    if not isinstance(messages, (list, tuple)):
+        return None  # Scanning a one-shot SDK iterable would consume the caller's messages.
+    for message in messages:
+        content = message["content"]
+        if isinstance(content, str):
+            continue
+        if not isinstance(content, (list, tuple)):
+            return None
+        for block in content:
+            if not isinstance(block, dict):
+                return None  # The SDK also accepts its native content objects.
+            later = block.get("cache_control")
+            if later is not None:
+                # The system comes before messages. A five-minute write cannot precede a one-hour write.
+                if later.get("ttl") == "1h" and not one_hour:
+                    return None
+                count += 1
+    return marker if count < 3 else None
+
+
 def prepare_messages_request(
     *,
     client: Any,
     model_name: str,
     request_headers: dict[str, str],
-    system_prompt: str | None,
+    system_prompt: str | SystemPrompt | None,
     messages: list[Message],
     tools: "list[Runnable] | None",
     max_tokens: int | None,
@@ -72,15 +123,13 @@ def prepare_messages_request(
     ``deferred_tools``: names sent with ``defer_loading`` behind Anthropic's own
     tool search (``Agent.tool_search``), which is added to the tools when any are.
     """
+    serialized = (message.to_anthropic_input() for message in messages)
     anthropic_kwargs = {
         "model": model_name,
-        "messages": [message.to_anthropic_input() for message in messages],
+        "messages": [item for item in serialized if item["content"]],
         "max_tokens": max_tokens,
         "stream": True,
     }
-
-    if system_prompt:
-        anthropic_kwargs["system"] = system_prompt
 
     if tools:
         if not deferred_tools:
@@ -119,8 +168,17 @@ def prepare_messages_request(
     anthropic_kwargs.update(provider_params)
     if extra_tools:
         anthropic_kwargs["tools"] = [*anthropic_kwargs.get("tools", []), *extra_tools]
-    if anthropic_kwargs["cache_control"] is None:
-        del anthropic_kwargs["cache_control"]
+    if anthropic_kwargs.get("cache_control") is None:
+        anthropic_kwargs.pop("cache_control", None)
+    # After provider_params, so an override TTL is the breakpoint's TTL too and
+    # cache_control=None stays a full opt-out (no block marker either).
+    # The SDK merges extra_body last. Validate the TTLs that the provider will actually receive.
+    effective = anthropic_kwargs | (provider_params.get("extra_body") or {})
+    marker = _system_cache_control(effective, system_prompt)
+    if "system" not in effective:
+        system = anthropic_system_param(system_prompt, marker)
+        if system is not None:
+            anthropic_kwargs["system"] = system
     _drop_stale_tool_references(
         anthropic_kwargs["messages"], {tool.get("name") for tool in anthropic_kwargs.get("tools") or ()}
     )
@@ -132,7 +190,7 @@ def prepare_messages_request(
                 "format": {
                     "type": "json_schema",
                     "schema": transform_schema(output_model),
-                }
+                },
             }
         res = await client.messages.create(extra_headers=extra_headers, **anthropic_kwargs)
         async for chunk in res:

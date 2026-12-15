@@ -107,6 +107,43 @@ class TestNamoPredict:
         assert model.max_length == 8192
 
 
+class TestTokenizerLoad:
+    def test_a_cached_tokenizer_is_read_without_the_hub(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        from timbal.voice import namo
+
+        calls: list[dict] = []
+
+        def from_pretrained(_repo_id: str, **kwargs):
+            calls.append(kwargs)
+            return _FakeTokenizer()
+
+        monkeypatch.setattr(namo.AutoTokenizer, "from_pretrained", from_pretrained)
+        namo._load_tokenizer(DEFAULT_REPO_ID)
+        assert calls == [{"local_files_only": True}]
+
+    def test_one_not_cached_is_fetched(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        from timbal.voice import namo
+
+        calls: list[dict] = []
+
+        def from_pretrained(_repo_id: str, **kwargs):
+            calls.append(kwargs)
+            if kwargs.get("local_files_only"):
+                raise OSError("not in the cache")
+            return _FakeTokenizer()
+
+        monkeypatch.setattr(namo.AutoTokenizer, "from_pretrained", from_pretrained)
+        assert isinstance(namo._load_tokenizer(DEFAULT_REPO_ID), _FakeTokenizer)
+        assert calls == [{"local_files_only": True}, {}]
+
+    def test_the_real_cache_miss_raises_what_the_fallback_catches(self, tmp_path, monkeypatch) -> None:
+        from transformers import AutoTokenizer
+
+        monkeypatch.setenv("HF_HUB_CACHE", str(tmp_path))
+        with pytest.raises(OSError):
+            AutoTokenizer.from_pretrained("timbal-test/not-a-repo", local_files_only=True, cache_dir=str(tmp_path))
+
+
 class TestResolveLocalInjectsNamo:
     def test_local_gets_namo_text_eou(self) -> None:
         _reset_caches()

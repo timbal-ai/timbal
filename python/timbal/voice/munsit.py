@@ -44,6 +44,7 @@ from urllib.parse import urlencode
 import structlog
 from pydantic import SecretStr
 
+from ._tasks import cancel_and_reap, close_ws_receiver, reap
 from .config import DEFAULT_VOICE_ID as _ELEVENLABS_DEFAULT_VOICE_ID
 from .providers import (
     AudioInputConfig,
@@ -216,6 +217,8 @@ class MunsitStreamSTT(SpeechToText):
         self._flush_bytes = int(16_000 * _STT_AUDIO_FLUSH_INTERVAL * 2)
 
     def _build_uri(self, config: AudioInputConfig) -> str:
+        if config.keyterms or config.languages:
+            raise ValueError("Munsit streaming STT does not accept keyterms or stt_languages.")
         extra = dict(config.extra)
         host = str(extra.pop("stt_host", _DEFAULT_HOST))
         encoding = "linear16" if config.encoding in _PCM16_ENCODINGS else config.encoding
@@ -433,31 +436,21 @@ class MunsitStreamSTT(SpeechToText):
 
     async def close(self) -> None:
         self._stop.set()
-        for task in (self._flusher, self._keepalive):
-            if task and not task.done():
-                task.cancel()
-                with contextlib.suppress(asyncio.CancelledError):
-                    await task
-        self._flusher = None
-        self._keepalive = None
-        with contextlib.suppress(Exception):
-            await self._flush_audio()
-        await self._send_json({"type": "CloseStream"})
-        # Wait for the server to finalize and close (1000) — closing our side
-        # first aborts finalization and loses the final Results + billing
-        # Metadata (documented). Bounded so a wedged server can't hang teardown.
-        if self._receiver and not self._receiver.done():
-            with contextlib.suppress(TimeoutError, asyncio.TimeoutError, asyncio.CancelledError, Exception):
-                await asyncio.wait_for(asyncio.shield(self._receiver), timeout=_STT_CLOSE_DRAIN_TIMEOUT)
-        if self._ws is not None:
+        try:
+            await cancel_and_reap(self._flusher, self._keepalive)
             with contextlib.suppress(Exception):
-                await self._ws.close()
-            self._ws = None
-        if self._receiver and not self._receiver.done():
-            self._receiver.cancel()
-            with contextlib.suppress(asyncio.CancelledError, Exception):
-                await self._receiver
-        self._receiver = None
+                await self._flush_audio()
+            await self._send_json({"type": "CloseStream"})
+            # Give the server time to send its final Results and billing Metadata.
+            # Cancelling the drain must still stop the shielded receiver below.
+            if self._receiver and not self._receiver.done():
+                with contextlib.suppress(Exception):
+                    await reap(asyncio.wait_for(asyncio.shield(self._receiver), timeout=_STT_CLOSE_DRAIN_TIMEOUT))
+        finally:
+            self._flusher = self._keepalive = None
+            ws, self._ws = self._ws, None
+            receiver, self._receiver = self._receiver, None
+            await close_ws_receiver(ws, receiver, drain=False)
 
 
 # ---------------------------------------------------------------------------

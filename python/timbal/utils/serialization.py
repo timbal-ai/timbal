@@ -3,11 +3,25 @@ import contextvars
 import json
 import math
 from ast import literal_eval
-from collections.abc import AsyncGenerator, Generator
+from collections.abc import AsyncGenerator, Generator, Sequence
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from pydantic import BaseModel
+
+if TYPE_CHECKING:
+    from ..types.message import Message
+
+
+def json_response_carries(value: Any) -> bool:
+    """Whether a JSON response can carry ``value`` as the server writes one (Starlette's ``JSONResponse``: no
+    NaN or Infinity, UTF-8, so no lone surrogate). The JSON a request is parsed from lets both through
+    (``json.loads`` reads ``NaN`` and ``"\\ud800"``), so what a run echoes back must be checked before it starts."""
+    try:
+        json.dumps(value, ensure_ascii=False, allow_nan=False).encode("utf-8")
+    except (TypeError, ValueError, RecursionError):  # (UnicodeEncodeError is a ValueError)
+        return False
+    return True
 
 
 def safe_is_nan(value: Any) -> bool:
@@ -175,6 +189,8 @@ async def _dump_async(value: Any) -> Any:
             "type": value.type,
             "file": await _dump_async(value.file),
         }
+        if metadata := getattr(value, "image_generation_call", None):
+            result["image_generation_call"] = metadata
         if value.name is not None:
             result["name"] = value.name
         return result
@@ -255,6 +271,54 @@ async def dump(value: Any) -> Any:
         return _dump_sync(value)
     except _NeedsAsync:
         return await _dump_async(value)
+
+
+def _same_dump(previous: Any, fresh: Any) -> bool:
+    """Compare snapshot values, preserving field order and scalar types (e.g. True versus 1 in tool inputs)."""
+    # Tool arguments can be deeply nested, and metadata can contain shared containers.
+    pending = [(previous, fresh)]
+    seen = set()
+    while pending:
+        old, new = pending.pop()
+        if old is new:
+            continue
+        kind = type(old)
+        if kind is not type(new):
+            return False
+        if kind in (dict, list, tuple):
+            if len(old) != len(new):
+                return False
+            pair = (id(old), id(new))
+            if pair in seen:
+                continue
+            seen.add(pair)
+            if kind is dict:
+                pending.extend(zip(old.keys(), new.keys(), strict=True))
+                old, new = old.values(), new.values()
+            pending.extend(zip(old, new, strict=True))
+        elif kind is float:
+            if old.hex() != new.hex():
+                return False
+        elif kind not in (str, int) or old != new:
+            return False
+    return True
+
+
+async def refresh_message_dumps(messages: list["Message"], previous: Sequence[dict]) -> list[dict]:
+    """Serialize possibly edited messages and share unchanged snapshots across turns and child spans."""
+    cached = [(message, message._cached_dump) for message in messages]
+    invalidate_message_dump_caches(messages)
+    refreshed = await dump(messages)
+    for i, ((message, old_cache), fresh) in enumerate(zip(cached, refreshed, strict=True)):
+        # A replacement may have no cache. A message that moved may still have its own.
+        same_position = previous[i] if i < len(previous) else None
+        for snapshot in (same_position, old_cache):
+            if snapshot is not None and _same_dump(snapshot, fresh):
+                refreshed[i] = snapshot
+                if message._cached_dump is fresh:
+                    message._cached_dump = snapshot
+                break
+    return refreshed
 
 
 _GEN_DONE = object()
