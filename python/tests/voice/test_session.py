@@ -786,6 +786,25 @@ class TestStripMarkdown:
     def test_numbered_list(self) -> None:
         assert _strip_markdown("1. First\n2. Second") == "First\nSecond"
 
+    def test_list_numbers_and_readbacks(self) -> None:
+        assert _strip_markdown("10. Ten\n999. Last") == "Ten\nLast"
+        assert _strip_markdown("1000. Is that correct?") == "1000. Is that correct?"
+        assert _strip_markdown("061284573. Correct?") == "061284573. Correct?"
+        assert _strip_markdown("Here it is.\n612345678. Correct?") == "Here it is.\n612345678. Correct?"
+
+    @pytest.mark.parametrize("streaming", [False, True])
+    @pytest.mark.parametrize("suffix", [" Is that correct?", " ¿Es correcto?", " És correcte?"])
+    async def test_number_readback_reaches_speech(self, streaming: bool, suffix: str) -> None:
+        tts = StreamingMockTTS() if streaming else MockTTS()
+        session = VoiceSession(
+            agent=Agent(name="desk", model=TestModel()), stt=MockSTT(), tts=tts, turn_detector="heuristic"
+        )
+        reply = "612345678." + suffix
+        session._schedule_tts(reply)
+        await asyncio.wait_for(session._await_tts_chain(), timeout=5)
+        spoken = "".join(tts.streams[0].fed if streaming else tts.synthesized_texts)
+        assert spoken == reply
+
     def test_bullet_list(self) -> None:
         assert _strip_markdown("- Item A\n- Item B") == "Item A\nItem B"
         assert _strip_markdown("* Star A\n* Star B") == "Star A\nStar B"
