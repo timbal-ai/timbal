@@ -1,11 +1,20 @@
-"""Read-only SAP operations configured and authorized on the platform."""
+"""Named SAP operations configured and authorized on the platform."""
 
 from typing import Annotated, Any, Literal
 
 from pydantic import Field, StringConstraints
 
+from ...errors import PlatformError
 from ...platform.tool_proxy import execute_tool_proxy
 from ._access import SAPAccess, SAPTool, Scalar
+
+_IntegrationID = Annotated[str, StringConstraints(pattern=r"^[1-9][0-9]*$")]
+_Operation = Annotated[str, StringConstraints(pattern=r"^[A-Za-z][A-Za-z0-9_-]{0,63}$")]
+_EventID = Annotated[str, StringConstraints(strict=True, pattern=r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$")]
+_EntityKey = Annotated[str, StringConstraints(strict=True, pattern=r"^[A-Za-z0-9_-]{1,80}$")]
+_Status = Annotated[str, StringConstraints(strict=True, pattern=r"^[A-Za-z0-9_-]{1,64}$")]
+_ETag = Annotated[str, StringConstraints(strict=True, pattern=r'^(?:W/)?"[!#-~]{1,128}"$')]
+_RECEIPT_STATES = ("pending", "executing", "applied", "rejected", "reconcile", "cancelled")
 
 
 class SAPBoundRead(SAPTool):
@@ -15,8 +24,8 @@ class SAPBoundRead(SAPTool):
     description: str = "Read a page from the configured SAP operation using equality filters."
     read_only: Literal[True] = True
     access: SAPAccess = Field(default_factory=SAPAccess, exclude=True)
-    integration: Annotated[str, StringConstraints(pattern=r"^[1-9][0-9]*$")]
-    operation: Annotated[str, StringConstraints(pattern=r"^[A-Za-z][A-Za-z0-9_-]{0,63}$")]
+    integration: _IntegrationID
+    operation: _Operation
     backend: Literal["odata", "hana"]
 
     def model_post_init(self, __context: Any) -> None:
@@ -56,3 +65,41 @@ class SAPBoundRead(SAPTool):
         return await self.access.invoke(
             self.name, self.operation, run, route="hana_view" if self.backend == "hana" else "published_api"
         )
+
+
+class SAPBoundStatusUpdate(SAPTool):
+    """Submit one status change for human review. Only the platform can apply an approved request."""
+
+    name: str = "sap_bound_status_update"
+    description: str = "Request approval of a named SAP status change from a deterministic workflow."
+    read_only: Literal[False] = False
+    access: SAPAccess = Field(default_factory=SAPAccess, exclude=True)
+    integration: _IntegrationID
+    operation: _Operation
+
+    async def _invoke(self, event_id: _EventID, entity_key: _EntityKey, status: _Status, etag: _ETag) -> dict:
+        async def submit(call):
+            # Also validate direct handler calls, which do not pass through Runnable.
+            request = self.params_model.model_validate(
+                {"event_id": event_id, "entity_key": entity_key, "status": status, "etag": etag}
+            )
+            params = {"operation": self.operation, **request.model_dump()}
+            call.account_input(params)
+            try:
+                response = await execute_tool_proxy(
+                    "sap_odata_status_update", params=params, integration_id=self.integration
+                )
+            except PlatformError as exc:
+                # The platform may quote the submitted fields in its error response.
+                raise PlatformError("SAP status request failed.", status_code=exc.status_code) from None
+            receipt = response.get("output") if isinstance(response, dict) else None
+            if (
+                not isinstance(receipt, dict)
+                or receipt.get("event_id") != event_id
+                or receipt.get("operation") != self.operation
+                or receipt.get("state") not in _RECEIPT_STATES
+            ):
+                raise ValueError("Invalid SAP status request receipt.")
+            return {"event_id": event_id, "operation": self.operation, "state": receipt["state"]}
+
+        return await self.access.invoke(self.name, self.operation, submit, route="status_request", document_types=())

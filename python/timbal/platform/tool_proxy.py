@@ -97,5 +97,7 @@ async def execute_tool_proxy(tool_name: str, params: dict[str, Any], *, integrat
         path,
         headers=headers,
         json=params,
+        # A lost approval receipt has an uncertain outcome. Reconcile explicitly with the original event ID.
+        **({"max_retries": 0} if tool_name == "sap_odata_status_update" else {}),
     )
     return response.json()

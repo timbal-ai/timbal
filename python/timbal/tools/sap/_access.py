@@ -39,6 +39,7 @@ Route = Literal[
     "hana_sql",
     "hana_write",
     "published_api",
+    "status_request",
     "cds_view",
     "sap_agent",
     "gui_script",
@@ -275,6 +276,8 @@ class SAPAccess(BaseModel):
         admitted, volume, status = False, 0, "denied"
         http_status = None
         try:
+            if agent and route == "status_request":
+                raise PermissionError("SAP status requests require a deterministic workflow.")
             if agent and route == "gui_script":
                 raise PermissionError(
                     "SAP GUI scripts run only in deterministic workflows, not when an agent selects them."
