@@ -15,6 +15,7 @@ from pydantic import BaseModel, ConfigDict, ValidationError
 from timbal import Agent, Tool, Workflow
 from timbal.core.mcp import MCPServer
 from timbal.core.test_model import TestModel
+from timbal.errors import PlatformError
 from timbal.platform.integrations import Integration
 from timbal.state import get_run_context, set_run_context
 from timbal.state.tracing.providers import InMemoryTracingProvider
@@ -24,6 +25,7 @@ from timbal.tools import (
     SAPAgentGetTask,
     SAPAgentSend,
     SAPBoundRead,
+    SAPBoundStatusUpdate,
     SAPCDSRead,
     SAPCustomizing,
     SAPGUIScript,
@@ -149,6 +151,111 @@ async def test_bound_read_uses_only_the_named_platform_operation(backend, monkey
 def test_bound_read_rejects_invalid_identifiers(integration, operation):
     with pytest.raises(ValidationError):
         SAPBoundRead(integration=integration, operation=operation, backend="hana")
+
+
+_STATUS = {
+    "event_id": "erp:order.123",
+    "entity_key": "private-key",
+    "status": "private-status",
+    "etag": 'W/"private-version"',
+}
+
+
+@pytest.mark.parametrize("state", ["pending", "executing", "applied", "rejected", "reconcile", "cancelled"])
+async def test_bound_status_requests_only_a_receipt(state, monkeypatch, http):
+    tool = SAPBoundStatusUpdate(integration="123", operation="process_order")
+    receipt = {"operation": tool.operation, "event_id": _STATUS["event_id"], "state": state}
+    proxy = AsyncMock(return_value={"output": {**receipt, "status": "private-status", "details": "private-details"}})
+    monkeypatch.setattr("timbal.tools.sap._bound.execute_tool_proxy", proxy)
+    resolve = AsyncMock(side_effect=AssertionError("Submission must never retrieve credentials."))
+    monkeypatch.setattr(Integration, "resolve", resolve)
+    log = MagicMock()
+    monkeypatch.setattr("timbal.tools.sap._access.logger", log)
+    assert not tool.read_only and not tool._log_events
+    assert set(tool.params_model_schema["properties"]) == set(_STATUS)
+    result = await tool(**_STATUS).collect()
+    assert result.output == receipt
+    proxy.assert_awaited_once_with(
+        "sap_odata_status_update", params={"operation": "process_order", **_STATUS}, integration_id="123"
+    )
+    resolve.assert_not_called()
+    assert not http[0]
+    [record] = get_run_context()._trace.model_dump()
+    assert record["metadata"]["sap"]["route"] == "status_request"
+    assert record["input"] is None and record["output"] is None
+    assert "private-" not in str(record) + str(log.mock_calls)
+
+
+@pytest.mark.parametrize(
+    ("key", "value"),
+    [
+        ("event_id", "-1"),
+        ("event_id", "x" * 129),
+        ("entity_key", "id/1"),
+        ("entity_key", "x" * 81),
+        ("status", "ü"),
+        ("status", "x" * 65),
+        ("etag", "*"),
+        ("etag", '""'),
+        ("etag", '"a", "b"'),
+        ("etag", '"bad tag"'),
+        ("etag", '"tag"\n'),
+        ("etag", '"' + "x" * 129 + '"'),
+    ],
+)
+async def test_bound_status_rejects_invalid_requests_before_proxy(key, value, monkeypatch):
+    proxy = AsyncMock()
+    monkeypatch.setattr("timbal.tools.sap._bound.execute_tool_proxy", proxy)
+    tool = SAPBoundStatusUpdate(integration="123", operation="process_order")
+    with pytest.raises(ValidationError):
+        await tool.handler(**{**_STATUS, key: value})
+    proxy.assert_not_awaited()
+
+
+async def test_bound_status_rejects_unrelated_receipts_and_hides_proxy_error_body(monkeypatch):
+    tool = SAPBoundStatusUpdate(integration="123", operation="process_order")
+    receipt = {"operation": tool.operation, "event_id": _STATUS["event_id"], "state": "pending"}
+    proxy = AsyncMock()
+    monkeypatch.setattr("timbal.tools.sap._bound.execute_tool_proxy", proxy)
+    for key in receipt:
+        proxy.return_value = {"output": {**receipt, key: "unexpected"}}
+        with pytest.raises(ValueError, match="receipt"):
+            await tool.handler(**_STATUS)
+    proxy.side_effect = PlatformError("private-status", status_code=403)
+    result = await tool(**_STATUS).collect()
+    assert result.status.code == "error"
+    assert "private-" not in str(result.error)
+    assert proxy.await_count == 4
+
+
+@pytest.mark.parametrize("nested", [False, True])
+async def test_bound_status_refuses_agent_selection_even_through_workflows(access, monkeypatch, nested):
+    proxy = AsyncMock()
+    monkeypatch.setattr("timbal.tools.sap._bound.execute_tool_proxy", proxy)
+    tool = SAPBoundStatusUpdate(integration="123", operation="process_order", access=access)
+    access.agent_selected = True
+    with pytest.raises(PermissionError, match="deterministic"):
+        await tool.handler(**_STATUS)
+    access.agent_selected = False
+    if nested:
+        workflow = Workflow(name="submit").step(tool, **_STATUS)
+
+        async def submit():
+            return (await workflow().collect()).output
+
+        offered, params = Tool(name="offer", handler=submit), {}
+    else:
+        offered, params = tool, _STATUS
+    recorded = []
+    monkeypatch.setattr("timbal.tools.sap._access._record", recorded.append)
+    first = Message(
+        role="assistant", content=[ToolUseContent(id="c", name=offered.name, input=params)], stop_reason="tool_use"
+    )
+    agent = Agent(name="writer", model=TestModel(responses=[first, "done"]), tools=[offered], max_iter=3)
+    await agent(prompt="submit").collect()
+    [selection] = recorded
+    assert selection["selected_by"] == "agent" and selection["agent"] == "writer"
+    proxy.assert_not_awaited()
 
 
 async def test_hana_framework_entrypoint_pagination(access, hana):
@@ -1054,6 +1161,8 @@ def test_read_only_is_declared_on_every_tool(access):
     bapi = dict(function="BAPI_X", connect=MagicMock(), document_types=[], input_model=Item)
     tools = [
         (odata_read(access), True),
+        (SAPBoundRead(integration="1", operation="orders", backend="odata"), True),
+        (SAPBoundStatusUpdate(integration="1", operation="update"), False),
         (http_tool(SAPODataWrite, access, method="POST", input_model=Item, document_types=[]), False),
         (http_tool(SAPSOAPOperation, access, read_only=True, **soap), True),
         (http_tool(SAPSOAPOperation, access, read_only=False, **soap), False),

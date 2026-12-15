@@ -123,6 +123,16 @@ async def test_execute_tool_proxy_scopes_request_to_integration():
         await execute_tool_proxy("sap_odata_read", {"operation": "orders"}, integration_id="123")
     assert request.await_args.kwargs["headers"]["x-timbal-integration-id"] == "123"
     assert request.await_args.kwargs["json"] == {"operation": "orders"}
+    assert "max_retries" not in request.await_args.kwargs
+
+
+@pytest.mark.asyncio
+async def test_sap_status_request_disables_transport_replay():
+    set_run_context(RunContext(platform_config=_platform_config(), tracing_provider=None))
+    with patch("timbal.platform.tool_proxy._request", new_callable=AsyncMock) as request:
+        request.return_value = httpx.Response(200, json={"output": {"state": "pending"}})
+        await execute_tool_proxy("sap_odata_status_update", {"operation": "update"}, integration_id="123")
+    assert request.await_args.kwargs["max_retries"] == 0
 
 
 @pytest.mark.asyncio
