@@ -247,6 +247,44 @@ class SAPAccess(BaseModel):
             if not self._active[consumer]:
                 del self._active[consumer]
 
+    def _selection_details(
+        self,
+        agent_path: str | None,
+        route: Route,
+        target: str,
+        document_types: tuple[str, ...] | None,
+        customizing: SAPCustomizing | None = None,
+    ) -> dict[str, Any]:
+        details: dict[str, Any] = {
+            "selected_by": "agent" if agent_path is not None or self.agent_selected else "workflow",
+            "route": route,
+            "object": target,
+        }
+        if agent_path:
+            details["agent"] = agent_path
+        if document_types is not None:
+            details["document_types"] = list(document_types)
+        if customizing:
+            details["customizing"] = customizing.model_dump()
+        return details
+
+    def _record_selection(
+        self,
+        tool: Tool,
+        route: Route,
+        target: str,
+        document_types: tuple[str, ...] | None,
+        customizing: SAPCustomizing | None = None,
+    ) -> None:
+        # A workflow may resolve a step's inputs while its parent span is current.
+        # Only annotate this tool's own call, before validation, guardrails and approval.
+        ctx = get_run_context()
+        span = ctx._trace.get(get_call_id()) if ctx else None
+        if span is not None and span.runnable is tool:
+            span.metadata["sap"] = self._selection_details(
+                _selecting_agent(), route, target, document_types, customizing
+            )
+
     async def invoke(
         self,
         tool_name: str,
@@ -261,17 +299,7 @@ class SAPAccess(BaseModel):
         agent_path = _selecting_agent()
         agent = agent_path is not None or self.agent_selected
         actor = agent_path or self.consumer
-        details: dict[str, Any] = {
-            "selected_by": "agent" if agent else "workflow",
-            "route": route,
-            "object": target,
-        }
-        if agent_path:
-            details["agent"] = agent_path
-        if document_types is not None:
-            details["document_types"] = list(document_types)
-        if customizing:
-            details["customizing"] = customizing.model_dump()
+        details = self._selection_details(agent_path, route, target, document_types, customizing)
         _record(details)
         call = SAPCall(self, actor, agent_path or tool_name)
         start = time.monotonic()
@@ -389,25 +417,13 @@ class SAPTool(Tool):
         return None
 
     async def _resolve_input_params(self, input: dict[str, Any] | None = None) -> dict[str, Any]:
-        # Validation, guardrails and approvals can all stop this span before SAPAccess.invoke.
-        # Keep the selection on the individual span: shared tool instances run concurrently.
-        ctx = get_run_context()
-        span = ctx._trace.get(get_call_id()) if ctx else None
-        if span is not None and span.runnable is self and (target := self._audit_target()):
-            route, obj = target
-            agent = _selecting_agent()
-            details: dict[str, Any] = {
-                "selected_by": "agent" if agent or self.access.agent_selected else "workflow",
-                "route": route,
-                "object": obj,
-            }
-            if agent:
-                details["agent"] = agent
-            if (types := getattr(self, "document_types", None if self.read_only else ())) is not None:
-                details["document_types"] = list(types)
-            if customizing := getattr(self, "customizing", None):
-                details["customizing"] = customizing.model_dump()
-            span.metadata["sap"] = details
+        if target := self._audit_target():
+            self.access._record_selection(
+                self,
+                *target,
+                getattr(self, "document_types", None if self.read_only else ()),
+                getattr(self, "customizing", None),
+            )
         return await super()._resolve_input_params(input)
 
     @model_validator(mode="after")
