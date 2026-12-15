@@ -6,7 +6,7 @@ from mcp import types
 from pydantic import BaseModel, Field, model_validator
 
 from ...core.mcp import MCPServer, MCPTool
-from ._access import Ref, Route, SAPAccess
+from ._access import Ref, Route, SAPAccess, _audit_span
 from ._http import https_endpoint
 
 _ROUTES: dict[str, Route] = {
@@ -94,6 +94,7 @@ class SAPMCPServer(MCPServer):
         bound = tool.model_copy(update=changes)
         # SAP inputs and results stay out of the host's event logs.
         bound._log_events = set()
+        bound._trace_view = _audit_span
         return bound
 
     async def resolve(self):

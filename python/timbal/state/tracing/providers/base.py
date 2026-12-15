@@ -271,10 +271,12 @@ class TracingProvider(ABC):
             run_context: The current run context. Persist ``run_context._trace``
                          keyed by ``run_context.id``.
         """
+        original = getattr(run_context, "_trace", None)
+        trace = original._for_storage() if isinstance(original, Trace) else original
         if cls._trace_redactor is not None:
-            run_context = _RedactedRunContextView(
-                run_context, _redacted_trace(run_context._trace, cls._trace_redactor)
-            )
+            trace = _redacted_trace(trace, cls._trace_redactor)
+        if trace is not original:
+            run_context = _RedactedRunContextView(run_context, trace)
         await cls._store(run_context)
         for exporter in cls._exporters:
             try:
