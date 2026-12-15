@@ -271,7 +271,10 @@ class TestStatelessHttp:
         finally:
             await client.close()
 
-    async def test_elicitation_fails_fast_instead_of_hanging(self, stateless_http_server):
+    async def test_elicitation_fails_fast_instead_of_hanging(self, stateless_http_server, monkeypatch):
+        # A previous setup_logging() may have left this module with cached processors.
+        # Use the current configuration so capture_logs() sees the warning in any test order.
+        monkeypatch.setattr("timbal.core.mcp.logger", structlog.get_logger("timbal.core.mcp"))
         client = MCPServer(name="sl", transport="http", url=stateless_http_server.url)
         try:
             with structlog.testing.capture_logs() as logs:
