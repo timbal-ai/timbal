@@ -476,6 +476,7 @@ def create_read_offloaded(store: OffloadStore) -> Any:
             "overlapped by a match."
         ),
         handler=_read_offloaded,
+        read_only=True,
         result_limit=None,  # its own output is bounded and must never be offloaded again
     )
 

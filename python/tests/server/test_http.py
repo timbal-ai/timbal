@@ -140,6 +140,54 @@ class TestFastAPIApp:
         response = tool_client.get("/healthcheck")
         assert response.status_code == 204
 
+    @pytest.mark.parametrize("route", ["/run", "/stream"])
+    def test_tool_policy(self, route, tool_app, tool_client):
+        from timbal import Agent, Tool
+        from timbal.core.test_model import TestModel
+        from timbal.types.content import ToolUseContent
+        from timbal.types.message import Message
+
+        calls = []
+        tool = Tool(name="write", handler=lambda: calls.append("write"))
+        call = Message(
+            role="assistant", content=[ToolUseContent(id="c", name="write", input={})], stop_reason="tool_use"
+        )
+        tool_app.state.runnable = Agent(name="reader", model=TestModel(responses=[call, "done"]), tools=[tool])
+        assert "context.tool_policy" in tool_client.get("/meta").json()["capabilities"]
+        for key in ("context", "run_context"):
+            response = tool_client.post(route, json={"prompt": "go", key: {"tool_policy": "read_only"}})
+            assert response.status_code == 200
+            assert response.headers["X-Timbal-Tool-Policy"] == "read_only"
+            assert not calls
+        response = tool_client.post(route, json={"prompt": "go", "context": {"tool_policy": "bad"}})
+        assert response.status_code == 400
+        response = tool_client.post(route, json={"prompt": "go"})
+        assert response.status_code == 200
+        assert calls == ["write"]
+
+    def test_resume_policy(self, tool_client, monkeypatch):
+        from timbal.state.tracing.providers import InMemoryTracingProvider
+        from timbal.state.tracing.span import Span
+        from timbal.state.tracing.trace import Trace
+
+        trace = Trace()
+        trace["root"] = Span(
+            path="reader",
+            call_id="root",
+            t0=0,
+            status={"code": "cancelled", "reason": "approval_required"},
+            metadata={"tool_policy": "read_only"},
+        )
+        monkeypatch.setitem(InMemoryTracingProvider._storage, "paused", trace)
+        data = {"x": "value", "resume": {}, "context": {"parent_id": "paused"}}
+        response = tool_client.post("/run", json=data)
+        assert response.status_code == 200
+        assert response.headers["X-Timbal-Tool-Policy"] == "read_only"
+        data["context"]["parent_id"] = "missing"
+        response = tool_client.post("/run", json=data)
+        assert response.status_code == 503
+        assert response.headers["Retry-After"] == "1"
+
     def test_voice_config_endpoint_reports_the_agents_declaration(self, agent_app, agent_client):
         """``GET /voice_config`` hands a remote media host the agent's own
         ``voice_config`` — sparse, JSON-safe, server-only keys withheld."""

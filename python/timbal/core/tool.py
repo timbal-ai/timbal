@@ -51,6 +51,11 @@ class Tool(Runnable):
         ),
     )
 
+    read_only: bool = Field(
+        default=False,
+        description="Declare a tool safe for agents to use in runs restricted to read-only tools.",
+    )
+
     result_limit: ToolResultLimit | int | None | Literal["inherit"] = Field(
         default="inherit",
         description=(

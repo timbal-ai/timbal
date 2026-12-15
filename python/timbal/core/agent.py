@@ -42,7 +42,7 @@ from ..guardrails.apply import (
 )
 from ..guardrails.presets import build_guardrail_runner, coerce_rail, default_safety
 from ..guardrails.types import GuardrailContext, GuardrailStage, Verdict
-from ..state import get_run_context
+from ..state import get_call_id, get_run_context
 from ..state.background import (
     CANCEL_BACKGROUND_TASK_DESCRIPTION,
     DEFAULT_BG_LOG_MAX_BYTES,
@@ -501,7 +501,7 @@ Skills provide additional knowledge of a specific topic. The following skills ar
 In skills documentation, you will encounter references to additional files.
 If the file is relevant for the user query, USE the `read_skill` tool to get its content.
 </skills>"""
-            read_skill_tool = ReadSkill(agent_path=self._path, skills=skills)
+            read_skill_tool = ReadSkill(agent_path=self._path, skills=skills, read_only=True)
             read_skill_tool.nest(self._path)
             self.tools.append(read_skill_tool)
 
@@ -1282,6 +1282,13 @@ If the file is relevant for the user query, USE the `read_skill` tool to get its
             "passes": passes,
         }
 
+    @staticmethod
+    def _tool_allowed(tool: Any, policy: Literal["read_only"] | frozenset[str]) -> bool:
+        """Check tool declarations, never a tool name that merely resembles a built-in reader."""
+        if policy == "read_only":
+            return getattr(tool, "read_only", False) is True
+        return isinstance(policy, frozenset) and tool.name in policy
+
     async def _resolve_tools(self, i: int) -> tuple[list[Tool], dict[str, Tool]]:
         """Resolve the tools to be provided to the LLM."""
         if i >= self.max_iter:
@@ -1291,7 +1298,13 @@ If the file is relevant for the user query, USE the `read_skill` tool to get its
         tools_names: set[str] = set()
         commands: dict[str, Tool] = {}
 
+        context = get_run_context()
+        policy = context.tool_policy if context is not None else None
+
         def _register(tool: Tool) -> None:
+            # One gate for ordinary tools, ToolSets, slash commands and model dispatch.
+            if policy is not None and not self._tool_allowed(tool, policy):
+                return
             if tool.name in tools_names:
                 logger.warning(f"Tool with name '{tool.name}' already exists. You can only add a tool once.")
                 return
@@ -1331,10 +1344,17 @@ If the file is relevant for the user query, USE the `read_skill` tool to get its
                     )
                 )
             for name, description, handler in bg_tools:
-                bg_tool = Tool(name=name, description=description, handler=handler)
+                bg_tool = Tool(
+                    name=name, description=description, handler=handler, read_only=name != "cancel_background_task"
+                )
                 bg_tool.nest(self._path)
                 _register(bg_tool)
 
+        if policy is not None and context is not None:
+            span = context._trace.get(get_call_id())
+            if span is not None:
+                span.metadata["tool_policy"] = context.stored_tool_policy()
+                span.metadata["tool_policy_allowed"] = sorted(t._path for t in tools)
         return tools, commands
 
     def _synthetic_event(

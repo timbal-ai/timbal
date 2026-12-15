@@ -4,7 +4,7 @@ import time
 from collections import deque
 from collections.abc import Callable, Iterator
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 from uuid_extensions import uuid7
@@ -173,6 +173,12 @@ class RunContext(BaseModel):
     parent_id: str | None = Field(
         default=None,
         description="Whether this run is a direct child of another run.",
+    )
+
+    tool_policy: Literal["read_only"] | frozenset[str] | None = Field(
+        default=None,
+        exclude=True,
+        description="Restrict the tools agents may offer and dispatch in this run to readers or named tools.",
     )
 
     platform_config: PlatformConfig | None = Field(
@@ -522,6 +528,8 @@ class RunContext(BaseModel):
                 try:
                     trace = await self._tracing_provider.get(self)
                 except Exception as e:
+                    if self._resume_values and "tool_policy" not in self.model_fields_set:
+                        raise RuntimeError("Could not recover the paused run's tool policy.") from e
                     # Same degrade-to-empty as a missing trace below: the
                     # platform provider raises on a dangling/unreachable run
                     # where in-memory returns None, and session data is
@@ -534,6 +542,8 @@ class RunContext(BaseModel):
                     )
                     return self._session_data
                 if trace is None or trace._root_call_id is None:
+                    if self._resume_values and "tool_policy" not in self.model_fields_set:
+                        raise RuntimeError("Could not recover the paused run's tool policy.")
                     _get_logger().error(
                         "Parent trace not found. Continuing without session data...",
                         parent_id=self.parent_id,
@@ -542,6 +552,8 @@ class RunContext(BaseModel):
                     return self._session_data
                 root_span = trace.get(trace._root_call_id)
                 assert root_span is not None, "Root span not found"
+                if self._resume_values:
+                    self.restore_tool_policy(root_span)
                 if root_span.session is not None:
                     self._session_data.update(root_span.session)
         return self._session_data
@@ -567,6 +579,23 @@ class RunContext(BaseModel):
         if not span:
             raise RuntimeError(f"Could not resolve current span for call ID {call_id}")
         return span
+
+    def restore_tool_policy(self, root: Span) -> None:
+        """A paused run's stored restriction also applies when resuming in a fresh process."""
+        from ..core.agent import _is_pause
+
+        if "tool_policy" in self.model_fields_set or not _is_pause(root.status):
+            return
+        policy = (root.metadata or {}).get("tool_policy")
+        if isinstance(policy, list) and all(isinstance(name, str) for name in policy):
+            policy = frozenset(policy)
+        elif policy is not None and policy != "read_only":
+            raise ValueError("Unsupported stored tool policy.")
+        self.tool_policy = policy
+
+    def stored_tool_policy(self) -> str | list[str] | None:
+        """JSON-safe value for the run and agent spans."""
+        return sorted(self.tool_policy) if isinstance(self.tool_policy, frozenset) else self.tool_policy
 
     def call_stack(self) -> Iterator[tuple["RunContext", Span]]:
         """Yield (context, span) pairs from the current call through its local invokers."""
