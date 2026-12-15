@@ -47,20 +47,32 @@ class SAPBoundRead(SAPTool):
         skiptoken: str | None = None,
     ) -> dict:
         async def run(call):
-            if (limit is not None and limit <= 0) or offset < 0 or (skiptoken is not None and offset):
+            size = self.access.max_rows if limit is None else limit
+            if (
+                type(size) is not int
+                or not 1 <= size <= self.access.max_rows
+                or offset < 0
+                or (skiptoken is not None and offset)
+            ):
                 raise ValueError("Invalid SAP page size, offset or continuation.")
             params: dict[str, Any] = {"operation": self.operation, "offset": offset}
             if filters is not None:
                 params["filters"] = filters
-            if limit is not None:
-                params["limit"] = limit
+            # An omitted limit normally uses the server grant's own maximum. Tell
+            # the proxy when a local cap is tighter than its 1,000-row ceiling.
+            if limit is not None or size < 1_000:
+                params["limit"] = size
             if skiptoken is not None:
                 params["skiptoken"] = skiptoken
             call.account_input(params)
             response = await execute_tool_proxy(
                 f"sap_{self.backend}_read", params=params, integration_id=self.integration
             )
-            return response["output"]
+            output = response["output"]
+            rows = output.get("rows") if isinstance(output, dict) else None
+            if not isinstance(rows, list) or len(rows) > size:
+                raise ValueError("Invalid or oversized SAP page.")
+            return output
 
         return await self.access.invoke(
             self.name, self.operation, run, route="hana_view" if self.backend == "hana" else "published_api"
