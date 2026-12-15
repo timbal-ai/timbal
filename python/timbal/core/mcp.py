@@ -1672,9 +1672,12 @@ class MCPTool(Tool):
     """Server-declared ``ToolAnnotations`` (readOnlyHint, destructiveHint, ...) as a plain dict."""
 
     _project_service: bool = PrivateAttr(default=False)
+    _on_select: Callable[["MCPTool"], None] | None = PrivateAttr(default=None)
 
     @override
     async def _resolve_input_params(self, input: dict[str, Any] | None = None) -> dict[str, Any]:
+        if self._on_select is not None:
+            self._on_select(self)
         if self._project_service:
             # Capture the route before defaults, guardrails and approval. The caller's credential may
             # have changed since discovery. Only the fingerprint is kept on the span.

@@ -35,7 +35,10 @@ try:
 except ImportError:  # pragma: no cover
     mcp_types = McpError = None
 
-pytestmark = pytest.mark.skipif(mcp_types is None, reason="mcp package not installed")
+pytestmark = [
+    pytest.mark.skipif(mcp_types is None, reason="mcp package not installed"),
+    pytest.mark.usefixtures("fresh_mcp_logger"),
+]
 
 
 SERVER_SCRIPT = '''
