@@ -1,8 +1,9 @@
 """SAP selections must survive validation and approval gates without retaining business inputs."""
 
 import pytest
+from mcp import types
 from pydantic import BaseModel
-from timbal import Agent
+from timbal import Agent, Workflow
 from timbal.core.test_model import TestModel
 from timbal.state import get_run_context, set_run_context
 from timbal.tools import (
@@ -11,6 +12,8 @@ from timbal.tools import (
     SAPBoundStatusUpdate,
     SAPHANARead,
     SAPHANAWrite,
+    SAPMCPBinding,
+    SAPMCPServer,
     SAPODataRead,
     SAPODataWrite,
 )
@@ -170,3 +173,67 @@ async def test_configured_target_is_recorded_before_approval(tool, params, route
     if documents is not None:
         expected["document_types"] = documents
     assert audit()["sap"] == expected
+
+
+def mcp_tool(*, read_only=False, approval="all"):
+    server = SAPMCPServer(
+        name="sap",
+        kind="gateway",
+        access=SAPAccess(),
+        transport="http",
+        url="https://sap.example/private-endpoint",
+        headers={"Authorization": "Bearer private-token"},
+        approval=approval,
+        manifest={"orders": SAPMCPBinding(read_only=read_only, document_types=[] if read_only else ["order"])},
+    )
+    return server._make_tool(types.Tool(name="orders", inputSchema={"type": "object"}))
+
+
+async def test_mcp_pause_and_rejection_keep_only_the_configured_selection():
+    tool = mcp_tool()
+    payload = {"id": "private-order", "route": "private-route", "object": "private-object"}
+    paused = await tool(**payload).collect()
+    assert paused.status.reason == "approval_required"
+    expected = {"route": "sap_mcp_gateway", "object": "orders", "selected_by": "workflow", "document_types": ["order"]}
+    assert audit()["sap"] == expected
+    approval = audit()["approval"]["id"]
+    await tool(
+        **payload, parent_id=paused.run_id, resume={approval: {"approved": False, "reason": "private-note"}}
+    ).collect()
+    assert audit()["sap"] == expected
+    assert audit()["approval"]["resolution"]["approved"] is False
+
+
+async def test_mcp_paused_read_identifies_agent_without_document_types():
+    tool = mcp_tool(read_only=True)
+    request = ToolUseContent(id="call", name=tool.name, input={"id": "private-order"})
+    first = Message(role="assistant", content=[request], stop_reason="tool_use")
+    agent = Agent(name="reader", model=TestModel(responses=[first]), tools=[tool], max_iter=2)
+    result = await agent(prompt="lookup").collect()
+    assert result.status.reason == "approval_required"
+    assert audit()["sap"] == {
+        "selected_by": "agent",
+        "agent": "reader",
+        "route": "sap_mcp_gateway",
+        "object": "orders",
+    }
+
+
+async def test_mcp_invalid_input_at_approval_still_records_selection():
+    def validate_order(_tool, arguments):
+        Order.model_validate(arguments)
+        return True
+
+    tool = mcp_tool(read_only=True, approval=validate_order)
+    result = await tool(id={"invalid": "private-id"}).collect()
+    assert result.status.reason == "approval_policy_error"
+    assert audit()["sap"] == {"selected_by": "workflow", "route": "sap_mcp_gateway", "object": "orders"}
+
+
+async def test_mcp_workflow_only_annotates_the_child_call():
+    tool = mcp_tool(read_only=True)
+    workflow = Workflow(name="lookup").step(tool)
+    result = await workflow().collect()
+    assert result.status.reason == "approval_required"
+    assert audit()["sap"] == {"selected_by": "workflow", "route": "sap_mcp_gateway", "object": "orders"}
+    assert "sap" not in get_run_context()._trace[result.call_id].metadata

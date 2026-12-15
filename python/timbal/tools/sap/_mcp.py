@@ -68,10 +68,15 @@ class SAPMCPServer(MCPServer):
                 f"SAP MCP server declares {mcp_tool.name} writable but the manifest declares it read-only."
             )
         dispatch = tool.handler
+        target = mcp_tool.name
+        document_types = None if binding.read_only else binding.document_types
+
+        def record_selection(selected: MCPTool) -> None:
+            self.access._record_selection(selected, _ROUTES[self.kind], target, document_types)
 
         async def invoke(**arguments):
             async def run(call):
-                if self.manifest.get(mcp_tool.name) != binding:
+                if self.manifest.get(target) != binding:
                     raise PermissionError("Reconnect the SAP MCP server after changing its tool manifest.")
                 payload = arguments
                 if binding.input_model is not None:
@@ -82,16 +87,17 @@ class SAPMCPServer(MCPServer):
 
             return await self.access.invoke(
                 tool.name,
-                mcp_tool.name,
+                target,
                 run,
                 route=_ROUTES[self.kind],
-                document_types=None if binding.read_only else binding.document_types,
+                document_types=document_types,
             )
 
         changes = {"handler": invoke, "read_only": binding.read_only}
         if binding.input_model is not None:
             changes["input_schema"] = binding.input_model.model_json_schema()
         bound = tool.model_copy(update=changes)
+        bound._on_select = record_selection
         # SAP inputs and results stay out of the host's event logs.
         bound._log_events = set()
         bound._trace_view = _audit_span

@@ -297,6 +297,14 @@ class MCPTool(Tool):
     tool_annotations: dict[str, Any] | None = None
     """Server-declared ``ToolAnnotations`` (readOnlyHint, destructiveHint, ...) as a plain dict."""
 
+    _on_select: Callable[["MCPTool"], None] | None = PrivateAttr(default=None)
+
+    @override
+    async def _resolve_input_params(self, input: dict[str, Any] | None = None) -> dict[str, Any]:
+        if self._on_select is not None:
+            self._on_select(self)
+        return await super()._resolve_input_params(input)
+
     @override
     @computed_field
     @cached_property
