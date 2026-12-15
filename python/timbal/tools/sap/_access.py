@@ -96,7 +96,7 @@ class SAPCustomizing(BaseModel):
 
     model_config = ConfigDict(frozen=True, extra="forbid")
     nonproduction_system: Ref
-    client: Annotated[str, StringConstraints(pattern=r"^\d{3}$")]
+    client: Annotated[str, StringConstraints(pattern=r"^[0-9]{3}$")]
     transport_request: Ref
 
 

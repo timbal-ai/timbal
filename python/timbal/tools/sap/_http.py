@@ -21,7 +21,7 @@ from ._access import Ref, SAPCall, SAPCustomizing, SAPHTTPError, SAPTool, Scalar
 Property = Annotated[str, StringConstraints(pattern=r"^[A-Za-z_][A-Za-z0-9_]*$")]
 TokenProvider = Callable[[], Awaitable[str]]
 _SOAP = {"1.1": "http://schemas.xmlsoap.org/soap/envelope/", "1.2": "http://www.w3.org/2003/05/soap-envelope"}
-_SAP_CLIENT = re.compile(r"^\d{3}$")
+_SAP_CLIENT = re.compile(r"[0-9]{3}")
 #: Seconds before expiry at which a cached token is renewed (half the lifetime, if shorter).
 _TOKEN_MARGIN = 120
 _TOKEN_TIMEOUT = 15
@@ -108,10 +108,24 @@ def _sap_connection(creds: dict[str, Any]) -> dict[str, Any]:
         raise ValueError("The SAP connection's port must be a number.") from None
     if not 1 <= port <= 65535 or (url_port and url_port != port):
         raise ValueError("The SAP connection's host and port disagree, or the port is out of range.")
-    sap_client = creds.get("sap_client") or None
-    if sap_client is not None and not _SAP_CLIENT.match(str(sap_client)):
+    sap_client = creds.get("sap_client")
+    if sap_client == "":
+        sap_client = None
+    if sap_client is not None and not _SAP_CLIENT.fullmatch(str(sap_client)):
         raise ValueError("The SAP connection's sap_client must be three digits.")
     return {"host": host, "port": port, "sap_client": sap_client and str(sap_client)}
+
+
+def _pin_client(target: httpx.URL, client: str) -> httpx.URL:
+    """A destination fixes exactly one client, including on CSRF requests."""
+    supplied = [(key, value) for key, value in target.params.multi_items() if key.lower() == "sap-client"]
+    if supplied:
+        if len(supplied) != 1 or supplied[0][1] != client:
+            raise PermissionError("The SAP endpoint must specify only the configured sap-client.")
+        if supplied[0][0] == "sap-client":
+            return target
+        target = target.copy_remove_param(supplied[0][0])
+    return target.copy_add_param("sap-client", client)
 
 
 class SAPTokenExchange(BaseModel):
@@ -186,7 +200,7 @@ class _HTTPTool(SAPTool):
 
     @staticmethod
     def _pinned(call: SAPCall, url: str) -> str:
-        """Refuse a URL off the connection's host and port; add the connection's SAP client when absent."""
+        """Keep every request on the connection's host, port and configured client."""
         if call.connection is None:
             return url
         target = httpx.URL(url)
@@ -198,9 +212,7 @@ class _HTTPTool(SAPTool):
             # Whatever the token's source, it goes only to the host the connection names.
             raise PermissionError("The SAP endpoint is not on the connection's host and port.")
         sap_client = call.connection["sap_client"]
-        if sap_client and not any(key.lower() == "sap-client" for key in target.params.keys()):
-            target = target.copy_add_param("sap-client", sap_client)
-        return str(target)
+        return str(_pin_client(target, sap_client) if sap_client else target)
 
     async def _send(
         self,
@@ -318,7 +330,7 @@ class _PayloadTool(_HTTPTool):
     def _target(self, url: str) -> str:
         if not self.customizing:
             return url
-        target = httpx.URL(url).copy_set_param("sap-client", self.customizing.client)
+        target = _pin_client(httpx.URL(url), self.customizing.client)
         if self.transport_query_parameter:
             target = target.copy_set_param(self.transport_query_parameter, self.customizing.transport_request)
         return str(target)
