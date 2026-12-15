@@ -375,20 +375,47 @@ async def test_requests_stay_on_the_connection_host(access, http, creds):
         await odata_read(access, integration=bound(sap_creds(host="sap.example:8443", port=443))).handler()
 
 
-async def test_sap_client_is_added_when_absent(access, http):
+async def test_sap_client_is_pinned_when_configured(access, http):
     requests, responses = http
     responses.extend([httpx.Response(200, json={"value": []}) for _ in range(3)])
     await odata_read(access, integration=bound(sap_creds())).handler()
     assert requests[0].url.params.get_list("sap-client") == ["100"]
     explicit = odata_read(
-        access, endpoint="https://sap.example/service/Orders?sap-client=200", integration=bound(sap_creds())
+        access, endpoint="https://sap.example/service/Orders?SAP-Client=100", integration=bound(sap_creds())
     )
     await explicit.handler()
-    assert requests[1].url.params.get_list("sap-client") == ["200"]
+    assert requests[1].url.params.get_list("sap-client") == ["100"]
     await odata_read(access, integration=bound(sap_creds(sap_client=""))).handler()
     assert "sap-client" not in requests[2].url.params
     with pytest.raises(ValueError, match="three digits"):
         await odata_read(access, integration=bound(sap_creds(sap_client="1000"))).handler()
+
+
+@pytest.mark.parametrize(
+    "query", ["sap-client=200", "sap-client=", "sap-client=100&sap-client=100", "sap-client=100&SAP-%43lient=200"]
+)
+async def test_sap_client_cannot_be_overridden_or_duplicated(access, http, query):
+    tool = odata_read(
+        access, endpoint=f"https://sap.example/Orders?{query}", integration=bound(sap_creds()), token_provider=None
+    )
+    with pytest.raises(PermissionError, match="sap-client"):
+        await tool.handler()
+    assert not http[0]
+
+
+async def test_csrf_uses_the_bound_client(access, http):
+    tool = http_tool(
+        SAPODataWrite,
+        access,
+        integration=bound(sap_creds()),
+        input_model=Item,
+        method="POST",
+        document_types=[],
+        csrf_endpoint="https://sap.example/service/?sap-client=200",
+    )
+    with pytest.raises(PermissionError, match="sap-client"):
+        await tool.handler(payload={"id": "1"})
+    assert not http[0]
 
 
 async def test_odata_write_schema_csrf_cookie_no_replay(access, http):
@@ -787,7 +814,11 @@ async def test_customizing_pins_client_transport_and_origin(access, http):
     config = dict(
         method="POST", input_model=Item, document_types=[], customizing=change, transport_query_parameter="transport"
     )
-    tool = http_tool(SAPODataWrite, access, integration=bound(sap_creds(sap_client="200")), **config)
+    wrong_client = http_tool(SAPODataWrite, access, integration=bound(sap_creds(sap_client="200")), **config)
+    with pytest.raises(PermissionError, match="sap-client"):
+        await wrong_client.handler(payload={"id": "1"})
+    assert not requests
+    tool = http_tool(SAPODataWrite, access, integration=bound(sap_creds()), **config)
     responses.append(httpx.Response(204))
     output = await tool(payload={"id": "1"}).collect()
     assert dict(requests[0].url.params) == {"sap-client": "100", "transport": "TR17"}
