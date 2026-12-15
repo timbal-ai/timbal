@@ -2724,7 +2724,9 @@ class Runnable(ABC, BaseModel):
                 # otherwise leak into the caller's run. Top-level invocations
                 # (entry call id None) deliberately leave their context set so
                 # sequential same-task runs chain sessions implicitly.
-                set_run_context(_entry_run_context)
+                # A handler that installs a fresh context before a nested call
+                # still resumes on the trace owning its active call id.
+                set_run_context(_entry_owner if _entry_owner is not None else _entry_run_context)
             # Flush any still-buffered RunContext.emit() events (post_hook,
             # error paths, plain handlers) so every emission is ordered
             # before this call's OUTPUT. Close first: a racing off-loop emit

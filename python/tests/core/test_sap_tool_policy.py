@@ -68,12 +68,15 @@ async def test_nested_run_cannot_offer_or_dispatch_a_writer(swap):
         pre_hook=record,
     )
 
+    resumed_callers = []
+
     async def lookup():
         caller = get_call_id()
         if swap:
             set_run_context(RunContext())
         result = await inside(prompt="check").collect()
         assert get_call_id() == caller
+        resumed_callers.append(get_run_context().current_span().path)
         return result.output.collect_text()
 
     outside = Agent(
@@ -85,6 +88,7 @@ async def test_nested_run_cannot_offer_or_dispatch_a_writer(swap):
     result = await outside(prompt="check").collect()
     assert result.status.code == "success", result.error
     assert observed == ["inside", "outside.lookup", "outside"]
+    assert resumed_callers == ["outside.lookup"]
     assert not writes
     assert get_run_context().root_span().metadata["tool_policy_allowed"] == ["outside.lookup"]
 
