@@ -717,6 +717,7 @@ async def test_odata_write_schema_csrf_cookie_no_replay(access, http):
 
 
 async def test_odata_csrf_fetch_skips_service_document(access, http):
+    access.calls_per_minute = access.consumer_calls_per_minute = 1
     requests, responses = http
     access.max_bytes = 32
 
@@ -735,6 +736,9 @@ async def test_odata_csrf_fetch_skips_service_document(access, http):
     assert fetch.is_closed and not fetch.is_stream_consumed
     assert requests[1].headers["X-CSRF-Token"] == "csrf"
     assert requests[1].headers["Cookie"] == "session=abc"
+    with pytest.raises(RuntimeError, match="rate limit"):
+        await tool.handler(payload={"id": "43"})
+    assert len(requests) == 2
 
 
 async def test_soap_published_operation_and_fault(access, http):
@@ -768,6 +772,7 @@ async def test_soap_published_operation_and_fault(access, http):
 
 
 async def test_bapi_return_and_commit(access):
+    access.calls_per_minute = access.consumer_calls_per_minute = 2
     conn = MagicMock()
     tool = SAPBAPI(
         access=access,
@@ -785,6 +790,9 @@ async def test_bapi_return_and_commit(access):
     assert result["RETURN"]["TYPE"] == "S"
     assert [c.args[0] for c in conn.call.call_args_list] == ["BAPI_EXAMPLE", "BAPI_EXAMPLE", "BAPI_TRANSACTION_COMMIT"]
     assert conn.close.call_count == 2
+    with pytest.raises(RuntimeError, match="rate limit"):
+        await tool.handler(payload={"id": "2"})
+    assert conn.call.call_count == 3
 
 
 async def test_agent_gateway_http_json(access, http):
@@ -1097,6 +1105,40 @@ async def test_quota_concurrency_circuit_and_size(access, http):
     with pytest.raises(RuntimeError, match="cooling"):
         await tool.handler()
     assert len(requests) == 3
+
+
+@pytest.mark.parametrize("backend", ["odata", "hana"])
+async def test_bound_read_enforces_local_and_requested_page_sizes(backend, monkeypatch):
+    proxy = AsyncMock(return_value={"output": {"rows": [{}, {}]}})
+    monkeypatch.setattr("timbal.tools.sap._bound.execute_tool_proxy", proxy)
+    tool = SAPBoundRead(integration="1", operation="orders", backend=backend, access=SAPAccess(max_rows=2))
+    with pytest.raises(ValueError, match="page size"):
+        await tool.handler(limit=3)
+    proxy.assert_not_awaited()
+    assert await tool.handler() == {"rows": [{}, {}]}
+    assert proxy.await_args.kwargs["params"]["limit"] == 2
+    with pytest.raises(ValueError, match="oversized"):
+        await tool.handler(limit=1)
+    proxy.return_value = {"output": {"rows": [{}, {}, {}]}}
+    with pytest.raises(ValueError, match="oversized"):
+        await tool.handler()
+
+
+async def test_local_failures_do_not_open_the_upstream_circuit(access):
+    access.failure_threshold = 1
+    for exc in (
+        RuntimeError("busy"),
+        ImportError("driver"),
+        httpx.PoolTimeout("busy"),
+        PlatformError("bad", status_code=400),
+    ):
+        with pytest.raises(type(exc)):
+            await access.invoke("local", "v", AsyncMock(side_effect=exc), route="published_api")
+    assert await access.invoke("read", "v", AsyncMock(return_value={}), route="published_api") == {}
+    with pytest.raises(httpx.ConnectError):
+        await access.invoke("remote", "v", AsyncMock(side_effect=httpx.ConnectError("offline")), route="published_api")
+    with pytest.raises(RuntimeError, match="cooling"):
+        await access.invoke("read", "v", AsyncMock(return_value={}), route="published_api")
 
 
 async def test_concurrent_calls_share_quota_and_release_on_cancel(access):

@@ -28,6 +28,7 @@ from pydantic.json_schema import SkipJsonSchema
 from pydantic_core import to_json
 
 from ...core.tool import Tool
+from ...errors import PlatformError
 from ...state import get_call_id, get_run_context
 from ...state.tracing.span import Span
 from ...types.run_status import RunStatus
@@ -219,7 +220,9 @@ class SAPAccess(BaseModel):
     _failures: int = PrivateAttr(default=0)
     _blocked_until: float = PrivateAttr(default=0)
 
-    def _charge(self, consumer: str, *, start: bool) -> None:
+    def _admit(self, consumer: str) -> None:
+        # Count a logical tool call once. A CSRF fetch and update, or BAPI and commit,
+        # share this admission and deadline. Never interrupt an admitted sequence for quota.
         with self._lock:
             now = time.monotonic()
             if now < self._blocked_until:
@@ -233,10 +236,9 @@ class SAPAccess(BaseModel):
                 or sum(key == consumer for _, key in self._recent) >= self.consumer_calls_per_minute
             ):
                 raise RuntimeError("SAP request rate limit reached.")
-            if start:
-                if self._active.total() >= self.concurrency or self._active[consumer] >= self.consumer_concurrency:
-                    raise RuntimeError("SAP concurrency limit reached.")
-                self._active[consumer] += 1
+            if self._active.total() >= self.concurrency or self._active[consumer] >= self.consumer_concurrency:
+                raise RuntimeError("SAP concurrency limit reached.")
+            self._active[consumer] += 1
             self._recent.append((now, consumer))
 
     def _release(self, consumer: str) -> None:
@@ -282,7 +284,7 @@ class SAPAccess(BaseModel):
                 raise PermissionError(
                     "SAP GUI scripts run only in deterministic workflows, not when an agent selects them."
                 )
-            self._charge(actor, start=True)
+            self._admit(actor)
             admitted, status = True, "error"
             async with asyncio.timeout(self.timeout_seconds):
                 result = await operation(call)
@@ -298,7 +300,16 @@ class SAPAccess(BaseModel):
         except Exception as exc:
             if isinstance(exc, SAPHTTPError):
                 http_status = exc.status_code
-            if admitted:
+            # Busy workers, missing drivers and local policy failures say nothing
+            # about SAP availability. Only charge known upstream failures.
+            upstream = isinstance(
+                exc,
+                (SAPHTTPError, TimeoutError, ConnectionError, httpx.NetworkError, httpx.RemoteProtocolError),
+            ) or (isinstance(exc, httpx.TimeoutException) and not isinstance(exc, httpx.PoolTimeout))
+            if isinstance(exc, PlatformError):
+                http_status = exc.status_code
+                upstream = http_status is not None and (http_status == 429 or http_status >= 500)
+            if admitted and upstream:
                 with self._lock:
                     self._failures += 1
                     if self._failures >= self.failure_threshold:
@@ -337,6 +348,60 @@ class SAPAccess(BaseModel):
 
 class SAPTool(Tool):
     access: SAPAccess = Field(exclude=True)
+
+    def _audit_target(self) -> tuple[Route, str] | None:
+        """Only deployment-owned labels. Never derive the audit target from a call's arguments."""
+        from ._bound import SAPBoundRead, SAPBoundStatusUpdate
+        from ._http import SAPODataRead, _AgentGateway, _HTTPTool
+        from ._native import SAPBAPI, SAPGUIScript
+        from ._sql import SAPCDSRead, SAPHANAQuery, SAPHANARead, SAPHANAWrite, _ident
+
+        match self:
+            case SAPBoundRead():
+                return ("hana_view" if self.backend == "hana" else "published_api"), self.operation
+            case SAPBoundStatusUpdate():
+                return "status_request", self.operation
+            case _AgentGateway():
+                return "sap_agent", self.object_name
+            case SAPODataRead(cds=True):
+                return "cds_view", self.object_name
+            case _HTTPTool():
+                return "published_api", self.object_name
+            case SAPBAPI():
+                return "published_api", self.function
+            case SAPGUIScript():
+                return "gui_script", f"{self.nonproduction_system}/{self.client}"
+            case SAPHANARead():
+                return "hana_view", f"{_ident(self.schema_name)}.{_ident(self.view)}"
+            case SAPHANAQuery():
+                return "hana_sql", self.host or "sql"
+            case SAPHANAWrite():
+                return "hana_write", self.object_name
+            case SAPCDSRead():
+                return "cds_view", self.view
+        return None
+
+    async def _resolve_input_params(self, input: dict[str, Any] | None = None) -> dict[str, Any]:
+        # Validation, guardrails and approvals can all stop this span before SAPAccess.invoke.
+        # Keep the selection on the individual span: shared tool instances run concurrently.
+        ctx = get_run_context()
+        span = ctx._trace.get(get_call_id()) if ctx else None
+        if span is not None and span.runnable is self and (target := self._audit_target()):
+            route, obj = target
+            agent = _selecting_agent()
+            details: dict[str, Any] = {
+                "selected_by": "agent" if agent or self.access.agent_selected else "workflow",
+                "route": route,
+                "object": obj,
+            }
+            if agent:
+                details["agent"] = agent
+            if (types := getattr(self, "document_types", None if self.read_only else ())) is not None:
+                details["document_types"] = list(types)
+            if customizing := getattr(self, "customizing", None):
+                details["customizing"] = customizing.model_dump()
+            span.metadata["sap"] = details
+        return await super()._resolve_input_params(input)
 
     @model_validator(mode="after")
     def _check_document_access(self):
