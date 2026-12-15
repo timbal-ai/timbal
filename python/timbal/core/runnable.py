@@ -76,6 +76,9 @@ def _get_logger():
 
 
 _stdlib_events_logger = logging.getLogger("timbal.core.runnable")
+# A handler can replace the public RunContext while its own call is still active.
+# Keep the owner of the ambient call separately so a child run can follow it.
+_call_owner: contextvars.ContextVar[RunContext | None] = contextvars.ContextVar("timbal_call_owner", default=None)
 
 
 def _events_logging_enabled() -> bool:
@@ -2029,6 +2032,8 @@ class Runnable(ABC, BaseModel):
         # must be restored on exit or the swap leaks into the caller's run.
         _entry_run_context = run_context
         _entry_call_id = _call_id
+        _entry_parent_call_id = _parent_call_id
+        _entry_owner = _call_owner.get()
         if run_context is None:
             run_context = RunContext(parent_id=explicit_parent_id, tracing_provider=self.tracing_provider)
             _parent_call_id = None
@@ -2103,9 +2108,20 @@ class Runnable(ABC, BaseModel):
                 run_id=run_context.id,
             )
             _new_parent_call_id = _repaired_parent_call_id
+        if _new_parent_call_id is None:
+            if _entry_call_id is not None and _entry_owner is not None and _entry_owner is not run_context:
+                # A nested run, even if its handler explicitly installed a fresh
+                # context or outlived the caller in a detached background task.
+                run_context.__dict__["_invoker"] = (_entry_owner, _entry_call_id)
+                if _entry_owner.tool_policy is not None:
+                    run_context.tool_policy = _entry_owner.tool_policy
+            elif _entry_run_context is not None and run_context.parent_id == _entry_run_context.id:
+                # Follow-up turns in a continuing agent session retain the original ceiling.
+                run_context.tool_policy = _entry_run_context.tool_policy
         _new_call_id: str = uuid7(as_type="hex")  # type: ignore
         set_parent_call_id(_new_parent_call_id)
         set_call_id(_new_call_id)
+        _call_owner.set(run_context)
 
         assert _new_call_id not in run_context._trace, f"Call ID {_new_call_id} already exists in trace."
         metadata = {**self.metadata}  # Shallow copy
@@ -2138,6 +2154,7 @@ class Runnable(ABC, BaseModel):
             """
             if get_call_id() != _new_call_id or get_run_context() is not run_context:
                 set_run_context(run_context)
+                _call_owner.set(run_context)
                 set_parent_call_id(_new_parent_call_id)
                 set_call_id(_new_call_id)
 
@@ -2194,6 +2211,8 @@ class Runnable(ABC, BaseModel):
             if run_context._session_data is None:
                 await run_context.get_session()
                 _restore_context()
+            if _new_parent_call_id is None and run_context.tool_policy is not None:
+                span.metadata["tool_policy"] = run_context.stored_tool_policy()
 
             # Resolve input params (merging fixed defaults, runtime defaults, and provided input)
             # We then store the unvalidated input, as sent by the user to ensure full replayability of the run.
@@ -2694,8 +2713,9 @@ class Runnable(ABC, BaseModel):
                         del run_context._background_handoff_control
                 else:
                     run_context._background_handoff_control = previous_handoff_control
-            set_parent_call_id(_parent_call_id)
-            set_call_id(_call_id)
+            _call_owner.set(_entry_owner)
+            set_parent_call_id(_entry_parent_call_id)
+            set_call_id(_entry_call_id)
             if _entry_call_id is not None:
                 # Nested invocation: restore the caller's run context. A
                 # top-level runnable invoked from a handler may have swapped in
@@ -2704,7 +2724,9 @@ class Runnable(ABC, BaseModel):
                 # otherwise leak into the caller's run. Top-level invocations
                 # (entry call id None) deliberately leave their context set so
                 # sequential same-task runs chain sessions implicitly.
-                set_run_context(_entry_run_context)
+                # A handler that installs a fresh context before a nested call
+                # still resumes on the trace owning its active call id.
+                set_run_context(_entry_owner if _entry_owner is not None else _entry_run_context)
             # Flush any still-buffered RunContext.emit() events (post_hook,
             # error paths, plain handlers) so every emission is ordered
             # before this call's OUTPUT. Close first: a racing off-loop emit

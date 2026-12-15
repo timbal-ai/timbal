@@ -297,6 +297,14 @@ class MCPTool(Tool):
     tool_annotations: dict[str, Any] | None = None
     """Server-declared ``ToolAnnotations`` (readOnlyHint, destructiveHint, ...) as a plain dict."""
 
+    _on_select: Callable[["MCPTool"], None] | None = PrivateAttr(default=None)
+
+    @override
+    async def _resolve_input_params(self, input: dict[str, Any] | None = None) -> dict[str, Any]:
+        if self._on_select is not None:
+            self._on_select(self)
+        return await super()._resolve_input_params(input)
+
     @override
     @computed_field
     @cached_property
@@ -362,6 +370,7 @@ class MCPServer(ToolSet):
 
     url: str | None = None
     headers: dict[str, str] = Field(default_factory=dict)
+    follow_redirects: bool = True
 
     auth: httpx.Auth | None = Field(default=None, exclude=True)
     """``httpx.Auth`` applied to every HTTP request, for credentials that rotate during a
@@ -470,6 +479,7 @@ class MCPServer(ToolSet):
             transport="http",
             url=url,
             headers=headers,
+            follow_redirects=self.follow_redirects,
             timeout=self.timeout,
             tool_timeouts=self.tool_timeouts,
             connect_timeout=self.connect_timeout,
@@ -531,7 +541,7 @@ class MCPServer(ToolSet):
             headers=self.headers if self.headers else None,
             auth=self.auth,
             timeout=self._http_timeout(),
-            follow_redirects=True,
+            follow_redirects=self.follow_redirects,
         ) as http_client:
             async with streamable_http_client(self.url, http_client=http_client) as (read, write, get_session_id):
                 async with self._client_session(read, write) as session:
@@ -1088,6 +1098,7 @@ class MCPServer(ToolSet):
             input_schema=mcp_tool.inputSchema or {},
             title=title,
             tool_annotations=annotations,
+            read_only=bool(mcp_tool.annotations and mcp_tool.annotations.readOnlyHint),
             requires_approval=approval_policy,
             approval_prompt=f"Run {title or exposed_name}?" if requires_approval else None,
             approval_description=(mcp_tool.description or None) if requires_approval else None,

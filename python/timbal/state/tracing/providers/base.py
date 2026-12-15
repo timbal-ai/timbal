@@ -271,10 +271,14 @@ class TracingProvider(ABC):
             run_context: The current run context. Persist ``run_context._trace``
                          keyed by ``run_context.id``.
         """
-        if cls._trace_redactor is not None:
-            run_context = _RedactedRunContextView(
-                run_context, _redacted_trace(run_context._trace, cls._trace_redactor)
-            )
+        # Only materialize a storage view for traces that need one.
+        if cls._trace_redactor is not None or getattr(getattr(run_context, "_trace", None), "_has_span_views", False):
+            trace = run_context._trace
+            if isinstance(trace, Trace):
+                trace = trace._for_storage()
+            if cls._trace_redactor is not None:
+                trace = _redacted_trace(trace, cls._trace_redactor)
+            run_context = _RedactedRunContextView(run_context, trace)
         await cls._store(run_context)
         for exporter in cls._exporters:
             try:

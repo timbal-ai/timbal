@@ -20,6 +20,7 @@ except ImportError as e:
         "fastapi and uvicorn are required to run the timbal server. Install them with: pip install 'timbal[server]'"
     ) from e
 from dotenv import load_dotenv
+from pydantic import ValidationError
 
 from .. import __version__
 from ..logs import setup_logging
@@ -110,6 +111,43 @@ async def lifespan(
             app.state.single_session_guard.shutdown()
 
 
+def _policy_headers(context: RunContext | None) -> dict[str, str] | None:
+    if context is None or context.tool_policy is None:
+        return None
+    return {"X-Timbal-Tool-Policy": "read_only" if context.tool_policy == "read_only" else "names"}
+
+
+async def _request_context(data: dict) -> RunContext | None:
+    """Parse the policy for both execution endpoints before starting a job."""
+    raw = data.pop("context", None)
+    if raw is None:
+        raw = data.pop("run_context", None)
+    if raw is None:
+        return None
+    try:
+        context = RunContext.model_validate(raw)
+    except ValidationError as exc:
+        raise HTTPException(status_code=400, detail="Invalid run context or tool policy.") from exc
+
+    set_run_context(context)
+    if "resume" in data and context.parent_id and "tool_policy" not in context.model_fields_set:
+        # A failed lookup must not silently turn a restricted approval into an unrestricted run.
+        provider = context._tracing_provider
+        try:
+            trace = await provider.get(context) if provider is not None else None
+            root = trace.get(trace._root_call_id) if trace is not None else None
+            if root is None:
+                raise RuntimeError("Paused trace unavailable.")
+            context.restore_tool_policy(root)
+        except Exception as exc:
+            raise HTTPException(
+                status_code=503,
+                detail="Could not recover the paused run's tool policy. Retry or specify context.tool_policy.",
+                headers={"Retry-After": "1"},
+            ) from exc
+    return context
+
+
 def create_app() -> FastAPI:
     """Factory for the FastAPI app. Called by uvicorn in each worker process.
 
@@ -132,6 +170,7 @@ def create_app() -> FastAPI:
         allow_credentials=True,
         allow_methods=["*"],
         allow_headers=["*"],
+        expose_headers=["X-Timbal-Tool-Policy", "X-Timbal-Version", "X-Timbal-Capabilities"],
     )
 
     from .rtc import router as rtc_router
@@ -144,7 +183,14 @@ def create_app() -> FastAPI:
 
     @app.get("/healthcheck")
     async def healthcheck() -> Response:
-        return Response(status_code=204)
+        return Response(
+            status_code=204,
+            headers={"X-Timbal-Version": __version__, "X-Timbal-Capabilities": "context.tool_policy"},
+        )
+
+    @app.get("/meta")
+    async def meta() -> Response:
+        return JSONResponse({"version": __version__, "capabilities": ["context.tool_policy"]})
 
     @app.get("/voice_config")
     async def voice_config() -> Response:
@@ -199,15 +245,8 @@ def create_app() -> FastAPI:
     @app.post("/run")
     async def run(req: Request) -> Response:
         req_data = await req.json()
-        run_context = req_data.pop("context", None)
-        if run_context is None:
-            run_context = req_data.pop("run_context", None)
-
-        run_id = None
-        if run_context is not None:
-            run_context = RunContext.model_validate(run_context)
-            set_run_context(run_context)
-            run_id = run_context.id
+        run_context = await _request_context(req_data)
+        run_id = run_context.id if run_context is not None else None
 
         # Nothing can reconnect to a `/run`, so its events are dropped as they
         # are consumed instead of being kept for the retention window.
@@ -234,20 +273,14 @@ def create_app() -> FastAPI:
         return JSONResponse(
             status_code=200,
             content=output_event.model_dump() if output_event else None,
+            headers=_policy_headers(run_context),
         )
 
     @app.post("/stream")
     async def stream(req: Request) -> Response:
         req_data = await req.json()
-        run_context = req_data.pop("context", None)
-        if run_context is None:
-            run_context = req_data.pop("run_context", None)
-
-        run_id = None
-        if run_context is not None:
-            run_context = RunContext.model_validate(run_context)
-            set_run_context(run_context)
-            run_id = run_context.id
+        run_context = await _request_context(req_data)
+        run_id = run_context.id if run_context is not None else None
 
         job_id, job = _create_job(run_id, req_data)
 
@@ -278,7 +311,9 @@ def create_app() -> FastAPI:
                 )
                 yield f"event: expired\ndata: {notice}\n\n"
 
-        return StreamingResponse(event_streamer(), media_type="text/event-stream")
+        return StreamingResponse(
+            event_streamer(), media_type="text/event-stream", headers=_policy_headers(run_context)
+        )
 
     @app.get("/runs/{run_id}/events")
     async def run_events(
