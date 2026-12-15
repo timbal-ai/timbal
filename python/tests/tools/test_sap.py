@@ -17,6 +17,7 @@ from timbal.core.mcp import MCPServer
 from timbal.core.test_model import TestModel
 from timbal.platform.integrations import Integration
 from timbal.state import get_run_context, set_run_context
+from timbal.state.tracing.providers import InMemoryTracingProvider
 from timbal.tools import (
     SAPBAPI,
     SAPAccess,
@@ -131,6 +132,8 @@ async def test_bound_read_uses_only_the_named_platform_operation(backend, monkey
     result = await tool(**params).collect()
     assert result.output == {"rows": [{"ID": "1"}]}
     assert result.metadata["sap"]["object"] == "open_orders"
+    [record] = get_run_context()._trace.model_dump()
+    assert record["input"] is None and record["output"] is None
     proxy.assert_awaited_once_with(
         f"sap_{backend}_read", params={"operation": "open_orders", **params}, integration_id="123"
     )
@@ -301,6 +304,58 @@ async def test_odata_read_v2_v4_pinned_target(access, http, data):
     assert requests[1].url.host == "sap.example"
     assert requests[1].url.params["$skiptoken"] == "next"
     assert requests[1].headers["Authorization"] == "Bearer exchanged"
+
+
+@pytest.mark.parametrize("redactor", [None, lambda value: value])
+async def test_sap_span_is_minimized_before_dump_storage_and_export(access, http, redactor):
+    _, responses = http
+    responses.append(httpx.Response(200, json={"value": [{"ID": "private-result"}]}))
+    result = await odata_read(access)(filters={"ID": "private-filter"}).collect()
+    context = get_run_context()
+    [live] = context._trace.values()
+    exporter = AsyncMock()
+    provider = InMemoryTracingProvider.configured(_storage={}, _exporters=[exporter], _trace_redactor=redactor)
+    await provider.put(context)
+    [stored] = provider._storage[context.id].values()
+    [exported] = exporter.export.await_args.args[0]._trace.values()
+    for span in (stored, exported):
+        assert span.input is None and span.output is None
+        assert span.metadata["sap"]["object"] == "Orders"
+        assert span.model_dump() == live.model_dump()
+    dumped = json.dumps(context._trace.model_dump())
+    assert "private-filter" not in dumped and "private-result" not in dumped
+    assert live.input["filters"] == {"ID": "private-filter"}
+    assert live.output == result.output == {"rows": [{"ID": "private-result"}]}
+
+
+async def test_sap_validation_failure_does_not_store_arguments_or_exception_text(access):
+    failure = await odata_read(access)(limit="invalid-private-input").collect()
+    assert failure.status.code == "error"
+    [record] = get_run_context()._trace.model_dump()
+    assert record["error"] == {"type": "ValidationError"}
+    assert "invalid-private-input" not in str(record)
+
+
+async def test_sap_approval_keeps_audit_ids_without_persisting_payload(access, http):
+    tool = http_tool(
+        SAPODataWrite, access, method="POST", document_types=["order"], input_model=Item, requires_approval=True
+    )
+    payload = {"id": "private-business-id"}
+    paused = await tool(payload=payload).collect()
+    assert paused.status.reason == "approval_required"
+    [approval] = get_run_context().pending_approvals()
+    approval_id = approval["approval_id"]
+    [record] = get_run_context()._trace.model_dump()
+    assert record["metadata"]["approval"]["id"] == approval_id
+    assert payload["id"] not in str(record)
+    requests, responses = http
+    assert not requests
+    responses.append(httpx.Response(201, json=payload))
+    result = await tool(payload=payload, parent_id=paused.run_id, resume={approval_id: True}).collect()
+    assert result.output == payload and json.loads(requests[0].content) == payload
+    [record] = get_run_context()._trace.model_dump()
+    assert record["metadata"]["approval"]["resolution"]["approved"] is True
+    assert payload["id"] not in str(record)
 
 
 async def test_client_credentials_grant_shape_and_cache(access, http):
@@ -684,7 +739,10 @@ async def test_managed_mcp_allowlist_and_read_only(access, monkeypatch):
     assert (create_tool.read_only, lookup.read_only) == (False, True)
     assert lookup._log_events == set() and create_tool._log_events == set()
     assert await create_tool.handler() == "ok"
-    assert await lookup.handler() == "ok"
+    assert (await lookup().collect()).output == "ok"
+    [record] = get_run_context()._trace.model_dump()
+    assert record["input"] is None and record["output"] is None
+    assert record["metadata"]["sap"]["object"] == "lookup"
     assert request.await_count == 3
     await server.close()
 

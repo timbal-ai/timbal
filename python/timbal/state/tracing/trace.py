@@ -8,6 +8,7 @@ class Trace(UserDict):
     
     def __init__(self, data: dict[str, Any] | list[dict[str, Any]] | None = None, parent_id: str | None = None):
         self._root_call_id = None
+        self._has_span_views = False
         # The run this one continued from, when the provider that loaded it records it.
         self.parent_id = parent_id
 
@@ -44,7 +45,18 @@ class Trace(UserDict):
                 raise ValueError("Cannot set multiple root calls in trace data")
             self._root_call_id = key
 
+        if value._trace_view is not None:
+            self._has_span_views = True
         super().__setitem__(key, value)
+
+    def _for_storage(self) -> "Trace":
+        """Give raw-span providers and exporters the same restricted views as model_dump."""
+        if not self._has_span_views:
+            return self
+        out = Trace(parent_id=self.parent_id)
+        for key, span in self.data.items():
+            out[key] = span if span._trace_view is None else span._trace_view(span)
+        return out
 
     def model_dump(self) -> list[dict[str, Any]]:
         """Returns a list of trace record references ready for serialization."""

@@ -40,6 +40,7 @@ class Span(SlotModel):
         "_prev_memory_dump",
         "_session_dump",
         "_emit_sink",
+        "_trace_view",
         "_extra",
         # Set (True) only when the call's arguments failed its parameters, before the handler ran (Runnable._stream).
         # Never dumped; unset otherwise.
@@ -123,6 +124,9 @@ class Span(SlotModel):
         self.runnable = runnable
         """A reference to the runnable being executed. Excluded from dumps.
         Will be None when initializing traces from serialized data."""
+        # A tool can restrict what goes into its recorded span. Bind before argument validation
+        # and approval, both of which may end the call before the handler ever runs.
+        self._trace_view = getattr(runnable, "__dict__", {}).get("_trace_view")
         self.memory = memory
         """Used by Agent to retrieve message histories between runs. Excluded from dumps."""
         # INTERNAL: accepted on construction for deserialization support.
@@ -167,6 +171,8 @@ class Span(SlotModel):
 
     def model_dump(self, mode: str = "python", **_kwargs: Any) -> dict[str, Any]:
         """Serialize the span, preferring the dumped versions of input/output/memory/session."""
+        if self._trace_view is not None:
+            return self._trace_view(self).model_dump(mode=mode)
         data: dict[str, Any] = {}
         for field in self._FIELDS:
             data[field] = dump_value(getattr(self, field), mode)

@@ -28,6 +28,8 @@ from pydantic_core import to_json
 
 from ...core.tool import Tool
 from ...state import get_call_id, get_run_context
+from ...state.tracing.span import Span
+from ...types.run_status import RunStatus
 
 Ref = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
 # What kind of SAP operation a call is, recorded on its span with who selected it.
@@ -75,6 +77,54 @@ def _record(details: dict[str, Any]) -> None:
     except RuntimeError:
         return
     span.metadata["sap"] = details
+
+
+def _audit_span(span: Span) -> Span:
+    """Keep the SAP call's audit fields, never its arguments, results or provider error text.
+
+    The live span and events stay intact for execution and approvals. An enclosing workflow's
+    own output or an agent's conversation is a separate surface governed by its trace policy.
+    """
+    fields = ("type", "sap", "tool_call_id", "tool_call_index", "tool_policy", "invoked_by", "tool_result_guarded")
+    metadata = {k: span.metadata[k] for k in fields if k in span.metadata}
+    if approval := span.metadata.get("approval"):
+        # Keep the ids needed to claim a paused gate. Prompts, UI, overrides and review comments
+        # can all include business fields, even when the approval input itself was redacted.
+        keys = (
+            "id",
+            "required",
+            "kind",
+            "tool_call_id",
+            "grant_key",
+            "grantable",
+            "expired",
+            "expired_at",
+            "pending_since",
+            "claim_id",
+            "cancelled",
+            "grant_refused",
+        )
+        audit = {k: approval[k] for k in keys if k in approval}
+        if resolution := approval.get("resolution"):
+            keys = ("approved", "scope", "approver_id", "decided_at", "expires_at")
+            audit["resolution"] = {k: resolution[k] for k in keys if k in resolution}
+        metadata["approval"] = audit
+    status = span.status
+    if isinstance(status, RunStatus):
+        status = RunStatus(code=status.code, reason=status.reason)
+    elif isinstance(status, dict):
+        status = {"code": status.get("code"), "reason": status.get("reason")}
+    return Span(
+        path=span.path,
+        call_id=span.call_id,
+        parent_call_id=span.parent_call_id,
+        t0=span.t0,
+        t1=span.t1,
+        status=status,
+        usage=span.usage,
+        metadata=metadata,
+        error={"type": span.error.get("type")} if isinstance(span.error, dict) else None,
+    )
 
 
 def parse_host(raw: Any) -> tuple[str, int | None]:
@@ -301,3 +351,4 @@ class SAPTool(Tool):
         super().model_post_init(__context)
         # SAP inputs and results (rows, SQL, documents) stay out of the host's event logs.
         self._log_events = set()
+        self._trace_view = _audit_span
