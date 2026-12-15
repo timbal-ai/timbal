@@ -2521,6 +2521,83 @@ class _AlwaysHoldOnceDetector(TurnDetector):
 
 
 class TestHoldExpiryTiming:
+    def test_hold_vad_recheck_respects_the_shared_budget(self, monkeypatch):
+        from timbal.voice import VadEndpointer
+
+        session, _, _ = _make_session()
+        ep = VadEndpointer()
+        _arm_vad(session, ep)
+        clock = SimpleNamespace(monotonic=lambda: 100.0)
+        monkeypatch.setattr("timbal.voice.session.time", clock)
+        monkeypatch.setattr("timbal.voice.endpointing.time", clock)
+        ep._started = True
+        ep._last_frame_at = 100.0
+        ep._recent_speech.extend([99.46, 99.49, 99.52, 99.55])
+        assert session._hold_vad_extension(99.0) == 0.1
+        session._hold_vad_extended_secs = 0.1
+        assert session._hold_vad_extension(99.0) == 0.0
+        assert not session._vad_hears_speech_now(99.0)  # hangup still uses the normal window
+        ep._recent_speech.extend([99.86, 99.89, 99.92, 99.95])
+        session._hold_vad_extended_secs = session.HOLD_VAD_MAX_EXTENSION_SECS - 0.05
+        assert session._hold_vad_extension(99.0) == pytest.approx(0.05)
+        session._hold_vad_extended_secs = session.HOLD_VAD_MAX_EXTENSION_SECS
+        assert session._hold_vad_extension(99.0) == 0.0
+
+    @pytest.mark.parametrize("tick", [0.0, 0.015625])
+    @pytest.mark.parametrize(
+        ("age", "frames", "timeout", "partial", "expected"),
+        [
+            (0.445, 4, 0.94, False, [0.1]),  # no new caption, retry just once
+            (0.445, 10, 0.94, True, [0.1]),  # a partial arrives during the retry
+            (0.445, 3, 0.94, False, []),  # less than 100 ms of speech
+            (0.445, 4, 0.40, False, []),  # speech predates this commit
+            (0.570, 4, 0.94, False, []),  # speech too old
+            (0.240, 4, 0.94, False, [0.5]),  # ordinary resumed speech
+        ],
+    )
+    async def test_hold_expiry_rechecks_recent_speech(self, monkeypatch, tick, age, frames, timeout, partial, expected):
+        from timbal.voice import VadEndpointer
+
+        session, _, _ = _make_session()
+        ep = VadEndpointer()
+        _arm_vad(session, ep)
+        now = 100.0 - timeout
+
+        def stamp(t):
+            return (t // tick) * tick if tick else t
+
+        clock = SimpleNamespace(monotonic=lambda: stamp(now))
+        monkeypatch.setattr("timbal.voice.session.time", clock)
+        monkeypatch.setattr("timbal.voice.endpointing.time", clock)
+        waits = []
+
+        async def advance(delay):
+            nonlocal now
+            assert len(waits) < 4
+            waits.append(delay)
+            if partial and len(waits) == 2:
+                session._last_partial_at = stamp(now + 0.071)
+                session._latest_partial_text = "a room"
+            now += delay
+            ep._started = True
+            ep._last_frame_at = stamp(now)
+            if len(waits) == 1:
+                ep._recent_speech.extend(stamp(now - age - i * 0.032) for i in reversed(range(frames)))
+
+        monkeypatch.setattr("timbal.voice.session.asyncio", SimpleNamespace(**(vars(asyncio) | {"sleep": advance})))
+        monkeypatch.setattr(session, "interrupt", AsyncMock())
+        begin_turn = AsyncMock()
+        monkeypatch.setattr(session, "_begin_user_turn", begin_turn)
+        await asyncio.wait_for(session._arm_hold("I would like to book", timeout), timeout=2)
+        await asyncio.wait_for(session._hold_task, timeout=2)
+        if partial:
+            assert len(waits) == 3
+            assert waits[:2] == [timeout, *expected]
+            assert waits[2] == pytest.approx(session._hold_partial_grace_secs - 0.029, abs=tick + 1e-6)
+        else:
+            assert waits == [timeout, *expected]
+        begin_turn.assert_awaited_once_with("I would like to book", replace_user_entry=False)
+
     async def _run_hold_scenario(
         self,
         *,
