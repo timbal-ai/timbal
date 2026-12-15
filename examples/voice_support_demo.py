@@ -12,6 +12,9 @@ refunded, or sent to a carrier.
 ``reply_language`` is ``follow`` so a full English or Catalan request is
 answered in that language. The prompt does not name a reply language.
 
+Set ``TIMBAL_VOICE_DEMO_READBACK=localized`` to read back explicit nine-digit
+phone dictations locally in English, Spanish or Catalan. The demo never saves a number.
+
 Speculation is the measured block for ``openai/gpt-5.4-mini`` only. Another
 ``TIMBAL_VOICE_DEMO_MODEL`` leaves it off.
 """
@@ -22,9 +25,13 @@ import asyncio
 import copy
 import json
 import os
+import re
+from collections.abc import AsyncIterator
 from typing import Any
 
 from timbal import Agent
+from timbal.types.content import TextContent
+from timbal.types.message import Message
 from timbal.voice import current_voice_session
 from timbal.voice.speculative import documented_speculative_preset
 
@@ -279,9 +286,109 @@ _PROMPT = (
     "If they end the conversation again, say one short goodbye and call end_call again."
 )
 
-voice_config = demo_voice_config()
 
-agent = Agent(
+# Only the explicit phone turn in this demo. A bare nine-digit reference, an
+# order ID or a number buried in a support request belongs to the normal agent.
+_PHONE_FORMS = (
+    (
+        ("take down my phone number", "my phone number is"),
+        "zero one two three four five six seven eight nine",
+        "Your phone number is {}. Is that correct?",
+        "Could you repeat all nine digits of your phone number?",
+    ),
+    (
+        ("apunta mi teléfono", "mi número de teléfono es"),
+        "cero uno dos tres cuatro cinco seis siete ocho nueve",
+        "Tu número de teléfono es {}. ¿Es correcto?",
+        "¿Puedes repetir las nueve cifras del teléfono?",
+    ),
+    (
+        ("apunta el meu telèfon", "el meu número de telèfon és"),
+        "zero u dos tres quatre cinc sis set vuit nou",
+        "El teu número de telèfon és {}. És correcte?",
+        "Pots repetir les nou xifres del telèfon?",
+    ),
+)
+
+
+def _phone_reply(text: str, previous: str = "") -> str | None:
+    """Read only the current dictation. Never guess, deduplicate or borrow digits from history."""
+    if len(text) > 200 or not text.isprintable():
+        return None
+    line = text.strip().casefold()
+    for cues, vocabulary, confirmation, repeat in _PHONE_FORMS:
+        cue = next((c for c in cues if line.startswith(c) and line[len(c) :].startswith((" ", ".", ":", ","))), None)
+        if cue is None and previous != repeat:
+            continue
+        body = line[len(cue) :].lstrip(" .:,") if cue else line
+        if not re.fullmatch(r"[a-z0-9]+(?:[ .,-]+[a-z0-9]+)*[.]?", body):
+            continue
+        words = vocabulary.split()
+        digits = []
+        tokens = re.findall("[a-z0-9]+", body)
+        # A clipped first word before the digits can be an extra digit. Ask instead of discarding it.
+        uncertain = cue and len(tokens) > 1 and len(tokens[0]) <= 2 and tokens[0].isalpha() and tokens[0] not in words
+        for token in tokens[1:] if uncertain else tokens:
+            if token.isdigit():
+                digits.extend(words[int(char)] for char in token)
+            elif token in words:
+                digits.append(token)
+            else:
+                break
+        else:
+            if uncertain or len(digits) != 9:
+                # An incomplete bare follow-up could be a late fragment of the original dictation.
+                # Only a fresh explicit request can trigger another local clarification.
+                return repeat if cue else None
+            grouped = ", ".join(" ".join(digits[i : i + 3]) for i in range(0, 9, 3))
+            return confirmation.format(grouped)
+    return None
+
+
+class _PhoneReply:
+    """A local model for one assistant turn, so the usual agent history and audio path stay in sync."""
+
+    provider = "local"
+    model_name = "phone_confirmation"
+
+    def __init__(self, text: str) -> None:
+        self.text = text
+
+    def __str__(self) -> str:
+        return "local/phone_confirmation"
+
+    async def stream(self, **_kwargs: Any) -> AsyncIterator[Message]:
+        from timbal.collectors.impl import message  # noqa: F401  (register the non-streaming collector)
+
+        yield Message(role="assistant", content=[TextContent(text=self.text)], stop_reason="end_turn")
+
+
+class _PhoneSupport(Agent):
+    def __call__(self, **kwargs: Any) -> Any:
+        session = current_voice_session()
+        prompt = kwargs.get("prompt")
+        if (
+            session is not None
+            and session.agent is self
+            and isinstance(prompt, Message)
+            and prompt.role == "user"
+            and len(prompt.content) == 1
+            and isinstance(prompt.content[0], TextContent)
+            and not _BAGS.get(_session_key(), {}).get("pending")
+        ):
+            # A speculative partial or a side-channel message is not a committed caller turn.
+            turns = session.transcript
+            text = prompt.content[0].text
+            if turns and turns[-1].role == "user" and turns[-1].text == text:
+                previous = turns[-2].text if len(turns) >= 2 and turns[-2].role == "assistant" else ""
+                if reply := _phone_reply(text, previous):
+                    kwargs["model"] = _PhoneReply(reply)
+        return super().__call__(**kwargs)
+
+
+voice_config = demo_voice_config()
+_support = _PhoneSupport if os.environ.get("TIMBAL_VOICE_DEMO_READBACK") == "localized" else Agent
+agent = _support(
     name="norte_market_support",
     model=_MODEL,
     system_prompt=_PROMPT,
