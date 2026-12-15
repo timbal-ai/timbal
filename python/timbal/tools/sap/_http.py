@@ -209,7 +209,7 @@ class SAPTokenExchange(BaseModel):
         subject = await self.subject_token()
         if not isinstance(subject, str) or not _BEARER.fullmatch(subject):
             raise PermissionError("SAP token exchange requires an authenticated user.")
-        async with _http_client(transport_factory, timeout=_TOKEN_TIMEOUT, trust_env=False) as client:
+        async with _http_client(transport_factory, timeout=_TOKEN_TIMEOUT) as client:
             response = await client.post(
                 self.endpoint,
                 auth=(self.client_id, self.client_secret.get_secret_value()),

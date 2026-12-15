@@ -65,6 +65,31 @@ async def test_shared_exchange_uses_each_tools_transport_for_both_requests(monke
         assert call.kwargs["follow_redirects"] is False
 
 
+async def test_unhosted_exchange_matches_the_ordinary_http_client_policy(monkeypatch):
+    client = MagicMock(wraps=httpx.AsyncClient)
+    monkeypatch.setattr(httpx, "AsyncClient", client)
+    replies = AsyncMock(
+        side_effect=[
+            httpx.Response(200, json={"access_token": "individual", "token_type": "Bearer"}),
+            httpx.Response(200, json={"value": []}),
+        ]
+    )
+    monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", replies)
+    reader = SAPODataRead(
+        access=SAPAccess(),
+        endpoint="https://erp.example/Orders",
+        object_name="Orders",
+        properties=["ID"],
+        order_by=["ID"],
+        token_provider=_exchange(),
+    )
+    await reader.handler()
+    assert len(client.call_args_list) == 2
+    for call in client.call_args_list:
+        assert call.kwargs.get("trust_env", True) is True
+        assert call.kwargs["follow_redirects"] is False
+
+
 async def test_exchange_redirect_never_reaches_another_destination(monkeypatch):
     monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", AsyncMock(side_effect=AssertionError()))
     requests = []
