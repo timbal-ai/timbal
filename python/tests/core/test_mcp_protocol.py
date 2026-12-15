@@ -799,6 +799,7 @@ class TestConnectionLifecycle:
 
 
 class TestLoggingAndSampling:
+    @pytest.mark.usefixtures("fresh_mcp_logger")
     async def test_server_logs_land_in_structlog(self, make_server):
         server = make_server(name="srv")
         try:

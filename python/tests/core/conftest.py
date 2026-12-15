@@ -8,6 +8,17 @@ from timbal.core.test_model import TestModel
 from timbal.types.content import ToolUseContent
 from timbal.types.message import Message
 
+
+@pytest.fixture
+def fresh_mcp_logger(monkeypatch):
+    # A previous setup_logging() can leave the module logger bound to old
+    # processors that bypass structlog.testing.capture_logs() in this test.
+    import structlog
+    from timbal.core import mcp
+
+    monkeypatch.setattr(mcp, "logger", structlog.get_logger(mcp.__name__))
+
+
 # ==============================================================================
 # Test Handler Functions
 # ==============================================================================
