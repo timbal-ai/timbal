@@ -205,11 +205,11 @@ class SAPTokenExchange(BaseModel):
             raise ValueError("SAP token exchange requires a client secret.")
         return value
 
-    async def __call__(self) -> str:
+    async def __call__(self, *, transport_factory: Callable[[], httpx.AsyncBaseTransport] | None = None) -> str:
         subject = await self.subject_token()
         if not isinstance(subject, str) or not _BEARER.fullmatch(subject):
             raise PermissionError("SAP token exchange requires an authenticated user.")
-        async with httpx.AsyncClient(timeout=15, follow_redirects=False) as client:
+        async with _http_client(transport_factory, timeout=_TOKEN_TIMEOUT, trust_env=False) as client:
             response = await client.post(
                 self.endpoint,
                 auth=(self.client_id, self.client_secret.get_secret_value()),
@@ -252,7 +252,10 @@ class _HTTPTool(SAPTool):
         if creds is not None:
             call.connection = _sap_connection(creds)
             self._pinned(call, self.endpoint)
-        if self.token_provider:
+        if isinstance(self.token_provider, SAPTokenExchange):
+            # A shared exchange must use the invoking tool's egress policy on every call.
+            token = await self.token_provider(transport_factory=self.access.transport_factory)
+        elif self.token_provider:
             token = await self.token_provider()
         elif creds is not None:
             token_url, client_id, secret = (creds.get(k) for k in ("token_url", "client_id", "client_secret"))
@@ -460,7 +463,7 @@ class SAPODataWrite(_PayloadTool):
                     if not (token := fetched.get("X-CSRF-Token")):
                         raise RuntimeError("SAP did not issue a CSRF token.")
                     headers["X-CSRF-Token"] = token
-                    self.access._charge(call.consumer, start=False)
+                    call.check_active()
                 kwargs = {"json": data} if self.method != "DELETE" else {}
                 body, _ = await self._send(call, client, self.method, str(target), headers=headers, **kwargs)
             return json.loads(body) if body else None
