@@ -35,7 +35,10 @@ try:
 except ImportError:  # pragma: no cover
     mcp_types = McpError = None
 
-pytestmark = pytest.mark.skipif(mcp_types is None, reason="mcp package not installed")
+pytestmark = [
+    pytest.mark.skipif(mcp_types is None, reason="mcp package not installed"),
+    pytest.mark.usefixtures("fresh_mcp_logger"),
+]
 
 
 SERVER_SCRIPT = '''
@@ -283,10 +286,7 @@ class TestStatelessHttp:
         finally:
             await client.close()
 
-    async def test_elicitation_fails_fast_instead_of_hanging(self, stateless_http_server, monkeypatch):
-        # A previous setup_logging() may have left this module with cached processors.
-        # Use the current configuration so capture_logs() sees the warning in any test order.
-        monkeypatch.setattr("timbal.core.mcp.logger", structlog.get_logger("timbal.core.mcp"))
+    async def test_elicitation_fails_fast_instead_of_hanging(self, stateless_http_server):
         client = MCPServer(name="sl", transport="http", url=stateless_http_server.url)
         try:
             with structlog.testing.capture_logs() as logs:
