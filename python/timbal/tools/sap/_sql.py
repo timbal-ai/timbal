@@ -10,7 +10,7 @@ from datetime import date, time
 from decimal import Decimal
 from typing import Annotated, Any, Literal
 
-from pydantic import Field, SecretStr, model_validator
+from pydantic import Field, SecretStr, field_validator, model_validator
 from pydantic.json_schema import SkipJsonSchema
 
 from ...platform.integrations import Integration
@@ -84,6 +84,14 @@ def _page(call: SAPCall, cursor: Any, size: int, offset: int | None, *, hana: bo
         return result
 
 
+def _hana_host(value: str) -> str:
+    """HANA Cloud tools always connect on port 443, including explicit host pins."""
+    host, port = parse_host(value)
+    if port not in (None, 443) or "*" in host:
+        raise ValueError("A concrete HANA host on port 443 is required.")
+    return host
+
+
 class _HANATool(SAPTool):
     # Optional with a bound connection, which names the host; when both are set they must match.
     host: Ref | None = None
@@ -94,6 +102,11 @@ class _HANATool(SAPTool):
     integration: Annotated[str, Integration("sap_hana")] | None = None
     # An optional deployment resolver selects a permitted IP on the same thread that connects.
     resolve_address: SkipJsonSchema[Callable[[str], str] | None] = Field(default=None, exclude=True, repr=False)
+
+    @field_validator("host")
+    @classmethod
+    def _normalize_host(cls, value: str | None) -> str | None:
+        return _hana_host(value) if value is not None else None
 
     @model_validator(mode="after")
     def _check_credential_source(self):
@@ -109,9 +122,11 @@ class _HANATool(SAPTool):
         call.account_input([sql, params])
         if self.integration is not None:
             creds = await self.integration.resolve()
-            host, _ = parse_host(creds.get("host"))
+            host = _hana_host(creds.get("host"))
+            if creds.get("port") not in (None, 443, "443"):
+                raise ValueError("A HANA Cloud connection must use port 443.")
             user, password = creds.get("user"), creds.get("password")
-            if self.host and self.host.lower() != host:
+            if self.host and self.host != host:
                 raise PermissionError("The configured HANA host differs from the connection's host.")
         else:
             host = self.host

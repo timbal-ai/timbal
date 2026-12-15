@@ -4,7 +4,7 @@ import json
 import multiprocessing
 import sys
 import threading
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from contextlib import closing
 from typing import Annotated, Any, Literal
 
@@ -20,11 +20,41 @@ class _NativeOperation(SAPTool):
 
 
 def _check_return(result: dict) -> None:
-    messages = result.get("RETURN", [])
-    if isinstance(messages, dict):
-        messages = [messages]
-    if any(m.get("TYPE") in ("E", "A", "X") for m in messages):
-        raise RuntimeError("SAP BAPI reported an application error.")
+    """Check all exported message structures and tables before a transaction may commit."""
+    malformed = "SAP BAPI returned an invalid message structure."
+    if not isinstance(result, Mapping):
+        raise RuntimeError(malformed)
+    for name, value in result.items():
+        # A BAPI can export RETURN and ET_RETURN together. Also recognize
+        # BAPIRET rows under custom parameter names without interpreting an
+        # ordinary business field called TYPE as a message severity.
+        suffix = name.upper().rsplit("_", 1)[-1]
+        is_return = suffix in {"RETURN", "RETURNS", "BAPIRET", "BAPIRET1", "BAPIRET2", "BAPIRETURN", "BAPIRETURN1"}
+        message_table = is_return or (
+            suffix in {"MESSAGE", "MESSAGES", "MSG", "MSGS"} and isinstance(value, list | tuple | Mapping)
+        )
+        rows = value if isinstance(value, list | tuple) else (value,)
+        for row in rows:
+            if not isinstance(row, Mapping):
+                if message_table:
+                    raise RuntimeError(malformed)
+                continue
+            if not row:
+                continue  # An initial RETURN structure can be empty.
+            if (
+                not message_table
+                and "MSGTY" not in row
+                and not ("TYPE" in row and ("MESSAGE" in row or ("ID" in row and "NUMBER" in row)))
+            ):
+                continue
+            severity = row.get("MSGTY", row.get("TYPE"))
+            if not isinstance(severity, str):
+                raise RuntimeError(malformed)
+            severity = severity.strip().upper()
+            if severity in {"E", "A", "X"}:
+                raise RuntimeError("SAP BAPI reported an application error.")
+            if severity not in {"", "S", "I", "W"}:
+                raise RuntimeError(malformed)
 
 
 class SAPBAPI(_NativeOperation):
@@ -72,7 +102,6 @@ class SAPBAPI(_NativeOperation):
                     _check_return(result)
                     if self.commit:
                         call.check_active()
-                        self.access._charge(call.consumer, start=False)
                         _check_return(connection.call("BAPI_TRANSACTION_COMMIT", WAIT="X"))
                     return result
 
