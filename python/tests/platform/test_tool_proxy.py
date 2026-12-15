@@ -112,6 +112,17 @@ async def test_execute_tool_proxy_posts_to_tools_path():
     assert kwargs["headers"]["x-timbal-project-id"] == "proj-7"
     assert kwargs["headers"]["x-timbal-run-id"] == run_context.id
     assert kwargs["headers"]["x-timbal-call-id"] == "call-1"
+    assert "x-timbal-integration-id" not in kwargs["headers"]
+
+
+@pytest.mark.asyncio
+async def test_execute_tool_proxy_scopes_request_to_integration():
+    set_run_context(RunContext(platform_config=_platform_config(), tracing_provider=None))
+    with patch("timbal.platform.tool_proxy._request", new_callable=AsyncMock) as request:
+        request.return_value = httpx.Response(200, json={"output": {"rows": []}})
+        await execute_tool_proxy("sap_odata_read", {"operation": "orders"}, integration_id="123")
+    assert request.await_args.kwargs["headers"]["x-timbal-integration-id"] == "123"
+    assert request.await_args.kwargs["json"] == {"operation": "orders"}
 
 
 @pytest.mark.asyncio

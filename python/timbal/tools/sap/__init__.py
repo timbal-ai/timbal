@@ -1,6 +1,7 @@
 """SAP framework tools. Targets, operation manifests and limits are deployment configuration."""
 
 from ._access import SAPAccess, SAPCustomizing
+from ._bound import SAPBoundRead
 from ._http import SAPAgentGetTask, SAPAgentSend, SAPODataRead, SAPODataWrite, SAPSOAPOperation, SAPTokenExchange
 from ._mcp import SAPMCPBinding, SAPMCPServer
 from ._native import SAPBAPI, SAPGUIScript
@@ -11,6 +12,7 @@ __all__ = [
     "SAPAgentGetTask",
     "SAPAgentSend",
     "SAPBAPI",
+    "SAPBoundRead",
     "SAPCDSRead",
     "SAPCustomizing",
     "SAPGUIScript",

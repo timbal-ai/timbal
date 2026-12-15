@@ -22,6 +22,7 @@ from timbal.tools import (
     SAPAccess,
     SAPAgentGetTask,
     SAPAgentSend,
+    SAPBoundRead,
     SAPCDSRead,
     SAPCustomizing,
     SAPGUIScript,
@@ -111,6 +112,40 @@ def hana_tool(access, cls=SAPHANARead, **kwargs):
     if cls is SAPHANARead:
         config.update(schema_name="REPORTING", view="OPEN_ORDERS", columns=["ID"], order_by=["ID"])
     return cls(**config, **kwargs)
+
+
+@pytest.mark.parametrize("backend", ["odata", "hana"])
+async def test_bound_read_uses_only_the_named_platform_operation(backend, monkeypatch):
+    proxy = AsyncMock(return_value={"output": {"rows": [{"ID": "1"}]}})
+    monkeypatch.setattr("timbal.tools.sap._bound.execute_tool_proxy", proxy)
+    resolve = AsyncMock(side_effect=AssertionError("Bound reads never fetch credentials."))
+    monkeypatch.setattr(Integration, "resolve", resolve)
+    tool = SAPBoundRead(integration="123", operation="open_orders", backend=backend)
+    assert tool.read_only and not tool._log_events
+    fields = {"filters", "limit", "offset"}
+    params = {"filters": {"ID": "1"}, "limit": 1, "offset": 0}
+    if backend == "odata":
+        fields.add("skiptoken")
+        params["skiptoken"] = "page"
+    assert set(tool.params_model_schema["properties"]) == fields
+    result = await tool(**params).collect()
+    assert result.output == {"rows": [{"ID": "1"}]}
+    assert result.metadata["sap"]["object"] == "open_orders"
+    proxy.assert_awaited_once_with(
+        f"sap_{backend}_read", params={"operation": "open_orders", **params}, integration_id="123"
+    )
+    proxy.side_effect = PermissionError("Operation revoked.")
+    with pytest.raises(PermissionError, match="revoked"):
+        await tool.handler()
+    resolve.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("integration", "operation"), [("0", "read"), ("-1", "read"), ("1", "orders/item"), ("1", "X" * 65)]
+)
+def test_bound_read_rejects_invalid_identifiers(integration, operation):
+    with pytest.raises(ValidationError):
+        SAPBoundRead(integration=integration, operation=operation, backend="hana")
 
 
 async def test_hana_framework_entrypoint_pagination(access, hana):
