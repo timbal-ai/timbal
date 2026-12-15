@@ -100,7 +100,7 @@ class Span(SlotModel):
         Will be None when initializing traces from serialized data."""
         # A tool can restrict what goes into its recorded span. Bind before argument validation
         # and approval, both of which may end the call before the handler ever runs.
-        self._trace_view = getattr(runnable, "__dict__", {}).get("_trace_view")
+        object.__setattr__(self, "_trace_view", getattr(runnable, "__dict__", {}).get("_trace_view"))
         self.memory = memory
         """Used by Agent to retrieve message histories between runs. Excluded from dumps."""
         # INTERNAL: accepted on construction for deserialization support.

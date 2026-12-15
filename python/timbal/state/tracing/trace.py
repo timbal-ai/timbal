@@ -5,10 +5,10 @@ from .span import Span
 
 
 class Trace(UserDict):
+    _has_span_views = False
     
     def __init__(self, data: dict[str, Any] | list[dict[str, Any]] | None = None, parent_id: str | None = None):
         self._root_call_id = None
-        self._has_span_views = False
         # The run this one continued from, when the provider that loaded it records it.
         self.parent_id = parent_id
 
@@ -47,7 +47,7 @@ class Trace(UserDict):
 
         if value._trace_view is not None:
             self._has_span_views = True
-        super().__setitem__(key, value)
+        self.data[key] = value
 
     def _for_storage(self) -> "Trace":
         """Give raw-span providers and exporters the same restricted views as model_dump."""
