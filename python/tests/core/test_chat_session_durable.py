@@ -6,6 +6,7 @@ import inspect
 import os
 import time
 from typing import Any
+from unittest.mock import AsyncMock
 
 import pytest
 import structlog
@@ -2039,12 +2040,12 @@ class TestRecoveryRecordsFollowTraceRedaction:
         ],
     )
     async def test_a_resumes_approved_call_is_stored_and_named_as_its_trace_would_hold_it(
-        self, redacting_db, written, card, record_card, shown
+        self, db, monkeypatch, written, card, record_card, shown
     ):
         """The calls a resume approved are recorded with the turn (``in_flight.approved``) from the parked run as this
         process holds it, unredacted: stored, and named, as the trace store would hold them. The process dies once the
         resume recorded the call it is about to run, before the call runs."""
-        provider, store = redacting_db
+        provider, store = db
 
         def charge(card: str) -> str:
             return f"charged {card[-4:]}"
@@ -2053,6 +2054,9 @@ class TestRecoveryRecordsFollowTraceRedaction:
         session.send("pay with card")
         await records(session, "turn_finished", 1)
         approval = next(e for e in session.log.peek()[0] if isinstance(e, ApprovalEvent))
+        # Enable redaction on resume so the stored call is intact and actually reaches dispatch.
+        # Both recovery records must scrub the original value, including the dispatch arguments.
+        monkeypatch.setattr(provider, "_trace_redactor", scrub_secret)
         note_dispatch, recorded = session._note_dispatch, asyncio.Event()
 
         async def recorded_then_held(*args, **kwargs):
@@ -2095,6 +2099,29 @@ class TestRecoveryRecordsFollowTraceRedaction:
             assert notice.count("charge(") == len(shown)
         finally:
             await restored.close()
+
+    async def test_an_already_scrubbed_call_stops_before_dispatch(self, redacting_db, monkeypatch):
+        provider, store = redacting_db
+
+        def charge(card: str) -> str:
+            pytest.fail(f"unexpected charge of length {len(card)}")
+
+        session = ChatSession(paying_agent(provider, Send(), [], charge=charge), session_store=store)
+        try:
+            session.send("pay with card")
+            await records(session, "turn_finished", 1)
+            approval = next(e for e in session.log.peek()[0] if isinstance(e, ApprovalEvent))
+            dispatch = AsyncMock()
+            monkeypatch.setattr(session, "_note_dispatch", dispatch)
+            session.resume({approval.approval_id: True})
+            await records(session, "turn_finished", 2)
+            assert session.last_status["reason"] == "resume_input_changed"
+            dispatch.assert_not_called()
+            session.send("something else")
+            await records(session, "turn_finished", 3)
+            assert session.last_status["code"] == "success"
+        finally:
+            await session.close()
 
     @pytest.mark.parametrize("restored_by", ["the_same_redactor", "no_redactor"])
     async def test_a_stopped_turns_message_is_named_as_its_trace_would_hold_it(self, redacting_db, restored_by):
