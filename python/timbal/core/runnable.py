@@ -75,7 +75,7 @@ from ..utils import dump, invalidate_message_dump_caches, sync_to_async_gen
 from ..utils.serialization import dump_trace
 from . import approval
 from .approval import _approval_id_for as _approval_id_for
-from .run_lifecycle import Invocation
+from .run_lifecycle import Invocation, inherit_answers
 from .speculative_gate import _GATE as _SPECULATIVE_GATE
 
 
@@ -1822,6 +1822,7 @@ class Runnable(ABC, BaseModel):
                 stall_timeout=self.background_stall_timeout,
                 announce=self.background_announce,
             )
+            inherit_answers(run_context, span.path, record.task_id, task)
             record.steerable, record.call_id = self._takes_task_messages, span.call_id
             if continuing:
 

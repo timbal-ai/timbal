@@ -345,7 +345,7 @@ def check_calls(
     stop = _stop_answer(run_context, _card_ids(waiting_on) | retired)
     if stop is not None:
         raise RunCancelled(stop or "Run cancelled by user.")
-    _retire_answers(run_context, retired)
+    run_context._retire_answers(retired)
     return running, _refused_call_events(agent, turn.span, refused, bindings)
 
 
@@ -398,20 +398,6 @@ def _answers_of_refused(
         return _card_ids({key: waiting_on[key] for key in refused}) & values.keys()
     kept = _card_ids({key: waiting_on[key] for call in running if (key := call_key(call)) in waiting_on})
     return set(values) - kept
-
-
-def _retire_answers(run_context: RunContext, retired: set[str]) -> None:
-    """Remove refused answers so a later call with the same path and input cannot use them.
-
-    These answers were recognized. Count them as used even though the tools did not run.
-    """
-    values = run_context._resume_values
-    retired &= set(values)
-    if retired:
-        run_context.__dict__["_resume_values"] = MappingProxyType(
-            {resume_id: value for resume_id, value in values.items() if resume_id not in retired}
-        )
-        run_context._used_resume_ids.update(retired)
 
 
 def _refusal(agent: Agent, tool_call: ToolUseContent, key: str, bindings: dict[str, str | None]) -> OutputEvent:
