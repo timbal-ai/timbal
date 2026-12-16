@@ -5011,8 +5011,8 @@ If the file is relevant for the user query, USE the `read_skill` tool to get its
         values = run_context._resume_values
         retired &= set(values)
         if retired:
-            run_context.__dict__["_resume_values"] = MappingProxyType(
-                {resume_id: value for resume_id, value in values.items() if resume_id not in retired}
+            run_context._set_resume_values(
+                MappingProxyType({resume_id: value for resume_id, value in values.items() if resume_id not in retired})
             )
             run_context._used_resume_ids.update(retired)
 

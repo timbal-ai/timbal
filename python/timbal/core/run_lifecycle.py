@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import time
+from collections.abc import Collection
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any
 
@@ -104,6 +105,36 @@ async def _cutover(event: OutputEvent, control: Any, handoff: dict[str, Any], re
     control.unregister(event.call_id)
 
 
+def _warn_unused(ctx: RunContext, path: str, values: Collection[str]) -> None:
+    """An inherited answer can still be consumed while another task owns it."""
+    unused = [
+        key
+        for key in values
+        if key not in ctx._used_resume_ids and not any(key in scope for scope in ctx._resume_scopes.values())
+    ]
+    if unused:
+        from .runnable import _get_logger
+
+        _get_logger().warning(
+            "Unrecognized resume values ignored — these IDs did not "
+            "match any approval gate or suspend() during this run.",
+            unused_resume_ids=unused,
+            runnable_path=path,
+        )
+
+
+def inherit_answers(ctx: RunContext, path: str, task_id: str, task: asyncio.Task) -> None:
+    """Share the read-only snapshot until this task ends, even if cancelled before its first instruction."""
+    if answers := ctx._resume_values:
+        scopes = ctx._resume_scopes
+        scopes[task_id] = answers
+
+        def release(_task):
+            _warn_unused(ctx, path, scopes.pop(task_id, ()))
+
+        task.add_done_callback(release)
+
+
 class Invocation:
     """One foreground call, including the state to restore when its stream ends."""
 
@@ -169,11 +200,12 @@ class Invocation:
             ctx.__dict__.update(_loop=asyncio.get_running_loop(), _driver=_CURRENT_TASK())
         self.installed = None
         if resume or background is not None:
-            self.installed = resume, ctx._resume_values, background, ctx.__dict__.get("_background_handoff_control")
+            previous = ctx._resume_values if resume else None
+            self.installed = resume, previous, background, ctx.__dict__.get("_background_handoff_control")
             if background is not None:
                 ctx.__dict__["_background_handoff_control"] = background
             if resume:
-                ctx.__dict__["_resume_values"] = MappingProxyType({**ctx._resume_values, **resume})
+                ctx._set_resume_values(MappingProxyType({**previous, **resume}))
         runnable = span.runnable
         control = None
         if runnable.background_mode == "auto" and runnable._is_async_gen and not runnable._is_orchestrator:
@@ -207,18 +239,8 @@ class Invocation:
         ctx = self.context
         resume, previous_resume, background, previous_background = self.installed
         if resume:
-            # Writing an inherited mapping back from a late background child would reinstall old answers.
-            ctx.__dict__["_resume_values"] = previous_resume
-            unused = [rid for rid in resume if rid not in ctx._used_resume_ids]
-            if unused:
-                from .runnable import _get_logger
-
-                _get_logger().warning(
-                    "Unrecognized resume values ignored — these IDs did not "
-                    "match any approval gate or suspend() during this run.",
-                    unused_resume_ids=unused,
-                    runnable_path=path,
-                )
+            ctx._set_resume_values(previous_resume)
+            _warn_unused(ctx, path, resume)
         if background is not None:
             background.close()
             if previous_background is not None:
