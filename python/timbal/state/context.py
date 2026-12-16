@@ -749,6 +749,13 @@ class RunContext(BaseModel):
         status = root_span.status
         code = status.get("code") if isinstance(status, dict) else getattr(status, "code", None)
         parent_id = self.parent_id
+        if code == "cancelled":
+            if reason := _stop_reason(status):
+                self.__dict__["_stopped_parent"] = (self.parent_id, root_span.path, reason)
+            elif "workflow_progress" in root_span.metadata:
+                self.__dict__["_workflow_parent"] = (self.parent_id, trace)
+        elif code == "success" and root_span.metadata.get("type") == "Workflow":
+            self.__dict__["_stopped_parent"] = (self.parent_id, root_span.path, "workflow_resume_unavailable")
         record = pending.record_of(root_span) if code == "cancelled" else None
         required = root_span.usage.get("suspends:required", 0)
         origins = _NO_QUESTIONS
