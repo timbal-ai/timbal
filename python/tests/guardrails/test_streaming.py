@@ -43,6 +43,132 @@ class TestPassthroughControl:
 
 class TestTransformMode:
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("buffered", [False, True])
+    async def test_scrub_text_in_block_starts_and_same_id_for_thinking(self, buffered):
+        from timbal.types.events.delta import Text, Thinking
+
+        script = [
+            Thinking(id="1", thinking="private 123-"),
+            Text(id="1", text="answer 123-45-6789"),
+            ThinkingDelta(id="1", thinking_delta="45-6789"),
+            TextDelta(id="1", text_delta=" ok"),
+        ]
+        rails = [DetectPII(stages={GuardrailStage.MODEL_OUTPUT}, action="redact", types=["ssn"])]
+        if buffered:
+            rails.append(guardrail(lambda _text: True, stages=["model_output"], name="allow"))
+        agent = Agent(name="bot", model=StreamingTestModel([script]), guardrails=rails)
+        events = [event async for event in agent(prompt="go")]
+        items = [e.item for e in events if isinstance(e, DeltaEvent)]
+        assert isinstance(items[0], Thinking) and isinstance(items[1], Text)
+        assert (
+            "".join(getattr(i, i.type) for i in items if isinstance(i, Text | TextDelta)) == "answer [REDACTED_SSN] ok"
+        )
+        assert (
+            "".join(getattr(i, i.type) for i in items if isinstance(i, Thinking | ThinkingDelta))
+            == "private [REDACTED_SSN]"
+        )
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("buffered", [False, True])
+    async def test_redact_before_the_last_window_in_text_and_thinking(self, buffered):
+        rail = DetectPII(stages={GuardrailStage.MODEL_OUTPUT}, action="redact", types=["ssn"])
+        rails = [rail]
+        if buffered:
+            rails.append(guardrail(lambda _text: True, stages=["model_output"], name="allow"))
+        raw = "sample  " * 64 + "abc 123-45-6789 and " + "sample  " * 64 + "end"
+        expected = rail.scrub(raw)
+        script = [*thinking_stream(raw, chunk_size=5), *text_stream(raw, chunk_size=8)]
+        agent = Agent(name="bot", model=StreamingTestModel([script]), guardrails=rails)
+        events = [event async for event in agent(prompt="go")]
+        assert _final(events).output.collect_text() == expected
+        assert "".join(_text_deltas(events)) == expected
+        assert "".join(_thinking_deltas(events)) == expected
+
+    @pytest.mark.asyncio
+    async def test_replay_uses_the_checked_replacement_across_text_blocks(self):
+        def replace(text):
+            return text.replace("classified", "public")
+
+        script = [*text_stream("classi"), *text_stream("fied report", block_id="t2")]
+        agent = Agent(
+            name="bot",
+            model=StreamingTestModel([script]),
+            guardrails=[guardrail(replace, stages=["model_output"], action="redact", name="replace")],
+        )
+        events = [event async for event in agent(prompt="go")]
+        assert _final(events).output.collect_text() == "public report"
+        assert "".join(_text_deltas(events)) == "public report"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("buffered", [False, True])
+    @pytest.mark.parametrize("intermediate", [False, True])
+    async def test_redact_across_text_ids_in_stream_and_history(self, buffered, intermediate):
+        from timbal.state import get_run_context
+        from timbal.types.events.delta import Text
+
+        rails = [DetectPII(stages={GuardrailStage.MODEL_OUTPUT}, types=["ssn"])]
+        if buffered:
+            rails.append(guardrail(lambda _text: True, stages=["model_output"], name="allow"))
+        script = [
+            Text(id="t1", text="before 123-"),
+            *thinking_stream("separate", block_id="t1"),
+            *text_stream("45-", block_id="t2"),
+            *text_stream("6789 after", block_id="t3"),
+        ]
+        scripts = [script]
+        if intermediate:
+            script.append(tool_use_item("lookup", {"q": "x"}))
+            scripts.append(text_stream("done"))
+
+        def lookup(q: str) -> str:
+            return q
+
+        agent = Agent(name="bot", model=StreamingTestModel(scripts), tools=[lookup], guardrails=rails)
+        events = [e async for e in agent(prompt="go")]
+        items = [e.item for e in events if isinstance(e, DeltaEvent) and isinstance(e.item, Text | TextDelta)]
+        expected = "before [REDACTED_SSN] after"
+        assert "".join(getattr(i, i.type) for i in items) == expected + ("done" if intermediate else "")
+        assert "".join(_thinking_deltas(events)) == "separate"
+        out = _final(events)
+        assert out.status.code == "success"
+        root = get_run_context()._trace[out.call_id]
+        assert root._memory_dump[1]["content"][0]["text"] == expected
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("start", [True, False])
+    async def test_held_text_keeps_its_order_and_block_id(self, start):
+        from timbal.types.events.delta import Text
+
+        first = Text(id="t1", text="abc ") if start else TextDelta(id="t1", text_delta="abc ")
+        script = [first, *text_stream("x" * 500, block_id="t2"), *text_stream(" end", block_id="t3")]
+        agent = Agent(name="bot", model=StreamingTestModel([script]), guardrails=[DetectPII(types=["ssn"])])
+        events = [e async for e in agent(prompt="go")]
+        items = [e.item for e in events if isinstance(e, DeltaEvent) and isinstance(e.item, Text | TextDelta)]
+        if start:
+            assert isinstance(items[0], Text) and items[0].id == "t1"
+        assert "".join(getattr(i, i.type) for i in items) == "abc " + "x" * 500 + " end"
+        for block, expected in (("t1", "abc "), ("t2", "x" * 500), ("t3", " end")):
+            assert "".join(getattr(i, i.type) for i in items if i.id == block) == expected
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("redaction", ["placeholder", "mask", "hash"])
+    async def test_replacement_across_blocks_keeps_following_clean_text_on_its_own_id(self, redaction):
+        from timbal.guardrails import KeywordGuard
+        from timbal.guardrails.apply import message_text
+
+        rail = DetectPII(types=["ssn"], redaction=redaction, scrub_window=16)
+        keyword = KeywordGuard(banned=["hide"], action="redact", scrub_window=8)
+        parts = ["hide " + "abc " * 25 + "123-", "45-", "6789 and ", "xyz " * 50]
+        script = [item for i, part in enumerate(parts) for item in text_stream(part, block_id=str(i), chunk_size=5)]
+        bot = Agent(name="bot", model=StreamingTestModel([script]), guardrails=[rail, keyword])
+        events = [event async for event in bot(prompt="go")]
+        items = [e.item for e in events if isinstance(e, DeltaEvent) and isinstance(e.item, TextDelta)]
+        expected = keyword.scrub(rail.scrub("".join(parts)))
+        assert "".join(item.text_delta for item in items) == message_text(_final(events).output) == expected
+        assert "".join(item.text_delta for item in items if item.id == "2") == " and "
+        assert "".join(item.text_delta for item in items if item.id == "3") == parts[-1]
+
+    @pytest.mark.asyncio
     async def test_pattern_split_across_chunks_is_scrubbed_in_flight(self):
         """chunk_size=7 splits the SSN across multiple deltas — the holdback window
         must reassemble and scrub it before any chunk escapes."""
@@ -241,3 +367,59 @@ class TestModelStepStreaming:
         final = _final(events)
         assert final.status.code == "blocked"
         assert final.status.reason == "guardrail:codename:model_step"
+
+
+class TestModelStreamLifetime:
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("stop_at", "buffer", "expected"),
+        [("delta", False, "first"), ("delta", True, "first last"), ("output", False, "first last")],
+    )
+    async def test_close_keeps_exactly_one_answer(self, stop_at, buffer, expected):
+        """A buffered delta is released after the full reply has already entered memory."""
+        from timbal.state import set_run_context
+        from timbal.state.context import RunContext
+        from timbal.state.tracing.providers import InMemoryTracingProvider
+
+        model = StreamingTestModel([text_stream("first last", chunk_size=5)])
+        rails = [guardrail(lambda _text: True, stages=["model_output"], name="allow")] if buffer else []
+        agent = Agent(name="bot", model=model, guardrails=rails)
+        ctx = RunContext(tracing_provider=InMemoryTracingProvider)
+        set_run_context(ctx)
+        stream = agent(prompt="go")
+        async for event in stream:
+            if event.path == "bot.llm" and event.type.lower() == stop_at:
+                break
+        else:
+            pytest.fail(f"missing model {stop_at}")
+        await stream.aclose()
+
+        [model_span] = ctx._trace.get_path("bot.llm")
+        [root] = ctx._trace.get_path("bot")
+        assert model_span.status.code == ("cancelled" if expected == "first" else "success")
+        assert model_span.output.collect_text() == expected
+        assert [m.collect_text() for m in root.memory if m.role == "assistant"] == [expected]
+        assert [m["content"][0]["text"] for m in root._memory_dump if m["role"] == "assistant"] == [expected]
+
+    @pytest.mark.asyncio
+    async def test_guardrail_then_validation_retry_releases_only_the_accepted_answer(self):
+        from pydantic import BaseModel
+
+        class Answer(BaseModel):
+            value: int
+
+        def check(text):
+            return Verdict.retry("Try a positive value.") if "-1" in text else True
+
+        model = StreamingTestModel([text_stream(s) for s in ('{"value": -1}', '{"value": "bad"}', '{"value": 2}')])
+        agent = Agent(
+            name="bot",
+            model=model,
+            output_model=Answer,
+            guardrails=[guardrail(check, stages=["model_output"], name="positive")],
+        )
+        events = [event async for event in agent(prompt="go")]
+        assert model.call_count == 3
+        assert "".join(_text_deltas(events)) == '{"value": 2}'
+        assert _final(events).output == Answer(value=2)
+        assert [e.action for e in events if isinstance(e, GuardrailEvent)] == ["retry"]

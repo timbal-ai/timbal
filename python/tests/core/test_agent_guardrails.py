@@ -271,6 +271,39 @@ class TestToolArgsStage:
 
 
 class TestToolResultStage:
+    @pytest.mark.parametrize("source", ["local", "injected", "instance", "class"])
+    async def test_tool_result_checks_survive_an_agent_with_no_default_rails(self, source, monkeypatch):
+        def lookup() -> str:
+            return "sensitive"
+
+        rail = guardrail(
+            lambda text: Verdict.block("private") if "sensitive" in text else True,
+            stages=["tool_result"],
+            name="private",
+        )
+        tool = Tool(handler=lookup, guardrails=[rail] if source == "local" else None)
+        if source != "local":
+            owner = Agent(name="owner", model=TestModel(responses=["ok"]), tools=[], guardrails=[rail])
+            runner = owner._guardrail_runner
+            if source == "injected":
+                tool._set_agent_guardrails(runner)
+            elif source == "instance":
+                monkeypatch.setattr(tool, "_resolve_guardrail_runner", lambda *_args, **_kwargs: runner)
+            else:
+                original = Tool._resolve_guardrail_runner
+
+                def resolve(self, agent_runner=None):
+                    return runner if self is tool else original(self, agent_runner)
+
+                monkeypatch.setattr(Tool, "_resolve_guardrail_runner", resolve)
+
+        model = TestModel(responses=[_tool_use_response("lookup", {}), "done"])
+        bot = Agent(name="bot", model=model, tools=[tool])
+        result = await bot(prompt="lookup").collect()
+        assert result.status.code == "success", result.error
+        [entry] = result.metadata["guardrails"]["triggered"]
+        assert entry["rail"] == "private" and entry["action"] == "block"
+
     @pytest.mark.asyncio
     async def test_redacts_before_memory_and_before_the_model(self):
         from timbal.types.content import TextContent, ToolResultContent

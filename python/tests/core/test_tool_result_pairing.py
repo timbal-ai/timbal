@@ -120,6 +120,28 @@ DEAD = [*CUT_TURN, user("Did the booking page work?"), result(CUT, "built"), use
 
 
 class TestAnswerEveryCall:
+    @pytest.mark.parametrize("index", [None, False, -1, 2, "1"])
+    def test_a_missing_or_invalid_position_is_never_used_to_label_an_interruption(self, index):
+        calls = assistant(("x", "read_file"), ("x", "builder"))
+        metadata = {"tool_call_index": index} if index is not None else None
+        history = [calls, Message(role="tool", content=result("x").content, metadata=metadata)]
+        _answer_every_call(history)
+        assert history[-1].content[0].interrupted
+        assert "tool_call_index" not in history[-1].metadata
+
+    def test_interleaved_missing_siblings_use_client_positions_and_move_the_measurement(self):
+        calls = assistant(("x", "builder"), ("y", "builder"), ("x", "read_file"), ("x", "builder"), ("y", "read_file"))
+        calls.content.insert(1, ToolUseContent(id="server", name="web_search", input={}, is_server_tool_use=True))
+        history = [user("go"), calls]
+        for key, index in [("y", 4), ("x", 2)]:
+            history.append(Message(role="tool", content=result(key).content, metadata={"tool_call_index": index}))
+        history.append(user("after"))
+        measurement = {"messages": len(history), "model_api": "responses"}
+        assert _answer_every_call(history, measurement) == {"answered": ["x", "x", "y"], "moved": [], "dropped": []}
+        assert measurement["messages"] == 4
+        assert [m.metadata["tool_call_index"] for m in history[2:-1]] == [4, 2, 0, 3, 1]
+        assert _answer_every_call(history, measurement) is None
+
     def test_the_stored_conversation_is_refused_with_the_providers_error(self):
         padding = [
             user("Add the menu") if i % 2 == 0 else Message(role="assistant", content=[TextContent(text="Done.")])
@@ -343,6 +365,21 @@ async def next_turn_after(provider, stored: list[Message], status: dict | None =
 
 
 class TestTheTurnThatLoadsIt:
+    @pytest.mark.parametrize("provider", PROVIDERS, indirect=True)
+    @pytest.mark.parametrize("completed", [0, 1])
+    async def test_cut_sibling_with_a_shared_id_keeps_its_position(self, provider, completed):
+        request = assistant(("x", "read_file"), ("x", "builder"), text="On it.")
+        receipt = Message(role="tool", content=result("x", "finished").content, metadata={"tool_call_index": completed})
+        sent, ran, saved = await next_turn_after(provider, [user("go"), request, receipt])
+        assert not ran
+        for memory in (sent, saved):
+            assert chat_completions_refusal(memory) is None and anthropic_refusal(memory) is None
+            (first, original), (second, placeholder) = results(memory, "x")
+            assert original.content[0].text == "finished" and not original.interrupted
+            assert placeholder.interrupted and placeholder.content[0].text == INTERRUPTED_TOOL_RESULT
+            assert memory[first].metadata["tool_call_index"] == completed
+            assert memory[second].metadata["tool_call_index"] == 1 - completed
+
     @pytest.mark.parametrize("provider", PROVIDERS, indirect=True)
     async def test_reloaded_history_preserves_results_and_does_not_rerun_tools(self, provider):
         calls = assistant(("x", "read_file"), ("x", "builder"))

@@ -449,6 +449,70 @@ def _big_payload() -> str:
 
 
 class TestAgentOffload:
+    @pytest.mark.parametrize("command", [False, True], ids=["model", "command"])
+    @pytest.mark.parametrize("approval", [False, True], ids=["immediate", "approved"])
+    @pytest.mark.parametrize("pinned", [False, True], ids=["spill", "pinned"])
+    @pytest.mark.asyncio
+    async def test_only_the_screened_result_is_spilled(self, tmp_path, command, approval, pinned):
+        """The guardrail sees the whole result. A delivered command keeps the whole screened reply."""
+        from timbal.guardrails import guardrail
+        from timbal.types.events import ApprovalEvent, GuardrailEvent, OutputEvent
+
+        raw = "x" * 12_000 + " private"
+        screened = raw.replace("private", "public")
+        checked = []
+
+        def redact(text):
+            checked.append(text)
+            return text.replace("private", "public")
+
+        store = LocalOffloadStore(root=tmp_path)
+        call = ToolUseContent(id="t1", name="report", input={})
+        model = TestModel(responses=[Message(role="assistant", content=[call], stop_reason="tool_use"), "done"])
+        agent = Agent(
+            name="bot",
+            model=model,
+            tools=[
+                Tool(
+                    name="report", handler=lambda: raw, requires_approval=approval, command="/report", pin_result=pinned
+                )
+            ],
+            delivery="tool" if command else "text",
+            guardrails=[guardrail(redact, stages=["tool_result"], action="redact", name="screen")],
+            tool_result_limit=ToolResultLimit(threshold=10_000, store=store),
+            tracing_provider=InMemoryTracingProvider,
+        )
+        events = [e async for e in agent(prompt="/report" if command else "run")]
+        if approval:
+            [card] = [e for e in events if isinstance(e, ApprovalEvent)]
+            assert checked == []
+            events = [
+                e
+                async for e in agent(
+                    prompt="/report" if command else "", parent_id=card.run_id, resume={card.approval_id: True}
+                )
+            ]
+
+        assert checked == [raw]
+        [rail] = [e for e in events if isinstance(e, GuardrailEvent)]
+        [completion] = [e for e in events if isinstance(e, OutputEvent) and e.path == "bot.report"]
+        assert events.index(rail) < events.index(completion)
+        out = events[-1]
+        assert out.status.code == "success"
+        assert out.output.collect_text() == (screened if command else "done")
+        assert model.call_count == (0 if command else 2)
+        [root] = [s for s in InMemoryTracingProvider._storage[out.run_id].values() if s.path == "bot"]
+        [result] = [c for m in root._memory_dump if m["role"] == "tool" for c in m["content"]]
+        assert result["pinned"] is pinned
+        if pinned:
+            assert result["content"][0]["text"] == screened
+            assert not result.get("offload_handle") and not root.metadata.get("offload")
+            return
+        [spill] = root.metadata["offload"]
+        assert spill["handle"] == result["offload_handle"] and spill["call_id"] == result["id"]
+        assert result["content"][0]["text"].startswith(OFFLOAD_MARKER)
+        assert (await store.read(result["offload_handle"])).decode() == screened
+
     @pytest.mark.asyncio
     async def test_spill_and_read_back_end_to_end(self, tmp_path) -> None:
         """Big tool result → placeholder in memory → model pages it back via read_offloaded."""
@@ -759,7 +823,7 @@ class TestAgentOffload:
         agent = Agent(name="plain", model=TestModel(responses=["done"]), tools=[])
         tools, _ = await agent._resolve_tools(0)
         call = ToolUseContent(id="x", name="read_tool_result", input={"handle": "h"})
-        assert agent._resolve_tool_for_call(tools, call) is None
+        assert agent._resolve_tool_for_call({t.name: t for t in tools}, call) is None
 
     @pytest.mark.asyncio
     async def test_offloaded_placeholders_survive_midloop_compaction(self, tmp_path, monkeypatch) -> None:
@@ -828,7 +892,7 @@ class TestAgentOffload:
     @pytest.mark.asyncio
     async def test_offload_applies_on_approval_resume(self, tmp_path) -> None:
         """The resume path re-executes gated tool_uses through the same
-        _process_tool_event — an oversized result produced *after* approval must be
+        process_tool_event — an oversized result produced *after* approval must be
         offloaded exactly like on a fresh turn, with only durable storage between turns."""
         import json as _json
 
@@ -895,7 +959,7 @@ class TestAgentOffload:
 
     @pytest.mark.asyncio
     async def test_offload_applies_on_command_path(self, tmp_path) -> None:
-        """Command-triggered tools bypass the LLM but share _process_tool_event — the
+        """Command-triggered tools bypass the LLM but share process_tool_event — the
         persisted tool_result must be the offloaded placeholder."""
         agent = Agent(
             name="command_offload_agent",

@@ -641,8 +641,7 @@ class SnowflakeAuth(httpx.Auth):
     key-pair JWTs from the prepared credentials (re-minted before expiry, and once more on
     401), so a long session survives token expiry without calling the platform.
 
-    One ``MCPServer`` session is shared by its callers and uses the most recently prepared
-    credentials; don't share an instance across tenants.
+    An auth instance belongs to one account and user. Create a new instance and server to change tenants.
     """
 
     def __init__(
@@ -674,10 +673,10 @@ class SnowflakeAuth(httpx.Auth):
             schema_name=None,
         )
         self._settings: dict[str, str | None] | None = None
+        self._prepared_principal: tuple | None = None
 
     def _provider_identity(self) -> tuple:
-        """Who it reaches a server as (``MCPServer``'s provider identity, kept as a digest): what it was configured
-        with, never what ``prepare()`` resolved as it ran, which may differ from one process to the next."""
+        """Configuration part of the binding. MCPServer adds the resolved principal after preparation."""
         source = self._source
         integration = source.integration
         return (
@@ -699,7 +698,13 @@ class SnowflakeAuth(httpx.Auth):
     async def prepare(self) -> None:
         """Resolve credentials in the caller's run context. ``MCPServer`` awaits this before every request."""
         settings = await _resolve_settings(self._source)
-        _connection_from_settings(settings)  # surface bad credentials to the caller, not the transport
+        conn = _connection_from_settings(settings)
+        # Bind the same target the transport will use. A cached catalog must never authorize a
+        # request made on another account. Credential refresh on the same account remains valid.
+        principal = (conn["host"].lower(), settings["account"], settings["user"], conn["token_type"])
+        if self._prepared_principal is not None and principal != self._prepared_principal:
+            raise RuntimeError("The Snowflake account or user changed. Create a new SnowflakeAuth and MCPServer.")
+        self._prepared_principal = principal
         self._settings = settings
 
     async def _ensure_prepared(self) -> dict[str, str | None]:
