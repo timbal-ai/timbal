@@ -107,7 +107,7 @@ class CountingProvider(InMemoryTracingProvider):
 
     @classmethod
     async def get_strict(cls, run_context):
-        # The gate checks claims separately from the session and history reads.
+        # A strict read verifies a failed session lookup or resolves a pending approval.
         CountingProvider.claim_reads += 1
         return await super().get_strict(run_context)
 
@@ -317,8 +317,8 @@ class TestTheApplicationsCopyOfThePausedTurn:
         assert CountingProvider.claim_reads == 1
         expected = CountingProvider.reads - CountingProvider.claim_reads
         await resume_with_the_apps_copy(make_agent, readable=readable, other_provider=False)
-        # With a missing parent the plain agent generates a new call. The copy is refused before its gate.
-        assert CountingProvider.claim_reads == int(readable)
+        # A missing parent gets one strict check even when the copy is refused before the gate.
+        assert CountingProvider.claim_reads == 1
         assert CountingProvider.reads - CountingProvider.claim_reads == expected
 
 

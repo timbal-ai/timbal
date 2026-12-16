@@ -616,6 +616,18 @@ class TestContextToolPolicy:
         fixture().DONE.clear()
         return app
 
+    @pytest.mark.parametrize("field", ["context", "run_context"])
+    def test_request_context_uses_runnable_trace_store(self, app, field):
+        from timbal.state.tracing.providers import InMemoryTracingProvider
+
+        class Store(InMemoryTracingProvider):
+            _storage = {}
+
+        app.state.runnable.tracing_provider = Store
+        result = TestClient(app).post("/run", json={"prompt": "go", field: {"id": "request-id"}})
+        assert result.status_code == 200
+        assert "request-id" in Store._storage
+
     @pytest.mark.parametrize(
         ("context", "ran"),
         [

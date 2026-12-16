@@ -197,7 +197,7 @@ class TestAgentToolDoubleResume:
         import hashlib
 
         from timbal.core import agent as agent_module
-        from timbal.core import runnable
+        from timbal.core import approval as approval_gate
 
         from .test_paused_call_binding import Catalog, call
 
@@ -216,7 +216,7 @@ class TestAgentToolDoubleResume:
             ordered = json.dumps(catalog._provider_identity(), separators=(",", ":"))
             old_key = hashlib.sha256(ordered.encode()).hexdigest()[:16]
             legacy.setattr(agent_module, "_provider_keys", lambda _: (old_key, old_key, False))
-            legacy.setattr(runnable, "_call_bindings", lambda *_: None)
+            legacy.setattr(approval_gate, "_call_bindings", lambda *_: None)
             events = [event async for event in agent(prompt="status")]
         old_card = _approval_event(events)
         replacements = []

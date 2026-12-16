@@ -837,10 +837,10 @@ class TestAcrossEventLoopsCopiesAndConnections:
         arrival = contextvars.ContextVar("arrival", default=0)
         real = uploads.write_through
 
-        async def counted(run_context, put):
+        async def counted(*args, **kwargs):
             entered[0] += 1
             arrival.set(entered[0])
-            return await real(run_context, put)
+            return await real(*args, **kwargs)
 
         monkeypatch.setattr(uploads, "write_through", counted)
 

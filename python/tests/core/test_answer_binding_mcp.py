@@ -200,7 +200,7 @@ async def legacy_project(servers, monkeypatch):
     import hashlib
     import json
 
-    from timbal.core import runnable
+    from timbal.core import approval as approval_gate
 
     caller = "alice"
     monkeypatch.setattr(
@@ -223,7 +223,7 @@ async def legacy_project(servers, monkeypatch):
         with monkeypatch.context() as legacy:
             old_identity = configured if recorded == "legacy" else (*configured, "other")
             legacy.setattr(MCPServer, "_provider_identity", lambda _self: old_identity)
-            legacy.setattr(runnable, "_call_bindings", lambda *_: None)
+            legacy.setattr(approval_gate, "_call_bindings", lambda *_: None)
             events, parked = await collect(agent, prompt="go")
         (approval,) = [e for e in events if isinstance(e, ApprovalEvent)]
         _, root = memory_of(parked)

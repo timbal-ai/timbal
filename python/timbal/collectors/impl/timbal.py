@@ -8,6 +8,7 @@ except ImportError:
 
 import structlog
 
+from ...errors import _STOP_REASONS
 from ...types.events.approval import ApprovalEvent as TimbalApprovalEvent
 from ...types.events.base import BaseEvent as TimbalBaseEvent
 from ...types.events.delta import DeltaEvent as TimbalDeltaEvent
@@ -104,6 +105,9 @@ class TimbalCollector(BaseCollector):
         loop can see every gate/suspension from one ``.collect()`` call.
         """
         if self._output_event is not None and (self._pending_approvals or self._pending_interactions):
+            status = self._output_event.status
+            if status.code == "cancelled" and status.reason in _STOP_REASONS:
+                return self._output_event
             extra: dict[str, Any] = {}
             if self._pending_approvals:
                 extra["pending_approvals"] = list(self._pending_approvals)

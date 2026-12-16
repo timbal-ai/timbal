@@ -42,6 +42,7 @@ from uuid_extensions import uuid7
 
 from ..collectors.harmony_leak import LEAKED_TOOL_CALL_UNRECOVERED
 from ..errors import (
+    _STOP_REASONS,
     GuardrailBlocked,
     InterruptError,
     MaxIterExceeded,
@@ -481,9 +482,6 @@ OnMaxIter = Literal["final_answer", "stop", "error"] | OnMaxIterHook
 # Status reasons that mean a child paused and must bubble up to pause the run —
 # an approval gate (approval_required) or a suspend() call (input_required).
 _PAUSE_REASONS = frozenset({"approval_required", "input_required"})
-# Why a tool call ended that stops the whole run, with nothing fed back to the model: a person cancelled it, or a
-# gate it left waiting was already claimed by another run continuing the same paused turn (that one goes on).
-_STOP_REASONS = frozenset({"cancelled", "approval_already_claimed"})
 # ``metadata.kind`` of the assistant message holding the tool call an agent makes up for a slash command (the user's
 # own request, run without the model). It tells that call from a model's: see ``Agent._reopen_command``.
 _COMMAND_CALL = "command"
@@ -5002,20 +5000,6 @@ If the file is relevant for the user query, USE the `read_skill` tool to get its
         )
         return {resume_id for resume_id in values if resume_id not in kept}
 
-    @staticmethod
-    def _retire_answers(run_context: Any, retired: set[str]) -> None:
-        """Take the answers given for calls that were not run (:meth:`_answers_of_refused`) out of this run: an
-        approval is keyed by the call's path and input, so the same call made again, on whatever has the tool now,
-        would get the answer given for the one refused. They count as used: they were not unrecognised, they were
-        set aside."""
-        values = run_context._resume_values
-        retired &= set(values)
-        if retired:
-            run_context.__dict__["_resume_values"] = MappingProxyType(
-                {resume_id: value for resume_id, value in values.items() if resume_id not in retired}
-            )
-            run_context._used_resume_ids.update(retired)
-
     def _unverified_call_event(self, tool_call: ToolUseContent) -> OutputEvent:
         """The result of a waiting call nothing says the answers were given for (the run it continues could not
         be read, or has no record of the call): not run, decided on again if made again."""
@@ -6285,7 +6269,7 @@ If the file is relevant for the user query, USE the `read_skill` tool to get its
                             # answers would have ended the run there.
                             raise RunCancelled(stop or "Run cancelled by user.")
                         if unbound:
-                            self._retire_answers(run_context, refused_answers)
+                            run_context._retire_answers(refused_answers)
                         for call in unbound:
                             made_for = None if unverified else bindings.get(call.id)
                             event = (
