@@ -271,7 +271,7 @@ def tracked(run_context: RunContext) -> bool:
     return _key(run_context) in _RUNS
 
 
-async def write_through(run_context: RunContext, put: Callable[[Any], Awaitable[None]]) -> bool:
+async def write_through(run_context: RunContext, put: Callable[[Any], Awaitable[None]], mode: str = "") -> bool:
     """Store the run's latest state now, as its next write (a barrier).
 
     It waits for an upload in flight or another barrier's write (the root's end and a background task's end
@@ -294,11 +294,12 @@ async def write_through(run_context: RunContext, put: Callable[[Any], Awaitable[
     Returns False when this call wrote nothing because a write that began after it was asked for has stored
     its state (a ``sync`` save that waited): stored all the same, and not a write to count.
     """
+    # An intermediate save has already resolved the policy. Barriers and drains resolve it here.
     key = _key(run_context)
     run = _RUNS.get(key)
     if run is None:
         provider = run_context._tracing_provider
-        if durability(provider) == "sync":
+        if (mode or durability(provider)) == "sync":
             if provider.overlapping_saves and not provider._exporters:
                 # Exporters are awaited in put(): with some attached, their exports are ordered by the queue.
                 await put(run_context)

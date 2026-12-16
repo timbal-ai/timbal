@@ -229,8 +229,7 @@ def clear_background_task_stores():
 def clear_in_memory_tracing_storage():
     """Clear InMemoryTracingProvider storage and the platform provider's recent-trace cache between tests.
 
-    Both are class-level dicts: the storage otherwise grows unbounded across the
-    full test suite, and a trace one test stored would answer another test's get().
+    Clear claims along with traces so a previous test cannot own the next test's approval.
     """
     from timbal.state.tracing.providers import platform as platform_module
     from timbal.state.tracing.providers.in_memory import InMemoryTracingProvider
@@ -238,6 +237,7 @@ def clear_in_memory_tracing_storage():
 
     def clear():
         InMemoryTracingProvider._storage.clear()
+        InMemoryTracingProvider._approval_claims.clear()
         PlatformTracingProvider._recent.clear()
         PlatformTracingProvider._saving.clear()
         # Saves a test left unlanded would otherwise be resent by the exit flush, to a host that was mocked.

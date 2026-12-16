@@ -1,11 +1,9 @@
 """Tests for utils/serialization.py — dump() and coerce_to_dict()."""
 
-import math
 from pathlib import Path
 
 import pytest
 from pydantic import BaseModel
-
 from timbal.utils.serialization import coerce_to_dict, dump
 
 
@@ -34,6 +32,62 @@ class TestDumpSyncFastPath:
     async def test_list_recursed(self):
         assert await dump([1, "two", None]) == [1, "two", None]
 
+    async def test_tool_catalog_dumps_are_independent_snapshots(self):
+        from timbal import Tool
+
+        def lookup(values: list[int]) -> int:
+            return sum(values)
+
+        tools = [Tool(name=f"lookup_{i}", handler=lookup) for i in range(32)]
+        expected = [t.model_dump() for t in tools]
+        first = await dump(tools)
+        assert first == expected
+        first[-1]["input_schema"]["properties"]["values"]["items"]["type"] = "changed"
+        assert await dump(tools) == expected
+        assert [t.model_dump() for t in tools] == expected
+        tools.reverse()
+        assert (await dump({"tools": tools}))["tools"] == expected[::-1]
+
+    async def test_tool_catalog_tracks_live_edits_without_sharing_snapshots(self):
+        from timbal import Tool
+
+        def lookup(values: list[int]) -> int:
+            return sum(values)
+
+        tool = Tool(name="lookup", handler=lookup)
+        tools = [tool, tool]
+        cold = await dump(tools)
+        expected = tool.model_dump()
+        assert cold == [expected, expected]
+
+        properties = tool.anthropic_schema["input_schema"]["properties"]
+        properties["values"]["items"]["title"] = "Updated"
+        warm = await dump(tools)
+        assert cold == [expected, expected]
+        assert warm == [tool.model_dump(), tool.model_dump()] and warm != cold
+        warm[0]["input_schema"]["properties"]["values"]["items"].clear()
+        assert warm[1] == tool.model_dump() and warm[0] != warm[1]
+
+    async def test_tool_catalog_respects_custom_serialization(self):
+        from timbal import Tool
+
+        class Custom(Tool):
+            def model_dump(self, **_kwargs):
+                return {"custom": self.name}
+
+        def lookup() -> str:
+            return "ok"
+
+        plain = Tool(name="plain", handler=lookup)
+        custom = Custom(name="special", handler=lookup)
+        assert await dump([plain, custom]) == [plain.model_dump(), {"custom": "special"}]
+        assert await dump([plain, Path("abc")]) == [plain.model_dump(), "abc"]
+
+        override = Tool(name="override", handler=lookup)
+        _ = override.anthropic_schema
+        object.__setattr__(override, "model_dump", lambda: {"override": True})
+        assert await dump([plain, override]) == [plain.model_dump(), {"override": True}]
+
     async def test_tuple_becomes_tuple(self):
         result = await dump((1, 2, 3))
         assert result == (1, 2, 3)
@@ -61,6 +115,34 @@ class TestDumpSyncFastPath:
 class TestDumpAsyncPath:
     """Tests that force the async path via File objects in the value tree."""
 
+    @pytest.mark.parametrize("trace", [False, True])
+    async def test_async_file_fallback_releases_the_callers(self, trace, monkeypatch):
+        import asyncio
+        import gc
+        import weakref
+
+        from timbal.types.file import File
+        from timbal.utils.serialization import dump_trace
+
+        class Owner:
+            pass
+
+        async def persist(_file):
+            return "saved"
+
+        monkeypatch.setattr(File, "persist", persist)
+
+        async def save():
+            owner = Owner()
+            payload = {"files": [File.validate(b"hello world")]}
+            assert await (dump_trace if trace else dump)(payload) == {"files": ["saved"]}
+            return weakref.ref(owner)
+
+        callers = [await save() for _ in range(3)]
+        await asyncio.sleep(0)
+        gc.collect()
+        assert all(ref() is None for ref in callers)
+
     async def test_file_in_list_triggers_async(self):
         from timbal.types.file import File
 
@@ -79,9 +161,7 @@ class TestDumpAsyncPath:
         assert isinstance(result, dict)
         assert result["name"] == "test"
 
-    async def test_async_nan_becomes_none(self, monkeypatch):
-        """Exercise the async path's NaN handling by patching _NEEDS_ASYNC."""
-        # We test the async path for float NaN directly
+    async def test_async_nan_becomes_none(self):
         from timbal.utils import serialization
 
         result = await serialization._dump_async(float("nan"))

@@ -13,6 +13,27 @@ def test_basic_tool_result_content_validation() -> None:
     assert content.content[0].text == "Hello, World!"
     assert content.type == "tool_result"
 
+
+@pytest.mark.parametrize(
+    "hints",
+    [{}, {"delivered": None, "offload_handle": None}, {"delivered": ""}, {"offload_handle": "store/key"}],
+)
+def test_tool_result_preserves_explicit_fields_on_reload(hints):
+    raw = {"type": "tool_result", "id": "call", "content": "ok", **hints}
+    result = content_factory(raw)
+    expected = ToolResultContent(
+        id="call",
+        content=[TextContent(text="ok")],
+        interrupted=None,
+        pinned=False,
+        offload_handle=hints.get("offload_handle"),
+        delivered=hints.get("delivered"),
+    )
+    assert result.model_fields_set == expected.model_fields_set
+    assert result.model_dump(exclude_unset=True) == expected.model_dump(exclude_unset=True)
+    assert result.model_dump() == expected.model_dump()
+
+
 def test_tool_result_to_openai_chat_completions_input() -> None:
     tool_result_content = ToolResultContent(id="123", content=[TextContent(text="Hello, World!")])
     assert tool_result_content.to_openai_chat_completions_input() == {"role": "tool", "content": [{"type": "text", "text": "Hello, World!"}], "tool_call_id": "123"}

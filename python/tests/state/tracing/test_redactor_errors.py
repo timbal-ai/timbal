@@ -133,6 +133,25 @@ async def test_the_error_put_raises_names_the_class_and_carries_nothing_of_the_m
     assert storage.stored == []  # fail closed: no unredacted copy stored instead
 
 
+async def test_in_place_redactor_that_raises_cannot_edit_the_next_save():
+    def edit_then_fail(value):
+        if isinstance(value, dict) and "nested" in value:
+            value["nested"].clear()
+            raise ValueError(MARKER)
+        return value
+
+    storage = make_storage(redactor=edit_then_fail)
+    context = RunContext(tracing_provider=storage)
+    span = Span(path="worker", call_id="call", t0=0, metadata={"nested": [MARKER]})
+    context._trace["call"] = span
+    for _ in range(2):
+        with pytest.raises(TraceRedactionError) as raised:
+            await storage.put(context)
+        assert raised.value.error_type is ValueError
+        assert span.metadata["nested"] == [MARKER]
+    assert storage.stored == []
+
+
 async def test_put_preserves_trace_iteration_errors():
     def add_child_during_copy(value):
         # Add a span between iterator steps, as a second thread can do during a save.
