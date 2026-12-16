@@ -371,13 +371,8 @@ class RunContext(BaseModel):
     #       by every agent of the run right before it runs tool calls (a model's, a slash
     #       command's, those a resume left pending): a durable chat session records them
     #       first, so a restart knows what may have run
-    #   _resume_values: read-only mapping — active resume values keyed by id,
-    #       supplied via ``resume=`` to fulfill a paused run. The id is an approval_id
-    #       for an approval gate (value normalized to ``ApprovalResolution``) or a
-    #       suspension_id for a ``suspend()`` call (value is arbitrary). A
-    #       ``MappingProxyType``: the call that brings values installs a new mapping
-    #       and puts the previous one back, so writing into one in place would outlive
-    #       that call (an approval decision staying on the context).
+    #   _resume_scopes: each task's read-only answer mappings by call ID. A nested resume
+    #       temporarily overlays the outer answers. A detached task starts with a snapshot.
     #   _used_resume_ids: set — resume ids that matched a gate or ``suspend()``
     #       during this run; used to warn about unrecognized resume values.
     #   _invoked_by: dict | None — ``{"run_id", "call_id"}`` of the call whose
@@ -449,14 +444,40 @@ class RunContext(BaseModel):
     def _resume_values(self) -> Mapping[str, Any]:
         """Foreground and detached tasks share a trace but release their answers independently."""
         scopes = self.__dict__.get("_resume_scopes")
-        return scopes.get(current_background_task_id(), _NO_RESUME_VALUES) if scopes else _NO_RESUME_VALUES
+        active = scopes and scopes.get(current_background_task_id())
+        if not active:
+            return _NO_RESUME_VALUES
+        if len(active) == 1:
+            return next(iter(active.values()))
+        return MappingProxyType({key: value for answers in active.values() for key, value in answers.items()})
 
-    def _set_resume_values(self, answers: Mapping[str, Any]) -> None:
-        scopes = self.__dict__.setdefault("_resume_scopes", {})
-        if answers:
-            scopes[current_background_task_id()] = answers
-        else:
-            scopes.pop(current_background_task_id(), None)
+    def _install_resume_values(self, call_id: str, answers: dict[str, Any]) -> str | None:
+        task_id = current_background_task_id()
+        active = self.__dict__.setdefault("_resume_scopes", {}).setdefault(task_id, {})
+        active[call_id] = MappingProxyType(answers)
+        return task_id
+
+    def _release_resume_values(self, task_id: str | None, call_id: str) -> None:
+        """Parallel calls may finish in either order. Release only this call's own answers."""
+        active = self._resume_scopes.get(task_id)
+        if active:
+            del active[call_id]
+            if not active:
+                del self._resume_scopes[task_id]
+
+    def _retire_answers(self, retired: set[str]) -> None:
+        """Withdraw a refused call's answers everywhere, including detached and enclosing calls.
+
+        A later call with the same path and input could otherwise spend a refused approval.
+        These answers were recognized even though the tools did not run.
+        """
+        if not retired:
+            return
+        self._used_resume_ids.update(retired)
+        for active in self._resume_scopes.values():
+            for call_id, answers in active.items():
+                if not retired.isdisjoint(answers):
+                    active[call_id] = MappingProxyType({k: v for k, v in answers.items() if k not in retired})
 
     def pending_interactions(self) -> list[dict[str, Any]]:
         """Return metadata for every span currently suspended on input.

@@ -5,11 +5,15 @@ import sqlite3
 from collections.abc import AsyncGenerator
 
 import pytest
-from timbal import Tool, suspend
-from timbal.state import get_run_context
+from timbal import Agent, Tool, suspend
+from timbal.core.test_model import TestModel as ScriptedModel
+from timbal.core.tool_set import ToolSet
+from timbal.state import get_run_context, set_run_context
 from timbal.state.tracing.providers import InMemoryTracingProvider, JsonlTracingProvider, SqliteTracingProvider
+from timbal.types.content import ToolUseContent
 from timbal.types.events import ApprovalEvent, InteractionEvent
 from timbal.types.events.delta import DeltaEvent, TextDelta
+from timbal.types.message import Message
 
 
 @pytest.fixture(params=["memory", "jsonl", "sqlite"])
@@ -185,3 +189,100 @@ async def test_handling_a_nested_pause_preserves_the_next_question(provider, how
     answer = {pause.output["suspension_id"]: "blue"}
     assert (await later(parent_id=pause.run_id, resume=answer).collect()).output == "blue"
     assert (await later(parent_id=pause.run_id, resume=answer).collect()).status.reason == "interaction_already_claimed"
+
+
+async def test_background_child_cannot_spend_a_refused_approval(provider):
+    release = asyncio.Event()
+    started = []
+    seen = []
+    outcomes = []
+
+    def record():
+        seen.append("record")
+        return "ok"
+
+    gated = Tool(name="record", handler=record, requires_approval=True)
+    call = Message(
+        role="assistant", content=[ToolUseContent(id="call", name="record", input={})], stop_reason="tool_use"
+    )
+    agent = Agent(name="bot", model=ScriptedModel(responses=[call]), tools=[gated], tracing_provider=provider)
+    events = [e async for e in agent(prompt="go")]
+    card = next(e for e in events if isinstance(e, ApprovalEvent))
+    assert card.path == "bot.record"
+    set_run_context(None)
+
+    async def work():
+        await release.wait()
+        outcomes.append((await gated().collect()).status.reason)
+        return "done"
+
+    worker = Tool(name="worker", handler=work, background_mode="auto")
+    worker.nest("bot")
+
+    class Refresh(ToolSet):
+        async def resolve(self):
+            if not started:
+                task = await worker(run_in_background=True).collect()
+                started.append(task.output["task_id"])
+            return []
+
+    bot = Agent(name="bot", model=ScriptedModel(responses=["done"]), tools=[Refresh()], tracing_provider=provider)
+    out = await bot(prompt="", parent_id=card.run_id, resume={card.approval_id: True}).collect()
+    ctx = get_run_context()
+    release.set()
+    task = await bot.wait_for_background(started[0], timeout=5)
+    assert task["status"] == "completed"
+    assert out.status.code == "success"
+    assert any(s.metadata.get("calls_not_resumed") for s in ctx._trace.values() if s.path == "bot")
+    assert not seen, "The background task executed the tool with an approval the agent had retired."
+    assert outcomes == ["approval_required"]
+
+
+async def test_nested_resume_cannot_restore_an_answer_retired_while_it_was_running():
+    def inner():
+        ctx = get_run_context()
+        assert set(ctx._resume_values) == {"refused", "allowed", "inner"}
+        ctx._retire_answers({"refused"})
+        return sorted(ctx._resume_values)
+
+    nested = Tool(handler=inner)
+    nested.nest("outer")
+
+    async def outer():
+        result = await nested(resume={"inner": "extra"}).collect()
+        return [result.output, sorted(get_run_context()._resume_values)]
+
+    result = await Tool(handler=outer)(resume={"refused": True, "allowed": True}).collect()
+    assert result.output == [["allowed", "inner"], ["allowed"]]
+    assert not get_run_context()._resume_values
+
+
+async def test_parallel_resumes_release_their_own_answers_when_the_first_call_finishes_first():
+    entered = asyncio.Event()
+    release = asyncio.Event()
+
+    async def hold():
+        entered.set()
+        await release.wait()
+        return "done"
+
+    async def read():
+        release.set()
+        await earlier
+        return sorted(get_run_context()._resume_values)
+
+    first = Tool(handler=hold)
+    second = Tool(handler=read)
+    first.nest("outer")
+    second.nest("outer")
+    earlier = None
+
+    async def outer():
+        nonlocal earlier
+        earlier = asyncio.create_task(first(resume={"first": True}).collect())
+        await entered.wait()
+        result = await second(resume={"second": True}).collect()
+        return [result.output, sorted(get_run_context()._resume_values)]
+
+    result = await Tool(handler=outer)().collect()
+    assert result.output == [["second"], []]

@@ -11,7 +11,6 @@ import asyncio
 import contextlib
 import time
 from collections.abc import Collection
-from types import MappingProxyType
 from typing import TYPE_CHECKING, Any
 
 from uuid_extensions import uuid7
@@ -110,7 +109,8 @@ def _warn_unused(ctx: RunContext, path: str, values: Collection[str]) -> None:
     unused = [
         key
         for key in values
-        if key not in ctx._used_resume_ids and not any(key in scope for scope in ctx._resume_scopes.values())
+        if key not in ctx._used_resume_ids
+        and not any(key in answers for active in ctx._resume_scopes.values() for answers in active.values())
     ]
     if unused:
         from .runnable import _get_logger
@@ -127,10 +127,10 @@ def inherit_answers(ctx: RunContext, path: str, task_id: str, task: asyncio.Task
     """Share the read-only snapshot until this task ends, even if cancelled before its first instruction."""
     if answers := ctx._resume_values:
         scopes = ctx._resume_scopes
-        scopes[task_id] = answers
+        scopes[task_id] = {None: answers}
 
         def release(_task):
-            _warn_unused(ctx, path, scopes.pop(task_id, ()))
+            _warn_unused(ctx, path, scopes.pop(task_id)[None])
 
         task.add_done_callback(release)
 
@@ -200,12 +200,10 @@ class Invocation:
             ctx.__dict__.update(_loop=asyncio.get_running_loop(), _driver=_CURRENT_TASK())
         self.installed = None
         if resume or background is not None:
-            previous = ctx._resume_values if resume else None
-            self.installed = resume, previous, background, ctx.__dict__.get("_background_handoff_control")
+            task_id = ctx._install_resume_values(self.call_id, resume) if resume else None
+            self.installed = resume, task_id, background, ctx.__dict__.get("_background_handoff_control")
             if background is not None:
                 ctx.__dict__["_background_handoff_control"] = background
-            if resume:
-                ctx._set_resume_values(MappingProxyType({**previous, **resume}))
         runnable = span.runnable
         control = None
         if runnable.background_mode == "auto" and runnable._is_async_gen and not runnable._is_orchestrator:
@@ -237,9 +235,9 @@ class Invocation:
 
     def _release(self, path: str) -> None:
         ctx = self.context
-        resume, previous_resume, background, previous_background = self.installed
+        resume, task_id, background, previous_background = self.installed
         if resume:
-            ctx._set_resume_values(previous_resume)
+            ctx._release_resume_values(task_id, self.call_id)
             _warn_unused(ctx, path, resume)
         if background is not None:
             background.close()

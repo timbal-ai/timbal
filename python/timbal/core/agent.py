@@ -5002,20 +5002,6 @@ If the file is relevant for the user query, USE the `read_skill` tool to get its
         )
         return {resume_id for resume_id in values if resume_id not in kept}
 
-    @staticmethod
-    def _retire_answers(run_context: Any, retired: set[str]) -> None:
-        """Take the answers given for calls that were not run (:meth:`_answers_of_refused`) out of this run: an
-        approval is keyed by the call's path and input, so the same call made again, on whatever has the tool now,
-        would get the answer given for the one refused. They count as used: they were not unrecognised, they were
-        set aside."""
-        values = run_context._resume_values
-        retired &= set(values)
-        if retired:
-            run_context._set_resume_values(
-                MappingProxyType({resume_id: value for resume_id, value in values.items() if resume_id not in retired})
-            )
-            run_context._used_resume_ids.update(retired)
-
     def _unverified_call_event(self, tool_call: ToolUseContent) -> OutputEvent:
         """The result of a waiting call nothing says the answers were given for (the run it continues could not
         be read, or has no record of the call): not run, decided on again if made again."""
@@ -6285,7 +6271,7 @@ If the file is relevant for the user query, USE the `read_skill` tool to get its
                             # answers would have ended the run there.
                             raise RunCancelled(stop or "Run cancelled by user.")
                         if unbound:
-                            self._retire_answers(run_context, refused_answers)
+                            run_context._retire_answers(refused_answers)
                         for call in unbound:
                             made_for = None if unverified else bindings.get(call.id)
                             event = (
