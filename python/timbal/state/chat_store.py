@@ -25,7 +25,7 @@ import time
 from abc import ABC, abstractmethod
 from collections import deque
 from collections.abc import Collection
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
@@ -318,12 +318,17 @@ class SessionSnapshot:
         value (an approval that is no longer one), and nothing would say so. The session checks what callers
         hand it before it takes it (answers, turn arguments), so a save does not get here with one; if one
         does, the save fails, is reported and retried, and what it held is never acknowledged as stored."""
-        return _encode(asdict(self))
+        # Session values have already been checked for JSON. Avoid copying every list and dictionary
+        # before encoding. Direct store callers can still pass nested dataclasses as before.
+        try:
+            return _encode({name: getattr(self, name) for name in self.__dataclass_fields__})
+        except TypeError:
+            return _encode(asdict(self))
 
     @classmethod
     def from_json(cls, raw: str) -> SessionSnapshot:
         data = json.loads(raw)
-        known = {name for name in cls.__dataclass_fields__}
+        known = cls.__dataclass_fields__
         return cls(**{key: value for key, value in data.items() if key in known})
 
     def has_work(self) -> bool:
@@ -606,9 +611,11 @@ class InMemoryChatSessionStore(ChatSessionStore):
             return item.id
 
     async def pull_inbox(self, session_id: str, owner: str, *, wait_s: float = 0.0) -> list[dict[str, Any]]:
+        if wait_s <= 0:
+            return self._pull(session_id, owner)
         with self._inbox_waiters.watching(session_id) as posted:
             items = self._pull(session_id, owner)
-            if items or wait_s <= 0:
+            if items:
                 return items
             await asyncio.wait({posted}, timeout=wait_s)
         return self._pull(session_id, owner)
@@ -688,7 +695,8 @@ class _StoreThread:
     IDLE_S = 30.0
 
     def __init__(self, name: str) -> None:
-        self._name = name
+        self._name = f"timbal-chat-store:{name}"
+        self.inbox = _InboxWatch(f"timbal-chat-inbox:{name}")
         self._jobs: deque[tuple[Any, asyncio.AbstractEventLoop, asyncio.Future, threading.Event]] = deque()
         self._wake = threading.Condition()
         self._running = False
@@ -715,17 +723,23 @@ class _StoreThread:
                     if not self._wake.wait(self.IDLE_S) and not self._jobs:
                         self._running = False
                         return
-                fn, loop, future, abandoned = self._jobs.popleft()
-            if abandoned.is_set():
-                continue
-            try:
-                outcome = (True, fn())
-            except BaseException as error:
-                outcome = (False, error)
-            try:
-                loop.call_soon_threadsafe(_deliver, future, outcome)
-            except RuntimeError:
-                pass  # the loop is closed: nobody is waiting for this
+                job = self._jobs.popleft()
+            _run_job(*job)
+            # The next wait can last 30 seconds. Release the closure, result and loop before idling.
+            del job
+
+
+def _run_job(fn: Any, loop: asyncio.AbstractEventLoop, future: asyncio.Future, abandoned: threading.Event) -> None:
+    if abandoned.is_set():
+        return
+    try:
+        outcome = (True, fn())
+    except BaseException as error:
+        outcome = (False, error)
+    try:
+        loop.call_soon_threadsafe(_deliver, future, outcome)
+    except RuntimeError:
+        pass  # the loop is closed: nobody is waiting for this
 
 
 def _deliver(future: asyncio.Future, outcome: tuple[bool, Any]) -> None:
@@ -747,7 +761,7 @@ def _store_thread(path: Path) -> _StoreThread:
     with _STORE_THREADS_LOCK:
         thread = _STORE_THREADS.get(key)
         if thread is None:
-            thread = _STORE_THREADS[key] = _StoreThread(f"timbal-chat-store:{path.name}")
+            thread = _STORE_THREADS[key] = _StoreThread(path.name)
         return thread
 
 
@@ -794,23 +808,10 @@ class _InboxWatch:
                 self.waiters.wake(session_id)
 
 
-_INBOX_WATCHES: dict[str, _InboxWatch] = {}
-
-
-def _inbox_watch(path: Path) -> _InboxWatch:
-    key = str(path.resolve())
-    with _STORE_THREADS_LOCK:
-        watch = _INBOX_WATCHES.get(key)
-        if watch is None:
-            watch = _INBOX_WATCHES[key] = _InboxWatch(f"timbal-chat-inbox:{path.name}")
-        return watch
-
-
 def _forget_store_threads() -> None:
     """In a forked child: the parent's threads did not come along, and a lock one of them held stays held."""
     global _STORE_THREADS_LOCK
     _STORE_THREADS.clear()
-    _INBOX_WATCHES.clear()
     _STORE_THREADS_LOCK = threading.Lock()
 
 
@@ -920,14 +921,14 @@ class SqliteChatSessionStore(ChatSessionStore):
 
         return database(self.path, self.synchronous)
 
-    async def _run(self, fn):
+    async def _run(self, fn, *, thread: _StoreThread | None = None):
         def locked():
             db = self._db()
             with db.lock:
                 return fn(db.conn)
 
         # On the file's own thread (_StoreThread), never the loop's shared pool.
-        return await _store_thread(self.path).call(locked)
+        return await (thread or _store_thread(self.path)).call(locked)
 
     async def _served_identity(self) -> tuple:
         """The file SQLite opened, by its device and inode (what ``chat_session``'s registry of the copies a process
@@ -949,13 +950,17 @@ class SqliteChatSessionStore(ChatSessionStore):
 
         return await _store_thread(self.path).call(which)
 
-    async def load(self, session_id: str) -> SessionSnapshot | None:
-        def query(conn):
-            return conn.execute(
-                "SELECT snapshot, version FROM chat_sessions WHERE session_id = ?", (session_id,)
-            ).fetchone()
+    @staticmethod
+    def _snapshot_row(conn: Any, session_id: str):
+        return conn.execute(
+            "SELECT snapshot, version FROM chat_sessions WHERE session_id = ?", (session_id,)
+        ).fetchone()
 
-        row = await self._run(query)
+    async def load(self, session_id: str) -> SessionSnapshot | None:
+        return self._decode_row(await self._run(lambda conn: self._snapshot_row(conn, session_id)))
+
+    @staticmethod
+    def _decode_row(row: Any) -> SessionSnapshot | None:
         if row is None:
             return None
         snapshot = SessionSnapshot.from_json(row[0])
@@ -973,8 +978,7 @@ class SqliteChatSessionStore(ChatSessionStore):
         if inbox_acked and owner is None:
             raise ValueError("A save that acks inbox items names its owner.")
         new_version = (expect_version or 0) + 1
-        body = SessionSnapshot.from_json(snapshot.to_json())
-        body.version = new_version
+        body = replace(snapshot, version=new_version)
         raw, now = body.to_json(), int(time.time() * 1000)
         lease_until = time.time() + self.lease_ttl_s if owner is not None else None
         work = int(body.has_work())  # the row's mark for list_ids(with_work=True): never read from the snapshot
@@ -1130,8 +1134,9 @@ class SqliteChatSessionStore(ChatSessionStore):
             # the write that closes the session comes before all of it or after.
             return _transaction(conn, post)
 
-        posted = await self._run(write)
-        _inbox_watch(self.path).waiters.wake(session_id)  # a pull of this process waiting for it: at once
+        thread = _store_thread(self.path)
+        posted = await self._run(write, thread=thread)
+        thread.inbox.waiters.wake(session_id)
         return posted
 
     async def pull_inbox(self, session_id: str, owner: str, *, wait_s: float = 0.0) -> list[dict[str, Any]]:
@@ -1154,8 +1159,10 @@ class SqliteChatSessionStore(ChatSessionStore):
 
         if wait_s <= 0:
             return await self._run(query)
-        with _inbox_watch(self.path).watching(session_id, self._sessions_with_items, self.inbox_poll_s) as posted:
-            items = await self._run(query)
+        # Register and read under one resolution of the path. After the wait resolve it afresh, as on any call.
+        thread = _store_thread(self.path)
+        with thread.inbox.watching(session_id, self._sessions_with_items, self.inbox_poll_s) as posted:
+            items = await self._run(query, thread=thread)
             if items:
                 return items
             await asyncio.wait({posted}, timeout=wait_s)
@@ -1231,33 +1238,41 @@ class SqliteChatSessionStore(ChatSessionStore):
         await self._run(write)
 
     async def acquire_lease(self, session_id: str, owner: str) -> None:
-        now, until = time.time(), time.time() + self.lease_ttl_s
+        await self._acquire(session_id, owner, read=False)
 
-        def write(conn):
-            cursor = conn.execute(
+    async def _acquire(self, session_id: str, owner: str, *, read: bool) -> SessionSnapshot | None:
+        """Read a restore snapshot only after acquiring its lease, within the same transaction."""
+        now = time.time()
+        until = now + self.lease_ttl_s
+
+        def grant(conn):
+            updated = conn.execute(
                 "UPDATE chat_sessions SET lease_owner = ?, lease_until = ? "
                 "WHERE session_id = ? AND (lease_owner IS NULL OR lease_owner = ? OR lease_until < ?)",
                 (owner, until, session_id, owner, now),
             )
-            if cursor.rowcount == 1:
-                conn.commit()
-                return None
-            held = conn.execute("SELECT lease_owner FROM chat_sessions WHERE session_id = ?", (session_id,)).fetchone()
-            if held is not None and not _holder_alive(held[0]):
-                # Held by a dead process of this host: take it, unless someone else took it meanwhile.
-                cursor = conn.execute(
-                    "UPDATE chat_sessions SET lease_owner = ?, lease_until = ? WHERE session_id = ? AND lease_owner = ?",
-                    (owner, until, session_id, held[0]),
-                )
-                if cursor.rowcount == 1:
-                    conn.commit()
+            if updated.rowcount != 1:
+                held = conn.execute(
+                    "SELECT lease_owner FROM chat_sessions WHERE session_id = ?", (session_id,)
+                ).fetchone()
+                if held is None:
                     return None
-            conn.commit()
-            return held
+                if not _holder_alive(held[0]):
+                    updated = conn.execute(
+                        "UPDATE chat_sessions SET lease_owner = ?, lease_until = ? "
+                        "WHERE session_id = ? AND lease_owner = ?",
+                        (owner, until, session_id, held[0]),
+                    )
+                # Only a confirmed update grants ownership, including a takeover from a dead process.
+                if updated.rowcount != 1:
+                    raise SessionLeased(f"session {session_id} is held by {held[0]}")
+            return self._snapshot_row(conn, session_id) if read else None
 
-        held = await self._run(write)
-        if held is not None:
-            raise SessionLeased(f"session {session_id} is held by {held[0]}")
+        def write(conn):
+            return _transaction(conn, lambda: grant(conn))
+
+        row = await self._run(write)
+        return self._decode_row(row) if read else None
 
     async def release_lease(self, session_id: str, owner: str) -> None:
         def write(conn):
@@ -1269,3 +1284,20 @@ class SqliteChatSessionStore(ChatSessionStore):
             conn.commit()
 
         await self._run(write)
+
+
+# An implementation can wrap either operation on a class or a single store.
+_SQLITE_LOAD = SqliteChatSessionStore.load
+_SQLITE_ACQUIRE = SqliteChatSessionStore.acquire_lease
+
+
+async def load_leased(store: ChatSessionStore, session_id: str, owner: str) -> SessionSnapshot | None:
+    """Take ownership before reading. Only combine unmodified SQLite operations."""
+    if (
+        isinstance(store, SqliteChatSessionStore)
+        and getattr(store.load, "__func__", None) is _SQLITE_LOAD
+        and getattr(store.acquire_lease, "__func__", None) is _SQLITE_ACQUIRE
+    ):
+        return await store._acquire(session_id, owner, read=True)
+    await store.acquire_lease(session_id, owner)
+    return await store.load(session_id)
