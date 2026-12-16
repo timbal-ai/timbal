@@ -13,6 +13,7 @@ from pydantic import BaseModel, Field, SkipValidation, computed_field, model_val
 
 from ..errors import CredentialNotAvailable, PlatformError, ToolProxyUnavailable
 from ..platform.tool_proxy import execute_tool_proxy
+from ..state import _record_tool_requests
 from ..utils import create_model_from_handler
 from .runnable import Runnable
 from .tool_result_offload import ToolResultLimit
@@ -170,6 +171,11 @@ class Tool(Runnable):
         self._dependencies = inspect_result["dependencies"]
 
     @override
+    def _record_default_usage(self) -> None:
+        if self.record_default_request_usage:
+            _record_tool_requests(self.name)
+
+    @override
     async def _execute_simple(self, validated_input: dict[str, Any]) -> Any:
         """Execute a non-streaming handler locally; on missing credentials, run via
         platform tool proxy. Same fallback contract as :meth:`_execute_handler`
@@ -262,7 +268,10 @@ class Tool(Runnable):
     @override
     def nest(self, parent_path: str) -> None:
         """See base class."""
-        self._path = f"{parent_path}.{self.name}"
+        # A dynamic catalog can return the same tools on every step.
+        path = f"{parent_path}.{self.name}"
+        if type(self) is not Tool or self._path != path:
+            self._path = path
 
     @override
     @computed_field
