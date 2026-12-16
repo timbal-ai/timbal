@@ -42,6 +42,7 @@ from uuid_extensions import uuid7
 
 from ..collectors.harmony_leak import LEAKED_TOOL_CALL_UNRECOVERED
 from ..errors import (
+    _STOP_REASONS,
     GuardrailBlocked,
     InterruptError,
     MaxIterExceeded,
@@ -481,9 +482,6 @@ OnMaxIter = Literal["final_answer", "stop", "error"] | OnMaxIterHook
 # Status reasons that mean a child paused and must bubble up to pause the run —
 # an approval gate (approval_required) or a suspend() call (input_required).
 _PAUSE_REASONS = frozenset({"approval_required", "input_required"})
-# Why a tool call ended that stops the whole run, with nothing fed back to the model: a person cancelled it, or a
-# gate it left waiting was already claimed by another run continuing the same paused turn (that one goes on).
-_STOP_REASONS = frozenset({"cancelled", "approval_already_claimed"})
 # ``metadata.kind`` of the assistant message holding the tool call an agent makes up for a slash command (the user's
 # own request, run without the model). It tells that call from a model's: see ``Agent._reopen_command``.
 _COMMAND_CALL = "command"
