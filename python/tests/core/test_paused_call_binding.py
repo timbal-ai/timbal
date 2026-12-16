@@ -1716,36 +1716,61 @@ class TestAnAnswerIsBoundToTheToolItWasGivenFor:
         assert again.approval_id != approval.approval_id
 
 
-def asks_first(where: str, asking: list) -> tuple[type, dict]:
-    """An agent class and its arguments for a turn that pauses before its tool loop once ``asking`` is set (#389):
-    an override of ``resolve_memory`` that asks the user something after ``super()``, or a ``system_prompt`` that
-    does."""
-    if where == "override":
+class AsksForItsTools(ToolSet):
+    """A tool set that asks the user something before it lists its tools (it has none)."""
+
+    _questions: list = PrivateAttr(default_factory=list)
+
+    async def resolve(self):
+        for question in self._questions:
+            suspend({"question": question})
+        return []
+
+
+def asks_in(
+    override: list | None = None, system_prompt: list | None = None, tool_set: list | None = None
+) -> tuple[type, dict]:
+    """An agent class and its arguments that ask the questions in ``override`` in an override of
+    ``resolve_memory`` (after ``super()``), those in ``system_prompt`` in its system prompt, and those in
+    ``tool_set`` in a tool set's ``resolve()``, which the class adds to the agent's tools. ``override=None``: the
+    handler resolves the memory itself."""
+    kwargs: dict = {}
+    if system_prompt is not None:
+
+        def prompt() -> str:
+            for question in system_prompt:
+                suspend({"question": question})
+            return "You help."
+
+        kwargs["system_prompt"] = prompt
+    cls = Agent
+    if override is not None:
 
         class AsksFirst(Agent):
             async def resolve_memory(self):
                 await super().resolve_memory()
-                if asking:
-                    suspend({"question": "Go on?"})
+                for question in override:
+                    suspend({"question": question})
 
-        return AsksFirst, {}
+        cls = AsksFirst
+    if tool_set is not None:
+        asks = AsksForItsTools()
+        asks._questions = tool_set
 
-    def prompt() -> str:
-        if asking:
-            suspend({"question": "Go on?"})
-        return "You help."
+        class WithAToolSetThatAsks(cls):
+            def __init__(self, **data):
+                super().__init__(**{**data, "tools": [*data.get("tools", ()), asks]})
 
-    return Agent, {"system_prompt": prompt}
+        cls = WithAToolSetThatAsks
+    return cls, kwargs
 
 
 class TestATurnThatPausesBeforeItsToolLoop:
-    """#389: the run that answers a turn which paused before its tool loop (a question in a ``resolve_memory``
-    override, or in the ``system_prompt``) finds no record of the calls that wait (``paused_calls``), and replays
-    them by name. The approval given for the first provider's ``lookup`` is still only that tool's."""
+    """A second setup pause preserves the original batch, even before memory is available."""
 
     async def pause_twice(self, where, *, ran, second_asks=True):
         asking = []
-        cls, kwargs = asks_first(where, asking)
+        cls, kwargs = asks_in(**{where: asking})
         catalog, other = Catalog(), OtherCatalog()
         first = Tool(name="lookup", handler=lambda key: ran.append(("first", key)) or "first", requires_approval=True)
         second = Tool(
@@ -1757,14 +1782,17 @@ class TestATurnThatPausesBeforeItsToolLoop:
         fresh()
         events, parked = await run(agent)
         (approval,) = cards(events)
-        asking.append(True)
+        asking.append("Go on?")
         return agent, approval, parked, (catalog, other, second)
 
-    @pytest.mark.parametrize("where", ["override", "system_prompt"])
-    @pytest.mark.parametrize("provider", ["other", "same"])
-    async def test_an_approval_is_not_taken_by_another_providers_tool(self, provider, where):
+    @pytest.mark.parametrize("where", ["system_prompt", "override", "tool_set"])
+    @pytest.mark.parametrize("provider", ["same", "other"])
+    @pytest.mark.parametrize("second_asks", [False, True])
+    async def test_only_the_original_tool_runs_after_setup_pauses(self, where, provider, second_asks):
         ran = []
-        agent, approval, parked, (catalog, other, second) = await self.pause_twice(where, ran=ran)
+        agent, approval, parked, (catalog, other, second) = await self.pause_twice(
+            where, ran=ran, second_asks=second_asks
+        )
         if provider == "other":
             catalog.offered.clear()
             other.offered[:] = [second]
@@ -1773,28 +1801,11 @@ class TestATurnThatPausesBeforeItsToolLoop:
         (question,) = cards(events, InteractionEvent)
         fresh(again.run_id)
         events, out = await run(agent, resume={approval.approval_id: True, question.interaction_id: "yes"})
+        assert out.status.code == "success" and not cards(events)
         if provider == "same":
-            assert out.status.code == "success" and ran == [("first", "K")]
+            assert ran == [("first", "K")]
         else:
-            assert ran == [] and out.status.reason == "approval_required"
-            (asked,) = cards(events)
-            assert asked.approval_id != approval.approval_id
-
-    @pytest.mark.xfail(
-        strict=True,
-        reason="#389: the record of the calls that wait is not carried past a pause before the tool loop, so a "
-        "waiting call replays by name on another provider's tool that asks for nothing",
-    )
-    async def test_a_call_is_not_run_by_another_providers_tool_that_asks_nothing(self):
-        ran = []
-        agent, approval, parked, (catalog, other, second) = await self.pause_twice(
-            "override", ran=ran, second_asks=False
-        )
-        catalog.offered.clear()
-        other.offered[:] = [second]
-        fresh(parked.run_id)
-        events, again = await run(agent, resume={approval.approval_id: True})
-        (question,) = cards(events, InteractionEvent)
-        fresh(again.run_id)
-        await run(agent, resume={approval.approval_id: True, question.interaction_id: "yes"})
-        assert ran == []
+            assert ran == []
+            _, root = memory_of(out)
+            (refusal,) = root.metadata["calls_not_resumed"]
+            assert refusal["tool_call_id"] == "c-lookup" and refusal["made_for"].startswith("tool@")
