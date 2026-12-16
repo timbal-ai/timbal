@@ -2588,8 +2588,13 @@ class TestHoldExpiryTiming:
         monkeypatch.setattr(session, "interrupt", AsyncMock())
         begin_turn = AsyncMock()
         monkeypatch.setattr(session, "_begin_user_turn", begin_turn)
-        await asyncio.wait_for(session._arm_hold("I would like to book", timeout), timeout=2)
-        await asyncio.wait_for(session._hold_task, timeout=2)
+        # On Python 3.11 wait_for can run the entire virtual timer before
+        # returning from _arm_hold. Capture the task before yielding to it.
+        async with asyncio.timeout(2):
+            await session._arm_hold("I would like to book", timeout)
+            task = session._hold_task
+            assert task is not None
+            await task
         if partial:
             assert len(waits) == 3
             assert waits[:2] == [timeout, *expected]
