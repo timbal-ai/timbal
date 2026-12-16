@@ -1,8 +1,8 @@
 import asyncio
+import io
 import json
 import sys
 import time
-from contextlib import contextmanager
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -31,10 +31,11 @@ def _is_windows_lock_contention_error(exc: OSError) -> bool:
 
 
 # Cross-platform advisory file lock. fcntl is Unix-only; msvcrt provides the
-# equivalent primitive on Windows. We expose a single context manager so the
-# rest of the module stays platform-agnostic.
+# equivalent primitive on Windows. _locked takes ownership of an open file and
+# closes it on every exit, including failure to acquire the lock.
 if sys.platform == "win32":
     import msvcrt
+    from contextlib import contextmanager
 
     @contextmanager
     def _file_lock(fileobj):
@@ -56,16 +57,23 @@ if sys.platform == "win32":
         finally:
             fileobj.seek(0)
             msvcrt.locking(fileobj.fileno(), msvcrt.LK_UNLCK, 1)
+
+    @contextmanager
+    def _locked(file, *, _shared=False):
+        # The Windows byte lock is exclusive for both readers and writers.
+        with file, _file_lock(file):
+            yield file
 else:
     import fcntl
 
-    @contextmanager
-    def _file_lock(fileobj):
-        fcntl.flock(fileobj.fileno(), fcntl.LOCK_EX)
+    def _locked(file, *, _shared=False):
+        # Closing the descriptor releases flock. Concurrent readers can share a lock.
         try:
-            yield
-        finally:
-            fcntl.flock(fileobj.fileno(), fcntl.LOCK_UN)
+            fcntl.flock(file.fileno(), fcntl.LOCK_SH if _shared else fcntl.LOCK_EX)
+        except BaseException:
+            file.close()
+            raise
+        return file
 
 
 class JsonlTracingProvider(TracingProvider):
@@ -86,7 +94,10 @@ class JsonlTracingProvider(TracingProvider):
     - ``_lock`` (asyncio.Lock | None): write lock. Initialised lazily per subclass.
 
     The file is created automatically if it does not exist.
-    Multiple concurrent runs append safely via an asyncio lock.
+    SDK readers and writers lock the same local file for the duration of a scan or update.
+    Use one writer per file. The lock serializes overlapping updates by cooperating processes,
+    but a crash during a rewrite can still leave an incomplete file. Use SQLite for durable
+    multi-process workloads.
 
     .. warning::
 
@@ -139,34 +150,20 @@ class JsonlTracingProvider(TracingProvider):
     @classmethod
     @override
     async def get(cls, run_context: "RunContext") -> Trace | None:
-        """Retrieve the parent run's trace from the JSONL file.
-
-        Scans the file for a record whose run_id matches run_context.parent_id.
-        Returns None if the file does not exist or no matching record is found.
-        """
-        if cls._path is None or not cls._path.exists():
-            return None
-        parent_id = run_context.parent_id
-        if parent_id is None:
-            return None
+        """Read a parent trace, treating a missing file or an unreadable record as absent."""
         try:
-            with cls._path.open("r", encoding="utf-8") as f:
-                for line in f:
-                    line = line.strip()
-                    if not line:
-                        continue
-                    record = json.loads(line)
-                    if record.get("run_id") == str(parent_id):
-                        return Trace(record["spans"], parent_id=record.get("parent_id"))
+            return cls._read(run_context, strict=False)
         except (OSError, json.JSONDecodeError):
             return None
-        return None
 
     @classmethod
     @override
     async def get_strict(cls, run_context: "RunContext") -> Trace | None:
-        """See base class. A read error raises; so does a line that does not decode when the run is not
-        found elsewhere (it may be that run's record, being written)."""
+        """Propagate read errors. A malformed line can hide the requested run unless we find it elsewhere."""
+        return cls._read(run_context, strict=True)
+
+    @classmethod
+    def _read(cls, run_context: "RunContext", *, strict: bool) -> Trace | None:
         if cls._path is None:
             return None
         parent_id = run_context.parent_id
@@ -175,10 +172,11 @@ class JsonlTracingProvider(TracingProvider):
         undecodable: json.JSONDecodeError | None = None
         try:
             # Not Path.exists(): it reads a failed stat (a permission error) as "no file".
-            f = cls._path.open("r", encoding="utf-8")
+            # TextIOWrapper already reads in chunks. Skip the second buffer on a sequential scan.
+            f = io.TextIOWrapper(io.FileIO(cls._path), encoding="utf-8")
         except FileNotFoundError:
             return None
-        with f:
+        with _locked(f, _shared=True):
             for line in f:
                 line = line.strip()
                 if not line:
@@ -186,13 +184,17 @@ class JsonlTracingProvider(TracingProvider):
                 try:
                     record = json.loads(line)
                 except json.JSONDecodeError as error:
+                    if not strict:
+                        raise
                     undecodable = error
                     continue
                 if record.get("run_id") == str(parent_id):
-                    return Trace(record["spans"], parent_id=record.get("parent_id"))
-        if undecodable is not None:
-            raise undecodable
-        return None
+                    break
+            else:
+                if undecodable is not None:
+                    raise undecodable
+                return None
+        return Trace(record["spans"], parent_id=record.get("parent_id"))
 
     @classmethod
     @override
@@ -207,46 +209,51 @@ class JsonlTracingProvider(TracingProvider):
         """
         if parent_id is None:
             return True
+        return await asyncio.to_thread(cls._claim, parent_id, approval_id, run_id)
+
+    @classmethod
+    @override
+    def claim_interaction(cls, parent_id: str, interaction_id: str, run_id: str) -> bool:
+        return cls._claim(parent_id, f"interaction:{interaction_id}", run_id)
+
+    @classmethod
+    def _claim(cls, parent_id: str, approval_id: str, run_id: str) -> bool:
         if cls._path is None:
             raise RuntimeError(
                 "JsonlTracingProvider._path is not set. "
                 "Use JsonlTracingProvider.configured(path=Path(...)) to create a configured provider."
             )
+        claims_path = cls._approval_claims_path()
+        lock_path = cls._approval_claims_lock_path()
+        claims_path.parent.mkdir(parents=True, exist_ok=True)
+        lock_path.parent.mkdir(parents=True, exist_ok=True)
 
-        def _claim() -> bool:
-            claims_path = cls._approval_claims_path()
-            lock_path = cls._approval_claims_lock_path()
-            claims_path.parent.mkdir(parents=True, exist_ok=True)
-            lock_path.parent.mkdir(parents=True, exist_ok=True)
+        with _locked(lock_path.open("a+", encoding="utf-8")):
+            try:
+                claims = json.loads(claims_path.read_text(encoding="utf-8"))
+            except FileNotFoundError:
+                claims = {}
 
-            with lock_path.open("a+", encoding="utf-8") as lock_file, _file_lock(lock_file):
-                try:
-                    claims = json.loads(claims_path.read_text(encoding="utf-8")) if claims_path.exists() else {}
-                except json.JSONDecodeError:
-                    claims = {}
+            key = f"{parent_id}:{approval_id}"
+            existing = claims.get(key)
+            if existing is not None:
+                return existing.get("claimed_by_run_id") == run_id
 
-                key = f"{parent_id}:{approval_id}"
-                existing = claims.get(key)
-                if existing is not None:
-                    return existing.get("claimed_by_run_id") == run_id
-
-                claims[key] = {
-                    "parent_id": parent_id,
-                    "approval_id": approval_id,
-                    "claimed_by_run_id": run_id,
-                    "claimed_at": int(time.time() * 1000),
-                }
-                tmp_path = claims_path.with_suffix(claims_path.suffix + ".tmp")
-                tmp_path.write_text(json.dumps(claims, sort_keys=True), encoding="utf-8")
-                tmp_path.replace(claims_path)
-                return True
-
-        return await asyncio.to_thread(_claim)
+            claims[key] = {
+                "parent_id": parent_id,
+                "approval_id": approval_id,
+                "claimed_by_run_id": run_id,
+                "claimed_at": int(time.time() * 1000),
+            }
+            tmp_path = claims_path.with_suffix(claims_path.suffix + ".tmp")
+            tmp_path.write_text(json.dumps(claims, sort_keys=True), encoding="utf-8")
+            tmp_path.replace(claims_path)
+            return True
 
     @classmethod
     @override
     async def _store(cls, run_context: "RunContext") -> None:
-        """Append the current run's trace as a JSON line.
+        """Insert or replace the run snapshot under one file lock.
 
         Raises:
             RuntimeError: If ``_path`` has not been set via ``configured()``.
@@ -264,19 +271,19 @@ class JsonlTracingProvider(TracingProvider):
         }
         new_line = json.dumps(new_record, default=str) + "\n"
         async with cls._get_lock():
-            # Update existing record if present, otherwise append — mirrors the
-            # InMemoryTracingProvider dict overwrite behaviour. Providers emit
-            # intermediate snapshots on each span completion, so we keep only the
-            # latest (most complete) state per run_id, preventing file bloat.
-            if cls._path.exists():
-                lines = cls._path.read_text(encoding="utf-8").splitlines(keepends=True)
+            # Keep the same inode from open through flush. A second writer may already have it
+            # open, waiting for the lock. Replacing the path would let it write to an old copy.
+            with _locked(cls._path.open("a+", encoding="utf-8", buffering=1024)) as file:
+                file.seek(0)
+                lines = file.read().splitlines(keepends=True)
                 for i, line in enumerate(lines):
                     try:
                         if json.loads(line).get("run_id") == run_id:
                             lines[i] = new_line
-                            cls._path.write_text("".join(lines), encoding="utf-8")
-                            return
+                            new_line = "".join(lines)
+                            file.truncate(0)
+                            break
                     except json.JSONDecodeError:
                         continue
-            with cls._path.open("a", encoding="utf-8") as f:
-                f.write(new_line)
+                file.write(new_line)
+                file.flush()  # Publish before unlocking, including on an append.

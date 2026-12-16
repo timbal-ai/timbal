@@ -292,6 +292,95 @@ class TestBufferingDecision:
 
 
 class TestStreamScrubber:
+    @pytest.mark.parametrize("chunk_size", [1, 4, 8, 17, 256])
+    @pytest.mark.parametrize("redaction", ["mask", "hash", "placeholder"])
+    def test_release_never_divides_a_match(self, chunk_size, redaction):
+        from timbal.guardrails import DetectPII
+
+        rail = DetectPII(types=["ssn"], redaction=redaction, scrub_window=16)
+        raw = "x123-45-6789y 123-45-6789 and 123-45-6789 " + "safe " * 12
+        scrubber = StreamScrubber([rail])
+        live = "".join(scrubber.feed(raw[i : i + chunk_size]) for i in range(0, len(raw), chunk_size))
+        assert live.startswith("x123-45-6789y ")
+        assert live + scrubber.flush() == rail.scrub(raw)
+        assert scrubber.flush() == ""
+
+    def test_long_clean_stream_has_bounded_release_gaps_and_scan_size(self):
+        from timbal.guardrails import DetectPII
+
+        scans = []
+
+        class Recording(DetectPII):
+            def detect(self, text):
+                scans.append(len(text))
+                return super().detect(text)
+
+        rail = Recording(types=["ssn"])
+        scrubber = StreamScrubber([rail])
+        releases = []
+        output = []
+        for end in range(8, 65537, 8):
+            part = scrubber.feed("abcdefgh")
+            if part:
+                releases.append(end)
+                output.append(part)
+        tail = scrubber.flush()
+        assert "".join(output) + tail == "abcdefgh" * 8192
+        assert releases[0] == rail.scrub_window + 8
+        assert max(b - a for a, b in zip(releases, releases[1:], strict=False)) <= 64
+        assert len(tail) <= rail.scrub_window + 64
+        assert max(scans) <= 2 * rail.scrub_window + 64
+
+    @pytest.mark.parametrize("width", [1, 7, 64, 129])
+    def test_long_stream_retains_boundaries_and_never_rescans_replacements(self, width):
+        from timbal.guardrails import DetectPII
+
+        rail = DetectPII(types=["ssn"], scrub_window=16)
+        raw = ("x123-45-6789z 123-45-6789 ok " * 111) + "123-45-6789"
+        scrubber = StreamScrubber([rail])
+        output = "".join(scrubber.feed(raw[i : i + width]) for i in range(0, len(raw), width))
+        assert output + scrubber.flush() == rail.scrub(raw)
+
+    def test_next_rail_checks_across_a_replacement_boundary(self):
+        first = _WordRail(name="first", word="bad", scrub_window=8)
+        second = _WordRail(name="second", word="[REDACTED_BAD] tail", scrub_window=24)
+        raw = "head bad tail " + "ok " * 25
+        scrubber = StreamScrubber([first, second])
+        live = "".join(scrubber.feed(c) for c in raw)
+        assert live
+        assert live + scrubber.flush() == second.scrub(first.scrub(raw))
+        assert scrubber.feed("bad") + scrubber.flush() == first.scrub("bad")
+
+    def test_anchored_and_overlapping_keywords_use_the_original_left_context(self):
+        from timbal.guardrails import KeywordGuard
+
+        rail = KeywordGuard(banned=[r"^start", "abc", "bcde"], scrub_window=6)
+        raw = "start " * 7 + "abcde " * 10
+        scrubber = StreamScrubber([rail])
+        live = "".join(scrubber.feed(c) for c in raw)
+        assert live
+        assert live + scrubber.flush() == rail.scrub(raw)
+
+    @pytest.mark.parametrize("words", [["aa"], ["aba"], ["aa", "aaa"]])
+    def test_rolling_window_preserves_non_overlapping_matches(self, words):
+        from timbal.guardrails import KeywordGuard
+
+        rail = KeywordGuard(banned=words, scrub_window=7)
+        raw = words[0] * 301
+        scrubber = StreamScrubber([rail])
+        live = "".join(scrubber.feed(raw[i : i + 13]) for i in range(0, len(raw), 13))
+        assert live and live + scrubber.flush() == rail.scrub(raw)
+
+    def test_custom_scrub_waits_for_the_whole_block(self):
+        class WholeBlock(_WordRail):
+            def scrub(self, text):
+                return text.upper().replace("BAD", "OK")
+
+        scrubber = StreamScrubber([WholeBlock(scrub_window=4)])
+        assert scrubber.feed("say ba") == ""
+        assert scrubber.feed("d now") == ""
+        assert scrubber.flush() == "SAY OK NOW"
+
     def test_pattern_spanning_chunk_boundary_is_caught(self):
         rail = _WordRail(word="secretword", action="redact", scrub_window=32)
         scrubber = StreamScrubber([rail])

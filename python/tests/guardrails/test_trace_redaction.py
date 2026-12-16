@@ -156,6 +156,35 @@ class TestProviderIntegration:
                     "dynamic": live.dynamic.replace("ada@example.com", "[REDACTED_EMAIL]"),
                 }
 
+    async def test_custom_redactor_and_exporter_share_only_serialized_io(self):
+        from timbal.state import RunContext
+        from timbal.state.tracing.span import Span
+
+        class LiveClient:
+            def __deepcopy__(self, _memo):
+                raise AssertionError("Raw objects should stay in the live run")
+
+        def scrub(value):
+            if isinstance(value, dict) and "nested" in value:
+                value["nested"][0] = "masked"
+            return value
+
+        exporter = _CapturingExporter()
+        provider = InMemoryTracingProvider.configured(_storage={}, _trace_redactor=scrub, _exporters=[exporter])
+        ctx = RunContext(tracing_provider=provider)
+        span = Span(path="worker", call_id="call", t0=0, input=LiveClient(), output=LiveClient())
+        span._input_dump = {"nested": ["raw input"]}
+        span._output_dump = {"nested": ["raw output"]}
+        ctx._trace["call"] = span
+        await provider.put(ctx)
+
+        assert span._input_dump == {"nested": ["raw input"]}
+        assert span._output_dump == {"nested": ["raw output"]}
+        for trace in (provider._storage[ctx.id], exporter.traces[-1]):
+            saved = trace["call"]
+            assert saved.input == saved.model_dump()["input"] == {"nested": ["masked"]}
+            assert saved.output == saved.model_dump()["output"] == {"nested": ["masked"]}
+
     @pytest.mark.asyncio
     async def test_no_redactor_stores_raw(self, tmp_path):
         provider = JsonlTracingProvider.configured(_path=tmp_path / "raw.jsonl")

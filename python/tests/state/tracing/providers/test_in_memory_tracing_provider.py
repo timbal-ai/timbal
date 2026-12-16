@@ -76,6 +76,21 @@ class TestInMemoryTracingProvider:
             await provider.put(_make_run_context(provider, f"run-{i}"))
         assert len(provider._storage) == 5
 
+    async def test_claims_belong_to_the_original_run_and_store(self):
+        provider = InMemoryTracingProvider.configured(_storage={})
+        sibling = provider.configured(_exporters=[])
+        isolated = InMemoryTracingProvider.configured(_storage={})
+
+        assert await provider.claim_approval("pause", "card", "first")
+        await provider.put(_make_run_context(provider, "pause"))  # A late save cannot reopen the gate.
+        assert await sibling.claim_approval("pause", "card", "first")  # Same claimant can retry.
+        assert not await sibling.claim_approval("pause", "card", "second")
+        assert await sibling.claim_approval("other", "card", "second")
+        assert await sibling.claim_approval("pause", "other", "second")
+        assert await isolated.claim_approval("pause", "card", "second")
+        assert await provider.claim_approval(None, "card", "first")
+        assert await provider.claim_approval(None, "card", "second")
+
     @pytest.mark.asyncio
     async def test_real_agent_run_intermediate_snapshots_last_wins(self):
         """An Agent run emits multiple _save_trace calls; InMemory must end up with

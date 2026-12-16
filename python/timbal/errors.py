@@ -193,6 +193,26 @@ class ApprovalStateUnreadable(TimbalError):
     """
 
 
+# Terminal resume outcomes take precedence over a pause from a sibling call.
+_STOP_REASONS = frozenset(
+    {
+        "cancelled",
+        "approval_already_claimed",
+        "interaction_already_claimed",
+        "resume_input_changed",
+    }
+)
+
+
+def _stop_reason(status: Any) -> str | None:
+    """Terminal resume decisions, for both live events and reloaded trace records."""
+    if isinstance(status, dict):
+        code, reason = status.get("code"), status.get("reason")
+    else:
+        code, reason = getattr(status, "code", None), getattr(status, "reason", None)
+    return reason if code == "cancelled" and reason in _STOP_REASONS else None
+
+
 class RunCancelled(TimbalError):
     """Control-flow signal: the run stops while resolving a pause, and nothing is fed back to the model.
 

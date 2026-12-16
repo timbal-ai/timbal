@@ -98,11 +98,18 @@ class CountingProvider(InMemoryTracingProvider):
     """Counts the runs the agent reads (``get``): a parent read on platform storage is a round trip."""
 
     reads = 0
+    claim_reads = 0
 
     @classmethod
     async def get(cls, run_context):
         CountingProvider.reads += 1
         return await super().get(run_context)
+
+    @classmethod
+    async def get_strict(cls, run_context):
+        # The gate checks claims separately from the session and history reads.
+        CountingProvider.claim_reads += 1
+        return await super().get_strict(run_context)
 
 
 def fresh(parent_id=None, provider=CountingProvider):
@@ -249,7 +256,7 @@ async def resume_with_the_apps_copy(make_agent, *, readable: bool, other_provide
         catalog.offered.clear()
         other.offered[:] = [second]
     fresh(parked.run_id if readable else "a-run-nobody-stored")
-    CountingProvider.reads = 0
+    CountingProvider.reads = CountingProvider.claim_reads = 0
     try:
         _, out = await binding.run(agent, resume={approval.approval_id: True})
     finally:
@@ -307,9 +314,12 @@ class TestTheApplicationsCopyOfThePausedTurn:
         """Checking the copy reuses what resolving the memory read of the paused run (the override), or is that
         read (the pre-hook, whose memory the agent does not resolve)."""
         await resume_with_the_apps_copy(plain, readable=readable, other_provider=False)
-        expected = CountingProvider.reads
+        assert CountingProvider.claim_reads == 1
+        expected = CountingProvider.reads - CountingProvider.claim_reads
         await resume_with_the_apps_copy(make_agent, readable=readable, other_provider=False)
-        assert CountingProvider.reads == expected
+        # With a missing parent the plain agent generates a new call. The copy is refused before its gate.
+        assert CountingProvider.claim_reads == int(readable)
+        assert CountingProvider.reads - CountingProvider.claim_reads == expected
 
 
 # The paused turn's assistant message, as the application keeps it (for an override that puts it back in place).

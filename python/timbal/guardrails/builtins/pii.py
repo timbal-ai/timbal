@@ -22,6 +22,9 @@ _PATTERNS: dict[str, re.Pattern] = {
     "url": re.compile(r"\bhttps?://[^\s<>\"']+", re.IGNORECASE),
 }
 
+# Most stream windows contain ordinary prose. Skip a scan only if the pattern cannot match.
+_REQUIRED_LITERAL = {"email": "@", "ssn": "-", "ip": ".", "url": "://"}
+
 PII_TYPES = tuple(_PATTERNS)
 
 
@@ -72,6 +75,9 @@ class DetectPII(Guardrail):
     def detect(self, text: str) -> list[GuardrailMatch]:
         matches: list[GuardrailMatch] = []
         for kind in self.types:
+            literal = _REQUIRED_LITERAL.get(kind)
+            if literal and literal not in text:
+                continue
             for m in _PATTERNS[kind].finditer(text):
                 if kind == "credit_card":
                     digits = re.sub(r"\D", "", m.group())

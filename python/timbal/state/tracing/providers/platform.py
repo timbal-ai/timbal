@@ -28,7 +28,7 @@ except ImportError:
 
 from .. import uploads
 from ..trace import Trace
-from .base import TracingProvider
+from .base import TracingProvider, _inputs_changed
 
 if TYPE_CHECKING:
     from ...config import PlatformConfig
@@ -1368,9 +1368,16 @@ def _shrink(trace: list) -> list:
         shrunk = walk(trace)
         if len(_encode(shrunk)) <= _SHRINK_TARGET_BYTES:
             break
-    root = next((s for s in shrunk if isinstance(s, dict) and s.get("parent_call_id") is None), None)
-    if root is not None:
-        root["metadata"] = {**(root.get("metadata") or {}), "trace_truncated": {"max_chars": cap, "strings_cut": cut}}
+    for original, stored in zip(trace, shrunk, strict=True):
+        if not isinstance(stored, dict) or stored.get("parent_call_id") is not None:
+            continue
+        metadata = {**(stored.get("metadata") or {}), "trace_truncated": {"max_chars": cap, "strings_cut": cut}}
+        # Redaction may already have changed the call before the platform rejected the trace.
+        if "memory" in stored:
+            changed = _inputs_changed(original["memory"], stored["memory"])
+            metadata["resume_input_changed"] = bool(metadata.get("resume_input_changed") or changed)
+        stored["metadata"] = metadata
+        break
     return shrunk
 
 
