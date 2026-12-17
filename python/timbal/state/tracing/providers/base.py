@@ -108,6 +108,10 @@ def _redacted_trace(trace: Trace, redact: Callable[[Any], Any]) -> Trace:
     if question_changed and out._root_call_id is not None:
         root = out[out._root_call_id]
         root.metadata = {**root.metadata, "resume_question_changed": True}
+    if trace._root_call_id is not None and "workflow_progress" in trace[trace._root_call_id].metadata:
+        from ....core._workflow_resume import check_redaction
+
+        check_redaction(trace, out)
     return out
 
 

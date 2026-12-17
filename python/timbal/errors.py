@@ -200,6 +200,7 @@ _STOP_REASONS = frozenset(
         "approval_already_claimed",
         "interaction_already_claimed",
         "resume_input_changed",
+        "workflow_resume_unavailable",
     }
 )
 

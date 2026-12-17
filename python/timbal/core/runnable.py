@@ -72,7 +72,7 @@ from ..types.events.delta import Custom, DeltaEvent, DeltaItem
 from ..types.message import Message
 from ..types.run_status import RunStatus
 from ..utils import dump, invalidate_message_dump_caches, sync_to_async_gen
-from ..utils.serialization import dump_trace
+from ..utils.serialization import dump_trace, dump_workflow
 from . import approval
 from .approval import _approval_id_for as _approval_id_for
 from .run_lifecycle import Invocation, inherit_answers
@@ -1953,7 +1953,12 @@ class Runnable(ABC, BaseModel):
 
             # Preserve the arguments before validation and any approval override.
             raw = span.input = await self._resolve_input_params(kwargs)
-            span._input_dump = await dump_trace(raw)
+            if raw and (
+                self.previous_steps is not None or (call.parent_id is None and span.metadata.get("type") == "Workflow")
+            ):
+                span._input_dump = await dump_workflow(raw, span)
+            else:
+                span._input_dump = await dump_trace(raw)
             try:
                 # Pydantic yields field pairs. Passing the model directly probes a possibly user-defined keys field.
                 params = dict(iter(self.params_model.model_validate(raw)))
@@ -2072,7 +2077,10 @@ class Runnable(ABC, BaseModel):
                 hook = self._execute_runtime_callable(self.post_hook, self._post_hook_is_coroutine)
                 await (hook if deadline is None else _await_until(hook, deadline, self._path, timeout))
                 invalidate_message_dump_caches(span.output)
-            span._output_dump = await dump(span.output)
+            if self.previous_steps is not None and type(span.output) in (dict, list):
+                span._output_dump = await dump_workflow(span.output, span, output=True)
+            else:
+                span._output_dump = await dump(span.output)
         except BaseException as err:
             closed = isinstance(err, GeneratorExit)
             await _stop_call(span, ctx, err, collector)
