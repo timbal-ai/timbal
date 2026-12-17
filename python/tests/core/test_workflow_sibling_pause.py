@@ -394,6 +394,46 @@ async def test_completed_input_checked_before_mutation(provider, kind, case):
         assert get_run_context()._trace.get_path("flow.issue")[0].output == {"payload": []}
 
 
+@pytest.mark.parametrize("where", ["input", "output"])
+@pytest.mark.parametrize("kind", ["counter", "defaultdict", "ordered", "list", "plain"])
+async def test_equal_but_lossy_nested_containers_are_not_replayed(provider, where, kind):
+    from collections import Counter, OrderedDict, defaultdict
+
+    class Rows(list):
+        pass
+
+    effects = []
+
+    def data():
+        item = {
+            "counter": Counter(x=1),
+            "defaultdict": defaultdict(int, x=1),
+            "ordered": OrderedDict(x=1),
+            "list": Rows([1]),
+            "plain": {"x": 1},
+        }[kind]
+        return {"rows": [item]}
+
+    def issue(batch: dict):
+        effects.append("issued")
+        return data() if where == "output" else len(batch["rows"])
+
+    def confirm():
+        span = get_run_context().step_span("issue")
+        batch = span.input["batch"] if where == "input" else span.output
+        effects.append(type(batch["rows"][0]))
+
+    flow = Workflow(name="flow", tracing_provider=provider)
+    flow.step(issue, batch=lambda: data() if where == "input" else {})
+    flow.step(Tool(handler=confirm, requires_approval=True), depends_on=["issue"])
+    first = await flow().collect()
+    result = await flow(parent_id=first.run_id, resume={answers(first)["confirm"]: True}).collect()
+    if kind == "plain":
+        assert result.status.code == "success" and effects == ["issued", dict]
+    else:
+        assert result.status.reason == "workflow_resume_unavailable" and effects == ["issued"]
+
+
 async def test_an_explicit_resume_cannot_restart_steps_when_the_parent_is_missing():
     effects = []
     provider = InMemoryTracingProvider.configured(_storage={})
