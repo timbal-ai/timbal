@@ -41,11 +41,18 @@ agent = Agent(
 
 ### Tool search
 
-`Tool(defer_loading=True)` keeps that tool's schema out of the model's context until the model looks for it. `Agent(tool_search=...)` is `"auto"` (default), `"client"`, or `"off"`.
+`Tool(defer_loading=True)` keeps a tool's schema out of the model's context until the model looks for it.
+`Agent(tool_search=...)` accepts `"auto"` (default), `"client"`, `"dispatch"` or `"off"`.
 
 With `"auto"`, Claude Opus, Sonnet, and Haiku 4.5 and later, and OpenAI gpt-5.4 and later on the Responses API, search natively: every tool is still sent, deferred ones flagged `defer_loading`, and the provider searches inside the same response. `TIMBAL_OPENAI_API=chat_completions` falls back to client search. Other models, a [`FallbackModel`](/agents#fallback-models), and `"client"` get a read-only `search_tools(query, limit=5)` tool. If a tool already has that name, it is named `find_tools` (then `load_tools`, then `search_deferred_tools`). Tools it finds stay loaded for the session. A deferred tool called by its exact name still runs. The agent's own readers are never deferred, and a [tool policy](#read-only-tools) is applied before deferral, so hidden tools are absent from the search catalog too.
 
 `Tool.search_group` groups deferred tools into one OpenAI namespace, so the model sees the group instead of every description until it searches. Without a group, OpenAI still sends each deferred tool's name and description. An [MCP server](/agents/mcp) sets the group to its `name`. A run that searches or loads a deferred tool records `metadata.tool_search` as `{mode, loaded, searches: [{query, loaded}]}`. When no tool is deferred, nothing changes; `tool_search="off"` sends every schema as well. Deferral pays off for large catalogs. A few KB of stable tools costs about the same with it off once cached. Native search leaves that prefix alone. Client search rewrites the tool list each time a tool loads, so the conversation is cached again.
+
+Use `tool_search="dispatch"` to keep the advertised tool list stable across searches. The model calls
+`search_tools(query)` to read matching schemas, then `call_tool(name, arguments)` to invoke a match. For example,
+after finding a deferred `get_weather`, the model can call `call_tool("get_weather", {"city": "Paris"})`.
+The target runs under its own name with its usual validation, guardrails, approvals and trace span. The tool
+policy still filters the catalog. A known name alone does not grant access to a tool excluded by policy.
 
 ### Custom Description
 
@@ -272,6 +279,14 @@ snowflake_mcp = MCPServer(
     auth=SnowflakeAuth(),
 )
 ```
+
+For resumable calls through Snowflake MCP in 3.0, use one server and auth instance per account and user.
+With an opaque OAuth token or programmatic access token, supply the stable Snowflake user from a trusted
+credential mapping, for example through `SnowflakeAuth(user=...)` or `SNOWFLAKE_USER`. The SDK cannot
+verify the owner of an opaque token from the token alone. Verify that mapping when credentials refresh.
+
+If the account, host, user or authentication method changes, create a new server and auth instance
+and request a fresh decision. Never let a caller supply a different user's identity on resume.
 
 ## Agent as a Tool
 

@@ -230,6 +230,21 @@ Set `memory_compaction_ratio=0.0` to always compact, or `1.0` to effectively dis
 
 Offloading and compaction compose cleanly: offloaded placeholders are small, so they push utilization down and compaction triggers later or never; `compact_tool_results` keeps offloaded placeholders intact by default so their handles stay dereferenceable; and `summarize` writes its canonical record to the same store, readable back through the same `read_offloaded` tool.
 
+### Prepare a shorter history in the background
+
+If summarization makes the next turn slow, set `memory_compaction_prepare_ratio` to a number above zero and
+below `memory_compaction_ratio`. For example, with ratios of `0.60` and `0.75`, the agent can start preparing
+at 60% utilization while the conversation continues. Preparation is off by default.
+
+The compactor works on a copy. Between steps the agent can replace the part it prepared if that history still
+matches, keeping newer messages and pending tool calls. A finished turn can save prepared history in session data
+for the next turn. If that turn still fits, it can start without waiting for unfinished work. At the higher
+threshold the agent waits for applicable work in progress. A stale or failed preparation leaves the original
+history available for normal compaction.
+
+Look for `background: true` in the span's `metadata.compaction` when a prepared result was applied. A summarizer
+may spend tokens even if the user never sends another message.
+
 ## Built-in Strategies
 
 Import strategies from `timbal.core.memory_compaction`.
