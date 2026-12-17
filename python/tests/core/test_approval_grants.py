@@ -278,6 +278,31 @@ async def _session_of(out: OutputEvent, tracing_provider=None) -> dict:
 
 
 class TestSessionGrantInAgent:
+    @pytest.mark.parametrize("remove", [False, True])
+    async def test_a_redacted_session_uses_only_the_stored_grants(self, remove):
+        from timbal.state.tracing.providers import InMemoryTracingProvider
+
+        def redact(value):
+            if remove and isinstance(value, dict):
+                value.pop(APPROVAL_GRANTS_SESSION_KEY, None)
+            return value
+
+        agent = Agent(
+            name="bot",
+            model=TestModel(responses=[_tool_call("write", {}), "done", _tool_call("write", {}), "done"]),
+            tools=[Tool(name="write", handler=lambda: "ok", requires_approval=True)],
+            tracing_provider=InMemoryTracingProvider.configured(_storage={}, _trace_redactor=redact),
+        )
+        events = [e async for e in agent(prompt="go")]
+        card = _approval_event(events)
+        resumed = await agent(
+            prompt="go", parent_id=_final(events).run_id, resume={card.approval_id: REMEMBER}
+        ).collect()
+        assert resumed.status.code == "success"
+        later = [e async for e in agent(prompt="again", parent_id=resumed.run_id)]
+        assert (_approval_event(later) is not None) == remove
+        assert _final(later).status.code == ("cancelled" if remove else "success")
+
     async def test_agent_stops_carding_the_tool_after_remember(self):
         def rm(path: str) -> str:
             """Remove a path."""
@@ -621,3 +646,23 @@ def test_resolution_scope_is_validated(scope: str):
 def test_resolution_rejects_unknown_scope():
     with pytest.raises(ValueError):
         ApprovalResolution(approved=True, scope="galaxy")
+
+
+@pytest.mark.parametrize("redacted", [False, True])
+async def test_new_session_grant_cannot_authorize_an_existing_sibling(redacted):
+    from timbal.state.tracing.providers import InMemoryTracingProvider
+
+    store = InMemoryTracingProvider.configured(_storage={}, _trace_redactor=(lambda value: value) if redacted else None)
+    a, b = [Tool(name=name, handler=lambda: "ok", requires_approval=True, tracing_provider=store) for name in "ab"]
+
+    async def grant(tool, parent):
+        pending = [event async for event in tool(parent_id=parent)]
+        return await tool(
+            parent_id=_final(pending).run_id, resume={_approval_event(pending).approval_id: REMEMBER}
+        ).collect()
+
+    parent = await grant(a, None)
+    branch = await grant(b, parent.run_id)
+    assert (await b(parent_id=branch.run_id).collect()).status.code == "success"
+    sibling = await b(parent_id=parent.run_id).collect()
+    assert sibling.status.reason == "approval_required"

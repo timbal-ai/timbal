@@ -261,7 +261,7 @@ class PeerMembership:
         self.directory.leave(self.name, membership=self)
 
     def tool(self, agent: Agent, name: str = SEND_TO_AGENT_NAME) -> Tool:
-        """``send_to_agent`` for ``agent``, under ``name`` (the agent picks it: see ``Agent._with_peer_tool``).
+        """``send_to_agent`` for ``agent``, under ``name`` (the agent picks it: see ``BuiltinTools.offer``).
 
         Rebuilt only when the directory changes (its description lists the peers): the prompt cache holds.
         """
@@ -330,7 +330,7 @@ class PeerMembership:
             handler=send_to_agent,
         )
         tool.nest(agent._path)
-        # One of the agent's own (``_note_pause``): a call that waits keeps this tool, not one of the same name.
+        # One of the agent's own (``resume.note_pause``): a call that waits keeps this tool, not one of the same name.
         tool._builtin = SEND_TO_AGENT_NAME
         # Its ``tool_args`` rails screen what the agent sends, as for any of its calls (a block, an approval).
         agent._wire_tool_guardrails(tool)
@@ -470,7 +470,7 @@ class AgentDirectory:
         accepts: Accepts = None,
     ) -> PeerMembership:
         """Make ``session`` reachable as ``name``; its root agent gains ``send_to_agent`` (another name if one of
-        its tools has that one, see ``Agent._with_peer_tool``). Left on ``close()``."""
+        its tools has that one, see ``BuiltinTools.offer``). Left on ``close()``."""
         name = _check_name(name)
         membership = PeerMembership(self, name, session, description=description, accepts=accepts)
         with _LOCK:

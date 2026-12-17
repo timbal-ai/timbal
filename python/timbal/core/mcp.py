@@ -2055,12 +2055,15 @@ class MCPServer(ToolSet):
         if self.service is not None:
             _, _, fingerprint = self._project_target()
             return ("mcp", self.name, self.transport, self.service, fingerprint)
-        return self._configured_identity()
+        configured = self._configured_identity()
+        principal = _safe_get(self.auth, "_prepared_principal")
+        return (*configured, principal) if isinstance(principal, tuple) else configured
 
     def _previous_provider_identity(self) -> tuple | None:
-        # Older project calls recorded only the service configuration. A match permits asking for approval on
-        # the current route. It cannot authorize execution under the current credential.
-        return self._configured_identity() if self.service is not None else None
+        # Configuration alone cannot authorize a call against a newly identified route or account.
+        if self.service is not None or isinstance(_safe_get(self.auth, "_prepared_principal"), tuple):
+            return self._configured_identity()
+        return None
 
     def _configured_identity(self) -> tuple:
         return (

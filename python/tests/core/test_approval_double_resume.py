@@ -1,17 +1,17 @@
 # ruff: noqa: ARG001, ARG005 — test handlers declare params for schema, do not consume them
 """Double-resume protection for approval gates.
 
-The dangerous race is:
+The same race can happen in one process or across workers:
 
-    1. process A hits approval_required and persists the parent trace
+    1. a run hits approval_required and persists the parent trace
     2. two queue workers both receive the same approval_id
     3. both call the runnable with parent_id=<gate_run_id> and approved=True
 
-Without a durable claim on ``(parent_id, approval_id)``, both workers execute
+Without an atomic claim on ``(parent_id, approval_id)``, both workers execute
 the gated handler. For irreversible tools (charge card, delete data, deploy)
 that defeats the point of HITL.
 
-These tests pin the provider contract for durable tracing providers:
+These tests pin the claim contract within each provider's scope:
 
 - first resume claims the approval and executes
 - later/concurrent duplicate resumes stop before the handler
@@ -28,8 +28,10 @@ from pathlib import Path
 import pytest
 from timbal import Agent, Tool
 from timbal.core.test_model import TestModel
+from timbal.state.tracing.providers.in_memory import InMemoryTracingProvider
 from timbal.state.tracing.providers.jsonl import JsonlTracingProvider
 from timbal.state.tracing.providers.sqlite import SqliteTracingProvider
+from timbal.types.approval import Cancel
 from timbal.types.content import ToolUseContent
 from timbal.types.events import ApprovalEvent, OutputEvent
 from timbal.types.message import Message
@@ -42,8 +44,10 @@ class _Backend:
         self.provider = provider
 
 
-@pytest.fixture(params=["jsonl", "sqlite"])
+@pytest.fixture(params=["memory", "jsonl", "sqlite"])
 def backend(request, tmp_path) -> _Backend:
+    if request.param == "memory":
+        return _Backend("memory", tmp_path, InMemoryTracingProvider.configured(_storage={}))
     if request.param == "jsonl":
         path = tmp_path / "traces.jsonl"
         return _Backend("jsonl", path, JsonlTracingProvider.configured(_path=path))
@@ -60,6 +64,8 @@ def _final_output(events) -> OutputEvent:
 
 
 def _claim_count(backend: _Backend) -> int:
+    if backend.name == "memory":
+        return len(backend.provider._approval_claims)
     if backend.name == "jsonl":
         claims_path = backend.path.with_suffix(backend.path.suffix + ".approval_claims.json")
         if not claims_path.exists():
@@ -147,13 +153,12 @@ class TestDirectToolDoubleResume:
         assert _claim_count(backend) == 1
 
 
-class TestCancelClaim:
+class TestRefusalClaim:
     @pytest.mark.asyncio
-    async def test_cancel_claims_so_a_later_approve_cannot_run_handler(self, backend):
-        """A cancel and an approve racing on two workers must not both win:
-        the cancel claims the gate, so the later approve stops before the handler."""
-        from timbal.types.approval import Cancel
-
+    @pytest.mark.parametrize(
+        "decision, reason", [(Cancel(reason="user bailed"), "cancelled"), (False, "approval_denied")]
+    )
+    async def test_a_later_approval_cannot_override_a_refusal(self, backend, decision, reason):
         calls: list[int] = []
 
         def charge(amount: int) -> str:
@@ -174,7 +179,7 @@ class TestCancelClaim:
         first = await tool(
             amount=100,
             parent_id=parent_id,
-            resume={approval.approval_id: Cancel(reason="user bailed")},
+            resume={approval.approval_id: decision},
         ).collect()
         second = await tool(
             amount=100,
@@ -183,10 +188,10 @@ class TestCancelClaim:
         ).collect()
 
         assert first.status.code == "cancelled"
-        assert first.status.reason == "cancelled"
+        assert first.status.reason == reason
         assert second.status.code == "cancelled"
         assert second.status.reason == "approval_already_claimed"
-        assert calls == [], "cancel claimed the gate; the later approve must not execute"
+        assert calls == []
         assert _claim_count(backend) == 1
 
 
@@ -196,8 +201,8 @@ class TestAgentToolDoubleResume:
     async def test_reissued_legacy_cards_share_the_original_claim(self, backend, monkeypatch, reviewed):
         import hashlib
 
-        from timbal.core import agent as agent_module
         from timbal.core import approval as approval_gate
+        from timbal.core import tool_catalog
 
         from .test_paused_call_binding import Catalog, call
 
@@ -215,7 +220,7 @@ class TestAgentToolDoubleResume:
         with monkeypatch.context() as legacy:
             ordered = json.dumps(catalog._provider_identity(), separators=(",", ":"))
             old_key = hashlib.sha256(ordered.encode()).hexdigest()[:16]
-            legacy.setattr(agent_module, "_provider_keys", lambda _: (old_key, old_key, False))
+            legacy.setattr(tool_catalog, "_provider_keys", lambda _: (old_key, old_key, False))
             legacy.setattr(approval_gate, "_call_bindings", lambda *_: None)
             events = [event async for event in agent(prompt="status")]
         old_card = _approval_event(events)
@@ -239,6 +244,47 @@ class TestAgentToolDoubleResume:
         assert lost.status.reason == "approval_already_claimed"
         assert not await backend.provider.claim_approval(old_card.run_id, old_card.approval_id, "legacy-worker")
         assert _claim_count(backend) == 1
+
+    @pytest.mark.asyncio
+    async def test_lost_claim_takes_priority_over_a_pause_but_waits_for_the_winner(self, backend):
+        release = asyncio.Event()
+        charged = []
+
+        async def charge(amount: int) -> str:
+            await release.wait()
+            charged.append(amount)
+            return "paid"
+
+        batch = Message(
+            role="assistant",
+            content=[ToolUseContent(id=f"c{n}", name="charge", input={"amount": n}) for n in (1, 2, 3)],
+            stop_reason="tool_use",
+        )
+        model = TestModel(responses=[batch, "done"])
+        agent = Agent(
+            name="agent",
+            model=model,
+            tools=[Tool(handler=charge, requires_approval=True)],
+            tracing_provider=backend.provider,
+        )
+        events = [event async for event in agent(prompt="pay")]
+        cards = {e.input["amount"]: e.approval_id for e in events if isinstance(e, ApprovalEvent)}
+        parent = _final_output(events).run_id
+        assert await backend.provider.claim_approval(parent, cards[2], "another-run")
+
+        # We won the first gate, lost the second, and still need an answer for the third.
+        reasons = set()
+        async with asyncio.timeout(10):
+            async for event in agent(prompt="pay", parent_id=parent, resume={cards[1]: True, cards[2]: True}):
+                if isinstance(event, OutputEvent) and event.path == "agent.charge":
+                    reasons.add(event.status.reason)
+                    if {"approval_required", "approval_already_claimed"} <= reasons:
+                        release.set()
+
+        assert (event.status.code, event.status.reason) == ("cancelled", "approval_already_claimed")
+        assert charged == [1]
+        assert model.call_count == 1
+        assert _claim_count(backend) == 2
 
     @pytest.mark.asyncio
     async def test_duplicate_agent_resume_does_not_execute_tool_twice(self, backend):

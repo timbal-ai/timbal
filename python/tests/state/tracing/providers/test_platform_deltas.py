@@ -24,6 +24,7 @@ from timbal.state.tracing import uploads
 from timbal.state.tracing.providers import platform as platform_module
 from timbal.state.tracing.providers.platform import DELTA_MEDIA_TYPE, PlatformTracingProvider
 from timbal.types.content import ToolUseContent
+from timbal.types.events import ApprovalEvent
 from timbal.types.message import Message
 
 CONFIG = PlatformConfig(
@@ -808,6 +809,55 @@ class TestSingleFlight:
         assert all(p["kind"] == "full" for p in server.patches[-2:])  # whole from the refusal on
 
 
+@pytest.mark.parametrize("cut_argument", [True, False])
+async def test_resume_after_413_only_runs_with_intact_pending_input(monkeypatch, cut_argument):
+    """The server rejects the original trace. Read its smaller replacement from another worker."""
+    monkeypatch.setattr(platform_module, "_SHRINK_TARGET_BYTES", 100_000)
+    server = FakePlatform(limit=150_000)
+    provider = PlatformTracingProvider.configured(platform_config=CONFIG)
+    large = "x" * 200_000
+    text = large if cut_argument else "keep"
+    effects = []
+
+    def send(document: str):
+        effects.append(len(document))
+        return "sent"
+
+    call = ToolUseContent(id="c", name="send", input={"document": text})
+    model = TestModel(responses=[Message(role="assistant", content=[call], stop_reason="tool_use"), "done"])
+    bot = Agent(
+        name="bot",
+        model=model,
+        tools=[Tool(handler=send, requires_approval=lambda document: document == text)],
+        tracing_provider=provider,
+    )
+
+    async def turn(parent_id=None, **kwargs):
+        ctx = RunContext(tracing_provider=provider, parent_id=parent_id)
+        ctx.platform_config = CONFIG
+        set_run_context(ctx)
+        return [event async for event in bot(prompt="go" if cut_argument else large, **kwargs)]
+
+    with patch("timbal.platform.utils._request", server.request):
+        events = await turn()
+        assert events[-1].status.reason == "approval_required" and not effects
+        card = next(e for e in events if isinstance(e, ApprovalEvent))
+        stored = server.runs[events[-1].run_id]["trace"]
+        root = next(s for s in stored if s["parent_call_id"] is None)
+        assert root["metadata"]["trace_truncated"]["strings_cut"] > 0
+        data = root["memory"][-1]["content"][0]["input"]["document"]
+        assert ("characters cut" in data) == cut_argument
+        PlatformTracingProvider._recent.clear()
+        retry = await turn(events[-1].run_id, resume={card.approval_id: True})
+    if cut_argument:
+        assert not effects
+        assert retry[-1].status.reason == "resume_input_changed"
+        assert model.call_count == 1
+    else:
+        assert retry[-1].status.code == "success"
+        assert effects == [len(text)]
+
+
 class TestShutdownFlush:
     async def test_saves_owed_land_before_shutdown_ends(self, monkeypatch):
         monkeypatch.setattr(PlatformTracingProvider, "_stall_s", 60.0)
@@ -1268,3 +1318,59 @@ class TestChatSessionOverDeltas:
         users = [m for m in root["memory"] if m["role"] == "user"]
         assert len(users) == 2  # the first turn's prompt came back from the platform
         assert all(p["kind"] == "delta" for p in server.patches)
+
+
+@pytest.mark.parametrize("workflow", [False, True])
+@pytest.mark.parametrize("redacted", [False, True])
+async def test_resume_projection_can_omit_question_spans(workflow, redacted):
+    """Only a changed claim key should stop a question on a projected platform read."""
+    from timbal import Workflow, suspend
+    from timbal.types.events import InteractionEvent
+
+    reads, effects = [], []
+
+    class ProjectedPlatform(FakePlatform):
+        def _headers(self):
+            return {**super()._headers(), "X-Timbal-Select": "resume"}
+
+        async def request(self, method, path, params=None, **kwargs):
+            result = await super().request(method, path, **kwargs)
+            if method == "GET":
+                reads.append(params)
+                if params == {"select": "resume"}:
+                    data = result.json()
+                    data["trace"] = [s for s in data["trace"] if s["parent_call_id"] is None or "memory" in s]
+                    assert all("suspension" not in s["metadata"] for s in data["trace"])
+            return result
+
+    def redact(value):
+        if isinstance(value, dict):
+            value.pop("suspension", None)
+        return value
+
+    def ask():
+        effects.append(suspend({"question": "Name?"}))
+        return "ok"
+
+    provider = PlatformTracingProvider.configured(platform_config=CONFIG, _trace_redactor=redact if redacted else None)
+    if workflow:
+        runnable = Workflow(name="flow", tracing_provider=provider).step(ask)
+    else:
+        call = ToolUseContent(id="q", name="ask", input={})
+        model = TestModel(responses=[Message(role="assistant", content=[call], stop_reason="tool_use"), "done"])
+        runnable = Agent(name="bot", model=model, tools=[ask], tracing_provider=provider)
+
+    with patch("timbal.platform.utils._request", ProjectedPlatform().request):
+        events = [event async for event in runnable(prompt="go")]
+        key = next(e.interaction_id for e in events if isinstance(e, InteractionEvent))
+        PlatformTracingProvider._recent.clear()
+        set_run_context(None)
+        result = await runnable(prompt="go", parent_id=events[-1].run_id, resume={key: "Ada"}).collect()
+
+    # Stay within the usual session read and, for an agent, its memory read.
+    assert 1 <= len(reads) <= (1 if workflow else 2)
+    assert all(params == {"select": "resume"} for params in reads)
+    if redacted:
+        assert result.status.reason == "resume_input_changed" and not effects
+    else:
+        assert result.status.code == "success" and effects == ["Ada"]

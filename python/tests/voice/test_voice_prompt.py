@@ -133,28 +133,32 @@ async def _silent():
 class TestRepinKeepsVoiceFacts:
     @pytest.mark.asyncio
     async def test_a_mid_turn_repin_keeps_the_per_turn_suffix(self, monkeypatch: pytest.MonkeyPatch):
-        """A compaction inside the turn re-pins the sections: the calls after it keep the voice facts, and the
-        pin's key note, after the sections."""
-        from timbal.core.agent import Agent as AgentCls
+        """After compaction the new section is static and the voice facts and key remain dynamic."""
         from timbal.core.memory_compaction import keep_last_n_messages
+        from timbal.state.tracing.providers import InMemoryTracingProvider
         from timbal.types.content import ToolUseContent
         from timbal.types.message import Message
 
-        def lookup(x: str) -> str:
-            return "ok"
+        # The tool result forces compaction between the two model calls, dropping the section update.
+        monkeypatch.setattr("timbal.core.agent.get_context_window", lambda _model: 1_000)
+        sections = {"role": "You are Ada."}
 
-        model = TestModel(
-            responses=[
-                Message(role="assistant", content=[ToolUseContent(id="t1", name="lookup", input={"x": "a"})]),
-                "done",
-            ]
-        )
+        def lookup() -> str:
+            return "x" * 4_000
+
+        def respond(messages):
+            if messages[-1].role == "user" and messages[-1].collect_text() == "look it up":
+                return Message(role="assistant", content=[ToolUseContent(id="t1", name="lookup", input={})])
+            return "done"
+
         agent = Agent(
             name="voice_assistant",
-            model=model,
+            model=TestModel(handler=respond),
             tools=[lookup],
-            system_prompt={"role": "You are Ada."},
-            memory_compaction=keep_last_n_messages(2),
+            system_prompt=lambda: dict(sections),
+            memory_compaction=keep_last_n_messages(1),
+            memory_compaction_ratio=0.75,
+            tracing_provider=InMemoryTracingProvider.configured(_storage={}),
         )
 
         class _Session:
@@ -166,31 +170,21 @@ class TestRepinKeepsVoiceFacts:
                 assert isinstance(prompt, SystemPrompt)
                 return SystemPrompt(static=prompt.static, dynamic=f"VOICE-FACTS\n\n{prompt.dynamic}")
 
-        seen: list = []
-        llm_cls = type(agent._llm)
-        original = llm_cls._stream
-
-        def spy(self, *args, **kwargs):
-            if self is agent._llm:  # the LLM is a Tool, like the lookup tool
-                seen.append(kwargs.get("system_prompt"))
-            return original(self, *args, **kwargs)
-
-        async def boundary(self, span, run_context, prepared):
-            span.memory = list(span.memory)  # a compaction rewrote the history
-            return prepared
-
-        monkeypatch.setattr(llm_cls, "_stream", spy)
-        monkeypatch.setattr(AgentCls, "_compaction_boundary", boundary)
-        # The compaction took an update note: the sections are pinned again.
-        monkeypatch.setattr(AgentCls, "_repin_if_untold", lambda self, state, sections, span, rc: state)
-
         token = _current_voice_session.set(_Session())
         try:
-            result = await agent(prompt="hi").collect()
+            first = await agent(prompt="hi").collect()
+            assert first.status.code == "success", first.error
+            sections["role"] = "You are Bea."
+            result = await agent(prompt="look it up", parent_id=first.run_id).collect()
         finally:
             _current_voice_session.reset(token)
 
         assert result.status.code == "success", result.error
-        assert len(seen) >= 2
-        assert all(isinstance(prompt, SystemPrompt) and prompt.dynamic.startswith("VOICE-FACTS") for prompt in seen), seen
-        assert all('key="' in prompt.dynamic and "key=" not in prompt.static for prompt in seen), seen
+        trace = get_run_context()._trace
+        assert trace[result.call_id].metadata["compaction"]["triggered"]
+        initial, rebuilt = [s.input["system_prompt"] for s in trace.values() if s.path == "voice_assistant.llm"]
+        for prompt in (initial, rebuilt):
+            assert isinstance(prompt, SystemPrompt)
+            assert prompt.dynamic.startswith("VOICE-FACTS") and "VOICE-FACTS" not in prompt.static
+            assert 'key="' in prompt.dynamic and "key=" not in prompt.static
+        assert "Ada" in initial.static and "Bea" in rebuilt.static
