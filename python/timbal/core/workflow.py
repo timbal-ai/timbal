@@ -31,16 +31,31 @@ class StepState(Enum):
 
 
 class StepStatus:
-    __slots__ = ("state", "done", "error", "signal")
+    __slots__ = ("state", "done", "error", "signal", "reusable", "_waiter")
 
     def __init__(self) -> None:
         self.state: StepState = StepState.PENDING
-        self.done: asyncio.Event = asyncio.Event()
+        self.reusable = True
+        self.done = False
+        self._waiter: asyncio.Event | None = None
         self.error: dict[str, Any] | None = None
         self.signal: BaseException | None = None
         """Deferred outcome signal recorded by _run_step: PauseRequired,
         RunCancelled, or the exception raised while streaming the step.
         Aggregated by handler() after the step finishes."""
+
+    async def wait(self) -> None:
+        # Linear steps and already-finished siblings need no event.
+        if self.done:
+            return
+        if self._waiter is None:
+            self._waiter = asyncio.Event()
+        await self._waiter.wait()
+
+    def finish(self) -> None:
+        self.done = True
+        if self._waiter is not None:
+            self._waiter.set()
 
 
 logger = structlog.get_logger("timbal.core.workflow")
@@ -284,11 +299,11 @@ class Workflow(Runnable):
         try:
             # Await for the completion of all ancestors. Sequential awaits are
             # equivalent to gather() for waiting on ALL events, without a task
-            # per dependency; the is_set() guard skips already-completed ones.
+            # per dependency. A completed step needs no waiter.
             for step_name in step.previous_steps:
                 dependency = statuses[step_name]
-                if not dependency.done.is_set():
-                    await dependency.done.wait()
+                if not dependency.done:
+                    await dependency.wait()
                 if dependency.state in (StepState.FAILED, StepState.BLOCKED):
                     # Distinguish failed prerequisites from conditional skips:
                     # joins may run after a when=False branch, but failures
@@ -299,7 +314,7 @@ class Workflow(Runnable):
             # This serves multiple purposes.
             # - It ensures that the step is not executed multiple times.
             # - It allows the step to be skipped from other steps, e.g. if a previous step failed.
-            if status.done.is_set():
+            if status.done:
                 logger.info(f"Skipping {step.name} as it's already marked as done.")
                 return
 
@@ -316,7 +331,6 @@ class Workflow(Runnable):
                     if not should_run:
                         logger.info(f"Skipping {step.name} because `when` condition returned False.")
                         status.state = StepState.SKIPPED
-                        status.done.set()
                         return
 
                 step_kwargs = {k: v for k, v in kwargs.items() if k not in step._default_runtime_params}
@@ -325,7 +339,6 @@ class Workflow(Runnable):
             except SpanNotFound as e:
                 logger.info(f"Skipping {step.name} because it needs span from skipped step {e.step_name}.")
                 status.state = StepState.SKIPPED
-                status.done.set()
                 return
 
             except Exception as e:
@@ -336,7 +349,6 @@ class Workflow(Runnable):
                     "message": str(e),
                     "traceback": traceback.format_exc(),
                 }
-                status.done.set()
                 return
 
             finally:
@@ -348,7 +360,7 @@ class Workflow(Runnable):
             try:
                 # Do-while: always run once, then decide whether to continue.
                 # Each iteration is a full _stream → its own span. Downstream
-                # waits on status.done, which fires after all iterations.
+                # waits until the step finishes all iterations.
                 # resolved_input is fixed across iterations; the step owns any
                 # cursor/accumulator state itself.
                 while True:
@@ -386,8 +398,18 @@ class Workflow(Runnable):
                             logger.info(f"Step {step.name} completed with error.")
                             status.state = StepState.FAILED
                             status.error = event.error
-                            status.done.set()
+                            status.finish()
                             return
+
+                        # A dependent can mutate the live result. Check the original snapshot now,
+                        # then validate JSON types and redaction only if the workflow actually pauses.
+                        status.reusable = True
+                        if type(event.output) in (dict, list):
+                            try:
+                                status.reusable = event.output == event._output_dump
+                            except Exception:
+                                # A custom value can refuse equality. It still works in a live workflow.
+                                status.reusable = False
 
                     handler_events = None
                     iteration += 1
@@ -419,11 +441,8 @@ class Workflow(Runnable):
                 status.signal = e
                 return
             finally:
-                try:
-                    if handler_events is not None:
-                        await handler_events.aclose()
-                finally:
-                    status.done.set()
+                if handler_events is not None:
+                    await handler_events.aclose()
 
         except BaseException as e:
             # Catch BaseException subclasses that bypass the inner `except Exception`
@@ -437,13 +456,11 @@ class Workflow(Runnable):
                 type(e).__name__,
             )
             status.state = StepState.FAILED
-            if not status.done.is_set():
-                status.done.set()
             raise
 
         finally:
-            if not status.done.is_set():
-                status.done.set()
+            if not status.done:
+                status.finish()
 
     async def _enqueue_step_events(
         self,
@@ -502,6 +519,8 @@ class Workflow(Runnable):
         tool-multiplexing behaviour and prevents the first pause from cancelling
         later ones. Across a partial resume of a root workflow, completed steps
         supply their recorded results to dependents without running again.
+        A missing parent stops a root workflow even when re-asking without
+        answers. Omit the parent ID to start a new workflow.
         """
         context = get_run_context()
         statuses = {step_name: StepStatus() for step_name in self._steps.keys()}
@@ -513,8 +532,8 @@ class Workflow(Runnable):
             if restored:
                 for name in restored:
                     statuses[name].state = StepState.COMPLETED
-                    statuses[name].done.set()
-                remaining_steps = [step for step in remaining_steps if not statuses[step.name].done.is_set()]
+                    statuses[name].finish()
+                remaining_steps = [step for step in remaining_steps if not statuses[step.name].done]
 
         first_stop: RunCancelled | None = None
         first_pending_pause: PauseRequired | None = None

@@ -32,6 +32,26 @@ def _same_json(value: Any, stored: Any) -> bool:
     return (kind in (str, bool, int) or value is None) and value == stored
 
 
+def _plain_json(value: Any) -> bool:
+    """A mutable tree must survive the trace serializer without coercion."""
+    kind = type(value)
+    if kind is dict:
+        return all(type(k) is str and _plain_json(v) for k, v in value.items())
+    if kind is list:
+        return all(_plain_json(v) for v in value)
+    if kind is float:
+        return math.isfinite(value) and _dump_sync(value) == value
+    return kind in (str, bool, int) or value is None
+
+
+def _reusable(value: Any, snapshot: Any) -> bool:
+    # Downstream steps can edit a list or dict shared with an earlier span. Its trace snapshot
+    # still records the original value. Never use this relaxed check across a redaction boundary.
+    if type(value) in (dict, list) and type(value) is type(snapshot):
+        return _plain_json(value) and _plain_json(snapshot)
+    return _same_json(value, snapshot)
+
+
 def _graph(steps: dict) -> list:
     return [[name, type(step).__name__, sorted(step.previous_steps)] for name, step in steps.items()]
 
@@ -61,9 +81,11 @@ def record_progress(context: RunContext, workflow: Workflow, statuses: dict[str,
     messages = []
     # A missing or lossy result makes the whole checkpoint unsafe.
     root.metadata["workflow_progress"] = None
-    if not _same_json(root.input, root._input_dump):
+    if not _reusable(root.input, root._input_dump):
         return
     for name in completed:
+        if not statuses[name].reusable:
+            return
         span = by_path.get(steps[name]._path)
         # An audit-only span omits the result a dependent step would need.
         if span is None or span.status.code != "success" or span._trace_view is not None:
@@ -74,10 +96,13 @@ def record_progress(context: RunContext, workflow: Workflow, statuses: dict[str,
             messages.append(name)
             try:
                 # Read live blocks without using the cached dump or persisting files.
-                output = _dump_sync(Message.serialize(output))
+                if not _same_json(_dump_sync(Message.serialize(output)), span._output_dump):
+                    return
             except (_NeedsAsync, TypeError, ValueError):
                 return
-        if not _same_json(span.input, span._input_dump) or not _same_json(output, span._output_dump):
+        elif not _reusable(output, span._output_dump):
+            return
+        if not _reusable(span.input, span._input_dump):
             return
         calls[name] = span.call_id
     progress = {"graph": _graph(steps), "completed": calls}
@@ -121,11 +146,8 @@ async def restore_completed(context: RunContext, steps: dict) -> list[str]:
     if known is None or known[0] != context.parent_id:
         provider = context._tracing_provider
         trace = await provider.get_strict(context) if provider is not None else None
-        if trace is None:
-            if context._resume_values:
-                raise _unavailable()
-            return []
-        if trace._root_call_id is None:
+        # A parent-only call can re-ask a card. Starting from scratch could repeat an effect.
+        if trace is None or trace._root_call_id is None:
             raise _unavailable()
         context._remember_pauses(trace, trace[trace._root_call_id])
 

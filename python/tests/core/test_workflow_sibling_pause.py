@@ -293,6 +293,73 @@ async def test_a_partial_parent_read_must_recover_the_completed_step_before_disp
         assert result.status.reason == "workflow_resume_unavailable" and effects == ["a"]
 
 
+@pytest.mark.parametrize("kind", ["approval", "question"])
+async def test_missing_parent_cannot_repeat_an_effect_when_reasking(provider, kind, monkeypatch):
+    effects = []
+
+    def issue():
+        effects.append("issue")
+
+    def confirm():
+        if kind == "question":
+            suspend({"q": "Proceed?"})
+
+    flow = Workflow(name="flow", tracing_provider=provider).step(issue)
+    flow.step(Tool(handler=confirm, requires_approval=kind == "approval"), depends_on=["issue"])
+    first = await flow().collect()
+    assert answers(first).keys() == {"confirm"} and effects == ["issue"]
+
+    async def missing(_cls, _context):
+        return None
+
+    with monkeypatch.context() as patch:
+        patch.setattr(provider, "get", classmethod(missing))
+        patch.setattr(provider, "get_strict", classmethod(missing))
+        again = await flow(parent_id=first.run_id).collect()
+    assert again.status.reason == "workflow_resume_unavailable" and not answers(again)
+    assert effects == ["issue"]
+    fresh = await flow().collect()
+    assert answers(fresh) and effects == ["issue", "issue"]
+
+
+@pytest.mark.parametrize("kind", ["approval", "question"])
+@pytest.mark.parametrize("lossy", [False, True])
+async def test_later_step_mutated_a_completed_result_before_pause(provider, kind, lossy):
+    effects = []
+
+    def issue():
+        effects.append("issue")
+        # A rounded float must still block replay even if it is popped before the pause.
+        return {"receipts": [1.123456789012 if lossy else "r42", "r43"]}
+
+    def take(batch: dict):
+        effects.append("take")
+        return str(batch["receipts"].pop(0))
+
+    def confirm(receipt: str):
+        if kind == "question":
+            suspend({"q": "Proceed?"})
+        effects.append(receipt)
+        return "ok"
+
+    flow = Workflow(name="flow", tracing_provider=provider).step(issue)
+    flow.step(take, batch=lambda: get_run_context().step_span("issue").output)
+    flow.step(
+        Tool(handler=confirm, requires_approval=kind == "approval"),
+        receipt=lambda: get_run_context().step_span("take").output,
+    )
+    first = await flow().collect()
+    result = await flow(parent_id=first.run_id, resume={answers(first)["confirm"]: True}).collect()
+    if lossy:
+        assert result.status.reason == "workflow_resume_unavailable" and effects == ["issue", "take"]
+        return
+    assert result.status.code == "success" and effects == ["issue", "take", "r42"]
+    trace = get_run_context()._trace
+    expected = {"receipts": ["r42", "r43"]}
+    assert trace.get_path("flow.issue")[0].output == expected
+    assert trace.get_path("flow.take")[0].input == {"batch": expected}
+
+
 async def test_an_explicit_resume_cannot_restart_steps_when_the_parent_is_missing():
     effects = []
     provider = InMemoryTracingProvider.configured(_storage={})
