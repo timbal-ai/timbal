@@ -60,6 +60,9 @@ def _fork(runnable: Runnable, source: RunContext, parent_id: str | None, caller:
         tracing_provider=runnable.tracing_provider,
         platform_config=source.platform_config,
     )
+    if finished and not parent_id:
+        # Continuing a session without an explicit parent is distinct from retrying a stopped workflow.
+        ctx.__dict__["_inherited_parent"] = source.id
     if caller is None:
         return ctx
     # A background tool can outlive its run. Its policy still applies, but a consumer

@@ -294,7 +294,11 @@ async def test_a_partial_parent_read_must_recover_the_completed_step_before_disp
 
 
 @pytest.mark.parametrize("kind", ["approval", "question"])
-async def test_missing_parent_cannot_repeat_an_effect_when_reasking(provider, kind, monkeypatch):
+@pytest.mark.parametrize("parent", ["missing", "legacy", "projected", "root_only"])
+@pytest.mark.parametrize("answer", [True, False])
+async def test_missing_progress_cannot_repeat_an_effect(provider, kind, parent, answer, monkeypatch):
+    from timbal.state.tracing.trace import Trace
+
     effects = []
 
     def issue():
@@ -303,23 +307,301 @@ async def test_missing_parent_cannot_repeat_an_effect_when_reasking(provider, ki
     def confirm():
         if kind == "question":
             suspend({"q": "Proceed?"})
+        effects.append("confirm")
 
     flow = Workflow(name="flow", tracing_provider=provider).step(issue)
     flow.step(Tool(handler=confirm, requires_approval=kind == "approval"), depends_on=["issue"])
     first = await flow().collect()
     assert answers(first).keys() == {"confirm"} and effects == ["issue"]
+    values = {answers(first)["confirm"]: True} if answer else {}
 
-    async def missing(_cls, _context):
-        return None
+    # Before checkpoints, only the full trace showed that issue had already run.
+    trace = await provider.get(RunContext(parent_id=first.run_id, tracing_provider=provider))
+    root = trace[trace._root_call_id]
+    del root.metadata["workflow_progress"]
+    projection = Trace([root.model_dump()])
+
+    async def read(_cls, _context):
+        if parent == "missing":
+            return None
+        return trace if parent == "legacy" else projection
+
+    async def strict(_cls, _context):
+        if parent == "missing":
+            return None
+        return projection if parent == "root_only" else trace
 
     with monkeypatch.context() as patch:
-        patch.setattr(provider, "get", classmethod(missing))
-        patch.setattr(provider, "get_strict", classmethod(missing))
-        again = await flow(parent_id=first.run_id).collect()
+        patch.setattr(provider, "get", classmethod(read))
+        patch.setattr(provider, "get_strict", classmethod(strict))
+        again = await flow(parent_id=first.run_id, resume=values).collect()
     assert again.status.reason == "workflow_resume_unavailable" and not answers(again)
     assert effects == ["issue"]
     fresh = await flow().collect()
     assert answers(fresh) and effects == ["issue", "issue"]
+
+
+@pytest.mark.parametrize("answer", [True, False])
+@pytest.mark.parametrize("case", ["crash", "nested", "early_exit", "resolved_root"])
+async def test_legacy_pause_requires_evidence_that_no_step_finished(case, answer):
+    from timbal.errors import EarlyExit
+    from timbal.state.tracing.trace import Trace
+
+    provider = InMemoryTracingProvider.configured(_storage={})
+    effects = []
+
+    def issue():
+        effects.append("issue")
+        if case == "early_exit":
+            raise EarlyExit(propagate=False)
+
+    def confirm():
+        effects.append("confirm")
+
+    flow = Workflow(name="flow", tracing_provider=provider, requires_approval=case == "resolved_root")
+    steps = flow
+    if case == "nested":
+        steps = Workflow(name="inner")
+    steps.step(issue).step(Tool(handler=confirm, requires_approval=True), depends_on=["issue"])
+    if case == "nested":
+        flow.step(steps)
+
+    values = {}
+    if case == "resolved_root":
+        gate = await flow().collect()
+        values[answers(gate)["flow"]] = True
+        paused = await flow(parent_id=gate.run_id, resume=values).collect()
+    else:
+        paused = await flow().collect()
+    values[answers(paused)["confirm"]] = True
+    assert effects == ["issue"]
+
+    # Simulate the records available from a writer that predates workflow checkpoints.
+    trace = provider._storage[paused.run_id]
+    records = trace.model_dump()
+    root = records[0]
+    root["metadata"].pop("workflow_progress", None)
+    root["metadata"].pop("workflow_empty", None)
+    if case == "crash":
+        # The worker died after the predecessor was saved, before publishing the root.
+        root.update(status=None, t1=None, output=None)
+        records = records[:2]
+    elif case == "resolved_root":
+        # The root gate had been approved. The root is now waiting on its child's gate.
+        records = records[:1]
+    provider._storage[paused.run_id] = Trace(records)
+    result = await flow(parent_id=paused.run_id, resume=values if answer else {}).collect()
+    assert effects == ["issue"]
+    assert result.status.reason == "workflow_resume_unavailable" and not answers(result)
+
+
+@pytest.mark.parametrize("kind", ["approval", "question"])
+@pytest.mark.parametrize("prior", [False, True])
+async def test_root_gate_cannot_replace_the_checkpoint_with_an_empty_pause(provider, kind, prior):
+    effects = []
+
+    def issue():
+        effects.append("issue")
+        return "receipt"
+
+    def confirm(receipt: str):
+        if kind == "question":
+            suspend({"q": "Proceed?"})
+        effects.append(receipt)
+
+    flow = Workflow(name="flow", tracing_provider=provider, requires_approval=True)
+    if prior:
+        flow.step(issue)
+    flow.step(
+        Tool(handler=confirm, requires_approval=kind == "approval"),
+        receipt=(lambda: get_run_context().step_span("issue").output) if prior else "receipt",
+    )
+    gate = await flow().collect()
+    root = answers(gate)["flow"]
+    paused = await flow(parent_id=gate.run_id, resume={root: True}).collect()
+    child = answers(paused)["confirm"]
+    before = ["issue"] if prior else []
+    assert effects == before
+    both = {root: True, child: True}
+
+    # A new root gate must never become a way to start the completed predecessor again.
+    partial = await flow(parent_id=paused.run_id, resume={child: True}).collect()
+    retry = await flow(parent_id=partial.run_id, resume=both).collect()
+    reask = await flow(parent_id=partial.run_id).collect()
+    assert reask.status.reason == "workflow_resume_unavailable" and not answers(reask)
+    assert effects == before
+    assert partial.status.reason == retry.status.reason == "workflow_resume_unavailable"
+    assert not answers(partial) and not answers(retry)
+
+    # The original checkpoint and both decisions must still be usable once.
+    valid = await flow(parent_id=paused.run_id, resume=both).collect()
+    duplicate = await flow(parent_id=paused.run_id, resume=both).collect()
+    assert valid.status.code == "success" and duplicate.status.code == "cancelled"
+    assert effects == before + ["receipt"]
+
+
+@pytest.mark.parametrize("sibling", [False, True])
+@pytest.mark.parametrize("prior", [False, True])
+async def test_nested_pause_only_restarts_when_no_inner_step_completed(provider, prior, sibling):
+    effects = []
+
+    def issue():
+        effects.append("issue")
+
+    def confirm():
+        effects.append("confirm")
+
+    def other():
+        effects.append("other")
+
+    inner = Workflow(name="inner")
+    if prior:
+        inner.step(issue)
+    inner.step(Tool(handler=confirm, requires_approval=True), depends_on=["issue"] if prior else [])
+    flow = Workflow(name="outer", tracing_provider=provider).step(inner)
+    if sibling:
+        flow.step(other)
+
+    paused = await flow().collect()
+    before = effects.copy()
+    result = await flow(parent_id=paused.run_id, resume={answers(paused)["confirm"]: True}).collect()
+    if prior:
+        assert result.status.reason == "workflow_resume_unavailable" and effects == before
+    else:
+        assert result.status.code == "success" and effects == before + ["confirm"]
+
+
+@pytest.mark.parametrize("answer", [True, False])
+async def test_missing_nested_pause_cannot_repeat_an_effect(provider, monkeypatch, answer):
+    from timbal.core._workflow_resume import _graph
+    from timbal.state.tracing.trace import Trace
+
+    effects = []
+
+    def issue():
+        effects.append("issue")
+
+    def confirm():
+        effects.append("confirm")
+
+    def sibling():
+        effects.append("sibling")
+
+    inner = Workflow(name="inner").step(issue)
+    inner.step(Tool(handler=confirm, requires_approval=True), depends_on=["issue"])
+    flow = Workflow(name="outer", tracing_provider=provider).step(inner).step(sibling)
+    paused = await flow().collect()
+    values = {answers(paused)["confirm"]: True} if answer else {}
+    before = effects.copy()
+    assert sorted(before) == ["issue", "sibling"]
+
+    # Older writers checkpointed the sibling even though the nested workflow had completed work.
+    trace = await provider.get(RunContext(parent_id=paused.run_id, tracing_provider=provider))
+    root = trace[trace._root_call_id].model_dump()
+    saved = trace.get_path("outer.sibling")[0]
+    root["metadata"]["workflow_progress"] = {"graph": _graph(flow._steps), "completed": {"sibling": saved.call_id}}
+    partial = Trace([root, saved.model_dump()])
+
+    async def read(_cls, _context):
+        return partial
+
+    monkeypatch.setattr(provider, "get", classmethod(read))
+    monkeypatch.setattr(provider, "get_strict", classmethod(read))
+    result = await flow(parent_id=paused.run_id, resume=values).collect()
+    assert result.status.reason == "workflow_resume_unavailable" and not answers(result)
+    assert effects == before
+
+
+@pytest.mark.parametrize("skipped", [True, False])
+async def test_unstarted_nested_workflow_can_resume(provider, skipped):
+    effects = []
+
+    def issue():
+        effects.append("issue")
+
+    def confirm():
+        effects.append("confirm")
+
+    def finish():
+        effects.append("finish")
+
+    flow = Workflow(name="outer", tracing_provider=provider).step(issue)
+    flow.step(Tool(handler=confirm, requires_approval=True), depends_on=["issue"])
+    inner = Workflow(name="inner").step(finish)
+    if skipped:
+        flow.step(inner, when=lambda: False)
+    else:
+        flow.step(inner, depends_on=["confirm"])
+    paused = await flow().collect()
+    result = await flow(parent_id=paused.run_id, resume={answers(paused)["confirm"]: True}).collect()
+    assert result.status.code == "success"
+    assert effects == (["issue", "confirm"] if skipped else ["issue", "confirm", "finish"])
+
+
+async def test_fresh_workflow_after_denied_root_approval(provider):
+    effects = []
+
+    def send(item: str):
+        effects.append(item)
+
+    flow = Workflow(name="flow", tracing_provider=provider, requires_approval=True).step(send)
+    first = await flow(item="one").collect()
+    denied = await flow(item="one", parent_id=first.run_id, resume={answers(first)["flow"]: False}).collect()
+    assert denied.status.reason == "approval_denied"
+
+    fresh = await flow(item="two").collect()
+    assert fresh.status.reason == "approval_required" and not effects
+    done = await flow(item="two", parent_id=fresh.run_id, resume={answers(fresh)["flow"]: True}).collect()
+    assert done.status.code == "success" and effects == ["two"]
+
+
+async def test_root_gate_reask_before_any_steps_uses_only_the_session_and_claim_reads():
+    reads = []
+
+    class Store(InMemoryTracingProvider):
+        @classmethod
+        async def get(cls, context):
+            reads.append(context.parent_id)
+            return await super().get(context)
+
+    effects = []
+
+    def send():
+        effects.append("sent")
+
+    flow = Workflow(name="flow", tracing_provider=Store.configured(_storage={}), requires_approval=True).step(send)
+    first = await flow().collect()
+    key = answers(first)["flow"]
+    again = await flow(parent_id=first.run_id).collect()
+    assert answers(again) == {"flow": key} and not effects
+    done = await flow(parent_id=again.run_id, resume={key: True}).collect()
+    assert done.status.code == "success" and effects == ["sent"]
+    assert reads == [first.run_id, first.run_id, again.run_id, again.run_id]
+    duplicate = await flow(parent_id=first.run_id, resume={key: True}).collect()
+    assert duplicate.status.reason == "approval_already_claimed" and effects == ["sent"]
+
+
+@pytest.mark.parametrize("gate_on_root", [True, False])
+async def test_legacy_first_approval_can_resume_without_completed_steps(provider, gate_on_root, monkeypatch):
+    effects = []
+
+    def send():
+        effects.append("sent")
+
+    flow = Workflow(name="flow", tracing_provider=provider, requires_approval=gate_on_root)
+    flow.step(Tool(handler=send, requires_approval=not gate_on_root))
+    first = await flow().collect()
+    trace = await provider.get(RunContext(parent_id=first.run_id, tracing_provider=provider))
+    trace[trace._root_call_id].metadata.pop("workflow_empty", None)
+
+    async def legacy(_cls, _context):
+        return trace
+
+    monkeypatch.setattr(provider, "get", classmethod(legacy))
+    monkeypatch.setattr(provider, "get_strict", classmethod(legacy))
+    key = answers(first)["flow" if gate_on_root else "send"]
+    result = await flow(parent_id=first.run_id, resume={key: True}).collect()
+    assert result.status.code == "success" and effects == ["sent"]
 
 
 @pytest.mark.parametrize("kind", ["approval", "question"])

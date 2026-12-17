@@ -15,7 +15,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 from uuid_extensions import uuid7
 
 from .. import state
-from ..errors import RunCancelled, SpanNotFound, _stop_reason
+from ..errors import _STOP_REASONS, RunCancelled, SpanNotFound, _stop_reason
 from . import pending
 from .background import current_background_task_id
 from .config import PlatformConfig
@@ -790,12 +790,24 @@ class RunContext(BaseModel):
         code = status.get("code") if isinstance(status, dict) else getattr(status, "code", None)
         parent_id = self.parent_id
         if code == "cancelled":
-            if reason := _stop_reason(status):
-                self.__dict__["_stopped_parent"] = (self.parent_id, root_span.path, reason)
-            elif "workflow_progress" in root_span.metadata:
-                self.__dict__["_workflow_parent"] = (self.parent_id, trace)
+            reason = status.get("reason") if isinstance(status, dict) else getattr(status, "reason", None)
+            if reason not in _STOP_REASONS and (
+                "workflow_progress" in root_span.metadata
+                or root_span.metadata.get("workflow_empty") == root_span.call_id
+            ):
+                self.__dict__["_workflow_parent"] = (parent_id, trace)
+            elif reason in ("approval_required", "input_required"):
+                # A workflow may need the full trace. Do not retain it for other callers.
+                self.__dict__["_uncheckpointed_pause"] = (parent_id, root_span.path, root_span.call_id)
+            elif self._resume_values or self.__dict__.get("_inherited_parent") != parent_id:
+                # A denial ends this run. A fresh call in the same session can ask for its own approval.
+                stop = reason if reason in _STOP_REASONS else "workflow_resume_unavailable"
+                self.__dict__["_stopped_parent"] = (parent_id, root_span.path, stop)
+        elif code is None:
+            # A crash can leave a completed child under an unfinished root.
+            self.__dict__["_stopped_parent"] = (parent_id, root_span.path, "workflow_resume_unavailable")
         elif code == "success" and root_span.metadata.get("type") == "Workflow":
-            self.__dict__["_stopped_parent"] = (self.parent_id, root_span.path, "workflow_resume_unavailable")
+            self.__dict__["_stopped_parent"] = (parent_id, root_span.path, None)
         record = pending.record_of(root_span) if code == "cancelled" else None
         required = root_span.usage.get("suspends:required", 0)
         origins = _NO_QUESTIONS
