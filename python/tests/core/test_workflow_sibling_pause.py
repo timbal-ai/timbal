@@ -362,7 +362,9 @@ async def test_later_step_mutated_a_completed_result_before_pause(provider, kind
 
 @pytest.mark.parametrize("kind", ["approval", "question"])
 @pytest.mark.parametrize("case", ["rounded", "cycle"])
-async def test_completed_input_checked_before_mutation(provider, kind, case):
+async def test_completed_input_checked_before_mutation(provider, kind, case, caplog):
+    # Exercise OutputEvent serialization even when no earlier test configured logging.
+    caplog.set_level("INFO", logger="timbal.core.runnable")
     effects = []
 
     def issue(batch: dict):
