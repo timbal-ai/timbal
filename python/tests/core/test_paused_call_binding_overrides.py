@@ -1,6 +1,6 @@
 """A resumed call keeps its tool whatever an override of ``Agent.resolve_memory`` does (#386).
 
-The record a paused turn leaves for the run that resumes it (``paused_calls``, ``Agent._note_pause``) used to reach
+The record a paused turn leaves for the run that resumes it (``paused_calls``, ``resume.note_pause``) used to reach
 the agent's handler only as ``resolve_memory()``'s return value. An application that adjusts memory overrides that
 method, and an override that called ``super()`` without handing its result on turned the resume's checks off with
 nothing said: a waiting call replayed by name, on another provider's tool of the same name with the approval given
@@ -98,11 +98,18 @@ class CountingProvider(InMemoryTracingProvider):
     """Counts the runs the agent reads (``get``): a parent read on platform storage is a round trip."""
 
     reads = 0
+    claim_reads = 0
 
     @classmethod
     async def get(cls, run_context):
         CountingProvider.reads += 1
         return await super().get(run_context)
+
+    @classmethod
+    async def get_strict(cls, run_context):
+        # A strict read verifies a failed session lookup or resolves a pending approval.
+        CountingProvider.claim_reads += 1
+        return await super().get_strict(run_context)
 
 
 def fresh(parent_id=None, provider=CountingProvider):
@@ -249,7 +256,7 @@ async def resume_with_the_apps_copy(make_agent, *, readable: bool, other_provide
         catalog.offered.clear()
         other.offered[:] = [second]
     fresh(parked.run_id if readable else "a-run-nobody-stored")
-    CountingProvider.reads = 0
+    CountingProvider.reads = CountingProvider.claim_reads = 0
     try:
         _, out = await binding.run(agent, resume={approval.approval_id: True})
     finally:
@@ -307,9 +314,12 @@ class TestTheApplicationsCopyOfThePausedTurn:
         """Checking the copy reuses what resolving the memory read of the paused run (the override), or is that
         read (the pre-hook, whose memory the agent does not resolve)."""
         await resume_with_the_apps_copy(plain, readable=readable, other_provider=False)
-        expected = CountingProvider.reads
+        assert CountingProvider.claim_reads == 1
+        expected = CountingProvider.reads - CountingProvider.claim_reads
         await resume_with_the_apps_copy(make_agent, readable=readable, other_provider=False)
-        assert CountingProvider.reads == expected
+        # A missing parent gets one strict check even when the copy is refused before the gate.
+        assert CountingProvider.claim_reads == 1
+        assert CountingProvider.reads - CountingProvider.claim_reads == expected
 
 
 # The paused turn's assistant message, as the application keeps it (for an override that puts it back in place).
@@ -681,12 +691,11 @@ class TestTheMemoryAPauseStores:
         assert out.status.code == "success"
         assert ran == ["K"]
 
-    @pytest.mark.parametrize("store", ["sqlite", "jsonl"])
+    @pytest.mark.parametrize("store", ["memory", "sqlite", "jsonl"])
     async def test_a_compactor_that_trims_in_place_and_asks(self, store, tmp_path):
         """A compactor trims a message in place, then asks the user something, while a resume compacts: the pause
         stores no memory, and the run that answers compacts the memory of the run it continues again, not what the
-        compactor had made of it (trimmed twice, the model lost two lines). Not on in-memory tracing, which keeps
-        the message objects themselves: an edit in place reaches the run this one continues there too."""
+        compactor had made of it (trimmed twice, the model lost two lines)."""
         from timbal.state import suspend
 
         provider = tracing(store, tmp_path)

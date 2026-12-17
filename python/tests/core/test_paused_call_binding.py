@@ -506,6 +506,111 @@ class TestACallerThatStopsAtTheCard:
         assert root.metadata["memory"]["salient"] == ["User is vegetarian."] and app_ran == []
 
 
+class TestAResumedBatch:
+    async def _partly_available(self):
+        names = ["left", "right", "kept"]
+        effects = []
+
+        def act(value: str) -> str:
+            effects.append(value)
+            return value
+
+        catalog = Catalog()
+        catalog.offered[:] = [Tool(name=name, handler=act, requires_approval=True) for name in names]
+        calls = [ToolUseContent(id=f"c-{name}", name=name, input={"value": name}) for name in names]
+        model = TestModel(responses=[Message(role="assistant", content=calls, stop_reason="tool_use"), "done"])
+        agent = Agent(name="bot", model=model, tools=[catalog], tracing_provider=InMemoryTracingProvider)
+        fresh()
+        events, parked = await run(agent)
+        cards = {e.runnable_name: e.approval_id for e in events if isinstance(e, ApprovalEvent)}
+        assert parked.status.reason == "approval_required" and set(cards) == set(names)
+        del catalog.offered[:2]
+        fresh(parked.run_id)
+        return agent, cards, effects, model
+
+    @pytest.mark.parametrize("stop", ["left", "kept"])
+    async def test_cancel_on_either_side_stops_the_whole_batch(self, stop):
+        from timbal.types.approval import Cancel
+
+        agent, cards, effects, model = await self._partly_available()
+        answers = {card: True for card in cards.values()}
+        answers[cards[stop]] = Cancel(reason="stop")
+        events, out = await run(agent, resume=answers)
+        assert out.status.code == "cancelled" and effects == [] and model.call_count == 1
+        assert not any(isinstance(e, OutputEvent) and e.path != "bot" for e in events)
+        _, root = memory_of(out)
+        assert "calls_not_resumed" not in root.metadata
+
+    async def test_closing_after_first_refusal_records_only_that_result(self):
+        from timbal.state import get_run_context
+        from timbal.utils.serialization import dump
+
+        agent, cards, effects, model = await self._partly_available()
+        stream = agent(prompt="go", resume={card: True for card in cards.values()})
+        try:
+            async for event in stream:
+                if isinstance(event, OutputEvent):
+                    assert event.path == "bot.left" and event.status.reason == "tool_not_found"
+                    break
+            else:
+                pytest.fail("Missing refusal")
+            context = get_run_context()
+            root = next(s for s in context._trace.values() if s.parent_call_id is None)
+            assert [r["tool_call_id"] for r in root.metadata["calls_not_resumed"]] == ["c-left"]
+            assert [b.id for m in root.memory for b in m.content if isinstance(b, ToolResultContent)] == ["c-left"]
+            assert root._memory_dump == await dump(root.memory)
+            assert context._used_resume_ids == {cards["left"], cards["right"]}
+        finally:
+            await stream.aclose()
+        assert effects == [] and model.call_count == 1
+
+    @pytest.mark.parametrize("remaining", [0, 1, 2])
+    async def test_dispatches_only_pending_calls_with_a_matching_tool(self, remaining):
+        """A completed sibling stays complete. Missing tools get a result without reaching the dispatch hook."""
+        from timbal.state import get_run_context
+
+        batches = []
+        effects = []
+
+        async def dispatched(path, calls):
+            assert path == "bot"
+            batches.append(calls)
+
+        def act(value: str) -> str:
+            effects.append(value)
+            return value
+
+        names = ["left", "right", "ready"]
+        catalog = Catalog()
+        catalog.offered[:] = [Tool(name=name, handler=act, requires_approval=name != "ready") for name in names]
+        calls = [ToolUseContent(id=f"c-{name}", name=name, input={"value": name}) for name in names]
+        model = TestModel(responses=[Message(role="assistant", content=calls, stop_reason="tool_use"), "done"])
+        agent = Agent(name="bot", model=model, tools=[catalog], tracing_provider=InMemoryTracingProvider)
+
+        fresh()
+        get_run_context()._before_tool_dispatch = dispatched
+        events, parked = await run(agent)
+        answers = {e.approval_id: True for e in events if isinstance(e, ApprovalEvent)}
+        assert parked.status.reason == "approval_required" and len(answers) == 2
+        assert effects == ["ready"] and model.call_count == 1
+
+        del catalog.offered[remaining:2]
+        fresh(parked.run_id)
+        get_run_context()._before_tool_dispatch = dispatched
+        _, out = await run(agent, resume=answers)
+        assert out.status.code == "success" and out.output.collect_text() == "done"
+        expected = [(f"c-{name}", name, {"value": name}) for name in names]
+        assert batches[0] == expected
+        assert batches[1:] == ([expected[:remaining]] if remaining else [])
+        assert sorted(effects) == sorted(["ready", *names[:remaining]]) and model.call_count == 2
+        memory, root = memory_of(out)
+        ids = [block.id for m in memory for block in m.content if isinstance(block, ToolResultContent)]
+        assert sorted(ids) == sorted(c.id for c in calls)
+        assert [r["tool_call_id"] for r in root.metadata.get("calls_not_resumed", [])] == [
+            c.id for c in calls[remaining:2]
+        ]
+
+
 class TestARefusedCall:
     async def test_a_stop_for_it_ends_the_run(self):
         """The user stopped the question (a Cancel, as ``ChatSession.interrupt()`` sends) whose tool is gone:
@@ -1362,10 +1467,10 @@ class TestAKeptNamesClash:
 
     @staticmethod
     def recorded(monkeypatch):
-        from timbal.core import agent as agent_module
+        from timbal.core import tool_catalog
 
-        warnings = _Warnings(agent_module.logger)
-        monkeypatch.setattr(agent_module, "logger", warnings)
+        warnings = _Warnings(tool_catalog.logger)
+        monkeypatch.setattr(tool_catalog, "logger", warnings)
         return warnings
 
     async def test_the_dispatchers_name_is_warned_about_once(self, monkeypatch):
@@ -1716,36 +1821,61 @@ class TestAnAnswerIsBoundToTheToolItWasGivenFor:
         assert again.approval_id != approval.approval_id
 
 
-def asks_first(where: str, asking: list) -> tuple[type, dict]:
-    """An agent class and its arguments for a turn that pauses before its tool loop once ``asking`` is set (#389):
-    an override of ``resolve_memory`` that asks the user something after ``super()``, or a ``system_prompt`` that
-    does."""
-    if where == "override":
+class AsksForItsTools(ToolSet):
+    """A tool set that asks the user something before it lists its tools (it has none)."""
+
+    _questions: list = PrivateAttr(default_factory=list)
+
+    async def resolve(self):
+        for question in self._questions:
+            suspend({"question": question})
+        return []
+
+
+def asks_in(
+    override: list | None = None, system_prompt: list | None = None, tool_set: list | None = None
+) -> tuple[type, dict]:
+    """An agent class and its arguments that ask the questions in ``override`` in an override of
+    ``resolve_memory`` (after ``super()``), those in ``system_prompt`` in its system prompt, and those in
+    ``tool_set`` in a tool set's ``resolve()``, which the class adds to the agent's tools. ``override=None``: the
+    handler resolves the memory itself."""
+    kwargs: dict = {}
+    if system_prompt is not None:
+
+        def prompt() -> str:
+            for question in system_prompt:
+                suspend({"question": question})
+            return "You help."
+
+        kwargs["system_prompt"] = prompt
+    cls = Agent
+    if override is not None:
 
         class AsksFirst(Agent):
             async def resolve_memory(self):
                 await super().resolve_memory()
-                if asking:
-                    suspend({"question": "Go on?"})
+                for question in override:
+                    suspend({"question": question})
 
-        return AsksFirst, {}
+        cls = AsksFirst
+    if tool_set is not None:
+        asks = AsksForItsTools()
+        asks._questions = tool_set
 
-    def prompt() -> str:
-        if asking:
-            suspend({"question": "Go on?"})
-        return "You help."
+        class WithAToolSetThatAsks(cls):
+            def __init__(self, **data):
+                super().__init__(**{**data, "tools": [*data.get("tools", ()), asks]})
 
-    return Agent, {"system_prompt": prompt}
+        cls = WithAToolSetThatAsks
+    return cls, kwargs
 
 
 class TestATurnThatPausesBeforeItsToolLoop:
-    """#389: the run that answers a turn which paused before its tool loop (a question in a ``resolve_memory``
-    override, or in the ``system_prompt``) finds no record of the calls that wait (``paused_calls``), and replays
-    them by name. The approval given for the first provider's ``lookup`` is still only that tool's."""
+    """A second setup pause preserves the original batch, even before memory is available."""
 
     async def pause_twice(self, where, *, ran, second_asks=True):
         asking = []
-        cls, kwargs = asks_first(where, asking)
+        cls, kwargs = asks_in(**{where: asking})
         catalog, other = Catalog(), OtherCatalog()
         first = Tool(name="lookup", handler=lambda key: ran.append(("first", key)) or "first", requires_approval=True)
         second = Tool(
@@ -1757,14 +1887,17 @@ class TestATurnThatPausesBeforeItsToolLoop:
         fresh()
         events, parked = await run(agent)
         (approval,) = cards(events)
-        asking.append(True)
+        asking.append("Go on?")
         return agent, approval, parked, (catalog, other, second)
 
-    @pytest.mark.parametrize("where", ["override", "system_prompt"])
-    @pytest.mark.parametrize("provider", ["other", "same"])
-    async def test_an_approval_is_not_taken_by_another_providers_tool(self, provider, where):
+    @pytest.mark.parametrize("where", ["system_prompt", "override", "tool_set"])
+    @pytest.mark.parametrize("provider", ["same", "other"])
+    @pytest.mark.parametrize("second_asks", [False, True])
+    async def test_only_the_original_tool_runs_after_setup_pauses(self, where, provider, second_asks):
         ran = []
-        agent, approval, parked, (catalog, other, second) = await self.pause_twice(where, ran=ran)
+        agent, approval, parked, (catalog, other, second) = await self.pause_twice(
+            where, ran=ran, second_asks=second_asks
+        )
         if provider == "other":
             catalog.offered.clear()
             other.offered[:] = [second]
@@ -1773,28 +1906,69 @@ class TestATurnThatPausesBeforeItsToolLoop:
         (question,) = cards(events, InteractionEvent)
         fresh(again.run_id)
         events, out = await run(agent, resume={approval.approval_id: True, question.interaction_id: "yes"})
+        assert out.status.code == "success" and not cards(events)
         if provider == "same":
-            assert out.status.code == "success" and ran == [("first", "K")]
+            assert ran == [("first", "K")]
         else:
-            assert ran == [] and out.status.reason == "approval_required"
-            (asked,) = cards(events)
-            assert asked.approval_id != approval.approval_id
+            assert ran == []
+            _, root = memory_of(out)
+            (refusal,) = root.metadata["calls_not_resumed"]
+            assert refusal["tool_call_id"] == "c-lookup" and refusal["made_for"].startswith("tool@")
 
-    @pytest.mark.xfail(
-        strict=True,
-        reason="#389: the record of the calls that wait is not carried past a pause before the tool loop, so a "
-        "waiting call replays by name on another provider's tool that asks for nothing",
-    )
-    async def test_a_call_is_not_run_by_another_providers_tool_that_asks_nothing(self):
-        ran = []
-        agent, approval, parked, (catalog, other, second) = await self.pause_twice(
-            "override", ran=ran, second_asks=False
-        )
-        catalog.offered.clear()
-        other.offered[:] = [second]
-        fresh(parked.run_id)
-        events, again = await run(agent, resume={approval.approval_id: True})
-        (question,) = cards(events, InteractionEvent)
-        fresh(again.run_id)
-        await run(agent, resume={approval.approval_id: True, question.interaction_id: "yes"})
-        assert ran == []
+
+@pytest.mark.parametrize("changed", [None, "account", "user", "host"])
+async def test_snowflake_approval_follows_resolved_account(monkeypatch, changed):
+    from timbal.core import MCPServer
+    from timbal.tools.snowflake import SnowflakeAuth
+
+    calls = []
+
+    async def resolve(server):
+        await server.auth.prepare()
+        return [Tool(name="write", handler=lambda: calls.append("write") or "ok", requires_approval=True)]
+
+    def server():
+        return MCPServer(name="sf", transport="http", url="https://example.com/mcp", auth=SnowflakeAuth())
+
+    for key, value in (("ACCOUNT", "a"), ("USER", "alice"), ("HOST", "a.example.com"), ("TOKEN", "first")):
+        monkeypatch.setenv(f"SNOWFLAKE_{key}", value)
+    monkeypatch.setattr(MCPServer, "resolve", resolve)
+    original = server()
+    agent = Agent(name="bot", model=TestModel(responses=[call("write"), "done"]), tools=[original])
+    fresh()
+    events, parked = await run(agent)
+    approval = next(e for e in events if isinstance(e, ApprovalEvent))
+    monkeypatch.setenv("SNOWFLAKE_TOKEN", "refreshed")
+    if changed:
+        monkeypatch.setenv(f"SNOWFLAKE_{changed.upper()}", "other")
+        with pytest.raises(RuntimeError, match="Snowflake account"):
+            await original.auth.prepare()
+    agent.tools[:] = [server()]
+    fresh(parked.run_id)
+    _, out = await run(agent, resume={approval.approval_id: True})
+    assert out.status.code == "success"
+    assert calls == ([] if changed else ["write"])
+    if changed:
+        assert any("this call was made for" in result for result in results(memory_of(out)[0]))
+
+
+async def test_identical_tool_sets_require_names_before_the_first_approval():
+    grants = []
+    first, second = Catalog(), Catalog()
+    for catalog in (first, second):
+        catalog.offered.append(Tool(name="write", handler=lambda: grants.append("write"), requires_approval=True))
+    agent = Agent(name="bot", model=TestModel(responses=[call("write"), "done"]), tools=[first, second])
+    for order in ([first, second], [second, first]):
+        fresh()
+        agent.tools[:] = order
+        events, out = await run(agent)
+        assert out.status.code == "error" and "distinct name" in out.error["message"]
+        assert not any(isinstance(event, ApprovalEvent) for event in events)
+    first.name, second.name = "first", "second"
+    fresh()
+    events, parked = await run(agent)
+    approval = next(e for e in events if isinstance(e, ApprovalEvent))
+    agent.tools[:] = [first, second]
+    fresh(parked.run_id)
+    _, out = await run(agent, resume={approval.approval_id: True})
+    assert out.status.code == "success" and not grants

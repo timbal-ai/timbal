@@ -17,6 +17,7 @@ from uuid_extensions import uuid7
 from .. import state
 from ..errors import RunCancelled, SpanNotFound, _stop_reason
 from . import pending
+from .background import current_background_task_id
 from .config import PlatformConfig
 from .tracing import uploads
 from .tracing.providers import (
@@ -338,7 +339,7 @@ class RunContext(BaseModel):
     # NOTE — runtime state is stored as plain instance attributes assigned in
     # model_post_init, NOT pydantic PrivateAttr declarations. PrivateAttr reads
     # route through BaseModel.__getattr__ (~20x slower than __dict__ lookup) and
-    # _trace/_resume_values/_tracing_provider are read on every runnable call:
+    # _trace/_tracing_provider are read on every runnable call:
     #   _base_path: Path | None
     #   _trace: Trace
     #   _tracing_provider: type[TracingProvider] | None
@@ -370,13 +371,8 @@ class RunContext(BaseModel):
     #       by every agent of the run right before it runs tool calls (a model's, a slash
     #       command's, those a resume left pending): a durable chat session records them
     #       first, so a restart knows what may have run
-    #   _resume_values: read-only mapping — active resume values keyed by id,
-    #       supplied via ``resume=`` to fulfill a paused run. The id is an approval_id
-    #       for an approval gate (value normalized to ``ApprovalResolution``) or a
-    #       suspension_id for a ``suspend()`` call (value is arbitrary). A
-    #       ``MappingProxyType``: the call that brings values installs a new mapping
-    #       and puts the previous one back, so writing into one in place would outlive
-    #       that call (an approval decision staying on the context).
+    #   _resume_scopes: each task's read-only answer mappings by call ID. A nested resume
+    #       temporarily overlays the outer answers. A detached task starts with a snapshot.
     #   _used_resume_ids: set — resume ids that matched a gate or ``suspend()``
     #       during this run; used to warn about unrecognized resume values.
     #   _invoked_by: dict | None — ``{"run_id", "call_id"}`` of the call whose
@@ -444,6 +440,45 @@ class RunContext(BaseModel):
                 entries.append(entry)
         return entries
 
+    @property
+    def _resume_values(self) -> Mapping[str, Any]:
+        """Foreground and detached tasks share a trace but release their answers independently."""
+        scopes = self.__dict__.get("_resume_scopes")
+        active = scopes and scopes.get(current_background_task_id())
+        if not active:
+            return _NO_RESUME_VALUES
+        if len(active) == 1:
+            return next(iter(active.values()))
+        return MappingProxyType({key: value for answers in active.values() for key, value in answers.items()})
+
+    def _install_resume_values(self, call_id: str, answers: dict[str, Any]) -> str | None:
+        task_id = current_background_task_id()
+        active = self.__dict__.setdefault("_resume_scopes", {}).setdefault(task_id, {})
+        active[call_id] = MappingProxyType(answers)
+        return task_id
+
+    def _release_resume_values(self, task_id: str | None, call_id: str) -> None:
+        """Parallel calls may finish in either order. Release only this call's own answers."""
+        active = self._resume_scopes.get(task_id)
+        if active:
+            del active[call_id]
+            if not active:
+                del self._resume_scopes[task_id]
+
+    def _retire_answers(self, retired: set[str]) -> None:
+        """Withdraw a refused call's answers everywhere, including detached and enclosing calls.
+
+        A later call with the same path and input could otherwise spend a refused approval.
+        These answers were recognized even though the tools did not run.
+        """
+        if not retired:
+            return
+        self._used_resume_ids.update(retired)
+        for active in self._resume_scopes.values():
+            for call_id, answers in active.items():
+                if not retired.isdisjoint(answers):
+                    active[call_id] = MappingProxyType({k: v for k, v in answers.items() if k not in retired})
+
     def pending_interactions(self) -> list[dict[str, Any]]:
         """Return metadata for every span currently suspended on input.
 
@@ -491,7 +526,6 @@ class RunContext(BaseModel):
             # Captured once per run so off-loop emit() can marshal onto it.
             # None until the first Runnable._stream on this context.
             _loop=None,
-            _resume_values=_NO_RESUME_VALUES,
             _used_resume_ids=set(),
             _invoked_by=None,
             _live_background=0,
@@ -721,7 +755,13 @@ class RunContext(BaseModel):
                         run_id=self.id,
                         error=str(e),
                     )
-                    return self._session_data
+                    trace = None
+                if (trace is None or trace._root_call_id is None) and self._resume_values and self._claims_questions():
+                    # A lenient store can report a failed read as missing. Verify before entering
+                    # the handler because suspend() is synchronous and cannot retry the lookup.
+                    trace = await self._read_parent_strict()
+                    # The gate can reuse this strict read, even when it confirmed the parent is absent.
+                    self.__dict__["_parent_pending"] = (self.parent_id, pending.approvals(trace, self.parent_id))
                 if trace is None or trace._root_call_id is None:
                     _get_logger().error(
                         "Parent trace not found. Continuing without session data...",
@@ -827,6 +867,15 @@ class RunContext(BaseModel):
             )
         return known[1].get(interaction_id)
 
+    async def _read_parent_strict(self) -> Trace | None:
+        """Retry transient failures only. A definitive absence is a single strict read."""
+        for pause in _PARENT_READ_RETRIES_S:
+            try:
+                return await self._tracing_provider.get_strict(self)
+            except Exception:
+                await asyncio.sleep(pause)
+        return await self._tracing_provider.get_strict(self)
+
     async def _left_waiting(self) -> Mapping[tuple[str, str | None], tuple[str, str]]:
         """The approvals the run this one continues left waiting: this run is running those calls again, and so
         may any other run continuing the same one, with resume values or without. Empty when it left none (or
@@ -852,25 +901,20 @@ class RunContext(BaseModel):
             return _NOTHING_WAITING
         known = self.__dict__.get("_parent_pending")
         if known is None or known[0] != parent_id:
-            for pause in (*_PARENT_READ_RETRIES_S, None):
-                try:
-                    trace = await provider.get_strict(self)
-                    break
-                except Exception as e:
-                    if pause is None:
-                        from ..errors import ApprovalStateUnreadable
+            try:
+                trace = await self._read_parent_strict()
+            except Exception as e:
+                from ..errors import ApprovalStateUnreadable
 
-                        _get_logger().error(
-                            "Parent trace fetch failed. Its approvals cannot be resolved in this run.",
-                            parent_id=parent_id,
-                            run_id=self.id,
-                            error=str(e),
-                        )
-                        raise ApprovalStateUnreadable(
-                            f"The run being continued ({parent_id}) could not be read, so its approvals cannot "
-                            f"be resolved: {e}"
-                        ) from e
-                    await asyncio.sleep(pause)
+                _get_logger().error(
+                    "Parent trace fetch failed. Its approvals cannot be resolved in this run.",
+                    parent_id=parent_id,
+                    run_id=self.id,
+                    error=str(e),
+                )
+                raise ApprovalStateUnreadable(
+                    f"The run being continued ({parent_id}) could not be read, so its approvals cannot be resolved: {e}"
+                ) from e
             waiting = pending.approvals(trace, parent_id)
             known = self.__dict__["_parent_pending"] = (parent_id, waiting)
         return known[1]

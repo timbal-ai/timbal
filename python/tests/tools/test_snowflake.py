@@ -736,3 +736,35 @@ async def test_live_managed_mcp_lists_tools() -> None:
     finally:
         await server.close()
     assert tools, "managed MCP server returned no tools"
+
+
+@pytest.mark.asyncio
+async def test_mcp_uses_the_prepared_integration_without_an_extra_lookup(monkeypatch):
+    from timbal.core import MCPServer
+    from timbal.core.tool_catalog import _resolve_tool_set
+
+    accounts = ["one", "one", "two"]
+    calls = []
+
+    async def resolve(integration):
+        account = accounts[len(calls)]
+        calls.append(integration)
+        return {"account": account, "user": "service", "token": f"rotated-{len(calls)}"}
+
+    async def list_tools(server):
+        await server.auth.prepare()
+        return []
+
+    monkeypatch.setattr(Integration, "resolve", resolve)
+    monkeypatch.setattr(MCPServer, "resolve", list_tools)
+    identities = []
+    for _ in accounts:
+        auth = SnowflakeAuth(integration="shared")
+        server = MCPServer(name="warehouse", transport="http", url="https://example.com/mcp", auth=auth)
+        _, (key, previous, reapprove) = await _resolve_tool_set(server)
+        assert reapprove and previous != key
+        identities.append((key, previous))
+    assert len(calls) == 3
+    assert identities[0] == identities[1]
+    assert identities[1][0] != identities[2][0]
+    assert identities[1][1] == identities[2][1]

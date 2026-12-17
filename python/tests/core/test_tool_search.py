@@ -9,6 +9,7 @@ from timbal import Agent, Tool
 from timbal.core.agent import SEARCH_TOOLS_NAME, rank_tools
 from timbal.core.llm.messages import ANTHROPIC_TOOL_SEARCH_NAME, ANTHROPIC_TOOL_SEARCH_TYPE, prepare_messages_request
 from timbal.core.test_model import TestModel
+from timbal.core.tool_search import _score_tools
 from timbal.state import set_call_id, set_parent_call_id, set_run_context
 from timbal.state.context import RunContext
 from timbal.state.tracing.providers import InMemoryTracingProvider
@@ -115,9 +116,224 @@ class TestRanking:
         # Only shared words: keep them rather than match nothing.
         assert len(rank_tools(tools, "timbal")) == 3
 
+    def test_shared_word_across_fields_and_ties_in_catalog_order(self):
+        first = SimpleNamespace(
+            name="cloud_run_run", input_schema={"properties": {"cloud_run": {}}}, description="Cloud run RUN"
+        )
+        second = SimpleNamespace(name="run", params_model_schema={"properties": {"cloud": {}}}, description=None)
+        third = SimpleNamespace(name="run_other", description="cloud")
+        last = SimpleNamespace(name="cloud_runner", description=None)
+        tools = [first, second, third, last]
+
+        # Each field counts once. Only "cloud" survives the last tool as a shared word.
+        assert _score_tools(tools, "Cloud run run") == [(6, first), (3, second), (3, third)]
+        assert _score_tools(tools, "  RUN ") == [(13, second), (6, first), (3, third)]
+        # When every query word is shared, keep all contributions, even across different fields.
+        assert _score_tools(tools[:-1], "cloud run") == [(12, first), (5, second), (4, third)]
+        assert _score_tools(tools, "cloud") == [(6, first), (3, last), (2, second), (1, third)]
+        assert _score_tools([first], "cloud missing") == [(6, first)]
+
+    def test_ranking_reads_current_schema_and_description(self):
+        tool = SimpleNamespace(name="get_weather", input_schema={"properties": {"city": {}}}, description="by zip")
+        tools = [tool, SimpleNamespace(name="lookup", description="other")]
+        assert _score_tools(tools, "city zip") == [(3, tool)]
+        tool.input_schema["properties"].clear()
+        tool.description = "by city"
+        assert _score_tools(tools, "city zip") == [(1, tool)]
+        assert _score_tools(tools, "zip") == []
+
     def test_no_match_and_empty_query(self):
         assert rank_tools(catalog(), "zzz") == []
         assert rank_tools(catalog(), "  ") == []
+
+
+class TestStepSelection:
+    @pytest.mark.parametrize("dynamic_first", [False, True])
+    async def test_first_provider_keeps_the_name_and_command_on_each_step(self, dynamic_first):
+        from timbal.core.tool_set import ToolSet
+
+        dynamic = Tool(name="lookup", handler=lambda: "dynamic", command="/find")
+        static = Tool(name="lookup", handler=lambda: "static")
+
+        class Changing(ToolSet):
+            count: int = 0
+
+            async def resolve(self):
+                self.count += 1
+                return [dynamic] if self.count == 1 else []
+
+        changing = Changing()
+        tools = [changing, static] if dynamic_first else [static, changing]
+        bot = agent(TestModel(responses=["ok"]), tools)
+        first, commands, names, providers = await bot._resolve_step_tools(0)
+        assert names == {"lookup"} and first[0] is (dynamic if dynamic_first else static) and len(first) == 1
+        assert commands == ({"/find": dynamic, "find": dynamic} if dynamic_first else {})
+        assert (id(dynamic) in providers) is dynamic_first and id(static) not in providers
+
+        static.command = "/lookup"
+        second, commands, names, providers = await bot._resolve_step_tools(1)
+        assert names == {"lookup"} and len(second) == 1 and second[0] is static
+        assert commands == {"/lookup": static, "lookup": static}
+        assert not providers and changing.count == 2
+
+    async def test_withheld_tools_keep_the_same_provider_bindings_until_the_step_limit(self):
+        from timbal.core.tool_set import ToolSet
+
+        resolved = []
+        first = Tool(name="lookup", command="/find", handler=lambda: "found", read_only=True)
+        second = Tool(name="save", command="/save", handler=lambda: "saved")
+
+        class Catalog(ToolSet):
+            async def resolve(self):
+                resolved.append(self)
+                return [first if self is left else second]
+
+        left, right = Catalog(), Catalog()
+        bot = agent(TestModel(responses=["ok"]), [left, right])
+        visible, commands, names, providers = await bot._resolve_step_tools(0, tool_policy="read_only")
+        assert len(visible) == 1 and visible[0] is first
+        assert commands["find"] is commands["/find"] is first and len(commands) == 2
+        assert names == {"lookup", "save"}
+        assert providers[id(first)] != providers[id(second)]
+
+        hidden = await bot._resolve_step_tools(1, tool_policy="read_only", withhold_tools=True)
+        assert hidden == ([], {}, names, providers)
+        assert await bot._resolve_step_tools(bot.max_iter) == ([], {}, set(), {})
+        assert list(map(id, resolved)) == [id(left), id(right)] * 2
+
+    async def test_command_policy_keeps_only_the_exact_allowed_targets(self, monkeypatch):
+        tools = [Tool(name=f"lookup_{i}", handler=lambda: "ok", command=f"/find_{i}") for i in range(32)]
+        tools[-1].command = tools[0].command  # A denied winner must not expose the earlier alias either.
+        bot = agent(TestModel(responses=["ok"]), tools)
+        checked = []
+
+        def allow_even(tool):
+            checked.append(tool.name)
+            return int(tool.name.removeprefix("lookup_")) % 2 == 0
+
+        def unexpected_comparison(*_args):
+            pytest.fail("Filtering commands should never compare tool models")
+
+        monkeypatch.setattr(Tool, "__eq__", unexpected_comparison)
+        visible, commands, names, _ = await bot._resolve_step_tools(0, tool_policy=allow_even)
+        assert checked == [tool.name for tool in tools]
+        assert names == set(checked)
+        assert [tool.name for tool in visible] == checked[::2]
+        assert len(commands) == 2 * (len(visible) - 1)
+        assert "find_0" not in commands and "/find_0" not in commands
+        for tool in visible[1:]:
+            assert commands[tool.command] is commands[tool.command.strip("/")] is tool
+
+    async def test_client_search_keeps_load_order_while_the_catalog_changes(self):
+        from timbal.core.tool_set import ToolSet
+
+        calls, resolved = [], []
+        tools = catalog(calls)
+
+        class Changing(ToolSet):
+            async def resolve(self):
+                resolved.append(len(resolved) + 1)
+                # The invoice tool disappears for one step. The session still knows when it was loaded.
+                return [tools[0], tools[1], tools[3]] if len(resolved) == 3 else list(tools)
+
+        model = TestModel(
+            responses=[
+                call("create_invoice", customer="Ada"),
+                call("get_weather", "c2", city="Oslo"),
+                call("lookup", "c3", q="ok"),
+                "done",
+            ]
+        )
+        out = await agent(model, [Changing()], tool_search="client")(prompt="go").collect()
+        assert out.status.code == "success", out.error
+        assert resolved == [1, 2, 3, 4]
+        assert calls == [("create_invoice", "Ada"), ("get_weather", "Oslo")]
+        assert await offered_per_call(out) == [
+            ["lookup", SEARCH_TOOLS_NAME],
+            ["lookup", "create_invoice", SEARCH_TOOLS_NAME],
+            ["lookup", "get_weather", SEARCH_TOOLS_NAME],
+            ["lookup", "create_invoice", "get_weather", SEARCH_TOOLS_NAME],
+        ]
+
+    async def test_a_denied_command_cannot_borrow_permission_from_an_equal_tool(self):
+        class ByHandler(Tool):
+            def __eq__(self, other):
+                return isinstance(other, ByHandler) and self.handler is other.handler
+
+        calls = []
+
+        async def lookup(value: str) -> str:
+            calls.append(value)
+            return value
+
+        reader = ByHandler(name="reader", command="/find", handler=lookup, read_only=True)
+        writer = ByHandler(name="writer", command="/find", handler=lookup)
+        bot = agent(TestModel(responses=["fallback"]), [reader, writer])
+        context()._tool_policy = "read_only"
+        out = await bot(prompt="/find hello").collect()
+        assert out.status.code == "success", out.error
+        assert calls == []
+        assert await offered_per_call(out) == [["reader"]]
+
+    @pytest.mark.parametrize("mode", ["client", "dispatch"])
+    async def test_policy_hidden_names_stay_reserved_for_builtins_and_search(self, mode):
+        from timbal.core.tool_set import ToolSet
+
+        resolved, ran = [], []
+
+        class Reserved(ToolSet):
+            async def resolve(self):
+                resolved.append(True)
+                names = ["send_message", "mark_salient", "search_tools", "call_tool"]
+                return [Tool(name=name, handler=lambda: ran.append("hidden")) for name in names]
+
+        def lookup() -> str:
+            ran.append("lookup")
+            return "found"
+
+        model = TestModel(responses=[call("lookup"), "done"])
+        tools = [Reserved(), Tool(handler=lookup, defer_loading=True, read_only=True)]
+        bot = agent(model, tools, delivery="tool", salience_tool=True, tool_search=mode)
+        context()._tool_policy = "read_only"
+        out = await bot(prompt="go").collect()
+        assert out.status.code == "success", out.error
+        assert len(resolved) == model.call_count == 2 and ran == ["lookup"]
+        builtins = ["send_to_user", "mark_memorable"]
+        if mode == "client":
+            expected = [[*builtins, "find_tools"], [*builtins, "lookup"]]
+        else:
+            expected = [[*builtins, "find_tools", "call_found_tool"]] * 2
+        assert await offered_per_call(out) == expected
+
+    @pytest.mark.parametrize("mode", ["client", "dispatch"])
+    async def test_retry_after_a_denial_cannot_reintroduce_builtin_or_deferred_tools(self, mode):
+        from timbal.core.tool_set import ToolSet
+        from timbal.guardrails import guardrail
+
+        from .test_loop_controls import in_order, thinking_only
+
+        resolved, ran = [], []
+
+        class Catalog(ToolSet):
+            async def resolve(self):
+                resolved.append(True)
+                return [Tool(name="write", handler=lambda: ran.append("write"), defer_loading=True)]
+
+        denied = Tool(
+            name="denied",
+            handler=lambda: ran.append("denied"),
+            guardrails=[guardrail(lambda _: False, stages=["tool_args"])],
+        )
+        model = in_order(call("denied"), thinking_only(), call("write", "c2"), "done")
+        bot = agent(model, [denied, Catalog()], salience_tool=True, tool_search=mode, max_consecutive_denials=1)
+        out = await bot(prompt="go").collect()
+        assert out.status.code == "success", out.error
+        assert not ran and len(resolved) == model.call_count == 4
+        assert len(out.metadata["denial_limit"]) == 1
+        offered = await offered_per_call(out)
+        assert "mark_salient" in offered[0] and SEARCH_TOOLS_NAME in offered[0]
+        assert offered[1:3] == [[], []]
+        assert offered[3] == offered[0]
 
 
 class TestClientSearch:

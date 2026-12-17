@@ -1231,14 +1231,14 @@ def _batch_results(answer: Any, output: Any) -> list[Any]:
 
 def _command_result(memory: list[Any], call: _Call, start: int = 0) -> dict | None:
     """A slash command's screened result follows the synthetic request with its runtime-generated ID."""
-    from .agent import _COMMAND_CALL
+    from .commands import COMMAND_CALL
 
     for index in range(len(memory) - 2, start - 1, -1):
         message = memory[index]
         if _role(message) != "assistant":
             continue
         metadata = message.get("metadata")
-        if not isinstance(metadata, dict) or metadata.get("kind") != _COMMAND_CALL:
+        if not isinstance(metadata, dict) or metadata.get("kind") != COMMAND_CALL:
             continue
         uses = _blocks(message, "tool_use")
         if len(uses) == 1 and uses[0].get("id") == call.id and uses[0].get("name") == call.name:

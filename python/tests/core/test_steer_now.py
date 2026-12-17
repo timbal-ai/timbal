@@ -71,14 +71,18 @@ async def memory_of(session):
     return root, [Message.validate(m) for m in trace[root.call_id].memory]
 
 
-def tool_results(memory):
-    return {
-        c.id: c.content[0].text if c.content and hasattr(c.content[0], "text") else c.content
+def tool_result_pairs(memory):
+    return [
+        (c.id, c.content[0].text if c.content and hasattr(c.content[0], "text") else c.content)
         for m in memory
         if m.role == "tool"
         for c in m.content
         if isinstance(c, ToolResultContent)
-    }
+    ]
+
+
+def tool_results(memory):
+    return dict(tool_result_pairs(memory))
 
 
 class Probe:
@@ -107,13 +111,17 @@ class Probe:
         return Tool(name=name, handler=handler, **flags)
 
 
-def batch_model(*names):
+def batch_model(*names, reuse_id=False):
     """Calls ``names`` in one batch for 'start'; any later step answers the last user message."""
 
     def handler(messages):
         last_user = user_texts(messages)[-1]
         if messages[-1].role == "user" and last_user == "start":
-            return calls(*names)
+            request = calls(*names)
+            if reuse_id:
+                for block in request.content[1:]:
+                    block.id = request.content[0].id
+            return request
         return f"answer to: {last_user}"
 
     return TestModel(handler=handler)
@@ -157,10 +165,11 @@ class TestToolCut:
         assert root.output.collect_text() == "answer to: also say hi"
         assert "steer_now" not in root.metadata
 
-    async def test_mixed_batch_cuts_only_the_interruptible_one(self):
+    @pytest.mark.parametrize("reuse_id", [False, True])
+    async def test_mixed_batch_cuts_only_the_interruptible_one(self, reuse_id):
         probe = Probe()
         a = agent(
-            batch_model("search", "charge"),
+            batch_model("search", "charge", reuse_id=reuse_id),
             [probe.tool("search", forever=True, read_only=True), probe.tool("charge")],
         )
         async with ChatSession(a) as session:
@@ -174,8 +183,10 @@ class TestToolCut:
             await records(session, "turn_finished", 1)
         assert probe.ended == {"search": "cancelled", "charge": "finished"}
         _, memory = await memory_of(session)
-        results = tool_results(memory)
-        assert results == {"call-search": DEFAULT_STEERED_TOOL_RESULT, "call-charge": "charge done"}
+        charge_id = "call-search" if reuse_id else "call-charge"
+        assert sorted(tool_result_pairs(memory)) == sorted(
+            [("call-search", DEFAULT_STEERED_TOOL_RESULT), (charge_id, "charge done")]
+        )
 
     @pytest.mark.parametrize(
         "flags, cut", [({"read_only": True, "interruptible": False}, False), ({"interruptible": True}, True)]
@@ -206,12 +217,13 @@ class TestToolCut:
         outs = [e for e in events if isinstance(e, OutputEvent) and e.path == "agent.search"]
         assert [(o.call_id, o.status.reason) for o in outs] == [(start.call_id, "steered")]
 
-    async def test_a_tool_cut_before_its_start_was_taken_closes_on_its_own_span_too(self):
+    @pytest.mark.parametrize("reuse_id", [False, True])
+    async def test_a_tool_cut_before_its_start_was_taken_closes_on_its_own_span_too(self, reuse_id):
         """The cut can land while a tool's START is still queued. Its result must wait for that START and go
         out on the same span, not on a made-up one with the real START thrown away."""
         probe = Probe()
         a = agent(
-            batch_model("search", "browse"),
+            batch_model("search", "browse", reuse_id=reuse_id),
             [probe.tool("search", forever=True, read_only=True), probe.tool("browse", forever=True, read_only=True)],
         )
         context = RunContext(tracing_provider=InMemoryTracingProvider)
@@ -646,6 +658,76 @@ async def tools_offered(run_id):
     ]
 
 
+class TestStepBudget:
+    async def test_a_now_message_with_the_last_chunk_keeps_only_the_partial_reply(self):
+        model = CutAsItArrives([text_stream("seven..last"), text_stream("done")], after=1)
+        async with ChatSession(agent(model)) as session:
+            model.cut = lambda: session.send("again", mode="now")
+            session.send("start")
+            await records(session, "turn_finished", 1)
+            root, memory = await memory_of(session)
+
+        assert [m.collect_text() for m in memory] == ["start", "seven..last", "again", "done"]
+        assert memory[1].metadata["interrupted"] == "steer_now"
+        assert root.metadata["steer_now"] == [{"cut": "answer", "kept_chars": len("seven..last")}]
+
+    async def test_a_now_message_with_the_output_keeps_the_completed_reply(self):
+        class AtEnd(StreamingTestModel):
+            async def stream(self, messages, **kwargs):
+                async for chunk in super().stream(messages, **kwargs):
+                    yield chunk
+                if self.call_count == 1:
+                    session.send("again", mode="now")
+
+        model = AtEnd([text_stream("first"), text_stream("second")])
+        async with ChatSession(agent(model)) as session:
+            session.send("start")
+            await records(session, "turn_finished", 1)
+            root, memory = await memory_of(session)
+
+        assert [m.collect_text() for m in memory] == ["start", "first", "again", "second"]
+        assert "interrupted" not in memory[1].metadata
+        assert "steer_now" not in root.metadata
+
+    @pytest.mark.parametrize("step", ["cut", "answer", "batch"])
+    @pytest.mark.parametrize("blocked", [False, True])
+    async def test_only_a_kept_user_message_renews_a_spent_step(self, step, blocked):
+        from timbal.guardrails import Verdict, guardrail
+
+        from ..guardrails.conftest import tool_use_item
+
+        ran = []
+
+        def act() -> str:
+            ran.append("act")
+            return "done"
+
+        def screen(text):
+            return Verdict.block("blocked") if blocked and text == "again" else True
+
+        first = [tool_use_item("act", {})] if step == "batch" else text_stream("first response")
+        model = StalledStream([first, text_stream("second")], chunks_before=0 if step == "batch" else 1)
+        bot = agent(model, [Tool(handler=act)], max_iter=1, guardrails=[guardrail(screen, stages=["input"])])
+        async with ChatSession(bot) as session:
+            session.send("start")
+            await asyncio.wait_for(model.stalled.wait(), 30)
+            session.send("again", mode="now" if step == "cut" else "steer")
+            if step != "cut":
+                model.gate.set()
+            (finished,) = await records(session, "turn_finished", 1, timeout=30)
+            root, memory = await memory_of(session)
+
+        assert finished["status"]["code"] == "success"
+        assert model.ended == ["stopped" if step == "cut" else "finished", "finished"]
+        assert ran == (["act"] if step == "batch" else [])
+        assert user_texts(memory) == (["start"] if blocked else ["start", "again"])
+        assert sum(m.metadata.get("kind") == "steer_blocked" for m in memory) == int(blocked)
+        # A cut resumes the unfinished step even when the new message became a runtime notice.
+        exhausted = blocked and step != "cut"
+        assert await tools_offered(root.run_id) == [["act"], [] if exhausted else ["act"]]
+        assert sum(m.metadata.get("kind") == "max_iter_notice" for m in memory) == int(exhausted)
+
+
 class TestToolsTakenAwayStayAway:
     """After ``max_consecutive_denials`` the next model call gets no tools. Only a user message gives them
     back (it is a new request). A step that is repeated for another reason, an answer cut with nothing of
@@ -694,6 +776,53 @@ class TestToolsTakenAwayStayAway:
             (finished,) = await records(session, "turn_finished", 1, timeout=30)
         assert finished["status"]["code"] == "success"
         assert await tools_offered(finished["run_id"]) == [["act"], [], []]
+
+    @pytest.mark.parametrize("texts", [("keep", "drop"), ("drop", "keep")])
+    async def test_a_kept_message_restores_both_budgets_even_beside_a_blocked_message(self, texts):
+        from timbal.guardrails import Verdict, guardrail
+
+        def respond(_messages):
+            if model.call_count == 1:
+                for text in texts:
+                    session.send(text, mode="steer")
+                return calls("act")
+            return "finished"
+
+        model = TestModel(handler=respond)
+        screen = guardrail(lambda text: Verdict.block("blocked") if text == "drop" else True, stages=["input"])
+        async with ChatSession(self._agent(model, max_iter=1, guardrails=[screen])) as session:
+            session.send("start")
+            (finished,) = await records(session, "turn_finished", 1)
+            root, memory = await memory_of(session)
+
+        assert finished["status"]["code"] == "success"
+        assert await tools_offered(root.run_id) == [["act"], ["act"]]
+        assert user_texts(memory) == ["start", "keep"]
+        assert root.metadata["denial_limit"] == [{"denials": 1}]
+        assert "max_iter_reached" not in root.metadata
+        assert sum(m.metadata.get("kind") == "steer_blocked" for m in memory) == 1
+
+    async def test_only_the_current_batch_can_restore_tools_after_a_denial(self):
+        def respond(_messages):
+            if model.call_count == 1:
+                session.send("try the tool")
+                return "first answer"
+            if model.call_count == 2:
+                session.store.post_event("deployment finished", lane="next")
+                return calls("act")
+            return "done"
+
+        model = TestModel(handler=respond)
+        async with ChatSession(self._agent(model)) as session:
+            session.send("start")
+            (finished,) = await records(session, "turn_finished", 1)
+            _, memory = await memory_of(session)
+        assert finished["status"]["code"] == "success"
+        assert await tools_offered(finished["run_id"]) == [["act"], ["act"], []]
+        assert user_texts(memory) == ["start", "try the tool"]
+        assert memory[-4].role == "tool"
+        assert memory[-3].metadata.get("kind") == "denial_limit"
+        assert memory[-2].is_runtime() and "deployment finished" in memory[-2].collect_text()
 
     async def test_a_user_message_still_gets_them_back(self):
         model = self._model()

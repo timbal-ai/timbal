@@ -171,6 +171,49 @@ class TestConfig:
 
 
 class TestMidTurn:
+    @pytest.mark.parametrize("cancel", [False, True])
+    async def test_request_setup_stops_the_compaction_it_just_started(self, monkeypatch, cancel):
+        """The fourth request crosses the prepare ratio and then fails before opening its model stream."""
+        started = asyncio.Event()
+        pending = asyncio.get_running_loop().create_future()
+
+        async def compact(memory):
+            started.set()
+            await pending
+            return memory
+
+        async def limit(messages, **_kwargs):
+            if len(messages) < 7:
+                return messages
+            await asyncio.wait_for(started.wait(), 2)
+            if cancel:
+                raise asyncio.CancelledError
+            raise RuntimeError("attachment failed")
+
+        monkeypatch.setattr(agent_module, "apply_attachment_limit", limit)
+        model = TestModel(handler=tool_loop(3))
+        agent = Agent(
+            name="agent",
+            model=model,
+            tools=[Tool(name="step", handler=step)],
+            tracing_provider=InMemoryTracingProvider,
+            memory_compaction=compact,
+            memory_compaction_prepare_ratio=0.3,
+            attachment_limit=10_000,
+        )
+        context = RunContext(tracing_provider=InMemoryTracingProvider)
+        set_run_context(context)
+        try:
+            output = await agent(prompt="go").collect()
+            if cancel:
+                assert output.status.reason == "interrupted"
+            else:
+                assert output.status.code == "error" and output.error["message"] == "attachment failed"
+            assert model.call_count == 3 and root(context).memory[-1].role == "tool"
+            assert pending.cancelled() and (context.id, "agent") not in agent_module._PREPARING
+        finally:
+            pending.cancel()
+
     async def test_a_long_turn_swaps_in_the_compaction_it_prepared(self):
         summarizer = Summarizer()
         agent = make_agent(summarizer, steps=6, memory_compaction_prepare_ratio=0.3)
@@ -229,6 +272,58 @@ class TestMidTurn:
             assert [m.collect_text() for m in span.memory] == [SUMMARY, "new"]
         finally:
             loop.close()
+
+    @pytest.mark.parametrize("change", ["text", "phase", "input", "result", "metadata", "role"])
+    async def test_a_late_summary_cannot_overwrite_an_edit_inside_a_message(self, change):
+        summarizer = Summarizer(released=False)
+        agent = make_agent(summarizer, 0, memory_compaction_prepare_ratio=0.3)
+        text = TextContent(text="draft")
+        call = ToolUseContent(id="a", name="step", input={"params": [1]})
+        reply = ToolResultContent(id="a", content=[TextContent(text="saved")])
+        live = [
+            Message(role="user", content=[text]),
+            Message(role="assistant", content=[call]),
+            Message(role="tool", content=[reply], metadata={"detail": {"seen": 1}}),
+            Message.validate("last"),
+        ]
+        span = SimpleNamespace(input={}, memory=live, metadata={})
+        context = RunContext(tracing_provider=InMemoryTracingProvider)
+        prepared = agent._prepare_compaction(span, live, 0.4)
+        await summarizer.started.wait()
+        if change == "text":
+            text.text = "corrected"
+        elif change == "phase":
+            text.phase = "final_answer"
+        elif change == "input":
+            call.input["params"][0] = True
+        elif change == "result":
+            reply.content[0].text = "corrected"
+        elif change == "metadata":
+            live[2].metadata["detail"]["seen"] = 2
+        else:
+            live[0].role = "assistant"
+        summarizer.release.set()
+        await prepared.task
+        assert not agent._swap_prepared(span, prepared, context)
+        assert span.memory is live and "compaction" not in span.metadata
+
+    async def test_in_place_edit_at_turn_end_is_not_handed_off_under_a_new_fingerprint(self):
+        from timbal.utils import dump
+
+        summarizer = Summarizer(released=False)
+        agent = make_agent(summarizer, 0, memory_compaction_prepare_ratio=0.3)
+        live = [Message.validate(f"original {i}") for i in range(4)]
+        span = SimpleNamespace(memory=live, input={}, metadata={})
+        context = RunContext(tracing_provider=InMemoryTracingProvider)
+        prepared = agent._prepare_compaction(span, live, 0.4)
+        await summarizer.started.wait()
+        live[0].content[0].text = "correction"
+        span._memory_dump = await dump(live)
+        agent._prepare_for_next_turn(span, context, prepared)
+        summarizer.release.set()
+        await settled(context)
+        await asyncio.gather(prepared.task, return_exceptions=True)
+        assert agent_module._PREPARED_KEY not in (await context.get_session())
 
     async def test_a_strategy_that_shrinks_results_in_place_is_swapped_in(self):
         """compact_tool_results keeps the message count: its result must not read as 'nothing to gain'."""
@@ -316,6 +411,42 @@ class TestMidTurn:
         finally:
             loop.close()
 
+    async def test_compactor_owns_nested_tool_fields_even_when_it_fails(self):
+        async def edit_then_fail(memory):
+            memory[0].content[0].input["flags"][0] = False
+            memory[1].content[0].content[0].text = "changed"
+            memory[1].content[0].pinned = True
+            memory[1].metadata["detail"]["seen"] = 2
+            raise RuntimeError("unavailable")
+
+        agent = Agent(
+            name="a", model=TestModel(), memory_compaction=edit_then_fail, memory_compaction_prepare_ratio=0.3
+        )
+        call = ToolUseContent(id="a", name="step", input={"flags": [True]})
+        reply = ToolResultContent(id="a", content=[TextContent(text="saved")])
+        live = [
+            Message(role="assistant", content=[call]),
+            Message(role="tool", content=[reply], metadata={"detail": {"seen": 1}}),
+        ]
+        prepared = agent._prepare_compaction(SimpleNamespace(input={}), live, 0.4)
+        with pytest.raises(RuntimeError, match="unavailable"):
+            await prepared.task
+        assert prepared.intact(live)
+        assert call.input["flags"] == [True]
+        assert reply.content[0].text == "saved" and not reply.pinned
+        assert live[1].metadata["detail"]["seen"] == 1
+
+    async def test_clearing_metadata_after_storage_invalidates_the_cached_text(self):
+        from timbal.core.background_compaction import _fingerprint, covers
+        from timbal.utils import dump
+
+        memory = [Message(role="user", content=[TextContent(text="ok")], metadata={"kind": "note"})]
+        record = {"covered": 1, "fingerprint": _fingerprint(await dump(memory))}
+        assert await covers(memory, record, None)
+        memory[0].metadata.clear()
+        assert not await covers(memory, record, None)
+        assert "metadata" not in (await dump(memory))[0]
+
     async def test_a_failing_strategy_cannot_leave_edits_in_the_live_history(self):
         """The task works on copies: an in-place edit followed by an error stays out of the messages the model sees."""
 
@@ -351,6 +482,30 @@ class TestMidTurn:
 
 
 class TestTheLoopAndTheTurnAreNotHeld:
+    async def test_cancellation_before_a_queued_thread_begins_leaves_no_worker(self, monkeypatch):
+        queued = asyncio.get_running_loop().create_future()
+        calls = []
+
+        async def submit(call):
+            queued.set_result(call)
+            await asyncio.Event().wait()
+
+        def compact(memory):
+            calls.append(memory)
+            return memory
+
+        monkeypatch.setattr(asyncio, "to_thread", submit)
+        agent = Agent(name="agent", model=TestModel(), memory_compaction=compact, memory_compaction_prepare_ratio=0.3)
+        prefix = [Message.validate("start")]
+        prepared = agent._prepare_compaction(SimpleNamespace(input={}), prefix, 0.4)
+        delayed = await queued
+        context = RunContext(tracing_provider=InMemoryTracingProvider)
+        prepared.drop(context, agent._path)
+        with pytest.raises(asyncio.CancelledError):
+            await prepared.task
+        delayed()
+        assert not calls and await no_compaction_left()
+
     async def test_a_cancelled_background_compaction_does_not_cancel_the_turn(self):
         """At the hard ratio the turn waits for the compaction being prepared. That one being cancelled (something
         it awaited was) is a preparation that came to nothing: the turn compacts inline and goes on."""
@@ -699,6 +854,160 @@ class TestNextTurn:
         monkeypatch.setattr(Agent, "_maybe_compact_memory", capture)
         await run(agent, prompt="next", parent_id=first.id)
         return tails[0]
+
+    @pytest.mark.parametrize("part", ["text", "arguments"])
+    async def test_a_saved_summary_rechecks_live_history_after_the_worker_is_gone(self, part):
+        from timbal.utils import dump
+
+        agent = make_agent(Summarizer(), 2, memory_compaction_prepare_ratio=0.3)
+        parent, _ = await run(agent)
+        await settled(parent)
+        assert not agent_module._PREPARING
+        memory = root(parent).memory
+        if part == "text":
+            memory[0].content[0].text = "edited"
+        else:
+            memory[1].content[0].input["added"] = True
+
+        child = RunContext(parent_id=parent.id, tracing_provider=InMemoryTracingProvider)
+        span = SimpleNamespace(input={"prompt": "continue"}, parent_call_id=None, metadata={}, memory=None)
+        await agent._resolve_memory(child, span)
+        assert len(span.memory) == len(memory) + 1
+        assert span._prev_memory_dump == await dump(memory)
+        if part == "text":
+            assert span._prev_memory_dump[0]["content"][0]["text"] == "edited"
+        else:
+            assert span._prev_memory_dump[1]["content"][0]["input"] == {"added": True}
+
+    @pytest.mark.parametrize("live_first", [False, True])
+    async def test_mixed_history_checks_each_live_message(self, live_first):
+        from timbal.core.background_compaction import _fingerprint, covers
+        from timbal.utils import dump
+
+        call = ToolUseContent(id="a", name="step", input={"params": [1]})
+        live = Message(role="assistant", content=[call])
+        stored = await dump(Message.validate("hello"))
+        history = [live, stored] if live_first else [stored, live]
+        record = {"covered": 2, "fingerprint": _fingerprint(await dump(history))}
+        history.append(Message.validate("new tail"))
+        assert await covers(history, record, None)
+        call.input["params"][0] = True
+        assert not await covers(history, record, None)
+        assert (await dump(live))["content"][0]["input"]["params"][0] is True
+
+    async def test_normalized_values_and_files_use_the_stored_fingerprint(self, monkeypatch):
+        from timbal.core.background_compaction import _fingerprint, covers
+        from timbal.types.content import FileContent
+        from timbal.types.file import File
+        from timbal.utils import dump
+
+        async def persist(_file):
+            return "memory://attachment"
+
+        monkeypatch.setattr(File, "persist", persist)
+        call = ToolUseContent(id="a", name="step", input={"estimate": 0.123456789012345})
+        attachment = FileContent(file=File.validate(b"data", {"extension": ".png"}))
+        reply = ToolResultContent(id="a", content=[attachment])
+        history = [Message(role="assistant", content=[call]), Message(role="tool", content=[reply])]
+        stored = await dump(history)
+        assert stored[1]["content"][0]["content"][0]["file"] == "memory://attachment"
+        for covered in (1, 2):
+            record = {"covered": covered, "fingerprint": _fingerprint(stored[:covered])}
+            assert await covers(history, record, None)
+            call.input["estimate"] += 1
+            assert not await covers(history, record, None)
+            call.input["estimate"] = 0.123456789012345
+
+    async def test_same_turn_takes_a_summary_once_during_a_late_write(self, monkeypatch):
+        writing, release = asyncio.Event(), asyncio.Event()
+        end = RunContext._end_background_work
+
+        async def hold_write(self):
+            writing.set()
+            await release.wait()
+            await end(self)
+
+        monkeypatch.setattr(RunContext, "_end_background_work", hold_write)
+        agent = make_agent(Summarizer(), 2, memory_compaction_prepare_ratio=0.3)
+        parent, _ = await run(agent)
+        await asyncio.wait_for(writing.wait(), 2)
+        try:
+            key = agent_module._PREPARED_KEY
+            records = (await parent.get_session())[key]
+            records["sibling"] = {"covered": 42}
+            session = {key: records}
+
+            async def get_session():
+                return session
+
+            counts = []
+            child = SimpleNamespace(
+                parent_id=parent.id, get_session=get_session, update_usage=lambda k, v: counts.append((k, v))
+            )
+            source = root(parent)
+            for attempt in range(2):
+                memory, record = await agent._take_prepared(child, source, list(source.memory), "test", [])
+                if attempt == 0:
+                    assert record is records["agent"] and memory[0].collect_text() == SUMMARY
+                else:
+                    assert record is None and memory == source.memory
+            assert counts == [("compaction:background", 1)]
+            assert session == {key: {"sibling": {"covered": 42}}}
+            assert "agent" in records
+        finally:
+            release.set()
+            await settled(parent)
+        assert not agent_module._PREPARING and parent._live_background == 0
+
+    async def test_a_direct_handoff_rechecks_live_edits_and_fingerprints_copies(self):
+        from timbal.core.background_compaction import covers
+
+        summarizer = Summarizer(released=False)
+        agent = make_agent(summarizer, 2, memory_compaction_prepare_ratio=0.3)
+        parent, _ = await run(agent)
+        await summarizer.started.wait()
+        handoff = agent_module._PREPARING[parent.id, agent._path]
+        summarizer.release.set()
+        await settled(parent)
+        record = handoff.record.result()
+        memory = root(parent).memory
+        assert await covers(memory, record, handoff)
+        assert not await covers(memory, {**record, "fingerprint": "changed"}, handoff)
+        assert not await covers(memory, {**record, "covered": 1}, handoff)
+        assert await covers(list(memory), record, handoff)
+        assert not await covers([Message.validate("redacted"), *memory[1:]], record, handoff)
+        # A cached serialization can predate an edit. A local handoff checks the live fields again.
+        memory[0].content[0].text = "edited"
+        assert not await covers(memory, record, handoff)
+
+    async def test_edit_after_turn_end_prevents_publication_of_the_pending_summary(self):
+        summarizer = Summarizer(released=False)
+        agent = make_agent(summarizer, 2, memory_compaction_prepare_ratio=0.3)
+        parent, _ = await run(agent)
+        await summarizer.started.wait()
+        root(parent).memory[0].content[0].text = "edited"
+        summarizer.release.set()
+        await settled(parent)
+        assert agent_module._PREPARED_KEY not in (await parent.get_session())
+        assert not agent_module._PREPARING
+
+    async def test_late_summary_cannot_replace_an_edit_in_the_next_turn(self):
+        summarizer = Summarizer(released=False)
+        agent = make_agent(summarizer, 2, memory_compaction_prepare_ratio=0.3)
+        parent, _ = await run(agent)
+        child = RunContext(parent_id=parent.id, tracing_provider=InMemoryTracingProvider)
+        span = SimpleNamespace(input={"prompt": "continue"}, parent_call_id=None, metadata={}, memory=None)
+        try:
+            await agent._resolve_memory(child, span)
+            # Finish the parent summary while the child is still below the hard limit.
+        finally:
+            summarizer.release.set()
+            await settled(parent)
+        span.memory[0].content[0].text = "edited"
+        span.memory.extend(Message.validate(f"new {i}") for i in range(9))
+        assert not await agent._take_predecessors(span, child, span.metadata.get("context_measurement"))
+        assert span.memory[0].collect_text() == "edited"
+        assert not agent_module._PREPARING
 
     async def test_a_turn_that_ends_past_the_ratio_hands_its_compaction_to_the_next(self):
         summarizer = Summarizer(released=False)

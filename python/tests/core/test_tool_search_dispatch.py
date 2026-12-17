@@ -92,6 +92,95 @@ class TestDispatch:
         assert second.status.code == "success", second.error
         assert (await tool_lists(second))[0] == (await tool_lists(first))[0]
 
+    @pytest.mark.parametrize("target", [[], {"name": "get_weather"}])
+    async def test_malformed_target_gives_the_model_an_error_and_runs_no_tool(self, target):
+        ran = []
+        bad_call = ToolUseContent(id="bad", name=CALL_TOOL_NAME, input={"name": target, "arguments": {}})
+        model = TestModel(responses=[Message(role="assistant", content=[bad_call], stop_reason="tool_use"), "done"])
+        out = await agent(model, catalog(ran), tool_search="dispatch")(prompt="go").collect()
+        assert out.status.code == "success", out.error
+        [span] = (await trace_of(out)).get_path(f"agent.{CALL_TOOL_NAME}")
+        assert span.status.code == "error" and not ran
+
+    @pytest.mark.parametrize("mode", ["off", "dispatch"])
+    async def test_same_name_in_a_changing_catalog_uses_this_steps_handler_and_policy(self, mode):
+        ran = []
+        batches = []
+
+        class Catalog(ToolSet):
+            step: int = 0
+
+            async def resolve(self):
+                self.step += 1
+                number = self.step
+
+                def lookup() -> str:
+                    ran.append(number)
+                    return str(number)
+
+                return [Tool(handler=lookup, defer_loading=mode == "dispatch", pin_result=number == 2)]
+
+        async def record(_path, calls):
+            batches.append([(cid, name) for cid, name, _ in calls])
+
+        def request(cid):
+            return dispatch("lookup", cid, arguments={}) if mode == "dispatch" else call("lookup", cid)
+
+        ctx = context()
+        ctx._before_tool_dispatch = record
+        changing = Catalog()
+        model = TestModel(responses=[request("a"), request("b"), "done"])
+        out = await agent(model, [changing], tool_search=mode)(prompt="go").collect()
+        assert out.status.code == "success", out.error
+        assert changing.step == model.call_count == 3 and ran == [1, 2]
+        name = CALL_TOOL_NAME if mode == "dispatch" else "lookup"
+        assert batches == [[("a", name)], [("b", name)]]
+        memory = ctx.root_span().memory
+        assert [(b.id, b.pinned) for m in memory if m.role == "tool" for b in m.content] == [("a", False), ("b", True)]
+
+    @pytest.mark.parametrize("read_only", [False, True])
+    async def test_store_before_acting_uses_the_target_but_saves_the_original_call(self, read_only):
+        from timbal import Agent
+        from timbal.state import set_run_context
+        from timbal.state.context import RunContext
+        from timbal.state.tracing.providers import InMemoryTracingProvider
+
+        actions = []
+
+        class Buffered(InMemoryTracingProvider):
+            durability = "buffered"
+            store_before_acting = True
+
+        class RecordingContext(RunContext):
+            async def _save_trace(self, *, barrier=False):
+                root = self.root_span()
+                if barrier and root and root.memory and root.memory[-1].role == "assistant":
+                    block = root._memory_dump[-1]["content"][0]
+                    if block["type"] == "tool_use":
+                        actions.append(("save", block["name"], block["input"]))
+                return await super()._save_trace(barrier=barrier)
+
+        async def hook(_path, calls):
+            actions.append(("dispatch", calls[0][1], calls[0][2]))
+
+        def record(value: int) -> str:
+            actions.append(("run", value))
+            return "done"
+
+        ctx = RecordingContext(tracing_provider=Buffered)
+        ctx._before_tool_dispatch = hook
+        set_run_context(ctx)
+        model = TestModel(responses=[dispatch("record", arguments={"value": 3}), "done"])
+        tool = Tool(handler=record, defer_loading=True, read_only=read_only)
+        bot = Agent(name="agent", model=model, tools=[tool], tool_search="dispatch", tracing_provider=Buffered)
+        out = await bot(prompt="go").collect()
+        assert out.status.code == "success", out.error
+        original = {"name": "record", "arguments": {"value": 3}}
+        expected = [("dispatch", CALL_TOOL_NAME, original), ("run", 3)]
+        if not read_only:
+            expected.insert(0, ("save", CALL_TOOL_NAME, original))
+        assert actions == expected
+
     async def test_arguments_as_a_json_string(self):
         calls = []
         model = TestModel(responses=[dispatch("get_weather", arguments=json.dumps({"city": "Rome"})), "ok"])

@@ -462,6 +462,73 @@ async def llm_inputs(output):
 
 
 class TestEmptyAtLimit:
+    async def test_a_retry_after_the_last_tool_step_keeps_one_notice_and_no_tools(self):
+        from timbal.core.tool_set import ToolSet
+
+        resolved = []
+        ran = []
+
+        class Catalog(ToolSet):
+            async def resolve(self) -> list[Tool]:
+                resolved.append("lookup")
+
+                def lookup() -> str:
+                    ran.append("lookup")
+                    return "found"
+
+                return [Tool(handler=lookup)]
+
+        agent = Agent(
+            name="agent",
+            model=in_order(call("lookup"), thinking_only(), "done"),
+            tools=[Catalog()],
+            max_iter=1,
+            max_tokens=1000,
+            tracing_provider=InMemoryTracingProvider,
+        )
+        out = await agent(prompt="go").collect()
+        assert out.status.code == "success", out.error
+        assert out.output.collect_text() == "done"
+        assert resolved == ran == ["lookup"]
+        assert out.metadata["max_iter_reached"] == {"max_iter": 1, "behavior": "final_answer"}
+        inputs = await llm_inputs(out)
+        assert [bool(i.get("tools")) for i in inputs] == [True, False, False]
+        assert [i.get("max_tokens") for i in inputs] == [1000, 1000, 4000]
+        assert sum(m.metadata.get("kind") == "max_iter_notice" for m in await memory_of(out)) == 1
+
+    @pytest.mark.parametrize("role", ["user", "assistant"])
+    async def test_budget_hook_preserves_its_message_and_runs_only_once(self, role):
+        seen = []
+        message = Message(
+            role=role,
+            content=[TextContent(text="budget spent")],
+            stop_reason="custom",
+            metadata={"tag": "original"},
+        )
+
+        async def hook(ctx):
+            seen.append(ctx.max_iter)
+            return message
+
+        agent = Agent(
+            name="agent",
+            model=in_order(call("lookup"), thinking_only(), "done"),
+            tools=[Tool(name="lookup", handler=lambda: "found")],
+            on_max_iter=hook,
+            max_tokens=1000,
+            max_iter=1,
+            tracing_provider=InMemoryTracingProvider,
+        )
+        out = await agent(prompt="go").collect()
+        assert out.status.code == "success", out.error
+        assert seen == [1] and message.metadata == {"tag": "original"}
+        stop = role == "assistant"
+        assert out.output.collect_text() == ("budget spent" if stop else "done")
+        assert [bool(i.get("tools")) for i in await llm_inputs(out)] == ([True] if stop else [True, False, False])
+        (stored,) = [m for m in await memory_of(out) if m.metadata.get("tag") == "original"]
+        assert stored.is_runtime() and stored.stop_reason == "custom"
+        assert stored.metadata["kind"] == ("max_iter_stop" if stop else "max_iter_notice")
+
     async def test_retried_once_with_a_larger_budget(self):
         agent = Agent(
             name="agent",
@@ -554,6 +621,82 @@ class TestEmptyAtLimit:
         ]
         # The breaker's call and its retry offer nothing; the call after that has its tools back.
         assert offered[:3] == [["denied", "write"], [], []]
+
+    @pytest.mark.parametrize("empty_first", [True, False], ids=["empty-first", "correction-first"])
+    async def test_an_empty_reply_and_a_correction_spend_only_one_extra_step(self, empty_first):
+        from pydantic import BaseModel
+
+        class Answer(BaseModel):
+            value: int
+
+        invalid = Message(role="assistant", content=[TextContent(text='{"value": "invalid"}')])
+        first, second = (thinking_only(), invalid) if empty_first else (invalid, thinking_only())
+        agent = Agent(
+            name="agent",
+            model=in_order(first, second, '{"value": 42}'),
+            max_tokens=1000,
+            max_iter=2,
+            output_model=Answer,
+            tracing_provider=InMemoryTracingProvider,
+        )
+        out = await agent(prompt="q").collect()
+        assert out.status.code == "success", out.error
+        assert out.output == Answer(value=42)
+        assert [i["max_tokens"] for i in await llm_inputs(out)] == [1000, 4000 if empty_first else 1000, 4000]
+        assert "max_iter_reached" not in out.metadata
+        memory = await memory_of(out)
+        assert [m.role for m in memory] == ["user", "assistant", "user", "assistant"]
+        assert memory[2].metadata["kind"] == "output_validation"
+
+    async def test_a_tool_call_at_the_token_limit_runs_before_an_empty_answer_retries(self):
+        calls = []
+
+        def write(value: str) -> str:
+            calls.append(value)
+            return "saved"
+
+        request = call("write", value="once")
+        request.stop_reason = "max_tokens"
+        agent = Agent(
+            name="agent",
+            model=in_order(request, thinking_only(), "done"),
+            tools=[write],
+            max_tokens=1000,
+            max_iter=1,
+            tracing_provider=InMemoryTracingProvider,
+        )
+        out = await agent(prompt="go").collect()
+        assert out.status.code == "success", out.error
+        assert calls == ["once"] and out.output.collect_text() == "done"
+        inputs = await llm_inputs(out)
+        assert [i["max_tokens"] for i in inputs] == [1000, 1000, 4000]
+        assert [bool(i.get("tools")) for i in inputs] == [True, False, False]
+        assert len(tool_results(await memory_of(out))) == 1
+
+    async def test_validated_answer_finishes_without_dispatching_calls_in_the_same_reply(self):
+        from pydantic import BaseModel
+
+        class Answer(BaseModel):
+            value: int
+
+        calls = []
+
+        def write() -> None:
+            calls.append("write")
+
+        reply = call("write")
+        reply.content.insert(0, TextContent(text='{"value": 42}'))
+        agent = Agent(
+            name="agent",
+            model=in_order(reply),
+            tools=[write],
+            output_model=Answer,
+            tracing_provider=InMemoryTracingProvider,
+        )
+        out = await agent(prompt="q").collect()
+        assert out.status.code == "success", out.error
+        assert out.output == Answer(value=42) and not calls
+        assert len(await llm_inputs(out)) == 1
 
     async def test_structured_output_still_empty_fails_clearly(self):
         from pydantic import BaseModel

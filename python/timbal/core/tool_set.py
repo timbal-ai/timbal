@@ -40,7 +40,7 @@ class ToolSet(ABC, BaseModel):
 
     def _provider_identity(self) -> tuple:
         """What makes this set the same provider of tools in another process (a paused call is resumed only on
-        a tool of the provider it was made for, see ``Agent._note_pause``): its class, and its configuration,
+        a tool of the provider it was made for, see ``resume.note_pause``): its class, and its configuration,
         the fields (declared or extra, ``name`` among them) whose values are plain JSON. Kept as a digest, so a
         secret among them is not stored. A field holding anything else (a client, a list of tools) is left out:
         its ``str()`` may differ in every process. A subclass whose instances differ otherwise says how.
@@ -59,6 +59,6 @@ class ToolSet(ABC, BaseModel):
     def _previous_provider_identity(self) -> Any:
         """The identity paused-call records written before this set's ``_provider_identity`` changed what it holds
         still carry, or None when it did not change: such a record is still this set's (see
-        ``agent._provider_keys``). Its calls are then bound to what the identity holds now, so an answer given
+        ``tool_catalog._provider_keys``). Its calls are then bound to what the identity holds now, so an answer given
         under the old one is not used and the call asks again."""
         return None
