@@ -11,6 +11,7 @@ decides the stage outcome.
 import asyncio
 import random
 import time
+from bisect import bisect_right
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -71,36 +72,111 @@ class StageOutcome:
     """For tool_args: the rewritten args dict when a replace verdict fired."""
 
 
-class StreamScrubber:
-    """Windowed in-flight redaction over streamed text deltas.
+class _ScrubStage:
+    """One detector's input. Keep left context for lookbehind and anchors, plus an unchecked suffix."""
 
-    Holds back a tail window so patterns spanning chunk boundaries are still caught;
-    ``flush()`` releases the held-back tail at end of stream.
-    """
+    __slots__ = ("boundaries", "cursor", "pending", "rail", "offsets", "threshold", "window")
+
+    def __init__(self, rail: Guardrail) -> None:
+        self.rail = rail
+        self.offsets: list[int] = []
+        self.window = rail.scrub_window
+        self.threshold = self.window + 1
+        self.pending = ""
+        self.cursor = 0
+        self.boundaries: list[int] = []
+
+    def advance(self, chunk: str, boundaries: list[int], final: bool) -> tuple[str, list[int]]:
+        if boundaries:
+            offset = len(self.pending) - self.cursor
+            self.boundaries.extend(offset + end for end in boundaries)
+        text = self.pending + chunk
+        if not final and len(text) < self.threshold:
+            self.pending = text
+            return "", []
+
+        limit = len(text) if final else len(text) - self.window
+        safe, end, trim = self.rail._scrub_window(text, self.cursor, limit, self.boundaries, self.offsets)
+        if final:
+            self.pending = ""
+            self.cursor = 0
+            self.offsets.clear()
+            self.threshold = self.window + 1
+        else:
+            self.cursor = end - trim
+            self.pending = text[trim:]
+            # Amortize scans on small deltas without increasing the wait as the reply grows.
+            self.threshold = len(self.pending) + min(64, self.window)
+
+        released = self.boundaries
+        if released:
+            cut = bisect_right(released, len(safe))
+            self.boundaries = [pos - len(safe) for pos in released[cut:]]
+            released = released[:cut]
+        return safe, released
+
+
+class StreamScrubber:
+    """Pass stable prefixes between rails. Only whole-string transforms need the entire reply."""
 
     def __init__(self, rails: list[Guardrail]) -> None:
-        self._rails = rails
-        self._window = max((r.scrub_window for r in rails), default=256)
-        self._pending = ""
+        self._rails = [rail for rail in rails if not rail.shadow]
+        self._window = max((rail.scrub_window for rail in rails), default=256)
+        self._stages = [_ScrubStage(rail) for rail in self._rails]
+        whole = any(type(r).scrub is not Guardrail.scrub or r.scrub_window <= 0 for r in self._rails)
+        self._buffer: list[str] | None = [] if whole or not self._rails else None
+        self._size = 0
+        self.boundaries: list[int] = []
 
-    def _scrub(self, text: str) -> str:
-        for rail in self._rails:
-            if not rail.shadow:
-                text = rail.scrub(text)
-        return text
+    def mark_boundary(self) -> None:
+        """Track a change of text block ID without ending the detector's view of the message."""
+        if not self._stages:
+            return
+        stage = self._stages[0]
+        end = self._size if self._buffer is not None else len(stage.pending) - stage.cursor
+        stage.boundaries.append(end)
 
     def feed(self, chunk: str) -> str:
-        """Add a chunk; return the scrubbed stable prefix that is safe to emit."""
-        self._pending += chunk
-        if len(self._pending) <= self._window:
+        if self.boundaries:
+            self.boundaries = []
+        if not chunk:
             return ""
-        stable, self._pending = self._pending[: -self._window], self._pending[-self._window :]
-        return self._scrub(stable)
+        if self._buffer is not None:
+            self._buffer.append(chunk)
+            self._size += len(chunk)
+            if not self._rails and self._size > self._window:
+                return self.flush()
+            return ""
+        # Most deltas only extend the first stage's suffix.
+        first = self._stages[0]
+        if len(first.pending) + len(chunk) < first.threshold:
+            first.pending += chunk
+            return ""
+        for stage in self._stages:
+            chunk, self.boundaries = stage.advance(chunk, self.boundaries, False)
+            if not chunk and not self.boundaries:
+                break
+        return chunk
 
     def flush(self) -> str:
-        out = self._scrub(self._pending)
-        self._pending = ""
-        return out
+        """Finish all stages in order, including their held suffixes, and reset for reuse."""
+        if self._buffer is not None:
+            raw = text = "".join(self._buffer)
+            self._buffer.clear()
+            self._size = 0
+            for rail in self._rails:
+                text = rail.scrub(text)
+            if not self._stages:
+                return text
+            first = self._stages[0]
+            self.boundaries = first.boundaries if text == raw else [len(text)] * len(first.boundaries)
+            first.boundaries = []
+            return text
+        self.boundaries = []
+        text = ""
+        for stage in self._stages:
+            text, self.boundaries = stage.advance(text, self.boundaries, True)
+        return text
 
 
 class GuardrailRunner:

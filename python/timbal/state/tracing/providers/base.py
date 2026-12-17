@@ -1,3 +1,4 @@
+import copy
 from abc import ABC, abstractmethod
 from collections.abc import Callable
 from pathlib import Path
@@ -27,46 +28,90 @@ class _RedactedRunContextView:
         return getattr(self._original, name)
 
 
-_SPAN_DUMP_ATTRS = ("_input_dump", "_output_dump", "_memory_dump", "_prev_memory_dump", "_session_dump")
+_SPAN_DUMPS = (("memory", "_memory_dump"), ("session", "_session_dump"))
+
+
+def _replay_inputs(memory: Any) -> Any:
+    """Compare only the inputs that resume could dispatch, including a slash command's original text."""
+    from ....core.resume import pending_calls
+    from ....types.message import Message
+
+    if not isinstance(memory, list):
+        return None
+    for i in range(len(memory) - 1, -1, -1):
+        message = memory[i]
+        if not isinstance(message, dict) or message.get("role") != "assistant":
+            continue
+        batch = [Message.validate(item) for item in memory[i:]]
+        calls = [(c.id, c.name, c.input) for c in pending_calls(batch, 0)]
+        if not calls:
+            return None
+        command = batch[0].metadata.get("kind") == "command"
+        return calls, command, memory[i - 1].get("content") if command and i else None
+    return None
+
+
+def _inputs_changed(original: Any, stored: Any) -> bool:
+    """An unreadable batch is unsafe too. Never include a validation error or its input in logs."""
+    from ....utils.serialization import _same_dump
+
+    try:
+        return not _same_dump(_replay_inputs(original), _replay_inputs(stored))
+    except Exception:
+        return True
+
+
+def _question_key(span: Span) -> tuple | None:
+    from ...pending import waiting_metadata
+
+    card = waiting_metadata(span, "input_required", "suspension")
+    return (card["id"], card.get("pending_since")) if card else None
 
 
 def _redacted_trace(trace: Trace, redact: Callable[[Any], Any]) -> Trace:
     """Copy every span with its serialized surfaces passed through ``redact``."""
     from ....core.llm.prompt_cache import SystemPrompt
+    from ....core.resume import is_pause
 
     out = Trace()
+    question_changed = False
     for call_id, span in trace.data.items():
-        raw_input = span.input
+        paused = is_pause(span.status)
+        # Prefer the same serialized values that storage sees. Raw inputs and outputs
+        # can contain live models, tools or clients that cannot be safely copied.
+        raw_input = getattr(span, "_input_dump", span.input)
         if isinstance(raw_input, dict) and isinstance(prompt := raw_input.get("system_prompt"), SystemPrompt):
             # Redactors walk JSON fields. Expose both prompt parts on the copy, including to
             # exporters that read span.input directly instead of its serialized dump.
             raw_input = {**raw_input, "system_prompt": prompt.model_dump()}
-        copied = Span(
-            path=span.path,
-            call_id=span.call_id,
-            parent_call_id=span.parent_call_id,
-            t0=span.t0,
-            t1=span.t1,
-            # Raw input/output may hold live objects (Messages); the walker rebuilds
-            # dict/list/str values and passes everything else through untouched.
-            input=redact(raw_input),
-            status=span.status,
-            output=redact(span.output),
-            error=redact(span.error),
-            usage=span.usage,
-            metadata=redact(span.metadata),
-            runnable=span.runnable,
-            **(span._extra or {}),
-        )
-        for attr in _SPAN_DUMP_ATTRS:
+        # Keep the raw and serialized views identical for consumers that bypass model_dump().
+        fields = {name: getattr(span, name) for name in Span._FIELDS}
+        fields["input"] = redact(raw_input)
+        fields["output"] = redact(getattr(span, "_output_dump", span.output))
+        fields["error"] = redact(span.error)
+        fields["metadata"] = redact(span.metadata)
+        copied = Span(**fields, runnable=span.runnable, **(span._extra or {}))
+        copied._input_dump, copied._output_dump = copied.input, copied.output
+        for field, attr in _SPAN_DUMPS:
             if hasattr(span, attr):
-                setattr(copied, attr, redact(getattr(span, attr)))
-        # Session chaining reads ``span.memory`` from stored traces (see
-        # Agent.resolve_memory). Point it at the redacted dump so in-memory and
-        # durable providers resume with the same (redacted) history.
-        if hasattr(copied, "_memory_dump"):
-            copied.memory = copied._memory_dump
+                value = redact(getattr(span, attr))
+                setattr(copied, attr, value)
+                setattr(copied, field, value)
+        if hasattr(span, "_prev_memory_dump"):
+            copied._prev_memory_dump = redact(span._prev_memory_dump)
+        if paused and hasattr(span, "_memory_dump") and _inputs_changed(span._memory_dump, copied.memory):
+            copied.metadata = {**copied.metadata, "resume_input_changed": True}
+        # Record only that the claim key changed. Never restore redacted fields.
+        if paused and _question_key(span) != _question_key(copied):
+            question_changed = True
         out[call_id] = copied
+    if question_changed and out._root_call_id is not None:
+        root = out[out._root_call_id]
+        root.metadata = {**root.metadata, "resume_question_changed": True}
+    if trace._root_call_id is not None and "workflow_progress" in trace[trace._root_call_id].metadata:
+        from ....core._workflow_resume import check_redaction
+
+        check_redaction(trace, out)
     return out
 
 
@@ -89,12 +134,30 @@ class TraceRedactionError(RuntimeError):
         return type(self), (self.error_type,), self.__dict__
 
 
+def _copy_for_redaction(value: Any) -> Any:
+    """Copy the common serialized containers directly, leaving unusual values to deepcopy."""
+    kind = type(value)
+    if kind is str or value is None or kind is bool or kind is int or kind is float:
+        return value
+    if kind is dict:
+        return {k: v if type(v) is str or v is None else _copy_for_redaction(v) for k, v in value.items()}
+    if kind is list:
+        return [_copy_for_redaction(value[0])] if len(value) == 1 else [_copy_for_redaction(v) for v in value]
+    return copy.deepcopy(value)
+
+
 def _redacted_or_refused(trace: Trace, redact: Callable[[Any], Any]) -> Trace:
     """``_redacted_trace``, or a :class:`TraceRedactionError` when the redactor raises."""
 
+    from ....guardrails.trace import _TraceRedactor
+
+    # The built-in walker copies containers as it goes. Isolate other callbacks on
+    # every save, even before a pause, since dumps can share live message content.
+    isolate = type(redact) is not _TraceRedactor
+
     def redact_value(value: Any) -> Any:
         try:
-            return redact(value)
+            return redact(_copy_for_redaction(value) if isolate else value)
         except Exception as error:
             error_type = type(error)
         # Raise outside the handler to keep the redactor's message out of the exception chain.
@@ -367,8 +430,13 @@ class TracingProvider(ABC):
             run_context: The current run context. Persist ``run_context._trace``
                          keyed by ``run_context.id``.
         """
-        if cls._trace_redactor is not None:
-            trace = _redacted_or_refused(run_context._trace, cls._trace_redactor)
+        # Only materialize a storage view for traces that need one.
+        if cls._trace_redactor is not None or getattr(getattr(run_context, "_trace", None), "_has_span_views", False):
+            trace = run_context._trace
+            if isinstance(trace, Trace):
+                trace = trace._for_storage()
+            if cls._trace_redactor is not None:
+                trace = _redacted_or_refused(trace, cls._trace_redactor)
             run_context = _RedactedRunContextView(run_context, trace)
         await cls._store(run_context)
         for exporter in cls._exporters:
@@ -376,6 +444,17 @@ class TracingProvider(ABC):
                 await exporter.export(run_context)
             except Exception:
                 pass
+
+    @classmethod
+    def claim_interaction(cls, parent_id: str, interaction_id: str, run_id: str) -> bool:
+        """Claim a pending question as suspend() consumes its answer or cancellation.
+
+        Atomically claim (parent_id, interaction_id), where parent_id is the run that first
+        asked this question. This call is synchronous. Return True for the first run and its own replays,
+        False for a competing run. Raise on storage failure. Existing providers opt in by overriding it.
+        """
+        _ = (parent_id, interaction_id, run_id)
+        return True
 
     @classmethod
     async def claim_approval(cls, parent_id: str | None, approval_id: str, run_id: str) -> bool:

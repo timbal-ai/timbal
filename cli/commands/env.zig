@@ -39,7 +39,7 @@ fn printUsage() !void {
         "    \x1b[1;36m--dry-run                \x1b[0mShow what would be written/sent (values redacted); change nothing\n" ++
         "    \x1b[1;36m--secret <NAME[,NAME]>   \x1b[0mPush: treat these vars as secrets (repeatable)\n" ++
         "    \x1b[1;36m--plain <NAME[,NAME]>    \x1b[0mPush: treat these vars as plain (also acknowledges a secret-on-platform mismatch)\n" ++
-        "    \x1b[1;36m--include-platform-vars  \x1b[0mPull: write the platform-managed TIMBAL_* runtime vars active (default: commented)\n" ++
+        "    \x1b[1;36m--include-platform-vars  \x1b[0mPull: activate platform runtime vars that are commented out by default\n" ++
         "    \x1b[1;36m--no-app-ids             \x1b[0mDo not write TIMBAL_APP_ID into workforce/<name>/.env\n" ++
         "    \x1b[1;36m--base-url <URL>         \x1b[0mOverride API host (https://api[.env].timbal.ai)\n" ++
         "\n" ++
@@ -52,9 +52,9 @@ fn printUsage() !void {
         "\n" ++
         "\x1b[1;32mFile placement:\n" ++
         "\x1b[0m    <project>/.env is what `timbal start` loads into every service, so that is the sync target.\n" ++
-        "    TIMBAL_* / VITE_TIMBAL_* are the platform's namespace: resolved before every deploy/preview, so\n" ++
-        "    pull writes them commented out (loading them locally reroutes service calls to the deployed\n" ++
-        "    gateway) and push NEVER sends them, whatever the file or flags say.\n" ++
+        "    Pull activates TIMBAL_KB_ID for local knowledge base queries. Other TIMBAL_* / VITE_TIMBAL_*\n" ++
+        "    vars stay commented out by default because TIMBAL_PROJECT_ENV_ID routes service calls to the\n" ++
+        "    deployed gateway. Push never sends these variables, including TIMBAL_KB_ID.\n" ++
         "    TIMBAL_APP_ID is per workforce member: pull/push merge it into workforce/<name>/.env by matching\n" ++
         "    the timbal.yaml _id against the platform. It is never written to the project-root .env.\n" ++
         "\n" ++
@@ -529,12 +529,16 @@ pub const SyncVar = struct {
     /// True when the type came from explicit metadata (a `# type:` line, or the platform).
     /// Without it, push keeps the platform's current type instead of assuming plain.
     type_explicit: bool = false,
-    /// Platform-computed runtime var: present in the effective deploy env but not user-defined.
-    /// Written commented out on pull (active with --include-platform-vars); never pushed.
+    /// Platform-managed variables are never pushed, even when active locally.
     managed: bool = false,
     /// Secret whose value the platform did not return. Written as a commented placeholder so a
     /// later push cannot overwrite the remote value with an empty string.
     value_missing: bool = false,
+
+    fn needsPlatformOptIn(self: SyncVar) bool {
+        // The SDK uses the KB ID for local queries without changing service routing.
+        return self.managed and !std.mem.eql(u8, self.name, "TIMBAL_KB_ID");
+    }
 
     pub fn deinit(self: *SyncVar, allocator: std.mem.Allocator) void {
         allocator.free(self.name);
@@ -666,8 +670,7 @@ fn appendEnvEntry(allocator: std.mem.Allocator, buf: *std.ArrayList(u8), v: Sync
 
 /// Serialize SyncVars to a .env file with type/description comment metadata.
 /// Format is compatible with `timbal start`'s .env loader (quote strip, no escapes).
-/// User-defined vars come first; platform-managed vars go in a trailing block that is
-/// commented out unless `managed_active` is set.
+/// Variables that need --include-platform-vars go in a trailing block.
 pub fn formatEnvFile(allocator: std.mem.Allocator, rev: []const u8, vars: []const SyncVar, fmt_opts: FormatOptions) ![]u8 {
     var buf = std.ArrayList(u8).init(allocator);
     errdefer buf.deinit();
@@ -685,16 +688,16 @@ pub fn formatEnvFile(allocator: std.mem.Allocator, rev: []const u8, vars: []cons
     try buf.appendSlice("# fixed when a var is created on the platform; change it in the Timbal UI afterwards.\n");
     try buf.append('\n');
 
-    var managed_count: usize = 0;
+    var has_opt_in_vars = false;
     for (vars) |v| {
-        if (v.managed) {
-            managed_count += 1;
+        if (v.needsPlatformOptIn()) {
+            has_opt_in_vars = true;
             continue;
         }
         try appendEnvEntry(allocator, &buf, v, true);
     }
 
-    if (managed_count > 0) {
+    if (has_opt_in_vars) {
         try buf.appendSlice("# ---- Platform-managed runtime vars ----\n");
         if (fmt_opts.managed_active) {
             try buf.appendSlice("# Written ACTIVE because of --include-platform-vars. The platform resolves these before every\n");
@@ -708,7 +711,7 @@ pub fn formatEnvFile(allocator: std.mem.Allocator, rev: []const u8, vars: []cons
         }
         try buf.append('\n');
         for (vars) |v| {
-            if (!v.managed) continue;
+            if (!v.needsPlatformOptIn()) continue;
             try appendEnvEntry(allocator, &buf, v, fmt_opts.managed_active);
         }
     }
@@ -2238,7 +2241,8 @@ fn describeVarState(v: SyncVar, active_managed: bool) []const u8 {
     if (v.value_missing) return "placeholder (value not returned by platform)";
     if (isMultiline(v.value)) return "commented out (multi-line value; not representable in .env)";
     if (isReservedVarName(v.name)) return "commented out (reserved)";
-    if (v.managed) return if (active_managed) "active (platform-managed, --include-platform-vars)" else "commented out (platform-managed)";
+    if (v.needsPlatformOptIn()) return if (active_managed) "active (platform-managed, --include-platform-vars)" else "commented out (platform-managed)";
+    if (v.managed) return "active (platform-managed)";
     return "active";
 }
 
@@ -2368,7 +2372,7 @@ fn runPull(
     var managed: usize = 0;
     var multiline: usize = 0;
     for (pulled.vars.items) |v| {
-        if (v.managed) {
+        if (v.needsPlatformOptIn()) {
             managed += 1;
         } else if (isMultiline(v.value)) {
             multiline += 1;
@@ -3044,7 +3048,41 @@ test "parseEnvFile: blank line ends a metadata block; commented placeholders are
     try std.testing.expect(!parsed.items[1].type_explicit);
 }
 
-test "formatEnvFile writes platform-managed vars commented out unless requested" {
+test "pull activates only TIMBAL_KB_ID among managed vars by default and push skips it" {
+    const a = std.testing.allocator;
+    var pulled = try parsePullResponse(a,
+        \\{"rev":"main","vars":[
+        \\ {"name":"TIMBAL_KB_ID","type":"plain","value":"9","source":"platform"},
+        \\ {"name":"TIMBAL_PROJECT_ENV_ID","type":"plain","value":"42"},
+        \\ {"name":"VITE_TIMBAL_KB_ID","type":"plain","value":"8"}
+        \\]}
+    );
+    defer pulled.deinit(a);
+    const vars = pulled.vars.items;
+    const content = try formatEnvFile(a, "main", vars, .{});
+    defer a.free(content);
+    var parsed = try parseEnvFile(a, content);
+    defer freeSyncVars(a, &parsed);
+    try std.testing.expectEqual(@as(usize, 1), parsed.items.len);
+    try std.testing.expectEqualStrings("TIMBAL_KB_ID", parsed.items[0].name);
+    try std.testing.expectEqualStrings("9", parsed.items[0].value);
+    try std.testing.expect(parsed.items[0].managed);
+    try std.testing.expectEqualStrings("active (platform-managed)", describeVarState(vars[0], false));
+    try std.testing.expectEqualStrings("commented out (platform-managed)", describeVarState(vars[1], false));
+
+    const plan = try planPush(a, parsed.items, &.{}, "7", &.{}, &.{});
+    defer a.free(plan);
+    try std.testing.expectEqual(PlanAction.skip_managed, plan[0].action);
+
+    const opted_in = try formatEnvFile(a, "main", vars, .{ .managed_active = true });
+    defer a.free(opted_in);
+    var all = try parseEnvFile(a, opted_in);
+    defer freeSyncVars(a, &all);
+    try std.testing.expectEqual(@as(usize, 3), all.items.len);
+    try std.testing.expect(findSyncVar(all.items, "TIMBAL_KB_ID") != null);
+}
+
+test "formatEnvFile writes other platform-managed vars commented out unless requested" {
     const allocator = std.testing.allocator;
     const vars = [_]SyncVar{
         .{ .name = "OPENAI_API_KEY", .type = "secret", .value = "sk-x" },
@@ -3078,6 +3116,7 @@ test "formatEnvFile never writes TIMBAL_APP_ID active and writes missing secrets
     const vars = [_]SyncVar{
         .{ .name = "TIMBAL_APP_ID", .type = "plain", .value = "77" },
         .{ .name = "STRIPE_KEY", .type = "secret", .value = "", .value_missing = true },
+        .{ .name = "TIMBAL_KB_ID", .type = "secret", .value = "", .managed = true, .value_missing = true },
     };
     const content = try formatEnvFile(allocator, "main", &vars, .{ .managed_active = true });
     defer allocator.free(content);
@@ -3085,6 +3124,7 @@ test "formatEnvFile never writes TIMBAL_APP_ID active and writes missing secrets
     try std.testing.expect(std.mem.indexOf(u8, content, "\nTIMBAL_APP_ID=") == null);
     try std.testing.expect(std.mem.indexOf(u8, content, "\n# STRIPE_KEY=\n") != null);
     try std.testing.expect(std.mem.indexOf(u8, content, "\nSTRIPE_KEY=") == null);
+    try std.testing.expect(std.mem.indexOf(u8, content, "\n# TIMBAL_KB_ID=\n") != null);
 
     var parsed = try parseEnvFile(allocator, content);
     defer freeSyncVars(allocator, &parsed);
@@ -3095,11 +3135,13 @@ test "formatEnvFile keeps multi-line values commented out so a round trip cannot
     const allocator = std.testing.allocator;
     const vars = [_]SyncVar{
         .{ .name = "PEM", .type = "secret", .value = "-----BEGIN KEY-----\nabc\n-----END KEY-----" },
+        .{ .name = "TIMBAL_KB_ID", .type = "plain", .value = "1\n2", .managed = true },
         .{ .name = "OK", .type = "plain", .value = "1" },
     };
     const content = try formatEnvFile(allocator, "main", &vars, .{});
     defer allocator.free(content);
     try std.testing.expect(std.mem.indexOf(u8, content, "\n# PEM=\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, content, "\n# TIMBAL_KB_ID=\n") != null);
     try std.testing.expect(std.mem.indexOf(u8, content, "\nPEM=") == null);
     try std.testing.expect(std.mem.indexOf(u8, content, "BEGIN KEY") == null);
 

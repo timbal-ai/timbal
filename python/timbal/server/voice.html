@@ -713,7 +713,7 @@
           <div id="launcher-box" class="target-fields" hidden>
             <label class="field">
               <span class="field-label">Agent</span>
-              <input type="text" id="launcher-spec" placeholder="path/to/agent.py::agent" title="Spawned automatically on Start: runs `uv run python -m timbal.server --import_spec …` from the file's directory (relative paths resolve against the launcher's cwd).">
+              <input type="text" id="launcher-spec" placeholder="path/to/agent.py::agent" title="Spawned automatically on Start: runs `python -m timbal.server --import_spec …` from the file's directory, in the agent's own environment: `uv run --frozen` for a locked uv project (with the server, voice and, for LiveKit, voice-livekit extras it declares), else its nearest .venv, else the launcher's interpreter (relative paths resolve against the launcher's cwd).">
             </label>
             <label class="field">
               <span class="field-label">Port</span>
@@ -1128,7 +1128,7 @@
             <label class="field field-wide">
               <span class="field-label">STT model</span>
               <input type="text" id="stt-model-input" aria-label="STT model" placeholder="Server default" data-vc="stt_model"
-                     title="Provider model id (scribe_v2_realtime, nova-3, flux-general-en…). Must match the selected STT provider — a foreign id falls back to the provider's default.">
+                     title="Provider model id (scribe_v3_live, nova-3, flux-general-en…). Must match the selected STT provider — a foreign id falls back to the provider's default.">
             </label>
             <label class="field field-wide">
               <span class="field-label">STT extra (JSON)</span>
@@ -1513,13 +1513,19 @@ syncCallContext();
 const transportSelect = document.getElementById('transport-select');
 const TRANSPORT_STORAGE_KEY = 'timbal-voice-transport';
 const transportFromUrl = new URLSearchParams(location.search).get('transport');
-transportSelect.value = transportFromUrl || localStorage.getItem(TRANSPORT_STORAGE_KEY) || 'webrtc';
+const storedTransport = localStorage.getItem(TRANSPORT_STORAGE_KEY);
+transportSelect.value = transportFromUrl || storedTransport || 'webrtc';
 if (![...transportSelect.options].some((o) => o.value === transportSelect.value && !o.disabled)) {
   transportSelect.value = 'webrtc';
 }
+// The query beats a saved WebRTC choice. Remember it so a later reload of
+// this origin does not snap back. LiveKit never uses the WebRTC→WS fallback.
+if (transportFromUrl && transportSelect.value === transportFromUrl) {
+  localStorage.setItem(TRANSPORT_STORAGE_KEY, transportFromUrl);
+}
 // Only the *default* WebRTC silently falls back to WS when the server lacks
 // the voice extra (501) — an explicit user/URL choice surfaces the error.
-let transportExplicit = !!(transportFromUrl || localStorage.getItem(TRANSPORT_STORAGE_KEY));
+let transportExplicit = !!(transportFromUrl || storedTransport);
 function isRtcLikeTransport() {
   return transportSelect.value === 'webrtc' || transportSelect.value === 'livekit';
 }
@@ -3214,7 +3220,7 @@ async function probeLocal() {
   }
 }
 
-// --- Launcher client (spawns `uv run python -m timbal.server` children) ----
+// --- Launcher client (spawns `python -m timbal.server` children) ----
 // Only reachable when this page is served by `python -m timbal.server.playground`
 // — the launcher endpoints live on the page's own origin. Spawning is implicit:
 // pressing Start ensures a child for the agent path in the form (see
@@ -3315,7 +3321,7 @@ async function ensureLocalServer() {
     || (port !== null && child.port !== port)
     || (child.transport && child.transport !== transport);
   if (mustRespawn) {
-    setConn('connecting', 'Spawning server', `uv run timbal.server — ${spec}`);
+    setConn('connecting', 'Spawning server', `timbal.server — ${spec}`);
     const r = await fetch('/launcher/spawn', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },

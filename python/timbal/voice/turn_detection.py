@@ -142,6 +142,14 @@ class TurnDetector(ABC):
     def push_audio(self, chunk: bytes) -> None:  # noqa: B027
         """Raw mic PCM, for detectors that run local VAD / audio models."""
 
+    def caller_turn_taken(self) -> None:  # noqa: B027
+        """The session gave the caller's turn to the agent.
+
+        Audio pushed so far belongs to that turn. A detector that scores buffered
+        audio starts its next window here, so the next turn is not scored with
+        this one's speech still in it.
+        """
+
     _echo_leak_seen: bool = False
     """This session has produced verbatim echo, so its AEC demonstrably leaks."""
 
@@ -299,6 +307,13 @@ _HESITATION_TOKENS = frozenset(
         "ahh",
         "ahhh",
         "aah",
+        # Spanish and Catalan sounds
+        "ee",
+        "eee",
+        "eeh",
+        "emm",
+        "ehmm",
+        "mmmm",
     }
 )
 _HESITATION_WORD_RE = re.compile(r"[a-zà-öø-ÿ']+")
@@ -348,7 +363,21 @@ _ECHO_WINDOW_RATIO = 0.65
 # `deepgram-flux/heuristic` (`banking_digits_pause`, `banking_short_reject`), which
 # neither :func:`_is_garbage_commit` (alphanumeric) nor
 # :func:`_is_unvoiced_hallucination` (the user really had just spoken) can reach.
-_CONTENTLESS_SINGLE_TOKENS = frozenset({"i", "a", "an", "the", "of", "to", "my"})
+#
+# Spanish is the same story: after an entity hold (a DNI dictated digit by digit) Flux's
+# thresholds go back to normal and the silence commits ``"de"`` every ~0.35 s, each one an
+# interruption and a new LLM turn. Only words that cannot be an answer: "y" ("¿Y?") stays
+# out like "And?", so do the letters "o" and "u", which a caller may spell on their own,
+# "una", which answers a count ("¿Cuántas líneas tiene?" "Una."), and "con", which answers a
+# choice ("¿Con hielo o sin hielo?" "Con.") as "sin" does.
+#
+# "de" stays in, and that is a trade-off: "De." is also how the letter D is said ("¿Y la letra
+# del DNI?" "De."). Text alone cannot tell that answer from the ghost "de", and the ghost is
+# the reason this set exists, so a bare "De." goes unanswered. The caller has to say it in
+# more words ("La de.", "De de Dinamarca.").
+_CONTENTLESS_SINGLE_TOKENS = frozenset(
+    {"i", "a", "an", "the", "of", "to", "my"} | {"de", "del", "la", "el", "los", "las", "un", "en", "mi", "su"}
+)
 
 
 def is_contentless_utterance(text: str) -> bool:
@@ -540,7 +569,7 @@ def _looks_like_fresh_hold_utterance(text: str) -> bool:
 _CORRECTION_MARKERS = frozenset(
     {"sorry", "no wait", "oh wait", "wait", "actually", "i mean", "scratch that", "my bad", "hold on"}
 )
-_TRAILING_MARKER_RE = re.compile(r"^(?P<head>.*[.!?])\s*(?P<tail>[^.!?]+[.!?]?)$", re.S)
+_TRAILING_MARKER_RE = re.compile(r"^(?P<head>.*[.!?])\s*(?P<tail>[^.!?]+[.!?]?)$", re.DOTALL)
 
 
 def _ends_with_correction_marker(text: str) -> bool:
@@ -620,6 +649,10 @@ _BACKCHANNEL_WORDS = frozenset(
         "aja",
         "claro",
         "si",
+        "d'acord",
+        "dacord",
+        "entesos",
+        "molt be",
     }
 )
 _BACKCHANNEL_PHRASES = frozenset(
@@ -725,8 +758,19 @@ _UNFINISHED_TRAILING = frozenset(
         "su",
         "este",
         "pues",
+        # Catalan, held only written lowercase (``_LOWERCASE_TRAILING``). "i" (and) is checked on its own in
+        # ``_ends_unfinished``: "I" is also a ghost one-word commit. Not "doncs": "D'acord, doncs." closes.
+        "però",
+        "perquè",
+        "quan",
+        "mentre",
+        "amb",
+        "per",
+        "els",
     }
 )
+# Phrases a caller fills a pause with mid-sentence ("Quiero cambiar la fecha, o sea", "és a dir").
+_UNFINISHED_PHRASES = (("o", "sea"), ("es", "decir"), ("o", "sigui"), ("és", "a", "dir"))
 # A one-word commit is a turn unless the word cannot stand alone. "because" is
 # held; "él" (normalized "el") and "sí" are not. "para" is a command, so it is
 # absent here even though the multi-word phrase "lo necesito para" still holds.
@@ -779,8 +823,15 @@ _UNFINISHED_SINGLE = frozenset(
         "en",
         "este",
         "pues",
+        "però",
+        "perquè",
+        "amb",
     }
 )
+# Catalan words that are English names too ("My name is Per.", "Hi. Per.", "Dr. Quan."): open only lowercase.
+_LOWERCASE_TRAILING = frozenset({"quan", "per", "els"})
+# Before a lowercase "i" these make it the letter ("la letra i", "with an i"), not Catalan "and".
+_LETTER_I_LEADS = frozenset({"a", "an", "the", "with", "con", "amb", "una", "la", "letra", "lletra", "en", "in", "de"})
 _SPOKEN_PUNCT_RE = re.compile(r"[^\w\s']+", re.UNICODE)
 
 
@@ -1015,6 +1066,14 @@ def _ends_unfinished(text: str) -> bool:
     if not stripped or stripped.endswith(("?", "？")):
         return False
     words = _normalize_spoken(stripped, strip_accents=False).split()
+    if any(len(words) > len(p) and tuple(words[-len(p) :]) == p for p in _UNFINISHED_PHRASES):
+        return True
+    raw_last = _RAW_WORD_RE.findall(stripped)[-1:]
+    # Catalan "i" (and), written lowercase: "I" is the English pronoun or a spelled letter ("So do I.").
+    if len(words) >= 2 and raw_last == ["i"]:
+        return words[-2] not in _LETTER_I_LEADS and words[-2] not in _LETTER_LABELS
+    if words and words[-1] in _LOWERCASE_TRAILING and raw_last != [words[-1]]:
+        return False
     if not words or words[-1] not in _UNFINISHED_TRAILING:
         return False
     if len(words) == 1:
@@ -1527,7 +1586,8 @@ class LocalAudioTurnDetector(HeuristicTurnDetector):
     # The model consumes the last 8s of *speech*; the EOU backend trims the
     # trailing silence (STT commit debounce, hold pauses) before scoring, so
     # buffer extra raw PCM to keep a full 8s of signal after the trim.
-    # 12s of 16kHz PCM16 is ~384KB per session.
+    # 12s of 16kHz PCM16 is ~384KB per session. The window also starts afresh at
+    # every turn the session takes (:meth:`caller_turn_taken`), as in Pipecat.
     AUDIO_WINDOW_SECS = 12.0
 
     def __init__(
@@ -1568,6 +1628,10 @@ class LocalAudioTurnDetector(HeuristicTurnDetector):
         self._pcm: deque[bytes] = deque()
         self._pcm_bytes = 0
         self._max_pcm_bytes = 0
+        # Stream positions in bytes pushed since start(): the end of the newest chunk,
+        # and where the caller's current turn (the scored window) starts.
+        self._pcm_end = 0
+        self._turn_start = 0
 
     async def effective_text_eou(self, text: str) -> float:
         """``P(complete)`` for HOLD tiers / VAD delay — Namo with lexical rescue.
@@ -1590,8 +1654,7 @@ class LocalAudioTurnDetector(HeuristicTurnDetector):
         self._sample_rate = int(getattr(config, "sample_rate", None) or 16_000)
         # PCM16 mono: 2 bytes/sample.
         self._max_pcm_bytes = int(self._sample_rate * 2 * self.AUDIO_WINDOW_SECS)
-        self._pcm.clear()
-        self._pcm_bytes = 0
+        self._reset_pcm()
         if self.audio_eou is not None:
             await self.audio_eou.start(sample_rate=self._sample_rate)
         await self.fallback_text_eou.start()
@@ -1600,8 +1663,12 @@ class LocalAudioTurnDetector(HeuristicTurnDetector):
         if self.audio_eou is not None:
             await self.audio_eou.close()
         await self.fallback_text_eou.close()
+        self._reset_pcm()
+
+    def _reset_pcm(self) -> None:
         self._pcm.clear()
         self._pcm_bytes = 0
+        self._pcm_end = self._turn_start = 0
 
     def clone(self) -> LocalAudioTurnDetector:
         """Fresh PCM buffer per session; the ``audio_eou`` model stays shared."""
@@ -1623,14 +1690,31 @@ class LocalAudioTurnDetector(HeuristicTurnDetector):
             return
         self._pcm.append(chunk)
         self._pcm_bytes += len(chunk)
+        self._pcm_end += len(chunk)
         while self._pcm_bytes > self._max_pcm_bytes and self._pcm:
             dropped = self._pcm.popleft()
             self._pcm_bytes -= len(dropped)
 
+    def caller_turn_taken(self) -> None:
+        """Score the next turn on its own audio, as Pipecat does.
+
+        Smart Turn was trained on one utterance left-padded with silence. With the
+        caller's previous line still in the window it reads a short finished reply
+        as unfinished: "Do you open on Sundays?" scores 0.92 alone and 0.47 with
+        the line before it 3s earlier, "Obriu els diumenges?" 0.51 and 0.08. Under
+        0.5 the turn is held for 1.2s or more. A hold is not a taken turn, so a
+        held fragment stays in the window with the words that finish it.
+        """
+        self._turn_start = self._pcm_end
+
     def _recent_pcm(self) -> bytes:
+        """Mic audio of the caller's current turn: since the last take, at most the buffer."""
         if not self._pcm:
             return b""
-        return b"".join(self._pcm)
+        pcm = b"".join(self._pcm)
+        skip = self._turn_start - (self._pcm_end - len(pcm))
+        skip += skip & 1  # whole PCM16 samples, counted from the buffer's start
+        return pcm[skip:] if skip > 0 else pcm
 
     async def score_recent_audio(self) -> float | None:
         """``P(complete)`` for the buffered mic window, or ``None``.

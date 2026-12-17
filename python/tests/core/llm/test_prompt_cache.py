@@ -597,8 +597,8 @@ async def test_catalog_models_serialize_pinned_sections(model_id, openai_api, mo
     """Exercise router dispatch and SDK serialization for each catalog entry without external calls."""
     from anthropic import AsyncAnthropic
     from openai import AsyncOpenAI
-    from timbal.core.agent import _render_pinned
     from timbal.core.llm import _llm_router
+    from timbal.core.prompt_sections import _render_pinned
 
     provider, name = model_id.split("/", 1)
     captured = {}

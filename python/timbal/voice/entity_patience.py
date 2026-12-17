@@ -62,10 +62,11 @@ _TOKEN_RE = re.compile(r"\S+")
 _HESITATION_TAIL = re.compile(r"([^\s,.;:!?]+)(?:[,.;:!?]+)?\s*$")
 
 # Spoken digits. AssemblyAI holds formatted entities; callers say the digits
-# as words, and Flux then commits words rather than numerals. English and
-# Spanish are both in the set because those are the languages the voice
-# stack already endpoints. One word is not enough (see ``entity_capture``):
-# a sentence that merely ends in "one" or "una" stays a normal turn.
+# as words, and Flux then commits words rather than numerals. English,
+# Spanish and Catalan (on Scribe: Flux has no Catalan) are all in the set.
+# One word is not enough (see ``entity_capture``): a sentence that merely
+# ends in "one", "una" or "set" stays a normal turn. Catalan "u" (one) is
+# left out: a lone "u" is also a spelled letter ("R U I").
 _NUMBER_WORDS = frozenset(
     {
         "zero",
@@ -91,8 +92,66 @@ _NUMBER_WORDS = frozenset(
         "siete",
         "ocho",
         "nueve",
+        "dues",
+        "quatre",
+        "cinc",
+        "sis",
+        "set",
+        "vuit",
+        "nou",
     }
 )
+
+# Numbers said as tens, hundreds or thousands ("forty five", "seiscientos doce", "mil novecientos"). Each counts as
+# one spoken digit, so one alone ("Twenty.", "Once.") is not a dictation either. Catalan writes compounds with
+# hyphens ("vint-i-tres", "tres-cents"): each part counts (see ``_atom``).
+_GROUP_NUMBER_WORDS = frozenset(
+    {
+        "ten", "eleven", "twelve", "thirteen", "fourteen", "fifteen", "sixteen", "seventeen", "eighteen",
+        "nineteen", "twenty", "thirty", "forty", "fifty", "sixty", "seventy", "eighty", "ninety", "hundred",
+        "thousand",
+        "diez", "once", "doce", "trece", "catorce", "quince", "dieciseis", "diecisiete", "dieciocho", "diecinueve",
+        "veinte", "treinta", "cuarenta", "cincuenta", "sesenta", "setenta", "ochenta", "noventa", "cien", "ciento",
+        "doscientos", "doscientas", "trescientos", "trescientas", "cuatrocientos", "cuatrocientas", "quinientos",
+        "quinientas", "seiscientos", "seiscientas", "setecientos", "setecientas", "ochocientos", "ochocientas",
+        "novecientos", "novecientas", "mil",
+        "deu", "onze", "dotze", "tretze", "catorze", "quinze", "setze", "disset", "divuit", "dinou", "vint",
+        "trenta", "quaranta", "cinquanta", "seixanta", "setanta", "vuitanta", "noranta",
+    }
+)  # fmt: skip
+# Catalan hundreds only inside a compound ("tres-cents", "nou-centes"): alone, "cents" is money.
+_COMPOUND_NUMBER_PARTS = frozenset({"cent", "cents", "centes"})
+# "veintitrés", "dieciséis": one word in Spanish.
+_GROUP_NUMBER_PREFIXES = ("veinti", "dieci")
+# "Cuarenta y cinco", "thirty and five", "trenta-i-u": a joining word between two number words is part of the number.
+_NUMBER_JOINERS = frozenset({"y", "i", "and"})
+# The words a joining word may follow: "cuarenta y cinco", "trenta i u", "a hundred and five". After any other number
+# it is a list or a range ("between one and two", "seven and nine").
+_JOINER_HEADS = {
+    "and": frozenset({"hundred", "thousand"}),
+    "y": frozenset({"treinta", "cuarenta", "cincuenta", "sesenta", "setenta", "ochenta", "noventa"}),
+    "i": frozenset({"vint", "trenta", "quaranta", "cinquanta", "seixanta", "setanta", "vuitanta", "noranta"}),
+}
+# Whole words that also begin a number word ("on" -> "one", "sí" -> "six"): never read as one cut off without a
+# hyphen. Accents kept: "se" (a clitic, never last) is a cut "seis"/"set"; "sé" (I know) is a word.
+_WORDS_NOT_CUT = frozenset({"si", "sí", "sé", "no", "on", "for", "do", "vi", "él", "fort"})
+_NUMBER_WORD_FORMS = _NUMBER_WORDS | _GROUP_NUMBER_WORDS
+
+
+def _number_word(folded: str) -> bool:
+    return folded in _NUMBER_WORD_FORMS or (folded.startswith(_GROUP_NUMBER_PREFIXES) and len(folded) > 5)
+
+
+def _cut_number_word(token: str) -> bool:
+    """``token`` is the start of a number word the provider cut off ("se" for "set", "cuar" for "cuarenta")."""
+    folded = _fold_token(token)
+    return (
+        len(folded) >= 2
+        and folded.isalpha()
+        and not _number_word(folded)
+        and any(w.startswith(folded) and len(w) > len(folded) for w in _NUMBER_WORD_FORMS)
+    )
+
 
 # Letter names that are not also everyday words ("a", "i", "de", "en",
 # "te"). A single one of these opens a spelling hold. Bare letters still need
@@ -156,6 +215,49 @@ def entity_capture(text: str) -> str | None:
     if email == "open":
         return "email"
 
+    kind = _span_kind(tokens)
+    if kind is not None:
+        return kind
+    # A commit the provider made in the middle of a word ("…cinc, sis-", "…cinc, se"): the caller is saying the
+    # next group. The cut word is the last thing in the transcript, with no punctuation and no filler after it, or
+    # a hyphen; it counts only when the words before it are a number of their own ("ese ele" is a spelling, though
+    # "ele" begins "eleven"), a joining word left before it included ("cuarenta y ci").
+    said = (text or "").strip()
+    last = tokens[-1]
+    hyphen = said.endswith(("-", "–", "—"))
+    cut_off = hyphen or (said == raw and said[-1:].isalnum() and last.casefold() not in _WORDS_NOT_CUT)
+    stem = last.rstrip("-–—")
+    # Cut inside a Catalan compound ("vint-i-", "quaranta-ci"): its finished parts are the number said so far.
+    head = _compound_head(stem) if cut_off else None
+    if head is not None:
+        kind = _span_kind([*tokens[:-1], head])
+        return kind if kind in ("digits", "code") else None
+    if len(tokens) >= 2 and cut_off and _cut_number_word(stem):
+        before = tokens[:-1]
+        if len(before) >= 2 and _fold_token(before[-1]) in _NUMBER_JOINERS:
+            before = before[:-1]
+        kind = _span_kind(before)
+        return kind if kind in ("digits", "code") else None
+    return None
+
+
+def _compound_head(stem: str) -> str | None:
+    """The finished number of a compound cut in its last part ("vint-i" -> "vint", "quaranta-ci" -> "quaranta")."""
+    parts = _fold_token(stem).split("-")
+    if len(parts) < 2:
+        return None
+    *done, tail = parts
+    if not tail or not (tail in _NUMBER_JOINERS or _cut_number_word(tail)):
+        return None
+    while done and done[-1] in _NUMBER_JOINERS:
+        done.pop()
+    if not done or not all(_number_word(p) or p in _NUMBER_JOINERS or p in _COMPOUND_NUMBER_PARTS for p in done):
+        return None
+    return "-".join(done)
+
+
+def _span_kind(tokens: list[str]) -> str | None:
+    """What the entity span at the end of ``tokens`` is, if any (see :func:`entity_capture`)."""
     digits = 0
     letters = 0
     letter_names = 0
@@ -163,14 +265,28 @@ def entity_capture(text: str) -> str | None:
     saw_code = False
     consumed = 0
     follower: str | None = None
-    for tok in reversed(tokens):
+    for i in range(len(tokens) - 1, -1, -1):
+        tok = tokens[i]
+        if (
+            follower in ("digit", "group")
+            and _fold_token(tok) in _NUMBER_JOINERS
+            and i > 0
+            and _fold_token(tokens[i - 1].strip(".,;:")) in _JOINER_HEADS[_fold_token(tok)]
+        ):
+            consumed += 1  # "cuarenta y cinco": the joining word is part of the number
+            continue
+        if follower == "group" and _fold_token(tok) in ("a", "an"):
+            # "a hundred": the article of the number, not a spelled letter. The span ends with it: in Spanish and
+            # Catalan "a" is "to" ("de diez a doce"), a range.
+            consumed += 1
+            break
         if _fold_token(tok) == _DOUBLE:
             # "double u" is a letter name, "double five" two digits. Nothing
             # spelled after it: the span ends here.
             if follower in ("letter", "letter_name", "word_letter"):
                 letters += 1
                 letter_names += 1
-            elif follower == "digit":
+            elif follower in ("digit", "group"):
                 digits += 1
             else:
                 break
@@ -190,6 +306,10 @@ def entity_capture(text: str) -> str | None:
         saw_code = saw_code or kind == "code"
         consumed += 1
         follower = kind
+        if kind == "digit" and any(
+            part in _GROUP_NUMBER_WORDS for part in _fold_token(tok.strip().rstrip("-–—")).split("-")
+        ):
+            follower = "group"
     if consumed == 0:
         return None
     if saw_code or (digits >= 1 and letters >= 1):
@@ -206,6 +326,22 @@ def entity_capture(text: str) -> str | None:
     return None
 
 
+# A partial ending in one letter right after a space or comma, with nothing
+# after it: the provider's caption of a word still being said ("order t",
+# "Vámonos, v"), not a letter the caller spelled.
+_GROWING_LETTER = re.compile(r"(?<=[\s,])[^\W\d_]\Z")
+
+
+def entity_capture_partial(text: str) -> str | None:
+    """:func:`entity_capture` for a caption that is still growing.
+
+    The trailing letter of an unfinished word is ignored. A spelled sequence
+    ("R U I") still counts from its earlier letters, and the committed text
+    keeps the full rule, so "apellido J." still waits for the rest.
+    """
+    return entity_capture(_GROWING_LETTER.sub("", (text or "").rstrip()))
+
+
 def apply_entity_patience(
     decision: CommitDecision,
     text: str,
@@ -214,6 +350,7 @@ def apply_entity_patience(
     enabled: bool,
     hold_secs: float,
     provider_patience_live: bool = False,
+    waited_secs: float = 0.0,
 ) -> CommitDecision:
     """Raise a hold while ``decision`` still ends inside an entity.
 
@@ -222,6 +359,12 @@ def apply_entity_patience(
     EndOfTurn of an open entity *is* the timeout and must start the turn
     instead of waiting again. A hold the detector asked for on its own
     (unfinished phrase, audio incomplete) is never released here.
+
+    ``waited_secs`` is the silence already heard since the caller's last
+    speech. The budget counts it: a commit that lands after the local
+    endpointer's patience floor or the stale-partial rescue does not wait the
+    whole window again (that doubled the pause after a dictated ID, ~5 s live
+    on Nova). A detector's own hold keeps at least its own timeout.
     """
     if not enabled or decision.action is CommitAction.IGNORE:
         return decision
@@ -251,9 +394,10 @@ def apply_entity_patience(
             return decision
         return CommitDecision(action=CommitAction.CONTINUE_TURN, text=piece, reason=decision.reason)
 
-    timeout = hold_secs
-    if decision.action is CommitAction.HOLD and decision.hold_timeout_secs is not None:
-        timeout = max(decision.hold_timeout_secs, hold_secs)
+    timeout = max(0.0, hold_secs - waited_secs)
+    if decision.action is CommitAction.HOLD:
+        own = decision.hold_timeout_secs
+        timeout = hold_secs if own is None else max(own, timeout)
     reason = decision.reason if decision.action is CommitAction.HOLD else "entity_patience"
     return CommitDecision(
         action=CommitAction.HOLD,
@@ -279,18 +423,20 @@ def _release(decision: CommitDecision, original: str, piece: str, held: str) -> 
     return CommitDecision(action=CommitAction.NEW_TURN, text=piece, reason=reason)
 
 
-def entity_capture_with_held(held: str | None, text: str) -> str | None:
+def entity_capture_with_held(held: str | None, text: str, *, partial: bool = False) -> str | None:
     """:func:`entity_capture` of ``text`` read after a parked fragment ``held``.
 
     During a hold, Flux sends each new group as a turn of its own (``"seis"``, ``"Z"``): alone it is too
     short to be an entity, but it continues the number or spelling the hold is keeping open.
+    ``partial`` reads ``text`` as a caption that is still growing (:func:`entity_capture_partial`).
     """
+    capture = entity_capture_partial if partial else entity_capture
     held = (held or "").strip()
     # Only a held entity is continued: after "my number is" (an unfinished-phrase hold) a lone "y" or "a" is
     # the start of a sentence, not a spelled letter.
     if not held or not text or _contains_held(held, text) or entity_capture(held) is None:
-        return entity_capture(text) if text else None
-    return entity_capture(_join_held(held, text.strip()))
+        return capture(text) if text else None
+    return capture(_join_held(held, text.strip()))
 
 
 def repeats_held(held: str, partial: str) -> bool:
@@ -311,21 +457,32 @@ def _contains_held(held: str, piece: str) -> bool:
     return bool(h) and (p == h or p.startswith(h + " "))
 
 
+# Words a caller fills a pause with after a comma ("seis uno dos, este…", "612, o sea", "six one two, like"). Words
+# too ("Bueno." is an answer), so only here, after a comma, and never as a commit of their own.
+_COMMA_FILLERS = frozenset(
+    {"este", "esto", "o sea", "pues", "bueno", "a ver", "doncs", "be", "like", "you know", "i mean", "well", "so"}
+)
+_COMMA_TAIL = re.compile(r",\s*([^,]+?)[\s.,;:…]*$")
+
+
 def _strip_trailing_hesitation(text: str) -> str:
     """Drop trailing filled pauses so ``415 um`` is still an open number.
 
-    Uses the same token set as turn detection. A hesitation-only utterance
-    strips to empty and is not an entity (the detector already ignores it).
+    Uses the same token set as turn detection, plus ``_COMMA_FILLERS`` after a
+    comma. A hesitation-only utterance strips to empty and is not an entity
+    (the detector already ignores it).
     """
     s = text.rstrip()
     while s:
         m = _HESITATION_TAIL.search(s)
-        if m is None:
-            break
-        word = m.group(1).lower().strip("'")
-        if word not in _HESITATION_TOKENS:
-            break
-        s = s[: m.start()].rstrip(" ,;:")
+        if m is not None and m.group(1).lower().strip("'") in _HESITATION_TOKENS:
+            s = s[: m.start()].rstrip(" ,;:")
+            continue
+        m = _COMMA_TAIL.search(s)
+        if m is not None and _normalize_spoken(m.group(1)) in _COMMA_FILLERS:
+            s = s[: m.start()].rstrip(" ,;:")
+            continue
+        break
     return s
 
 
@@ -346,14 +503,27 @@ def _fold_token(token: str) -> str:
 
 def _atom(token: str) -> tuple[str, int, int] | None:
     """``(kind, n_digits, n_letters)`` or ``None`` when the token ends the span."""
-    core = token.strip().strip(".,;:|#*_/")
+    # A trailing hyphen is a word the provider cut off ("6-", "sis-"): read what was said of it.
+    core = token.strip().strip(".,;:|#*_/").rstrip("-–—")
     if not core or "@" in core:
         return None
     if _DIGIT_RUN.fullmatch(core):
         return ("digit", sum(c.isdigit() for c in core), 0)
     folded = _fold_token(core)
-    if folded in _NUMBER_WORDS:
+    if _number_word(folded):
         return ("digit", 1, 0)
+    # "vint-i-tres", "tres-cents", "twenty-five": every part a number word (or the joining "i"). Each counts, as
+    # "twenty five" and "seiscientos doce" do: a group said whole while dictating.
+    parts = [p for p in folded.split("-") if p]
+    numeric = [p for p in parts if _number_word(p) or p in _COMPOUND_NUMBER_PARTS]
+    # "fifty-fifty" is an idiom, not a number.
+    if (
+        len(parts) >= 2
+        and all(p in numeric or p in _NUMBER_JOINERS for p in parts)
+        and parts[-1] in numeric
+        and len(set(parts)) > 1
+    ):
+        return ("digit", len(numeric), 0)
     if folded in _LETTER_NAMES:
         return ("letter_name", 0, 1)
     if folded in _WORD_LETTER_NAMES or core == "I":

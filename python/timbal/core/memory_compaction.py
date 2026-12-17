@@ -4,10 +4,12 @@ Apply compaction to conversation memory before sending to the LLM to avoid
 exceeding context limits. Strategies can be composed (applied in order).
 """
 
+import asyncio
 import inspect
 import json
-from collections import defaultdict
+from collections import defaultdict, deque
 from collections.abc import Awaitable, Callable
+from contextvars import ContextVar
 from typing import Any
 
 import structlog
@@ -15,6 +17,7 @@ from uuid_extensions import uuid7
 
 from ..types.content import CustomContent, TextContent, ToolResultContent, ToolUseContent
 from ..types.message import RUNTIME_SOURCE, Message
+from .background_compaction import _on_worker_thread
 from .tool_result_offload import read_offloaded_call
 
 logger = structlog.get_logger("timbal.core.memory_compaction")
@@ -60,6 +63,61 @@ _CONTINUATION_NOTE = (
 )
 
 
+async def run_compactors(
+    strategies: MemoryCompactor | list[MemoryCompactor],
+    memory: list[Message],
+    model: str,
+    offload_store: Any,
+    *,
+    workers: list | None = None,
+) -> tuple[list[Message], list[dict]]:
+    """Apply strategies in order. Only a background pass tracks sync calls on worker threads."""
+    steps = []
+    compactors = strategies if isinstance(strategies, list) else (strategies,)
+    for compactor in compactors:
+        state = getattr(compactor, "_state", None)
+        binding = getattr(compactor, "_summary_binding", None) if state is not None else None
+        before = len(memory)
+        if isinstance(binding, ContextVar):
+            # A shared summarize() must never keep another agent's model or transcript store.
+            token = binding.set((model, offload_store))
+            try:
+                memory = await compactor(memory)
+            finally:
+                binding.reset(token)
+        else:
+            # Custom strategies using the original state dictionary still receive their defaults.
+            if state is not None:
+                state["agent_model"] = model
+                if "store" in state and state["store"] is None:
+                    state["store"] = offload_store
+            if asyncio.iscoroutinefunction(compactor):
+                memory = await compactor(memory)
+            elif workers is not None:
+                memory = await _on_worker_thread(compactor, memory, workers)
+            else:
+                memory = compactor(memory)
+        try:
+            name = compactor.__name__
+        except AttributeError:
+            name = repr(compactor)
+        steps.append({"compactor": name, "before": before, "after": len(memory)})
+    return memory, steps
+
+
+def record_compaction(current_span: Any, utilization: float | None, steps: list[dict], **extra: Any) -> None:
+    prior = current_span.metadata.get("compaction")
+    passes = (prior.get("passes", 1) + 1) if isinstance(prior, dict) else 1
+    current_span.metadata["compaction"] = {
+        "triggered": True,
+        "utilization": round(utilization, 4) if utilization is not None else None,
+        "steps": steps,
+        # Number of times compaction fired on this span (turn start + each mid-loop pass).
+        "passes": passes,
+        **extra,
+    }
+
+
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
@@ -70,36 +128,19 @@ def _collect_ids(messages: list[Message], role: str, content_type: type) -> set[
     return {c.id for msg in messages if msg.role == role for c in msg.content if isinstance(c, content_type)}
 
 
-def _collect_pinned_ids(memory: list[Message]) -> set[str]:
-    """Collect the tool_use/result ids of every pinned tool result.
-
-    A pinned result must never be dropped or truncated by compaction (see
-    ``ToolResultContent.pinned``). The id is shared by the result and its paired tool_use, so
-    this single set protects both halves."""
-    return {
-        c.id
-        for msg in memory
-        if msg.role == "tool"
-        for c in msg.content
-        if isinstance(c, ToolResultContent) and c.pinned
-    }
-
-
 def _pinned_protected_indices(memory: list[Message]) -> set[int]:
-    """Indices of messages that must be preserved verbatim by positional compactors because
-    they carry a pinned tool_result or the tool_use paired with one."""
-    pinned_ids = _collect_pinned_ids(memory)
-    if not pinned_ids:
+    """Protect whole messages on both sides of each pinned tool call."""
+    pinned = {
+        c.id for m in memory if m.role == "tool" for c in m.content if isinstance(c, ToolResultContent) and c.pinned
+    }
+    if not pinned:
         return set()
-    keep: set[int] = set()
-    for i, msg in enumerate(memory):
-        if msg.role == "tool":
-            if any(isinstance(c, ToolResultContent) and c.id in pinned_ids for c in msg.content):
-                keep.add(i)
-        elif msg.role == "assistant":
-            if any(isinstance(c, ToolUseContent) and c.id in pinned_ids for c in msg.content):
-                keep.add(i)
-    return keep
+    roles = {"assistant": ToolUseContent, "tool": ToolResultContent}
+    return {
+        i
+        for i, msg in enumerate(memory)
+        if msg.role in roles and any(isinstance(c, roles[msg.role]) and c.id in pinned for c in msg.content)
+    }
 
 
 def _ensure_opens_with_user(memory: list[Message]) -> list[Message]:
@@ -127,114 +168,90 @@ def _ensure_opens_with_user(memory: list[Message]) -> list[Message]:
         insert_at += 1
     if insert_at == len(memory) or memory[insert_at].role == "user":
         return memory
-    note = Message.validate(
-        {
-            "role": "user",
-            "content": _EARLIER_CONVERSATION_NOTE,
-            "metadata": {"source": RUNTIME_SOURCE, "kind": _COMPACTION_NOTE_KIND},
-        }
-    )
+    note = _runtime_message(_COMPACTION_NOTE_KIND, _EARLIER_CONVERSATION_NOTE)
     return [*memory[:insert_at], note, *memory[insert_at:]]
 
 
-def _remove_orphaned_tool_parts(memory: list[Message]) -> list[Message]:
-    """Remove tool_use without tool_result, and tool_result without tool_use."""
-    tool_use_ids = _collect_ids(memory, "assistant", ToolUseContent)
-    tool_result_ids = _collect_ids(memory, "tool", ToolResultContent)
-    valid_tool_ids = tool_use_ids & tool_result_ids
+def _runtime_message(kind: str, text: str) -> Message:
+    return Message.validate({"role": "user", "content": text, "metadata": {"source": RUNTIME_SOURCE, "kind": kind}})
 
+
+def _filtered_history(
+    memory: list[Message], ids: set[str], *, repair: bool = False, replace: Callable | None = None
+) -> list[Message]:
+    """Preserve the order and metadata of surviving parts.
+
+    Window repair keeps server calls and removes unpaired results. Explicit removal only drops server
+    results whose call was removed here. Replacing a result in place leaves the assistant message intact.
+    """
     result = []
     for msg in memory:
         if msg.role == "tool":
-            kept = [c for c in msg.content if isinstance(c, ToolResultContent) and c.id in valid_tool_ids]
-            if not kept:
-                continue
-            result.append(
-                Message(role=msg.role, content=kept, stop_reason=msg.stop_reason, metadata=msg.metadata or None)
-            )
-        elif msg.role == "assistant":
-            # Server tool use blocks (e.g. web search) are self-contained: both the
-            # server_tool_use ToolUseContent and its paired result CustomContent live in
-            # the same assistant message with no separate tool-role message — never treat
-            # them as orphans. Conversely, drop any CustomContent whose tool_use_id has
-            # no matching server_tool_use in this message.
-            server_tool_ids = {c.id for c in msg.content if isinstance(c, ToolUseContent) and c.is_server_tool_use}
-            kept = [
-                c
-                for c in msg.content
-                if not isinstance(c, ToolUseContent) or c.id in valid_tool_ids or c.is_server_tool_use
-            ]
-            kept = [
-                c
-                for c in kept
-                if not (
-                    isinstance(c, CustomContent)
-                    and isinstance(c.value, dict)
-                    and "tool_use_id" in c.value
-                    and c.value["tool_use_id"] not in server_tool_ids
-                )
-            ]
-            if not kept:
-                continue
-            result.append(
-                Message(role=msg.role, content=kept, stop_reason=msg.stop_reason, metadata=msg.metadata or None)
-            )
+            kept = []
+            for part in msg.content:
+                if isinstance(part, ToolResultContent):
+                    if part.id in ids:
+                        kept.append(part)
+                    elif replace is not None:
+                        kept.append(replace(part))
+                elif not repair:
+                    kept.append(part)
+        elif msg.role == "assistant" and replace is None:
+            server_ids = {c.id for c in msg.content if isinstance(c, ToolUseContent) and c.is_server_tool_use}
+            dropped = server_ids - ids
+            kept = []
+            for part in msg.content:
+                if isinstance(part, ToolUseContent):
+                    if part.id not in ids and not (repair and part.is_server_tool_use):
+                        continue
+                elif isinstance(part, CustomContent) and isinstance(part.value, dict) and "tool_use_id" in part.value:
+                    key = part.value["tool_use_id"]
+                    if repair and key not in server_ids:
+                        continue
+                    if not repair and dropped and key in dropped:
+                        continue
+                kept.append(part)
         else:
             result.append(msg)
+            continue
+        if kept:
+            result.append(
+                Message(role=msg.role, content=kept, stop_reason=msg.stop_reason, metadata=msg.metadata or None)
+            )
     return result
 
 
-def _format_message_for_summary(msg: Message) -> str | None:
-    """Format a message for the summarization prompt, preserving tool call structure."""
+def _remove_orphaned_tool_parts(memory: list[Message]) -> list[Message]:
+    calls = _collect_ids(memory, "assistant", ToolUseContent)
+    return _filtered_history(memory, calls & _collect_ids(memory, "tool", ToolResultContent), repair=True)
+
+
+def _window(memory: list[Message], start: int) -> list[Message]:
+    """Keep earlier pinned pairs in their original positions relative to the window."""
+    if start > 0:
+        pinned = _pinned_protected_indices(memory)
+        memory = [msg for i, msg in enumerate(memory) if i >= start or i in pinned]
+    return _ensure_opens_with_user(_remove_orphaned_tool_parts(memory))
+
+
+def _format_message_for_summary(msg: Message, *, transcript: bool = False) -> str | None:
+    """Only the model prompt clips text. A stored transcript includes the full text and offload handles."""
     parts = []
     for c in msg.content:
         if isinstance(c, TextContent):
             parts.append(c.text)
         elif isinstance(c, ToolUseContent):
-            input_str = json.dumps(c.input)[:200] if c.input else "{}"
-            parts.append(f"[Called tool '{c.name}' with: {input_str}]")
+            args = json.dumps(c.input) if c.input else "{}"
+            parts.append(f"[Called tool '{c.name}' with: {args if transcript else args[:200]}]")
         elif isinstance(c, ToolResultContent):
-            result_text = ""
-            for item in c.content:
-                if isinstance(item, TextContent):
-                    result_text += item.text
-            if len(result_text) > 500:
-                result_text = result_text[:500] + "..."
-            parts.append(f"[Tool result for '{c.id}': {result_text}]")
-    if parts:
-        return f"[{msg.role}]: " + " ".join(parts)
-    return None
-
-
-def _format_message_for_transcript(msg: Message) -> str | None:
-    """Format a message for the canonical-record transcript. Unlike
-    ``_format_message_for_summary`` nothing is truncated — the transcript is the lossless
-    record of what compaction removed, read back on demand via ``read_offloaded``.
-
-    Results that were offloaded at production time hold only a placeholder inline; their
-    payload lives in the offload store. The transcript records the handle from the
-    structured ``offload_handle`` field — never from the placeholder prose, which a
-    ``compact_tool_results(replacement=...)`` rewrite may have stripped — so the chain
-    back to the full payload survives any placeholder mutation."""
-    parts = []
-    for c in msg.content:
-        if isinstance(c, TextContent):
-            parts.append(c.text)
-        elif isinstance(c, ToolUseContent):
-            input_str = json.dumps(c.input) if c.input else "{}"
-            parts.append(f"[Called tool '{c.name}' with: {input_str}]")
-        elif isinstance(c, ToolResultContent):
-            result_text = "".join(item.text for item in c.content if isinstance(item, TextContent))
-            if c.offload_handle:
-                parts.append(
-                    f"[Tool result for '{c.id}' (offloaded; full content: "
-                    f"{read_offloaded_call(c.offload_handle)}): {result_text}]"
-                )
-            else:
-                parts.append(f"[Tool result for '{c.id}': {result_text}]")
-    if parts:
-        return f"[{msg.role}]: " + " ".join(parts)
-    return None
+            text = "".join(item.text for item in c.content if isinstance(item, TextContent))
+            handle = ""
+            if transcript and c.offload_handle:
+                handle = f" (offloaded; full content: {read_offloaded_call(c.offload_handle)})"
+            elif not transcript and len(text) > 500:
+                text = text[:500] + "..."
+            parts.append(f"[Tool result for '{c.id}'{handle}: {text}]")
+    return f"[{msg.role}]: " + " ".join(parts) if parts else None
 
 
 def _extract_section(text: str, marker: str) -> str | None:
@@ -471,140 +488,46 @@ def compact_tool_results(
         if len(memory) <= threshold:
             return memory
 
-        # Collect tool_use IDs grouped by assistant message.
-        # Each inner list is one "batch" — all tool calls made in a single assistant turn
-        # (parallel tool use). keep_last_n refers to batches, not individual call IDs.
-        tool_use_batches: list[list[str]] = []
-        call_id_to_name: dict[str, str] = {}
+        # Count parallel calls as one batch. Keep both halves of a pinned or delivered result,
+        # including a file-only delivery (empty string). A stored handle also keeps the pair by default.
+        names = {}
+        kept = set()
+        batches = deque(maxlen=min(len(memory), max(0, keep_last_n or 0)))
         for msg in memory:
             if msg.role == "assistant":
-                batch = []
-                for c in msg.content:
-                    if isinstance(c, ToolUseContent):
-                        batch.append(c.id)
-                        call_id_to_name[c.id] = c.name
-                if batch:
-                    tool_use_batches.append(batch)
-
-        # Determine which tool ids to keep intact (last N batches)
-        if keep_last_n is not None and keep_last_n > 0:
-            kept_ids = {cid for batch in tool_use_batches[-keep_last_n:] for cid in batch}
-        else:
-            kept_ids = set()
-
-        # Pinned results (and their paired tool_use) are never dropped or replaced.
-        kept_ids |= _collect_pinned_ids(memory)
-
-        # Offloaded results are already-compacted placeholders; keep them (and their paired
-        # tool_use) so their handles stay dereferenceable, unless the caller opts out.
-        if keep_offloaded:
-            kept_ids |= {
-                c.id
-                for msg in memory
-                if msg.role == "tool"
-                for c in msg.content
-                if isinstance(c, ToolResultContent) and c.offload_handle
-            }
-
-        # Messages the user was shown through a tool (delivery="tool") are the conversation, not tool
-        # output: in either mode the call and its result stay as they are. As a call, not as assistant
-        # text: the model's own text in those turns is a draft the user never read, and once both are
-        # text nothing tells what was said from what was not (keeping the draft shows it as said;
-        # dropping the text next to a send loses an earlier message that a second pass finds folded
-        # into the same assistant message).
-        kept_ids |= {
-            c.id
-            for msg in memory
-            if msg.role == "tool"
-            for c in msg.content
-            if isinstance(c, ToolResultContent) and c.delivered is not None  # ("": only files were)
-        }
-
-        drop_mode = replacement is None
-
-        result: list[Message] = []
-        for msg in memory:
-            if msg.role == "tool":
-                new_content = []
+                calls = {c.id: c.name for c in msg.content if isinstance(c, ToolUseContent)}
+                if calls:
+                    if replacement is not None:
+                        names.update(calls)
+                    batches.append(calls)
+            elif msg.role == "tool":
                 for c in msg.content:
                     if isinstance(c, ToolResultContent):
-                        if c.id in kept_ids:
-                            new_content.append(c)
-                        elif drop_mode:
-                            continue  # drop entirely
-                        else:
-                            # Replace content
-                            tool_name = call_id_to_name.get(c.id, "unknown")
-                            result_text = "".join(item.text for item in c.content if isinstance(item, TextContent))
-                            if callable(replacement):
-                                placeholder = replacement(tool_name, c.id, result_text)
-                            else:
-                                placeholder = replacement.format_map(
-                                    defaultdict(
-                                        str,
-                                        tool_name=tool_name,
-                                        call_id=c.id,
-                                        result_length=str(len(result_text)),
-                                        handle=c.offload_handle or "",
-                                    )
-                                )
-                            new_content.append(
-                                ToolResultContent(
-                                    id=c.id,
-                                    content=[TextContent(text=placeholder)],
-                                    interrupted=c.interrupted,
-                                    offload_handle=c.offload_handle,
-                                )
-                            )
-                    else:
-                        new_content.append(c)
-                if not new_content:
-                    continue
-                result.append(
-                    Message(
-                        role=msg.role,
-                        content=new_content,
-                        stop_reason=msg.stop_reason,
-                        metadata=msg.metadata or None,
-                    )
-                )
-            elif msg.role == "assistant":
-                if drop_mode:
-                    # Collect IDs of server tool use blocks that are being dropped so we
-                    # can also remove their paired result blocks (CustomContent with a
-                    # matching tool_use_id). Both live in the same assistant message and
-                    # must always travel together, regardless of the result block type.
-                    dropped_server_ids = {
-                        c.id
-                        for c in msg.content
-                        if isinstance(c, ToolUseContent) and c.is_server_tool_use and c.id not in kept_ids
-                    }
-                    kept = [c for c in msg.content if not isinstance(c, ToolUseContent) or c.id in kept_ids]
-                    if dropped_server_ids:
-                        kept = [
-                            c
-                            for c in kept
-                            if not (
-                                isinstance(c, CustomContent)
-                                and isinstance(c.value, dict)
-                                and c.value.get("tool_use_id") in dropped_server_ids
-                            )
-                        ]
-                    if not kept:
-                        continue
-                    result.append(
-                        Message(
-                            role=msg.role,
-                            content=kept,
-                            stop_reason=msg.stop_reason,
-                            metadata=msg.metadata or None,
-                        )
-                    )
-                else:
-                    result.append(msg)
+                        if c.pinned or c.delivered is not None or (keep_offloaded and c.offload_handle):
+                            kept.add(c.id)
+        for batch in batches:
+            kept.update(batch)
+        if replacement is None:
+            return _filtered_history(memory, kept)
+
+        def replace(c: ToolResultContent) -> ToolResultContent:
+            name = names.get(c.id, "unknown")
+            text = "".join(item.text for item in c.content if isinstance(item, TextContent))
+            if callable(replacement):
+                placeholder = replacement(name, c.id, text)
             else:
-                result.append(msg)
-        return result
+                fields = defaultdict(
+                    str, tool_name=name, call_id=c.id, result_length=str(len(text)), handle=c.offload_handle or ""
+                )
+                placeholder = replacement.format_map(fields)
+            return ToolResultContent(
+                id=c.id,
+                content=[TextContent(text=placeholder)],
+                interrupted=c.interrupted,
+                offload_handle=c.offload_handle,
+            )
+
+        return _filtered_history(memory, kept, replace=replace)
 
     return _compact
 
@@ -633,14 +556,7 @@ def keep_last_n_messages(n: int) -> Callable[[list[Message]], list[Message]]:
     """
 
     def _compact(memory: list[Message]) -> list[Message]:
-        if len(memory) <= n:
-            compacted = _remove_orphaned_tool_parts(memory)
-        else:
-            # Keep the last n messages, plus any pinned messages (and their paired tool_use) that
-            # fell outside the window — "last n PLUS pinned". Order is preserved.
-            keep = set(range(len(memory) - n, len(memory))) | _pinned_protected_indices(memory)
-            compacted = _remove_orphaned_tool_parts([memory[i] for i in sorted(keep)])
-        return _ensure_opens_with_user(compacted)
+        return _window(memory, len(memory) - n)
 
     return _compact
 
@@ -673,19 +589,10 @@ def keep_last_n_turns(n: int) -> Callable[[list[Message]], list[Message]]:
         # Runtime control messages (e.g. background completion notices) are role=user
         # for the LLM wire but must not count as turn boundaries.
         user_indices = [i for i, m in enumerate(memory) if m.role == "user" and not m.is_runtime()]
-        if len(user_indices) <= n:
-            compacted = _remove_orphaned_tool_parts(memory)
-        else:
-            start = user_indices[-n]
-            # Pull contiguous runtime notices that sit immediately before the first kept
-            # human user message so [...notice, user...] stays intact.
-            while start > 0 and memory[start - 1].is_runtime():
-                start -= 1
-            # Keep the last n turns, plus any pinned messages (and their paired tool_use) from
-            # earlier turns. Order is preserved.
-            keep = set(range(start, len(memory))) | _pinned_protected_indices(memory)
-            compacted = _remove_orphaned_tool_parts([memory[i] for i in sorted(keep)])
-        return _ensure_opens_with_user(compacted)
+        start = user_indices[-n] if len(user_indices) > n else 0
+        while start > 0 and memory[start - 1].is_runtime():
+            start -= 1
+        return _window(memory, start)
 
     return _compact
 
@@ -750,76 +657,52 @@ def summarize(
             list[str], or None — extra context re-injected after every summarization.
 
     Returns:
-        An async compactor function. The returned function has a `_state`
-        attribute that the agent sets (model/store) before calling.
+        An async compactor function. Agent defaults apply only for the duration of a call.
     """
-    # Mutable state: the agent injects its model and offload store before calling.
     _state = {"agent_model": None, "store": store}
+    binding: ContextVar[tuple[str, Any] | None] = ContextVar("summary_binding", default=None)
 
     async def _compact(memory: list[Message]) -> list[Message]:
-        resolved_model = model or _state["agent_model"]
-        if resolved_model is None:
-            return memory  # Cannot summarize without a model
-        if len(memory) <= threshold:
+        # Resolve both values before the first await. Direct callers may still supply _state.
+        bound = binding.get()
+        resolved_model = model or (bound[0] if bound is not None else _state["agent_model"])
+        resolved_store = store if store is not None else _state.get("store")
+        if resolved_store is None and bound is not None:
+            resolved_store = bound[1]
+        if resolved_model is None or len(memory) <= threshold:
             return memory
-
-        # Separate system messages — never summarize them
-        system_messages = [m for m in memory if m.role == "system"]
         non_system = [m for m in memory if m.role != "system"]
-
         if len(non_system) <= threshold:
             return memory
 
         # Detect previous summary
-        previous_summary = None
-        verbatim_entries: list[str] = []
-        transcript_handles: list[str] = []
-        start_idx = 0
-        if non_system and non_system[0].collect_text().startswith(_SUMMARY_MARKER):
-            full_text = non_system[0].collect_text()
-            previous_summary, verbatim_entries, transcript_handles = _parse_summary_message(full_text)
-            start_idx = 1  # Skip the summary message itself
+        first = non_system[0].collect_text() if non_system else ""
+        if first.startswith(_SUMMARY_MARKER):
+            previous_summary, verbatim_entries, transcript_handles = _parse_summary_message(first)
+            start = 1
+        else:
+            previous_summary, verbatim_entries, transcript_handles = None, [], []
+            start = 0
 
-        # Determine what to keep vs. what to summarize.
-        # Keep the last keep_last_n messages, PLUS any pinned messages (and their paired
-        # tool_use) from the older region — pinned context is preserved verbatim, like system
-        # messages, never fed to the summarizer. Apply orphan cleanup to to_keep: if the cut
-        # falls mid-tool-call-sequence, the orphaned tool result at the boundary is removed.
-        # After cleanup, to_keep[0] can only be "user" or "assistant", never "tool".
-        protected_idx = {i for i in _pinned_protected_indices(non_system) if i >= start_idx}
-        keep_idx = set(range(len(non_system) - keep_last_n, len(non_system))) if keep_last_n > 0 else set()
-        keep_idx |= protected_idx
-        keep_idx = {i for i in keep_idx if i >= start_idx}
-        to_keep = _remove_orphaned_tool_parts([non_system[i] for i in sorted(keep_idx)])
-        to_summarize = [non_system[i] for i in range(start_idx, len(non_system)) if i not in keep_idx]
-
-        if not to_summarize:
-            return memory  # Nothing new to summarize
-
-        # Format messages for the summarizer with tool call structure
-        lines = []
-        for msg in to_summarize:
-            formatted = _format_message_for_summary(msg)
-            if formatted:
-                lines.append(formatted)
-
+        pinned = _pinned_protected_indices(non_system)
+        boundary = len(non_system) - keep_last_n
+        to_keep, to_summarize = [], []
+        for i in range(start, len(non_system)):
+            group = to_keep if i >= boundary or i in pinned else to_summarize
+            group.append(non_system[i])
+        lines = [text for msg in to_summarize if (text := _format_message_for_summary(msg))]
         if not lines:
             return memory
-
+        system_messages = [m for m in memory if m.role == "system"]
+        to_keep = _remove_orphaned_tool_parts(to_keep)
         new_messages_text = "\n".join(lines)
-
-        # Build the prompt — incremental if we have a previous summary
         if previous_summary:
             prompt = _INCREMENTAL_SUMMARY_PROMPT.format(
-                previous_summary=previous_summary,
-                new_messages=new_messages_text,
+                previous_summary=previous_summary, new_messages=new_messages_text
             )
         else:
-            prompt = _INITIAL_SUMMARY_PROMPT.format(
-                messages=new_messages_text,
-            )
+            prompt = _INITIAL_SUMMARY_PROMPT.format(messages=new_messages_text)
 
-        # Call the summarizer LLM
         summary_text = await _call_summarizer(resolved_model, prompt, max_summary_tokens)
         if summary_text is None:
             logger.warning("Summarizer returned no output; leaving memory unchanged.", model=resolved_model)
@@ -834,23 +717,19 @@ def summarize(
                 if text and not text.startswith(_SUMMARY_MARKER):
                     verbatim_entries.append(text)
 
-        if canonical_record:
-            resolved_store = store or _state.get("store")
-            if resolved_store is not None:
-                transcript = "\n".join(
-                    formatted for msg in to_summarize if (formatted := _format_message_for_transcript(msg))
-                )
-                try:
-                    from ..state import get_run_context
+        if canonical_record and resolved_store is not None:
+            transcript = "\n".join(
+                text for msg in to_summarize if (text := _format_message_for_summary(msg, transcript=True))
+            )
+            try:
+                from ..state import get_run_context
 
-                    run_context = get_run_context()
-                    run_id = run_context.id if run_context is not None else uuid7(as_type="hex")
-                    handle = await resolved_store.write(
-                        f"{run_id}/compaction-{uuid7(as_type='hex')}", transcript.encode()
-                    )
-                    transcript_handles.append(handle)
-                except Exception:
-                    logger.exception("Failed to persist canonical record of summarized messages; continuing.")
+                run_context = get_run_context()
+                run_id = run_context.id if run_context is not None else uuid7(as_type="hex")
+                key = f"{run_id}/compaction-{uuid7(as_type='hex')}"
+                transcript_handles.append(await resolved_store.write(key, transcript.encode()))
+            except Exception:
+                logger.exception("Failed to persist canonical record of summarized messages; continuing.")
 
         rehydrated = None
         if rehydrate is not None:
@@ -868,29 +747,15 @@ def summarize(
                 logger.exception("Rehydrate callable failed; continuing without rehydrated context.")
 
         # Inject summary as first message with marker
-        summary_msg = Message.validate(
-            {
-                "role": "user",
-                "content": _build_summary_message_text(
-                    summary_text, verbatim_entries, transcript_handles, rehydrated, max_verbatim_chars
-                ),
-                # Model-written: never a person's words (an approval reviewer must not read it as authorization).
-                "metadata": {"source": RUNTIME_SOURCE, "kind": "compaction_summary"},
-            }
+        text = _build_summary_message_text(
+            summary_text, verbatim_entries, transcript_handles, rehydrated, max_verbatim_chars
         )
-
-        # Strict alternation fix: some providers (e.g. Anthropic) reject consecutive
-        # same-role messages. After orphan cleanup above, to_keep[0] is always "user"
-        # or "assistant" (never "tool"). If it is "user", the summary(user) would land
-        # immediately before another user message — insert a brief assistant acknowledgment
-        # to bridge them. When to_keep[0] is "assistant" no ack is needed (and adding one
-        # would create consecutive assistants instead). The ack is folded into the next
-        # incremental summarization pass as "[assistant]: Understood." — negligible noise.
-        injected = [summary_msg]
+        injected = [_runtime_message("compaction_summary", text)]
         if to_keep and to_keep[0].role == "user":
             injected.append(Message.validate({"role": "assistant", "content": "Understood."}))
 
         return system_messages + injected + to_keep
 
-    _compact._state = _state  # Expose state so the agent can set the model
+    _compact._state = _state
+    _compact._summary_binding = binding
     return _compact

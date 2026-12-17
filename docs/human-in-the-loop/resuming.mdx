@@ -99,11 +99,22 @@ result = await agent(
 ).collect()
 ```
 
-Timbal loads the parent trace (input messages, pending gates/suspensions, prior tool calls) before executing the resolution, so the runnable sees exactly the state it was paused at.
+Timbal loads the parent trace before acting on the answer. HTTP requests with a `context` or
+`run_context` use the runnable's tracing provider, just like local invocations.
+
+If redaction or a platform size limit changed a waiting call's arguments or the text of its slash
+command, the agent stops with `resume_input_changed`. Start a new request with the correct arguments.
+The SDK does not save a separate unredacted copy for replay. A change to a completed sibling's result
+alone does not invalidate the pending call.
 
 ## Memory compaction on resume
 
-If the agent has `memory_compaction` configured, a resume turn is treated like a continuation of the paused turn, not a fresh one. The loaded memory ends with the gated/suspended `tool_use` that has **no `tool_result` yet** — that trailing block is exactly what Timbal re-executes to settle the pause without re-calling the model.
+An agent resumes a pending tool call before asking the model for another step. It protects the latest
+request and its results while compacting older messages.
+
+If an inline memory compactor calls `suspend()` at turn start or between steps, the answering run
+re-enters compaction before calling the model. Keep the same compactor configuration on the answering
+worker. Code before `suspend()` can run again, so avoid side effects there.
 
 [Tool result offloading](/agents/memory-compaction#tool-result-offloading) applies on resume the same way it does on a fresh turn: when the gated tool finally runs after approval, an oversized result is reduced once before it enters memory.
 
@@ -147,7 +158,14 @@ async def resume_if_unclaimed() -> None:
 asyncio.run(resume_if_unclaimed())
 ```
 
-This protection is implemented by `JsonlTracingProvider` and `SqliteTracingProvider` out of the box. **Custom providers must override `claim_approval(parent_id, approval_id, run_id)`** to get the same durable-lock behavior; the base class default is a no-op.
+The in-memory provider protects callers sharing one store and claim table in a single process.
+Reuse the configured provider. SQLite and JSONL retain claims across processes. Use a single writer
+per JSONL trace file. SQLite is the better choice for concurrent writers.
+
+Duplicate answers to `suspend()` stop with `interaction_already_claimed` on these providers.
+Custom providers must implement both `claim_approval` and `claim_interaction` for equivalent protection.
+The default implementations allow execution. A successful claim alone does not guarantee completion
+of an external side effect.
 
 ## Enumerating what's pending
 

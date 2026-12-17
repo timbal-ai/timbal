@@ -24,6 +24,7 @@ from timbal.voice import (
 from timbal.voice.entity_patience import (
     apply_entity_patience,
     entity_capture,
+    entity_capture_partial,
     entity_capture_with_held,
     repeats_held,
 )
@@ -47,6 +48,73 @@ from .test_turn_detection import _state
         ("Mi teléfono es seis cinco cinco", "digits"),
         ("cero uno dos", "digits"),
         ("tres, cuatro", "digits"),
+        # Catalan, as Scribe commits a dictated phone number in groups.
+        ("Tres, quatre, cinc.", "digits"),
+        ("sis, set, vuit.", "digits"),
+        ("Apunta el meu telèfon: sis, u, dos.", "code"),
+        ("zero dues", "digits"),
+        # Tens, hundreds and thousands count as spoken digits, two of them a number.
+        ("Mi número es seiscientos doce.", "digits"),
+        ("El código es mil novecientos.", "digits"),
+        ("Veintitrés, cuarenta y cinco.", "digits"),
+        ("Twenty three, forty five.", "digits"),
+        ("Vint-i-tres, quaranta-cinc.", "digits"),
+        ("El codi és tres-cents.", "digits"),
+        # A number said in parts holds, hyphenated or not: a group said whole while dictating.
+        ("I'm forty-five.", "digits"),
+        ("I'm forty five.", "digits"),
+        ("Tinc quaranta i cinc.", "digits"),
+        # "a" before a number is its article; in Spanish and Catalan it is "to", a range, so the span ends there.
+        ("Estoy libre de diez a doce.", None),
+        ("De cero a diez.", None),
+        ("Puc de deu a dotze.", None),
+        ("a hundred and five", "digits"),
+        ("six one two, a hundred and five", "digits"),
+        ("I paid a hundred.", None),
+        ("It was a fifty-fifty.", None),
+        ("It's fifty-fifty.", None),
+        # A joining word belongs to the number only after tens, hundreds and thousands: otherwise a list or a range.
+        ("It takes between one and two.", None),
+        ("Between ten and eleven.", None),
+        ("The kids are seven and nine.", None),
+        ("We support version one and two.", None),
+        ("Thanks a million.", None),
+        ("I paid a hundred.", None),
+        ("It costs twenty cents.", None),
+        ("Mil gracias.", None),
+        ("Tengo veinte años.", None),
+        ("Son las dos y media.", None),
+        ("Twenty.", None),
+        # A commit cut in the middle of the next group (replayed Catalan calls): the number is still open.
+        ("Apunta el meu telèfon. Sis 612 Tres, quatre, cinc, sis-", "digits"),
+        ("Apunta el meu telèfon. Sis 612 Tres, quatre, cinc, se-", "digits"),
+        ("Apunta el meu telèfon: 6- 612 Tres, quatre, cinc, se", "digits"),
+        ("Take down my phone number, 612. 345. 678-", "digits"),
+        ("Seis uno dos, cuarenta y ci", "digits"),
+        ("six one two, one hundred and twen", "digits"),
+        ("Apunta el meu telèfon: sis, dotze, vint-i-", "digits"),
+        ("Apunta el meu telèfon: sis, dotze, quaranta-ci", "digits"),
+        ("Tinc vint-i", None),
+        ("Sis u dos, trenta i qua", "code"),
+        ("Que lo de-", None),
+        ("Llamo por el tema de los do", None),
+        # Whole words, not cut-off number words ("sí" begins "six", "on" begins "one"), and a word with punctuation
+        # or a filler after it was said whole.
+        ("612, sí", None),
+        ("Seis uno dos. Sí", None),
+        ("Seis uno dos, sí, eh.", None),
+        ("612 345 678, no, eh.", None),
+        ("Dos tres, sí, bueno.", None),
+        # A filler word after a comma does not close the number.
+        ("Seis uno dos, este...", "digits"),
+        ("612, o sea", "digits"),
+        ("six one two, like", "digits"),
+        ("Seis uno dos, eee", "digits"),
+        ("Gracias, bueno.", None),
+        ("We're all set.", None),
+        ("Ready, set, go.", None),
+        ("Un cotxe nou.", None),
+        ("Són les sis.", None),
         ("Me apellido jota", "spelling"),
         ("me apellido J", "spelling"),
         ("apellido J.", "spelling"),
@@ -96,6 +164,25 @@ from .test_turn_detection import _state
 )
 def test_entity_capture(text: str, kind: str | None) -> None:
     assert entity_capture(text) == kind
+
+
+@pytest.mark.parametrize(
+    ("text", "kind"),
+    [
+        # A word still being captioned, from live Flux partials.
+        ("Hi. What's the status of order t", None),
+        ("Change the delivery note for ten o", None),
+        ("Vámonos, v", None),
+        # Dictation still opens patience before the commit.
+        ("R U I", "spelling"),
+        ("Mi apellido es Ruiz, R, U", "spelling"),
+        ("apellido J.", "spelling"),
+        ("415 555", "digits"),
+        ("A B C one two", "code"),
+    ],
+)
+def test_entity_capture_partial(text: str, kind: str | None) -> None:
+    assert entity_capture_partial(text) == kind
 
 
 # ---------------------------------------------------------------------------
@@ -234,6 +321,30 @@ class TestApplyEntityPatience:
             provider_patience_live=True,
         )
         assert decision.action is CommitAction.HOLD
+
+    @pytest.mark.parametrize(("waited", "expected"), [(0.0, 2.5), (1.0, 1.5), (3.0, 0.0)])
+    def test_silence_already_heard_counts_against_the_budget(self, waited: float, expected: float) -> None:
+        decision = apply_entity_patience(
+            _new("my number is 415 555 1212"),
+            "my number is 415 555 1212",
+            _state(),
+            enabled=True,
+            hold_secs=2.5,
+            waited_secs=waited,
+        )
+        assert decision.action is CommitAction.HOLD
+        assert decision.hold_timeout_secs == pytest.approx(expected)
+
+    def test_detector_hold_keeps_its_own_timeout_after_the_budget_is_spent(self) -> None:
+        detector = CommitDecision(
+            action=CommitAction.HOLD, text="es 52 87 13 46 g", reason="audio_hold_text_complete", hold_timeout_secs=1.2
+        )
+        decision = apply_entity_patience(
+            detector, "es 52 87 13 46 g", _state(), enabled=True, hold_secs=2.5, waited_secs=2.6
+        )
+        assert decision.action is CommitAction.HOLD
+        assert decision.reason == "audio_hold_text_complete"
+        assert decision.hold_timeout_secs == pytest.approx(1.2)
 
 
 class TestHeldFragmentHelpers:
@@ -374,6 +485,46 @@ class TestEntityPatienceSession:
         )
         assert session._held_user_text is None
         assert session.transcript[0].text == "my number is 415 555 1212"
+        await self._finish(stt)
+
+    @pytest.mark.parametrize("silent_secs", [2.5, 0.0])
+    async def test_patience_counts_silence_already_waited(self, silent_secs: float) -> None:
+        """One budget from the caller's last speech, however late the commit lands.
+
+        Nova + local VAD committed a dictated DNI after the endpointer's 2.5 s
+        floor (or the stale-partial rescue) and then held another 2.5 s: ~5 s
+        of silence live. A commit right after speech still waits the window.
+        """
+        last_speech = time.monotonic() - silent_secs
+
+        class _Endpointer:
+            patience_floor_secs: float | None = None
+            last_predictive = False
+
+            def notify_committed(self) -> None:
+                pass
+
+            def last_speech_at(self) -> float:
+                return last_speech
+
+            def speech_secs_in_window(self, _window_secs: float) -> None:
+                return None
+
+        stt = _RecordingSTT()
+        session = _session(stt, patience=True)
+        events = await self._run(session)
+        session._endpointer = _Endpointer()
+        await stt.inject(TranscriptEvent(type="committed", text="my number is 415 555 1212"))
+        if silent_secs:
+            await _until(
+                lambda: any(getattr(e, "type", None) == "transcript_committed" for e in events),
+                msg="commit",
+            )
+            assert session._held_user_text is None
+        else:
+            await _until(lambda: session._held_user_text is not None, msg="hold")
+            assert not any(getattr(e, "type", None) == "transcript_committed" for e in events)
+        session._endpointer = None
         await self._finish(stt)
 
     async def test_off_does_not_hold_or_touch_eager(self) -> None:

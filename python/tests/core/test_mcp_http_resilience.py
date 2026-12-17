@@ -26,7 +26,9 @@ import anyio
 import httpx
 import pytest
 import structlog
-from timbal.core.mcp import MCPServer, _note_posts
+from timbal.core import mcp_schemas
+from timbal.core.mcp import MCPServer
+from timbal.core.mcp_requests import _note_posts
 from timbal.core.test_model import TestModel
 
 try:
@@ -35,7 +37,10 @@ try:
 except ImportError:  # pragma: no cover
     mcp_types = McpError = None
 
-pytestmark = pytest.mark.skipif(mcp_types is None, reason="mcp package not installed")
+pytestmark = [
+    pytest.mark.skipif(mcp_types is None, reason="mcp package not installed"),
+    pytest.mark.usefixtures("fresh_mcp_logger"),
+]
 
 
 SERVER_SCRIPT = '''
@@ -834,7 +839,7 @@ class TestAnsweredWriter:
         so does the check. Compared as they came, the answer was taken for none, and a connection-closed error
         followed the caller's result into the session (review on #343)."""
         from mcp.shared.message import SessionMessage
-        from timbal.core.mcp import _Answered
+        from timbal.core.mcp_requests import _Answered
 
         sent = []
 
@@ -849,7 +854,7 @@ class TestAnsweredWriter:
 
     async def test_server_request_ids_keep_their_json_types(self):
         from mcp.shared.message import SessionMessage
-        from timbal.core.mcp import _Answered, _Requests
+        from timbal.core.mcp_requests import _Answered, _Requests
 
         class Writer:
             async def send(self, item):
@@ -1677,7 +1682,7 @@ class TestMessagesAlone:
         """The SDK starts the task that POSTs a request once the session handed it over; a caller that stopped waiting
         before that task began leaves nothing to send."""
         from mcp.shared.message import SessionMessage
-        from timbal.core.mcp import _end_with_callers, _fail_unanswered
+        from timbal.core.mcp_requests import _end_with_callers, _fail_unanswered
 
         posted = []
 
@@ -1956,9 +1961,8 @@ class TestTheListingAfterATool:
 
     @pytest.mark.parametrize("finish", ["complete", "deadline", "call-deadline", "cancelled", "page-error"])
     async def test_changed_first_duplicate_preserves_the_last_definition(self, monkeypatch, finish):
-        module = sys.modules[MCPServer.__module__]
         if finish == "deadline":
-            monkeypatch.setattr(module, "_SCHEMA_LOOKUP_TIMEOUT_S", 0.3)
+            monkeypatch.setattr(mcp_schemas, "_SCHEMA_LOOKUP_TIMEOUT_S", 0.3)
         duplicate = {"name": "ok", "inputSchema": {}, "outputSchema": {"type": "object", "required": ["count"]}}
         release = threading.Event()
         with _status_server(
@@ -1997,7 +2001,7 @@ class TestTheListingAfterATool:
                     release.set()
                 elif finish == "cancelled":
                     server.tool_names, server.tool_pages = ("late",), 1
-                    monkeypatch.setattr(module, "_SCHEMA_LOOKUP_LIFETIME_S", 0)
+                    monkeypatch.setattr(mcp_schemas, "_SCHEMA_LOOKUP_LIFETIME_S", 0)
                     await _tool(client, "late")
                 required = "updated" if finish == "complete" else "count"
                 with pytest.raises(RuntimeError, match=f"'{required}' is a required property"):
@@ -2012,7 +2016,7 @@ class TestTheListingAfterATool:
     @pytest.mark.parametrize(("old", "new"), [(True, 1), (0, False)])
     @pytest.mark.parametrize("failure", ["error", "stall"])
     async def test_schema_comparison_distinguishes_booleans_from_numbers(self, monkeypatch, old, new, failure):
-        monkeypatch.setattr(sys.modules[MCPServer.__module__], "_SCHEMA_LOOKUP_TIMEOUT_S", 0.3)
+        monkeypatch.setattr(mcp_schemas, "_SCHEMA_LOOKUP_TIMEOUT_S", 0.3)
 
         def schema(value):
             return {"type": "object", "properties": {"value": {"enum": [value]}}}
@@ -2038,7 +2042,7 @@ class TestTheListingAfterATool:
 
     @pytest.mark.parametrize("newer", ["incomplete", "complete", "notification"])
     def test_older_listing_cannot_change_retry_schedule(self, newer):
-        from timbal.core.mcp import _TOOL_LISTING_IDS, _ToolSchemas
+        from timbal.core.mcp_schemas import _TOOL_LISTING_IDS, _ToolSchemas
 
         state = _ToolSchemas({})
         older_id = next(_TOOL_LISTING_IDS)
@@ -2135,7 +2139,7 @@ class TestTheListingAfterATool:
     async def test_incomplete_listing_retries_duplicate_schema(self, discover, warm, monkeypatch):
         # Each call retries the incomplete listing at once: which definition wins is what this is about, not the
         # back-off between retries (``test_an_incomplete_listing_is_not_retried_on_every_call``).
-        monkeypatch.setattr(sys.modules[MCPServer.__module__], "_SCHEMA_RETRY_MIN_S", 0.0)
+        monkeypatch.setattr(mcp_schemas, "_SCHEMA_RETRY_MIN_S", 0.0)
         duplicate = {"name": "ok", "inputSchema": {}, "outputSchema": {"type": "object", "required": ["count"]}}
         with _status_server(
             tool_names=("ok", "other"), tool_pages=2, extra_cursor_tools=[duplicate], structured_result={"wrong": 1}
@@ -2177,7 +2181,7 @@ class TestTheListingAfterATool:
         """A failed lookup (a call to a tool the server does not list, then a page error) sees ``ok`` exactly as the
         complete listing did: ``ok`` stays confirmed, so its calls neither list nor wait for a stalled later page.
         Demoted, each paid the lookup's bound again (review of #373)."""
-        monkeypatch.setattr(sys.modules[MCPServer.__module__], "_SCHEMA_LOOKUP_TIMEOUT_S", 1.0)
+        monkeypatch.setattr(mcp_schemas, "_SCHEMA_LOOKUP_TIMEOUT_S", 1.0)
         with _status_server(tool_names=("ok", "other", "x", "y"), tool_pages=2) as (server, url):
             client = MCPServer(transport="http", url=url)
             try:
@@ -2268,8 +2272,7 @@ class TestTheListingAfterATool:
         The server then changes ``ok`` and page two stalls. The retry's page one has the new definition, which applies
         at the lookup's deadline, and after the stalled lookup is replaced: stale, the old one was kept there, failing
         every call while page two stalled (review of #373)."""
-        module = sys.modules[MCPServer.__module__]
-        monkeypatch.setattr(module, "_SCHEMA_LOOKUP_TIMEOUT_S", 0.3)
+        monkeypatch.setattr(mcp_schemas, "_SCHEMA_LOOKUP_TIMEOUT_S", 0.3)
         with _status_server(
             tool_names=("ok", "other"),
             tool_pages=2,
@@ -2291,7 +2294,7 @@ class TestTheListingAfterATool:
                 server.cursor_failure = "stall"
                 if finish == "replaced":
                     await _tool(client, "ok")  # its lookup stalls on page two
-                    monkeypatch.setattr(module, "_SCHEMA_LOOKUP_LIFETIME_S", 0)
+                    monkeypatch.setattr(mcp_schemas, "_SCHEMA_LOOKUP_LIFETIME_S", 0)
                 assert (await _tool(client, "ok")).structuredContent == {"wrong": 1}
             finally:
                 await asyncio.wait_for(client.close(), 10)
@@ -2365,9 +2368,8 @@ class TestTheListingAfterATool:
         """``ok`` is provisional and a lookup is out, page two held. The server changes ``ok`` and says so, then page two
         is answered: the listing, begun before the change, does not confirm ``ok``'s old definition, so the next call
         looks ``ok`` up again. Confirmed, every later call failed validation after its tool had run (review of #373)."""
-        module = sys.modules[MCPServer.__module__]
-        monkeypatch.setattr(module, "_SCHEMA_LOOKUP_TIMEOUT_S", 0.3)
-        monkeypatch.setattr(module, "_SCHEMA_RETRY_MIN_S", 0.0)  # every retry due at once
+        monkeypatch.setattr(mcp_schemas, "_SCHEMA_LOOKUP_TIMEOUT_S", 0.3)
+        monkeypatch.setattr(mcp_schemas, "_SCHEMA_RETRY_MIN_S", 0.0)  # every retry due at once
         with _status_server(
             tool_names=("ok", "other"),
             tool_pages=2,
@@ -2404,8 +2406,7 @@ class TestTheListingAfterATool:
         does not list) gets the new ``ok`` on page one. It applies whether page two errors, stalls, or the stalled
         lookup is replaced: stalled, ``ok`` stayed confirmed with its old definition and every call failed validation
         after its tool had run (review of #373)."""
-        module = sys.modules[MCPServer.__module__]
-        monkeypatch.setattr(module, "_SCHEMA_LOOKUP_TIMEOUT_S", 0.3)
+        monkeypatch.setattr(mcp_schemas, "_SCHEMA_LOOKUP_TIMEOUT_S", 0.3)
         with _status_server(
             tool_names=("ok", "other"),
             tool_pages=2,
@@ -2419,15 +2420,15 @@ class TestTheListingAfterATool:
                 server.cursor_failure = "error" if page_two == "error" else "stall"
                 await _tool(client, "late")  # its lookup sees the new ok on page one
                 if page_two == "stall-replaced":
-                    monkeypatch.setattr(module, "_SCHEMA_LOOKUP_LIFETIME_S", 0)
+                    monkeypatch.setattr(mcp_schemas, "_SCHEMA_LOOKUP_LIFETIME_S", 0)
                     await _tool(client, "late")  # replaces the stalled lookup: its pages become a fallback
-                    monkeypatch.setattr(module, "_SCHEMA_LOOKUP_LIFETIME_S", 60)
+                    monkeypatch.setattr(mcp_schemas, "_SCHEMA_LOOKUP_LIFETIME_S", 60)
                 assert (await _tool(client, "ok")).structuredContent == {"wrong": 1}
             finally:
                 await asyncio.wait_for(client.close(), 10)
 
     async def test_retry_uses_the_newly_received_schema_at_its_deadline(self, monkeypatch):
-        monkeypatch.setattr(sys.modules[MCPServer.__module__], "_SCHEMA_LOOKUP_TIMEOUT_S", 0.3)
+        monkeypatch.setattr(mcp_schemas, "_SCHEMA_LOOKUP_TIMEOUT_S", 0.3)
         with _status_server(tool_pages=2, cursor_failure="error", structured_result={"wrong": 1}) as (server, url):
             client = MCPServer(transport="http", url=url)
             try:
@@ -2459,7 +2460,7 @@ class TestTheListingAfterATool:
                 server.cursor_failure = "stall"
                 first = asyncio.create_task(_tool(client, "late"))
                 await until(lambda: server.cursors.count("page-2") == 2, 5)
-                monkeypatch.setattr(sys.modules[MCPServer.__module__], "_SCHEMA_LOOKUP_LIFETIME_S", 0)
+                monkeypatch.setattr(mcp_schemas, "_SCHEMA_LOOKUP_LIFETIME_S", 0)
                 server.tool_names, server.tool_pages = ("late",), 1
                 await _tool(client, "late")  # replaces the stalled lookup, whose first page saw ok without a schema
                 await first
@@ -2551,7 +2552,7 @@ class TestTheListingAfterATool:
     @pytest.mark.parametrize("finish", ["complete", "lookup_timeout", "call_timeout", "session_end", "lookup_replaced"])
     async def test_validation_uses_an_earlier_page_after_sdk_cache_eviction(self, monkeypatch, finish):
         if finish == "lookup_timeout":
-            monkeypatch.setattr(sys.modules[MCPServer.__module__], "_SCHEMA_LOOKUP_TIMEOUT_S", 0.5)
+            monkeypatch.setattr(mcp_schemas, "_SCHEMA_LOOKUP_TIMEOUT_S", 0.5)
         with _status_server(
             tool_names=("ok", "other", "last"), tool_pages=3, output_schemas={"ok": {"type": "object"}}
         ) as (server, url):
@@ -2576,7 +2577,7 @@ class TestTheListingAfterATool:
                     if finish == "session_end":
                         client._session_task.cancel()
                     else:
-                        monkeypatch.setattr(sys.modules[MCPServer.__module__], "_SCHEMA_LOOKUP_LIFETIME_S", 0)
+                        monkeypatch.setattr(mcp_schemas, "_SCHEMA_LOOKUP_LIFETIME_S", 0)
                         server.tool_names, server.tool_pages = ("late",), 1
                         await _tool(client, "late")
                         expected_cursors.append(None)
@@ -2587,7 +2588,7 @@ class TestTheListingAfterATool:
                 await client.close()
 
     async def test_lookup_timeout_validates_with_a_schema_from_an_earlier_page(self, monkeypatch):
-        monkeypatch.setattr(sys.modules[MCPServer.__module__], "_SCHEMA_LOOKUP_TIMEOUT_S", 0.3)
+        monkeypatch.setattr(mcp_schemas, "_SCHEMA_LOOKUP_TIMEOUT_S", 0.3)
         schemas = {"ok": {"type": "object"}}
         with (
             _status_server(tool_pages=2, cursor_failure="stall", output_schemas=schemas) as (server, url),
@@ -2620,7 +2621,7 @@ class TestTheListingAfterATool:
     async def test_a_listing_that_never_answers_holds_the_answer_for_its_own_bound(self, monkeypatch):
         """With a long call timeout, the listing has a bound of its own (``_SCHEMA_LOOKUP_TIMEOUT_S``), so the result
         is not held until the call's timeout; the session is checked before the next request."""
-        monkeypatch.setattr(sys.modules[MCPServer.__module__], "_SCHEMA_LOOKUP_TIMEOUT_S", 0.3)
+        monkeypatch.setattr(mcp_schemas, "_SCHEMA_LOOKUP_TIMEOUT_S", 0.3)
         with _status_server(stalled_lists=1) as (server, url):
             client = MCPServer(name="st", transport="http", url=url, timeout=60)
             try:
@@ -2633,7 +2634,7 @@ class TestTheListingAfterATool:
                 await client.close()
 
     async def test_an_unvalidated_result_is_noted_on_the_tool_span(self, monkeypatch):
-        monkeypatch.setattr(sys.modules[MCPServer.__module__], "_SCHEMA_LOOKUP_TIMEOUT_S", 0.3)
+        monkeypatch.setattr(mcp_schemas, "_SCHEMA_LOOKUP_TIMEOUT_S", 0.3)
         with _status_server(stalled_lists=1) as (server, url):
             client = MCPServer(name="st", transport="http", url=url, timeout=60)
             try:
@@ -2673,7 +2674,7 @@ class TestTheListingAfterATool:
     async def test_a_slow_listing_is_kept_once_it_finishes(self, monkeypatch):
         """A listing slower than the lookup's bound goes on after the call stopped waiting for it, and its schemas are
         kept: cut, it was asked again by every call, each waiting out the bound, and never finished (review)."""
-        monkeypatch.setattr(sys.modules[MCPServer.__module__], "_SCHEMA_LOOKUP_TIMEOUT_S", 0.3)
+        monkeypatch.setattr(mcp_schemas, "_SCHEMA_LOOKUP_TIMEOUT_S", 0.3)
         with _status_server(first_list_delay=1.0) as (server, url):
             client = MCPServer(name="st", transport="http", url=url, timeout=60)
             try:
@@ -2742,7 +2743,7 @@ class TestTheSharedLookup:
     async def test_a_lookup_still_out_ends_with_its_session(self, monkeypatch, end):
         """The SDK does not fail a request still out as its session tears down: the lookup waited for good, holding
         the session, its server and the run of the call that began it."""
-        monkeypatch.setattr(sys.modules[MCPServer.__module__], "_SCHEMA_LOOKUP_TIMEOUT_S", 0.2)
+        monkeypatch.setattr(mcp_schemas, "_SCHEMA_LOOKUP_TIMEOUT_S", 0.2)
         with _status_server(stalled_lists=1) as (server, url):
             client = MCPServer(name="st", transport="http", url=url, timeout=30)
             try:
@@ -2766,9 +2767,8 @@ class TestTheSharedLookup:
         """A listing that never answers: the call that began the lookup waits its bound, a call that joins it later
         does not wait, and once it has been out ``_SCHEMA_LOOKUP_LIFETIME_S`` the next call asks again. Every call
         waited the bound on the same stalled listing for as long as the session lived (review)."""
-        module = sys.modules[MCPServer.__module__]
-        monkeypatch.setattr(module, "_SCHEMA_LOOKUP_TIMEOUT_S", 0.3)
-        monkeypatch.setattr(module, "_SCHEMA_LOOKUP_LIFETIME_S", 1.0)
+        monkeypatch.setattr(mcp_schemas, "_SCHEMA_LOOKUP_TIMEOUT_S", 0.3)
+        monkeypatch.setattr(mcp_schemas, "_SCHEMA_LOOKUP_LIFETIME_S", 1.0)
         with _status_server(stalled_lists=1) as (server, url):
             client = MCPServer(name="st", transport="http", url=url, timeout=30)
             try:
@@ -2804,7 +2804,7 @@ class TestTheSharedLookup:
     async def test_a_call_answered_as_its_session_ends_starts_no_lookup(self):
         """A call whose tool's answer is handled after its session's teardown began (``stop`` ran): no lookup is begun on
         the closing session, and the note says why."""
-        from timbal.core.mcp import _keep_tool_results
+        from timbal.core.mcp_schemas import _keep_tool_results
 
         listed = []
 

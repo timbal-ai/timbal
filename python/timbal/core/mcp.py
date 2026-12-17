@@ -1,8 +1,6 @@
 import asyncio
 import contextlib
 import contextvars
-import dataclasses
-import functools
 import hashlib
 import hmac
 import inspect
@@ -13,11 +11,10 @@ import re
 import secrets
 import string
 import threading
-import time
 import types
 import unicodedata
 import weakref
-from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Iterator, Mapping
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from functools import cached_property, partial
@@ -33,12 +30,9 @@ except ImportError:
 import anyio
 import httpx
 import structlog
-from mcp import ClientSession, StdioServerParameters
+from mcp import ClientSession
 from mcp import types as mcp_types
-from mcp.client.stdio import stdio_client
-from mcp.client.streamable_http import streamable_http_client
 from mcp.shared.exceptions import McpError
-from mcp.shared.message import SessionMessage
 from pydantic import BaseModel, Field, PrivateAttr, computed_field, model_validator
 
 from ..errors import RunCancelled
@@ -48,9 +42,24 @@ from ..types.approval import Cancel
 from ..types.content import FileContent, TextContent
 from ..types.file import File
 from ..types.message import Message
+from . import mcp_transport
+from .mcp_connections import _CLOSE_ON_OWNER, _RunConnection, _RunScopedToolSet
+from .mcp_requests import (
+    _HTTP_STATUS_KEY,
+    _REQUEST_STATE,
+    _STREAM_ENDED,
+    _describe_error,
+    _http_status,
+    _MessageNotSent,
+    _read_abandoned,
+    _RequestState,
+    _stream_ended,
+    _try_later,
+)
+from .mcp_schemas import _list_tools, _note_unvalidated, _ToolSchemas
+from .mcp_transport import _CONNECTING, _Connecting, _only_cut
 from .runnable import InterruptionMode, Runnable
 from .tool import Tool
-from .tool_set import ToolSet
 
 logger = structlog.get_logger("timbal.core.mcp")
 
@@ -256,16 +265,6 @@ def _with_ambiguity_note(converted: Any, inflight: int) -> Any:
     return converted
 
 
-def _describe_error(error: BaseException) -> str:
-    """``str(error)`` that looks through anyio's ExceptionGroups to the real causes."""
-    if isinstance(error, BaseExceptionGroup):
-        leaves: list[str] = []
-        for sub in error.exceptions:
-            leaves.append(_describe_error(sub))
-        return "; ".join(leaves) or str(error)
-    return f"{type(error).__name__}: {error}" if str(error) else type(error).__name__
-
-
 def _is_session_terminated(error: BaseException) -> bool:
     return (
         isinstance(error, McpError)
@@ -273,22 +272,6 @@ def _is_session_terminated(error: BaseException) -> bool:
         and (error.error.code == _SESSION_TERMINATED_CODE or error.error.message == "Session terminated")
     )
 
-
-_STREAM_ENDED = "timbal: the response stream ended without an answer"
-
-
-def _stream_ended(error: BaseException) -> bool:
-    """The error ``_fail_unanswered`` sends for a request whose response ended unanswered."""
-    return (
-        isinstance(error, McpError)
-        and error.error is not None
-        and error.error.code == mcp_types.CONNECTION_CLOSED
-        and error.error.message == _STREAM_ENDED
-    )
-
-
-_HTTP_STATUS_KEY = "timbal_http_status"
-_RETRY_AFTER_KEY = "timbal_retry_after"
 
 _PING_TIMEOUT_S = 10.0
 """How long ``MCPServer._session_gone`` waits for the ping it sends a session one of whose requests got an error
@@ -298,857 +281,12 @@ status (at most the request's own ``timeout``)."""
 _RESET_DELETE_TIMEOUT_S = 1.0
 """Maximum grace for HTTP teardown when replacing an unusable session."""
 
-_SCHEMA_LOOKUP_TIMEOUT_S = 10.0
-"""How long the ``tools/list`` sent after a tool's answer, to validate it (``_keep_tool_results``), may take before the
-answer is returned unvalidated (#371)."""
-
-_SCHEMA_LOOKUP_LIFETIME_S = 60.0
-"""How long that lookup may stay out before the next call that needs it asks again (``_keep_tool_results``): a listing
-that never answers is not waited on for the session's whole life."""
-
-_MAX_TOOL_PAGES = 1000
-"""How many ``tools/list`` pages a listing follows at most (``_tool_pages``)."""
-
-
-def _status_error(response: httpx.Response, about: str = "") -> mcp_types.ErrorData:
-    """The error ``_fail_unanswered`` sends a request whose POST got an error status, or whose stream carried a server's
-    request our answer to which got one (``about`` says so): the status is its code, as the SDK's own ``408`` for a
-    request that timed out."""
-    status = response.status_code
-    message = f"{about}HTTP {status} {response.reason_phrase}".rstrip()
-    data: dict[str, Any] = {_HTTP_STATUS_KEY: status}
-    if "retry-after" in response.headers:
-        data[_RETRY_AFTER_KEY] = response.headers["retry-after"]
-    return mcp_types.ErrorData(code=status, message=message, data=data)
-
-
-def _http_status(error: BaseException) -> int | None:
-    """The status of the error ``_fail_unanswered`` sent for a request whose POST got one (``_status_error``)."""
-    if not isinstance(error, McpError) or error.error is None:
-        return None
-    data = error.error.data
-    if isinstance(data, dict) and data.get(_HTTP_STATUS_KEY) == error.error.code:
-        return error.error.code
-    return None
-
-
-def _try_later(error: McpError) -> bool:
-    """Whether an error status says to try again later: ``429``, or a ``503`` with ``Retry-After`` (a rate limit, a
-    server shedding load): no sign the session is gone, and a request asked again at once would get it again."""
-    status = _http_status(error)
-    if status is None:
-        return False
-    data = error.error.data if isinstance(error.error.data, dict) else {}
-    return status == 429 or (status == 503 and _RETRY_AFTER_KEY in data)
-
-
-class _MessageNotSent(BaseException):
-    """A notification, or our answer to a server's request, whose POST failed other than by a status (#344). The SDK
-    sends those in its writer's own task, which catches ``Exception``: the writer ended quietly and the session stayed
-    up unable to send anything, every later request failing with ``ClosedResourceError`` until ``close()``. Raised past
-    that catch, it ends the transport instead, as a request's own error does, and the next request reconnects. The
-    owner task ends with it (in exception groups), and reads it as any failure (``_is_failure``)."""
-
-    def __init__(self, what: str, error: BaseException) -> None:
-        super().__init__(f"{what} could not be sent: {_describe_error(error)}")
-
-
-def _normalized_id(request_id: Any) -> Any:
-    """A JSON-RPC id as the SDK matches a response to its request (``BaseSession._normalize_request_id``): a string
-    that is an integer is that integer (the client sends integer ids)."""
-    if isinstance(request_id, str):
-        with contextlib.suppress(ValueError):
-            return int(request_id)
-    return request_id
-
-
 @dataclass(frozen=True)
 class _SessionCheck:
     """One check shared by requests about to reuse this HTTP session."""
 
     lock: asyncio.Lock
     must_reset: bool
-
-
-@dataclass
-class _RequestState:
-    """Diagnostics for one attempt, shared by the SDK caller and its HTTP request handler."""
-
-    reply_error: mcp_types.ErrorData | None = None
-    schema_error: BaseException | None = None
-    # Kept once a tool answers so its deadline can validate with the available schema without waiting again.
-    answer: tuple[str, Any, Callable[[str, Any], Awaitable[bool]]] | None = None
-
-
-_REQUEST_STATE: contextvars.ContextVar[_RequestState | None] = contextvars.ContextVar(
-    "timbal_mcp_request", default=None
-)
-
-
-class _Answered:
-    """A request's read-stream writer, as the SDK's handling of its POST sends through it: notes whether the request's
-    answer (a response or an error with its id, matched as the SDK matches it) went through, whether a response body
-    was read for it at all (``read``: a JSON answer, an event stream or a body of another type was handled, or failed
-    while being read), and which HTTP request received successful response headers for this POST."""
-
-    def __init__(self, writer: Any, request_id: Any, requests: "_Requests | None" = None) -> None:
-        self._writer = writer
-        self._request_id = _normalized_id(request_id)
-        self._requests = requests  # notes the server's requests that come on this request's stream (``asked``)
-        self.answered = False
-        self.read = False
-        self.successful_request: httpx.Request | None = None
-        self.response: httpx.Response | None = None  # the latest response the POST's own request got
-        self.stream: Any = None  # the body stream of the request built for the POST (``_note_posts``)
-        self.scope: anyio.CancelScope | None = None  # the SDK's handling of the POST, cut when its caller leaves
-        self.failure: mcp_types.ErrorData | None = None  # set by ``_Requests.refused``
-        self.asked: list[Any] = []  # the ids of the server's requests noted in ``_Requests.asked``
-
-    def answers(self, request_id: Any) -> bool:
-        """Whether ``request_id`` is this request's, matched as the SDK matches it."""
-        return _normalized_id(request_id) == self._request_id
-
-    def owns_read_error(self, error: httpx.RequestError) -> bool:
-        """Whether ``error`` was raised for the POST's own request that got a successful response: httpx attaches the
-        request to every read error, so one from an identity provider (through the session's client or a separate one
-        an auth flow keeps) is that provider's request, and keeps its cause (review on 5e22dc69)."""
-        try:
-            return error.request is self.successful_request
-        except RuntimeError:  # Custom auth may raise a RequestError without an attached request.
-            return False
-
-    async def send(self, item: Any) -> None:
-        root = getattr(getattr(item, "message", None), "root", None)
-        if isinstance(root, mcp_types.JSONRPCResponse | mcp_types.JSONRPCError) and self.answers(root.id):
-            self.answered = True
-        elif isinstance(root, mcp_types.JSONRPCRequest) and root.method != "ping" and self._requests is not None:
-            # Server-assigned IDs are echoed verbatim. The number 1 and the string "1" can both be in flight.
-            self._requests.asked[root.id] = self
-            self.asked.append(root.id)
-        await self._writer.send(item)
-
-    def __getattr__(self, name: str) -> Any:
-        return getattr(self._writer, name)
-
-
-class _Requests:
-    """The requests the SDK is handling on one HTTP transport (``handling``: request id → its ``_Answered``), and the
-    session's callers waiting for an answer (``waiting``: its ``_Waiters``, once the session is set up). The SDK handles
-    each request in a task of its own, which went on after its caller stopped waiting (#344): resuming an event stream
-    that keeps ending cleanly for as long as the server lets it (the SDK's retry count starts again after each one),
-    and holding a response nobody would read open for as long as the server does (the read timeout is unbounded)."""
-
-    __slots__ = ("asked", "handling", "waiting")
-
-    def __init__(self) -> None:
-        self.handling: dict[Any, _Answered] = {}
-        self.waiting: _Waiters | None = None
-        self.asked: dict[Any, _Answered] = {}  # a server's request id → the request on whose stream it came
-
-    def awaited(self, request_id: Any) -> bool:
-        """Whether a caller still waits for the answer to ``request_id`` (always, before the session is set up)."""
-        return self.waiting is None or _normalized_id(request_id) in self.waiting
-
-    def left(self, request_id: Any) -> None:
-        """The caller of ``request_id`` stopped waiting: the SDK's handling of it ends, unless its answer came."""
-        answered = self.handling.get(_normalized_id(request_id))
-        if answered is not None and not answered.answered and answered.scope is not None:
-            answered.scope.cancel()
-
-    def refused(self, server_request_id: Any, response: httpx.Response) -> bool:
-        """Remember a refused callback reply in case the parent stream ends or times out without its own answer."""
-        answered = self.asked.get(server_request_id)
-        if answered is None or answered.answered:
-            return False
-        if answered.failure is None:
-            answered.failure = _status_error(response, "our answer to a request the server made during it failed: ")
-            if self.waiting is not None and (state := self.waiting.states.get(answered._request_id)) is not None:
-                state.reply_error = answered.failure
-        return True
-
-    def done(self, answered: _Answered) -> None:
-        """The SDK is done with ``answered``'s POST."""
-        if self.handling.get(answered._request_id) is answered:
-            del self.handling[answered._request_id]
-        for key in answered.asked:
-            if self.asked.get(key) is answered:
-                del self.asked[key]
-
-
-class _Waiters(dict):
-    """A session's response streams (the SDK's ``BaseSession._response_streams``: request id → the stream its caller
-    waits on), which tell the transport (``_Requests.left``) when a caller stops waiting: the SDK pops a request's
-    stream once its answer came (in its receive loop, after ``_Answered`` saw it) and when its caller leaves (timed
-    out, cancelled), and only then."""
-
-    __slots__ = ("_requests", "states")
-
-    def __init__(self, requests: _Requests) -> None:
-        super().__init__()
-        self._requests = requests
-        self.states: dict[Any, _RequestState] = {}
-
-    def __setitem__(self, key: Any, stream: Any) -> None:
-        super().__setitem__(key, stream)
-        if (state := _REQUEST_STATE.get()) is not None:
-            # A tools/call may start a second request for its output schema after the tool has answered.
-            state.reply_error = None
-            self.states[key] = state
-
-    def pop(self, key: Any, *default: Any) -> Any:
-        self.states.pop(key, None)
-        if key not in self:
-            return super().pop(key, *default)
-        value = super().pop(key)
-        self._requests.left(key)
-        return value
-
-
-def _end_with_callers(session: ClientSession, requests: _Requests | None) -> None:
-    """The SDK's handling of each request on ``session`` ends when its caller stops waiting (``_Requests``): installed on
-    the new session, before its first request. A session whose SDK keeps its response streams otherwise, or a
-    transport ``_fail_unanswered`` left as it is, is left as it is."""
-    streams = getattr(session, "_response_streams", None)
-    if requests is None or type(streams) is not dict or streams:
-        return
-    requests.waiting = session._response_streams = _Waiters(requests)
-
-
-def _next_cursor(page: Any, seen: set[str]) -> str | None:
-    """The cursor of the ``tools/list`` page after ``page``, ``None`` at the last (#370): a server with more tools than
-    fit a page lists the rest on later pages, which a single request never saw. A cursor sent again ends the listing
-    (the server would be listed forever), as do ``_MAX_TOOL_PAGES`` pages, with a warning; ``seen`` holds the cursors
-    followed so far."""
-    cursor = getattr(page, "nextCursor", None)
-    if not isinstance(cursor, str):
-        return None
-    if cursor in seen:
-        logger.warning("MCP tools/list sent a cursor again", cursor=cursor, pages=len(seen) + 1)
-        return None
-    if len(seen) + 1 >= _MAX_TOOL_PAGES:
-        logger.warning("MCP tools/list has more pages than are followed", pages=len(seen) + 1)
-        return None
-    seen.add(cursor)
-    return cursor
-
-
-class _ToolListSessionChanged(Exception):
-    """A page request would send a cursor on a different session than the one that issued it."""
-
-
-_TOOL_LISTING_IDS = itertools.count(1)
-
-
-_SCHEMA_RETRY_MIN_S = 1.0
-_SCHEMA_RETRY_MAX_S = 60.0
-"""How long after an incomplete listing a provisional schema may be looked up again (``_ToolSchemas``): the first
-retry at once, then twice as long after each incomplete one, from ``_SCHEMA_RETRY_MIN_S`` up to this."""
-
-
-@dataclass(frozen=True, slots=True)
-class _PublishedToolSchema:
-    listing_id: int
-    schema: dict[str, Any] | None
-    status: Literal["confirmed", "stale", "provisional"]
-    seen: tuple[dict[str, Any] | None, ...] = ()  # every definition of the tool its listing saw, in order
-
-
-def _json_equal(left: Any, right: Any) -> bool:
-    """Compare schema values using JSON equality, where booleans are distinct from numbers."""
-    if left is right:
-        return True
-    if isinstance(left, dict) and isinstance(right, dict):
-        return left.keys() == right.keys() and all(_json_equal(value, right[key]) for key, value in left.items())
-    if isinstance(left, (list, tuple)) and isinstance(right, (list, tuple)):
-        return len(left) == len(right) and all(_json_equal(a, b) for a, b in zip(left, right, strict=True))
-    return isinstance(left, bool) == isinstance(right, bool) and left == right
-
-
-def _schema_change(
-    previous: Sequence[dict[str, Any] | None], seen: Sequence[dict[str, Any] | None]
-) -> Literal["unchanged", "changed_prefix", "replacement"]:
-    """Compare occurrences of one tool in page order. Only its last occurrence supplies the output schema."""
-    if _json_equal(previous[: len(seen)], seen):
-        return "unchanged"
-    return "changed_prefix" if len(seen) < len(previous) else "replacement"
-
-
-def _publish_tool_schemas(
-    published: dict[str, _PublishedToolSchema],
-    listing_id: int,
-    definitions: Mapping[str, Sequence[dict[str, Any] | None]],
-    *,
-    complete: bool,
-    changed_at: int = 0,
-) -> None:
-    """Keep the newest listing per tool (an older one finishing later changes nothing). ``definitions``: every
-    definition of each tool the listing saw, in order; the last is the one that applies. A complete listing confirms
-    it, unless it began before the last ``tools/list_changed``: then stale (confirmed, its calls failed validation
-    against the old definition for the rest of the run; review of #373). An incomplete one keeps the published
-    definition when it has seen fewer occurrences of a duplicate. A change to an earlier occurrence makes the
-    retained definition stale so a later lookup can confirm the final occurrence. An unchanged prefix preserves
-    the previous status unless the server has since reported a change. Once the listing reaches the last known
-    occurrence, a changed definition can be used provisionally."""
-    for name, seen_now in definitions.items():
-        seen = tuple(seen_now)
-        if not seen:
-            continue
-        previous = published.get(name)
-        if previous is not None and listing_id < previous.listing_id:
-            continue
-        if complete:  # begun before the last change, its pages may predate it: stale, looked up again
-            status = "stale" if listing_id < changed_at else "confirmed"
-            published[name] = _PublishedToolSchema(listing_id, seen[-1], status, seen)
-            continue
-        if previous is not None:
-            change = _schema_change(previous.seen, seen)
-            if change != "replacement":
-                changed = previous.listing_id < changed_at or change == "changed_prefix"
-                status = "stale" if changed and previous.status == "confirmed" else previous.status
-                published[name] = dataclasses.replace(previous, listing_id=listing_id, status=status)
-                continue
-        published[name] = _PublishedToolSchema(listing_id, seen[-1], "provisional", seen)
-
-
-class _ToolSchemas:
-    """A session's published tool output schemas (``entries``, ``_publish_tool_schemas``), and when a provisional one
-    may be looked up again: an incomplete listing is retried by the next call that needs it, at once the first time,
-    then after ``_SCHEMA_RETRY_MIN_S``, twice as long after each incomplete one, up to ``_SCHEMA_RETRY_MAX_S``; a
-    complete listing ends the back-off. Retried by every call, a listing that never completes was listed again, all
-    its pages, for each of them (review of #373)."""
-
-    __slots__ = ("changed_at", "entries", "retry_at", "retry_delay", "retry_listing_id")
-
-    def __init__(self, entries: dict[str, _PublishedToolSchema]) -> None:
-        self.entries = entries
-        self.retry_at = 0.0
-        self.retry_delay = 0.0
-        self.retry_listing_id = 0
-        self.changed_at = 0  # the listing id the last tools/list_changed came at
-
-    def publish(
-        self, listing_id: int, definitions: Mapping[str, Sequence[dict[str, Any] | None]], *, complete: bool
-    ) -> None:
-        _publish_tool_schemas(self.entries, listing_id, definitions, complete=complete, changed_at=self.changed_at)
-        if listing_id <= self.retry_listing_id:
-            return  # the older listing may fill in missing schemas, but a newer event owns the retry schedule
-        self.retry_listing_id = listing_id
-        now = time.monotonic()
-        if complete:
-            self.retry_at, self.retry_delay = now, 0.0
-        else:
-            self.retry_at = now + self.retry_delay
-            self.retry_delay = min(max(self.retry_delay * 2, _SCHEMA_RETRY_MIN_S), _SCHEMA_RETRY_MAX_S)
-
-    def retry_due(self) -> bool:
-        return time.monotonic() >= self.retry_at
-
-    def changed(self) -> None:
-        """The server said its tools changed (``tools/list_changed``). Calls go on validating with what the listings
-        published until a newer one finishes; an incomplete one cannot confirm again what listings that began before
-        now confirmed (``_publish_tool_schemas``). A retry is due at once: a provisional definition backing off was
-        otherwise used against the changed tool until its back-off ran out, failing calls whose tool had run (review of
-        #373)."""
-        self.changed_at = next(_TOOL_LISTING_IDS)
-        self.retry_listing_id = self.changed_at
-        self.retry_at, self.retry_delay = 0.0, 0.0
-
-
-def _last_tool_page(page: Any) -> bool:
-    return not isinstance(getattr(page, "nextCursor", None), str)
-
-
-def _list_tool_page(session: ClientSession, cursor: str | None) -> Awaitable[mcp_types.ListToolsResult]:
-    if cursor is None:
-        return session.list_tools()
-    return session.list_tools(params=mcp_types.PaginatedRequestParams(cursor=cursor))
-
-
-async def _tool_pages(session: ClientSession) -> AsyncIterator[Any]:
-    """Each page of the server's ``tools/list`` on ``session``, to the last (``_next_cursor``)."""
-    seen: set[str] = set()
-    cursor: str | None = None
-    while True:
-        page = await _list_tool_page(session, cursor)
-        yield page
-        if (cursor := _next_cursor(page, seen)) is None:
-            return
-
-
-async def _list_tools(request: Callable[..., Awaitable[Any]]) -> tuple[list[mcp_types.Tool], bool]:
-    """Every tool the server lists, on every page, each name once (its last entry, as the SDK's schema cache keeps it),
-    and whether the listing is complete. ``request`` is ``MCPServer._request``: each page is a request of its own, with
-    its own timeout and retries, so a later page that fails, however (an error of the server's own such as a cursor it
-    no longer takes, no answer, a status asked again in vain, a lost connection), keeps the pages listed, with a
-    warning, and the listing is incomplete. Listed as one request, a later page's failure lost them all, where a single
-    request had found the first page's tools (review, and Bugbot on #373). The first page's failure fails the listing,
-    as before. Incomplete too when the pages ended early (``_next_cursor``).
-
-    Cursors belong to the session that issued them. If a retry reconnects, start from page one on the new session.
-    A second session change keeps the pages collected during the restart and marks the listing incomplete."""
-    listed_on: ClientSession | None = None
-    listing_id = 0
-
-    def finish(complete: bool) -> tuple[list[mcp_types.Tool], bool]:
-        if isinstance(published := getattr(listed_on, "_timbal_listed_schemas", None), _ToolSchemas):
-            published.publish(listing_id, definitions, complete=complete)
-        return list(tools.values()), complete
-
-    def list_page(session: ClientSession) -> Awaitable[mcp_types.ListToolsResult]:
-        nonlocal listed_on, listing_id
-        if cursor is None:
-            listed_on = session
-            listing_id = next(_TOOL_LISTING_IDS)
-        elif session is not listed_on:
-            raise _ToolListSessionChanged
-        return _list_tool_page(session, cursor)
-
-    restarted = False
-    while True:
-        tools: dict[str, mcp_types.Tool] = {}
-        definitions: dict[str, list[dict[str, Any] | None]] = {}
-        seen: set[str] = set()
-        cursor = None
-        page = await request(list_page, what="tools/list", idempotent=True)
-        while True:
-            for tool in page.tools:
-                tools[tool.name] = tool
-                definitions.setdefault(tool.name, []).append(tool.outputSchema)
-            cursor = _next_cursor(page, seen)
-            if cursor is None:
-                return finish(_last_tool_page(page))
-            try:
-                page = await request(list_page, what="tools/list", idempotent=True)
-            except _ToolListSessionChanged:
-                if restarted:
-                    logger.warning("MCP tools/list changed session again; keeping the pages listed")
-                    return finish(False)
-                restarted = True
-                logger.info("MCP tools/list changed session; listing again from the first page")
-                break
-            except Exception as error:  # a later page's failure: what was listed stands (cancellation goes through)
-                logger.warning("MCP tools/list page failed; keeping the pages listed", error=_describe_error(error))
-                return finish(False)
-
-
-def _note_unvalidated(tool: str, reason: str) -> None:
-    """A tool's result returned without the validation of its structured content the SDK does, which needs the tool's
-    output schema: logged, and noted on the calling tool's span (``metadata.mcp_unvalidated``), where the run's trace
-    shows it."""
-    logger.warning("MCP tool result not validated", tool=tool, reason=reason)
-    context = get_run_context()
-    if context is not None:
-        with contextlib.suppress(RuntimeError):  # no span for this call (the request was made outside a run's tool)
-            context.current_span().metadata["mcp_unvalidated"] = {"tool": tool, "reason": reason}
-
-
-def _read_lookup(task: asyncio.Task) -> None:
-    """A shared schema lookup ended (``_keep_tool_results``): its error is read, which each call waiting on it has
-    reported already."""
-    if not task.cancelled() and (error := task.exception()) is not None:
-        logger.debug("MCP tools/list lookup failed", error=_describe_error(error))
-
-
-def _read_abandoned(future: asyncio.Future) -> None:
-    """A request ``_request`` stopped waiting for ended: its error is read. It was cancelled, but a cancellation that
-    lands as the request finishes can be swallowed on Python 3.11 (``asyncio.wait_for``'s inner task done first)."""
-    if not future.cancelled():
-        future.exception()
-
-
-def _keep_tool_results(session: ClientSession) -> Callable[[], None] | None:
-    """A tool's result is not lost to the ``tools/list`` the SDK sends after it. ``call_tool`` lists the server's tools
-    once a tool answered, when the tool's output schema is not known on this session (every tool's, on a session opened
-    after the one ``resolve()`` listed on), to validate the result's structured content. When that listing failed (an
-    error status, a server that no longer knows the session), the call failed after its tool had run: ``_request``
-    reported the tool call itself as failed, and after "Session terminated" sent it again on a new session, running the
-    tool twice (review of #344). The listing's failure now leaves the result unvalidated and noted
-    (``_note_unvalidated``), as the SDK leaves the result of a tool it does not find listed. So does a listing with no
-    answer within ``_SCHEMA_LOOKUP_TIMEOUT_S``: a stalled one held the answer until the call's own timeout, which then
-    failed a tool that had run (#371); ``_request`` returns the answer too when that timeout comes first
-    (``_RequestState.answer``). The listing follows every page (``_tool_pages``): from the first page alone, a tool
-    listed later was never validated, and looked up again on every call (#370).
-
-    One lookup at a time per session, shared by the calls that need it, waited for with ``asyncio.wait`` so that a call
-    that stops waiting never cuts it: cut, a server whose listing takes longer than the bound never had its schemas
-    cached, and every call paid the bound again (review). The bound counts from the lookup's start, so a call that joins
-    a lookup out longer than that does not wait at all; a lookup that has listed no page for
-    ``_SCHEMA_LOOKUP_LIFETIME_S`` is cancelled by the next call that needs it, which asks again (one that never
-    answers was otherwise waited on by every call while the session lived). Wait for the listing to settle because
-    later pages can replace a schema. An incomplete listing keeps a confirmed definition it saw again unchanged, and
-    publishes one it did not as provisional (``_publish_tool_schemas``); a provisional one, or one an incomplete listing
-    after a ``tools/list_changed`` left stale, is looked up again by the next call that needs it once its retry is due,
-    and used as it is until then (``_ToolSchemas``). The lookup runs in
-    a context of its own (no caller's run pinned) and ends with the session: the returned function cancels it, and the
-    connection calls it as the session ends (the SDK does not fail a request still out as it tears down, so it waited
-    for good, holding the session). A validation that fails still fails the call. An SDK without these pieces is left
-    as it is (``None``)."""
-    validate = getattr(session, "_validate_tool_result", None)
-    if validate is None or not isinstance(getattr(session, "_tool_output_schemas", None), dict):
-        return None
-    # The SDK writes each page into its cache immediately. Only publish definitions to callers once discovery
-    # or the shared lookup has finished, so concurrent calls agree on the last occurrence of a tool name.
-    published_schemas = session._timbal_listed_schemas = _ToolSchemas(
-        {
-            name: _PublishedToolSchema(0, schema, "confirmed", (schema,))
-            for name, schema in session._tool_output_schemas.items()
-        }
-    )
-    listed_schemas = published_schemas.entries
-    lookup: asyncio.Task | None = None
-    lookup_id = 0
-    lookup_schemas: dict[str, list[dict[str, Any] | None]] = {}
-    cancelled_schemas: dict[str, _PublishedToolSchema] = {}
-    began = progressed = 0.0  # when the lookup began, and when it last listed a page
-    ended = False  # the session ended (``stop``)
-
-    async def list_schemas(listing_id: int, schemas: dict[str, list[dict[str, Any] | None]]) -> None:
-        nonlocal progressed
-        complete = False
-        try:
-            async with contextlib.aclosing(_tool_pages(session)) as pages:
-                async for page in pages:
-                    progressed = asyncio.get_running_loop().time()
-                    for tool in page.tools:
-                        schemas.setdefault(tool.name, []).append(tool.outputSchema)
-                    complete = _last_tool_page(page)
-        finally:
-            if asyncio.current_task().cancelling():
-                # Keep these pages as fallbacks without changing the order or status of finished listings.
-                _publish_tool_schemas(cancelled_schemas, listing_id, schemas, complete=False)
-            else:
-                published_schemas.publish(listing_id, schemas, complete=complete)
-            schemas.clear()
-
-    async def validate_available(name: str, result: Any) -> bool:
-        """Validate using a known definition, returning False if another listing would be needed. At a deadline,
-        newer pages can supply a replacement once they reach the last known occurrence. Cancelled lookups supply
-        fallbacks only for tools without a confirmed definition."""
-        published = listed_schemas.get(name)
-        best = None if published is None else (published.listing_id, published.seen or (published.schema,))
-        newer = []
-        if (fallback := cancelled_schemas.get(name)) is not None and (
-            published is None or published.status != "confirmed"
-        ):
-            newer.append((fallback.listing_id, fallback.seen))  # fills in for, never overrules, a complete listing
-        if lookup_schemas.get(name):
-            newer.append((lookup_id, tuple(lookup_schemas[name])))
-        for listing, seen in sorted(newer, key=lambda pages: pages[0]):
-            if seen and (best is None or (listing > best[0] and _schema_change(best[1], seen) == "replacement")):
-                best = (listing, seen)
-        if best is not None:
-            # A concurrent listing may have written a provisional entry into the SDK's cache.
-            session._tool_output_schemas[name] = best[1][-1]
-        elif name not in session._tool_output_schemas:
-            return False
-        await validate(name, result)
-        return True
-
-    def shared_lookup() -> tuple[asyncio.Task, float]:
-        nonlocal lookup, lookup_id, lookup_schemas, began, progressed
-        loop = asyncio.get_running_loop()
-        if lookup is not None and not lookup.done() and loop.time() - progressed >= _SCHEMA_LOOKUP_LIFETIME_S:
-            lookup.cancel()  # no page for too long: asked again, now (cancelled is not done yet)
-            lookup = None
-        if lookup is None or lookup.done():
-            lookup_id = next(_TOOL_LISTING_IDS)
-            lookup_schemas = {}
-            lookup = loop.create_task(list_schemas(lookup_id, lookup_schemas), context=contextvars.Context())
-            lookup.add_done_callback(_read_lookup, context=contextvars.Context())
-            began = progressed = loop.time()
-        return lookup, began
-
-    def stop() -> None:
-        nonlocal ended
-        ended = True
-        if lookup is not None and not lookup.done():
-            lookup.cancel()
-
-    async def validate_tool_result(name: str, result: Any) -> None:
-        state = _REQUEST_STATE.get()
-        if state is not None:
-            state.answer = (name, result, validate_available)
-        published = listed_schemas.get(name)
-        if ended:
-            if not await validate_available(name, result):
-                _note_unvalidated(name, "the session ended while tools/list after its answer was out")
-            return
-        if published is not None and published.status == "confirmed":
-            seen = lookup_schemas.get(name)
-            if (
-                lookup is None
-                or lookup_id <= published.listing_id
-                or not seen
-                or _schema_change(published.seen, seen) == "unchanged"
-            ):
-                await validate_available(name, result)
-                return
-            # A newer page disagrees. Give this lookup its remaining time to reach the final occurrence.
-            task, started = lookup, began
-        elif not published_schemas.retry_due() and (lookup is None or lookup.done()):
-            # Its retry not due yet (the last listing was incomplete): what the listings gave, now. Also for a tool none
-            # of them published, which was listed again by every call while its page kept failing (review of #373).
-            # Not the SDK's cache, which holds the pages of a listing still out (a later page may replace them).
-            if (published is None and name not in cancelled_schemas) or not await validate_available(name, result):
-                _note_unvalidated(name, "no tools/list reached it; it is listed again once the retry is due")
-            return
-        else:
-            task, started = shared_lookup()
-        remaining = started + _SCHEMA_LOOKUP_TIMEOUT_S - asyncio.get_running_loop().time()
-        # An older active lookup cannot refresh a name already seen by a newer listing.
-        waited = remaining > 0 and not task.done() and (published is None or lookup_id >= published.listing_id)
-        if waited:
-            await asyncio.wait({task}, timeout=remaining)  # the lookup continues after a caller's deadline
-        if await validate_available(name, result):
-            return
-        error: BaseException | None = None
-        if not task.done():
-            out_for = asyncio.get_running_loop().time() - started
-            error = TimeoutError(f"tools/list has not answered for {out_for:.1f}s")
-        elif task.cancelled() and ended:
-            _note_unvalidated(name, "the session ended while tools/list after its answer was out")
-            return
-        elif task.cancelled():
-            error = asyncio.CancelledError("the tools/list was cancelled")
-        else:
-            error = task.exception()
-        if error is None:
-            _note_unvalidated(name, "the server does not list it")
-            return
-        if state is not None and (waited or not isinstance(error, TimeoutError)):
-            state.schema_error = error  # a call that joined a stalled lookup checks nothing more
-        _note_unvalidated(name, f"tools/list after its answer failed: {_describe_error(error)}")
-
-    session._validate_tool_result = validate_tool_result
-    return stop
-
-
-_RESPONSE_READ_ERRORS = (httpx.ReadError, httpx.RemoteProtocolError)
-"""The errors of a response that fails as it is read (the connection reset, the body cut short): the SDK catches them
-while it reads a body itself, but an auth flow with ``requires_response_body`` reads the body first, inside the POST,
-and one raised there ended the SDK's request task and with it the transport, failing every call on the session. Only
-an error raised for the POST's own request that got a successful response's headers (``_Answered.owns_read_error``:
-httpx attaches the request to a read error): the same errors before any response (a server replaced mid-request,
-``Server disconnected without sending a response``), on an error response's body, or on a response the POST's request
-did not get (an identity provider's, through the session's client or one of the auth flow's own), end the session as
-they always did, with their cause, so the next request reconnects instead of going out on a session the new server
-does not know."""
-
-_POSTING: contextvars.ContextVar["_Answered | None"] = contextvars.ContextVar("timbal_mcp_posting", default=None)
-"""The request the SDK is POSTing in this task (its ``_Answered``), for the session's httpx client and hooks: the SDK
-handles each request in a task of its own, and httpx builds the request and runs its hooks in the task that sends."""
-
-
-def _note_posts(client: httpx.AsyncClient) -> None:
-    """The HTTP session's client notes the request it builds for the POST the SDK is handling in this task
-    (``_POSTING``): the first POST built there. The SDK builds its POST with ``client.stream`` / ``build_request``
-    before sending it, and an auth flow's own requests are made while it is being sent, as ``httpx.Request``. The
-    request is then known by its body's stream (``_posted``), never by its body: decoding that on every request held
-    the event loop and allocated ~11× a large ``tools/call``'s arguments, and an identity provider's JSON-RPC request
-    with the same id passed for the MCP request (review on dca23cb1). Wrapped on the instance, so the client is still
-    whatever ``httpx.AsyncClient`` is when the session connects, and through a weak reference to it: the client, its
-    auth and its headers are freed when the session lets go of it, not at a cyclic collection (review of the fix).
-    Only a plain method is wrapped: a client with a ``build_request`` of its own on the instance, or whose class has
-    one that is no plain function (a ``classmethod``, a ``staticmethod``), is left as it is (nothing noted: as on
-    ``main``)."""
-    build = inspect.getattr_static(type(client), "build_request", None)
-    if not isinstance(build, types.FunctionType) or "build_request" in getattr(client, "__dict__", {}):
-        return
-    owner = weakref.ref(client)
-
-    def build_request(*args: Any, **kwargs: Any) -> Any:
-        request = build(owner(), *args, **kwargs)
-        answered = _POSTING.get()
-        if answered is not None and answered.stream is None and getattr(request, "method", None) == "POST":
-            answered.stream = request.stream
-        return request
-
-    client.build_request = build_request  # type: ignore[method-assign]
-
-
-def _posted(request: httpx.Request) -> "_Answered | None":
-    """The ``_Answered`` of the POST this task handles, when ``request`` is the request the session's client built for
-    it (``_note_posts``): known by its body's stream, which httpx sends again after a 307/308 redirect (``content`` is
-    not read again), as an auth flow's retry sends the request object itself. Not a request an auth flow makes of its
-    own (an identity provider's token endpoint): a failure there is the auth's, and keeps its cause (review on #343).
-    Nor a redirect httpx turns into a ``GET``, whose stream is a new one (not the POST any more: as the SDK has it).
-    Nor a request an auth flow builds anew in the POST's place instead of sending the one it was given (no flow of the
-    SDK, of httpx or of timbal does): a read error on its response ends the session, as on ``main``."""
-    answered = _POSTING.get()
-    if answered is None or answered.stream is None or request.stream is not answered.stream:
-        return None
-    return answered
-
-
-async def _note_request_sent(_request: httpx.Request) -> None:
-    """httpx request hook: a request goes out while the SDK handles a POST in this task, with no response yet: the
-    POST's (again, after a redirect or an auth challenge) or one an auth flow makes of its own. Whatever it was, the
-    POST has no successful response now (``successful_request``) until ``_note_response_headers`` says so for one of
-    its own. The SDK's resumption GETs clear it too, after the POST's response was read: the SDK catches their errors
-    (``_handle_reconnection``), so none of them reaches the wrapper."""
-    answered = _POSTING.get()
-    if answered is not None:
-        answered.successful_request = None
-        answered.response = None  # what the POST got is told by the response to this request, if it is the POST's
-
-
-async def _note_response_headers(response: httpx.Response) -> None:
-    """httpx response hook: the headers of the POST's response arrived, before an auth flow reads its body. Only a
-    success can carry the request's answer, so only a success's request is noted (``successful_request``): an error
-    status (the old session's 404 from a server replaced meanwhile, a gateway's 5xx) is not a response that ended
-    unanswered, and a read error on its body ends the session as before, so the next request reconnects."""
-    answered = _posted(response.request)
-    if answered is None:
-        return
-    answered.response = response  # what a message's POST got (``send_message``: the SDK says nothing of a 404)
-    if response.is_success:
-        answered.successful_request = response.request
-
-
-def _fail_unanswered(get_session_id: Any) -> _Requests | None:
-    """A request's POST fails that request alone, at once, and its handling ends with its caller. The SDK's transport (of
-    which ``get_session_id`` is a method) handles each POST in ``_handle_post_request``, a request's in a task of its
-    own in the transport's task group: it reads a JSON answer (``_handle_json_response``) or an event stream, which it
-    resumes from an event's id (``_handle_sse_response``). Wrapped for this session's transport alone:
-
-    - **A response that ends unanswered** (#292). When a response was read for the request and the SDK is done with the
-      POST without its answer having gone through (the stream ended, the body was cut short or was not JSON), nothing
-      will answer it, and the SDK left it pending: ``_request`` waited its whole ``timeout``. So does a body of a type
-      the SDK cannot read an answer from (``_handle_unexpected_content_type``). A successful response whose body failed
-      as an auth flow read it, before the SDK read it, counts as read (``_RESPONSE_READ_ERRORS``, an error raised for
-      that response's request): the SDK's request task ended on it, and the transport and every call with it. The
-      request gets a connection-closed error (``_STREAM_ENDED``), which ``_request`` raises as ``ConnectionError``.
-      Decided once the SDK is done with the POST, not from its bytes, which an auth flow may read first, which may be
-      compressed, and whose last event the SDK may dispatch only at their end. A POST with no body read (``202
-      Accepted``) stays as the SDK has it.
-    - **An error status** (#344): the SDK raises it (``raise_for_status``) in the request's task, and the transport ended
-      with it, failing every call in flight on the session. The request gets the status instead (``_status_error``);
-      ``_request`` then finds out whether the session is gone (``MCPServer._session_gone``). Not the ``initialize``'s
-      (the connect fails with it). Only the status of the POST's own request (``_posted``): one an auth flow's own
-      request got (an identity provider's) is the auth's, and ends the session with its cause, as before.
-    - **A caller that stops waiting** (#344): the request's handling ends (``_Requests``, ``_end_with_callers``); one
-      whose caller left before its POST began is not sent. Not the ``initialize``, whose answer carries the session id
-      the transport needs to close the server's session (``_handshake``).
-    - **A notification, or our answer to a server's request**, which the SDK sends in its writer's own task: an error
-      status of its POST is logged and the message dropped. A refused callback reply is recorded on its parent
-      request in case that request ends unanswered. Any other failure ends the
-      session (``_MessageNotSent``), as a request's does. The writer caught both, and the session stayed up unable to
-      send anything again.
-
-    The errors are sent through the SDK's own writer, in the SDK's task, after all the response did send, and only to
-    a caller still waiting. Every other error of a request (a connection refused, a server that closes before any
-    response) stays as the SDK has it: the transport ends, and the next request reconnects. Needs the session's httpx
-    client to note its POSTs (``_note_posts``) and carry the hooks ``_note_request_sent`` / ``_note_response_headers``.
-    An SDK without these pieces is left as it is (``None``)."""
-    transport = getattr(get_session_id, "__self__", None)
-    post = getattr(transport, "_handle_post_request", None)
-    read_json = getattr(transport, "_handle_json_response", None)
-    read_sse = getattr(transport, "_handle_sse_response", None)
-    read_other = getattr(transport, "_handle_unexpected_content_type", None)
-    if post is None or read_json is None or read_sse is None:
-        return None
-    requests = _Requests()
-
-    def own_status(answered: _Answered, error: BaseException) -> bool:
-        """Whether ``error`` is an error status of the POST's own request (``_posted``), not of one an auth flow made."""
-        return isinstance(error, httpx.HTTPStatusError) and _posted(error.request) is answered
-
-    async def send_message(ctx: Any, root: Any, *args: Any, **kwargs: Any) -> None:
-        """A message that is not a request: a notification, or our answer to a server's request."""
-        what = getattr(root, "method", None) or f"the answer to the server's request {getattr(root, 'id', None)!r}"
-        answered = _Answered(ctx.read_stream_writer, None)  # notes the POST's request (``_note_posts``)
-        posting = _POSTING.set(answered)
-        try:
-            await post(ctx, *args, **kwargs)
-        except Exception as error:
-            if not own_status(answered, error):
-                raise _MessageNotSent(what, error) from error
-            refused = error.response  # type: ignore[attr-defined]
-        else:  # the SDK returns quietly on a ``404`` (the session unknown), which the message did not reach either
-            refused = (
-                answered.response if answered.response is not None and answered.response.status_code == 404 else None
-            )
-        finally:
-            _POSTING.reset(posting)
-        if refused is None:
-            return
-        if getattr(root, "method", None) is None and requests.refused(root.id, refused):
-            logger.warning(
-                "MCP server refused our answer to its request; waiting for the tool result",
-                message=what,
-                status=refused.status_code,
-            )
-        else:
-            logger.warning("MCP server refused a message; dropped", message=what, status=refused.status_code)
-
-    async def handle_post_request(ctx: Any, *args: Any, **kwargs: Any) -> None:
-        root = getattr(getattr(getattr(ctx, "session_message", None), "message", None), "root", None)
-        fields = {field.name for field in dataclasses.fields(ctx)} if dataclasses.is_dataclass(ctx) else set()
-        if root is None or "read_stream_writer" not in fields:
-            return await post(ctx, *args, **kwargs)  # not one it knows: as the SDK does
-        if not isinstance(root, mcp_types.JSONRPCRequest):
-            return await send_message(ctx, root, *args, **kwargs)
-        initializing = root.method == "initialize"
-        key = _normalized_id(root.id)
-        answered = _Answered(ctx.read_stream_writer, root.id, None if initializing else requests)
-        scope = answered.scope = anyio.CancelScope()
-        if not initializing:
-            if not requests.awaited(key):
-                return  # its caller stopped waiting before it went out
-            requests.handling[key] = answered
-        refused: httpx.Response | None = None
-        posting = _POSTING.set(answered)
-        try:
-            with scope:
-                await post(dataclasses.replace(ctx, read_stream_writer=answered), *args, **kwargs)
-        except Exception as error:
-            if scope.cancel_called:  # its caller left, or it failed: whatever the SDK raised as it stopped
-                logger.debug("MCP request let go of", error=_describe_error(error))
-            elif isinstance(error, _RESPONSE_READ_ERRORS) and answered.owns_read_error(error):
-                logger.debug("MCP response failed as it was read", error=_describe_error(error))
-                answered.read = True
-            elif not initializing and own_status(answered, error):
-                refused = error.response  # type: ignore[attr-defined]
-            else:
-                raise
-        finally:
-            _POSTING.reset(posting)
-            requests.done(answered)
-        if answered.answered or scope.cancel_called:
-            return
-        if refused is not None:
-            failure = _status_error(refused)
-        elif answered.read:
-            failure = answered.failure or mcp_types.ErrorData(code=mcp_types.CONNECTION_CLOSED, message=_STREAM_ENDED)
-        else:
-            return
-        if not requests.awaited(key):
-            return  # its caller left meanwhile
-        message = mcp_types.JSONRPCMessage(mcp_types.JSONRPCError(jsonrpc="2.0", id=root.id, error=failure))
-        with contextlib.suppress(anyio.ClosedResourceError, anyio.BrokenResourceError):  # the session has ended
-            await ctx.read_stream_writer.send(SessionMessage(message))
-
-    async def handle_json_response(response: Any, read_stream_writer: Any, *args: Any, **kwargs: Any) -> None:
-        if isinstance(read_stream_writer, _Answered):
-            read_stream_writer.read = True
-        return await read_json(response, read_stream_writer, *args, **kwargs)
-
-    async def handle_sse_response(response: Any, ctx: Any, *args: Any, **kwargs: Any) -> None:
-        if isinstance(getattr(ctx, "read_stream_writer", None), _Answered):
-            ctx.read_stream_writer.read = True
-        return await read_sse(response, ctx, *args, **kwargs)
-
-    async def handle_unexpected_content_type(content_type: Any, read_stream_writer: Any, *args: Any, **kwargs: Any):
-        if isinstance(read_stream_writer, _Answered):
-            read_stream_writer.read = True  # a body no answer can be read from
-        return await read_other(content_type, read_stream_writer, *args, **kwargs)
-
-    transport._handle_post_request = handle_post_request
-    transport._handle_json_response = handle_json_response
-    transport._handle_sse_response = handle_sse_response
-    if read_other is not None:
-        transport._handle_unexpected_content_type = handle_unexpected_content_type
-    return requests
 
 
 def _approval_policy_arity(policy: Callable[..., Any]) -> int:
@@ -1256,36 +394,6 @@ def _fail_future(future: asyncio.Future, error: BaseException) -> None:
         future.set_exception(error)
 
 
-@dataclass(eq=False)
-class _Connecting:
-    """A connect as its owner task goes, in that task's context (``_CONNECTING``, set by ``_open_session``): the event
-    the opener sets to close the session, which a stdio handshake watches (``_handshake``), and how far the connect
-    got (``stage``), which says how one nobody waits for is stopped without cutting a shutdown (``_stop_handshake``,
-    ``_stop_at_deadline``).
-
-    ``stage``: ``"starting"`` while the transport starts (a stdio server's process), with nothing to shut down yet;
-    ``"up"`` once the transport is up (for stdio, from the moment its process exists: from there on the SDK's
-    shutdown may run), its handshake running or about to; ``"ended"`` once the handshake has ended (answered, refused
-    or cut): from then on the owner serves the session, or closes the transport, which a cancel could cut."""
-
-    closed: asyncio.Event
-    stage: Literal["starting", "up", "ended"] = "starting"
-
-
-def _note_up() -> None:
-    """Note that the connect in this owner task has its transport up (``_Connecting.stage``); nothing outside one."""
-    connecting = _CONNECTING.get()
-    if connecting is not None:
-        connecting.stage = "up"
-
-
-_CONNECTING: contextvars.ContextVar[_Connecting | None] = contextvars.ContextVar("timbal_mcp_connecting", default=None)
-
-
-class _HandshakeCut(Exception):
-    """The opener let go of the connect during its handshake (``_handshake``): nothing to report."""
-
-
 def _is_failure(error: BaseException) -> bool:
     """Whether ``error`` is a failure, not an interruption: an ``Exception``, ``_MessageNotSent``, or exception groups of
     those (the transport's anyio task groups wrap what ends them), with no cancellation, ``KeyboardInterrupt`` or
@@ -1295,17 +403,6 @@ def _is_failure(error: BaseException) -> bool:
     if isinstance(error, BaseExceptionGroup):
         interruptions, _ = error.split((asyncio.CancelledError, KeyboardInterrupt, SystemExit))
         return interruptions is None
-    return False
-
-
-def _only_cut(error: BaseException) -> bool:
-    """Whether ``error`` is ``_HandshakeCut`` and nothing else: the transport's anyio task groups wrap it in exception
-    groups on its way out."""
-    if isinstance(error, _HandshakeCut):
-        return True
-    if isinstance(error, BaseExceptionGroup):
-        cut, rest = error.split(_HandshakeCut)
-        return cut is not None and rest is None
     return False
 
 
@@ -1418,19 +515,6 @@ def _trace_claims(context: Mapping[str, Any]) -> dict[str, str]:
     return claims
 
 
-# A run's platform connection outlives its last call this long (background children after the run's end).
-_RUN_CONNECTION_IDLE_S = 60.0
-# The run's end waits this long at most for its connections to close (a session's teardown has no bound of its own:
-# a platform that never answers it would hold the run past its ``timeout``); the closes go on past it.
-_RUN_END_CLOSE_S = 10.0
-
-# What close() and a run's end say when what they would close belongs to another event loop: how to close it there.
-_CLOSE_ON_OWNER = (
-    "Call close() on the loop that owns the connection: runner.run(server.close()) for an asyncio.Runner, or "
-    "asyncio.run_coroutine_threadsafe(server.close(), loop).result() for a loop running in another thread "
-    "(await asyncio.wrap_future(...) of it from async code)."
-)
-
 _IN_USE_ELSEWHERE = (
     "MCP server {label!r} is in use on another event loop, which owns its session and locks until close() finishes "
     "there or that loop closes: {what} cannot run on this one. Make the call on that loop, give this loop an MCPServer "
@@ -1534,33 +618,6 @@ if hasattr(os, "register_at_fork"):
     os.register_at_fork(after_in_child=_forget_claims_in_child)
 
 
-class _RunConnection:
-    """One run's ``service="api"`` connection (``MCPServer._project_connection``)."""
-
-    __slots__ = ("close_task", "ended", "fingerprint", "idle", "loop", "server", "users")
-
-    def __init__(self, server: "MCPServer", fingerprint: str, loop: asyncio.AbstractEventLoop | None = None) -> None:
-        self.server = server
-        self.fingerprint = fingerprint
-        # The run's loop, which owns the session: only a close() or the run's end on it closes it.
-        self.loop = loop
-        self.users = 0
-        # The run ended (or ``MCPServer.close()`` let go of it): its last user closes it.
-        self.ended = False
-        self.close_task: asyncio.Task | None = None
-        self.idle: asyncio.TimerHandle | None = None
-
-    def cancel_idle(self) -> None:
-        if self.idle is not None:
-            self.idle.cancel()
-            self.idle = None
-
-
-def _log_close_failure(task: asyncio.Task) -> None:
-    if not task.cancelled() and task.exception() is not None:
-        logger.warning("MCP run connection close failed", error=str(task.exception()))
-
-
 def _elsewhere(owner: asyncio.AbstractEventLoop | None, loop: asyncio.AbstractEventLoop) -> bool:
     """Whether ``owner`` is another event loop than ``loop`` that has not closed: what it holds, only it can close
     (a loop that has closed took its sessions with it)."""
@@ -1570,11 +627,6 @@ def _elsewhere(owner: asyncio.AbstractEventLoop | None, loop: asyncio.AbstractEv
 def _in_use(lock: asyncio.Lock | None) -> bool:
     """Whether an asyncio lock is held or waited for: read from another thread, as close() refusing it reads it."""
     return lock is not None and (lock.locked() or bool(getattr(lock, "_waiters", None)))
-
-
-def _gone(owner: asyncio.AbstractEventLoop | None, loop: asyncio.AbstractEventLoop) -> bool:
-    """Whether ``owner`` is another event loop than ``loop`` that has closed: what it held went with it."""
-    return owner is not None and owner is not loop and owner.is_closed()
 
 
 @dataclass
@@ -1618,22 +670,6 @@ class _Left:
 _SETTLE_ROUNDS = 3
 
 
-async def _wait_all_closed(tasks: set[asyncio.Task], label: str, timeout: float | None = None) -> None:
-    """``_wait_closed`` for several closes at once, for at most ``timeout`` seconds: the closes go on after it."""
-    waiting = asyncio.gather(*tasks, return_exceptions=True)
-    # wait(), not wait_for(): neither its timeout nor a cut of this wait cancels the closes.
-    done, _ = await asyncio.wait({waiting}, timeout=timeout)
-    if not done:
-        logger.warning("MCP run connection close still running at the run's end", server=label, seconds=timeout)
-
-
-async def _wait_closed(task: asyncio.Task) -> None:
-    """Wait for a connection's close; a cut ends the wait, not the close, and a failed close (logged by
-    ``_log_close_failure``) does not fail the run or the call that waited."""
-    with contextlib.suppress(Exception):
-        await asyncio.shield(task)
-
-
 def _run_connection_key(run_context: Any) -> str | None:
     """The run a platform connection is kept for, while one goes on in ``run_context`` and the caller is on its
     loop: its root call id, unique to the run (a caller may give two concurrent runs one ``context.id``).
@@ -1672,9 +708,12 @@ class MCPTool(Tool):
     """Server-declared ``ToolAnnotations`` (readOnlyHint, destructiveHint, ...) as a plain dict."""
 
     _project_service: bool = PrivateAttr(default=False)
+    _on_select: Callable[["MCPTool"], None] | None = PrivateAttr(default=None)
 
     @override
     async def _resolve_input_params(self, input: dict[str, Any] | None = None) -> dict[str, Any]:
+        if self._on_select is not None:
+            self._on_select(self)
         if self._project_service:
             # Capture the route before defaults, guardrails and approval. The caller's credential may
             # have changed since discovery. Only the fingerprint is kept on the span.
@@ -1856,7 +895,7 @@ def _attributes(value: Any) -> list[tuple[str, Any]]:
     return sorted(items, key=lambda entry: entry[0])
 
 
-class MCPServer(ToolSet):
+class MCPServer(_RunScopedToolSet):
     """A single MCP server connection that resolves its tools at runtime.
 
     Each MCPServer instance represents one MCP server. Configure the
@@ -1911,6 +950,7 @@ class MCPServer(ToolSet):
 
     url: str | None = None
     headers: dict[str, str] = Field(default_factory=dict)
+    follow_redirects: bool = True
 
     auth: httpx.Auth | None = Field(default=None, exclude=True)
     """``httpx.Auth`` applied to every HTTP request, for credentials that rotate during a
@@ -2020,27 +1060,6 @@ class MCPServer(ToolSet):
     _lock: asyncio.Lock | None = PrivateAttr(default=None)
     _tools_lock: asyncio.Lock | None = PrivateAttr(default=None)
     _inflight: dict[int, _InflightCall] = PrivateAttr(default_factory=dict)
-    # service="api": a run's root call id -> that run's platform connection (see _project_connection).
-    _run_connections: dict[str, "_RunConnection"] = PrivateAttr(default_factory=dict)
-    # Closes of run connections still going (``close()`` waits for them), and those of each run's (its end waits).
-    _close_tasks: set[asyncio.Task] = PrivateAttr(default_factory=set)
-    _run_closes: dict[str, set[asyncio.Task]] = PrivateAttr(default_factory=dict)
-    # Run connections whose close was cut or failed before the session had closed: out of the pool (no call reuses
-    # them), closed again by the next close() on their loop, the end of their run, or once idle (_retry_unclosed).
-    # By id(entry), taken with an atomic pop: close() on two threads may both forget those of a loop that closed.
-    _unclosed: dict[int, tuple[str, "_RunConnection"]] = PrivateAttr(default_factory=dict)
-    # Runs whose end hook is registered, with the run's loop: one hook per run, which finds the run's connection
-    # when the run ends (a connection let go of earlier is not kept alive by it). The hook carries the loop itself.
-    _run_hooked: dict[str, asyncio.AbstractEventLoop] = PrivateAttr(default_factory=dict)
-    # Per run, its loop and its connections opened and not yet closed successfully: one more as a connection is pooled
-    # (``_project_connection``), one less as its close returns (``_close_run_connection``), the key gone at none, and at
-    # the run's own end, after which nothing reads it (``_end_run_here``). With the loop, a close() on any loop forgets
-    # the count of a loop that has closed (``_take_run_connections``), as it does the rest of what that loop held: a
-    # connection still in use when its loop closed is in no other record (review on #334). Written by the
-    # run's loop alone (a closed loop's is forgotten from anywhere, ``_drop_run``). A run's end on another loop reads
-    # it in one step (``_run_holds``): read collection by collection (the pool, the cut list, the close records), a
-    # connection moving between two of them during the reads was found in neither (review on #334).
-    _run_open: dict[str, tuple[asyncio.AbstractEventLoop, int]] = PrivateAttr(default_factory=dict)
 
     def _provider_identity(self) -> tuple:
         # Its name, where it is reached and who it is reached as (headers, env, auth: two tenants of one endpoint are
@@ -2051,12 +1070,15 @@ class MCPServer(ToolSet):
         if self.service is not None:
             _, _, fingerprint = self._project_target()
             return ("mcp", self.name, self.transport, self.service, fingerprint)
-        return self._configured_identity()
+        configured = self._configured_identity()
+        principal = _safe_get(self.auth, "_prepared_principal")
+        return (*configured, principal) if isinstance(principal, tuple) else configured
 
     def _previous_provider_identity(self) -> tuple | None:
-        # Older project calls recorded only the service configuration. A match permits asking for approval on
-        # the current route. It cannot authorize execution under the current credential.
-        return self._configured_identity() if self.service is not None else None
+        # Configuration alone cannot authorize a call against a newly identified route or account.
+        if self.service is not None or isinstance(_safe_get(self.auth, "_prepared_principal"), tuple):
+            return self._configured_identity()
+        return None
 
     def _configured_identity(self) -> tuple:
         return (
@@ -2245,6 +1267,7 @@ class MCPServer(ToolSet):
             transport="http",
             url=url,
             headers=headers,
+            follow_redirects=self.follow_redirects,
             timeout=self.timeout,
             tool_timeouts=self.tool_timeouts,
             connect_timeout=self.connect_timeout,
@@ -2284,189 +1307,11 @@ class MCPServer(ToolSet):
             finally:
                 await server.close()
             return
-        entry = self._run_connections.get(key)
-        if entry is not None and entry.fingerprint != fingerprint:
-            self._retire_run_connection(key)
-            entry = None
-        if entry is None:
-            entry = _RunConnection(self._new_project_server(url, headers), fingerprint, asyncio.get_running_loop())
-            _, opened = self._run_open.get(key, (None, 0))
-            self._run_open[key] = (entry.loop, opened + 1)  # before it is pooled, and before the hook
-            self._run_connections[key] = entry
-            if key not in self._run_hooked:
-                # The hook carries the run's loop: another loop may end the run as soon as on_end has accepted it, so
-                # nothing it needs may be written after. The record is made first for the same reason, and taken back
-                # if on_end refuses (the run's root has ended, a background child's call: the idle close closes it).
-                self._run_hooked[key] = entry.loop
-                if not run_context.on_end(functools.partial(self._run_ended, key, entry.loop)):
-                    self._run_hooked.pop(key, None)
-        entry.users += 1
-        entry.cancel_idle()
+        entry = self._borrow(key, run_context, url, headers, fingerprint)
         try:
             yield entry.server
         finally:
-            entry.users -= 1
-            if entry.users == 0:
-                if entry.ended or self._run_connections.get(key) is not entry:
-                    # Its run ended, or it was replaced or let go of: closed now, as a call outside a run closes.
-                    task = self._retire_run_connection(key, entry)
-                    if task is not None:
-                        await _wait_closed(task)
-                else:
-                    entry.idle = asyncio.get_running_loop().call_later(
-                        _RUN_CONNECTION_IDLE_S, self._retire_run_connection, key, entry
-                    )
-
-    async def _wait_loop_closes(self) -> None:
-        """Wait for every close of this loop still going. Shielded: a cut of this wait must not cut the closes, which
-        would leave sessions open with nothing left to close them (one cut anyway is kept, ``_close_done``)."""
-        loop = asyncio.get_running_loop()
-        # A copy first: another loop's thread adds and drops its own closes (iterating the set itself can raise).
-        closing = [task for task in list(self._close_tasks) if task.get_loop() is loop]
-        if closing:
-            await asyncio.shield(asyncio.gather(*closing, return_exceptions=True))
-
-    def _run_ended(self, key: str, owner: asyncio.AbstractEventLoop) -> Awaitable[None] | None:
-        """The run's end hook (one per run): its connection is let go of, and the run waits for every close of its
-        connections still going, earlier ones included, so they are closed before the run returns (a loop that
-        ends with the run, as under ``asyncio.run``, would cancel a close left to the background). One still in
-        use is closed by its last user.
-
-        Only on the run's loop, which owns the sessions. A run's loop that has closed took them with it: they are
-        forgotten. Another loop (a stream closed from there) closes nothing: ``RuntimeError``, which the run logs
-        (``run_end_hook_failed``); its connections are closed by their idle close (a cut one's too, ``_retry_unclosed``)
-        or a ``close()`` on their loop. With nothing of the run's left to close (a ``close()`` on its loop closed it
-        all), there is nothing to refuse: it returns (review on #334). ``owner``: the run's loop, bound when the hook
-        was registered."""
-        self._run_hooked.pop(key, None)  # the hook runs once, whatever it finds
-        loop = asyncio.get_running_loop()
-        if owner is loop:
-            return self._end_run_here(key)
-        if owner.is_closed():
-            self._drop_run(key)
-            return None
-        if not self._run_holds(key):
-            return None
-        raise RuntimeError(
-            f"MCP server {self._label!r}: the platform connection of a run that ended belongs to another event loop "
-            "than the one ending the run, so it was not closed here. It closes on its own loop once idle "
-            f"({_RUN_CONNECTION_IDLE_S:g} s after its last call or a close that failed). {_CLOSE_ON_OWNER}"
-        )
-
-    def _run_holds(self, key: str) -> bool:
-        """Whether the run ``key`` has a connection still open: one opened and not closed successfully (``_run_open``),
-        pooled, in use, cut, or with a close going or ended cut or failed before ``_close_done`` recorded it (its
-        loop may be paused there). One read, from another loop's thread: nothing a step of the run's loop does can
-        make it miss one. What that loop opens after the read (a background child calling once the run has ended)
-        is closed by its idle close."""
-        counted = self._run_open.get(key)
-        return counted is not None and counted[1] > 0
-
-    def _end_run_here(self, key: str) -> Awaitable[None] | None:
-        self._run_open.pop(key, None)  # read only by the run's end, which runs once: none left behind
-        entry = self._run_connections.get(key)
-        if entry is not None:
-            entry.ended = True
-            self._retire_run_connection(key, entry)
-        for ident, (kept_key, _) in list(self._unclosed.items()):
-            if kept_key == key and (pair := self._unclosed.pop(ident, None)) is not None:
-                self._retire_run_connection(*pair)
-        closes = self._run_closes.pop(key, None)
-        return _wait_all_closed(closes, self._label, _RUN_END_CLOSE_S) if closes else None
-
-    def _retire_run_connection(self, key: str, entry: "_RunConnection | None" = None) -> asyncio.Task | None:
-        """Forget a run's connection and, if nothing uses it, start closing it (``close()`` waits for the close;
-        a caller that can wait gets the task). One still in use is closed by its last user."""
-        if entry is None:
-            entry = self._run_connections.get(key)
-        if entry is None:
-            return None
-        self._unpool(key, entry)
-        entry.cancel_idle()
-        if entry.users:
-            entry.ended = True
-            return None
-        if entry.close_task is None:
-            entry.close_task = task = asyncio.get_running_loop().create_task(self._close_run_connection(key, entry))
-            self._close_tasks.add(task)
-            self._run_closes.setdefault(key, set()).add(task)
-            task.add_done_callback(functools.partial(self._close_done, key, entry))
-            task.add_done_callback(_log_close_failure)
-        return entry.close_task
-
-    # A run's connections and close records are written by the run's loop alone (a run is keyed to its loop,
-    # ``_run_connection_key``), except those of a loop that has closed, which close() on any thread forgets: the
-    # writes below are single dict operations that tolerate a second taker, no check-then-delete.
-
-    def _unpool(self, key: str, entry: "_RunConnection") -> None:
-        """Take ``entry`` out of the pool if it is still the one under ``key`` (a replacement is never removed)."""
-        if self._run_connections.get(key) is entry:
-            self._run_connections.pop(key, None)
-
-    def _drop_run(self, key: str) -> None:
-        """Forget everything of the run ``key`` (its loop closed, taking its sessions): its connection, its closes,
-        and its cut connections, which hold their credential headers."""
-        self._run_connections.pop(key, None)
-        self._run_closes.pop(key, None)
-        self._run_open.pop(key, None)
-        for ident, (kept_key, _) in list(self._unclosed.items()):
-            if kept_key == key:
-                self._unclosed.pop(ident, None)
-
-    def _forget_close(self, task: asyncio.Task) -> None:
-        """Drop a close (its loop closed) from both collections, ``_close_done``'s callback never having run."""
-        self._close_tasks.discard(task)
-        for key in [key for key, closes in list(self._run_closes.items()) if task in closes]:
-            self._discard_close(key, task)
-
-    def _discard_close(self, key: str, task: asyncio.Task) -> None:
-        """Take ``task`` off the run ``key``'s close records, and the record once empty."""
-        closes = self._run_closes.get(key)
-        if closes is None:
-            return
-        closes.discard(task)
-        if not closes and self._run_closes.get(key) is closes:
-            self._run_closes.pop(key, None)
-
-    def _close_done(self, key: str, entry: "_RunConnection", task: asyncio.Task) -> None:
-        self._close_tasks.discard(task)
-        self._discard_close(key, task)
-        if (task.cancelled() or task.exception() is not None) and not task.get_loop().is_closed():
-            # Cut, or failed (the server's close() raised: what it could not close is still open), before the session
-            # had closed: it may still be open. Kept out of the pool (a later call of the run must not reuse it and
-            # open a second session on its server) for the next close() or end of the run, and closed again once
-            # idle, as a pooled one is: a run's end on another loop is refused and closes nothing of it.
-            entry.close_task = None
-            entry.ended = True
-            self._unclosed[id(entry)] = (key, entry)
-            entry.cancel_idle()
-            entry.idle = task.get_loop().call_later(_RUN_CONNECTION_IDLE_S, self._retry_unclosed, key, entry)
-
-    async def _close_run_connection(self, key: str, entry: "_RunConnection") -> None:
-        """A run connection's close: counted closed (``_run_open``) in the step its close returns, before the task
-        ends. Counted in ``_close_done`` instead, a run's end read on another loop while the run's loop paused before
-        that callback took a closed connection for an open one (review on #334). A cut or failed close is not
-        counted: the session may still be open."""
-        await entry.server.close()
-        self._closed_one(key)
-
-    def _closed_one(self, key: str) -> None:
-        """One of the run ``key``'s connections closed (``_run_open``)."""
-        counted = self._run_open.get(key)
-        if counted is None:
-            return  # dropped at the run's end, or with its loop
-        loop, opened = counted
-        if opened > 1:
-            self._run_open[key] = (loop, opened - 1)
-        else:
-            self._run_open.pop(key, None)
-
-    def _retry_unclosed(self, key: str, entry: "_RunConnection") -> None:
-        """A cut connection's idle close, on its loop: closed again unless a close() or its run's end took it first
-        (they cancel this when they do)."""
-        entry.idle = None
-        if self._unclosed.pop(id(entry), None) is not None:
-            self._retire_run_connection(key, entry)
+            await self._return_connection(key, entry)
 
     # ------------------------------------------------------------------ session
 
@@ -2481,122 +1326,13 @@ class MCPServer(ToolSet):
         )
 
     async def _handshake(self, session: ClientSession) -> None:
-        """The server's ``initialize``, its end noted on the connect (``_Connecting.stage``: the owner then closes the
-        transport, or is about to, which the deadline of a cut HTTP connect leaves uncut; ``_stop_at_deadline``).
+        await mcp_transport.initialize(self.transport, session)
 
-        stdio: cut when the opener lets go of the connect (its caller cut: ``closed`` set). A handshake looked at
-        nothing else, and the opener only sets ``closed``, so a connect cut in its handshake waited for the server's
-        answer, and one cut twice left the owner and its subprocess running for close() to wait on (#331). Cut here,
-        the request alone is cancelled (in a task of its own) and ``_HandshakeCut`` leaves the transport's ``async
-        with`` the usual way: its shutdown runs uncut (stdin closed, the process given 2 s, then terminated). A cancel
-        of the owner task would not leave it uncut once its teardown has begun (a failed handshake, a
-        ``connect_timeout``): anyio's process close then waits for the server to exit, which one that ignores stdin
-        closing never does (review of the fix for #331).
+    def _connect_stdio(self):
+        return mcp_transport.connect_stdio(self)
 
-        HTTP: not cut. The answer carries the session id, which the transport needs to close the server's session on
-        its way out (``DELETE``); cut before it came, that session stayed open on the server (review on #345). A cut
-        HTTP connect waits for the answer for what is left of ``connect_timeout`` (``_open_session``), and without one
-        for as long as it takes, as before."""
-        connecting = _CONNECTING.get()
-        if connecting is None:
-            await session.initialize()
-            return
-        try:
-            if self.transport != "stdio":
-                await session.initialize()
-                return
-            initializing = asyncio.ensure_future(session.initialize())
-            closed = asyncio.ensure_future(connecting.closed.wait())
-            try:
-                await asyncio.wait({initializing, closed}, return_when=asyncio.FIRST_COMPLETED)
-            finally:
-                closed.cancel()
-                if not initializing.done():
-                    initializing.cancel()
-                    await asyncio.wait({initializing})
-            if initializing.cancelled():
-                raise _HandshakeCut
-            initializing.result()  # the handshake's own error, if any
-        finally:
-            connecting.stage = "ended"
-
-    @asynccontextmanager
-    async def _connect_stdio(self):
-        assert self.command is not None
-        server_params = StdioServerParameters(
-            command=self.command,
-            args=self.args,
-            env=self.env if self.env else None,
-        )
-        async with stdio_client(server_params) as (read, write):
-            # Before any await: in the SDK's stdio_client nothing awaits between the process start and here, so a
-            # connect still noted "starting" is in that start, with no shutdown of the process to cut.
-            _note_up()
-            async with self._client_session(read, write) as session:
-                stop_lookup = _keep_tool_results(session)
-                try:
-                    await self._handshake(session)
-                    logger.info("Connected to MCP server via stdio", command=self.command)
-                    yield session
-                finally:
-                    if stop_lookup is not None:
-                        stop_lookup()
-
-    def _http_timeout(self) -> httpx.Timeout:
-        """httpx timeouts for the streamable HTTP transport.
-
-        A bare ``httpx.AsyncClient()`` applies its 5-second default to *reads*, and a
-        ``tools/call`` answer arrives as the first bytes of a POST's SSE stream — so any
-        tool that ran longer than 5s tripped ``ReadTimeout`` inside the SDK's SSE reader,
-        which logs it at debug and returns without failing the pending request. The
-        transport stayed up, the owner task stayed alive, and the call hung forever
-        (Composer bootstrap on ``codegen test``, 2026-09-07). Reads are unbounded here:
-        the wall-clock bound on a request is ``timeout`` in ``_request``, and the
-        standalone GET stream for server notifications idles by design. Connect stays
-        bounded so a black-holed host does not wedge the handshake even with
-        ``connect_timeout=None``.
-        """
-        connect = self.connect_timeout if self.connect_timeout is not None else 30.0
-        return httpx.Timeout(connect=connect, read=None, write=30.0, pool=30.0)
-
-    @asynccontextmanager
-    async def _connect_http(self):
-        assert self.url is not None
-        async with httpx.AsyncClient(
-            headers=self.headers if self.headers else None,
-            auth=self.auth,
-            timeout=self._http_timeout(),
-            follow_redirects=True,
-            event_hooks={"request": [_note_request_sent], "response": [_note_response_headers]},  # _fail_unanswered
-        ) as http_client:
-            _note_posts(http_client)  # _fail_unanswered
-            with anyio.CancelScope() as transport_scope:
-                async with streamable_http_client(self.url, http_client=http_client) as (read, write, get_session_id):
-                    _note_up()
-                    requests = _fail_unanswered(get_session_id)  # before any request goes out
-                    async with self._client_session(read, write) as session:
-                        _end_with_callers(session, requests)
-                        stop_lookup = _keep_tool_results(session)
-                        await self._handshake(session)  # not cut: its answer carries the session id
-                        self._get_session_id = get_session_id
-                        logger.info("Connected to MCP server via http", url=self.url)
-                        if self._stateless_http() and (self.elicitation or self.sampling_model):
-                            logger.warning(
-                                "MCP server is stateless (no Mcp-Session-Id): it cannot receive answers to "
-                                "server-initiated requests (elicitation, sampling) on this protocol version. "
-                                "Tools that use them will fail fast instead of hanging; use approval= for "
-                                "confirmations or wait for MRTR (2026-07-28).",
-                                server=self.name,
-                                url=self.url,
-                            )
-                        self._http_transport_scope = transport_scope
-                        try:
-                            yield session
-                        finally:
-                            if stop_lookup is not None:
-                                stop_lookup()
-                            if self._http_transport_scope is transport_scope:
-                                self._http_transport_scope = None
+    def _connect_http(self):
+        return mcp_transport.connect_http(self)
 
     def _stateless_http(self) -> bool:
         """An HTTP server that issued no ``Mcp-Session-Id`` treats every POST as independent,
@@ -3756,32 +2492,6 @@ class MCPServer(ToolSet):
         for key, call in list(self._inflight.items()):
             if call.abort.get_loop().is_closed():
                 self._inflight.pop(key, None)
-
-    def _take_run_connections(self, loop: asyncio.AbstractEventLoop) -> list[tuple[str, "_RunConnection"]]:
-        """This loop's run connections, pooled or cut (those cut are taken out at once). What a loop that has closed
-        held went with it and is forgotten (its cut connections hold their credential headers); another loop's is
-        left to that loop."""
-        taken: list[tuple[str, _RunConnection]] = []
-        for key, entry in list(self._run_connections.items()):
-            owner = entry.loop or loop
-            if owner is loop:
-                taken.append((key, entry))
-            elif owner.is_closed():
-                self._unpool(key, entry)  # (another close() on another thread may be forgetting it too)
-        for ident, (key, entry) in list(self._unclosed.items()):
-            owner = entry.loop or loop
-            if owner is loop:
-                if self._unclosed.pop(ident, None) is not None:
-                    taken.append((key, entry))
-            elif owner.is_closed():
-                self._unclosed.pop(ident, None)
-        for key, counted in list(self._run_open.items()):
-            if counted[0] is not None and counted[0].is_closed() and self._run_open.get(key) is counted:
-                self._run_open.pop(key, None)  # its connections went with its loop
-        for task in list(self._close_tasks):
-            if _gone(task.get_loop(), loop):
-                self._forget_close(task)
-        return taken
 
     async def _wait_owners_closing(self, loop: asyncio.AbstractEventLoop) -> None:
         """Wait for the session owner tasks an earlier close() on this loop signalled and was cut waiting for (their

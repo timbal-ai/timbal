@@ -143,6 +143,46 @@ class _CutAsItArrives(StreamingTestModel):
             sent += 1
 
 
+@pytest.mark.parametrize("fail_close", [False, True])
+async def test_partial_reply_survives_child_cleanup(fail_close):
+    """The model span only gets its partial answer when the child stream closes."""
+    actions = []
+
+    class ObservedAgent(Agent):
+        async def _open_model_stream(self, *args, **kwargs):
+            stream, checks, sent = await super()._open_model_stream(*args, **kwargs)
+
+            async def events():
+                try:
+                    async for event in stream:
+                        yield event
+                finally:
+                    await stream.aclose()
+                    actions.append("closed")
+                    if fail_close:
+                        raise RuntimeError("model cleanup failed")
+
+            return events(), checks, sent
+
+        async def _salvage_interrupted_llm_output(self, run_context, current_span):
+            await super()._salvage_interrupted_llm_output(run_context, current_span)
+            actions.append(current_span.memory[-1].collect_text())
+            actions.append(Message.validate(current_span._memory_dump[-1]).collect_text())
+
+    model = StreamingTestModel([text_stream("first next", chunk_size=5)])
+    agent = ObservedAgent(name="agent", model=model, tracing_provider=InMemoryTracingProvider)
+    stream = agent(prompt="start")
+    try:
+        async for event in stream:
+            if event.type == "DELTA" and getattr(event.item, "text_delta", None):
+                break
+        else:
+            pytest.fail("the model did not stream any text")
+    finally:
+        await stream.aclose()
+    assert actions == ["closed", "first", "first"]
+
+
 class TestLeftBetweenSteps:
     @pytest.mark.parametrize("kind", KINDS)
     @pytest.mark.parametrize("how", ["cancelled", "tools_fail"])

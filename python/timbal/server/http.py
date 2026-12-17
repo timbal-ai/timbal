@@ -26,6 +26,7 @@ from .. import __version__
 from ..core.tool_policy import READ_ONLY_POLICY
 from ..logs import setup_logging
 from ..state import RunContext, set_run_context
+from ..state.tracing.providers import TRACING_UNSET
 from ..utils import ImportSpec, is_port_in_use, json_response_carries
 from .jobs import DEFAULT_READ_LIMIT, JobStore, RunIdInUse
 from .voice import merge_voice_config
@@ -320,6 +321,10 @@ def create_app() -> FastAPI:
                 require_new = raw.pop("require_new")
                 if not isinstance(require_new, bool):
                     raise HTTPException(status_code=400, detail="'context.require_new' must be a boolean.")
+        if isinstance(raw, dict):
+            # A plain callable has no provider setting. Keep the usual RunContext default in that case.
+            provider = getattr(app.state.runnable, "tracing_provider", TRACING_UNSET)
+            raw = {**raw, "tracing_provider": provider}
         run_context = RunContext.model_validate(raw)
         if not policy_given and "resume" in req_data and run_context.parent_id:
             policy = await _paused_run_policy(run_context)

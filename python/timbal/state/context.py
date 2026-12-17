@@ -6,7 +6,7 @@ import threading
 import time
 import weakref
 from collections import deque
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from pathlib import Path
 from types import MappingProxyType
 from typing import Any
@@ -14,8 +14,12 @@ from typing import Any
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 from uuid_extensions import uuid7
 
-from ..errors import SpanNotFound
+from .. import state
+from ..errors import RunCancelled, SpanNotFound, _stop_reason
+from . import pending
+from .background import current_background_task_id
 from .config import PlatformConfig
+from .tracing import uploads
 from .tracing.providers import (
     TRACING_UNSET,
     InMemoryTracingProvider,
@@ -36,6 +40,7 @@ def _get_logger():
 # What a run without resume values holds. Read-only and shared by every context: a call
 # installs a new mapping (``Runnable._stream``), nothing ever writes into one in place.
 _NO_RESUME_VALUES: MappingProxyType[str, Any] = MappingProxyType({})
+_NO_QUESTIONS = MappingProxyType({})
 _NOTHING_WAITING: Mapping[tuple[str, str | None], tuple[str, str]] = MappingProxyType({})
 # Waits before reading the parent's trace again when the read failed (a locked database, a busy file).
 _PARENT_READ_RETRIES_S = (0.05, 0.2)
@@ -85,20 +90,6 @@ def _running_call(call_id: str | None) -> "RunContext | None":
     if call_id is None:
         return None
     return _LIVE_CALLS.get(call_id) or _DETACHED_CALLS.get(call_id)
-
-
-def _waiting_approval(span: Any) -> dict[str, Any] | None:
-    """The approval ``span`` still waits for (its ``metadata.approval``), or None. Tolerates ``RunStatus``
-    instances and dicts: traces read back from JSONL/SQLite carry the status as a dict."""
-    status = span.status
-    if isinstance(status, dict):
-        code, reason = status.get("code"), status.get("reason")
-    else:
-        code, reason = getattr(status, "code", None), getattr(status, "reason", None)
-    if code != "cancelled" or reason != "approval_required":
-        return None
-    approval = (span.metadata or {}).get("approval")
-    return approval if approval and approval.get("id") else None
 
 
 class _NoDefault:
@@ -348,7 +339,7 @@ class RunContext(BaseModel):
     # NOTE — runtime state is stored as plain instance attributes assigned in
     # model_post_init, NOT pydantic PrivateAttr declarations. PrivateAttr reads
     # route through BaseModel.__getattr__ (~20x slower than __dict__ lookup) and
-    # _trace/_resume_values/_tracing_provider are read on every runnable call:
+    # _trace/_tracing_provider are read on every runnable call:
     #   _base_path: Path | None
     #   _trace: Trace
     #   _tracing_provider: type[TracingProvider] | None
@@ -380,13 +371,8 @@ class RunContext(BaseModel):
     #       by every agent of the run right before it runs tool calls (a model's, a slash
     #       command's, those a resume left pending): a durable chat session records them
     #       first, so a restart knows what may have run
-    #   _resume_values: read-only mapping — active resume values keyed by id,
-    #       supplied via ``resume=`` to fulfill a paused run. The id is an approval_id
-    #       for an approval gate (value normalized to ``ApprovalResolution``) or a
-    #       suspension_id for a ``suspend()`` call (value is arbitrary). A
-    #       ``MappingProxyType``: the call that brings values installs a new mapping
-    #       and puts the previous one back, so writing into one in place would outlive
-    #       that call (an approval decision staying on the context).
+    #   _resume_scopes: each task's read-only answer mappings by call ID. A nested resume
+    #       temporarily overlays the outer answers. A detached task starts with a snapshot.
     #   _used_resume_ids: set — resume ids that matched a gate or ``suspend()``
     #       during this run; used to warn about unrecognized resume values.
     #   _invoked_by: dict | None — ``{"run_id", "call_id"}`` of the call whose
@@ -427,9 +413,11 @@ class RunContext(BaseModel):
         Tolerates both ``RunStatus`` instances and dicts, since traces loaded
         from JSONL/SQLite providers carry status as a dict.
         """
-        pending: list[dict[str, Any]] = []
+        if (root := self.root_span()) is not None and _stop_reason(root.status):
+            return []
+        entries: list[dict[str, Any]] = []
         for span in self._trace.values():
-            approval = _waiting_approval(span)
+            approval = pending.waiting_metadata(span, "approval_required", "approval")
             if approval is not None:
                 entry = {
                     "approval_id": approval["id"],
@@ -449,8 +437,47 @@ class RunContext(BaseModel):
                 if approval.get("expired"):
                     entry["expired"] = True
                     entry["expired_at"] = approval.get("expired_at")
-                pending.append(entry)
-        return pending
+                entries.append(entry)
+        return entries
+
+    @property
+    def _resume_values(self) -> Mapping[str, Any]:
+        """Foreground and detached tasks share a trace but release their answers independently."""
+        scopes = self.__dict__.get("_resume_scopes")
+        active = scopes and scopes.get(current_background_task_id())
+        if not active:
+            return _NO_RESUME_VALUES
+        if len(active) == 1:
+            return next(iter(active.values()))
+        return MappingProxyType({key: value for answers in active.values() for key, value in answers.items()})
+
+    def _install_resume_values(self, call_id: str, answers: dict[str, Any]) -> str | None:
+        task_id = current_background_task_id()
+        active = self.__dict__.setdefault("_resume_scopes", {}).setdefault(task_id, {})
+        active[call_id] = MappingProxyType(answers)
+        return task_id
+
+    def _release_resume_values(self, task_id: str | None, call_id: str) -> None:
+        """Parallel calls may finish in either order. Release only this call's own answers."""
+        active = self._resume_scopes.get(task_id)
+        if active:
+            del active[call_id]
+            if not active:
+                del self._resume_scopes[task_id]
+
+    def _retire_answers(self, retired: set[str]) -> None:
+        """Withdraw a refused call's answers everywhere, including detached and enclosing calls.
+
+        A later call with the same path and input could otherwise spend a refused approval.
+        These answers were recognized even though the tools did not run.
+        """
+        if not retired:
+            return
+        self._used_resume_ids.update(retired)
+        for active in self._resume_scopes.values():
+            for call_id, answers in active.items():
+                if not retired.isdisjoint(answers):
+                    active[call_id] = MappingProxyType({k: v for k, v in answers.items() if k not in retired})
 
     def pending_interactions(self) -> list[dict[str, Any]]:
         """Return metadata for every span currently suspended on input.
@@ -464,26 +491,21 @@ class RunContext(BaseModel):
         Tolerates both ``RunStatus`` instances and dicts, since traces loaded
         from JSONL/SQLite providers carry status as a dict.
         """
-        pending: list[dict[str, Any]] = []
-        for span in self._trace.values():
-            status = span.status
-            code = status.get("code") if isinstance(status, dict) else getattr(status, "code", None)
-            reason = status.get("reason") if isinstance(status, dict) else getattr(status, "reason", None)
-            if code == "cancelled" and reason == "input_required":
-                suspension = (span.metadata or {}).get("suspension")
-                if suspension and suspension.get("id"):
-                    pending.append(
-                        {
-                            "interaction_id": suspension["id"],
-                            "kind": suspension.get("kind", "suspend"),
-                            "path": span.path,
-                            "call_id": span.call_id,
-                            "tool_call_id": suspension.get("tool_call_id"),
-                            "payload": suspension.get("payload", {}),
-                            "response_schema": suspension.get("response_schema"),
-                        }
-                    )
-        return pending
+        if (root := self.root_span()) is not None and _stop_reason(root.status):
+            return []
+        return [
+            {
+                "interaction_id": card["id"],
+                "kind": card.get("kind", "suspend"),
+                "path": span.path,
+                "call_id": span.call_id,
+                "tool_call_id": card.get("tool_call_id"),
+                "payload": card.get("payload", {}),
+                "response_schema": card.get("response_schema"),
+            }
+            for span in self._trace.values()
+            if (card := pending.waiting_metadata(span, "input_required", "suspension"))
+        ]
 
     def model_post_init(self, __context: Any) -> None:
         """Initialize the RunContext after Pydantic model creation.
@@ -504,7 +526,6 @@ class RunContext(BaseModel):
             # Captured once per run so off-loop emit() can marshal onto it.
             # None until the first Runnable._stream on this context.
             _loop=None,
-            _resume_values=_NO_RESUME_VALUES,
             _used_resume_ids=set(),
             _invoked_by=None,
             _live_background=0,
@@ -584,6 +605,11 @@ class RunContext(BaseModel):
         )
         self.__dict__["_tracing_provider"] = InMemoryTracingProvider
 
+    def _parent_lookup(self) -> Any:
+        """Consume the chat startup lookup once. Admission can change the parent or provider."""
+        read = self.__dict__.pop("_startup_parent", None)
+        return read if read is not None and read.matches(self) else self
+
     async def _get_parent_trace(self, run_id: str | None = None) -> Trace | None:
         """Load the trace data for the parent run, or for ``run_id`` further up the chain.
 
@@ -602,7 +628,7 @@ class RunContext(BaseModel):
         """
         parent_id = run_id or self.parent_id
         if parent_id and self._tracing_provider is not None:
-            lookup = self if parent_id == self.parent_id else _EarlierRunLookup(self, parent_id)
+            lookup = self._parent_lookup() if parent_id == self.parent_id else _EarlierRunLookup(self, parent_id)
             try:
                 return await self._tracing_provider.get(lookup)
             except Exception as e:
@@ -652,10 +678,8 @@ class RunContext(BaseModel):
             root._session_dump = await dump(self._session_data)
         if self._tracing_provider is None:
             return True
-        from .tracing import uploads
-
-        running = root is not None and (root.t1 is None or self._live_background > 0)
-        if not barrier and running:
+        mode = ""
+        if not barrier and root is not None and (root.t1 is None or self._live_background > 0):
             mode = uploads.durability(self._tracing_provider)
             if mode == "end":
                 uploads.count(self, "tracing:saves_coalesced")
@@ -664,7 +688,7 @@ class RunContext(BaseModel):
                 return True
         t0 = time.monotonic()
         try:
-            wrote = await uploads.write_through(self, self._tracing_provider.put)
+            wrote = await uploads.write_through(self, self._tracing_provider.put, mode)
         except Exception as e:
             _get_logger().error(
                 "Trace save failed. The run continues, but this snapshot was not stored...",
@@ -717,8 +741,9 @@ class RunContext(BaseModel):
         if self._session_data is None:
             self.__dict__["_session_data"] = {}
             if self.parent_id and self._tracing_provider is not None:
+                lookup = self._parent_lookup()
                 try:
-                    trace = await self._tracing_provider.get(self)
+                    trace = await self._tracing_provider.get(lookup)
                 except Exception as e:
                     # Same degrade-to-empty as a missing trace below: the
                     # platform provider raises on a dangling/unreachable run
@@ -730,7 +755,13 @@ class RunContext(BaseModel):
                         run_id=self.id,
                         error=str(e),
                     )
-                    return self._session_data
+                    trace = None
+                if (trace is None or trace._root_call_id is None) and self._resume_values and self._claims_questions():
+                    # A lenient store can report a failed read as missing. Verify before entering
+                    # the handler because suspend() is synchronous and cannot retry the lookup.
+                    trace = await self._read_parent_strict()
+                    # The gate can reuse this strict read, even when it confirmed the parent is absent.
+                    self.__dict__["_parent_pending"] = (self.parent_id, pending.approvals(trace, self.parent_id))
                 if trace is None or trace._root_call_id is None:
                     _get_logger().error(
                         "Parent trace not found. Continuing without session data...",
@@ -740,9 +771,110 @@ class RunContext(BaseModel):
                     return self._session_data
                 root_span = trace.get(trace._root_call_id)
                 assert root_span is not None, "Root span not found"
+                self._remember_pauses(trace, root_span)
                 if root_span.session is not None:
                     self._session_data.update(root_span.session)
+                elif (
+                    lookup is not self
+                    and isinstance(root_span.status, dict)
+                    and root_span.status.get("code") == "success"
+                ):
+                    # No mutable session values or pending cards are shared with the history reader.
+                    self.__dict__["_startup_parent"] = lookup
         return self._session_data
+
+    def _remember_pauses(self, trace: Trace, root_span: Span) -> None:
+        # Re-asking a question on a partial resume must keep its original claim key.
+        # A nested call can pause even when its caller handles the pause and returns successfully.
+        status = root_span.status
+        code = status.get("code") if isinstance(status, dict) else getattr(status, "code", None)
+        parent_id = self.parent_id
+        if code == "cancelled":
+            if reason := _stop_reason(status):
+                self.__dict__["_stopped_parent"] = (self.parent_id, root_span.path, reason)
+            elif "workflow_progress" in root_span.metadata:
+                self.__dict__["_workflow_parent"] = (self.parent_id, trace)
+        elif code == "success" and root_span.metadata.get("type") == "Workflow":
+            self.__dict__["_stopped_parent"] = (self.parent_id, root_span.path, "workflow_resume_unavailable")
+        record = pending.record_of(root_span) if code == "cancelled" else None
+        required = root_span.usage.get("suspends:required", 0)
+        origins = _NO_QUESTIONS
+        if code != "success" or required:
+            # One scan. A setup pause has no child spans for the batch, only its stored claim keys.
+            batch = pending.PendingBatch.from_root(root_span, parent_id, record) if record else None
+            if batch:
+                self.__dict__["_pending_batch"] = batch
+            inherited = (record or {}).get("questions", {})
+            origins = dict(inherited or {})
+            for span in trace.data.values():
+                if card := pending.waiting_metadata(span, "input_required", "suspension"):
+                    origins[card["id"]] = card.get("pending_since") or parent_id
+                    required -= 1
+                elif batch and (gate := pending.waiting_metadata(span, "approval_required", "approval")):
+                    batch.approvals.append(pending.approval_key(gate, parent_id))
+            # A provider without claims can return a projection that omits intact child spans.
+            if inherited is None or (required > 0 and self._claims_questions()):
+                origins = None
+        if root_span.metadata.get("resume_question_changed") or (
+            self._resume_values
+            and code == "cancelled"
+            and (status.get("reason") if isinstance(status, dict) else status.reason) == "resume_input_changed"
+        ):
+            origins = None
+        self.__dict__["_question_origins"] = (parent_id, origins)
+
+    def _claims_questions(self) -> bool:
+        provider = self._tracing_provider
+        return (
+            provider is not None
+            and provider.claim_interaction.__func__ is not TracingProvider.claim_interaction.__func__
+        )
+
+    async def _question_origin_for_pause(self, interaction_id: str) -> str | None:
+        """A missing parent permits a fresh question. An unreadable one may already own its claim."""
+        provider = self._tracing_provider
+        known = self.__dict__.get("_question_origins")
+        if (
+            self.parent_id
+            and provider is not None
+            and not self._resume_values
+            and (known is None or known[0] != self.parent_id)
+            and self._claims_questions()
+        ):
+            # A normal session read can report a failed read as missing. Check only
+            # when actually asking, never to accept an answer without its parent.
+            trace = await provider.get_strict(self)
+            if trace is None:
+                return None
+            if trace._root_call_id is not None and (root := trace.get(trace._root_call_id)) is not None:
+                self._remember_pauses(trace, root)
+        return self._question_origin(interaction_id)
+
+    def _question_origin(self, interaction_id: str) -> str | None:
+        """The run under which a question first waited. Never guess after a failed parent read."""
+        provider = self._tracing_provider
+        if not self.parent_id or provider is None:
+            return None
+        known = self.__dict__.get("_question_origins")
+        if known is None or known[0] != self.parent_id:
+            if not self._claims_questions():
+                return None
+            raise RuntimeError(f"Cannot verify pending questions for parent run {self.parent_id}.")
+        if known[1] is None:
+            raise RunCancelled(
+                "The stored trace cannot verify the pending question. Start a new request.",
+                reason="resume_input_changed",
+            )
+        return known[1].get(interaction_id)
+
+    async def _read_parent_strict(self) -> Trace | None:
+        """Retry transient failures only. A definitive absence is a single strict read."""
+        for pause in _PARENT_READ_RETRIES_S:
+            try:
+                return await self._tracing_provider.get_strict(self)
+            except Exception:
+                await asyncio.sleep(pause)
+        return await self._tracing_provider.get_strict(self)
 
     async def _left_waiting(self) -> Mapping[tuple[str, str | None], tuple[str, str]]:
         """The approvals the run this one continues left waiting: this run is running those calls again, and so
@@ -769,33 +901,21 @@ class RunContext(BaseModel):
             return _NOTHING_WAITING
         known = self.__dict__.get("_parent_pending")
         if known is None or known[0] != parent_id:
-            for pause in (*_PARENT_READ_RETRIES_S, None):
-                try:
-                    trace = await provider.get_strict(self)
-                    break
-                except Exception as e:
-                    if pause is None:
-                        from ..errors import ApprovalStateUnreadable
+            try:
+                trace = await self._read_parent_strict()
+            except Exception as e:
+                from ..errors import ApprovalStateUnreadable
 
-                        _get_logger().error(
-                            "Parent trace fetch failed. Its approvals cannot be resolved in this run.",
-                            parent_id=parent_id,
-                            run_id=self.id,
-                            error=str(e),
-                        )
-                        raise ApprovalStateUnreadable(
-                            f"The run being continued ({parent_id}) could not be read, so its approvals cannot "
-                            f"be resolved: {e}"
-                        ) from e
-                    await asyncio.sleep(pause)
-            waiting = {
-                (approval["id"], approval.get("tool_call_id")): (
-                    str(approval.get("pending_since") or parent_id),
-                    approval.get("claim_id") or approval["id"],
+                _get_logger().error(
+                    "Parent trace fetch failed. Its approvals cannot be resolved in this run.",
+                    parent_id=parent_id,
+                    run_id=self.id,
+                    error=str(e),
                 )
-                for span in (trace.values() if trace is not None else ())
-                if (approval := _waiting_approval(span))
-            }
+                raise ApprovalStateUnreadable(
+                    f"The run being continued ({parent_id}) could not be read, so its approvals cannot be resolved: {e}"
+                ) from e
+            waiting = pending.approvals(trace, parent_id)
             known = self.__dict__["_parent_pending"] = (parent_id, waiting)
         return known[1]
 
@@ -813,13 +933,28 @@ class RunContext(BaseModel):
 
     def current_span(self) -> Span:
         """Get the span for the current call."""
-        from . import get_call_id
-
-        call_id = get_call_id()
+        call_id = state.get_call_id()
         span = self._trace.get(call_id)
         if not span:
             raise RuntimeError(f"Could not resolve current span for call ID {call_id}")
         return span
+
+    def call_stack(self) -> Iterator[tuple["RunContext", Span]]:
+        """Yield (context, span) pairs from the current call through its local invokers."""
+        context = self
+        span = context.current_span()
+        while True:
+            yield context, span
+            if span.parent_call_id is not None:
+                parent = context.parent_of(span)
+            elif invoker := context.__dict__.get("_invoker"):
+                context, call_id = invoker
+                parent = context._trace.get(call_id) if context is not None else None
+            else:
+                return
+            if parent is None:
+                raise RuntimeError("Could not resolve an ancestor of the current call.")
+            span = parent
 
     def parent_span(self) -> Span:
         """Get the span for the parent call."""
@@ -890,9 +1025,8 @@ class RunContext(BaseModel):
                 (``item.type == "custom"``) whose ``id`` is the current call id.
         """
         from ..types.events.delta import Custom, DeltaEvent
-        from . import get_call_id
 
-        call_id = get_call_id()
+        call_id = state.get_call_id()
         span = self._trace.get(call_id) if call_id else None
         if span is None:
             _get_logger().debug("emit() outside an active call; event dropped.", run_id=self.id)
@@ -1034,12 +1168,12 @@ class RunContext(BaseModel):
             key: The usage metric key (e.g., 'tokens', 'api_calls')
             value: The value to add to the current usage for this key
         """
-        from . import get_call_id
-
-        ambient = call_id = get_call_id() or self._trace._root_call_id
+        ambient = call_id = state.get_call_id() or self._trace._root_call_id
         # Update usage for all parents in the call stack
+        spans = self._trace.data
         while call_id:
-            if call_id not in self._trace:
+            span = spans.get(call_id)
+            if span is None:
                 # Only the ambient id may be another context's (a handler that swapped this context in is still
                 # inside its own call): the usage is this run's all the same, recorded from its root. Any other
                 # miss is a broken trace.
@@ -1047,7 +1181,6 @@ class RunContext(BaseModel):
                 ambient = None
                 call_id = self._trace._root_call_id
                 continue
-            span = self._trace[call_id]
             span.usage[key] = span.usage.get(key, 0) + value
             call_id = span.parent_call_id
 

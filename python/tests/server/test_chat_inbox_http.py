@@ -10,6 +10,7 @@ import time
 
 import pytest
 from fastapi.testclient import TestClient
+from timbal.core.chat_inbox import ChatInbox
 from timbal.server.http import create_app
 from timbal.state.chat_store import process_owner
 
@@ -688,19 +689,18 @@ class TestReviewRound2On341:
         """Keyed, the serving worker queues the wake in its own inbox; if it lets the session go before its drain
         takes it (idle reaping, a shutdown), the item is restored and applied all the same."""
         import timbal.server.chat as chat_module
-        from timbal.core.chat_session import ChatSession
 
         monkeypatch.setattr(chat_module, "_RESTORE_RETRY_S", 0.05)
         session_id = client.post("/chat/sessions", json={}).json()["session_id"]
         session = client.app.state.chat_sessions[session_id]
-        real_take = ChatSession._take_items
+        real_take = ChatInbox.take
 
-        async def held_back(self, items):
-            if self is session:
+        async def held_back(self, target, *args, **kwargs):
+            if target is session:
                 await asyncio.Event().wait()  # let go before it takes them (cancelled with its lease)
-            return await real_take(self, items)
+            return await real_take(self, target, *args, **kwargs)
 
-        monkeypatch.setattr(ChatSession, "_take_items", held_back)
+        monkeypatch.setattr(ChatInbox, "take", held_back)
         response = post(client, session_id, "wake", {"text": "keyed"}, **{"Idempotency-Key": "k1"})
         assert response.status_code == 202, response.text
         sessions = client.app.state.chat_sessions
@@ -752,12 +752,12 @@ class TestReviewRound2On341:
         session_id = client.post("/chat/sessions", json={}).json()["session_id"]
         session = client.app.state.chat_sessions[session_id]
         store = client.app.state.chat_store
-        client.portal.call(session._inbox_lock.acquire)  # the drain applying a batch
+        client.portal.call(session._inbox.lock.acquire)  # the drain applying a batch
         try:
             client.portal.call(lambda: store.post_inbox(session_id, "wake", wake_item("queued")))
             response = post(client, session_id, "wake", {"text": "check in"})
         finally:
-            client.portal.call(session._inbox_lock.release)
+            client.portal.call(session._inbox.lock.release)
         assert response.status_code == 503 and response.headers.get("Retry-After")
         assert "did not answer" not in response.json()["detail"], response.text
 
@@ -772,12 +772,12 @@ class TestReviewRound2On341:
         session_id = client.post("/chat/sessions", json={}).json()["session_id"]
         session = client.app.state.chat_sessions[session_id]
         order = []
-        real_take, real_settle = ChatSession._take_items, session._settle_store
+        real_take, real_settle = ChatInbox.take, session._settle_store
 
-        async def held_back(self, items):
-            if self is session:
+        async def held_back(self, target, *args, **kwargs):
+            if target is session:
                 await asyncio.Event().wait()  # let go before it takes them (cancelled with its lease)
-            return await real_take(self, items)
+            return await real_take(self, target, *args, **kwargs)
 
         async def slow_settle():
             await asyncio.sleep(0.5)  # (a close that takes a while: the window a second copy was made in)
@@ -790,7 +790,7 @@ class TestReviewRound2On341:
             order.append("restore")
             return await real_restore(cls, *args, **kwargs)
 
-        monkeypatch.setattr(ChatSession, "_take_items", held_back)
+        monkeypatch.setattr(ChatInbox, "take", held_back)
         monkeypatch.setattr(ChatSession, "from_store", classmethod(restore))
         session._settle_store = slow_settle
         response = post(client, session_id, "wake", {"text": "keyed"}, **{"Idempotency-Key": "k1"})
@@ -1202,19 +1202,18 @@ class TestReviewRound6On341:
         serving (its lease taken by "the same owner"), ran the item, and the first lost the session on its next
         save. A session a live owner holds, whoever it is, is left to it."""
         import timbal.server.chat as chat_module
-        from timbal.core.chat_session import ChatSession
 
         monkeypatch.setattr(chat_module, "_INBOX_SWEEP_S", 0.05)
         monkeypatch.setattr(chat_module, "_RESTORE_RETRY_S", 0.05)
         use_agent(tmp_path, monkeypatch)
-        held, real_take = {}, ChatSession._take_items
+        held, real_take = {}, ChatInbox.take
 
-        async def drain_held(self, items):
-            if self is held.get("session"):
+        async def drain_held(self, target, *args, **kwargs):
+            if target is held.get("session"):
                 await asyncio.Event().wait()  # the first is busy with it (cancelled as it closes)
-            return await real_take(self, items)
+            return await real_take(self, target, *args, **kwargs)
 
-        monkeypatch.setattr(ChatSession, "_take_items", drain_held)
+        monkeypatch.setattr(ChatInbox, "take", drain_held)
         with TestClient(create_app()) as first, TestClient(create_app()) as second:
             session_id = first.post("/chat/sessions", json={}).json()["session_id"]
             session = held["session"] = first.app.state.chat_sessions[session_id]

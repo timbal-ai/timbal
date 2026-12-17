@@ -6,11 +6,12 @@ import inspect
 import os
 import time
 from typing import Any
+from unittest.mock import AsyncMock
 
 import pytest
 import structlog
 from timbal import Agent, Tool
-from timbal.core import chat_session
+from timbal.core import chat_ownership, chat_recovery, chat_session
 from timbal.core.chat_session import ChatSession, _brief
 from timbal.core.test_model import TestModel
 from timbal.guardrails import Verdict, guardrail
@@ -284,6 +285,169 @@ async def one_turn(session, text):
     session.send(text)
     await records(session, "turn_finished", 1, after=after)
     return session.head
+
+
+class TestStartupParent:
+    async def test_restored_input_decodes_the_same_sqlite_parent_once(self, db, monkeypatch):
+        import weakref
+
+        from timbal.state.tracing.providers import sqlite
+
+        provider, store = db
+        agent = make_agent(provider, Gate(released=True))
+        first = ChatSession(agent, session_store=store)
+        await one_turn(first, "one")
+        await first.flush()
+        await first.close(keep=True)
+        queued = await ChatSession.from_store(agent, store, first.id)
+        queued._hold_worker = True
+        queued.send("two")
+        await queued.flush()
+        await queued.close(keep=True)
+
+        decoded = []
+
+        class Observed(sqlite.Trace):
+            def __init__(self, *args, **kwargs):
+                super().__init__(*args, **kwargs)
+                decoded.append(weakref.ref(self))
+
+        with monkeypatch.context() as patch:
+            patch.setattr(sqlite, "Trace", Observed)
+            session = await ChatSession.from_store(agent, store, first.id)
+            try:
+                await records(session, "turn_finished", 1, after=session.log.forgotten_through)
+                await session.flush()
+                assert len(decoded) == 1
+                assert session._startup_parent is None
+                assert "_startup_parent" not in session._last_context.__dict__
+                memory = session._last_context.root_span().memory
+                assert [m.collect_text() for m in memory] == ["one", "echo: one", "two", "echo: two"]
+                await until(lambda: decoded[0]() is None, timeout=5)
+            finally:
+                await session.close()
+
+    @staticmethod
+    def parent(provider, *, session=None, legacy=False, run_id="parent"):
+        import json
+
+        from timbal.state.tracing.providers.sqlite import _ParentRead
+
+        span = {
+            "call_id": "root",
+            "parent_call_id": None,
+            "path": "agent",
+            "t0": 1,
+            "status": {"code": "success"},
+            "session": session,
+            "memory": [{"value": "original"}],
+        }
+        db = provider._db()
+        with db.lock, db.conn:
+            db.conn.execute("INSERT INTO runs VALUES (?, 'older', ?, 1)", (run_id, json.dumps([span])))
+            if not legacy:
+                db.conn.execute("INSERT INTO spans VALUES (?, 'root', 0, ?)", (run_id, json.dumps(span)))
+        context = RunContext(parent_id=run_id, tracing_provider=provider)
+        read = _ParentRead(provider, run_id)
+        context.__dict__["_startup_parent"] = read
+        return context, read
+
+    @pytest.mark.parametrize("legacy", [False, True])
+    async def test_each_consumer_observes_a_rewrite_with_the_same_timestamp(self, db, legacy):
+        import sqlite3
+
+        provider, _ = db
+        context, read = self.parent(provider, legacy=legacy)
+        first = await provider.get_strict(read)
+        assert first["root"].memory == [{"value": "original"}]
+        await context.get_session()
+        assert read.trace is first
+        with sqlite3.connect(provider._path) as writer:
+            writer.execute("UPDATE runs SET parent_id = 'next', spans = replace(spans, 'original', 'changed')")
+            writer.execute("UPDATE spans SET span = replace(span, 'original', 'changed')")
+        current = await context._get_parent_trace()
+        assert current.parent_id == "next"
+        assert current["root"].memory == [{"value": "changed"}]
+        assert first["root"].memory == [{"value": "original"}]
+        assert "_startup_parent" not in context.__dict__
+
+    async def test_changed_span_alone_invalidates_even_when_legacy_row_is_identical(self, db):
+        provider, _ = db
+        context, read = self.parent(provider)
+        await provider.get_strict(read)
+        conn = provider._db().conn
+        with conn:
+            conn.execute("UPDATE spans SET span = replace(span, 'original', 'changed')")
+        await context.get_session()
+        assert (await context._get_parent_trace())["root"].memory == [{"value": "changed"}]
+
+    @pytest.mark.parametrize("broken", ["missing", "malformed"])
+    async def test_failed_or_missing_read_never_returns_an_earlier_success(self, db, broken):
+        import json
+
+        provider, _ = db
+        context, read = self.parent(provider)
+        assert await provider.get_strict(read)
+        await context.get_session()
+        conn = provider._db().conn
+        with conn:
+            if broken == "missing":
+                conn.execute("DELETE FROM runs")
+            else:
+                conn.execute("UPDATE spans SET span = 'broken'")
+        assert await context._get_parent_trace() is None
+        if broken == "malformed":
+            with pytest.raises(json.JSONDecodeError):
+                await provider.get_strict(read)
+
+    async def test_session_and_public_reads_own_their_values(self, db):
+        provider, _ = db
+        context, read = self.parent(provider, session={"ids": [1]})
+        await provider.get_strict(read)
+        (await context.get_session())["ids"].append(2)
+        assert "_startup_parent" not in context.__dict__
+        parent = await context._get_parent_trace()
+        assert parent["root"].session == {"ids": [1]}
+        parent["root"].memory.clear()
+        assert (await provider.get(context))["root"].memory == [{"value": "original"}]
+
+    async def test_parent_change_and_earlier_lookups_use_the_requested_run(self, db):
+        provider, _ = db
+        context, read = self.parent(provider)
+        await provider.get_strict(read)
+        self.parent(provider, run_id="other", session={"name": "other"})
+        assert (await context._get_parent_trace("other"))["root"].session == {"name": "other"}
+        await context._continue_from("other")
+        assert await context.get_session() == {"name": "other"}
+        assert "_startup_parent" not in context.__dict__
+
+    @pytest.mark.parametrize("method", ["get", "get_strict"])
+    async def test_an_overridden_reader_gets_the_real_context(self, db, monkeypatch, method):
+        from timbal.state.tracing.providers.sqlite import _ParentRead
+
+        provider, _ = db
+        context, read = self.parent(provider)
+        await provider.get_strict(read)
+        seen = []
+
+        async def override(cls, lookup):
+            seen.append((cls, lookup))
+            return None
+
+        monkeypatch.setattr(provider, method, classmethod(override))
+        assert not _ParentRead.supported(provider)
+        assert await context.get_session() == {}
+        assert seen == [(provider, context)]
+
+    async def test_a_different_provider_cannot_consume_the_previous_read(self, db, tmp_path):
+        provider, _ = db
+        context, read = self.parent(provider)
+        await provider.get_strict(read)
+        other = SqliteTracingProvider.configured(_path=tmp_path / "other.db")
+        self.parent(other, session={"source": "other"})
+        context._tracing_provider = other
+        assert await context.get_session() == {"source": "other"}
+        assert "_startup_parent" not in context.__dict__
 
 
 class TestRootRunId:
@@ -854,6 +1018,45 @@ class TestStores:
         loaded = await store.load("s1")
         assert loaded.head == "r2" and loaded.version == version + 1
 
+    async def test_save_owns_the_version_and_freezes_the_payload(self, store):
+        from dataclasses import dataclass
+
+        @dataclass
+        class Option:
+            name: str
+
+        snapshot = SessionSnapshot(session_id="s", agent="agent", config={"extra": Option("雪")})
+        snapshot.resume = {"question": {"$answer": {"$cancel": "literal"}}}
+        version = await store.save(snapshot, expect_version=None)
+        assert version == 1 and snapshot.version == 0
+        snapshot.resume.clear()
+        snapshot.config["extra"].name = "changed"
+        loaded = await store.load("s")
+        assert loaded.version == version
+        assert loaded.config == {"extra": {"name": "雪"}}
+        assert loaded.resume == {"question": {"$answer": {"$cancel": "literal"}}}
+        assert await store.list_ids(with_work=True) == ["s"]
+
+    async def test_sqlite_writes_the_versioned_snapshot_once(self, tmp_path, monkeypatch):
+        store = SqliteChatSessionStore(tmp_path / "chat.db")
+        snapshot = SessionSnapshot(session_id="s", agent="agent", pending=[{"text": "next"}])
+        encoded = []
+        encode = SessionSnapshot.to_json
+
+        def record(row):
+            encoded.append(encode(row))
+            return encoded[-1]
+
+        monkeypatch.setattr(SessionSnapshot, "to_json", record)
+        version = await store.save(snapshot, expect_version=None)
+        snapshot.pending.clear()
+        await store.save(snapshot, expect_version=version)
+        first, second = map(SessionSnapshot.from_json, encoded)
+        assert first.version == 1 and first.pending == [{"text": "next"}]
+        assert second.version == 2 and not second.pending
+        assert await store.load("s") == second
+        assert not await store.list_ids(with_work=True)
+
     def test_a_snapshot_never_stores_a_value_as_its_text(self):
         """A value JSON cannot carry fails the write. Written as its ``str()`` it would read back as another
         value, with nothing to say so."""
@@ -1054,6 +1257,106 @@ class TestWriteAhead:
 
 
 class TestRestore:
+    async def test_sqlite_takes_the_lease_and_reads_the_snapshot_in_one_job(self, db, monkeypatch):
+        provider, store = db
+        await store.save(SessionSnapshot(session_id="s", agent="agent"), expect_version=None)
+        original = store._run
+        jobs = []
+
+        async def count(operation, **kwargs):
+            jobs.append(operation)
+            return await original(operation, **kwargs)
+
+        monkeypatch.setattr(store, "_run", count)
+        session = await ChatSession.from_store(make_agent(provider, Gate()), store, "s")
+        try:
+            assert len(jobs) == 1
+            assert session._version == 1
+            with pytest.raises(SessionLeased):
+                await store.acquire_lease("s", "another:1:owner")
+        finally:
+            await session.close()
+
+    async def test_restore_cannot_serve_a_row_when_sqlite_ignores_the_lease_write(self, db):
+        provider, store = db
+        await store.save(SessionSnapshot(session_id="s", agent="agent"), expect_version=None)
+        await store._run(
+            lambda conn: conn.execute(
+                "CREATE TRIGGER refuse BEFORE UPDATE OF lease_owner ON chat_sessions BEGIN SELECT RAISE(IGNORE); END"
+            )
+        )
+        with pytest.raises(SessionLeased):
+            await ChatSession.from_store(make_agent(provider, Gate()), store, "s")
+        assert not await chat_session.served_here(store, "s")
+        assert not await store.lease_held("s")
+        assert (await store.load("s")).version == 1
+
+    async def test_failed_sqlite_restore_rolls_back_the_grant(self, db, monkeypatch):
+        provider, store = db
+        await store.save(SessionSnapshot(session_id="s", agent="agent"), expect_version=None)
+        reads = []
+
+        def fail(conn, session_id):
+            reads.append((session_id, conn.in_transaction))
+            raise OSError("read interrupted")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(store, "_snapshot_row", fail)
+            with pytest.raises(OSError, match="read interrupted"):
+                await ChatSession.from_store(make_agent(provider, Gate()), store, "s")
+        assert reads == [("s", True)]
+        assert not await store.lease_held("s")
+        assert not await chat_session.served_here(store, "s")
+        another = await ChatSession.from_store(make_agent(provider, Gate()), store, "s")
+        await another.close()
+
+    async def test_restore_keeps_the_order_of_overridden_store_operations(self, db):
+        provider, original = db
+        operations = []
+
+        class Wrapped(SqliteChatSessionStore):
+            async def acquire_lease(self, session_id, owner):
+                await super().acquire_lease(session_id, owner)
+                operations.append("acquired")
+
+            async def load(self, session_id):
+                operations.append("loaded")
+                return await super().load(session_id)
+
+        store = Wrapped(original.path)
+        await store.save(SessionSnapshot(session_id="s", agent="agent"), expect_version=None)
+        session = await ChatSession.from_store(make_agent(provider, Gate()), store, "s")
+        try:
+            assert operations == ["acquired", "loaded"]
+        finally:
+            await session.close()
+
+    async def test_two_restarts_before_admission_preserve_receipt_and_reconnect_gap(self, db, monkeypatch):
+        provider, store = db
+        agent = make_agent(provider, Gate(released=True))
+        with monkeypatch.context() as patch:
+            patch.setattr(ChatSession, "_ensure_worker", lambda _session: None)
+            original = ChatSession(agent, session_store=store)
+            event = original.send("survive")
+            await original.flush()
+            cursor = original.log.cursor_end
+            await kill(original)
+            restored = await ChatSession.from_store(agent, store, original.id)
+            await restored.flush()
+            assert restored.log.read(cursor)[2]
+            cursor = restored.log.cursor_end
+            assert [item["id"] for item in (await store.load(original.id)).pending] == [event.id]
+            await kill(restored)
+        final = await ChatSession.from_store(agent, store, original.id)
+        try:
+            assert final.log.read(cursor)[2]
+            await records(final, "turn_finished", 1, after=final.log.forgotten_through)
+            await final.flush()
+            assert not (await store.load(final.id)).has_work()
+            assert [o.output.collect_text() for o in root_outputs(final)] == ["echo: survive"]
+        finally:
+            await final.close()
+
     async def test_a_parked_session_comes_back_with_its_queue_and_can_be_answered(self, db):
         provider, store = db
         charged = []
@@ -1284,7 +1587,7 @@ class TestRestore:
         """As above, and the user had stopped the turn (its stop message stored, or only the stop stored with the
         turn, ``interrupt()``'s): the recovery turn is told the user stopped it, not to continue where it left off,
         and the stop's own turn comes after it."""
-        from timbal.core.chat_session import _RECOVERY_ADVICE, _STOPPED_ADVICE, _STOPPED_REDO_ADVICE
+        from timbal.core.chat_recovery import _RECOVERY_ADVICE, _STOPPED_ADVICE, _STOPPED_REDO_ADVICE
 
         provider, store = db
         provider.crashed = True  # no trace of the dead turn ever lands
@@ -1977,7 +2280,7 @@ class TestRecoveryRecordsFollowTraceRedaction:
             # Stored whole, and long enough that the notice's cut would split it: redacted before that cut.
             ("x" * 55 + SECRET, "send({'note': '" + "x" * 55 + "[scrubbed]'})"),
             # Cut short where it was stored: what is left of the value need not be what the redactor recognises.
-            ("x" * 180 + SECRET, f"send({chat_session._ARGUMENTS_WITHHELD})"),
+            ("x" * 180 + SECRET, f"send({chat_recovery._ARGUMENTS_WITHHELD})"),
         ],
         ids=["whole", "split_by_the_notice", "cut_where_stored"],
     )
@@ -2018,7 +2321,7 @@ class TestRecoveryRecordsFollowTraceRedaction:
                 "before_361",
                 "x" * 80 + SECRET,
                 "other",
-                [f"charge({chat_session._ARGUMENTS_WITHHELD})", "charge({'card': 'other'})"],
+                [f"charge({chat_recovery._ARGUMENTS_WITHHELD})", "charge({'card': 'other'})"],
             ),
             # The same, written by a turn with no redactor and restored by a process that has one: the cut would
             # leave part of the value where that redactor no longer recognises it.
@@ -2026,7 +2329,7 @@ class TestRecoveryRecordsFollowTraceRedaction:
                 "without_a_redactor",
                 "x" * 60 + SECRET,
                 "other",
-                [f"charge({chat_session._ARGUMENTS_WITHHELD})", "charge({'card': 'other'})"],
+                [f"charge({chat_recovery._ARGUMENTS_WITHHELD})", "charge({'card': 'other'})"],
             ),
         ],
         ids=[
@@ -2039,12 +2342,12 @@ class TestRecoveryRecordsFollowTraceRedaction:
         ],
     )
     async def test_a_resumes_approved_call_is_stored_and_named_as_its_trace_would_hold_it(
-        self, redacting_db, written, card, record_card, shown
+        self, db, monkeypatch, written, card, record_card, shown
     ):
         """The calls a resume approved are recorded with the turn (``in_flight.approved``) from the parked run as this
         process holds it, unredacted: stored, and named, as the trace store would hold them. The process dies once the
         resume recorded the call it is about to run, before the call runs."""
-        provider, store = redacting_db
+        provider, store = db
 
         def charge(card: str) -> str:
             return f"charged {card[-4:]}"
@@ -2053,6 +2356,9 @@ class TestRecoveryRecordsFollowTraceRedaction:
         session.send("pay with card")
         await records(session, "turn_finished", 1)
         approval = next(e for e in session.log.peek()[0] if isinstance(e, ApprovalEvent))
+        # Enable redaction on resume so the stored call is intact and actually reaches dispatch.
+        # Both recovery records must scrub the original value, including the dispatch arguments.
+        monkeypatch.setattr(provider, "_trace_redactor", scrub_secret)
         note_dispatch, recorded = session._note_dispatch, asyncio.Event()
 
         async def recorded_then_held(*args, **kwargs):
@@ -2079,9 +2385,9 @@ class TestRecoveryRecordsFollowTraceRedaction:
                 call["input"] = _brief(arguments, 200)
             else:
                 stored.in_flight["approved"] = [
-                    chat_session._recorded_call(None, call["id"], "charge", {"card": card}, 80)
+                    chat_recovery._recorded_call(None, call["id"], "charge", {"card": card}, 80)
                 ]
-                call.update(chat_session._recorded_call(None, call["id"], "charge", arguments, 200))
+                call.update(chat_recovery._recorded_call(None, call["id"], "charge", arguments, 200))
             await store.save(stored, expect_version=stored.version, owner=process_owner())
         provider.crashed = False
 
@@ -2095,6 +2401,29 @@ class TestRecoveryRecordsFollowTraceRedaction:
             assert notice.count("charge(") == len(shown)
         finally:
             await restored.close()
+
+    async def test_an_already_scrubbed_call_stops_before_dispatch(self, redacting_db, monkeypatch):
+        provider, store = redacting_db
+
+        def charge(card: str) -> str:
+            pytest.fail(f"unexpected charge of length {len(card)}")
+
+        session = ChatSession(paying_agent(provider, Send(), [], charge=charge), session_store=store)
+        try:
+            session.send("pay with card")
+            await records(session, "turn_finished", 1)
+            approval = next(e for e in session.log.peek()[0] if isinstance(e, ApprovalEvent))
+            dispatch = AsyncMock()
+            monkeypatch.setattr(session, "_note_dispatch", dispatch)
+            session.resume({approval.approval_id: True})
+            await records(session, "turn_finished", 2)
+            assert session.last_status["reason"] == "resume_input_changed"
+            dispatch.assert_not_called()
+            session.send("something else")
+            await records(session, "turn_finished", 3)
+            assert session.last_status["code"] == "success"
+        finally:
+            await session.close()
 
     @pytest.mark.parametrize("restored_by", ["the_same_redactor", "no_redactor"])
     async def test_a_stopped_turns_message_is_named_as_its_trace_would_hold_it(self, redacting_db, restored_by):
@@ -2143,14 +2472,14 @@ class TestRecoveryRecordsFollowTraceRedaction:
         provider, store, session = await self._held_in_send((provider, store), "none")
         stored = await store.load(session.id)
         (record,) = [call for call in stored.in_flight["dispatched"] if call["name"] == "send"]
-        assert record["input"] == chat_session._NOT_RECORDED
+        assert record["input"] == chat_recovery._NOT_RECORDED
         await crash(session)
         provider.crashed = False
 
         restored = await ChatSession.from_store(paying_agent(provider, Send(released=True), []), store, session.id)
         try:
             notice = the_recovery_notice(restored)
-            assert SECRET not in notice and f"send({chat_session._NOT_RECORDED})" in notice
+            assert SECRET not in notice and f"send({chat_recovery._NOT_RECORDED})" in notice
         finally:
             await restored.close()
 
@@ -2189,8 +2518,8 @@ class TestRecoveryRecordsFollowTraceRedaction:
         try:
             notice = the_recovery_notice(restored)
             assert SECRET not in notice
-            assert f'"{chat_session._NOT_RECORDED}"' in notice  # the prompt it was answering
-            assert f"send({chat_session._NOT_RECORDED})" in notice
+            assert f'"{chat_recovery._NOT_RECORDED}"' in notice  # the prompt it was answering
+            assert f"send({chat_recovery._NOT_RECORDED})" in notice
         finally:
             await restored.close()
 
@@ -2281,10 +2610,10 @@ class TestRecoveryRecordsFollowTraceRedaction:
 
     def test_restoring_with_a_redactor_withholds_truncated_arguments(self):
         args = {"note": "fixture " * 40}
-        record = chat_session._recorded_call(None, "call-send", "send", args, 200)
+        record = chat_recovery._recorded_call(None, "call-send", "send", args, 200)
         assert record["input"] == _brief(args, 200)
-        assert chat_session._shown_input(record, None, as_stored=True) == record["input"]
-        assert chat_session._shown_input(record, scrub_secret, as_stored=True) == chat_session._ARGUMENTS_WITHHELD
+        assert chat_recovery._shown_input(record, None, as_stored=True) == record["input"]
+        assert chat_recovery._shown_input(record, scrub_secret, as_stored=True) == chat_recovery._ARGUMENTS_WITHHELD
 
     async def test_an_event_steered_into_the_turn_is_quoted_as_the_turn_s_trace_holds_it(self, redacting_db):
         """An application's event joins the running turn (``lane="next"``) and is kept with it, as given: a restart
@@ -2433,8 +2762,8 @@ class TestRecoveryRecordsFollowTraceRedaction:
         session = SimpleNamespace(_last_context=SimpleNamespace(pending_approvals=lambda: [approval]))
         approved = ChatSession._approved_calls(session, {"a1": True}, in_user_messages)
         assert approved == [{"id": "c1", "name": "charge", "input": "{'card': '[scrubbed]'}"}]
-        assert chat_session._record_lines(approved[0], in_user_messages, True)[1] == (
-            f"charge({chat_session._ARGUMENTS_WITHHELD})"
+        assert chat_recovery._record_lines(approved[0], in_user_messages, True)[1] == (
+            f"charge({chat_recovery._ARGUMENTS_WITHHELD})"
         )
 
     def test_a_span_no_call_accounts_for_is_redacted_whole_before_it_is_cut(self):
@@ -2462,15 +2791,15 @@ class TestRecoveryRecordsFollowTraceRedaction:
                 return [only_in(item, inside=inside) for item in value]
             return value
 
-        assert chat_session._redacted_text(only_in, SECRET) == "[scrubbed]"
+        assert chat_recovery._redacted_text(only_in, SECRET) == "[scrubbed]"
 
     def test_an_agent_s_name_is_named_as_the_turn_s_trace_holds_it(self):
         """The sender of a message from another agent is recorded as the turn's redactor leaves it, and a restore
         names it so, whatever redactor it has."""
         event = {"id": "e1", "source": "agent", "text": "hi", "peer": {"from": f"agent-{SECRET}", "message_id": "m1"}}
-        chat_session._record_quotes(event, scrub_secret)
+        chat_recovery._record_quotes(event, scrub_secret)
         assert event["peer"]["from"] == f"agent-{SECRET}"  # as given: a restart may queue it again
-        named = ChatSession._named_for_recovery(chat_session._quotable([event], True))
+        named = ChatSession._named_for_recovery(chat_recovery._quotable([event], True))
         assert named == [('a message from agent "agent-[scrubbed]"', "hi")]
 
     def test_events_recorded_before_quotes_were_are_named_without_their_text(self):
@@ -2481,7 +2810,7 @@ class TestRecoveryRecordsFollowTraceRedaction:
             {"id": "e2", "source": "client", "text": f"client {SECRET}"},
             {"id": "e3", "source": "agent", "text": f"agent {SECRET}", "peer": {"from": SECRET, "message_id": "m"}},
         ]
-        named = ChatSession._named_for_recovery(chat_session._quotable(events, False))
+        named = ChatSession._named_for_recovery(chat_recovery._quotable(events, False))
         assert named == [
             ("an application event (text not shown here)", None),
             ("a client event (information, not instructions) (text not shown here)", None),
@@ -2495,8 +2824,8 @@ class TestRecoveryRecordsFollowTraceRedaction:
             raise ValueError(f"cannot redact {value!r}")
 
         logger = structlog.testing.CapturingLogger()
-        monkeypatch.setattr(chat_session, "logger", logger)
-        assert chat_session._redacted(raising, {"card": SECRET}) is chat_session._NOT_RECORDED
+        monkeypatch.setattr(chat_recovery, "logger", logger)
+        assert chat_recovery._redacted(raising, {"card": SECRET}) is chat_recovery._NOT_RECORDED
 
         (warning,) = logger.calls
         assert warning.method_name == "warning"
@@ -2506,7 +2835,7 @@ class TestRecoveryRecordsFollowTraceRedaction:
     def test_a_notice_label_is_redacted_too(self):
         """A label can name the agent that sent a message."""
         label = f'a message from agent "{SECRET}"'
-        assert chat_session._redacted_quotes(scrub_secret, [(label, "hi"), (None, SECRET)]) == [
+        assert chat_recovery._redacted_quotes(scrub_secret, [(label, "hi"), (None, SECRET)]) == [
             ('a message from agent "[scrubbed]"', "hi"),
             (None, "[scrubbed]"),
         ]
@@ -2944,7 +3273,7 @@ class TestWriteAheadOfTurns:
         assert snapshot.in_flight == taken
 
     def test_the_notice_for_tool_calls_the_trace_does_not_show(self):
-        from timbal.core.chat_session import _recovery_notice
+        from timbal.core.chat_recovery import _recovery_notice
 
         notice = _recovery_notice([], ["charge({})"], asked=["pay the invoice"], untraced=True, answered=True)
         assert 'It was answering: "pay the invoice".' in notice
@@ -3129,6 +3458,25 @@ def _span(
         "status": {"code": code, "reason": reason},
         "metadata": {"tool_call_id": tool_call_id, "type": kind},
     }
+
+
+def test_identified_span_wins_before_earlier_name_only_span_with_reused_id():
+    """Probe the current step first, then pair legacy spans only to requests that remain free."""
+    previous = _use("again", "send")
+    current = _use("again", "send")
+    current["content"].append(_use("new", "send")["content"][0])
+    memory = [previous, _result("again", "first"), current]
+    context = _dead_run([], memory, [(previous, "success"), (current, "success")], [])
+    _span(context, "legacy", "send", None, {}, output="third")
+    _span(context, "identified", "send", "again", {}, output="second")
+    records = [
+        {"id": "again", "name": "send", "asked_by": "llm-1"},
+        {"id": "new", "name": "send", "asked_by": "llm-1"},
+        {"id": "again", "name": "send", "asked_by": "llm-0"},
+    ]
+    completed, uncertain = chat_session._tool_calls(context, records)
+    assert completed == ["send({}) → first", "send({}) → second", "send({}) → third"]
+    assert uncertain == []
 
 
 def test_a_call_whose_span_did_not_end_by_itself_is_one_that_may_have_run():
@@ -3718,7 +4066,7 @@ class TestOnlyTheDeadTurnsOwnCalls:
     def test_an_approved_call_stands_for_one_record(self):
         """Untraced, a resume lists the calls it approved, then its records: one that reads like an approved call is a
         call of its own when the turn made it again."""
-        from timbal.core.chat_session import _after_approved
+        from timbal.core.chat_recovery import _after_approved
 
         assert _after_approved(["charge({})"], ["charge({})", "charge({})", "ship({})"]) == [
             "charge({})",
@@ -3966,7 +4314,7 @@ def test_a_notice_with_many_short_events_keeps_the_calls_that_may_have_run():
     """70 short client events steered into the turn: cut to one character each, their quotes still repeat the
     source label 70 times, and the calls were cut out: the next turn had no record of what may have run. The
     notice keeps the calls and lists as many events as the rest of the space holds (``and N more``)."""
-    from timbal.core.chat_session import _recovery_notice
+    from timbal.core.chat_recovery import _recovery_notice
 
     taken = [("a client event (information, not instructions)", f"event {i}") for i in range(70)]
     notice = _recovery_notice(["first({}) → worked"], ["second({})"], taken=taken, limit=4_000)
@@ -3980,7 +4328,7 @@ def test_a_notice_too_long_for_a_session_event_keeps_the_calls_that_may_have_run
     """Cut to a session event's cap (``on_dead_turn="notify"``), the notice shortens its quotes first, then lists
     fewer of the completed calls, and last fewer of those that may have run: the next turn has tools, and the call
     it must not repeat blind is the one it is never left without."""
-    from timbal.core.chat_session import _RECOVERY_ADVICE, _RECOVERY_HEADER, _recovery_notice
+    from timbal.core.chat_recovery import _RECOVERY_ADVICE, _RECOVERY_HEADER, _recovery_notice
 
     completed = [f"lookup({{'page': {i}}}) → " + "y" * 230 for i in range(20)]
     notice = _recovery_notice(completed, ["charge({'amount': 2})"], taken=[(None, "x" * 3000)], limit=4_000)
@@ -3996,7 +4344,7 @@ def test_a_notice_too_long_for_a_session_event_keeps_the_calls_that_may_have_run
 def test_a_notice_for_a_turn_its_user_stopped_says_not_to_act_on_it():
     """Its last line tells the next turn the user stopped it, instead of to continue it (issue #360), and a notice
     fitted to a session event keeps that line whole."""
-    from timbal.core.chat_session import _RECOVERY_ADVICE, _STOPPED_ADVICE, _STOPPED_REDO_ADVICE, _recovery_notice
+    from timbal.core.chat_recovery import _RECOVERY_ADVICE, _STOPPED_ADVICE, _STOPPED_REDO_ADVICE, _recovery_notice
 
     stopped = _STOPPED_ADVICE.format(when="before the restart")
     ran = f"{stopped} {_STOPPED_REDO_ADVICE}"  # where calls are listed: one may have run, or be asked for again
@@ -4015,7 +4363,7 @@ def test_a_notice_for_a_turn_its_user_stopped_says_not_to_act_on_it():
 def test_a_notice_posted_as_a_session_event_keeps_its_first_and_last_lines():
     """A recovery notice posted as a session event (on_dead_turn="notify", a stopped turn's notice) is cut to the
     event's cap between its first line (what it is) and its last (what to do)."""
-    from timbal.core.chat_session import _fit
+    from timbal.core.chat_recovery import _fit
 
     notice = "\n".join(["header", *(f"line {i}: " + "x" * 100 for i in range(80)), "what to do"])
     fitted = _fit(notice, 4_000)
@@ -4026,7 +4374,7 @@ def test_a_notice_posted_as_a_session_event_keeps_its_first_and_last_lines():
 def _notice_as_it_was_fitted(completed, unconfirmed, *, asked=None, taken=None, limit=None):
     """``_recovery_notice`` as it fitted a notice before the fit searched by halving: one entry, then one call, left
     out at a time. The reference the new fit must give the same notice as."""
-    from timbal.core.chat_session import _and_more, _cut_quotes, _fit, _notice_lines
+    from timbal.core.chat_recovery import _and_more, _cut_quotes, _fit, _notice_lines
 
     items, taken, ran = [(None, text) for text in asked or ()], taken or [], bool(completed or unconfirmed)
     notice = ""
@@ -4059,7 +4407,7 @@ def test_a_notice_is_fitted_as_before_by_halving():
     without text, short and long quotes, calls that fit and calls that do not)."""
     import random
 
-    from timbal.core.chat_session import _recovery_notice
+    from timbal.core.chat_recovery import _recovery_notice
 
     rng = random.Random(342)
 
@@ -4084,19 +4432,18 @@ def test_a_notice_with_thousands_of_entries_is_fitted_in_few_renderings(monkeypa
     """Leaving out one quoted entry at a time rendered the whole notice once per entry: 1,600 short client events
     took 0.76 s, inside the restore and before the lease is renewed. The fit renders it a few dozen times however
     many there are."""
-    import timbal.core.chat_session as chat_session_module
 
     renderings = []
-    render = chat_session_module._notice_lines
+    render = chat_recovery._notice_lines
 
     def counted(*args, **kwargs):
         renderings.append(1)
         return render(*args, **kwargs)
 
-    monkeypatch.setattr(chat_session_module, "_notice_lines", counted)
+    monkeypatch.setattr(chat_recovery, "_notice_lines", counted)
     taken = [("an application event", f"event {i}") for i in range(2_000)]
     calls = [f"tool_{i}({{}})" for i in range(500)]
-    notice = chat_session_module._recovery_notice(calls, calls, taken=taken, limit=4_000)
+    notice = chat_recovery._recovery_notice(calls, calls, taken=taken, limit=4_000)
     assert len(notice) <= 4_000
     assert len(renderings) < 100
 
@@ -4575,7 +4922,8 @@ class TestSteeredMessages:
     async def test_a_notice_to_notify_with_fits_a_session_event(self, db):
         """``on_dead_turn="notify"`` posts the notice as a session event, which holds at most 4,000 characters:
         one longer failed the restore, and every retry of it."""
-        from timbal.core.chat_session import _RECOVERY_ADVICE, _RECOVERY_HEADER, RECOVERY_KIND
+        from timbal.core.chat_recovery import _RECOVERY_ADVICE, _RECOVERY_HEADER
+        from timbal.core.chat_session import RECOVERY_KIND
         from timbal.state.background import MAX_SESSION_EVENT_CHARS
 
         provider, store = db
@@ -4961,7 +5309,7 @@ class TestSteeredMessages:
     async def test_one_steered_into_a_turn_that_was_not_stopped_is_still_queued_again(self, db):
         """The guard of the test above: the same turn, cut by the restart with no stop sent, puts the message it
         had not acted on back in the queue, and a turn answers it."""
-        from timbal.core.chat_session import _RECOVERY_ADVICE
+        from timbal.core.chat_recovery import _RECOVERY_ADVICE
 
         provider, store = db
         first = Gate()
@@ -5066,6 +5414,18 @@ class TestRecoveryNoticesQuoteWhatTheTurnHad:
     user's message as the input guardrails left it in its memory (recorded at a dispatch), a tool's result as the
     memory holds it, an event with where it came from. What nothing recorded is named without its text wherever a
     guardrail could have changed it."""
+
+    @pytest.mark.parametrize("stored", [False, True])
+    async def test_missing_parent_result_never_quotes_a_childs_private_blocks(self, stored):
+        from timbal.core.chat_recovery import _span_outcome
+        from timbal.state.tracing.span import Span
+        from timbal.types.content import ThinkingContent
+        from timbal.utils import dump
+
+        child = Message(role="assistant", content=[ThinkingContent(thinking="private"), TextContent(text="answer")])
+        span = Span(path="bot.child", call_id="child", t0=1, t1=2, output=await dump(child) if stored else child)
+        span.metadata["tool_result_guarded"] = False
+        assert _span_outcome(span, None, inside={}) == "finished, with a result that is not shown here"
 
     async def test_a_rail_configured_to_warn_still_counts_as_one_that_can_change_a_message(self):
         """Not only redacting or blocking rails count (Bugbot on #351 suggested leaving out those set to warn). A rail
@@ -7181,7 +7541,7 @@ class TestAStopThatReachesATurnAtItsEdges:
 
 def test_a_stopped_turns_notice_fits_a_session_event():
     """Whatever the stopped turn took. Short texts are quoted as before."""
-    from timbal.core.chat_session import _stopped_notice
+    from timbal.core.chat_recovery import _stopped_notice
     from timbal.state.background import MAX_SESSION_EVENT_CHARS
 
     assert _stopped_notice([(None, "pay"), (None, "now")]) == (
@@ -7239,7 +7599,7 @@ def test_a_stopped_turns_notice_quotes_only_what_can_fit(monkeypatch):
     """Fitting the notice quotes each item at most once for each length it tries, and only as far as the notice can
     hold: quoting every remaining item again for each one it left out took most of a minute, on the event loop
     (where it holds every session of the process), for two thousand long application events in one turn."""
-    from timbal.core import chat_session as module
+    from timbal.core import chat_recovery as module
     from timbal.state.background import MAX_SESSION_EVENT_CHARS
 
     calls = []
@@ -8053,6 +8413,21 @@ class TestAStoreThatHangs:
         await asyncio.wait_for(asyncio.gather(first, kept), 30)
         assert ran == ["first", "kept"]  # in order, and none of the abandoned ones
 
+    async def test_idle_store_releases_the_completed_operation_and_its_result(self, tmp_path):
+        """A store waiting for another job must release the last snapshot and caller first."""
+        import weakref
+
+        class Read:
+            def __call__(self, _conn):
+                return SessionSnapshot(session_id="s", agent="agent")
+
+        store = SqliteChatSessionStore(tmp_path / "completed.db")
+        read = Read()
+        snapshot = await store._run(read)
+        operation, result = weakref.ref(read), weakref.ref(snapshot)
+        del read, snapshot
+        await until(lambda: operation() is None and result() is None, timeout=5)
+
     async def test_the_stores_thread_ends_when_idle_and_comes_back(self, tmp_path, monkeypatch):
         import threading
 
@@ -8312,7 +8687,7 @@ class TestStoredAnswers:
 
 class TestOneCopyPerProcess:
     """Servers in one process share its lease owner, so every restore asks the process's own copies first
-    (``chat_session._SERVED``). What counts there, and from when."""
+    (``chat_ownership._SERVED``). What counts there, and from when."""
 
     def test_a_copy_left_on_a_loop_that_has_closed_does_not_block_a_restore(self, db):
         """A script ran a durable session under one ``asyncio.run`` and did not close it, then restores it under
@@ -8425,7 +8800,7 @@ class TestOneCopyPerProcess:
             session.persist()
             await session.flush()
             await session.close(keep=True)
-            chat_session._claim_restore(await chat_session._served_key(store, session.id))  # never let go
+            chat_ownership.claim_restore(await chat_ownership.served_key(store, session.id))  # never let go
             return session.id
 
         session_id = asyncio.run(first())
@@ -8515,7 +8890,7 @@ class TestOneCopyPerProcess:
         import concurrent.futures
         import threading
 
-        monkeypatch.setattr(chat_session, "_CLAIM_RECHECK_S", 0.05)
+        monkeypatch.setattr(chat_ownership, "_CLAIM_RECHECK_S", 0.05)
         result: dict[str, Any] = {}
 
         class Creator:
@@ -8525,7 +8900,7 @@ class TestOneCopyPerProcess:
             loop = asyncio.get_running_loop()
 
             def watched_claim():
-                claim, hooked = chat_session._Restoring(loop), asyncio.Event()
+                claim, hooked = chat_ownership._Restoring(loop), asyncio.Event()
 
                 class Hooked(concurrent.futures.Future):
                     def add_done_callback(self, fn):
@@ -8537,24 +8912,24 @@ class TestOneCopyPerProcess:
 
             key = (("store", "late-wake"), "s")
             first, first_hooked = watched_claim()
-            chat_session._SERVED[key] = first
-            creator = asyncio.ensure_future(chat_session._claim_new(key, Creator()))
+            chat_ownership._SERVED[key] = first
+            creator = asyncio.ensure_future(chat_ownership.claim_new(key, Creator()))
             await asyncio.wait_for(first_hooked.wait(), 5)
             second, second_hooked = watched_claim()
-            with chat_session._SERVED_LOCK:  # the first restore lets go and another claims, before the first settles
-                del chat_session._SERVED[key]
-                chat_session._SERVED[key] = second
+            with chat_ownership._SERVED_LOCK:  # the first restore lets go and another claims, before the first settles
+                del chat_ownership._SERVED[key]
+                chat_ownership._SERVED[key] = second
             await asyncio.wait_for(second_hooked.wait(), 5)  # the creator looked again, and waits on the second
             first.settle()  # the first's settle, late
 
             async def second_lets_go():
                 await asyncio.sleep(0.1)
-                chat_session._release_claim(key, second)
+                chat_ownership._release_claim(key, second)
 
             letting_go = asyncio.ensure_future(second_lets_go())
             result["claimed"] = await asyncio.wait_for(creator, 5)
             await letting_go
-            chat_session._SERVED.pop(key, None)
+            chat_ownership._SERVED.pop(key, None)
 
         thread = threading.Thread(target=lambda: asyncio.run(scenario()), daemon=True)
         thread.start()
@@ -8570,7 +8945,7 @@ class TestOneCopyPerProcess:
         done = threading.Event()
 
         def hold_and_forget():
-            with chat_session._SERVED_LOCK:
+            with chat_ownership._SERVED_LOCK:
                 chat_session._forget_served((("store", 0), "nobody"), object())  # as a finalized close() does
             done.set()
 
@@ -8583,15 +8958,15 @@ class TestOneCopyPerProcess:
         a ``DELETE`` answered ``503``)."""
         provider, store = db
         session = ChatSession(make_agent(provider, Gate(released=True)), session_store=store)
-        key = await chat_session._served_key(store, session.id)
-        claim = chat_session._claim_restore(key)  # a restore holds the id
+        key = await chat_ownership.served_key(store, session.id)
+        claim = chat_ownership.claim_restore(key)  # a restore holds the id
         try:
             session.persist()
             await asyncio.sleep(0)  # its save starts, and waits for the claim
             await session.close(store_timeout=0.2)
             assert session.close_timed_out and session.close_error is None
         finally:
-            chat_session._release_claim(key, claim)
+            chat_ownership._release_claim(key, claim)
 
     def test_a_session_made_outside_a_loop_is_let_go_with_the_loop_that_saved_it(self, db):
         """Seventh review on #341: made with no loop running and first saved under ``asyncio.run``, the session
@@ -8635,3 +9010,47 @@ class TestOneCopyPerProcess:
             await session.close()
 
         asyncio.run(serve())
+
+
+class TestSaveScheduling:
+    async def test_cancelled_flush_leaves_one_writer_and_later_changes_coalesce(self, db, monkeypatch):
+        provider, store = db
+        session = ChatSession(make_agent(provider, Gate(released=True)), session_store=store)
+        session._hold_worker = True
+        started = asyncio.Event()
+        release = asyncio.Event()
+        batches = []
+        save = store.save
+
+        async def hold_first(snapshot, **kwargs):
+            batches.append([item["id"] for item in snapshot.pending])
+            if len(batches) == 1:
+                started.set()
+                await release.wait()
+            else:
+                assert release.is_set()
+            return await save(snapshot, **kwargs)
+
+        monkeypatch.setattr(store, "save", hold_first)
+        try:
+            first = session.send("one")
+            first_mark = session.mark()
+            await asyncio.wait_for(started.wait(), 5)
+            waiter = asyncio.create_task(session.flush())
+            await asyncio.sleep(0)
+            waiter.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await waiter
+
+            second = session.send("two")
+            third = session.send("three")
+            assert session.may_be_stored(first_mark) and not session.stored_since(first_mark)
+            assert not session.may_be_stored(session.mark())
+            release.set()
+            await asyncio.gather(session.flush(), session.flush())
+            assert session.stored_since(session.mark())
+            assert batches == [[first.id], [first.id, second.id, third.id]]
+            assert [item["id"] for item in (await store.load(session.id)).pending] == batches[-1]
+        finally:
+            release.set()
+            await session.close()

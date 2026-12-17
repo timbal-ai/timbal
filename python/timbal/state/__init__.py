@@ -294,7 +294,9 @@ def suspend(
 
     Resume by calling the runnable again with the original run as ``parent_id``
     and ``resume={suspension_id: value}``. The handler re-executes from the top
-    and this call returns ``value``.
+    and this call returns ``value``. With a provider that implements ``claim_interaction``,
+    only the first run to claim a pending question gets its value. A competing run
+    stops here with reason ``interaction_already_claimed``.
 
     To cancel instead of answering, resume with ``Cancel(reason=...)``: the run
     terminates (status ``cancelled`` / reason ``cancelled``) and this call never
@@ -318,7 +320,7 @@ def suspend(
 
     Raises:
         Suspend: on the first (un-resumed) pass.
-        RunCancelled: if resumed with a ``Cancel`` value.
+        RunCancelled: if another run claimed this pending question or if resumed with a ``Cancel`` value.
         RuntimeError: if called outside a run context.
     """
     from ..errors import RunCancelled, Suspend
@@ -334,6 +336,11 @@ def suspend(
     resume_values = run_context._resume_values
     if suspension_id in resume_values:
         run_context._used_resume_ids.add(suspension_id)
+        origin = run_context._question_origin(suspension_id)
+        if origin is not None and not run_context._tracing_provider.claim_interaction(
+            origin, suspension_id, str(run_context.id)
+        ):
+            raise RunCancelled("Another run already claimed this answer.", reason="interaction_already_claimed")
         value = resume_values[suspension_id]
         if isinstance(value, Cancel):
             raise RunCancelled(value.reason or "Run cancelled by user.")

@@ -151,6 +151,25 @@ async def test_a_trimmed_history_stays_in_step_as_the_turn_goes_on(store, tmp_pa
 
 
 @pytest.mark.parametrize("store", STORES)
+async def test_budget_retry_after_trim_keeps_the_same_history_in_both_stores(store, tmp_path):
+    """The discarded assistant reply must leave neither a message nor a serialized placeholder."""
+    from timbal.types.content import ThinkingContent
+
+    provider = tracing(store, tmp_path)
+    empty = Message(role="assistant", content=[ThinkingContent(thinking="draft")], stop_reason="max_tokens")
+    agent, editing, seen = editing_agent(trim, provider, ["Paris", empty, "answer", "done"])
+    agent.max_tokens = 1000
+    first = await turn(agent, provider, None, "Where?")
+    editing.append(True)
+    second = await turn(agent, provider, first.run_id, "next")
+    assert second.metadata["max_tokens_retry"] == {"from": 1000, "to": 4000}
+    assert root_span()._memory_dump == await dump(root_span().memory)
+    editing.clear()
+    await turn(agent, provider, second.run_id, "again")
+    assert seen == ["Where?", "next", "next", "next | answer | again"]
+
+
+@pytest.mark.parametrize("store", STORES)
 async def test_the_turns_own_prompt_edited_in_place(store, tmp_path):
     """The override redacts the prompt the caller passed as a ``Message``: the stored turn holds it redacted (the
     message's dump was cached before the override ran)."""
@@ -318,3 +337,92 @@ async def test_an_override_that_changes_nothing_stores_the_history_as_it_is(stor
     second = await turn(agent, provider, first.run_id, "next")
     await turn(agent, provider, second.run_id, "again")
     assert seen == ["Where?", "Where? | Paris | next", "Where? | Paris | next | ok | again"]
+
+
+@pytest.mark.parametrize("store", STORES)
+async def test_history_edits_are_local_to_a_branch(store, tmp_path):
+    provider = tracing(store, tmp_path)
+    agent, editing, seen = editing_agent(edit_in_place, provider, ["Paris", "ok", "end", "end"])
+    first = await turn(agent, provider, None, "Where?")
+    editing.append(True)
+    branch = await turn(agent, provider, first.run_id, "next")
+    editing.clear()
+    await turn(agent, provider, branch.run_id, "again")
+    await turn(agent, provider, first.run_id, "sibling")
+    assert seen[-2:] == ["Where? | Lyon | next | ok | again", "Where? | Paris | sibling"]
+
+
+async def test_local_turn_does_not_store_trace_attachments_but_can_return_them(tmp_path, monkeypatch):
+    from timbal.types.content import FileContent
+    from timbal.types.file import File
+
+    path = tmp_path / "notes.txt"
+    path.write_text("notes")
+    notes = Message(role="user", content=[FileContent(file=File(str(path)))])
+    persisted = []
+
+    async def unavailable(file):
+        persisted.append(file)
+        raise OSError("storage unavailable")
+
+    monkeypatch.setattr(File, "persist", unavailable)
+    agent, editing, _ = editing_agent(lambda span: span.memory.append(notes), None, ["done"])
+    editing.append(True)
+    assert (await turn(agent, None, None, "Read notes")).output.collect_text() == "done"
+    assert not persisted
+
+    async def restored(file):
+        persisted.append(file)
+        return "stored.txt"
+
+    monkeypatch.setattr(File, "persist", restored)
+    tool = Tool(name="notes", handler=lambda: notes, tracing_provider=None)
+    out = await tool().collect()
+    assert out.model_dump()["output"]["content"][0]["file"] == "stored.txt"
+    assert persisted == [notes.content[0].file]
+
+
+@pytest.mark.parametrize("store", STORES)
+@pytest.mark.parametrize("start", [True, False], ids=["turn_start", "between_steps"])
+async def test_compactor_receives_its_answer_before_the_model(store, start, tmp_path):
+    from timbal.state import suspend
+    from timbal.types.events import InteractionEvent
+
+    provider = tracing(store, tmp_path)
+    log, asking = [], []
+
+    def compact(memory):
+        if asking and (start or any(message.role == "tool" for message in memory)):
+            log.append((render(memory), suspend({"question": "Compact?"})))
+            asking.clear()
+        return memory
+
+    def lookup(key):
+        return Message(role="assistant", content=[ToolUseContent(id=key, name="lookup", input={"key": key})])
+
+    answers = iter(["hi", "done"] if start else [lookup("a"), lookup("b"), "done"])
+
+    def model(_messages):
+        log.append("model")
+        return next(answers)
+
+    agent = Agent(
+        name="bot",
+        model=TestModel(handler=model),
+        tools=[Tool(name="lookup", handler=lambda key: key)],
+        memory_compaction=compact,
+        memory_compaction_ratio=0,
+        tracing_provider=provider,
+    )
+    parent = (await turn(agent, provider, None, "hello")).run_id if start else None
+    asking.append(True)
+    set_run_context(RunContext(parent_id=parent, tracing_provider=provider))
+    events = [event async for event in agent(prompt="next")]
+    question = next(event for event in events if isinstance(event, InteractionEvent))
+    assert events[-1].status.reason == "input_required"
+    log.clear()
+    set_run_context(RunContext(parent_id=events[-1].run_id, tracing_provider=provider))
+    resumed = await agent(prompt="next", resume={question.interaction_id: "yes"}).collect()
+    assert resumed.status.code == "success"
+    expected = "hello | hi | next" if start else "next | lookup({'key': 'a'}) | a"
+    assert log == [(expected, "yes"), "model"]
