@@ -360,6 +360,40 @@ async def test_later_step_mutated_a_completed_result_before_pause(provider, kind
     assert trace.get_path("flow.take")[0].input == {"batch": expected}
 
 
+@pytest.mark.parametrize("kind", ["approval", "question"])
+@pytest.mark.parametrize("case", ["rounded", "cycle"])
+async def test_completed_input_checked_before_mutation(provider, kind, case):
+    effects = []
+
+    def issue(batch: dict):
+        effects.append(batch["rows"].pop())
+        return {"payload": []}
+
+    def amend(data: dict):
+        if case == "cycle":
+            data["payload"].append(data["payload"])
+        return "ready"
+
+    def confirm():
+        if kind == "question":
+            suspend({"q": "Proceed?"})
+        effects.append(get_run_context().step_span("issue").input["batch"]["rows"][0])
+
+    amount = 1.123456789012 if case == "rounded" else 1.0
+    flow = Workflow(name="flow", tracing_provider=provider)
+    flow.step(issue, batch=lambda: {"rows": [amount]})
+    flow.step(amend, data=lambda: get_run_context().step_span("issue").output)
+    flow.step(Tool(handler=confirm, requires_approval=kind == "approval"), depends_on=["amend"])
+    first = await flow().collect()
+    assert first.status.code == "cancelled" and answers(first).keys() == {"confirm"}
+    result = await flow(parent_id=first.run_id, resume={answers(first)["confirm"]: True}).collect()
+    if case == "rounded":
+        assert result.status.reason == "workflow_resume_unavailable" and effects == [amount]
+    else:
+        assert result.status.code == "success" and effects == [amount, amount]
+        assert get_run_context()._trace.get_path("flow.issue")[0].output == {"payload": []}
+
+
 async def test_an_explicit_resume_cannot_restart_steps_when_the_parent_is_missing():
     effects = []
     provider = InMemoryTracingProvider.configured(_storage={})

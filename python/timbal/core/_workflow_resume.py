@@ -33,23 +33,32 @@ def _same_json(value: Any, stored: Any) -> bool:
 
 
 def _plain_json(value: Any) -> bool:
-    """A mutable tree must survive the trace serializer without coercion."""
+    """Check that the frozen snapshot survives a JSON round trip without changing types."""
     kind = type(value)
     if kind is dict:
         return all(type(k) is str and _plain_json(v) for k, v in value.items())
     if kind is list:
         return all(_plain_json(v) for v in value)
     if kind is float:
-        return math.isfinite(value) and _dump_sync(value) == value
+        return math.isfinite(value)
     return kind in (str, bool, int) or value is None
 
 
-def _reusable(value: Any, snapshot: Any) -> bool:
-    # Downstream steps can edit a list or dict shared with an earlier span. Its trace snapshot
-    # still records the original value. Never use this relaxed check across a redaction boundary.
-    if type(value) in (dict, list) and type(value) is type(snapshot):
-        return _plain_json(value) and _plain_json(snapshot)
-    return _same_json(value, snapshot)
+def _reusable(span: Span) -> bool:
+    # Mutable values were compared with their snapshots at capture. Never traverse the live
+    # containers here: a handler can empty a shared list or even introduce a cycle.
+    if getattr(span, "_workflow_lossy", False) or not _plain_json(span._input_dump):
+        return False
+    output = span.output
+    if type(output) in (dict, list):
+        return type(output) is type(span._output_dump) and _plain_json(span._output_dump)
+    if type(output) is Message:
+        try:
+            # Read live blocks without using the cached dump or persisting files.
+            output = _dump_sync(Message.serialize(output))
+        except (_NeedsAsync, TypeError, ValueError):
+            return False
+    return _same_json(output, span._output_dump)
 
 
 def _graph(steps: dict) -> list:
@@ -81,29 +90,18 @@ def record_progress(context: RunContext, workflow: Workflow, statuses: dict[str,
     messages = []
     # A missing or lossy result makes the whole checkpoint unsafe.
     root.metadata["workflow_progress"] = None
-    if not _reusable(root.input, root._input_dump):
+    if getattr(root, "_workflow_lossy", False) or not _plain_json(root._input_dump):
         return
     for name in completed:
-        if not statuses[name].reusable:
-            return
         span = by_path.get(steps[name]._path)
         # An audit-only span omits the result a dependent step would need.
         if span is None or span.status.code != "success" or span._trace_view is not None:
             return
-        # Tag actual Message outputs. A tool can also return an ordinary dict with role and content.
-        output = span.output
-        if type(output) is Message:
+        if not _reusable(span):
+            return
+        # A tool can also return an ordinary dict with role and content.
+        if type(span.output) is Message:
             messages.append(name)
-            try:
-                # Read live blocks without using the cached dump or persisting files.
-                if not _same_json(_dump_sync(Message.serialize(output)), span._output_dump):
-                    return
-            except (_NeedsAsync, TypeError, ValueError):
-                return
-        elif not _reusable(output, span._output_dump):
-            return
-        if not _reusable(span.input, span._input_dump):
-            return
         calls[name] = span.call_id
     progress = {"graph": _graph(steps), "completed": calls}
     if messages:

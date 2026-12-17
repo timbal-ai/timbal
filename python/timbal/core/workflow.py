@@ -31,11 +31,10 @@ class StepState(Enum):
 
 
 class StepStatus:
-    __slots__ = ("state", "done", "error", "signal", "reusable", "_waiter")
+    __slots__ = ("state", "done", "error", "signal", "_waiter")
 
     def __init__(self) -> None:
         self.state: StepState = StepState.PENDING
-        self.reusable = True
         self.done = False
         self._waiter: asyncio.Event | None = None
         self.error: dict[str, Any] | None = None
@@ -400,16 +399,6 @@ class Workflow(Runnable):
                             status.error = event.error
                             status.finish()
                             return
-
-                        # A dependent can mutate the live result. Check the original snapshot now,
-                        # then validate JSON types and redaction only if the workflow actually pauses.
-                        status.reusable = True
-                        if type(event.output) in (dict, list):
-                            try:
-                                status.reusable = event.output == event._output_dump
-                            except Exception:
-                                # A custom value can refuse equality. It still works in a live workflow.
-                                status.reusable = False
 
                     handler_events = None
                     iteration += 1

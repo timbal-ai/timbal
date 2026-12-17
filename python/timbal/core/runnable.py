@@ -279,6 +279,17 @@ def _step_dependencies(fn: Any) -> list[str]:
     return list(dependencies)
 
 
+def _check_workflow_snapshot(span: Span, value: Any, snapshot: Any) -> None:
+    """Remember lossy serialization before a handler or dependent can mutate the live value."""
+    try:
+        if value == snapshot:
+            return
+    except Exception:
+        # A custom value can refuse equality. It still works in a live workflow.
+        pass
+    span._workflow_lossy = True
+
+
 def _collector_output_on_interrupt(collector: Any) -> Any:
     """Best-effort partial output when the handler async generator stops abruptly.
 
@@ -1954,6 +1965,10 @@ class Runnable(ABC, BaseModel):
             # Preserve the arguments before validation and any approval override.
             raw = span.input = await self._resolve_input_params(kwargs)
             span._input_dump = await dump_trace(raw)
+            if raw and (
+                self.previous_steps is not None or (call.parent_id is None and span.metadata.get("type") == "Workflow")
+            ):
+                _check_workflow_snapshot(span, raw, span._input_dump)
             try:
                 # Pydantic yields field pairs. Passing the model directly probes a possibly user-defined keys field.
                 params = dict(iter(self.params_model.model_validate(raw)))
@@ -2073,6 +2088,8 @@ class Runnable(ABC, BaseModel):
                 await (hook if deadline is None else _await_until(hook, deadline, self._path, timeout))
                 invalidate_message_dump_caches(span.output)
             span._output_dump = await dump(span.output)
+            if self.previous_steps is not None and type(span.output) in (dict, list):
+                _check_workflow_snapshot(span, span.output, span._output_dump)
         except BaseException as err:
             closed = isinstance(err, GeneratorExit)
             await _stop_call(span, ctx, err, collector)
