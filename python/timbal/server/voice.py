@@ -1382,6 +1382,8 @@ def build_voice_session(
         session_kwargs["adaptive_tempo"] = merged.adaptive_tempo
     if merged.backchannel is not None and merged.backchannel.enabled:
         session_kwargs["backchannel"] = merged.backchannel
+    if merged.digit_readback_lengths:
+        session_kwargs["digit_readback_lengths"] = merged.digit_readback_lengths
     if merged.pronunciations:
         session_kwargs["pronunciations"] = merged.pronunciations
     if greeting is not None:

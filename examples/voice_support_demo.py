@@ -83,6 +83,7 @@ def demo_voice_config(model: str | None = None) -> dict[str, Any]:
         # Start the first spoken clause at a comma once it has four words, so a
         # long one-sentence reply is not held until its period.
         "first_flush_min_words": 4,
+        "digit_readback_lengths": [9],
         "filler": {"enabled": True, "soft_timeout_secs": 0.8, "message": "Un momento."},
         "hangup_grace_secs": 1.2,
         "entity_patience": True,
@@ -130,8 +131,25 @@ def reset_demo_store() -> None:
     _BAGS.clear()
 
 
+# The demo's 100x series. Match a whole spoken ID, never a guess inside a
+# garbled sentence, and let the store decide whether that order exists.
+_SPOKEN_IDS = {
+    f"{prefix} {unit}": str(1000 + digit)
+    for prefix, words in (
+        ("mil", "uno dos tres cuatro cinco seis siete ocho nueve"),
+        ("mil", "u dos tres quatre cinc sis set vuit nou"),
+        ("one thousand", "one two three four five six seven eight nine"),
+        ("one thousand and", "one two three four five six seven eight nine"),
+    )
+    for digit, unit in enumerate(words.split(), 1)
+}
+
+
 def _norm_id(order_id: str) -> str:
-    return "".join(ch for ch in str(order_id) if ch.isdigit()) or str(order_id).strip()
+    raw = str(order_id).strip()
+    digits = "".join(ch for ch in raw if ch.isdigit())
+    spoken = " ".join(raw.casefold().strip(".,!?").split())
+    return digits or _SPOKEN_IDS.get(spoken, raw)
 
 
 async def lookup_order(order_id: str) -> str:

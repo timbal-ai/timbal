@@ -271,3 +271,83 @@ def test_the_agent_sets_it_and_a_caller_hello_cannot():
     assert session.pronunciations == SPANISH
     session, _ = build_voice_session(agent, VoiceConfig(stt_provider="elevenlabs"), {"pronunciations": SPANISH})
     assert session.pronunciations is None
+
+
+@pytest.mark.parametrize("streaming", [True, False])
+@pytest.mark.parametrize(
+    ("caller", "reply", "spoken"),
+    [
+        ("Repite literalmente: 912345678.", "912345678.", "nueve uno dos, tres cuatro cinco, seis siete ocho."),
+        ("¿Qué número es?", "Es 012345678.", "Es cero uno dos, tres cuatro cinco, seis siete ocho."),
+        ("Repeteix el número.", "012345678.", "zero u dos, tres quatre cinc, sis set vuit."),
+        ("Quin número és?", "És 012 345 678.", "És zero u dos, tres quatre cinc, sis set vuit."),
+        ("Repeat the number.", "012345678.", "zero one two, three four five, six seven eight."),
+        ("What is it?", "It is 012-345-678.", "It is zero one two, three four five, six seven eight."),
+    ],
+)
+async def test_digit_readback_only_changes_synthesis(streaming, caller, reply, spoken):
+    import asyncio
+
+    tts = StreamingMockTTS() if streaming else MockTTS()
+    session = make_session([reply], tts=tts, language="en", reply_language="follow", digit_readback_lengths=[9])
+    async with asyncio.timeout(5):
+        await session._run_turn(caller)
+    sent = [s for stream in tts.streams for s in stream.fed] if streaming else tts.synthesized_texts
+    assert "".join(sent) == spoken
+    assert session.transcript[-1].text == reply
+    assert session._last_run_context.root_span().memory[-1].collect_text() == reply
+    assert "".join(str(record[0]) for record in session._turn_tts_segment_records) == reply
+    assert [ev.text for ev in drain_events(session) if isinstance(ev, AgentTextDone)] == [reply]
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "1004.",
+        "12/12/2026",
+        "NM012345678",
+        "USD123456789",
+        "123456789 euros",
+        "€ 123456789",
+        "123456789.50",
+        "0,123456789",
+        "123456789%",
+        "https://example.test/123456789",
+        "123456789.example.org",
+        "111 222 333 444",
+        "34 612 345 678",
+        "1234567890",
+        "123 45 6789",
+        "123456789A",
+    ],
+)
+def test_readback_leaves_other_numbers_and_embedded_codes_alone(text):
+    from timbal.voice.pronunciation import read_digits
+
+    assert read_digits(text, [9], "es") == text
+
+
+def test_readback_honors_application_language_and_term_overrides():
+    text = "012345678."
+    assert make_session(["ok"])._voiced(text, reply=True) == text
+    opts = {"digit_readback_lengths": [9]}
+    assert make_session(["ok"], language="fr", **opts)._voiced(text, reply=True) == text
+    pinned = make_session(["ok"], reply_language="ca-ES", **opts)
+    assert pinned._voiced("Es " + text, reply=True).startswith("Es zero u dos,")
+    session = make_session(["ok"], reply_language="follow", pronunciations={"111111111": "especial"}, **opts)
+    session.set_spoken_language("es")
+    assert session._voiced(text, reply=True).startswith("cero uno dos,")
+    assert session._voiced("111111111.", reply=True) == "especial."
+    assert session._voiced(text) == text
+
+
+def test_readback_is_an_agent_setting():
+    assert "digit_readback_lengths" not in CLIENT_SETTABLE_VOICE_FIELDS
+    agent = Agent(name="shop", model=TestModel(responses=["ok"]), tools=[])
+    for lengths in (None, [9]):
+        cfg = VoiceConfig(stt_provider="elevenlabs", digit_readback_lengths=lengths)
+        session, _ = build_voice_session(agent, cfg, {"digit_readback_lengths": [6]})
+        assert session.digit_readback_lengths == lengths
+    for invalid in ([3], [16], [9.5], ["9"], "9", 9):
+        with pytest.raises(ValueError):
+            VoiceConfig(digit_readback_lengths=invalid)
