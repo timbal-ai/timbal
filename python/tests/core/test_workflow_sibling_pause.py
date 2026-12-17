@@ -542,6 +542,54 @@ async def test_unstarted_nested_workflow_can_resume(provider, skipped):
     assert effects == (["issue", "confirm"] if skipped else ["issue", "confirm", "finish"])
 
 
+@pytest.mark.parametrize("old_type", ["subclass", "BillingFlow", "Agent", "Tool"])
+@pytest.mark.parametrize("unfinished", [False, True])
+async def test_reasking_after_a_workflow_type_change_cannot_replay_work(provider, old_type, unfinished, monkeypatch):
+    from timbal.state.tracing.trace import Trace
+
+    class InvoiceFlow(Workflow):
+        pass
+
+    effects = []
+
+    def issue():
+        effects.append("issue")
+
+    def confirm():
+        effects.append("confirm")
+
+    def build(cls=Workflow, **kwargs):
+        flow = cls(name="invoice", tracing_provider=provider, **kwargs).step(issue)
+        return flow.step(Tool(handler=confirm, requires_approval=True), depends_on=["issue"])
+
+    old = build(InvoiceFlow) if old_type == "subclass" else build(metadata={"type": old_type})
+    paused = await old().collect()
+    assert effects == ["issue"] and answers(paused).keys() == {"confirm"}
+
+    # A previous deployment left completed work under a different display name for the runnable type.
+    trace = await provider.get(RunContext(parent_id=paused.run_id, tracing_provider=provider))
+    records = trace.model_dump()
+    root = records[0]
+    root["metadata"].pop("workflow_progress")
+    if unfinished:
+        root.update(status=None, t1=None, output=None)
+        records = records[:2]
+    full = Trace(records)
+    projection = Trace([root])
+
+    async def read(_cls, _context):
+        return projection
+
+    async def strict(_cls, _context):
+        return full
+
+    monkeypatch.setattr(provider, "get", classmethod(read))
+    monkeypatch.setattr(provider, "get_strict", classmethod(strict))
+    again = await build()(parent_id=paused.run_id).collect()
+    assert effects == ["issue"]
+    assert again.status.reason == "workflow_resume_unavailable" and not answers(again)
+
+
 @pytest.mark.parametrize("gated", [False, True])
 async def test_paused_agent_does_not_block_same_name_workflow(provider, gated):
     from timbal import Agent

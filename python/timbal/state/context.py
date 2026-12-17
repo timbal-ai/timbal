@@ -783,18 +783,22 @@ class RunContext(BaseModel):
                     self.__dict__["_startup_parent"] = lookup
         return self._session_data
 
-    def _may_resume_workflow(self, parent: Span) -> bool:
-        # Paths are names shared by all runnable kinds. A fresh workflow can follow a same-named agent or tool.
-        # Keep checking explicit answers, checkpoints and older traces with no type, even across a type rename.
-        metadata = parent.metadata
-        kind = metadata.get("type")
-        if kind == "Workflow" or not kind or self._resume_values:
+    @staticmethod
+    def _is_agent_or_gated_tool(parent: Span, reason: str | None) -> bool:
+        # A workflow can change its display type across deployments, even to "Agent" or "Tool".
+        # Look for agent turn memory or a tool stopped at its own gate before it could run.
+        if isinstance(parent.memory, list) and parent.memory:
             return True
-        if "workflow_progress" in metadata or metadata.get("workflow_empty") == parent.call_id:
-            return True
-        # A workflow subclass or a custom metadata label can supply a different type name.
-        current = self.root_span()
-        return current is not None and current.metadata.get("type") == kind
+        if parent.metadata.get("type") != "Tool" or reason not in ("approval_required", "approval_denied", "cancelled"):
+            return False
+        gate = pending.waiting_metadata(parent, reason, "approval")
+        return (
+            gate is not None
+            and isinstance(parent.output, dict)
+            and parent.output.get("approval_id") == gate["id"]
+            and parent.output.get("status") == reason
+            and (reason != "approval_required" or "resolution" not in gate)
+        )
 
     def _remember_pauses(self, trace: Trace, root_span: Span) -> None:
         # Re-asking a question on a partial resume must keep its original claim key.
@@ -802,24 +806,25 @@ class RunContext(BaseModel):
         status = root_span.status
         code = status.get("code") if isinstance(status, dict) else getattr(status, "code", None)
         parent_id = self.parent_id
-        if code == "cancelled":
+        if code == "cancelled" or code is None:
             reason = status.get("reason") if isinstance(status, dict) else getattr(status, "reason", None)
-            if reason not in _STOP_REASONS and (
-                "workflow_progress" in root_span.metadata
-                or root_span.metadata.get("workflow_empty") == root_span.call_id
+            metadata = root_span.metadata
+            if (
+                code == "cancelled"
+                and reason not in _STOP_REASONS
+                and ("workflow_progress" in metadata or metadata.get("workflow_empty") == root_span.call_id)
             ):
                 self.__dict__["_workflow_parent"] = (parent_id, trace)
-            elif self._may_resume_workflow(root_span):
-                if reason in ("approval_required", "input_required"):
-                    # A workflow may need the full trace. Do not retain it for other callers.
+            elif self._resume_values or not self._is_agent_or_gated_tool(root_span, reason):
+                # A session projection can hide completed steps under an unfinished "Tool" root.
+                if reason in ("approval_required", "input_required") or (
+                    code is None and metadata.get("type") == "Tool" and not self._resume_values
+                ):
                     self.__dict__["_uncheckpointed_pause"] = (parent_id, root_span.path, root_span.call_id)
-                elif self._resume_values or self.__dict__.get("_inherited_parent") != parent_id:
-                    # A denial ends this run. A fresh call in the same session can ask for its own approval.
+                elif code is None or self._resume_values or self.__dict__.get("_inherited_parent") != parent_id:
+                    # An unfinished root can hide completed work. A denial ends only the original run.
                     stop = reason if reason in _STOP_REASONS else "workflow_resume_unavailable"
                     self.__dict__["_stopped_parent"] = (parent_id, root_span.path, stop)
-        elif code is None and self._may_resume_workflow(root_span):
-            # A crash can leave a completed child under an unfinished root.
-            self.__dict__["_stopped_parent"] = (parent_id, root_span.path, "workflow_resume_unavailable")
         elif code == "success" and root_span.metadata.get("type") == "Workflow":
             self.__dict__["_stopped_parent"] = (parent_id, root_span.path, None)
         record = pending.record_of(root_span) if code == "cancelled" else None

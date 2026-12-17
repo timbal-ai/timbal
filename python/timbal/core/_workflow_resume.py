@@ -187,9 +187,12 @@ def _check_legacy_pause(call_id: str, full: Trace | None, *, reasking: bool) -> 
     if full is None or full._root_call_id != call_id:
         raise _unavailable()
     root = full[call_id]
-    if root.t1 is None or root.metadata.get("trace_truncated") or "workflow_progress" in root.metadata:
+    if root.metadata.get("trace_truncated") or "workflow_progress" in root.metadata:
         raise _unavailable()
-    if (reasking and len(full) > 1) or not _only_pauses(full.as_records()):
+    # Only the strict read can distinguish a standalone in-flight tool from a projected workflow.
+    if root.status is None and len(full) == 1 and not root.usage and root.metadata.get("type") == "Tool":
+        return
+    if root.t1 is None or (reasking and len(full) > 1) or not _only_pauses(full.as_records()):
         raise _unavailable()
 
 
