@@ -36,6 +36,8 @@ class BackgroundRequest:
 class BaseCollector(ABC):
     """Base abstract class for all event collectors with internal state management."""
     
+    _sync_types: tuple[type, ...] = ()
+
     def __init__(
         self,
         async_gen: AsyncGenerator[Any, None],
@@ -82,6 +84,8 @@ class BaseCollector(ABC):
             while True:
                 event = await self._async_gen.__anext__()
                 processed = self.process(event)
+                if processed is event and type(event) in self._sync_types:
+                    return processed
                 if asyncio.iscoroutine(processed):
                     processed = await processed
                 if processed is None:
