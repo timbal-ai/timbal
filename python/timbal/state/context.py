@@ -783,6 +783,19 @@ class RunContext(BaseModel):
                     self.__dict__["_startup_parent"] = lookup
         return self._session_data
 
+    def _may_resume_workflow(self, parent: Span) -> bool:
+        # Paths are names shared by all runnable kinds. A fresh workflow can follow a same-named agent or tool.
+        # Keep checking explicit answers, checkpoints and older traces with no type, even across a type rename.
+        metadata = parent.metadata
+        kind = metadata.get("type")
+        if kind == "Workflow" or not kind or self._resume_values:
+            return True
+        if "workflow_progress" in metadata or metadata.get("workflow_empty") == parent.call_id:
+            return True
+        # A workflow subclass or a custom metadata label can supply a different type name.
+        current = self.root_span()
+        return current is not None and current.metadata.get("type") == kind
+
     def _remember_pauses(self, trace: Trace, root_span: Span) -> None:
         # Re-asking a question on a partial resume must keep its original claim key.
         # A nested call can pause even when its caller handles the pause and returns successfully.
@@ -796,14 +809,15 @@ class RunContext(BaseModel):
                 or root_span.metadata.get("workflow_empty") == root_span.call_id
             ):
                 self.__dict__["_workflow_parent"] = (parent_id, trace)
-            elif reason in ("approval_required", "input_required"):
-                # A workflow may need the full trace. Do not retain it for other callers.
-                self.__dict__["_uncheckpointed_pause"] = (parent_id, root_span.path, root_span.call_id)
-            elif self._resume_values or self.__dict__.get("_inherited_parent") != parent_id:
-                # A denial ends this run. A fresh call in the same session can ask for its own approval.
-                stop = reason if reason in _STOP_REASONS else "workflow_resume_unavailable"
-                self.__dict__["_stopped_parent"] = (parent_id, root_span.path, stop)
-        elif code is None:
+            elif self._may_resume_workflow(root_span):
+                if reason in ("approval_required", "input_required"):
+                    # A workflow may need the full trace. Do not retain it for other callers.
+                    self.__dict__["_uncheckpointed_pause"] = (parent_id, root_span.path, root_span.call_id)
+                elif self._resume_values or self.__dict__.get("_inherited_parent") != parent_id:
+                    # A denial ends this run. A fresh call in the same session can ask for its own approval.
+                    stop = reason if reason in _STOP_REASONS else "workflow_resume_unavailable"
+                    self.__dict__["_stopped_parent"] = (parent_id, root_span.path, stop)
+        elif code is None and self._may_resume_workflow(root_span):
             # A crash can leave a completed child under an unfinished root.
             self.__dict__["_stopped_parent"] = (parent_id, root_span.path, "workflow_resume_unavailable")
         elif code == "success" and root_span.metadata.get("type") == "Workflow":

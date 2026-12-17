@@ -342,7 +342,7 @@ async def test_missing_progress_cannot_repeat_an_effect(provider, kind, parent, 
 
 
 @pytest.mark.parametrize("answer", [True, False])
-@pytest.mark.parametrize("case", ["crash", "nested", "early_exit", "resolved_root"])
+@pytest.mark.parametrize("case", ["crash", "untyped", "custom", "nested", "early_exit", "resolved_root"])
 async def test_legacy_pause_requires_evidence_that_no_step_finished(case, answer):
     from timbal.errors import EarlyExit
     from timbal.state.tracing.trace import Trace
@@ -359,6 +359,8 @@ async def test_legacy_pause_requires_evidence_that_no_step_finished(case, answer
         effects.append("confirm")
 
     flow = Workflow(name="flow", tracing_provider=provider, requires_approval=case == "resolved_root")
+    if case == "custom":
+        flow.metadata["type"] = "BillingFlow"
     steps = flow
     if case == "nested":
         steps = Workflow(name="inner")
@@ -382,7 +384,9 @@ async def test_legacy_pause_requires_evidence_that_no_step_finished(case, answer
     root = records[0]
     root["metadata"].pop("workflow_progress", None)
     root["metadata"].pop("workflow_empty", None)
-    if case == "crash":
+    if case == "untyped":
+        root["metadata"].pop("type", None)
+    if case in ("crash", "untyped"):
         # The worker died after the predecessor was saved, before publishing the root.
         root.update(status=None, t1=None, output=None)
         records = records[:2]
@@ -536,6 +540,75 @@ async def test_unstarted_nested_workflow_can_resume(provider, skipped):
     result = await flow(parent_id=paused.run_id, resume={answers(paused)["confirm"]: True}).collect()
     assert result.status.code == "success"
     assert effects == (["issue", "confirm"] if skipped else ["issue", "confirm", "finish"])
+
+
+@pytest.mark.parametrize("gated", [False, True])
+async def test_paused_agent_does_not_block_same_name_workflow(provider, gated):
+    from timbal import Agent
+    from timbal.core.test_model import TestModel
+    from timbal.types.content import ToolUseContent
+    from timbal.types.message import Message
+
+    effects = []
+
+    def charge():
+        effects.append("charge")
+
+    def report():
+        effects.append("report")
+
+    call = ToolUseContent(id="t1", name="charge", input={})
+    request = Message(role="assistant", content=[call], stop_reason="tool_use")
+    agent = Agent(
+        name="billing",
+        model=TestModel(responses=[request, "done"]),
+        tools=[Tool(handler=charge, requires_approval=True)],
+        tracing_provider=provider,
+    )
+    paused = await agent(prompt="charge").collect()
+    assert answers(paused).keys() == {"charge"}
+
+    flow = Workflow(name="billing", tracing_provider=provider, requires_approval=gated).step(report)
+    fresh = await flow().collect()  # Inherits the session, including the agent's parent ID.
+    if gated:
+        assert fresh.status.reason == "approval_required" and not effects
+        fresh = await flow(parent_id=fresh.run_id, resume={answers(fresh)["billing"]: True}).collect()
+    assert fresh.status.code == "success" and effects == ["report"]
+
+    # The workflow has not consumed the agent's original approval.
+    await agent(prompt="charge", parent_id=paused.run_id, resume={answers(paused)["charge"]: True}).collect()
+    assert effects == ["report", "charge"]
+
+
+@pytest.mark.parametrize("decision", [False, Cancel()])
+async def test_same_name_workflow_can_chain_from_stopped_tool(provider, decision):
+    def charge():
+        raise AssertionError("The denied tool must not run")
+
+    def report():
+        return "ok"
+
+    tool = Tool(name="billing", handler=charge, requires_approval=True, tracing_provider=provider)
+    first = await tool().collect()
+    stopped = await tool(parent_id=first.run_id, resume={answers(first)["billing"]: decision}).collect()
+    assert stopped.status.reason in ("approval_denied", "cancelled")
+    result = await Workflow(name="billing", tracing_provider=provider).step(report)(parent_id=stopped.run_id).collect()
+    assert result.status.code == "success" and result.output == "ok"
+
+
+async def test_same_name_workflow_can_chain_from_unfinished_tool(provider):
+    from timbal.state.tracing.span import Span
+
+    parent = RunContext(tracing_provider=provider)
+    parent._trace["tool"] = Span(path="billing", call_id="tool", t0=1, metadata={"type": "Tool"})
+    await provider.put(parent)
+
+    def report():
+        return "ok"
+
+    flow = Workflow(name="billing", tracing_provider=provider).step(report)
+    result = await flow(parent_id=parent.id).collect()
+    assert result.status.code == "success" and result.output == "ok"
 
 
 async def test_fresh_workflow_after_denied_root_approval(provider):
