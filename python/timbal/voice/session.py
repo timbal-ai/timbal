@@ -4974,6 +4974,40 @@ class VoiceSession:
             return False
         return _repeats_consumed(consumed, text)
 
+    def _is_clipped_replay(self, text: str) -> bool:
+        """A late caption rolled back the last word of the turn we just took.
+
+        Scribe repeated "Obriu els diumeng" after "Obriu els diumenges." on
+        a silent mic. The watchdog turned that fragment into a second request.
+        Keep real repeats, new words, numbers and even a single frame of voice.
+        """
+        if (
+            not self._vad_evidence
+            or self._endpointer is None
+            or not self._taken_commit_at
+            or self._last_commit_at != self._taken_commit_at
+            or self._last_partial_at > self._last_commit_at
+            or self._held_user_text is not None
+        ):
+            return False
+        window = time.monotonic() - self._taken_commit_at
+        if not 0 < window <= self.MAX_HALLUCINATION_LOOKBACK_SECS:
+            return False
+        words = _spoken_words(text)
+        if len(words) < 3 or not words[-1].isalpha():
+            return False
+        last = next((row.text for row in reversed(self._transcript[-2:]) if row.role == "user"), "")
+        original = _spoken_words(last)
+        return (
+            len(original) == len(words)
+            and original[:-1] == words[:-1]
+            and original[-1].isalpha()
+            and original[-1] != words[-1]
+            and original[-1].startswith(words[-1])
+            and original == _spoken_words(self._latest_partial_text)
+            and self._endpointer.speech_secs_in_window(window) == 0
+        )
+
     def _partial_extends_consumed(self, text: str) -> bool:
         """A trailing caption of a commit we already handled, not new speech."""
         consumed = self._consumed_utterance
@@ -5397,6 +5431,9 @@ class VoiceSession:
     async def _process_stt_events(self) -> None:
         try:
             async for event in self.stt.events():
+                if event.type == "partial" and self._is_clipped_replay(event.text):
+                    logger.debug("stt_partial_clipped_replay")
+                    continue
                 if event.type == "partial":
                     text = event.text.strip()
                     self._partials_since_last_commit += 1
