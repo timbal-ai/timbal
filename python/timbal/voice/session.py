@@ -167,6 +167,7 @@ from .turn_detection import (
     _ECHO_GRACE_SECS,
     _HESITATION_TOKENS,
     _INTERRUPT_COMMANDS,
+    MAX_UNVOICED_COMMIT_WORDS,
     CommitAction,
     CommitDecision,
     PartialDecision,
@@ -4846,7 +4847,7 @@ class VoiceSession:
         """Whether Silero heard the user speak since the previous commit.
 
         ``None`` means no opinion, and the caller must not suppress on it: no
-        endpointer, no commit to measure from, or a gap longer than the speech
+        endpointer, no reliable startup evidence, or a gap longer than the speech
         history, where "no speech in the buffer" says nothing about the utterance
         that produced this commit.
 
@@ -4856,8 +4857,10 @@ class VoiceSession:
         to still contain the *previous* utterance and acquit an invented one. The gap
         since the last commit is the interval the new text must account for.
         """
-        if self._endpointer is None or not self._last_commit_at:
+        if self._endpointer is None:
             return None
+        if not self._last_commit_at:
+            return False if getattr(self._endpointer, "only_initial_silence", False) is True else None
         window = time.monotonic() - self._last_commit_at
         if window <= 0 or window > self.MAX_HALLUCINATION_LOOKBACK_SECS:
             return None
@@ -4889,8 +4892,8 @@ class VoiceSession:
         thing was built for. So all three must hold: a stranded partial is already
         waiting, the new text is not that one refined, and Silero heard nothing recent.
 
-        The detector still sees the text; only the rescue payload and its anchor are
-        protected. Deciding whether to interrupt on it is
+        The detector still sees the text. Protect both the rescue payload
+        and the caption. Deciding whether to interrupt on it is
         :meth:`_vad_vetoes_barge_in`'s job, and it applies a stricter standard.
         """
         if not self._latest_partial_text or self._last_partial_at <= self._last_commit_at:
@@ -5399,8 +5402,15 @@ class VoiceSession:
             async for event in self.stt.events():
                 if event.type == "partial":
                     text = event.text.strip()
+                    # Never arm the stale-partial rescue with a short invention
+                    # on a mic that has been silent for the entire call.
+                    short = bool(text) and len(text.split()) <= MAX_UNVOICED_COMMIT_WORDS
+                    if short and not self._last_commit_at and self._mic_speech_since_last_commit() is False:
+                        logger.info("stt_partial_initial_silence")
+                        continue
                     self._partials_since_last_commit += 1
-                    if text and self._partial_clobbers_stranded(text):
+                    clobbers = bool(text) and self._partial_clobbers_stranded(text)
+                    if clobbers:
                         # INFO on purpose: this is the only trace that a real
                         # utterance was kept alive against provider churn.
                         logger.info(
@@ -5435,13 +5445,22 @@ class VoiceSession:
                             # next partial is the only signal.
                             await self._discard_speculative(reason="speech_resumed")
                         await self._sync_entity_patience(text, partial=True)
-                    decision = await self.turn_detector.on_partial(text, self._turn_state())
+                    state = self._turn_state()
+                    decision = await self.turn_detector.on_partial(text, state)
+                    # A caption can arrive before a real short answer has built
+                    # up enough speech for the commit gate. Keep even one frame.
+                    silent_caption = (
+                        short
+                        and state.mic_speech_since_last_commit is False
+                        and self._endpointer is not None
+                        and self._endpointer.speech_secs_in_window(state.seconds_since_last_commit) == 0
+                    )
                     if decision is PartialDecision.BARGE_IN and self._vad_vetoes_barge_in(text):
                         # Hallucinated multi-word partials during TTS (no mic
                         # energy) — do not flash them in the playground caption.
                         # (_vad_vetoes_barge_in already logs stt_partial_barge_in_vetoed.)
                         decision = PartialDecision.IGNORE
-                    else:
+                    elif not clobbers and not silent_caption:
                         await self._emit(TranscriptPartial(text=text))
                     if decision is PartialDecision.BARGE_IN:
                         if self._interruptions_suppressed():

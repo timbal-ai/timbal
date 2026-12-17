@@ -1101,3 +1101,31 @@ async def test_stream_drain_wakes_when_audio_ends_without_completion(tts_factory
     await pump
     with pytest.raises(RuntimeError, match="before the flushed segment completed"):
         await asyncio.wait_for(drain, 1)
+
+
+@pytest.mark.parametrize("final", ["On és la comanda 1002?", "On és la comanda mil dos."])
+async def test_skipped_request_preserves_scribes_final(monkeypatch: pytest.MonkeyPatch, final: str) -> None:
+    ws = _LiveScribeWs()
+
+    async def connect(_uri: str, **_kw: Any) -> _LiveScribeWs:
+        return ws
+
+    monkeypatch.setattr(el, "ws_connect", connect)
+    monkeypatch.setattr(el, "time", _Clock())
+    stt = el.ElevenLabsRealtimeSTT(api_key="test-key")
+    async with asyncio.timeout(5):
+        await stt.connect(AudioInputConfig())
+        try:
+            events = stt.events()
+            partial = "On és la comanda 1002?"
+            await ws.deliver(_partial(partial, 0.97))
+            assert (await anext(events)).type == "partial"
+            assert ws.commits() == 1
+            await ws.deliver({"message_type": "committed_transcript", "text": final})
+            await stt.commit()
+            assert ws.commits() == 1
+            event = await anext(events)
+            assert (event.type, event.text) == ("committed", final)
+            assert stt._queue.empty()
+        finally:
+            await stt.close()

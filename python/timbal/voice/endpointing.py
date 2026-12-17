@@ -184,6 +184,9 @@ class VadEndpointer:
         self._utterance_speech = 0.0
         self._utterance_active = False
         self._pending: asyncio.Task[None] | None = None
+        # Unlike the rolling history this cannot forget the caller's first word.
+        # None permanently disarms the startup check on speech or a gap.
+        self._initial_silence_secs: float | None = 0.0
         self._last_commit_sent_at = 0.0
         # Timestamps of recent speech frames (p >= threshold), pruned to
         # _SPEECH_HISTORY_SECS. Lets the session corroborate STT partials with
@@ -254,6 +257,16 @@ class VadEndpointer:
         self._started = False
         self._cancel_pending()
 
+    @property
+    def only_initial_silence(self) -> bool:
+        """At least half a second of continuous, confidently quiet audio since startup."""
+        return (
+            self._started
+            and self._initial_silence_secs is not None
+            and self._initial_silence_secs >= 0.5
+            and time.monotonic() - self._last_frame_at <= 1.0
+        )
+
     def push(self, chunk: bytes) -> None:
         """Feed mic PCM; runs the VAD state machine inline (called per chunk)."""
         if not self._started or self._closed:
@@ -261,9 +274,19 @@ class VadEndpointer:
         try:
             probs = self._vad.process(chunk)
         except Exception as e:
+            self._initial_silence_secs = None
             logger.warning("vad_process_failed", error=str(e))
             return
         now = time.monotonic()
+        if self._initial_silence_secs is not None:
+            # Even a single weak speech candidate can be a quiet first "sí".
+            gap = self._initial_silence_secs > 0 and now - self._last_frame_at > 1.0
+            if gap or any(p >= min(self.speech_threshold, 0.1) for p in probs):
+                self._initial_silence_secs = None
+            elif not probs:
+                return
+            else:
+                self._initial_silence_secs += len(probs) * _FRAME_SECS
         self._last_frame_at = now
         cutoff = now - self._SPEECH_HISTORY_SECS
         while self._recent_speech and self._recent_speech[0] < cutoff:
