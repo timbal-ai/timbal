@@ -577,3 +577,92 @@ def test_voice_config_defaults_off() -> None:
     cfg = VoiceConfig()
     assert cfg.entity_patience is False
     assert cfg.entity_patience_secs == 2.5
+
+
+def test_six_digit_pause_and_completion_share_one_turn() -> None:
+    first = "Sí, es 012345"
+    baseline = apply_entity_patience(_new(first), first, _state(), enabled=True, hold_secs=2.5, waited_secs=1.48)
+    assert baseline.hold_timeout_secs == pytest.approx(1.02)
+    extra = dict(enabled=True, hold_secs=2.5, phone_fragment_grace_secs=0.5)
+    pending = apply_entity_patience(_new(first), first, _state(), waited_secs=1.48, **extra)
+    assert pending.action is CommitAction.HOLD
+    assert pending.hold_timeout_secs == pytest.approx(1.52)
+    # Caller resumes after 1.15 seconds. Only the longer deadline is still open.
+    assert baseline.hold_timeout_secs < 1.15 < pending.hold_timeout_secs
+    state = _state(holding=True, active_user_text=pending.text)
+    done = apply_entity_patience(_new("678"), "678", state, waited_secs=1.31, **extra)
+    assert done.text == "Sí, es 012345 678"
+    assert done.hold_timeout_secs == pytest.approx(1.19)
+
+
+@pytest.mark.parametrize(
+    ("text", "question", "expected"),
+    [
+        ("My phone number is 612-345", "", 1.52),
+        ("El meu telèfon és 612 345", "", 1.52),
+        ("612345", "¿Cuál es tu número de teléfono?", 1.52),
+        ("El código es 012345", "¿Cuál es tu teléfono?", 1.02),
+        ("My PIN is 012345", "", 1.02),
+        ("Es 012345", "¿Cuál es el código?", 1.02),
+        ("012345", "", 1.02),
+        ("Mi teléfono es 012345678", "", 1.02),
+        ("El meu telèfon és 612 345 678", "", 1.02),
+        ("My phone number is 415 555 1212", "", 1.02),
+        ("Order 012345", "", 1.02),
+    ],
+)
+def test_phone_pause_is_selective(text: str, question: str, expected: float) -> None:
+    decision = apply_entity_patience(
+        _new(text),
+        text,
+        _state(assistant_text=question, assistant_asked=bool(question)),
+        enabled=True,
+        hold_secs=2.5,
+        waited_secs=1.48,
+        phone_fragment_grace_secs=0.5,
+    )
+    assert decision.hold_timeout_secs == pytest.approx(expected)
+
+
+def test_no_second_wait_after_timeout_or_flux() -> None:
+    text = "Mi teléfono es 612345"
+    extra = dict(enabled=True, hold_secs=2.5, phone_fragment_grace_secs=0.5)
+    for waited, remaining in [(0.0, 2.5), (2.5, 0.0), (3.0, 0.0)]:
+        out = apply_entity_patience(_new(text), text, _state(), waited_secs=waited, **extra)
+        assert out.hold_timeout_secs == pytest.approx(remaining)
+    flux = apply_entity_patience(_new(text), text, _state(), provider_patience_live=True, **extra)
+    assert flux.action is CommitAction.NEW_TURN
+
+
+def test_phone_pause_is_an_agent_setting() -> None:
+    from timbal.server.voice import build_voice_session
+
+    agent = Agent(name="shop", model=TestModel(responses=["ok"]), tools=[])
+    for grace in (0.0, 0.5):
+        cfg = VoiceConfig(stt_provider="elevenlabs", entity_patience=True, phone_fragment_grace_secs=grace)
+        session, _ = build_voice_session(agent, cfg, {"phone_fragment_grace_secs": 1})
+        assert session.phone_fragment_grace_secs == grace
+    for invalid in (-1, float("nan"), 2):
+        with pytest.raises(ValueError):
+            VoiceConfig(phone_fragment_grace_secs=invalid)
+
+
+async def test_phone_pause_keeps_both_groups_in_one_session_turn(monkeypatch: pytest.MonkeyPatch) -> None:
+    session = _session(_RecordingSTT(), patience=True)
+    session.phone_fragment_grace_secs = 0.5
+    elapsed = 1.48
+    monkeypatch.setattr(session, "_silence_since_speech", lambda: elapsed)
+    async with asyncio.timeout(5):
+        try:
+            await session._handle_committed("Sí, es 012345")
+            assert session._hold_armed_timeout_secs == pytest.approx(1.52)
+            assert not session.transcript
+            elapsed = 1.31
+            await session._handle_committed("678")
+            assert session._held_user_text == "Sí, es 012345 678"
+            assert session._hold_armed_timeout_secs == pytest.approx(1.19)
+            assert not session.transcript
+            await _until(lambda: bool(session.transcript), msg="complete dictation")
+            assert [entry.text for entry in session.transcript if entry.role == "user"] == ["Sí, es 012345 678"]
+        finally:
+            await session.close()

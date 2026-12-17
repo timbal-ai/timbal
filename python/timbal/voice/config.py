@@ -1262,6 +1262,10 @@ class VoiceConfig(BaseModel):
     entity_patience_secs: float = Field(default=2.5, gt=0.0, le=10.0)
     """Silence budget while an entity is still open. Ignored when
     ``entity_patience`` is off."""
+    phone_fragment_grace_secs: float = Field(default=0.0, ge=0.0, le=1.0)
+    """With entity patience, return up to this much of the silence already
+    charged on a six-digit phone fragment. For calls where numbers are
+    dictated in three groups of three. Disabled by default."""
     prompt_call_context_keys: list[str] | None = None
     """``call_context`` fields every voice turn shows the model, as
     ``key: value`` lines after the static prompt (for example
