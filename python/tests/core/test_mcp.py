@@ -10,6 +10,7 @@ import httpx
 import pytest
 from pydantic import ValidationError
 from timbal import Agent
+from timbal.core import mcp_connections, mcp_schemas
 from timbal.core.mcp import (
     PROVENANCE_PARENT_KEY,
     PROVENANCE_RUN_KEY,
@@ -917,7 +918,6 @@ class TestPlatformConnectionPerRun:
         """The platform never answers the session's teardown: the run still returns, ``_RUN_END_CLOSE_S`` after its
         end (a call's own close ran inside the run's ``timeout`` before connections were per run), and the close goes
         on behind it."""
-        from timbal.core import mcp as mcp_module
         from timbal.core.test_model import TestModel
         from timbal.state import set_call_id, set_parent_call_id, set_run_context
 
@@ -931,7 +931,7 @@ class TestPlatformConnectionPerRun:
             await real_close(server)
 
         monkeypatch.setattr(MCPServer, "close", close)
-        monkeypatch.setattr(mcp_module, "_RUN_END_CLOSE_S", 0.2)
+        monkeypatch.setattr(mcp_connections, "_RUN_END_CLOSE_S", 0.2)
         service = MCPServer(transport="http", service="api")
         set_run_context(None)
         set_call_id(None)
@@ -2625,7 +2625,7 @@ class TestCloseOnAnotherLoop:
         monkeypatch.setattr("timbal.platform.utils._resolve_url_and_headers", lambda *_: ("https://x.test/mcp", {}))
         monkeypatch.setattr(MCPServer, "_new_project_server", lambda _self, _url, _headers: Server())
         monkeypatch.setattr(mcp_module, "_run_connection_key", lambda _context: "run")
-        monkeypatch.setattr(mcp_module, "_RUN_CONNECTION_IDLE_S", 0.2)
+        monkeypatch.setattr(mcp_connections, "_RUN_CONNECTION_IDLE_S", 0.2)
         on_end, ended = RunContext.on_end, []
 
         def end_elsewhere_once_accepted(self, hook):
@@ -2658,10 +2658,9 @@ class TestCloseOnAnotherLoop:
         """A run's connection whose close failed is kept, out of the pool, for another try. The run's end on another
         loop is refused and does nothing, so that try is the connection's own: on its loop, once idle, as a pooled
         connection's idle close. Before, nothing but a close() on that loop closed it (Bugbot on #334)."""
-        from timbal.core import mcp as mcp_module
         from timbal.core.mcp import _RunConnection
 
-        monkeypatch.setattr(mcp_module, "_RUN_CONNECTION_IDLE_S", 0.2)
+        monkeypatch.setattr(mcp_connections, "_RUN_CONNECTION_IDLE_S", 0.2)
         owner_loop, stop = self.owner_thread()
         closes = []
 
@@ -6216,7 +6215,7 @@ mcp.run()
 async def test_a_stdio_call_keeps_its_answer_when_the_listing_after_it_stalls(tmp_path, monkeypatch):
     """A stdio session has no schemas until it lists the tools, so ``call_tool`` lists them after the answer: a listing
     that never answers no longer turns the answer into a timeout (#371)."""
-    monkeypatch.setattr(sys.modules[MCPServer.__module__], "_SCHEMA_LOOKUP_TIMEOUT_S", 0.5)
+    monkeypatch.setattr(mcp_schemas, "_SCHEMA_LOOKUP_TIMEOUT_S", 0.5)
     script = tmp_path / "stalled.py"
     script.write_text(STALLED_LISTING_SCRIPT)
     server = MCPServer(name="st", transport="stdio", command=sys.executable, args=[str(script)], timeout=60)

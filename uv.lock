@@ -2151,6 +2151,7 @@ source = { editable = "." }
 dependencies = [
     { name = "anthropic", marker = "sys_platform == 'darwin' or sys_platform == 'linux' or sys_platform == 'win32'" },
     { name = "httpx", extra = ["zstd"], marker = "sys_platform == 'darwin' or sys_platform == 'linux' or sys_platform == 'win32'" },
+    { name = "jsonschema", marker = "sys_platform == 'darwin' or sys_platform == 'linux' or sys_platform == 'win32'" },
     { name = "mcp", marker = "sys_platform == 'darwin' or sys_platform == 'linux' or sys_platform == 'win32'" },
     { name = "openai", marker = "sys_platform == 'darwin' or sys_platform == 'linux' or sys_platform == 'win32'" },
     { name = "pydantic", extra = ["email"], marker = "sys_platform == 'darwin' or sys_platform == 'linux' or sys_platform == 'win32'" },
@@ -2229,6 +2230,7 @@ requires-dist = [
     { name = "httpx", extras = ["zstd"], specifier = ">=0.28.0" },
     { name = "huggingface-hub", marker = "extra == 'all'", specifier = ">=0.28.0" },
     { name = "huggingface-hub", marker = "extra == 'voice'", specifier = ">=0.28.0" },
+    { name = "jsonschema", specifier = ">=4.20.0" },
     { name = "libcst", marker = "extra == 'all'", specifier = ">=1.8.6" },
     { name = "libcst", marker = "extra == 'codegen'", specifier = ">=1.8.6" },
     { name = "livekit", marker = "extra == 'all'", specifier = ">=1.1.14" },
