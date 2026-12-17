@@ -111,7 +111,7 @@ line_count_is() { [ "$(wc -l <"$1" | tr -d ' ')" = "$2" ]; }
 
 # Active (non-comment) keys in a .env, one per line.
 active_keys() { grep -E '^[A-Za-z_][A-Za-z0-9_]*=' "$1" 2>/dev/null | cut -d= -f1 | sort -u; }
-no_active_platform_keys() { ! active_keys "$1" | grep -Eq '^(TIMBAL_|VITE_TIMBAL_)'; }
+no_unexpected_platform_keys() { ! active_keys "$1" | grep -vx TIMBAL_KB_ID | grep -Eq '^(TIMBAL_|VITE_TIMBAL_)'; }
 # Every active key in $1 is one of the newline-separated names in $2.
 active_subset_of() {
     local extra
@@ -263,9 +263,9 @@ network_tier() {
     MEMBER_ID="$(printf '%s' "$wf" | jq -r '[.workforce[] | select(.uid != null and .uid != "" and (.id|tostring|startswith("-")|not))][0].id // empty' | tr -d '"')"
     [ -n "$MEMBER_NAME" ] || dim "  (project has no registered workforce component with a uid; TIMBAL_APP_ID checks will be skipped)"
 
-    # Names in the effective env that are not user-defined project vars → must land commented out.
+    # TIMBAL_KB_ID is the only platform variable active by default.
     local managed_names user_names
-    managed_names="$(jq -rn --argjson p "$pull" --argjson l "$list" '[$p.vars[].name] - [$l.vars[].name] | .[]')"
+    managed_names="$(jq -rn --argjson p "$pull" --argjson l "$list" '[$p.vars[].name] - [$l.vars[].name] - ["TIMBAL_KB_ID"] | .[]')"
     user_names="$(jq -rn --argjson p "$pull" --argjson l "$list" '[$p.vars[].name] - ([$p.vars[].name] - [$l.vars[].name]) | .[]')"
 
     P="$T/net"
@@ -289,14 +289,20 @@ network_tier() {
     run_cli "$P" env pull
     expect "pull" 0 "" "Pulled"
     check "pull wrote <project>/.env" test -f "$P/.env"
-    check "pull: no active TIMBAL_* / VITE_TIMBAL_* in root .env" no_active_platform_keys "$P/.env"
+    check "pull: only TIMBAL_KB_ID may be active among platform keys" no_unexpected_platform_keys "$P/.env"
+    local allowed_names="$user_names"
+    if printf '%s' "$pull" | jq -e '.vars[] | select(.name == "TIMBAL_KB_ID") | .value |
+        if type == "object" then (.value // .decrypted) else . end | strings | select(test("[\r\n]") | not)' >/dev/null; then
+        allowed_names+=$'\n'TIMBAL_KB_ID
+        check "pull: TIMBAL_KB_ID active exactly once" count_is '^TIMBAL_KB_ID=' "$P/.env" 1
+    fi
     local n ok=1
     while IFS= read -r n; do
         [ -n "$n" ] || continue
         grep -qF "# $n=" "$P/.env" || { ok=0; red "  managed $n not present as a commented line"; }
         grep -Eq "^$n=" "$P/.env" && { ok=0; red "  managed $n is active"; }
     done <<<"$managed_names"
-    [ "$ok" -eq 1 ] && pass "pull: every platform-managed var is commented out" || fail "pull: platform-managed vars"
+    [ "$ok" -eq 1 ] && pass "pull: other platform-managed vars are commented out" || fail "pull: platform-managed vars"
     ok=1
     while IFS= read -r n; do
         [ -n "$n" ] || continue
@@ -305,7 +311,7 @@ network_tier() {
         if ! grep -Eq "^$n=" "$P/.env" && ! grep -qF "# $n=" "$P/.env"; then ok=0; red "  user var $n missing"; fi
     done <<<"$user_names"
     [ "$ok" -eq 1 ] && pass "pull: every user-defined var is present" || fail "pull: user-defined vars"
-    check "pull: active keys ⊆ user-defined names" active_subset_of "$P/.env" "$user_names"
+    check "pull: active keys ⊆ user-defined names and TIMBAL_KB_ID" active_subset_of "$P/.env" "$allowed_names"
     check "pull: file carries the rev header" grep -qF "# rev: $API_REV" "$P/.env"
     check "pull: orphan member got no .env" test ! -e "$P/workforce/e2e-orphan/.env"
     if [ -n "$MEMBER_NAME" ]; then
