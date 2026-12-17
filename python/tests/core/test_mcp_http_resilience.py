@@ -1016,6 +1016,8 @@ class _StatusHandler(BaseHTTPRequestHandler):
                 time.sleep(0.01)
         if method == "initialize":
             server.init_started.set()
+            if server.release_init is not None:
+                server.release_init.wait(10)
             time.sleep(server.init_delay)
             if server.init_status:
                 return self._send(server.init_status, b"unavailable")
@@ -1174,6 +1176,7 @@ def _status_server(**settings):
     server.release_first_ping = None
     server.unknown_methods = []
     server.expire_after_tool = server.optional_roots = False
+    server.release_init = None
     server.stalled_delete = None
     server.delete_started = threading.Event()
     server.release_delete = threading.Event()
@@ -1454,6 +1457,38 @@ class TestStatusErrors:
                 assert (await _tool(client, "ok")).content[0].text == "answered"
                 assert server.inits == 2 and "tools/call" not in server.unknown_methods
             finally:
+                await client.close()
+
+    @pytest.mark.parametrize("cancel_setup", [False, True])
+    async def test_stalled_delete_cannot_hold_close_or_cancelled_setup(self, cancel_setup):
+        release = threading.Event() if cancel_setup else None
+        with _status_server(stalled_delete="s1", release_init=release) as (server, url):
+            client = MCPServer(transport="http", url=url, timeout=None)
+            try:
+                if release is not None:
+                    pending = asyncio.create_task(client.resolve())
+                    assert await asyncio.to_thread(server.init_started.wait, 10)
+                    owner = client._owner_task
+                    pending.cancel()
+                    release.set()  # The cancelled opener still gets the session ID and can send DELETE.
+                else:
+                    await client.resolve()
+                    owner = client._session_task
+                    pending = asyncio.create_task(client.close())
+                assert await asyncio.to_thread(server.delete_started.wait, 10)
+                done, _ = await asyncio.wait({pending}, timeout=3)
+                assert done, "shutdown waited for the server to answer DELETE"
+                if cancel_setup:
+                    assert pending.cancelled()
+                else:
+                    pending.result()
+                assert owner.done() and client._owner_task is None
+                assert (await _tool(client, "ok")).content[0].text == "answered"
+                assert server.inits == 2
+            finally:
+                if release is not None:
+                    release.set()
+                server.release_delete.set()
                 await client.close()
 
     async def test_stale_session_reset_can_reconnect_while_delete_is_unanswered(self):

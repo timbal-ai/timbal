@@ -5019,6 +5019,28 @@ class TestInflightCallsPerSession:
             thread.join(10)
             loop.close()
 
+    @pytest.mark.parametrize("already_ended", [False, True])
+    async def test_late_stateless_abort_does_not_log_an_unhandled_exception(self, already_ended):
+        import gc
+
+        server = MCPServer(transport="http", url="http://unused.test/mcp")
+        loop = asyncio.get_running_loop()
+        previous = loop.get_exception_handler()
+        errors = []
+        loop.set_exception_handler(lambda _, context: errors.append(context))
+        try:
+            call = server._begin_call("ask")
+            if already_ended:
+                server._end_call(call)
+            server._abort_inflight_for_stateless([call], "elicitation")
+            if not already_ended:
+                server._end_call(call)  # The tool reply won the race.
+            del call
+            gc.collect()
+            assert not errors
+        finally:
+            loop.set_exception_handler(previous)
+
     def test_a_stateless_servers_question_fails_a_call_on_another_loop_on_that_loop(self):
         """A stateless HTTP server (no ``Mcp-Session-Id``) asks a question during a call made on another loop than the
         session's: the client cannot deliver an answer, so it fails the call fast through its ``abort`` future. That
@@ -5051,7 +5073,7 @@ class TestInflightCallsPerSession:
             answer = asyncio.run(asyncio.wait_for(server._on_elicitation(self.on(session), params), 10))
             assert answer.code == mcp_types.INVALID_REQUEST
             asyncio.run_coroutine_threadsafe(outcome(waiting), loop).result(10)
-            assert "stateless" in str(call.abort.exception())
+            assert "stateless" in call.abort.result()
         finally:
             loop.call_soon_threadsafe(loop.stop)
             thread.join(10)
@@ -5648,13 +5670,13 @@ class TestCancelledHttpHandshake:
 
     @staticmethod
     @contextlib.contextmanager
-    def stateful_server(release, hold=10, version=None):
+    def stateful_server(release, hold=10, version=None, *, hold_body=False):
         """``version``: the protocol version it answers with (by default the client's own)."""
         import json
         import threading
         from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-        seen = {"initialize": threading.Event(), "deleted": []}
+        seen = {"initialize": threading.Event(), "headers": threading.Event(), "deleted": []}
 
         class Handler(BaseHTTPRequestHandler):
             protocol_version = "HTTP/1.1"
@@ -5679,7 +5701,8 @@ class TestCancelledHttpHandshake:
                 if body.get("method") != "initialize":
                     return self._empty(202)
                 seen["initialize"].set()  # the session is allocated
-                release.wait(hold)  # its answer, with the session id, is held
+                if not hold_body:
+                    release.wait(hold)  # hold the entire answer, including the session ID
                 result = {
                     "protocolVersion": version or body["params"]["protocolVersion"],
                     "capabilities": {"tools": {}},
@@ -5691,7 +5714,11 @@ class TestCancelledHttpHandshake:
                 self.send_header("Mcp-Session-Id", "the-session")
                 self.send_header("Content-Length", str(len(out)))
                 self.end_headers()
-                self.wfile.write(out)
+                seen["headers"].set()
+                if hold_body:
+                    release.wait(hold)  # the client has the ID but still needs the JSON body
+                with contextlib.suppress(OSError):  # the timeout may have closed the socket
+                    self.wfile.write(out)
 
         server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         thread = threading.Thread(target=server.serve_forever, daemon=True)
@@ -5887,6 +5914,50 @@ class TestCancelledHttpHandshake:
                 release.set()
                 with contextlib.suppress(Exception):
                     await asyncio.wait_for(server.close(), 10)
+
+    @pytest.mark.parametrize(
+        ("hold_body", "cancel_at", "timeout"),
+        [
+            (True, None, 1.0),
+            (True, "initialize", 1.0),
+            (False, None, None),
+            (False, "initialize", 60.0),
+            (False, "delete", 60.0),
+        ],
+    )
+    async def test_stalled_delete_after_failed_handshake_preserves_the_original_error(
+        self, hold_body, cancel_at, timeout
+    ):
+        import threading
+
+        auth, release = self.holding_delete(), threading.Event()
+        version = None if hold_body else "1999-01-01"
+        with self.stateful_server(release, version=version, hold_body=hold_body) as (url, seen):
+            server = MCPServer(transport="http", url=url, auth=auth, connect_timeout=timeout)
+            resolving = asyncio.create_task(server.resolve())
+            try:
+                assert await asyncio.to_thread(seen["headers" if hold_body else "initialize"].wait, 5)
+                owner = server._owner_task
+                if cancel_at == "initialize":
+                    resolving.cancel()
+                if not hold_body:
+                    release.set()
+                await asyncio.wait_for(auth.deleting.wait(), 5)
+                if cancel_at == "delete":
+                    resolving.cancel()
+                done, _ = await asyncio.wait({resolving}, timeout=3)
+                assert done and owner.done(), "failed setup is still waiting for DELETE"
+                if cancel_at:
+                    assert resolving.cancelled()
+                else:
+                    cause = "timed out after 1.0s" if hold_body else "Unsupported protocol version"
+                    with pytest.raises(ConnectionError, match=cause):
+                        resolving.result()
+            finally:
+                auth.proceed.set()
+                release.set()
+                await asyncio.gather(resolving, return_exceptions=True)
+                await server.close()
 
     @pytest.mark.asyncio
     async def test_a_connect_timeout_while_a_refused_handshake_closes_its_session_fails_at_the_deadline(self):
