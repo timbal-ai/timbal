@@ -2724,8 +2724,9 @@ class TestRecoveryRecordsFollowTraceRedaction:
         redacting = CrashableSqlite.configured(_path=provider._path, crashed=False, _trace_redactor=restored_with)
         restored = await ChatSession.from_store(paying_agent(redacting, Send(released=True), []), store, session.id)
         try:
-            assert (await restored._load_run(run_id) is not None) == (trace == "stored")
+            # Read the queued notice before the database lookup yields to the recovery worker.
             notice = the_recovery_notice(restored)
+            assert (await restored._load_run(run_id) is not None) == (trace == "stored")
             assert "sk-361" not in notice and "send({'note': '" + "x" * 20 in notice
             if trace == "stored":
                 assert "lookup({}) → " + "x" * 20 in notice
