@@ -46,8 +46,6 @@ DEADLINE_S = 30
 
 # This process's memory, and two stores that keep the history as it is serialized (as calls).
 KINDS = ["memory", "jsonl", "sqlite"]
-# Stores that keep approval claims (the in-memory provider keeps none: two resumes of one run both run).
-CLAIMING = ["jsonl", "sqlite"]
 
 
 async def _run(agent: Agent, **kwargs) -> list:
@@ -74,18 +72,18 @@ async def _run_releasing(agent: Agent, release: asyncio.Event, on: str, **kwargs
     return await asyncio.wait_for(events(), DEADLINE_S)
 
 
-async def _run_until_asked(agent: Agent, **kwargs) -> ApprovalEvent:
-    """Read a run up to its approval card and stop reading there, as a caller that breaks out of its loop."""
+async def _run_until_asked(agent: Agent, **kwargs) -> ApprovalEvent | InteractionEvent:
+    """Close the stream at the first approval or question, before the turn's last events."""
 
-    async def read() -> ApprovalEvent:
+    async def read() -> ApprovalEvent | InteractionEvent:
         stream = agent(**kwargs)
         try:
             async for event in stream:
-                if isinstance(event, ApprovalEvent):
+                if isinstance(event, ApprovalEvent | InteractionEvent):
                     return event
         finally:
             await stream.aclose()
-        raise AssertionError("no approval was asked for")
+        raise AssertionError("no approval or question was shown")
 
     return await asyncio.wait_for(read(), DEADLINE_S)
 
@@ -185,6 +183,33 @@ class _Charges:
 class TestNestedPause:
     """The command is an agent or a workflow, and the pause comes from a step of its own: other steps
     have finished by then."""
+
+    async def test_close_at_nested_card_restores_the_command_before_the_child_closes(self):
+        observed = []
+
+        class Helper(Agent):
+            async def _stream(self, **kwargs):
+                stream = super()._stream(**kwargs)
+                try:
+                    async for event in stream:
+                        yield event
+                finally:
+                    root = get_run_context().root_span()
+                    observed.append((_shape(root.memory), root.metadata["paused_calls"]["waiting_on"]))
+                    await stream.aclose()
+
+        helper = Helper(
+            name="helper",
+            command="helper",
+            model=TestModel(responses=[_tool_call("charge", amount="5")]),
+            tools=[_Charges().tool()],
+        )
+        outer = Agent(name="outer", model=_outer_model(), tools=[helper], tracing_provider=InMemoryTracingProvider)
+        card = await _run_until_asked(outer, prompt="/helper pay")
+        assert len(observed) == 1
+        shape, waiting = observed[0]
+        assert shape == [("user", ["text"]), ("assistant", ["tool_use"])]
+        assert list(waiting.values()) == [[card.approval_id]]
 
     @pytest.mark.parametrize("kind", KINDS)
     async def test_an_approved_call_inside_an_agent_command_runs_on_resume(self, kind, tmp_path):
@@ -378,7 +403,7 @@ class TestCallsInFlight:
         assert (noted, charges.made) == (["rent"], ["5"])
         assert resumed.status.code == "success" and model.call_count == 0
 
-    @pytest.mark.parametrize("kind", CLAIMING)
+    @pytest.mark.parametrize("kind", KINDS)
     async def test_a_run_that_loses_a_gate_finishes_the_call_it_won(self, kind, tmp_path):
         """Two runs continue one paused command, and each wins one of its two gates. The run that finds a
         gate claimed stops, but only once the call it did claim is done: cut there, that call would be
@@ -449,6 +474,43 @@ class TestStoredHistory:
         else:
             assert charges.made == []
             assert (resumed.status.code, resumed.status.reason) == ("cancelled", "approval_denied")
+
+    @pytest.mark.parametrize("kind", KINDS)
+    async def test_a_fresh_agent_resumes_a_quoted_command_after_closing_at_approval(self, kind, tmp_path):
+        provider = _provider(kind, tmp_path)
+        model = _outer_model()
+        effects = []
+
+        def write_note(title: str, body: str) -> str:
+            effects.append((title, body))
+            return f"private {title} {body}"
+
+        def build() -> Agent:
+            return Agent(
+                name="outer",
+                model=model,
+                tools=[Tool(handler=write_note, command="note", requires_approval=True)],
+                guardrails=[
+                    guardrail(lambda text: text.replace("private", "saved"), stages=["tool_result"], action="redact")
+                ],
+                delivery="tool",
+                tracing_provider=provider,
+            )
+
+        prompt = '/note "trip plan" "day one"'
+        card = await _run_until_asked(build(), prompt=prompt)
+        assert isinstance(card, ApprovalEvent) and not effects
+        history = await _history(provider, card.run_id)
+        call = history[-1].content[0]
+        assert history[-1].metadata["kind"] == "command"
+        assert call.name == "write_note" and call.input == {"title": "trip plan", "body": "day one"}
+
+        _new_conversation()
+        events = await _run(build(), prompt=prompt, parent_id=card.run_id, resume={card.approval_id: True})
+        result = _final(events)
+        assert result.status.code == "success" and result.metadata["delivery"]["messages"] == 1
+        assert result.output.collect_text() == "saved trip plan day one"
+        assert effects == [("trip plan", "day one")] and model.call_count == 0
 
     @pytest.mark.parametrize("kind", KINDS)
     async def test_a_question_a_command_asks_is_answered_once(self, kind, tmp_path):
@@ -530,11 +592,133 @@ class TestStoredHistory:
         outer = Agent(name="outer", model=model, tools=[runnable], tracing_provider=_provider(kind, tmp_path))
 
         asked = await _run_until_asked(outer, prompt=prompt)
+        assert isinstance(asked, ApprovalEvent)
         resumed = _final(await _run(outer, prompt=prompt, parent_id=asked.run_id, resume={asked.approval_id: True}))
 
         assert charges.made == ["5"], "the approved call must run, once"
         assert model.call_count == 0, "a command is not answered by the model"
         assert resumed.status.code == "success"
+
+    @pytest.mark.parametrize("kind", KINDS)
+    async def test_closing_at_a_question_keeps_the_command_for_one_screened_reply(self, kind, tmp_path):
+        provider = _provider(kind, tmp_path)
+        answers = []
+
+        def confirm(target: str) -> str:
+            answer = suspend({"question": f"Confirm {target}?"})
+            answers.append(answer)
+            return f"private {target}: {answer}"
+
+        model = _outer_model()
+        outer = Agent(
+            name="outer",
+            model=model,
+            tools=[Tool(handler=confirm, command="confirm")],
+            guardrails=[
+                guardrail(lambda text: text.replace("private", "public"), stages=["tool_result"], action="redact")
+            ],
+            delivery="tool",
+            tracing_provider=provider,
+        )
+
+        question = await _run_until_asked(outer, prompt="/confirm release")
+        assert isinstance(question, InteractionEvent)
+        assert not answers
+        history = await _history(provider, question.run_id)
+        assert _shape(history) == [("user", ["text"]), ("assistant", ["tool_use"])]
+        assert history[-1].content[0].name == "confirm"
+        events = await _run(
+            outer, prompt="/confirm release", parent_id=question.run_id, resume={question.interaction_id: "yes"}
+        )
+        result = _final(events)
+        assert result.status.code == "success" and answers == ["yes"]
+        assert model.call_count == 0
+        assert result.output.collect_text() == "public release: yes"
+        assert result.metadata["delivery"]["messages"] == 1
+
+    @pytest.mark.parametrize("stop_at", ["START", "DELTA", "APPROVAL", "INTERACTION", "OUTPUT"])
+    @pytest.mark.parametrize("cancel", [False, True], ids=["close", "cancel"])
+    async def test_command_stream_closes_at_the_event_that_stops_it(self, stop_at, cancel):
+        actions = []
+
+        class ObservedTool(Tool):
+            async def _stream(self, **kwargs):
+                stream = super()._stream(**kwargs)
+                try:
+                    async for event in stream:
+                        if cancel and event.type == stop_at:
+                            # A child can catch cancellation while recording its span and still hand back an event.
+                            asyncio.current_task().cancel()
+                            try:
+                                await asyncio.sleep(0)
+                            except asyncio.CancelledError:
+                                actions.append("caught")
+                        yield event
+                finally:
+                    await stream.aclose()
+                    actions.append("closed")
+
+        async def work():
+            if stop_at == "INTERACTION":
+                suspend({"question": "Continue?"})
+            actions.append("first")
+            yield "first"
+            actions.append("last")
+            yield "last"
+
+        model = _outer_model()
+        tool = ObservedTool(handler=work, command="work", requires_approval=stop_at == "APPROVAL")
+        outer = Agent(name="outer", model=model, tools=[tool], tracing_provider=InMemoryTracingProvider)
+
+        async def read():
+            stream = outer(prompt="/work")
+            try:
+                async for event in stream:
+                    if event.type == stop_at and event.path == "outer.work":
+                        assert not cancel, "a child returned an event after cancellation"
+                        break
+                    if event.path == "outer" and isinstance(event, OutputEvent):
+                        assert cancel and event.status.reason == "interrupted"
+                        break
+                else:
+                    pytest.fail("the stream never reached the requested event")
+            finally:
+                await stream.aclose()
+
+        await asyncio.wait_for(read(), DEADLINE_S)
+        expected = {"DELTA": ["first"], "OUTPUT": ["first", "last"]}.get(stop_at, [])
+        if cancel:
+            expected.append("caught")
+        assert actions == [*expected, "closed"] and model.call_count == 0
+
+    async def test_closing_at_a_result_guardrail_precedes_command_delivery(self):
+        def work() -> str:
+            return "private"
+
+        model = _outer_model()
+        outer = Agent(
+            name="outer",
+            model=model,
+            tools=[Tool(handler=work, command="work")],
+            delivery="tool",
+            guardrails=[
+                guardrail(lambda text: text.replace("private", "public"), stages=["tool_result"], action="redact")
+            ],
+        )
+        ctx = RunContext(tracing_provider=InMemoryTracingProvider)
+        set_run_context(ctx)
+        stream = outer(prompt="/work")
+        try:
+            async for event in stream:
+                if event.type == "GUARDRAIL":
+                    break
+            else:
+                pytest.fail("missing result guardrail")
+        finally:
+            await stream.aclose()
+        root = ctx.root_span()
+        assert "messages_sent" not in root.metadata and model.call_count == 0
+        assert root._memory_dump[-1]["content"][0]["content"][0]["text"] == "public"
 
     @pytest.mark.parametrize("kind", KINDS)
     async def test_a_resumed_command_leaves_what_one_that_never_paused_leaves(self, kind, tmp_path):

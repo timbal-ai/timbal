@@ -1213,20 +1213,26 @@ class TestReviewerGaps:
         as it should be. Two runs continuing the paused one still run the call once."""
         monkeypatch.setattr("timbal.state.context._PARENT_READ_RETRIES_S", (0.0, 0.0), raising=False)
         failing = {"reads": 0}
-        resumed = False
+        transfer_ready = None
 
-        def review(request):
-            if resumed and request.tool == "transfer":
-                failing["reads"] = 1  # the next read is the gate's
+        async def review(request):
+            if transfer_ready is None:
+                return "escalate"
+            if request.tool == "transfer":
+                failing["reads"] = 1
+                transfer_ready.set()
                 return "approve"
+            # The first gate caches the parent's waiting calls. Let transfer exercise the retry first.
+            await transfer_ready.wait()
             return "escalate"
 
         go, charges, transfers = charge_and_transfer(self._sqlite_with_failing_reads(tmp_path, failing), review)
         first, _ = await go()
-        resumed = True
-        await go(parent_id=first.id)
-        await go(parent_id=first.id)
-        assert transfers == [7] and failing["reads"] == 0
+        for _ in range(2):
+            transfer_ready = asyncio.Event()
+            await go(parent_id=first.id)
+            assert transfer_ready.is_set() and failing["reads"] == 0
+            assert transfers == [7] and charges.made == []
 
     async def test_a_parent_that_stays_unreadable_fails_the_gates_closed(self, tmp_path, monkeypatch):
         """A partial resume whose gates cannot read the run they continue: the answered charge is not run (its
@@ -1378,15 +1384,21 @@ class TestReviewerGaps:
         assert [s.path for s in lost_context._trace.as_records()] == ["agent", "agent.charge"]  # no model call
 
     @pytest.mark.parametrize("answered_by", ["the reviewer", "a person"])
-    async def test_a_gate_carried_through_a_partial_resume_is_claimed_once(self, tmp_path, answered_by):
+    @pytest.mark.parametrize("storage", ["memory", "sqlite"])
+    async def test_a_gate_carried_through_a_partial_resume_is_claimed_once(self, tmp_path, answered_by, storage):
         """Two gates wait. A resume answers the charge only: the transfer is asked again, and now waits in both
         the first run and the partial resume. Continuing both must not run it twice: it is claimed under the
         run it first waited in, whichever of the two is continued, and whoever answers."""
         from timbal.state.tracing.providers import SqliteTracingProvider
 
         approving = False
+        provider = (
+            InMemoryTracingProvider
+            if storage == "memory"
+            else SqliteTracingProvider.configured(_path=tmp_path / "t.db")
+        )
         go, charges, transfers = charge_and_transfer(
-            SqliteTracingProvider.configured(_path=tmp_path / "t.db"),
+            provider,
             lambda r: "approve" if approving and r.tool == "transfer" else "escalate",
         )
         first, events = await go()
@@ -1720,6 +1732,28 @@ class TestDenialWindow:
         with pytest.raises(ValueError, match="max_denials_window"):
             Agent(name="a", model=TestModel(), max_denials_window=(5, 3))
 
+    @pytest.mark.parametrize("window", [None, (1, 1)])
+    async def test_streak_takes_priority_and_clears_a_simultaneous_window_limit(self, window):
+        def handler(messages):
+            if messages[-1].metadata.get("kind") == "denial_limit":
+                return "I stopped."
+            return pay_then_report(messages)
+
+        charges = Charges()
+        agent = make_agent(
+            lambda _r: "deny", charges, handler=handler, max_consecutive_denials=1, max_denials_window=window
+        )
+        context, _, output = await run(agent)
+        assert output.output.collect_text() == "I stopped."
+        assert charges.made == []
+        assert context.root_span().metadata["denial_limit"] == [{"denials": 1}]
+        session = await context.get_session()
+        assert "__denial_window_crossed" not in session
+        if window is None:
+            assert "__denial_window" not in session
+        else:
+            assert session["__denial_window"]["agent"] == []
+
     async def test_denials_that_are_not_in_a_row_still_stop_the_agent(self):
         """Denied, allowed, denied, allowed, denied: never 3 in a row, but 3 of the last 5."""
         steps = iter(["charge", "look", "charge", "look", "charge"])
@@ -1833,6 +1867,24 @@ class TestDenialWindow:
         assert output.output.collect_text() == "I stopped."
         assert resumed.root_span().metadata["denial_limit"] == [{"denials": 1, "window": 1}]
         assert "__denial_window_crossed" not in (await resumed.get_session())  # acted on: cleared
+
+    async def test_consuming_one_crossing_keeps_other_agents_and_the_parent_intact(self):
+        def handler(messages):
+            return "stopped" if messages[-1].metadata.get("kind") == "denial_limit" else pay_then_report(messages)
+
+        agent = make_agent(
+            lambda _r: "approve", Charges(), handler=handler, max_consecutive_denials=None, max_denials_window=(1, 1)
+        )
+        ctx = RunContext(tracing_provider=InMemoryTracingProvider)
+        set_run_context(ctx)
+        inherited = {"agent": {"denials": 1, "window": 1}, "sibling": {"denials": 2, "window": 3}}
+        session = await ctx.get_session()
+        session["__denial_window_crossed"] = inherited
+        out = await agent(prompt="go").collect()
+        assert out.status.code == "success" and out.output.collect_text() == "stopped"
+        assert out.metadata["denial_limit"] == [{"denials": 1, "window": 1}]
+        assert session["__denial_window_crossed"] == {"sibling": inherited["sibling"]}
+        assert set(inherited) == {"agent", "sibling"}
 
     async def test_sibling_branches_count_their_own_denials(self):
         """Two turns continuing one parent: each sees the parent's denials and its own, not its sibling's."""

@@ -625,3 +625,56 @@ class TestJsonlUpdateInPlace:
         assert retrieved_span.output == {"final": True}
 
 
+class TestJsonlTraceLock:
+    async def test_snapshot_is_read_and_flushed_under_the_same_file_lock(self, tmp_path, monkeypatch):
+        from contextlib import contextmanager
+
+        from timbal.state.tracing.providers import jsonl
+
+        path = tmp_path / "trace.jsonl"
+        provider = JsonlTracingProvider.configured(path=path)
+        ctx = _make_run_context(provider, "run")
+        await provider.put(ctx)
+        ctx.parent_id = "earlier"
+        lock = jsonl._locked
+        sizes = []
+
+        @contextmanager
+        def contended(file, **kwargs):
+            # Another writer finishes after we open but before we acquire the lock.
+            other = {"run_id": "other", "spans": []}
+            with path.open("a", encoding="utf-8") as writer:
+                writer.write(json.dumps(other) + "\n")
+            with lock(file, **kwargs):
+                yield file
+                sizes.append(path.stat().st_size)
+
+        monkeypatch.setattr(jsonl, "_locked", contended)
+        await provider.put(ctx)
+        rows = [json.loads(line) for line in path.read_text().splitlines()]
+        assert [row["run_id"] for row in rows] == ["run", "other"]
+        assert rows[0]["parent_id"] == "earlier"
+        assert sizes == [path.stat().st_size]  # No buffered write can escape the lock.
+
+    @pytest.mark.parametrize("method", ["get", "get_strict"])
+    async def test_reader_waits_for_a_rewrite_before_scanning(self, tmp_path, monkeypatch, method):
+        from contextlib import contextmanager
+
+        from timbal.state.tracing.providers import jsonl
+
+        path = tmp_path / "trace.jsonl"
+        provider = JsonlTracingProvider.configured(path=path)
+        await provider.put(_make_run_context(provider, "parent"))
+        complete = path.read_bytes()
+        path.write_bytes(b"")
+        lock = jsonl._locked
+
+        @contextmanager
+        def contended(file, **kwargs):
+            path.write_bytes(complete)
+            with lock(file, **kwargs):
+                yield file
+
+        monkeypatch.setattr(jsonl, "_locked", contended)
+        trace = await getattr(provider, method)(_make_run_context(provider, "next", parent_id="parent"))
+        assert trace["c1"].path == "test.step"

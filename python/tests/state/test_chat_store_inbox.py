@@ -460,9 +460,9 @@ class TestWaitingForAnItem:
         calls = []
         real_run = store._run
 
-        async def counted(fn):
+        async def counted(fn, **kwargs):
             calls.append(fn)
-            return await real_run(fn)
+            return await real_run(fn, **kwargs)
 
         monkeypatch.setattr(store, "_run", counted)
         polls = []

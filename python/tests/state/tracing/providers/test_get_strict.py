@@ -2,7 +2,6 @@
 
 import json
 import os
-import pathlib
 import sqlite3
 
 import httpx
@@ -49,17 +48,12 @@ class TestJsonl:
         provider = JsonlTracingProvider.configured(path=tmp_path / "absent.jsonl")
         assert await provider.get_strict(lookup(provider, "any")) is None
 
-    async def test_a_read_error_raises_where_get_returns_none(self, tmp_path, monkeypatch):
-        provider = JsonlTracingProvider.configured(path=tmp_path / "traces.jsonl")
-        run_id = await stored_run(provider)
-
-        def broken_open(_self, *_args, **_kwargs):
-            raise OSError("disk hiccup")
-
-        monkeypatch.setattr(pathlib.Path, "open", broken_open)
-        assert await provider.get(lookup(provider, run_id)) is None  # unchanged contract
+    async def test_a_read_error_raises_where_get_returns_none(self, tmp_path):
+        # A directory exists but cannot be opened as a trace file, regardless of which reader the provider uses.
+        provider = JsonlTracingProvider.configured(path=tmp_path)
+        assert await provider.get(lookup(provider, "any")) is None
         with pytest.raises(OSError):
-            await provider.get_strict(lookup(provider, run_id))
+            await provider.get_strict(lookup(provider, "any"))
 
     async def test_a_failed_stat_is_not_absence(self, tmp_path, monkeypatch):
         path = tmp_path / "traces.jsonl"

@@ -1077,6 +1077,207 @@ class TestComposition:
 # ---------------------------------------------------------------------------
 
 
+class TestStrategyExecution:
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("background", [False, True])
+    async def test_order_threads_and_repeated_metadata(self, background):
+        import threading
+        from types import SimpleNamespace
+
+        from timbal.core.agent import Agent
+
+        loop_thread = threading.get_ident()
+        seen = []
+
+        def remove_first(history):
+            seen.append(("sync", threading.get_ident(), history[0].collect_text()))
+            return history[1:]
+
+        async def remove_last(history):
+            seen.append(("async", threading.get_ident(), history[-1].collect_text()))
+            return history[:-1]
+
+        agent = Agent(name="agent", model=TestModel(), memory_compaction=[remove_first, remove_last])
+        span = SimpleNamespace(input={}, metadata={"other": 1})
+        for i in range(2):
+            history = [_msg_user(text) for text in ("first", "keep", "last")]
+            if background:
+                prepared = agent._prepare_compaction(span, history, 0.412345)
+                result, steps = await prepared.task
+                assert len(prepared.workers) == 1 and prepared.workers[0].done()
+            else:
+                result, steps = await agent._run_compactors(history, "test")
+            assert [m.collect_text() for m in result] == ["keep"]
+            assert [(kind, text) for kind, _, text in seen] == [("sync", "first"), ("async", "last")]
+            assert (seen[0][1] != loop_thread) == background
+            assert seen[1][1] == loop_thread
+            seen.clear()
+            agent._record_compaction(span, 0.412345 if i else None, steps, background=background)
+            assert span.metadata["other"] == 1
+            assert span.metadata["compaction"] == {
+                "triggered": True,
+                "utilization": 0.4123 if i else None,
+                "steps": [
+                    {"compactor": "remove_first", "before": 3, "after": 2},
+                    {"compactor": "remove_last", "before": 2, "after": 1},
+                ],
+                "passes": i + 1,
+                "background": background,
+            }
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("overlap", [False, True])
+    async def test_agents_sharing_summarize_keep_their_own_stores(self, monkeypatch, overlap):
+        import asyncio
+        from types import SimpleNamespace
+
+        from timbal.core import memory_compaction
+        from timbal.core.agent import Agent
+        from timbal.core.tool_result_offload import ToolResultLimit
+
+        class Store:
+            def __init__(self):
+                self.writes = []
+
+            async def write(self, key, data):
+                self.writes.append(data.decode())
+                return key
+
+        entered, release = asyncio.Event(), asyncio.Event()
+        models = []
+
+        async def fake_summary(model, _prompt, _max_summary_tokens):
+            models.append(model)
+            if model == "first" and overlap:
+                entered.set()
+                await release.wait()
+            return "summary"
+
+        monkeypatch.setattr(memory_compaction, "_call_summarizer", fake_summary)
+        shared = summarize(threshold=1, keep_last_n=1)
+        first, second = Store(), Store()
+
+        def agent(name, store=None):
+            return Agent(
+                name=name,
+                model=TestModel(),
+                memory_compaction=shared,
+                tool_result_limit=ToolResultLimit(store=store) if store is not None else None,
+            )
+
+        parent = agent("first", first)
+        other = agent("second", second)
+        span = SimpleNamespace(input={"model": "first"})
+        work = parent._prepare_compaction(span, [_msg_user("a"), _msg_user("end")], 0.4)
+        if overlap:
+            await asyncio.wait_for(entered.wait(), 2)
+        else:
+            await work.task
+        try:
+            await other._run_compactors([_msg_user("b"), _msg_user("end")], "second")
+        finally:
+            release.set()
+            await work.task
+        no_store = agent("third")
+        await no_store._run_compactors([_msg_user("c"), _msg_user("end")], "third")
+        assert models == ["first", "second", "third"]
+        assert first.writes == ["[user]: a"]
+        assert second.writes == ["[user]: b"]
+        assert no_store._read_offloaded is None
+
+    @pytest.mark.asyncio
+    async def test_cancellation_leaves_no_model_or_store_on_a_shared_summary(self, monkeypatch):
+        import asyncio
+
+        from timbal.core import memory_compaction
+        from timbal.core.agent import Agent
+        from timbal.core.tool_result_offload import ToolResultLimit
+
+        async def cancel(*_args, **_kwargs):
+            raise asyncio.CancelledError
+
+        monkeypatch.setattr(memory_compaction, "_call_summarizer", cancel)
+        shared = summarize(threshold=1, keep_last_n=1)
+        agent = Agent(
+            name="agent", model=TestModel(), memory_compaction=shared, tool_result_limit=ToolResultLimit(store=object())
+        )
+        history = [_msg_user("a"), _msg_user("end")]
+        with pytest.raises(asyncio.CancelledError):
+            await agent._run_compactors(history, "cancelled")
+        assert await shared(history) is history
+        assert shared._state == {"agent_model": None, "store": None}
+
+    @pytest.mark.asyncio
+    async def test_explicit_summary_settings_win_over_agent_defaults(self, monkeypatch):
+        from timbal.core import memory_compaction
+        from timbal.core.agent import Agent
+        from timbal.core.tool_result_offload import ToolResultLimit
+
+        writes = []
+
+        class Store:
+            async def write(self, key, data):
+                assert data
+                writes.append(self)
+                return key
+
+        async def fake_summary(model, _prompt, _max_summary_tokens):
+            assert model == "explicit"
+            return "summary"
+
+        monkeypatch.setattr(memory_compaction, "_call_summarizer", fake_summary)
+        explicit = Store()
+        strategy = summarize(threshold=1, keep_last_n=1, model="explicit", store=explicit)
+        agent = Agent(
+            name="agent",
+            model=TestModel(),
+            memory_compaction=strategy,
+            tool_result_limit=ToolResultLimit(store=Store()),
+        )
+        await agent._run_compactors([_msg_user("a"), _msg_user("end")], "agent")
+        assert writes == [explicit]
+
+    @pytest.mark.asyncio
+    async def test_custom_strategy_receives_defaults_and_uses_fallback_name(self):
+        from timbal.core.agent import Agent
+        from timbal.core.tool_result_offload import ToolResultLimit
+
+        store = object()
+
+        class Trim:
+            _state = {"store": None}
+
+            def __repr__(self):
+                return "trim"
+
+            def __call__(self, history):
+                assert self._state == {"agent_model": "test", "store": store}
+                return history[-1:]
+
+        agent = Agent(
+            name="agent", model=TestModel(), memory_compaction=Trim(), tool_result_limit=ToolResultLimit(store=store)
+        )
+        _, steps = await agent._run_compactors([_msg_user("a"), _msg_user("end")], "test")
+        assert steps == [{"compactor": "trim", "before": 2, "after": 1}]
+
+    @pytest.mark.asyncio
+    async def test_named_strategy_does_not_render_itself_for_the_trace(self):
+        from timbal.core.agent import Agent
+
+        class Trim:
+            __name__ = "trim"
+
+            def __repr__(self):
+                raise AssertionError("a named strategy needs no fallback name")
+
+            def __call__(self, history):
+                return history[-1:]
+
+        agent = Agent(name="agent", model=TestModel(), memory_compaction=Trim())
+        _, steps = await agent._run_compactors([_msg_user("a"), _msg_user("end")], "test")
+        assert steps == [{"compactor": "trim", "before": 2, "after": 1}]
+
+
 class TestCompactionMetadata:
     """Test that compaction info is stored in span metadata."""
 

@@ -4,12 +4,14 @@ import json
 import math
 from ast import literal_eval
 from collections.abc import AsyncGenerator, Generator, Sequence
+from functools import cache
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from pydantic import BaseModel
+from pydantic import BaseModel, TypeAdapter
 
 if TYPE_CHECKING:
+    from ..state.tracing.span import Span
     from ..types.message import Message
 
 
@@ -44,12 +46,14 @@ _File = None
 _Message = None
 _FileContent = None
 _Runnable = None
+_Tool = None
 
 
 def _ensure_types():
-    global _File, _Message, _FileContent, _Runnable
+    global _File, _Message, _FileContent, _Runnable, _Tool
     if _File is None:
         from ..core.runnable import Runnable
+        from ..core.tool import Tool
         from ..types.content.file import FileContent
         from ..types.file import File
         from ..types.message import Message
@@ -58,14 +62,12 @@ def _ensure_types():
         _Message = Message
         _FileContent = FileContent
         _Runnable = Runnable
+        _Tool = Tool
 
 
-# Pre-allocated singleton to avoid creating exception objects on every File hit
+# A reused exception would retain every file and its caller via chained tracebacks.
 class _NeedsAsync(Exception):
     """Sentinel: value tree contains a File that requires async I/O."""
-
-
-_NEEDS_ASYNC = _NeedsAsync()
 
 
 # ---------------------------------------------------------------------------
@@ -74,6 +76,32 @@ _NEEDS_ASYNC = _NeedsAsync()
 
 # Primitive types that are always JSON-safe and need zero processing
 _PASSTHROUGH_TYPES = (int, str, bool, type(None))
+
+
+@cache
+def _tool_schema_adapter() -> TypeAdapter:
+    return TypeAdapter(list[dict[str, Any]])
+
+
+@cache
+def _tool_list_adapter() -> TypeAdapter:
+    from ..core.tool import Tool
+
+    return TypeAdapter(list[Tool])
+
+
+def _cache_message(value: "Message", result: dict, length: int, cache: bool = True) -> dict:
+    """Finish the same snapshot whether or not a content block required async I/O."""
+    if value.stop_reason is not None:
+        result["stop_reason"] = value.stop_reason
+    metadata = value.metadata
+    if metadata:
+        result["metadata"] = dict(metadata)
+    if not cache:
+        return result
+    object.__setattr__(value, "_cached_dump", result)
+    object.__setattr__(value, "_cached_dump_len", length)
+    return result
 
 
 def _dump_sync(value: Any) -> Any:
@@ -93,15 +121,42 @@ def _dump_sync(value: Any) -> Any:
         return {k: _dump_sync(v) for k, v in value.items()}
 
     if isinstance(value, list):
-        return [_dump_sync(v) for v in value]
+        first = type(value[0]) if type(value) is list and value else None
+        if first is not None and first is _Message:
+            # As for a single Message, reuse only complete, current snapshots. A cold entry
+            # or a mixed list still uses normal dispatch, including asynchronous file I/O.
+            return [
+                m._cached_dump
+                if type(m) is _Message and m._cached_dump is not None and m._cached_dump_len == len(m.content)
+                else _dump_sync(m)
+                for m in value
+            ]
+        if first is not None and first is _Tool:
+            if len(value) == 1:
+                return [value[0].model_dump()]
+            if _Tool.model_dump is BaseModel.model_dump:
+                # Runnable.serialize returns the cached anthropic_schema. Copy the full list through Pydantic
+                # in one pass so each span owns its nested data, without a Python callback per schema.
+                try:
+                    schemas = [
+                        t.__dict__["anthropic_schema"]
+                        for t in value
+                        if type(t) is _Tool and "model_dump" not in t.__dict__
+                    ]
+                except KeyError:
+                    # At least one schema is still lazy. Let Pydantic build it and handle serialization errors.
+                    if all(type(t) is _Tool and "model_dump" not in t.__dict__ for t in value):
+                        return _tool_list_adapter().dump_python(value)
+                else:
+                    if len(schemas) == len(value):
+                        return _tool_schema_adapter().dump_python(schemas)
+        # A one-block message or tool result needs exactly one list slot in the saved trace.
+        return [_dump_sync(value[0])] if first is not None and len(value) == 1 else [_dump_sync(v) for v in value]
 
     _ensure_types()
 
-    if isinstance(value, _File):
-        raise _NEEDS_ASYNC
-
-    if isinstance(value, _FileContent):
-        raise _NEEDS_ASYNC
+    if isinstance(value, _File) or isinstance(value, _FileContent):
+        raise _NeedsAsync
 
     if isinstance(value, _Message):
         # Per-message dump cache: long conversations re-dump the same Message
@@ -112,18 +167,12 @@ def _dump_sync(value: Any) -> Any:
         content = value.content
         if value._cached_dump is not None and value._cached_dump_len == len(content):
             return value._cached_dump
-        result = {
-            "role": value.role,
-            "content": [_dump_sync(c) for c in content],
-        }
-        if value.stop_reason is not None:
-            result["stop_reason"] = value.stop_reason
-        metadata = value.metadata
-        if metadata:
-            result["metadata"] = dict(metadata)
-        object.__setattr__(value, "_cached_dump", result)
-        object.__setattr__(value, "_cached_dump_len", len(content))
-        return result
+        if type(content) is list and len(content) == 1:
+            blocks = [_dump_sync(content[0])]
+        else:
+            blocks = [_dump_sync(c) for c in content]
+        result = {"role": value.role, "content": blocks}
+        return _cache_message(value, result, len(content))
 
     # BaseModel branch comes before the marker probes: failed getattr on a
     # pydantic model raises AttributeError inside pydantic's __getattr__, which
@@ -131,7 +180,7 @@ def _dump_sync(value: Any) -> Any:
     if isinstance(value, BaseModel):
         if isinstance(value, _Runnable):
             return value.model_dump()
-        return {k: _dump_sync(v) for k, v in value.__dict__.items()}
+        return {k: v if v is None or type(v) is str else _dump_sync(v) for k, v in value.__dict__.items()}
 
     # Slotted timbal models (events, Span, RunStatus) — plain classes with a
     # class-attribute marker (cheap getattr); no __dict__; use model_dump()
@@ -159,35 +208,28 @@ def _dump_sync(value: Any) -> Any:
 # ---------------------------------------------------------------------------
 
 
-async def _dump_async(value: Any) -> Any:
+async def _dump_async(value: Any, persist: bool = True) -> Any:
     _ensure_types()
 
     if isinstance(value, _PASSTHROUGH_TYPES):
         return value
 
-    if isinstance(value, float):
-        if value != value:
-            return None
-        if not value.is_integer():
-            return round(value, 10)
-        return value
-
     if isinstance(value, dict):
-        keys, values = zip(*value.items(), strict=False) if value else ([], [])
-        dumped_values = await asyncio.gather(*[_dump_async(v) for v in values])
-        return dict(zip(keys, dumped_values, strict=False))
+        keys = list(value)
+        items = await asyncio.gather(*(_dump_async(value[k], persist) for k in keys))
+        return dict(zip(keys, items, strict=True))
 
     if isinstance(value, (list, tuple)):  # noqa: UP038
-        dumped_items = await asyncio.gather(*[_dump_async(v) for v in value])
+        dumped_items = await asyncio.gather(*[_dump_async(v, persist) for v in value])
         return dumped_items if isinstance(value, list) else tuple(dumped_items)
 
     if isinstance(value, _File):
-        return await value.persist()
+        return await value.persist() if persist else value.persisted or str(value)
 
     if isinstance(value, _FileContent):
         result: dict[str, Any] = {
             "type": value.type,
-            "file": await _dump_async(value.file),
+            "file": await _dump_async(value.file, persist),
         }
         if metadata := getattr(value, "image_generation_call", None):
             result["image_generation_call"] = metadata
@@ -203,38 +245,22 @@ async def _dump_async(value: Any) -> Any:
             return value._cached_dump
         result = {
             "role": value.role,
-            "content": await asyncio.gather(*[_dump_async(c) for c in content]),
+            "content": await asyncio.gather(*[_dump_async(c, persist) for c in content]),
         }
-        if value.stop_reason is not None:
-            result["stop_reason"] = value.stop_reason
-        metadata = value.metadata
-        if metadata:
-            result["metadata"] = dict(metadata)
-        object.__setattr__(value, "_cached_dump", result)
-        object.__setattr__(value, "_cached_dump_len", len(content))
-        return result
+        return _cache_message(value, result, len(content), persist)
 
     # BaseModel before marker probes — see _dump_sync.
     if isinstance(value, BaseModel):
         if isinstance(value, _Runnable):
             return value.model_dump()
-        items = await asyncio.gather(*[_dump_async(v) for v in value.__dict__.values()])
-        return dict(zip(value.__dict__.keys(), items, strict=False))
+        return await _dump_async(value.__dict__, persist)
 
     # Slotted timbal models (events, Span, RunStatus) — no __dict__; use model_dump()
     if getattr(value, "__timbal_serializable__", False):
-        return await _dump_async(value.model_dump())
+        return await _dump_async(value.model_dump(), persist)
 
-    if isinstance(value, Path):
-        return value.as_posix()
-
-    if isinstance(value, Exception):
-        return {"error_type": type(value).__name__, "message": str(value)}
-
-    if safe_is_nan(value):
-        return None
-
-    return str(value)
+    # All remaining leaves use exactly the synchronous representation.
+    return _dump_sync(value)
 
 
 # ---------------------------------------------------------------------------
@@ -270,7 +296,51 @@ async def dump(value: Any) -> Any:
     try:
         return _dump_sync(value)
     except _NeedsAsync:
-        return await _dump_async(value)
+        pass
+    return await _dump_async(value)
+
+
+async def dump_trace(value: Any) -> Any:
+    """Snapshot an input or memory for the trace. Only outputs always need durable file references."""
+    try:
+        return _dump_sync(value)
+    except _NeedsAsync:
+        pass
+    from ..state import get_run_context
+
+    ctx = get_run_context()
+    return await _dump_async(value, persist=ctx is None or ctx._tracing_provider is not None)
+
+
+class _NotPlainJSON(Exception):
+    """The ordinary trace serializer must handle this value."""
+
+
+def _copy_workflow_json(value: Any) -> Any:
+    # Copy exact builtins only. A Counter compares equal to a dict but has different missing-key behavior.
+    kind = type(value)
+    if kind is str or kind is int or value is None or kind is bool:
+        return value
+    if kind is dict:
+        return {key: _copy_workflow_json(item) for key, item in value.items()}
+    if kind is list:
+        # Match the single-slot allocation in _dump_sync for one-item lists.
+        if len(value) == 1:
+            return [_copy_workflow_json(value[0])]
+        return [_copy_workflow_json(item) for item in value]
+    if kind is float and _dump_sync(value) == value:
+        return value
+    raise _NotPlainJSON
+
+
+async def dump_workflow(value: Any, span: "Span", *, output: bool = False) -> Any:
+    """Snapshot workflow containers before handlers can mutate them. Keep lossy values traceable."""
+    try:
+        return _copy_workflow_json(value)
+    except _NotPlainJSON:
+        span._workflow_lossy = True
+    # Preserve the normal file persistence policy and the audit representation on fallback.
+    return await (dump(value) if output else dump_trace(value))
 
 
 def _same_dump(previous: Any, fresh: Any) -> bool:
@@ -308,7 +378,7 @@ async def refresh_message_dumps(messages: list["Message"], previous: Sequence[di
     """Serialize possibly edited messages and share unchanged snapshots across turns and child spans."""
     cached = [(message, message._cached_dump) for message in messages]
     invalidate_message_dump_caches(messages)
-    refreshed = await dump(messages)
+    refreshed = await dump_trace(messages)
     for i, ((message, old_cache), fresh) in enumerate(zip(cached, refreshed, strict=True)):
         # A replacement may have no cache. A message that moved may still have its own.
         same_position = previous[i] if i < len(previous) else None

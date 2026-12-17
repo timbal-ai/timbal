@@ -381,11 +381,17 @@ class Message:
 
     def without_empty_text_blocks(self) -> "Message | None":
         """Drop ``TextContent`` with empty text (invalid for Anthropic; see DEBUG2)."""
+        # Most entries in a loaded history are already clean. Only allocate a replacement on a match.
+        if not self.content:
+            return None
+        for block in self.content:
+            if isinstance(block, TextContent) and block.text == "":
+                break
+        else:
+            return self
         kept = [c for c in self.content if not (isinstance(c, TextContent) and c.text == "")]
         if not kept:
             return None
-        if len(kept) == len(self.content):
-            return self
         return Message(
             role=self.role,
             content=kept,

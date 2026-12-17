@@ -5,6 +5,7 @@ import re
 from timbal import Agent
 from timbal.core.agent import PROMPT_UPDATE_KIND
 from timbal.core.llm.prompt_cache import SystemPrompt, system_prompt_text
+from timbal.core.prompt_sections import _prompt_update, _render_pinned, _section_digest, _sections_untold
 from timbal.core.test_model import TestModel
 from timbal.state import get_run_context, set_call_id, set_parent_call_id, set_run_context
 from timbal.state.context import RunContext
@@ -83,6 +84,25 @@ class TestPinnedSections:
         assert seen[1][-1].collect_text() == "two" and seen[1][-2].metadata["kind"] == PROMPT_UPDATE_KIND
         assert len(notes(seen[2])) == 1  # the note stays in history, and no new one was added
 
+    async def test_blank_sections_are_omitted_and_whitespace_changes_do_not_create_notes(self):
+        fresh()
+        sections = Sections(role="  Bot.\n", extra=" ", rules="\tBe brief. ")
+        seen = []
+        agent = make_agent(sections, seen)
+        first = await turn(agent, "one")
+        sections.sections.update(role="Bot.", rules="Be brief.", extra="\t")
+        second = await turn(agent, "two", first)
+        assert not notes(seen[-1])
+        sections.sections["rules"] = "  "
+        third = await turn(agent, "three", second)
+        (prompt,) = await sent_prompts(first)
+        assert prompt.startswith(
+            '<section name="role">\nBot.\n</section>\n\n<section name="rules">\nBe brief.\n</section>'
+        )
+        assert 'name="extra"' not in prompt
+        assert await sent_prompts(second) == await sent_prompts(third) == [prompt]
+        assert len(notes(seen[-1])) == 1 and removed(seen[-1], prompt, "rules")
+
     async def test_sessions_with_the_same_sections_send_the_same_cached_prefix(self):
         """The pin's key is new for every session, so it goes after the static prefix: two sessions whose sections
         are the same send the same prefix (what a provider caches), and differ only in the note that names the key."""
@@ -104,7 +124,6 @@ class TestPinnedSections:
 
     def test_the_anthropic_request_marks_the_end_of_the_sections(self):
         """Anthropic caches up to a marked block: the sections are that block, and the key comes after it."""
-        from timbal.core.agent import _render_pinned
         from timbal.core.llm.prompt_cache import anthropic_system_param
 
         system = anthropic_system_param(_render_pinned({"role": "Bot."}, "0a0b0c0d"), {"type": "ephemeral"})
@@ -117,7 +136,6 @@ class TestPinnedSections:
     def test_an_openai_request_marks_the_end_of_the_sections(self):
         """GPT-5.6 and later reuse only a marked prefix: the sections are the marked developer item, the key the
         next one. Older models get one string, the sections first."""
-        from timbal.core.agent import _render_pinned
         from timbal.core.llm.prompt_cache import openai_responses_instructions
 
         pinned = _render_pinned({"role": "Bot."}, "0a0b0c0d")
@@ -211,6 +229,32 @@ class TestPinnedSections:
 
 
 class TestWithOtherTurns:
+    async def test_background_notice_and_changed_section_survive_the_same_turn(self):
+        from timbal.state import post_session_event
+
+        fresh()
+        sections = Sections(today="Monday")
+        seen = []
+        agent = make_agent(sections, seen)
+        first = await turn(agent, "first")
+        receipt = post_session_event(first.run_id, "export finished", create=True)
+        sections.sections["today"] = "Tuesday"
+        second = await turn(agent, "second", first)
+        assert receipt.state == "delivered"
+        assert await sent_prompts(first) == await sent_prompts(second)
+
+        stored = (await trace_of(second))[second.call_id]._memory_dump
+        saved = [Message.validate(item) for item in stored]
+        for messages in (seen[1], saved[:-1]):
+            notice, update, user = messages[-3:]
+            assert "export finished" in notice.collect_text()
+            assert notes(messages) == [update.collect_text()] and "Tuesday" in update.collect_text()
+            assert user.collect_text() == "second"
+
+        await turn(agent, "third", second)
+        assert len(notes(seen[2])) == 1
+        assert sum("export finished" in message.collect_text() for message in seen[2]) == 1
+
     async def test_a_changed_section_is_not_put_into_a_resumed_tool_batch(self):
         """A resume runs the calls the paused run left: a note between a call and its result is refused by
         the providers. The change is said on the turn after."""
@@ -360,6 +404,54 @@ class TestTheModelIsToldWhateverHappensToTheHistory:
         ((prompt, messages),) = await llm_calls(third)
         assert told(messages, prompt, "today", "Today is Tuesday.")
         assert prompt == calls_made[1][0]  # the same bytes as the call after the compaction: nothing to repeat
+
+    async def test_repin_keeps_the_chosen_delivery_tool_across_two_compactions(self, monkeypatch):
+        from timbal import Tool
+        from timbal.core.agent import DEFAULT_DELIVERY_NOTE
+        from timbal.core.memory_compaction import keep_last_n_messages
+
+        fresh()
+        monkeypatch.setattr("timbal.core.agent.get_context_window", lambda _model: 1_000)
+        sections = Sections(role="Bot.", today="Monday")
+        fetches = []
+
+        def respond(_messages):
+            if model.call_count in (2, 3):
+                call = ToolUseContent(id=f"fetch-{model.call_count}", name="fetch", input={})
+                return Message(role="assistant", content=[call], stop_reason="tool_use")
+            return "done"
+
+        def fetch() -> str:
+            fetches.append(1)
+            return "x" * 4_000
+
+        model = TestModel(handler=respond)
+        agent = Agent(
+            name="bot",
+            model=model,
+            system_prompt=sections,
+            delivery="tool",
+            tools=[Tool(handler=fetch), Tool(name="send_message", handler=lambda: "application tool")],
+            memory_compaction=keep_last_n_messages(1),
+            memory_compaction_ratio=0.75,
+            tracing_provider=InMemoryTracingProvider,
+        )
+        first = await turn(agent, "one")
+        sections.sections["today"] = "Tuesday"
+        second = await turn(agent, "two", first)
+        trace = await trace_of(second)
+        calls = [s.input for s in trace.values() if s.path == "bot.llm"]
+        assert len(fetches) == 2 and len(calls) == 3
+        assert trace[second.call_id].metadata["compaction"]["passes"] == 2
+        initial, rebuilt, retained = [call["system_prompt"] for call in calls]
+        assert notes(calls[0]["messages"]) and not notes(calls[1]["messages"])
+        assert "Monday" in initial.static and "Tuesday" in rebuilt.static
+        assert key_of(initial.dynamic) != key_of(rebuilt.dynamic)
+        assert rebuilt == retained
+        note = DEFAULT_DELIVERY_NOTE.format(tool="send_to_user")
+        for prompt in (initial, rebuilt, retained):
+            assert prompt.static.endswith(note) and prompt.static.count(note) == 1
+            assert "key=" not in prompt.static and note not in prompt.dynamic
 
     async def test_compaction_inside_a_turn_that_keeps_the_note_changes_nothing(self, monkeypatch):
         from timbal import Tool
@@ -738,7 +830,6 @@ class TestTheModelIsToldWhateverHappensToTheHistory:
         """``_sections_untold`` over one pin: what to say, or None when the sections must be pinned again."""
         import json
 
-        from timbal.core.agent import _prompt_update, _section_digest
         from timbal.types.content import ToolResultContent
 
         key = "5ec7104e"
@@ -759,7 +850,7 @@ class TestTheModelIsToldWhateverHappensToTheHistory:
             return Message(role=role, content=[TextContent(text=text)])
 
         def untold(sections, *memory):
-            found = Agent._sections_untold(state, sections, list(memory))
+            found = _sections_untold(state, sections, list(memory))
             return found and (sorted(found[0]), sorted(found[1]))
 
         tuesday = {**pinned, "today": "Tuesday."}
@@ -793,6 +884,13 @@ class TestTheModelIsToldWhateverHappensToTheHistory:
             assert untold(no_extra, rewritten) is None
             assert untold(pinned, rewritten) == (["extra"], [])  # back: said, whatever the model still reads
             assert untold(tuesday, said_tuesday, rewritten) == (["extra"], [])
+
+        # An update can replace a damaged note only if it covers every section still in doubt.
+        rewritten = note({"today": "Tuesday."}, removed=["extra"], text="(changed)")
+        assert untold(tuesday, rewritten) is None
+        assert untold(no_extra, rewritten) is None
+        assert untold(pinned, rewritten) == (["extra", "today"], [])
+        assert untold(no_extra, rewritten, said_no_extra) == (["today"], [])
 
         # The pin's key outside its notes is text the model may follow and nothing vouches for: a rewritten
         # note that speaks of a section it did not record, a note without its metadata, one joined to what

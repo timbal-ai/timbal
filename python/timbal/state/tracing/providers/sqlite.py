@@ -59,8 +59,9 @@ class _FileOrder:
 class _Database:
     """One connection per database file, shared by every configured provider on it.
 
-    All access runs on worker threads and is serialized here: SQLite has one writer
-    at a time anyway, and a queue in the process beats retrying ``SQLITE_BUSY``.
+    Access is serialized here because SQLite has one writer at a time. Trace reads,
+    saves and approvals use worker threads. A synchronous suspend() claims an
+    answer on the calling thread before returning it to the handler.
     """
 
     def __init__(self, path: Path | str, synchronous: str, order: _FileOrder | None = None) -> None:
@@ -464,15 +465,22 @@ class SqliteTracingProvider(TracingProvider):
                         "SELECT span FROM spans WHERE run_id = ? ORDER BY seq", (str(parent_id),)
                     )
                 ]
-            return spans, row[0], row[1]
+            # Once span rows exist they are authoritative. Do not retain the legacy copy too.
+            return spans, "" if spans else row[0], row[1]
 
         found = await asyncio.to_thread(_query)
         if found is None:
             return None
+        read = run_context if isinstance(run_context, _ParentRead) else None
+        if read is not None and found == read.rows:
+            return read.trace
         spans, legacy, grandparent = found
-        if spans:
-            return Trace([json.loads(span) for span in spans], parent_id=grandparent)
-        return Trace(json.loads(legacy), parent_id=grandparent) if legacy else None
+        if not spans and not legacy:
+            return None
+        trace = Trace([json.loads(span) for span in spans] if spans else json.loads(legacy), parent_id=grandparent)
+        if read is not None:
+            read.rows, read.trace = found, trace
+        return trace
 
     @classmethod
     @override
@@ -486,28 +494,33 @@ class SqliteTracingProvider(TracingProvider):
         """
         if parent_id is None:
             return True
+        return await asyncio.to_thread(cls._claim, parent_id, approval_id, run_id)
 
-        def _claim() -> bool:
-            db = cls._db()
-            with db.lock:
-                with db.conn:  # committed, or rolled back on error: the shared connection never stays mid-transaction
-                    cursor = db.conn.execute(
-                        """
-                        INSERT OR IGNORE INTO approval_claims
-                            (parent_id, approval_id, claimed_by_run_id, claimed_at)
-                        VALUES (?, ?, ?, ?)
-                        """,
-                        (str(parent_id), approval_id, run_id, int(time.time() * 1000)),
-                    )
-                if cursor.rowcount == 1:
-                    return True
-                row = db.conn.execute(
-                    "SELECT claimed_by_run_id FROM approval_claims WHERE parent_id = ? AND approval_id = ?",
-                    (str(parent_id), approval_id),
-                ).fetchone()
-            return bool(row and row[0] == run_id)
+    @classmethod
+    @override
+    def claim_interaction(cls, parent_id: str, interaction_id: str, run_id: str) -> bool:
+        return cls._claim(parent_id, f"interaction:{interaction_id}", run_id)
 
-        return await asyncio.to_thread(_claim)
+    @classmethod
+    def _claim(cls, parent_id: str, approval_id: str, run_id: str) -> bool:
+        db = cls._db()
+        with db.lock:
+            with db.conn:  # committed, or rolled back on error: the shared connection never stays mid-transaction
+                cursor = db.conn.execute(
+                    """
+                    INSERT OR IGNORE INTO approval_claims
+                        (parent_id, approval_id, claimed_by_run_id, claimed_at)
+                    VALUES (?, ?, ?, ?)
+                    """,
+                    (str(parent_id), approval_id, run_id, int(time.time() * 1000)),
+                )
+            if cursor.rowcount == 1:
+                return True
+            row = db.conn.execute(
+                "SELECT claimed_by_run_id FROM approval_claims WHERE parent_id = ? AND approval_id = ?",
+                (str(parent_id), approval_id),
+            ).fetchone()
+        return bool(row and row[0] == run_id)
 
     @classmethod
     @override
@@ -616,3 +629,40 @@ class SqliteTracingProvider(TracingProvider):
             state["stored"].clear()
         else:
             state["stored"].update(finished)
+
+
+_GET = SqliteTracingProvider.get.__func__
+_STRICT = SqliteTracingProvider.get_strict.__func__
+
+
+class _ParentRead:
+    """A private lookup for chat startup. SQLite needs only the requested parent ID.
+
+    The parking check and session loader can inspect one decoded trace before history takes it.
+    Each still reads current rows, including the chain pointer. A timestamp could miss late spans
+    or two writes in one millisecond. Normal provider calls always get independent traces.
+    """
+
+    __slots__ = ("parent_id", "provider", "rows", "trace")
+
+    def __init__(self, provider: type[SqliteTracingProvider], parent_id: str) -> None:
+        self.provider, self.parent_id = provider, parent_id
+        self.rows: tuple[list[str], str, str | None] | None = None
+        self.trace: Trace | None = None
+
+    @staticmethod
+    def supported(provider: Any) -> bool:
+        # Overridden readers may depend on the complete RunContext or return a projection.
+        return (
+            isinstance(provider, type)
+            and issubclass(provider, SqliteTracingProvider)
+            and getattr(provider.get, "__func__", None) is _GET
+            and getattr(provider.get_strict, "__func__", None) is _STRICT
+        )
+
+    def matches(self, context: "RunContext") -> bool:
+        return (
+            self.parent_id == context.parent_id
+            and self.provider is context._tracing_provider
+            and self.supported(self.provider)
+        )

@@ -652,6 +652,7 @@ class TestSendMessage:
     def test_a_rewrite_keeps_the_phase_only_where_the_text_blocks_agree_on_one(self):
         """A rewrite makes the message's text one block. It keeps the phase all of its text blocks had; a
         message that held a preamble and an answer gets none, as before, not the preamble's for the whole."""
+        from timbal.core.delivery import _reworded
         from timbal.guardrails.apply import replace_message_text
         from timbal.types.content import TextContent
 
@@ -668,7 +669,7 @@ class TestSendMessage:
             ((None,), None),
         ):
             original = message(*phases)
-            rewritten = Agent._reworded(original, "new")
+            rewritten = _reworded(original, "new")
             assert [c.phase for c in original.content] == list(phases)  # a copy: the original is as it was
             assert [(c.text, c.phase) for c in rewritten.content] == [("new", kept)], phases
             replace_message_text(original, "new")
@@ -1118,6 +1119,36 @@ class TestTheToolsName:
             assert [tools for _, tools in llm_calls()] == [offered, offered]
             assert [m["text"] for m in messages] == [text, "bye"]
 
+    async def test_ordinary_and_delivered_results_retain_explicit_fields_in_the_trace(self):
+        from timbal.state import get_run_context
+        from timbal.state.tracing.providers import InMemoryTracingProvider
+        from timbal.utils import dump
+
+        fresh()
+        model = TestModel(responses=[calls(("work", {}), send("hi", True)), "must not be requested"])
+        agent = Agent(
+            name="bot",
+            model=model,
+            tools=[Tool(name="work", handler=work)],
+            delivery="tool",
+            tracing_provider=InMemoryTracingProvider,
+        )
+        out, _ = await run(agent)
+        assert out.status.code == "success"
+        trace = get_run_context()._trace
+        results = [m for m in trace[out.call_id].memory if m.role == "tool"]
+        assert [m.content[0].delivered for m in results] == [None, "hi"]
+        for message in results:
+            block = message.content[0]
+            restored = Message.validate(await dump(message)).content[0]
+            assert block.model_fields_set == {"id", "content", "pinned", "interrupted", "offload_handle", "delivered"}
+            assert restored.model_fields_set == block.model_fields_set
+            assert restored.model_dump() == block.model_dump()
+            # Nested text may acquire an explicit phase=None when reloaded. Check the result's own fields.
+            assert restored.model_dump(exclude_unset=True, exclude={"content"}) == block.model_dump(
+                exclude_unset=True, exclude={"content"}
+            )
+
     async def test_only_the_delivery_tool_marks_a_result_delivered(self):
         from timbal.state import get_run_context
         from timbal.types.content import ToolResultContent
@@ -1201,21 +1232,92 @@ class TestOrderInABatch:
         assert model.call_count == 1
         assert_within_their_calls(events)
 
+    async def test_resumed_sends_publish_in_call_order_after_screening(self):
+        from timbal.state.tracing.providers import InMemoryTracingProvider
+        from timbal.types.events import ApprovalEvent
+
+        def ask(_text: str):
+            return Verdict.escalate("Check this message")
+
+        fresh()
+        model = TestModel(responses=[calls(send("First."), send("Last.", end_turn=True)), "unexpected"])
+        agent = Agent(
+            name="bot",
+            model=model,
+            delivery="tool",
+            guardrails=[guardrail(ask, stages=["tool_args"]), self._slow("First.", others=1)],
+            tracing_provider=InMemoryTracingProvider,
+        )
+        events = [event async for event in in_time(agent(prompt="go"))]
+        parked = events[-1]
+        assert parked.status.reason == "approval_required" and not message_events(events)
+        assert not agent._send_orders
+        answers = {event.approval_id: True for event in reversed(events) if isinstance(event, ApprovalEvent)}
+        assert len(answers) == 2
+
+        fresh()
+        resumed = [event async for event in in_time(agent(prompt="", parent_id=parked.run_id, resume=answers))]
+        out = resumed[-1]
+        assert out.status.code == "success", out.error
+        assert [text for text, _ in message_events(resumed)] == ["First.", "Last."]
+        assert out.output.collect_text() == "First.\n\nLast."
+        assert model.call_count == 1 and not agent._send_orders
+        assert_within_their_calls(resumed)
+
+    async def test_closing_after_one_message_releases_only_that_turns_order(self):
+        from timbal.state import get_run_context
+
+        model = TestModel(responses=[calls(send("First."), send("Last.", end_turn=True))])
+        agent = Agent(name="bot", model=model, delivery="tool")
+
+        async def close_after_first():
+            fresh()
+            stream = agent(prompt="go")
+            try:
+                async for event in stream:
+                    if message_events([event]):
+                        assert event.item.data["text"] == "First."
+                        break
+                else:
+                    raise AssertionError("No message was published")
+                root = get_run_context().root_span()
+                assert root.call_id in agent._send_orders
+                return root
+            finally:
+                await stream.aclose()
+
+        fresh()
+        stream = agent(prompt="go")
+        try:
+            async for event in stream:
+                if message_events([event]):
+                    break
+            root = get_run_context().root_span()
+            closed = await asyncio.wait_for(close_after_first(), 10)
+            assert closed.metadata["messages_sent"] == ["First."]
+            assert set(agent._send_orders) == {root.call_id}
+            remaining = [event async for event in in_time(stream)]
+            assert [text for text, _ in message_events(remaining)] == ["Last."]
+            assert remaining[-1].output.collect_text() == "First.\n\nLast."
+        finally:
+            await stream.aclose()
+        assert not agent._send_orders and model.call_count == 2
+
     async def test_a_slow_trace_save_does_not_move_a_later_message_ahead_either(self, monkeypatch):
         """A call's emitted event reaches the stream once the call's span has been stored. The next send
         must not go out while the first one's message waits behind that save."""
-        from timbal.core.agent import _SendOrder
+        from timbal.core.delivery import SendOrder
         from timbal.state.tracing.providers import InMemoryTracingProvider
 
         held, second_at_its_turn = [], asyncio.Event()
-        original = _SendOrder.turn
+        original = SendOrder.turn
 
         async def turn(self, call_id):
             if call_id == "c1-send_message":
                 second_at_its_turn.set()  # screened, and asking to publish
             await original(self, call_id)
 
-        monkeypatch.setattr(_SendOrder, "turn", turn)
+        monkeypatch.setattr(SendOrder, "turn", turn)
 
         class HoldsTheFirstSave(InMemoryTracingProvider):
             @classmethod
@@ -1828,14 +1930,14 @@ class TestAStepWithoutTheTool:
         assert checked == ["ann@x.io\nbob@y.io", "{'progress': 0.5}\nThe build passed. See https://x.io/runs/42"]
 
     def test_a_list_s_text_items_as_one_text(self):
-        from timbal.core.agent import _one_text
+        from timbal.core.commands import join_command_text
         from timbal.types.content import TextContent
 
         def text(values: list, chunks: bool = False) -> str:
-            (one,) = _one_text(values, [TextContent(text=str(value)) for value in values], chunks)
+            (one,) = join_command_text(values, [TextContent(text=str(value)) for value in values], chunks)
             return one.text
 
-        assert text([12, 34]) == "12\n34" and text(["only"]) == "only" and _one_text([], [], False) == []
+        assert text([12, 34]) == "12\n34" and text(["only"]) == "only" and join_command_text([], [], False) == []
         assert text(["a\n", "b\n", "c"]) == "a\nb\nc"  # no second break after an item that ends its line
         assert text(["a", "", "b"]) == "a\n\nb" and text(["a", "  b", "\tc"]) == "a\n  b\n\tc"
         assert text(["Total: ", "12"]) == "Total: \n12"
@@ -2306,6 +2408,25 @@ class TestPerCall:
         assert messages == [] and out.output.collect_text() == "Plain answer."
         assert llm_calls() == [(None, [])]  # no tool to send with, no note about one
         assert "delivery" not in out.metadata
+
+    async def test_text_override_is_local_to_one_command(self):
+        seen = []
+
+        def echo(text: str, suffix: str) -> str:
+            seen.append((text, suffix))
+            return f"{text}{suffix}"
+
+        model = TestModel(responses=["must not be requested"])
+        agent = Agent(name="bot", model=model, tools=[Tool(handler=echo, command="echo")], delivery="tool")
+        fresh()
+        plain, messages = await run(agent, '/echo "one two" .', delivery="text")
+        assert not messages and "delivery" not in plain.metadata
+        assert "one two." in str(plain.output)
+        fresh()
+        delivered, messages = await run(agent, '/echo "three four" !')
+        assert [m["text"] for m in messages] == ["three four!"]
+        assert delivered.output.collect_text() == "three four!"
+        assert seen == [("one two", "."), ("three four", "!")] and model.call_count == 0
 
     async def test_only_text_and_only_for_an_agent_that_delivers_by_tool(self):
         """``delivery`` may be an application's own input: nothing else about it changes."""

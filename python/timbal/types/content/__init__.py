@@ -10,6 +10,35 @@ from .thinking import ThinkingContent
 from .tool_result import ToolResultContent
 from .tool_use import ToolUseContent
 
+_RESULT_HINTS = frozenset({"offload_handle", "delivered"})
+
+
+def _tool_result_content(
+    tool_call_id: str,
+    content: Any,
+    *,
+    interrupted: bool | None,
+    pinned: bool,
+    offload_handle: str | None = None,
+    delivered: str | None = None,
+) -> ToolResultContent:
+    """Normalize a tool's output the same way when first recorded and when read from a trace."""
+    parts = [content_factory(item) for item in content] if isinstance(content, list) else [content_factory(content)]
+    if offload_handle is None and delivered is None:
+        result = ToolResultContent(id=tool_call_id, content=parts, interrupted=interrupted, pinned=pinned)
+        # Both hints have always been explicit, even when null (model_dump(exclude_unset=True)).
+        # Adding their names together keeps the per-result set smaller on CPython.
+        result.model_fields_set.update(_RESULT_HINTS)
+        return result
+    return ToolResultContent(
+        id=tool_call_id,
+        content=parts,
+        interrupted=interrupted,
+        pinned=pinned,
+        offload_handle=offload_handle,
+        delivered=delivered,
+    )
+
 
 def content_factory(value: Any) -> BaseContent:
     """Factory method to interpret any python object into a BaseContent object that can be sent to LLMs."""
@@ -48,13 +77,9 @@ def content_factory(value: Any) -> BaseContent:
                 is_server_tool_use=value.get("is_server_tool_use", False),
             )
         elif content_type == "tool_result":
-            tool_result_content = value.get("content")
-            if not isinstance(tool_result_content, list):
-                tool_result_content = [tool_result_content]
-            return ToolResultContent(
-                id=value.get("id"),
-                # TODO Change this
-                content=[content_factory(item) for item in tool_result_content],
+            return _tool_result_content(
+                value.get("id"),
+                value.get("content"),
                 interrupted=value.get("interrupted"),
                 pinned=value.get("pinned", False),
                 offload_handle=value.get("offload_handle"),

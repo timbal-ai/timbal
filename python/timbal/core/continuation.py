@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, Any, Literal
 from ..state import get_call_id, get_run_context, set_call_id, set_parent_call_id, set_run_context
 from ..state.background import forget_idle_background_store, store_for_run, store_joined_from
 from ..types.events import BaseEvent, OutputEvent
+from .resume import pending_calls
 from .session_scheduler import (
     _OWNED_ELSEWHERE,
     Followup,
@@ -291,11 +292,7 @@ class AgentContinuation:
             nonlocal history_checked
             if not history_checked:
                 root = context.root_span()
-                if (
-                    root is None
-                    or not isinstance(root.memory, list)
-                    or self._agent._find_pending_tool_uses(root.memory)
-                ):
+                if root is None or not isinstance(root.memory, list) or pending_calls(root.memory):
                     raise _StopWaiting("paused")
                 parent = await context._get_parent_trace(context.id)
                 saved = self._agent._own_span(parent) if parent is not None else None

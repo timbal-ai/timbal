@@ -307,6 +307,32 @@ class TestSteering:
             assert output.output.collect_text() == "the answer"
             assert [m.role for m in await stored_memory(output)] == ["user", "assistant"]
 
+    async def test_a_later_empty_steer_does_not_repeat_the_previous_request(self):
+        receipts = []
+
+        def respond(_messages):
+            if not receipts:
+                receipts.append(session.send("another request"))
+                return "first answer"
+            if len(receipts) == 1:
+                receipts.append(session.send("strip me"))
+            return "second answer"
+
+        strip = guardrail(lambda text: "" if "strip me" in text else True, stages=["input"], action="redact")
+        model = TestModel(handler=respond)
+        async with ChatSession(make_agent(Gate(), model=model, guardrails=[strip])) as session:
+            session.send("hello")
+            await records(session, "turn_finished", 1)
+            (output,) = root_outputs(session)
+            assert output.status.code == "success" and session.turns == 1 and model.call_count == 2
+            assert output.metadata["steered_events"] == [receipt.id for receipt in receipts]
+            assert [m.collect_text() for m in await stored_memory(output)] == [
+                "hello",
+                "first answer",
+                "another request",
+                "second answer",
+            ]
+
     async def test_a_steer_a_guardrail_rewrites_is_kept_rewritten(self):
         gate = Gate()
         rail = guardrail(
