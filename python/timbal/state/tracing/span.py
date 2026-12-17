@@ -13,6 +13,7 @@ class _SpanState:
         "_prev_memory_dump",
         "_session_dump",
         "_arguments_invalid",  # Validation failed before the handler ran.
+        "_workflow_lossy",  # A workflow cannot reuse this serialized value on resume.
         "_parent_read",  # Record and peer send IDs read from the paused turn.
     )
 
@@ -149,6 +150,7 @@ class Span(SlotModel):
     _session_dump = _optional("_session_dump")
     _parent_read = _optional("_parent_read")
     _arguments_invalid = _optional("_arguments_invalid")
+    _workflow_lossy = _optional("_workflow_lossy")
 
     def __getattr__(self, name: str) -> Any:
         if not name.startswith("_") and (extra := self._extra) and name in extra:

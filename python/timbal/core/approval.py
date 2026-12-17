@@ -261,6 +261,11 @@ async def apply_approval_gate(
         ctx.update_usage("approvals:required", 1)
         return False, event, validated_input
 
+    # Invalid edits must leave the card available for correction and must never create a session grant.
+    edits = answer.override_input if isinstance(answer, ApprovalResolution) and answer.approved else None
+    if edits:
+        validated_input = dict(iter(self.params_model.model_validate({**validated_input, **edits})))
+
     provider = ctx._tracing_provider
     if provider is not None and (explicit or claim is not None):
         parent = str(ctx.parent_id) if ctx.parent_id else None
@@ -307,8 +312,7 @@ async def apply_approval_gate(
                 runnable_path=span.path,
                 approval_id=key,
             )
-    if answer.override_input:
-        validated_input = dict(iter(self.params_model.model_validate({**validated_input, **answer.override_input})))
+    if edits:
         span.input = self._redact_validated_input(validated_input)
         span._input_dump = await dump(span.input)
         audit["effective_input"] = span.input

@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING, Any
 from pydantic import BaseModel, TypeAdapter
 
 if TYPE_CHECKING:
+    from ..state.tracing.span import Span
     from ..types.message import Message
 
 
@@ -309,6 +310,37 @@ async def dump_trace(value: Any) -> Any:
 
     ctx = get_run_context()
     return await _dump_async(value, persist=ctx is None or ctx._tracing_provider is not None)
+
+
+class _NotPlainJSON(Exception):
+    """The ordinary trace serializer must handle this value."""
+
+
+def _copy_workflow_json(value: Any) -> Any:
+    # Copy exact builtins only. A Counter compares equal to a dict but has different missing-key behavior.
+    kind = type(value)
+    if kind is str or kind is int or value is None or kind is bool:
+        return value
+    if kind is dict:
+        return {key: _copy_workflow_json(item) for key, item in value.items()}
+    if kind is list:
+        # Match the single-slot allocation in _dump_sync for one-item lists.
+        if len(value) == 1:
+            return [_copy_workflow_json(value[0])]
+        return [_copy_workflow_json(item) for item in value]
+    if kind is float and _dump_sync(value) == value:
+        return value
+    raise _NotPlainJSON
+
+
+async def dump_workflow(value: Any, span: "Span", *, output: bool = False) -> Any:
+    """Snapshot workflow containers before handlers can mutate them. Keep lossy values traceable."""
+    try:
+        return _copy_workflow_json(value)
+    except _NotPlainJSON:
+        span._workflow_lossy = True
+    # Preserve the normal file persistence policy and the audit representation on fallback.
+    return await (dump(value) if output else dump_trace(value))
 
 
 def _same_dump(previous: Any, fresh: Any) -> bool:
