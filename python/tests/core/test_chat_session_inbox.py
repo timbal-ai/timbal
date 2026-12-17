@@ -1,4 +1,4 @@
-"""A durable ``ChatSession`` taking what other processes queued for it in its store's inbox (``_drain_inbox``): a
+"""A durable ``ChatSession`` taking what other processes queued for it in its store's inbox (``ChatInbox.drain``): a
 wake, the application's own trusted turn, sent to a worker not serving the session. Only wakes: an item of any other
 kind (a user message, a message from another agent, a kind it does not know) or a body that is not an object is
 refused, logged, acked with its key forgotten, and nothing of it is applied.
@@ -13,6 +13,7 @@ import time
 
 import pytest
 from timbal import Agent, Tool
+from timbal.core import chat_inbox
 from timbal.core import chat_session as chat_session_module
 from timbal.core.chat_session import ChatSession
 from timbal.core.test_model import TestModel
@@ -34,7 +35,7 @@ pytestmark = pytest.mark.usefixtures("loop_watchdog")
 
 @pytest.fixture(autouse=True)
 def isolated_context(monkeypatch):
-    monkeypatch.setattr(chat_session_module, "_INBOX_RETRY_S", 0.01)
+    monkeypatch.setattr(chat_inbox, "_INBOX_RETRY_S", 0.01)
     set_run_context(None)
     set_call_id(None)
     set_parent_call_id(None)
@@ -354,7 +355,7 @@ class TestADirectWakeAfterAQueuedOne:
         items are stale by then: applied once more, the acked item became a second wake (review on #341). The drain
         reads what waits again under the lock, so it applies nothing old."""
         provider, store = db
-        monkeypatch.setattr(chat_session_module, "MAX_INBOX_ITEMS", 3)  # the window, small for the test
+        monkeypatch.setattr(chat_inbox, "MAX_INBOX_ITEMS", 3)  # the window, small for the test
         store.max_inbox_items = 3
         real_pull, pulled, go_on, polls = store.pull_inbox, asyncio.Event(), asyncio.Event(), [0]
 
@@ -378,8 +379,8 @@ class TestADirectWakeAfterAQueuedOne:
                     await store.post_inbox(session.id, "wake", wake_body(f"later {n}.{m}", key="report"))
                 await asyncio.wait_for(session.apply_queued(), 30)
                 await session.flush()  # stored, and so acked (by the save itself, or below)
-                if not session._acks_with_save:  # what the held drain would do once the save landed
-                    await store.ack_inbox(session.id, process_owner(), list(session._inbox_seen))
+                if not session._inbox.with_save:  # what the held drain would do once the save landed
+                    await store.ack_inbox(session.id, process_owner(), list(session._inbox.seen))
             await nothing_waiting(store, session.id)
             held_round = polls[0]
             go_on.set()
@@ -496,7 +497,7 @@ class TestAckedWithItsEffect:
         store = OlderSqlite(tmp_path / "timbal.db")
         store.inbox_poll_s = 0.01
         session = await stored_session(provider, store)
-        assert not session._acks_with_save
+        assert not session._inbox.with_save
         inbox_id = await store.post_inbox(session.id, "wake", wake_body("hi"))
         await records(session, "inbox_item")
         await until(lambda: session.turns == 1)
@@ -508,6 +509,85 @@ class TestAckedWithItsEffect:
 
 
 class TestACrashBetweenTheSaveAndTheAck:
+    @pytest.mark.parametrize("committed", [False, True])
+    async def test_crash_either_side_of_the_wake_save(self, db, monkeypatch, committed):
+        """One stored wake or one outstanding delivery must survive the crash."""
+        provider, store = db
+        session = await stored_session(provider, store)
+        session._hold_worker = True
+        save, stopped = store.save, asyncio.Event()
+
+        async def interrupted(snapshot, **kwargs):
+            if committed:
+                await save(snapshot, **kwargs)
+            stopped.set()
+            await asyncio.Event().wait()
+
+        with monkeypatch.context() as patch:
+            patch.setattr(store, "save", interrupted)
+            item = await store.post_inbox(session.id, "wake", wake_body("survive"), idempotency_key="k")
+            await asyncio.wait_for(stopped.wait(), 10)
+            await kill(session)
+
+        previous = await store.load(session.id)
+        assert [wake["text"] for wake in previous.wakes] == (["survive"] if committed else [])
+        assert previous.inbox_seen == ([item] if committed and not store.acks_with_save else [])
+        assert await store.find_inbox_key(session.id, "k") == (item, committed and store.acks_with_save)
+        restored = await ChatSession.from_store(make_agent(provider), store, session.id)
+        try:
+            await records(restored, "turn_finished")
+            await nothing_waiting(store, session.id)
+            await idle(restored)
+            assert await echoes(provider, restored) == ["echo: survive"]
+            assert await store.find_inbox_key(session.id, "k") == (item, True)
+            assert await store.post_inbox(session.id, "wake", wake_body("retry"), idempotency_key="k") == item
+            assert not await store.inbox_waiting(session.id)
+        finally:
+            await restored.close()
+
+    async def test_a_read_started_before_an_imported_ack_cannot_repeat_the_wake(self, tmp_path, monkeypatch):
+        """The older store saved its effect but died before ack. The new store acks in its first save."""
+        store = InMemoryChatSessionStore()
+        provider = SqliteTracingProvider.configured(_path=tmp_path / "timbal.db")
+        await store.save(SessionSnapshot(session_id="s", agent="agent"), expect_version=None)
+        item = await store.post_inbox("s", "wake", wake_body("already handled"), idempotency_key="k")
+        snapshot = await store.load("s")
+        snapshot.inbox_seen = [item]
+        await store.save(snapshot, expect_version=snapshot.version)
+
+        read, release, next_poll = asyncio.Event(), asyncio.Event(), asyncio.Event()
+        save, pull = store.save, store.pull_inbox
+
+        async def delayed(snapshot, *, expect_version, owner=None, inbox_acked=()):
+            if inbox_acked:
+                await read.wait()
+            return await save(snapshot, expect_version=expect_version, owner=owner, inbox_acked=inbox_acked)
+
+        async def stale(session_id, owner, *, wait_s=0.0):
+            if wait_s and read.is_set():
+                next_poll.set()
+            rows = await pull(session_id, owner, wait_s=wait_s)
+            if not wait_s and rows:
+                read.set()
+                await release.wait()
+            return rows
+
+        monkeypatch.setattr(store, "save", delayed)
+        monkeypatch.setattr(store, "pull_inbox", stale)
+        restored = await ChatSession.from_store(make_agent(provider), store, "s")
+        try:
+            await asyncio.wait_for(read.wait(), 10)
+            await asyncio.wait_for(restored.flush(), 10)
+            assert await store.find_inbox_key("s", "k") == (item, True)
+            release.set()
+            await asyncio.wait_for(next_poll.wait(), 10)
+            assert logged(restored, "inbox_item") == []
+            assert restored.turns == 0 and not restored._wakes
+            assert (await store.load("s")).inbox_seen == []
+        finally:
+            release.set()
+            await restored.close()
+
     async def test_the_restored_session_does_not_apply_the_item_again(self, tmp_path, monkeypatch):
         """With a store that acks apart, the process dies after the save that stored the wake and before its
         ack: the next process pulls the item again, and the snapshot's ``inbox_seen`` says it was applied."""
@@ -554,7 +634,7 @@ class TestACrashBetweenTheSaveAndTheAck:
         await store.save(snapshot, expect_version=snapshot.version, owner=process_owner())
 
         restored = await ChatSession.from_store(make_agent(provider), store, session.id)
-        await until(lambda: not restored._inbox_unacked and not restored._dirty)
+        await until(lambda: not restored._inbox.pending and not restored._dirty)
         assert await store.pull_inbox(restored.id, process_owner()) == []
         assert restored.turns == 0 and not restored._wakes  # not applied again
         assert logged(restored, "inbox_item") == []
@@ -566,10 +646,10 @@ class TestACrashBetweenTheSaveAndTheAck:
         session keeps at least that many ids, whatever the store's own cap."""
         provider = SqliteTracingProvider.configured(_path=tmp_path / "timbal.db")
         agent = make_agent(provider)
-        assert ChatSession(agent, session_store=AcksApart(tmp_path / "a.db"))._inbox_seen.maxlen == MAX_INBOX_ITEMS
+        assert ChatSession(agent, session_store=AcksApart(tmp_path / "a.db"))._inbox.limit == MAX_INBOX_ITEMS
         bigger = AcksApart(tmp_path / "b.db")
         bigger.max_inbox_items = MAX_INBOX_ITEMS * 4
-        assert ChatSession(agent, session_store=bigger)._inbox_seen.maxlen == MAX_INBOX_ITEMS * 4
+        assert ChatSession(agent, session_store=bigger)._inbox.limit == MAX_INBOX_ITEMS * 4
 
 
 class TestTheDrainStopsWithTheLease:
@@ -630,7 +710,7 @@ async def test_a_snapshot_from_before_the_inbox_restores_with_nothing_seen(tmp_p
     await store._run(as_written_before)
     assert SessionSnapshot.from_json('{"session_id": "x", "agent": "a"}').inbox_seen == []
     restored = await ChatSession.from_store(make_agent(provider), store, session.id)
-    assert list(restored._inbox_seen) == []
+    assert list(restored._inbox.seen) == []
     await restored.close()
 
 
@@ -643,7 +723,7 @@ class TestTheDrainKeepsGoing:
         or an ``IndexError`` too, though they are ``LookupError``s: only the store's own "no such session" ends it."""
         provider, store = db
         session = await stored_session(provider, store)
-        real, failed = ChatSession._inbox_stored, []
+        real, failed = chat_inbox.ChatInbox.finish, []
 
         async def once_broken(self, *args, **kwargs):
             if not failed:
@@ -651,7 +731,7 @@ class TestTheDrainKeepsGoing:
                 raise error("something unexpected, not a store error")
             return await real(self, *args, **kwargs)
 
-        monkeypatch.setattr(ChatSession, "_inbox_stored", once_broken)
+        monkeypatch.setattr(chat_inbox.ChatInbox, "finish", once_broken)
         try:
             await store.post_inbox(session.id, "wake", wake_body("first"))
             await records(session, "inbox_item")
@@ -703,7 +783,7 @@ class TestStoresThatDoNotTakeTheAck:
         store = KwargsSqlite(tmp_path / "timbal.db")
         store.inbox_poll_s = 0.01
         session = await stored_session(provider, store)
-        assert not session._acks_with_save
+        assert not session._inbox.with_save
         await store.post_inbox(session.id, "wake", wake_body("hi"))
         await records(session, "inbox_item")
         await until(lambda: session.turns == 1)
@@ -752,7 +832,7 @@ class TestReviewRound8On341:
         request waiting for it holds nothing, and what the requests and the drain apply is applied once."""
         provider, store = db
         session = await stored_session(provider, store)
-        await session._inbox_lock.acquire()  # the drain is busy with a batch
+        await session._inbox.lock.acquire()  # the drain is busy with a batch
         try:
             ids = [await store.post_inbox(session.id, "wake", wake_body(f"queued {n}")) for n in range(3)]
             quick, real_pull = [], store.pull_inbox
@@ -765,10 +845,10 @@ class TestReviewRound8On341:
             monkeypatch.setattr(store, "pull_inbox", pull)
             requests = [asyncio.ensure_future(session.apply_queued()) for _ in range(5)]
             # Until every request has either read the backlog or is waiting for the lock (the drain may wait too).
-            await until(lambda: len(quick) >= 5 or len(session._inbox_lock._waiters or ()) >= 5)
+            await until(lambda: len(quick) >= 5 or len(session._inbox.lock._waiters or ()) >= 5)
             assert quick == []
         finally:
-            session._inbox_lock.release()
+            session._inbox.lock.release()
         assert await asyncio.wait_for(asyncio.gather(*requests), 30) == [None] * 5
         applied = await records(session, "inbox_item", 3)
         assert [r["inbox_id"] for r in applied] == ids

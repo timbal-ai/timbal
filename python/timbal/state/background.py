@@ -48,7 +48,7 @@ import sys
 import threading
 import time
 import weakref
-from collections.abc import AsyncIterator, Callable, Mapping, Sequence
+from collections.abc import AsyncIterator, Callable, Iterable, Mapping, Sequence
 from typing import Any, Literal
 
 import structlog
@@ -666,6 +666,11 @@ def _completion_notice_text(notifications: list[dict[str, Any]]) -> str:
     return header + "\n\n".join(blocks)
 
 
+def join_user_text(texts: Iterable[str]) -> str:
+    """The exact prompt that input guardrails and recovery redactors see for a batch."""
+    return "\n\n".join(texts)
+
+
 def format_user_message(events: Sequence[SessionEvent], *, steered: bool = False) -> Any:
     """The ``user`` message carrying messages the user posted to a session (``source="user"``).
 
@@ -692,7 +697,7 @@ def format_user_message(events: Sequence[SessionEvent], *, steered: bool = False
         metadata["sent_by"] = senders
     return Message(
         role="user",
-        content=[TextContent(text="\n\n".join(event.text for event in events))],
+        content=[TextContent(text=join_user_text(event.text for event in events))],
         metadata=metadata,
     )
 
