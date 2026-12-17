@@ -1,5 +1,6 @@
 import asyncio
 import traceback
+from collections import deque
 from collections.abc import AsyncGenerator, Callable
 from enum import Enum
 from functools import cached_property
@@ -28,6 +29,27 @@ class StepState(Enum):
     SKIPPED = "skipped"
     BLOCKED = "blocked"
     FAILED = "failed"
+
+
+class _StepEvents:
+    """One reader drains events in order. Only an empty buffer needs a wake-up."""
+
+    __slots__ = ("_items", "_ready")
+
+    def __init__(self) -> None:
+        self._items: deque[Any] = deque()
+        self._ready = asyncio.Event()
+
+    def put_nowait(self, event: Any) -> None:
+        self._items.append(event)
+        if len(self._items) == 1:
+            self._ready.set()
+
+    async def get(self) -> Any:
+        if not self._items:
+            self._ready.clear()
+            await self._ready.wait()
+        return self._items.popleft()
 
 
 class StepStatus:
@@ -454,7 +476,7 @@ class Workflow(Runnable):
     async def _enqueue_step_events(
         self,
         step: Runnable,
-        queue: asyncio.Queue,
+        queue: _StepEvents,
         statuses: dict[str, StepStatus],
         **kwargs: Any,
     ) -> None:
@@ -585,7 +607,7 @@ class Workflow(Runnable):
                         raise asyncio.CancelledError
                     _record_signal(statuses[step.name].signal)
             else:
-                queue = asyncio.Queue()
+                queue = _StepEvents()
                 tasks = [
                     asyncio.create_task(self._enqueue_step_events(step, queue, statuses, **kwargs))
                     for step in remaining_steps

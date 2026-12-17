@@ -958,9 +958,7 @@ class RunContext(BaseModel):
 
     def parent_span(self) -> Span:
         """Get the span for the parent call."""
-        from . import get_parent_call_id
-
-        parent_call_id = get_parent_call_id()
+        parent_call_id = state.get_parent_call_id()
         parent_span = self._trace.get(parent_call_id)
         if not parent_span:
             raise RuntimeError(f"Could not resolve parent span for call ID {parent_call_id}")
@@ -983,17 +981,16 @@ class RunContext(BaseModel):
         Raises:
             SpanNotFound: If the step's span doesn't exist and no default is provided.
         """
-        from . import get_parent_call_id
-
-        parent_call_id = get_parent_call_id()
+        parent_call_id = state.get_parent_call_id()
         # Last-wins: looping steps (while_) produce multiple spans with the same
         # path; callers (while_ conditions, downstream lambdas) want the latest.
         # Non-looping steps still produce exactly one span, so behavior is
         # unchanged. Trace insertion order is chronological, so scanning the
         # underlying dict in reverse finds the latest match first and keeps the
         # early exit (this is a hot path for param lambdas / conditions).
+        suffix = "." + name
         for span in reversed(self._trace.data.values()):
-            if span.parent_call_id == parent_call_id and span.path.endswith("." + name):
+            if span.parent_call_id == parent_call_id and span.path.endswith(suffix):
                 return span
 
         if isinstance(default, _NoDefault):
