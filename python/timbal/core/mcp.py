@@ -278,9 +278,6 @@ _PING_TIMEOUT_S = 10.0
 status (at most the request's own ``timeout``)."""
 
 
-_RESET_DELETE_TIMEOUT_S = 1.0
-"""Maximum grace for HTTP teardown when replacing an unusable session."""
-
 @dataclass(frozen=True)
 class _SessionCheck:
     """One check shared by requests about to reuse this HTTP session."""
@@ -388,10 +385,10 @@ def _coerce_elicit_resume(
     return mcp_types.ElicitResult(action="accept", content=content), None
 
 
-def _fail_future(future: asyncio.Future, error: BaseException) -> None:
-    """Fail ``future`` unless it is done already; run on the future's own loop."""
+def _signal_abort(future: asyncio.Future[str], message: str) -> None:
+    """Signal on the call's loop. Only the waiting call can decide whether the abort won."""
     if not future.done():
-        future.set_exception(error)
+        future.set_result(message)
 
 
 def _is_failure(error: BaseException) -> bool:
@@ -428,8 +425,8 @@ class _InflightCall:
     tool_call_id: str | None
     run_context: Any
     ctx: contextvars.Context
-    abort: asyncio.Future
-    """Resolved with an exception by a callback that knows the call can never complete
+    abort: asyncio.Future[str]
+    """Resolved with a reason by a callback that knows the call can never complete
     (e.g. the server asked us something on a connection that cannot carry the answer).
     The handler races ``call_tool`` against it instead of waiting forever."""
     pending_payload: dict[str, Any] | None = None
@@ -1357,7 +1354,7 @@ class MCPServer(_RunScopedToolSet):
         A call whose loop has closed died with it."""
         here = asyncio.get_running_loop()
         for call in calls:
-            error = RuntimeError(
+            message = (
                 f"MCP server '{self._label}' asked the client for {kind} during '{call.tool_name}', "
                 "but the server is stateless (no Mcp-Session-Id) so the answer cannot be delivered "
                 "and the call would never complete. Use approval= for confirmations, or a "
@@ -1365,10 +1362,10 @@ class MCPServer(_RunScopedToolSet):
             )
             owner = call.abort.get_loop()
             if owner is here:
-                _fail_future(call.abort, error)
+                _signal_abort(call.abort, message)
             elif not owner.is_closed():
                 with contextlib.suppress(RuntimeError):  # it closed meanwhile: the call went with it
-                    owner.call_soon_threadsafe(_fail_future, call.abort, error)
+                    owner.call_soon_threadsafe(_signal_abort, call.abort, message)
 
     async def _run_session(self, ready: asyncio.Future, closed: asyncio.Event) -> None:
         """Own the transport for its whole life.
@@ -1459,12 +1456,6 @@ class MCPServer(_RunScopedToolSet):
         if error is not None:
             logger.error("Error closing MCP connection", server=self.name, error=_describe_error(error))
 
-    def _bound_http_teardown(self, timeout: float | None) -> None:
-        # httpx closes outside this scope even if the SDK's DELETE reaches its deadline.
-        if self._http_transport_scope is not None:
-            grace = _RESET_DELETE_TIMEOUT_S if timeout is None else min(timeout, _RESET_DELETE_TIMEOUT_S)
-            self._http_transport_scope.deadline = anyio.current_time() + grace
-
     async def _reset_session(self, task: asyncio.Task | None, timeout: float | None = None) -> None:
         """Tear down the session owned by ``task`` (if it is still current) so the next ``_connect()`` reopens.
 
@@ -1477,7 +1468,7 @@ class MCPServer(_RunScopedToolSet):
                 if self._session_task is not task:
                     return  # somebody else already replaced or dropped it
                 closed = self._session_closed
-                self._bound_http_teardown(timeout)
+                mcp_transport.bound_teardown(self._http_transport_scope, timeout)
                 self._owners_closing.add(task)  # before the refs go, as in close()
                 task.add_done_callback(self._owners_closing.discard)
                 self._forget_session()
@@ -1518,6 +1509,9 @@ class MCPServer(_RunScopedToolSet):
             session = await ready
         except BaseException as raised:
             closed.set()
+            if connecting.teardown is not None and not task.done():
+                # The caller left while the transport was already closing a refused handshake.
+                mcp_transport.bound_teardown(connecting.teardown)
             if not (ready.done() and not ready.cancelled() and ready.exception() is raised):
                 # Unless it is the error this opener raised: read what the owner sets on ready, now or later (a cut of
                 # the connect_timeout wait leaves ready to the owner), also when the wait below is cut too (review on
@@ -1550,11 +1544,9 @@ class MCPServer(_RunScopedToolSet):
         is cancelled, as before: there is no shutdown to cut yet. From then on ``closed`` alone, which cuts the
         handshake (``_handshake``) and leaves the SDK's shutdown to run uncut. Cancelling the owner there landed in
         that shutdown when it had begun (a refused handshake, or a transport that failed before its handshake), and
-        anyio's process close then waited for a server that ignores stdin closing (review on #345). HTTP: the owner is
-        cancelled, as before, also when it is closing a transport whose handshake failed: that teardown, the server's
-        session included (``DELETE``, which has no read timeout), has no bound of its own. The cancel then cuts that
-        ``DELETE`` and leaves the server's session open, as on ``main``, where a cut connect's deadline
-        (``_stop_at_deadline``) leaves it uncut."""
+        anyio's process close then waited for a server that ignores stdin closing (review on #345).
+        HTTP: cancel the owner at the opener's deadline, including during a refused handshake's DELETE.
+        If cancellation starts teardown, the transport limits the remaining cleanup."""
         connecting.closed.set()
         if self.transport != "stdio" or connecting.stage == "starting":
             task.cancel()
@@ -1563,8 +1555,7 @@ class MCPServer(_RunScopedToolSet):
         """The ``connect_timeout`` deadline of an HTTP connect whose caller was cut (``closed`` set): while the
         transport starts or its handshake runs, the owner is cancelled, as the timeout does. Once the handshake has
         ended, the owner is closing the transport, the server's session included (``DELETE``), which a cancel would
-        cut (Bugbot on #345): that teardown runs as long as it takes, as on ``main``, where a cut connect had no
-        deadline at all."""
+        cut (Bugbot on #345). The transport gives the session its own teardown deadline."""
         if connecting.stage != "ended":
             task.cancel()
 
@@ -1767,8 +1758,6 @@ class MCPServer(_RunScopedToolSet):
             if request not in done:
                 if state.answer is not None:  # the tool answered; only the lookup to validate it was still out (#371)
                     tool, answer, validate_available = state.answer
-                    if abort is not None and abort.done() and not abort.cancelled():
-                        abort.exception()  # read: the answer came, whatever the server asked meanwhile
                     if await validate_available(tool, answer):
                         return answer
                     if owner is not None and owner in done:
@@ -1780,7 +1769,7 @@ class MCPServer(_RunScopedToolSet):
                         self._note_schema_failure(owner, TimeoutError())
                     return answer
                 if abort is not None and abort in done:
-                    raise abort.exception()  # type: ignore[misc]
+                    raise RuntimeError(abort.result())
                 if not done:
                     if state.reply_error is not None:
                         raise self._request_error(what, state.reply_error)
@@ -2462,7 +2451,7 @@ class MCPServer(_RunScopedToolSet):
         async with self._get_tools_lock(), self._get_lock():
             task, closed = self._session_task, self._session_closed
             if self._pending_session_check is not None:
-                self._bound_http_teardown(self.timeout)
+                mcp_transport.bound_teardown(self._http_transport_scope, self.timeout)
             if task is not None:
                 # Recorded before the refs go: a close() on another thread sees the session or its owner, never
                 # neither (it would take the locks on its own loop instead of refusing).

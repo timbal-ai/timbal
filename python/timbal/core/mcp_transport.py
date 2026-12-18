@@ -48,6 +48,8 @@ class _Connecting:
 
     closed: asyncio.Event
     stage: Literal["starting", "up", "ended"] = "starting"
+    # A refused HTTP connect still covered by the opener's timeout until that caller leaves.
+    teardown: anyio.CancelScope | None = None
 
 
 def _note_up() -> None:
@@ -162,6 +164,16 @@ def _http_timeout(server: "MCPServer") -> httpx.Timeout:
     return httpx.Timeout(connect=connect, read=None, write=30.0, pool=30.0)
 
 
+_DELETE_TIMEOUT_S = 1.0
+
+
+def bound_teardown(scope: anyio.CancelScope | None, timeout: float | None = None) -> None:
+    """Give HTTP shutdown its own deadline, preserving a shorter reset or request deadline."""
+    if scope is not None:
+        grace = _DELETE_TIMEOUT_S if timeout is None else min(timeout, _DELETE_TIMEOUT_S)
+        scope.deadline = min(scope.deadline, anyio.current_time() + grace)
+
+
 @asynccontextmanager
 async def connect_http(server: "MCPServer") -> AsyncIterator[ClientSession]:
     assert server.url is not None
@@ -173,25 +185,40 @@ async def connect_http(server: "MCPServer") -> AsyncIterator[ClientSession]:
         event_hooks={"request": [_note_request_sent], "response": [_note_response_headers]},  # _fail_unanswered
     ) as http_client:
         _note_posts(http_client)  # _fail_unanswered
+        failure = None
         with anyio.CancelScope() as transport_scope:
             async with streamable_http_client(server.url, http_client=http_client) as (read, write, get_session_id):
                 _note_up()
                 requests = _fail_unanswered(get_session_id)  # before any request goes out
-                async with _initialized_session(server, read, write, requests) as session:
-                    server._get_session_id = get_session_id
-                    logger.info("Connected to MCP server via http", url=server.url)
-                    if server._stateless_http() and (server.elicitation or server.sampling_model):
-                        logger.warning(
-                            "MCP server is stateless (no Mcp-Session-Id): it cannot receive answers to "
-                            "server-initiated requests (elicitation, sampling) on this protocol version. "
-                            "Tools that use them will fail fast instead of hanging; use approval= for "
-                            "confirmations or wait for MRTR (2026-07-28).",
-                            server=server.name,
-                            url=server.url,
-                        )
-                    server._http_transport_scope = transport_scope
-                    try:
+                # A timed opener owns a refused handshake until it leaves or initialization succeeds.
+                opener = _CONNECTING.get() if server.connect_timeout is not None else None
+                try:
+                    async with _initialized_session(server, read, write, requests) as session:
+                        opener = None
+                        server._get_session_id = get_session_id
+                        logger.info("Connected to MCP server via http", url=server.url)
+                        if server._stateless_http() and (server.elicitation or server.sampling_model):
+                            logger.warning(
+                                "MCP server is stateless (no Mcp-Session-Id): it cannot receive answers to "
+                                "server-initiated requests (elicitation, sampling) on this protocol version. "
+                                "Tools that use them will fail fast instead of hanging; use approval= for "
+                                "confirmations or wait for MRTR (2026-07-28).",
+                                server=server.name,
+                                url=server.url,
+                            )
+                        server._http_transport_scope = transport_scope
                         yield session
-                    finally:
-                        if server._http_transport_scope is transport_scope:
-                            server._http_transport_scope = None
+                except BaseException as exc:
+                    failure = exc
+                    raise
+                finally:
+                    if server._http_transport_scope is transport_scope:
+                        server._http_transport_scope = None
+                    # Even a failed initialize can receive a session ID in the response headers.
+                    if opener is not None and not opener.closed.is_set():
+                        opener.teardown = transport_scope
+                    else:
+                        bound_teardown(transport_scope)
+        # A timed-out DELETE can replace the handshake failure with a cancellation caught by the scope.
+        if transport_scope.cancelled_caught and failure is not None:
+            raise failure
