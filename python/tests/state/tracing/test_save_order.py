@@ -1560,11 +1560,11 @@ class TestRedactionTakeoversAndRetiredQueues:
             go.set()
             first.join(DEADLINE)
 
-    def test_a_sqlite_save_stores_the_parent_it_read_with_its_spans(self, tmp_path, monkeypatch):
-        """A save of a run is held before it is numbered; the run's parent changes (a continuation re-chained) and
-        another save stores it. The held save, numbered after that one, stores the new parent too."""
+    @pytest.mark.parametrize("redactor", [None, lambda value: value], ids=["plain", "redacted"])
+    def test_a_sqlite_save_stores_the_parent_it_read_with_its_spans(self, tmp_path, monkeypatch, redactor):
+        """Hold the first save before numbering. When it resumes, both parent and root must be current."""
         path = tmp_path / "t.db"
-        provider = SqliteTracingProvider.configured(_path=path)
+        provider = SqliteTracingProvider.configured(_path=path, _trace_redactor=redactor)
         db = sqlite_module.database(path)
         real, parked, go, arming = db.writing_lock, threading.Event(), threading.Event(), [True]
 
@@ -1588,6 +1588,7 @@ class TestRedactionTakeoversAndRetiredQueues:
         try:
             assert parked.wait(DEADLINE)
             context.parent_id = "new"
+            context._trace["r"].t1 = 5
             second = threading.Thread(target=lambda: asyncio.run(provider.put(context)), daemon=True)
             second.start()
             second.join(DEADLINE)
@@ -1596,3 +1597,245 @@ class TestRedactionTakeoversAndRetiredQueues:
             go.set()
             first.join(DEADLINE)
         assert stored_root(path, context.id)[0] == "new"
+        assert stored_t1(path, context.id, "r") == 5
+        assert not db.writing
+
+    @pytest.mark.parametrize("redactor", [None, lambda value: value], ids=["plain", "redacted"])
+    @pytest.mark.parametrize("shield", [False, True])
+    async def test_a_superseded_sqlite_write_is_not_exported(self, tmp_path, monkeypatch, redactor, shield):
+        """Hold the worker until a newer snapshot has landed. A wrapper may discard _store's return value."""
+        exported = []
+
+        class Sink:
+            async def export(self, run_context):
+                exported.append(run_context._trace["r"].t1)
+
+        class Wrapped(SqliteTracingProvider):
+            @classmethod
+            async def _store(cls, run_context):
+                await asyncio.shield(super()._store(run_context))
+
+        path = tmp_path / "t.db"
+        provider = (Wrapped if shield else SqliteTracingProvider).configured(
+            _path=path, _trace_redactor=redactor, _exporters=[Sink()]
+        )
+        context = self.context(provider)
+        db = sqlite_module.database(path)
+        lock = HeldLock(db, monkeypatch)
+        lock.armed = True
+        first = asyncio.create_task(provider.put(context))
+        try:
+            assert await asyncio.to_thread(lock.parked.wait, DEADLINE)
+            context._trace["r"].t1 = 5
+            await asyncio.wait_for(provider.put(context), DEADLINE)
+        finally:
+            lock.go.set()
+            await asyncio.wait_for(first, DEADLINE)
+        assert stored_t1(path, context.id, "r") == 5
+        assert exported == [5]
+        assert not db.writing
+
+    @pytest.mark.parametrize("durability", ["sync", "buffered"])
+    async def test_one_writer_loop_orders_redacted_exports_and_the_final_barrier(self, tmp_path, durability):
+        started, release = asyncio.Event(), asyncio.Event()
+        exported = []
+
+        class Sink:
+            async def export(self, run_context):
+                root = run_context._trace["r"]
+                started.set()
+                await release.wait()
+                exported.append((root.t1, root.output))
+
+        path = tmp_path / "t.db"
+        provider = SqliteTracingProvider.configured(
+            _path=path, durability=durability, _trace_redactor=masking("secret", "masked"), _exporters=[Sink()]
+        )
+        context = self.context(provider, output="secret")
+        first = asyncio.create_task(context._save_trace())
+        try:
+            await asyncio.wait_for(started.wait(), DEADLINE)
+            context._trace["r"].t1 = 5
+            final = asyncio.create_task(context._save_trace(barrier=True))
+            await asyncio.sleep(0)  # let the barrier join the writer's queue
+            assert not final.done()
+        finally:
+            release.set()
+        assert await asyncio.wait_for(asyncio.gather(first, final), DEADLINE) == [True, True]
+        assert exported == [(None, "masked"), (5, "masked")]
+        assert stored_t1(path, context.id, "r") == 5
+        assert context._trace["r"].output == "secret"
+
+    async def test_a_refused_sqlite_copy_releases_its_position(self, tmp_path):
+        from timbal.state.tracing.providers import TraceRedactionError
+
+        def refuse(_):
+            raise ValueError("private")
+
+        path = tmp_path / "t.db"
+        provider = SqliteTracingProvider.configured(_path=path, _trace_redactor=refuse)
+        context = self.context(provider, output="private")
+        with pytest.raises(TraceRedactionError):
+            await provider.put(context)
+        assert not sqlite_module.database(path).writing
+        assert stored_root(path, context.id) == (None, None)
+
+    async def test_cancel_before_a_shielded_store_starts_does_not_revive_the_copy(self, tmp_path):
+        started, go = asyncio.Event(), asyncio.Event()
+
+        class Delayed(SqliteTracingProvider):
+            @classmethod
+            async def _store(cls, run_context):
+                if started.is_set():
+                    return await super()._store(run_context)
+                started.set()
+                await go.wait()
+                await super()._store(run_context)
+
+        class Wrapped(Delayed):
+            @classmethod
+            async def _store(cls, run_context):
+                cls.child = asyncio.create_task(super()._store(run_context))
+                await asyncio.shield(cls.child)
+
+        path = tmp_path / "t.db"
+        provider = Wrapped.configured(_path=path, _trace_redactor=lambda value: value)
+        context = self.context(provider)
+        first = asyncio.create_task(provider.put(context))
+        await asyncio.wait_for(started.wait(), DEADLINE)
+        child = provider.child
+        first.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await first
+        assert not sqlite_module.database(path).writing
+        context._trace["r"].t1 = 5
+        await provider.put(context)
+        go.set()
+        await asyncio.wait_for(child, DEADLINE)
+        assert stored_t1(path, context.id, "r") == 5
+        assert not sqlite_module.database(path).writing
+
+    @pytest.mark.parametrize("overtaken", [False, True])
+    async def test_a_redacted_retry_keeps_its_original_position(self, tmp_path, overtaken):
+        """A transient failure permits a retry, but a later commit must still win."""
+        path = tmp_path / "t.db"
+        db = sqlite_module.database(path)
+        retry, failed = asyncio.Event(), asyncio.Event()
+        exported = []
+
+        class Sink:
+            async def export(self, run_context):
+                exported.append(run_context._trace["r"].output)
+
+        class Retrying(SqliteTracingProvider):
+            @classmethod
+            async def _store(cls, run_context):
+                try:
+                    await super()._store(run_context)
+                except sqlite_module.sqlite3.OperationalError:
+                    db.conn.execute("PRAGMA query_only=OFF")
+                    failed.set()
+                    await retry.wait()
+                    await super()._store(run_context)
+
+        provider = Retrying.configured(_path=path, _trace_redactor=masking("secret", "masked"), _exporters=[Sink()])
+        context = self.context(provider, t1=1, output="secret")
+        db.conn.execute("PRAGMA query_only=ON")
+        first = asyncio.create_task(context._save_trace(barrier=True))
+        try:
+            await asyncio.wait_for(failed.wait(), DEADLINE)
+            if overtaken:
+                context._trace["r"].output = "newer"
+                await asyncio.wait_for(provider.put(context), DEADLINE)
+        finally:
+            retry.set()
+        assert await asyncio.wait_for(first, DEADLINE)
+        expected = "newer" if overtaken else "masked"
+        assert stored_root(path, context.id)[1]["output"] == expected
+        assert exported == [expected]
+        assert not db.writing
+
+    @pytest.mark.parametrize("redactor", [None, lambda value: value], ids=["plain", "redacted"])
+    async def test_cancelled_shielded_worker_finishes_normally_when_superseded(self, tmp_path, monkeypatch, redactor):
+        """The caller is gone when the worker discovers the newer commit. The child task must finish cleanly."""
+        path = tmp_path / "t.db"
+        db = sqlite_module.database(path)
+        lock = HeldLock(db, monkeypatch)
+        children = []
+
+        class Wrapped(SqliteTracingProvider):
+            @classmethod
+            async def _store(cls, run_context):
+                child = asyncio.create_task(super()._store(run_context))
+                children.append(child)
+                await asyncio.shield(child)
+
+        provider = Wrapped.configured(_path=path, _trace_redactor=redactor)
+        context = self.context(provider)
+        lock.armed = True
+        first = asyncio.create_task(context._save_trace(barrier=True))
+        try:
+            assert await asyncio.to_thread(lock.parked.wait, DEADLINE)
+            first.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await first
+            context._trace["r"].t1 = 5
+            assert await asyncio.wait_for(context._save_trace(barrier=True), DEADLINE)
+        finally:
+            lock.go.set()
+        await asyncio.wait_for(children[0], DEADLINE)
+        assert stored_t1(path, context.id, "r") == 5
+        assert not db.writing
+
+    def test_a_redacted_save_can_be_closed_outside_its_task(self, tmp_path):
+        """A loop may leave a suspended coroutine to be closed by GC in another context."""
+        import contextvars
+
+        class Held(SqliteTracingProvider):
+            @classmethod
+            async def _store(cls, _run_context):
+                await asyncio.sleep(0)
+
+        path = tmp_path / "t.db"
+        provider = Held.configured(_path=path, _trace_redactor=lambda value: value)
+        context = self.context(provider)
+        save = provider.put(context)
+        try:
+            contextvars.copy_context().run(save.send, None)
+            assert context.id in sqlite_module.database(path).writing
+        finally:
+            save.close()
+        assert not sqlite_module.database(path).writing
+
+    async def test_a_new_put_in_a_child_task_is_not_a_retry_of_the_previous_view(self, tmp_path):
+        """A child inherits the save context, but its explicit put owns a new position."""
+        from timbal.state.tracing.span import Span
+
+        release = asyncio.Event()
+        tasks = []
+
+        class Followup(SqliteTracingProvider):
+            @classmethod
+            async def _store(cls, run_context):
+                await super()._store(run_context)
+                if not tasks:
+
+                    async def finish():
+                        await release.wait()
+                        run_context._trace["r"].t1 = 5
+                        await cls.put(run_context)
+
+                    tasks.append(asyncio.create_task(finish()))
+
+        path = tmp_path / "t.db"
+        provider = Followup.configured(_path=path)
+        context = RunContext(tracing_provider=provider)
+        root = Span(call_id="r", parent_call_id=None, path="a", t0=0, output="private")
+        root._trace_view = lambda _: Span(call_id="r", parent_call_id=None, path="a", t0=0, output="masked")
+        context._trace["r"] = root
+        await provider.put(context)
+        release.set()
+        await asyncio.wait_for(tasks[0], DEADLINE)
+        _, stored = stored_root(path, context.id)
+        assert (stored["t1"], stored["output"]) == (5, "masked")
+        assert root.t1 is None and root.output == "private"
