@@ -1373,7 +1373,7 @@ If the file is relevant for the user query, USE the `read_skill` tool to get its
             # _inject_background_completions).
             events = store.drain_events(
                 settle=False,
-                where=lambda event: event.lane == "next" and event.kept_for is None and event.source != "agent",
+                where=lambda event: event.lane == "next" and event.source != "agent",
             )
         if not events:
             return []

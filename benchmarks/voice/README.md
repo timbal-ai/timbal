@@ -113,10 +113,15 @@ uv run python benchmarks/voice/bench_cpu.py --detector provider \
     --max-sessions 96 --duration 30 --confirm 2
 ```
 
-It ramps N concurrent sessions, feeds each one real-time-paced 20ms frames, and
-fails a rung on any of: p99 event-loop lag over the 20ms frame budget,
-persistently late frames, or p95 end-of-utterance→first-audio drifting past 3x
-the single-session baseline.
+The benchmark uses in-memory tracing and feeds each session 20 ms frames in real time.
+A load fails if no turn produces audio, p99 event-loop lag exceeds 20 ms, frames stay late,
+or the SDK's p95 time to first audio exceeds its budget.
+
+The SDK timer starts when the session accepts a turn. The separate `stt_to_first_audio_p95_ms`
+measurement starts when the scripted STT supplies a committed transcript, so it includes turn
+detection and any hold. Both timers count the same turns, selected when their metrics arrive.
+Check the interruption count alongside both timings. The next scripted
+partial can interrupt playback even when the previous turn produced audio.
 
 **A failing rung is re-run before it counts** (`--confirm`, default 2). This is
 not a nicety, it is what makes the output mean anything. Pooled turn-latency p95

@@ -923,9 +923,8 @@ class SessionEvent:
         self.lane: SessionEventLane = lane
         self.mode: UserMessageMode | None = mode
         self.sent_by: dict[str, str] | None = None
-        # The id of a session that closed to be restored while this message waited: it is in that session's
-        # snapshot and comes back with it, so no other channel takes it meanwhile (it would be answered
-        # twice). Process-local, cleared when the session takes it back (restore_event).
+        # A closed session reserves the pending events in its snapshot until restore releases them.
+        # Otherwise a live channel could deliver a message or notification the snapshot will replay.
         self.kept_for: str | None = None
         self.peer: dict[str, Any] | None = peer
         self._options: dict[str, Any] | None = dict(options) if options else None
@@ -957,6 +956,27 @@ class SessionEvent:
                 self._on_settle.append(callback)
         if not pending:
             callback(self)
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> SessionEvent:
+        """Rebuild a saved event without making it visible to a running channel."""
+        event = cls(
+            data["text"],
+            key=data.get("key"),
+            source=data.get("source", "app"),
+            announce=data.get("announce"),
+            task_id=data.get("task_id"),
+            lane=data.get("lane", "later"),
+            mode=data.get("mode"),
+            peer=data.get("peer"),
+            options=data.get("options") or None,
+        )
+        event.id = data["id"]
+        event._replay_batch = data.get("replay_batch")
+        event.posted_at = data.get("posted_at", event.posted_at)
+        event.sent_by = data.get("sent_by")
+        event.guardrails = _restored_records(data.get("guardrails"))
+        return event
 
     def __repr__(self) -> str:
         return f"SessionEvent(id={self.id!r}, key={self.key!r}, state={self.state!r}, run_id={self.run_id!r})"
@@ -1972,7 +1992,9 @@ class BackgroundTaskStore:
             event._settle("superseded")
             return
         if event.key is not None:
-            for old in [pending for pending in self._events if pending.key == event.key]:
+            # A saved chat owns its pending updates until restore. New updates can only replace
+            # events in the same queue, since they cannot change the saved snapshot.
+            for old in [e for e in self._events if e.key == event.key and e.kept_for == event.kept_for]:
                 self._events.remove(old)
                 old._settle("superseded")
         self._events.append(event)
@@ -2030,27 +2052,9 @@ class BackgroundTaskStore:
         ``held``: the event itself, still pending, when this process has it (the session is restored where
         it was closed, and took its events out with ``drain_events(settle=False)``): queued again as it is,
         so the receipt its sender holds is the one that settles."""
-        if held is not None and held.state == "pending":
-            held.kept_for = None  # back with the session it was kept for
-            held._replay_batch = data.get("replay_batch")
-            self._queue_event(held)
-            return held
-        event = SessionEvent(
-            data["text"],
-            key=data.get("key"),
-            source=data.get("source", "app"),
-            announce=data.get("announce"),
-            task_id=data.get("task_id"),
-            lane=data.get("lane", "later"),
-            mode=data.get("mode"),
-            peer=data.get("peer"),
-            options=data.get("options") or None,
-        )
-        event.id = data["id"]
+        event = held if held is not None and held.state == "pending" else SessionEvent.from_dict(data)
+        event.kept_for = None
         event._replay_batch = data.get("replay_batch")
-        event.posted_at = data.get("posted_at", event.posted_at)
-        event.sent_by = data.get("sent_by")
-        event.guardrails = _restored_records(data.get("guardrails"))
         self._queue_event(event)
         return event
 
@@ -2060,18 +2064,24 @@ class BackgroundTaskStore:
         *,
         settle: bool = True,
         where: Callable[[SessionEvent], bool] | None = None,
+        restoring: str | None = None,
     ) -> list[SessionEvent]:
-        """Take every pending event for a turn (only those ``where`` accepts, when given).
+        """Take available events in order. Only the restoring chat may take its saved events.
 
         ``settle=False`` when the receiving run has not started yet: the taker
         settles them as delivered once it has, or hands them back (:meth:`requeue`).
         """
-        if where is None:
-            events, self._events = self._events, []
-        else:
-            events = [event for event in self._events if where(event)]
-            if events:
-                self._events = [event for event in self._events if not where(event)]
+        if not self._events:
+            return []
+        events, pending = [], []
+        for event in self._events:
+            if event.kept_for is not None and event.kept_for != restoring:
+                pending.append(event)
+            elif where is None or where(event):
+                events.append(event)
+            else:
+                pending.append(event)
+        self._events = pending
         if settle:
             for event in events:
                 event._settle("delivered", run_id)
@@ -2084,15 +2094,22 @@ class BackgroundTaskStore:
         from a task that has finished since, is superseded instead.
         """
         self._completion_inbox[:0] = completions
-        newer_keys = {event.key for event in self._events if event.key is not None}
+        # A restored batch may itself contain successive updates. Walk newest first so both
+        # replay and a cancelled turn use the same rule for replacing older keyed notices.
+        newer_keys = {(e.kept_for, e.key) for e in self._events if e.key is not None}
         kept = []
-        for event in events:
-            finished = event.task_id is not None and event.task_id in self._completion_notified
-            if finished or (event.key is not None and event.key in newer_keys):
+        for event in reversed(events):
+            if event.task_id is not None and event.task_id in self._completion_notified:
                 event._settle("superseded")
-            else:
-                kept.append(event)
-        self._events[:0] = kept
+                continue
+            if event.key is not None:
+                key = (event.kept_for, event.key)
+                if key in newer_keys:
+                    event._settle("superseded")
+                    continue
+                newer_keys.add(key)
+            kept.append(event)
+        self._events[:0] = reversed(kept)
         if completions or kept:
             self._wake_completion_waiter()
 

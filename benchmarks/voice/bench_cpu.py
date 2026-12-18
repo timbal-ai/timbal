@@ -84,12 +84,14 @@ from timbal import Agent  # noqa: E402
 from timbal.core.test_model import TestModel  # noqa: E402
 from timbal.logs import setup_logging  # noqa: E402
 from timbal.server.capacity import available_cpus  # noqa: E402
+from timbal.state.tracing.providers import InMemoryTracingProvider  # noqa: E402
 from timbal.voice import (  # noqa: E402
     AudioInputConfig,
     AudioOutput,
     AudioOutputConfig,
     SpeechToText,
     TextToSpeech,
+    TranscriptCommitted,
     TranscriptEvent,
     VoiceSession,
 )
@@ -152,6 +154,7 @@ class BenchSTT(SpeechToText):
         self._queue: asyncio.Queue[TranscriptEvent | None] = asyncio.Queue()
         self._task: asyncio.Task | None = None
         self.pushed_bytes = 0
+        self.committed_at: float | None = None
 
     async def connect(self, config: AudioInputConfig) -> None:
         self._task = asyncio.create_task(self._script())
@@ -177,6 +180,8 @@ class BenchSTT(SpeechToText):
             item = await self._queue.get()
             if item is None:
                 break
+            if item.type == "committed":
+                self.committed_at = time.perf_counter()
             yield item
 
     async def close(self) -> None:
@@ -264,6 +269,8 @@ class Rung:
     turns: int
     first_audio_p95: float | None
     llm_first_token_p95: float | None = None
+    stt_to_audio_p95: float | None = None
+    interrupted: int = 0
     errors: list[str] = field(default_factory=list)
 
     @property
@@ -291,13 +298,9 @@ class Rung:
         """
         if self.errors or self.loop_lag_p99 > lag_budget_ms or self.late_frames_pct > late_pct:
             return False
-        if (
-            latency_budget_ms is not None
-            and self.first_audio_p95 is not None
-            and self.first_audio_p95 > latency_budget_ms
-        ):
+        if not self.turns or self.first_audio_p95 is None:
             return False
-        return True
+        return latency_budget_ms is None or self.first_audio_p95 <= latency_budget_ms
 
 
 # ---------------------------------------------------------------------------
@@ -310,6 +313,7 @@ def build_session(args: argparse.Namespace, idx: int, recording_dir: Path | None
         name=f"bench_{idx}",
         model=TestModel(responses=["Your order shipped this morning and arrives Thursday."]),
         tools=[],
+        tracing_provider=InMemoryTracingProvider,
     )
     recorder = None
     if recording_dir is not None:
@@ -348,6 +352,8 @@ class Window:
     active: bool = False
     late_frames: list[float] = field(default_factory=list)
     turn_latencies: list[float] = field(default_factory=list)
+    interrupted: int = 0
+    stt_to_audio: list[float] = field(default_factory=list)
     # Split the turn so a regression is attributable: time to the first LLM
     # token is almost pure scheduling (TestModel answers instantly), so if that
     # is what grows, the loop is late getting the turn *started* rather than
@@ -393,17 +399,29 @@ class SessionRunner:
         yield b""
 
     async def _consume(self) -> None:
+        committed_at = stt_to_audio = None
         try:
             async for event in self.session.run(self._mic()):
                 if isinstance(event, TurnMetricsEvent):
-                    if self._w.active:
-                        ms = event.metrics.eou_to_first_audio_ms
-                        if ms is not None:
-                            self._w.turn_latencies.append(ms)
+                    # Admit both clocks together at turn end, even when audio crossed a window boundary.
+                    ms = event.metrics.eou_to_first_audio_ms
+                    if self._w.active and ms is not None and stt_to_audio is not None:
+                        self._w.turn_latencies.append(ms)
+                        self._w.stt_to_audio.append(stt_to_audio)
+                        self._w.interrupted += int(event.metrics.interrupted)
                         llm = event.metrics.eou_to_llm_first_token_ms
                         if llm is not None:
                             self._w.llm_first_token.append(llm)
+                    committed_at = stt_to_audio = None
+                elif isinstance(event, TranscriptCommitted):
+                    # The SDK clock starts after turn detection. Also measure from the scripted STT
+                    # commit, counting only the first chunk of this reply, never the previous one.
+                    committed_at = self.session.stt.committed_at
+                    stt_to_audio = None
                 elif isinstance(event, AudioOutput):
+                    if committed_at is not None:
+                        stt_to_audio = (time.perf_counter() - committed_at) * 1000
+                        committed_at = None
                     self.session.playback.on_audio_emitted(len(event.data))
         except Exception as e:  # noqa: BLE001 — a crashed session invalidates the rung
             self._w.errors.append(f"{type(e).__name__}: {e}")
@@ -475,6 +493,8 @@ async def measure(args: argparse.Namespace, sessions: int, pcm: bytes) -> Rung:
         late_frames_pct=100 * len(late) / expected_frames if expected_frames else 0.0,
         frame_late_p99=pct(late, 99),
         turns=len(window.turn_latencies),
+        interrupted=window.interrupted,
+        stt_to_audio_p95=pct(window.stt_to_audio, 95) if window.stt_to_audio else None,
         first_audio_p95=pct(window.turn_latencies, 95) if window.turn_latencies else None,
         llm_first_token_p95=pct(window.llm_first_token, 95) if window.llm_first_token else None,
         errors=list(window.errors),
@@ -507,13 +527,15 @@ def print_rung(r: Rung, budget: float, latency_ms: float | None, note: str = "")
     flag = "ok " if r.healthy(budget, DEFAULT_LATE_FRAME_PCT, latency_budget_ms=latency_ms) else "OVER"
     tail = f"  [{note}]" if note else ""
     latency = f"{r.first_audio_p95:6.0f}" if r.first_audio_p95 is not None else "     -"
+    from_stt = f"{r.stt_to_audio_p95:6.0f}" if r.stt_to_audio_p95 is not None else "     -"
     to_llm = f"{r.llm_first_token_p95:5.0f}" if r.llm_first_token_p95 is not None else "    -"
     print(  # noqa: T201
         f"  {flag} n={r.sessions:3d}  loop lag p50/p99/max "
         f"{r.loop_lag_p50:5.1f}/{r.loop_lag_p99:6.1f}/{r.loop_lag_max:7.1f} ms  "
         f"late frames {r.late_frames_pct:5.2f}%  "
         f"cores {r.cores_used:5.2f} ({r.cores_per_session:.3f}/session)  "
-        f"turns {r.turns:3d}  eou→llm p95 {to_llm}  eou→audio p95 {latency} ms{tail}"
+        f"turns {r.turns:3d} ({r.interrupted} interrupted)  eou→llm p95 {to_llm}  "
+        f"eou→audio p95 {latency} ms  stt→audio p95 {from_stt} ms{tail}"
     )
     for err in r.errors[:3]:
         print(f"       ! {err}")  # noqa: T201
@@ -578,6 +600,7 @@ def report(args: argparse.Namespace, rungs: list[Rung], latency_ms: float | None
 
     return {
         "detector": args.detector,
+        "tracing": "in_memory",
         "vad": not args.no_vad,
         "recording": bool(args.recording),
         "available_cpus": cpus,
@@ -597,6 +620,8 @@ def report(args: argparse.Namespace, rungs: list[Rung], latency_ms: float | None
                 "cores_used": round(r.cores_used, 3),
                 "cores_per_session": round(r.cores_per_session, 4),
                 "turns": r.turns,
+                "interrupted": r.interrupted,
+                "stt_to_first_audio_p95_ms": r.stt_to_audio_p95,
                 "eou_to_llm_first_token_p95_ms": r.llm_first_token_p95,
                 "eou_to_first_audio_p95_ms": r.first_audio_p95,
                 "errors": r.errors,

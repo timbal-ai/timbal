@@ -52,6 +52,64 @@ def backchannel() -> ModuleType:
     return _load("backchannel_call")
 
 
+class TestVoiceCpuBench:
+    def test_a_silent_run_cannot_define_capacity(self):
+        bench = _load("bench_cpu")
+        rung = bench.Rung(
+            sessions=1,
+            wall_secs=10,
+            cpu_secs=0.1,
+            loop_lag_p50=1,
+            loop_lag_p99=2,
+            loop_lag_max=3,
+            late_frames_pct=0,
+            frame_late_p99=0,
+            turns=0,
+            first_audio_p95=None,
+        )
+        assert not rung.healthy(20, 1)
+        rung.turns, rung.first_audio_p95 = 1, 25
+        assert rung.healthy(20, 1)
+        assert not rung.healthy(20, 1, latency_budget_ms=20)
+
+    @pytest.mark.parametrize(("at_audio", "at_end"), [(True, True), (False, True), (True, False)])
+    async def test_first_chunk_and_sdk_timer_share_the_turn_window(self, monkeypatch, at_audio, at_end):
+        from timbal.voice.metrics import TurnMetrics
+
+        bench = _load("bench_cpu")
+        window = bench.Window(active=at_audio)
+        session = SimpleNamespace(
+            playback=SimpleNamespace(on_audio_emitted=lambda _size: None),
+            stt=SimpleNamespace(committed_at=1.0),
+        )
+        monkeypatch.setattr(bench, "time", SimpleNamespace(perf_counter=lambda: 1.25))
+
+        async def run(_mic):
+            yield AudioOutput(data=b"00")  # previous reply
+            yield bench.TranscriptCommitted(text="question")
+            yield AudioOutput(data=b"01")
+            yield AudioOutput(data=b"02")
+            window.active = at_end
+            yield bench.TurnMetricsEvent(
+                metrics=TurnMetrics(
+                    turn_index=1,
+                    user_text_chars=8,
+                    eou_to_first_audio_ms=30,
+                    turn_total_ms=300,
+                    interrupted=True,
+                    tts_segments=1,
+                    audio_bytes=4,
+                )
+            )
+
+        session.run = run
+        await bench.SessionRunner(session, b"", window)._consume()
+        assert not window.errors
+        assert window.stt_to_audio == ([250] if at_end else [])
+        assert window.turn_latencies == ([30] if at_end else [])
+        assert window.interrupted == int(at_end)
+
+
 class _EarlyEndSession:
     """A session whose stream ends soon after it starts: no error, no ``SessionEnded`` (an STT socket that closed
     cleanly). Nothing it is fed is read, so the caller's script is still speaking when the stream ends.

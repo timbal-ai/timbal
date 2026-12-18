@@ -88,6 +88,10 @@ a user turn. Only use wakes for trusted application text. User input belongs in 
 [Background tasks](/agents/background-tasks) and [peer agents](/agents/peers) can also generate session events.
 When a chat and a [voice call](/voice) share the same conversation in one process, the chat answers typed
 messages while the call handles spoken input and session events. Each channel waits for the other's active turn.
+If you close a durable chat with `keep=True`, pending messages and notifications saved in its snapshot wait
+until the chat restores successfully. If a trace read fails, you can retry the restore without the call
+having announced those saved notifications. The call can still receive new notifications in the meantime.
+If a newer update with the same key is still pending when restore succeeds, it replaces the saved one.
 
 ## Restore a session after a restart
 
