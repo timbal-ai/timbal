@@ -309,6 +309,11 @@ the ID. For credentials that refresh, expose a stable, trusted account and user 
 object's `_provider_identity()` or your tool set's identity method. Include every field that changes
 who can act or the resource they can access. See [Snowflake MCP](/agents/tools#snowflake).
 
+For `MCPServer(service="api")`, the binding includes the resolved URL and authorization headers.
+A credential change can invalidate a pending approval even for the same user. Workers that rotate
+credentials on every request may be unable to resume a gated call. Verify the route and caller before
+issuing a new request.
+
 When upgrading from a version that issued IDs without a provider binding, a tool-set or built-in
 call can ask again. An answer or `Cancel` for the old ID cannot settle the new card. Review or cancel
 the new card instead. Application tools outside a provider binding keep their existing IDs when

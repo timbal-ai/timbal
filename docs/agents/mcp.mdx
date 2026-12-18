@@ -289,8 +289,13 @@ A standalone `MCPServer`, one that holds its own connection, belongs to the even
 
 A `service="api"` server is the exception. It opens a connection per run, on that run's loop, so one instance can be shared by runs on several loops.
 
+A shallow copy can reuse cached tools whose handlers still call the original server. To give another
+owner an independent connection and catalog, construct a new `MCPServer` with the same configuration.
+
 <Warning>
-In a process that forks workers (a pre-forking server), open MCP connections after the fork. A child that keeps running the parent's event loop also runs the parent's tasks on it, and they can close the parent's connection: an HTTP session's `DELETE`, or a stdio server stopped. A `close()` the parent had started can also close the connection the child opened since. The child's `MCPServer` forgets the parent's connection and opens one of its own on first use.
+In a server that forks workers, construct each worker's `MCPServer` after the fork. An inherited server
+can return the parent's cached tool list even after its event loop closes. Running the inherited loop
+can also resume the parent's tasks. They can close a connection that the parent or child still needs.
 </Warning>
 
 Failure handling on top of the SDK:

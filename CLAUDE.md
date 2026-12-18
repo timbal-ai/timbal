@@ -190,8 +190,8 @@ workflow parameters. Independent steps run concurrently.
 - `when` gates the first iteration. `while_` takes a positive count or a condition checked after each success.
   Parameters resolve once. Each iteration has its own span and `step_span` returns the latest.
   See [control flow](docs/workflows/control-flow.mdx).
-- `core/_workflow_resume.py` validates saved progress before dispatch. Keep versions consistent across
-  a pause. See [resuming](docs/human-in-the-loop/resuming.mdx).
+- `core/_workflow_resume.py` verifies progress. Route resumes to a compatible worker even on rollback.
+  See [resuming](docs/human-in-the-loop/resuming.mdx).
 
 ### Tool and ToolSet
 
@@ -215,7 +215,7 @@ with `command`, `args`, `env` or `transport="http"` with `url`, `headers`, `auth
 `name__tool`. `service="api"` resolves the project endpoint and caller per run.
 
 - `connect_timeout` covers setup. `timeout` and `tool_timeouts` bound requests. A standalone connection belongs
-  to one event loop at a time. Await `server.close()` there. Open connections after a fork.
+  to one event loop at a time. Await `server.close()` there. Construct servers after fork.
 - `approval` selects gated tools. `elicitation` allows server questions. `sampling_model` handles sampling.
   `provenance` controls call metadata. See [MCP configuration and lifecycle](docs/agents/mcp.mdx).
 - `mcp.py` owns the loop. See `mcp_transport.py`, `mcp_requests.py`, `mcp_schemas.py` and
@@ -294,7 +294,8 @@ with `command`, `args`, `env` or `transport="http"` with `url`, `headers`, `auth
   With `store_before_acting`, a buffered agent awaits a save before a batch containing a write-capable tool.
   `ChatSession._turn_provider` sets this for the buffered providers it configures. The platform cache, run paths,
   projections, deltas and size limits live in `state/tracing/providers/platform.py`.
-  See [save order and flushing](docs/core-concepts/tracing.mdx) and [platform storage](rfcs/platform-trace-storage.md).
+  Use [one writer loop](docs/core-concepts/tracing.mdx#save-order) per run.
+  See [platform storage](rfcs/platform-trace-storage.md).
 
 ## Approvals and guardrails
 

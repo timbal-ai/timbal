@@ -112,14 +112,13 @@ alone does not invalidate the pending call.
 
 ## Resuming a paused workflow
 
-Keep the same workflow definition, inputs and SDK version across a pause. Drain paused workflows before
-switching workers to a version with a different checkpoint format. A worker that cannot read the progress
-record can repeat completed steps. Use a stable idempotency key for each external operation.
+Supply the original `parent_id` and keep the workflow definition and inputs stable. A root workflow
+uses saved progress to reuse completed steps. An updated worker stops with `workflow_resume_unavailable`
+if the parent is missing or it cannot verify progress. Check the external system before retrying.
+Omit `parent_id` only for a new workflow. Use a stable idempotency key for each external operation.
 
-A root workflow uses stored progress to reuse completed steps. Supply the original parent trace, including
-the results those steps produced. If the parent is missing or recorded progress cannot be restored safely,
-`workflow_resume_unavailable` stops the run before dispatch. Check which effects already happened before
-retrying. Omit `parent_id` only when starting a new workflow.
+During a deployment, route replies and retries to compatible workers, including on rollback.
+See [workflow upgrades](/human-in-the-loop/resuming#upgrading-and-rolling-back-workflow-workers).
 
 ## Memory compaction on resume
 
