@@ -15,9 +15,12 @@ from typing import Any
 import pytest
 from timbal import Agent
 from timbal.core.test_model import TestModel
-from timbal.types.content import ToolUseContent
+from timbal.types.content import TextContent, ToolUseContent
+from timbal.types.events import OutputEvent, StartEvent
+from timbal.types.events.delta import DeltaEvent, TextDelta
 from timbal.types.message import Message
 from timbal.voice import (
+    AgentTextDelta,
     AgentTextDone,
     AudioOutput,
     FillerConfig,
@@ -331,10 +334,10 @@ def _nested_agent(status: str, ring: asyncio.Event, ran: list[str], *, remote: b
 
 def test_only_bridges_under_this_agent_are_tracked_at_depth() -> None:
     session, _ = _session(_nested_agent("no_answer", asyncio.Event(), [], remote=False))
-    assert session._tracked_tool_name("frontdesk.reception.sales.bridge_call") == "bridge_call"
-    assert session._tracked_tool_name("elsewhere.reception.bridge_call") is None
-    assert session._tracked_tool_name("frontdesk.reception.lookup") is None
-    assert session._tracked_tool_name("frontdesk.reception.bridge_call.llm") is None
+    assert session._tracked_tool_path("frontdesk.reception.sales.bridge_call") == "reception.sales.bridge_call"
+    assert session._tracked_tool_path("elsewhere.reception.bridge_call") is None
+    assert session._tracked_tool_path("frontdesk.reception.lookup") is None
+    assert session._tracked_tool_path("frontdesk.reception.bridge_call.llm") is None
 
 
 @pytest.mark.parametrize("remote", [False, True], ids=["local", "events-only"])
@@ -382,6 +385,66 @@ async def test_nested_ring_defers_speech_and_resumes_once_on_no_answer(remote: b
     assert session._handover_status is None
     assert _texts(events) == [NOBODY, "Noted."]
     assert not session._interruptions_suppressed()
+
+
+@pytest.mark.parametrize("first_event", ["start", "delta", "output"])
+async def test_resumed_nested_speech_before_the_outer_model_stays_private(first_event: str) -> None:
+    """A resumed agent can send its own reply before the first top-level LLM event."""
+
+    class Resumed(_EventsOnly):
+        async def __call__(self, **kwargs: Any) -> AsyncIterator[Any]:
+            async for event in self._inner(**kwargs):
+                if isinstance(event, StartEvent) and event.path == "frontdesk.llm":
+                    nested = {"run_id": event.run_id, "path": "frontdesk.reception.llm", "call_id": "nested"}
+                    if first_event == "start":
+                        yield StartEvent(**nested)
+                    if first_event != "output":
+                        yield DeltaEvent(**nested, item=TextDelta(id="delta", text_delta=NEVER_HEARD))
+                    yield OutputEvent(
+                        **nested,
+                        t0=0,
+                        t1=1,
+                        status={"code": "success"},
+                        output=Message(role="assistant", content=[TextContent(text=NEVER_HEARD)]),
+                    )
+                yield event
+
+    agent = Resumed(Agent(name="frontdesk", model=TestModel(responses=[NOBODY])))
+    session, stt = _session(agent)
+
+    async def drive(events: list[Any]) -> None:
+        await stt.inject(TranscriptEvent(type="committed", text=REQUEST))
+        await _until(lambda: bool(_texts(events)) and _turn_over(session))
+
+    events = await _run(session, stt, drive)
+    assert _texts(events) == [NOBODY]
+    assert "".join(event.text for event in events if isinstance(event, AgentTextDelta)) == NOBODY
+    assert sum(isinstance(event, AudioOutput) for event in events) == 2  # one SlowMockTTS reply
+
+
+@pytest.mark.parametrize("order", ["nested-first", "direct-first", "missing-nested-start"])
+def test_parallel_bridges_keep_the_direct_ring_protected(order: str) -> None:
+    session, _ = _session(_nested_agent("no_answer", asyncio.Event(), [], remote=False))
+    session._note_tool_call("reception", "call-reception")
+    session._note_tool_call("bridge_call", "call-direct")
+    session._note_tool_start("frontdesk.reception", "outer")
+    if order == "direct-first":
+        session._note_tool_start("frontdesk.bridge_call", "direct")
+    if order != "missing-nested-start":
+        session._note_tool_start("frontdesk.reception.bridge_call", "nested")
+    session._note_tool_output("frontdesk.reception.bridge_call", paused=False)
+    session._note_tool_output("frontdesk.reception", paused=False)
+
+    # The direct bridge may still be waiting for its start. Protect that gap too.
+    assert session._interruptions_suppressed()
+    assert session._turn_tool_batch_inflight == 1
+    if order != "direct-first":
+        session._note_tool_start("frontdesk.bridge_call", "direct")
+    assert session._interruptions_suppressed()
+    assert session._turn_tool_batch_inflight == 1
+    session._note_tool_output("frontdesk.bridge_call", paused=False)
+    assert not session._interruptions_suppressed()
+    assert session._turn_tool_batch_inflight == 0
 
 
 async def test_another_tool_the_caller_talks_over_is_still_cut() -> None:

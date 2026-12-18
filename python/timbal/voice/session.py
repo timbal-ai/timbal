@@ -6349,11 +6349,12 @@ class VoiceSession:
             mode = "disable_during_tool"
         return mode
 
-    def _tracked_tool_name(self, path: str) -> str | None:
-        """Track direct tools and any descendant bridge that can hand off this call.
+    def _tracked_tool_path(self, path: str) -> str | None:
+        """The tool path relative to the session agent, for direct tools and nested bridges.
 
-        Other nested tools follow the outer agent's interruption policy. A bridge
-        owns its ring and handover even when an agent used as a tool dials it.
+        Only direct tools can match the top-level model's announcements. Keeping
+        the parent path on nested bridges gives each its own count even when
+        a direct bridge is waiting to start. Other nested tools follow their parent.
         """
         if not isinstance(path, str):
             return None
@@ -6369,9 +6370,8 @@ class VoiceSession:
             _, dot, rest = path.partition(".")
             if not dot:
                 return None
-        if "." in rest:
-            leaf = rest.rsplit(".", 1)[1]
-            return leaf if _is_bridge_tool_name(leaf) else None
+        if "." in rest and not _is_bridge_tool_name(rest.rpartition(".")[2]):
+            return None
         return rest if rest and rest != "llm" else None
 
     def _note_tool_call(
@@ -6452,23 +6452,24 @@ class VoiceSession:
         Resumed approvals and ``/command`` runs start here. A start that belongs
         to a call already armed via :meth:`_note_tool_call` is not counted twice.
         """
-        name = self._tracked_tool_name(path)
-        if name is None or not call_id:
+        tool_path = self._tracked_tool_path(path)
+        if tool_path is None or not call_id:
             return
-        key = f"start:{call_id}"
+        key = f"start:{tool_path}:{call_id}"
         if key in self._turn_tool_call_ids:
             return
         self._turn_tool_call_ids.add(key)
-        pending = self._turn_unmatched_arms.get(name, 0)
+        pending = self._turn_unmatched_arms.get(tool_path, 0)
         if pending > 0:
             if pending == 1:
-                self._turn_unmatched_arms.pop(name, None)
+                self._turn_unmatched_arms.pop(tool_path, None)
             else:
-                self._turn_unmatched_arms[name] = pending - 1
+                self._turn_unmatched_arms[tool_path] = pending - 1
             return
-        self._arm_tool_batch(name)
+        self._arm_tool_batch(tool_path)
 
-    def _arm_tool_batch(self, name: str) -> None:
+    def _arm_tool_batch(self, tool_path: str) -> None:
+        name = tool_path.rpartition(".")[2]
         if self._turn_tool_batch_inflight == 0:
             self._tools_busy_since = time.monotonic()
         if _is_bridge_tool_name(name) and self._turn_deadline is not None:
@@ -6476,23 +6477,24 @@ class VoiceSession:
             # (and apologize) while the phone still rings.
             self._turn_deadline = max(self._turn_deadline, time.monotonic() + MAX_BRIDGE_SECS + _BRIDGE_REPLY_SECS)
         mode = self._tool_interruption_mode(name)
-        self._turn_open_tools[name] = self._turn_open_tools.get(name, 0) + 1
+        self._turn_open_tools[tool_path] = self._turn_open_tools.get(tool_path, 0) + 1
         self._turn_tool_batch_inflight += 1
         if _INTERRUPTION_RANK[mode] > _INTERRUPTION_RANK[self._turn_tool_batch_mode]:
             self._turn_tool_batch_mode = mode
 
     def _note_tool_output(self, path: str, *, paused: bool) -> str | None:
         """Finish a tracked tool. Even without a matching start, its result can hand off the call."""
-        name = self._tracked_tool_name(path)
-        if name is None:
+        tool_path = self._tracked_tool_path(path)
+        if tool_path is None:
             return None
-        open_count = self._turn_open_tools.get(name, 0)
+        name = tool_path.rpartition(".")[2]
+        open_count = self._turn_open_tools.get(tool_path, 0)
         if open_count <= 0:
             return name
         if open_count == 1:
-            self._turn_open_tools.pop(name, None)
+            self._turn_open_tools.pop(tool_path, None)
         else:
-            self._turn_open_tools[name] = open_count - 1
+            self._turn_open_tools[tool_path] = open_count - 1
         self._turn_tool_batch_inflight = max(0, self._turn_tool_batch_inflight - 1)
         if self._turn_tool_batch_inflight == 0:
             self._close_tool_busy_span()
@@ -8308,16 +8310,14 @@ class VoiceSession:
                 if speculative and not self._speculative_unconfirmed():
                     await self._flush_speculative_outputs()
 
+                # A remote run may resume a nested agent before the outer model starts.
+                # Even a first delta or output at <root>.<child>.llm identifies <root>.llm.
+                if own_llm_path is None:
+                    path = getattr(event, "path", None)
+                    if isinstance(path, str) and path.endswith(".llm"):
+                        own_llm_path = f"{path.partition('.')[0]}.llm"
+
                 if isinstance(event, StartEvent):
-                    # An events-only agent can still identify its own model from <root>.llm.
-                    # Otherwise a nested agent's answer is spoken again by the outer agent.
-                    if (
-                        own_llm_path is None
-                        and isinstance(event.path, str)
-                        and event.path.endswith(".llm")
-                        and event.path.count(".") == 1
-                    ):
-                        own_llm_path = event.path
                     self._note_tool_start(event.path, event.call_id)
                     if event.path == own_llm_path:
                         llm_steps += 1
@@ -8975,8 +8975,8 @@ class VoiceSession:
     def _own_llm_path(self) -> str | None:
         """Path of the session agent's own LLM events — the only text that is spoken.
 
-        For an agent without a local path, the turn learns it from the first
-        top-level LLM start if the event stream provides one.
+        For an agent without a local path, the turn infers it from the root of
+        the first model event, including one from a nested agent.
         """
         path = getattr(self.agent, "_path", None)
         return f"{path}.llm" if isinstance(path, str) and path else None
