@@ -237,6 +237,28 @@ For server-side traversal of a loaded trace (e.g. building a review queue from d
 `metadata["pending_*"]` is added by `.collect()`. Over the HTTP server (which streams **raw** events) the frontend reads the `APPROVAL` / `INTERACTION` events directly instead. See [Client integration (HTTP)](/human-in-the-loop/client-integration).
 </Note>
 
+## Upgrading and rolling back workflow workers
+
+Keep each paused root workflow on a worker that understands its checkpoint, with the same workflow
+definition and inputs. A worker from before workflow checkpoints can repeat a completed operation
+**before** it reaches the next approval or question.
+
+- **Upgrading** — Stop sending resumes to workers that lack these checks. With an older trace that has
+  no checkpoint, the new worker permits a first pause only when the full trace shows pending cards and
+  no completed steps. An unfinished root, an ambiguous trace, or completed work inside a paused nested
+  workflow stops the run with `workflow_resume_unavailable`. The same applies if an older checkpoint
+  cannot distinguish a skipped nested workflow from a missing trace. Check the external system before retrying.
+  Dropping `parent_id` starts a fresh workflow and can repeat the operation.
+- **Approvals at two levels** — If the workflow itself needs approval again while a step is waiting,
+  submit the workflow approval and the step's answer together, using the ID of the run that paused
+  at the step. An answer to the step alone cannot replace that checkpoint with another workflow gate.
+  If that attempt stops, retry with the original paused run ID.
+- **Rolling back** — Route replies and retries for existing run IDs to a compatible worker. Send only
+  fresh workflows to the older version. If you cannot separate that traffic, drain pending workflows
+  and block stale replies before switching. The SDK cannot enforce routing on an older worker.
+
+Use a stable idempotency key for each external operation across deployments.
+
 ## See also
 
 - [Approval gates](/human-in-the-loop/approval-gates) — declarative gates for irreversible actions

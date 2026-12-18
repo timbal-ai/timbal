@@ -300,6 +300,8 @@ class TracingProvider(ABC):
     """
 
     _exporters: list[Exporter] = []
+    _skip_export: Callable[[], bool] | None = None
+    """A provider that can discard an older write may suppress its exports too."""
 
     durable: bool = True
     """Whether what this provider stores outlives the process that stored it (see **Durability**)."""
@@ -439,6 +441,8 @@ class TracingProvider(ABC):
                 trace = _redacted_or_refused(trace, cls._trace_redactor)
             run_context = _RedactedRunContextView(run_context, trace)
         await cls._store(run_context)
+        if not cls._exporters or (cls._skip_export is not None and cls._skip_export()):
+            return
         for exporter in cls._exporters:
             try:
                 await exporter.export(run_context)

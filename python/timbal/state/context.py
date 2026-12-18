@@ -15,7 +15,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 from uuid_extensions import uuid7
 
 from .. import state
-from ..errors import RunCancelled, SpanNotFound, _stop_reason
+from ..errors import _STOP_REASONS, RunCancelled, SpanNotFound, _stop_reason
 from . import pending
 from .background import current_background_task_id
 from .config import PlatformConfig
@@ -783,19 +783,50 @@ class RunContext(BaseModel):
                     self.__dict__["_startup_parent"] = lookup
         return self._session_data
 
+    @staticmethod
+    def _is_agent_or_gated_tool(parent: Span, reason: str | None) -> bool:
+        # A workflow can change its display type across deployments, even to "Agent" or "Tool".
+        # Look for agent turn memory or a tool stopped at its own gate before it could run.
+        if isinstance(parent.memory, list) and parent.memory:
+            return True
+        if parent.metadata.get("type") != "Tool" or reason not in ("approval_required", "approval_denied", "cancelled"):
+            return False
+        gate = pending.waiting_metadata(parent, reason, "approval")
+        return (
+            gate is not None
+            and isinstance(parent.output, dict)
+            and parent.output.get("approval_id") == gate["id"]
+            and parent.output.get("status") == reason
+            and (reason != "approval_required" or "resolution" not in gate)
+        )
+
     def _remember_pauses(self, trace: Trace, root_span: Span) -> None:
         # Re-asking a question on a partial resume must keep its original claim key.
         # A nested call can pause even when its caller handles the pause and returns successfully.
         status = root_span.status
         code = status.get("code") if isinstance(status, dict) else getattr(status, "code", None)
         parent_id = self.parent_id
-        if code == "cancelled":
-            if reason := _stop_reason(status):
-                self.__dict__["_stopped_parent"] = (self.parent_id, root_span.path, reason)
-            elif "workflow_progress" in root_span.metadata:
-                self.__dict__["_workflow_parent"] = (self.parent_id, trace)
+        if code == "cancelled" or code is None:
+            reason = status.get("reason") if isinstance(status, dict) else getattr(status, "reason", None)
+            metadata = root_span.metadata
+            if (
+                code == "cancelled"
+                and reason not in _STOP_REASONS
+                and ("workflow_progress" in metadata or metadata.get("workflow_empty") == root_span.call_id)
+            ):
+                self.__dict__["_workflow_parent"] = (parent_id, trace)
+            elif self._resume_values or not self._is_agent_or_gated_tool(root_span, reason):
+                # A session projection can hide completed steps under an unfinished "Tool" root.
+                if reason in ("approval_required", "input_required") or (
+                    code is None and metadata.get("type") == "Tool" and not self._resume_values
+                ):
+                    self.__dict__["_uncheckpointed_pause"] = (parent_id, root_span.path, root_span.call_id)
+                elif code is None or self._resume_values or self.__dict__.get("_inherited_parent") != parent_id:
+                    # An unfinished root can hide completed work. A denial ends only the original run.
+                    stop = reason if reason in _STOP_REASONS else "workflow_resume_unavailable"
+                    self.__dict__["_stopped_parent"] = (parent_id, root_span.path, stop)
         elif code == "success" and root_span.metadata.get("type") == "Workflow":
-            self.__dict__["_stopped_parent"] = (self.parent_id, root_span.path, "workflow_resume_unavailable")
+            self.__dict__["_stopped_parent"] = (parent_id, root_span.path, None)
         record = pending.record_of(root_span) if code == "cancelled" else None
         required = root_span.usage.get("suspends:required", 0)
         origins = _NO_QUESTIONS
@@ -958,9 +989,7 @@ class RunContext(BaseModel):
 
     def parent_span(self) -> Span:
         """Get the span for the parent call."""
-        from . import get_parent_call_id
-
-        parent_call_id = get_parent_call_id()
+        parent_call_id = state.get_parent_call_id()
         parent_span = self._trace.get(parent_call_id)
         if not parent_span:
             raise RuntimeError(f"Could not resolve parent span for call ID {parent_call_id}")
@@ -983,17 +1012,16 @@ class RunContext(BaseModel):
         Raises:
             SpanNotFound: If the step's span doesn't exist and no default is provided.
         """
-        from . import get_parent_call_id
-
-        parent_call_id = get_parent_call_id()
+        parent_call_id = state.get_parent_call_id()
         # Last-wins: looping steps (while_) produce multiple spans with the same
         # path; callers (while_ conditions, downstream lambdas) want the latest.
         # Non-looping steps still produce exactly one span, so behavior is
         # unchanged. Trace insertion order is chronological, so scanning the
         # underlying dict in reverse finds the latest match first and keeps the
         # early exit (this is a hot path for param lambdas / conditions).
+        suffix = "." + name
         for span in reversed(self._trace.data.values()):
-            if span.parent_call_id == parent_call_id and span.path.endswith("." + name):
+            if span.parent_call_id == parent_call_id and span.path.endswith(suffix):
                 return span
 
         if isinstance(default, _NoDefault):

@@ -1,4 +1,4 @@
-from typing import Any
+from typing import Any, get_args
 
 # `override` was introduced in Python 3.12; use `typing_extensions` for compatibility with older versions
 try:
@@ -9,6 +9,7 @@ except ImportError:
 import structlog
 
 from ...errors import _STOP_REASONS
+from ...types.events import Event
 from ...types.events.approval import ApprovalEvent as TimbalApprovalEvent
 from ...types.events.base import BaseEvent as TimbalBaseEvent
 from ...types.events.delta import DeltaEvent as TimbalDeltaEvent
@@ -25,18 +26,14 @@ logger = structlog.get_logger("timbal.collectors.impl.timbal")
 class TimbalCollector(BaseCollector):
     """Collector for Timbal events."""
 
-    def __init__(self, **kwargs: Any):
-        super().__init__(**kwargs)
-        self._output_event: TimbalOutputEvent | None = None
-        # Capture every approval gate that fires during the stream so callers
-        # of .collect() can react to all pending approvals — not just the
-        # first one — when concurrent runnables (parallel workflow steps,
-        # multiplexed tools) gate on the same iteration.
-        self._pending_approvals: list[dict[str, Any]] = []
-        # Same idea for suspend()-based interactions (ask_user, confirm, ...):
-        # capture every InteractionEvent so .collect() callers can enumerate
-        # all pending interactions, not just the first.
-        self._pending_interactions: list[dict[str, Any]] = []
+    # These event types pass through process() synchronously.
+    _sync_types = get_args(Event)
+
+    # Workflow events pass through both the handler and the public collector.
+    # Only a pause needs lists. Each collector owns all the cards its siblings emitted.
+    _output_event: TimbalOutputEvent | None = None
+    _pending_approvals: list[dict[str, Any]] | None = None
+    _pending_interactions: list[dict[str, Any]] | None = None
 
     @classmethod
     @override
@@ -51,6 +48,8 @@ class TimbalCollector(BaseCollector):
         elif isinstance(event, TimbalDeltaEvent):
             return event
         elif isinstance(event, TimbalApprovalEvent):
+            if self._pending_approvals is None:
+                self._pending_approvals = []
             self._pending_approvals.append({
                 "approval_id": event.approval_id,
                 "runnable_path": event.runnable_path,
@@ -72,6 +71,8 @@ class TimbalCollector(BaseCollector):
             })
             return event
         elif isinstance(event, TimbalInteractionEvent):
+            if self._pending_interactions is None:
+                self._pending_interactions = []
             self._pending_interactions.append({
                 "interaction_id": event.interaction_id,
                 "kind": event.kind,

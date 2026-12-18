@@ -1,9 +1,10 @@
 import asyncio
 import traceback
+from collections import deque
 from collections.abc import AsyncGenerator, Callable
 from enum import Enum
 from functools import cached_property
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 # `override` was introduced in Python 3.12; use `typing_extensions` for compatibility with older versions
 try:
@@ -20,6 +21,12 @@ from ..types.events.output import OutputEvent
 from .runnable import Runnable, RunnableLike
 from .tool import Tool
 
+if TYPE_CHECKING:
+    from ..state.context import RunContext
+    from ..state.tracing.span import Span
+    from ..types.approval import ApprovalPolicyDecision
+    from ..types.events import ApprovalEvent
+
 
 class StepState(Enum):
     PENDING = "pending"
@@ -28,6 +35,27 @@ class StepState(Enum):
     SKIPPED = "skipped"
     BLOCKED = "blocked"
     FAILED = "failed"
+
+
+class _StepEvents:
+    """One reader drains events in order. Only an empty buffer needs a wake-up."""
+
+    __slots__ = ("_items", "_ready")
+
+    def __init__(self) -> None:
+        self._items: deque[Any] = deque()
+        self._ready = asyncio.Event()
+
+    def put_nowait(self, event: Any) -> None:
+        self._items.append(event)
+        if len(self._items) == 1:
+            self._ready.set()
+
+    async def get(self) -> Any:
+        if not self._items:
+            self._ready.clear()
+            await self._ready.wait()
+        return self._items.popleft()
 
 
 class StepStatus:
@@ -276,6 +304,24 @@ class Workflow(Runnable):
 
         return self
 
+    @override
+    async def _apply_approval_gate(
+        self,
+        approval_decision: "ApprovalPolicyDecision",
+        validated_input: dict[str, Any],
+        span: "Span",
+        run_context: "RunContext",
+    ) -> tuple[bool, "ApprovalEvent | None", dict[str, Any]]:
+        result = await super()._apply_approval_gate(approval_decision, validated_input, span, run_context)
+        if result[1] is not None and span.parent_call_id is None:
+            # Publishing an empty root gate is safe only while no step has started.
+            if run_context.parent_id:
+                from ._workflow_resume import restore_completed
+
+                await restore_completed(run_context, self._steps, reasking=True)
+            span.metadata["workflow_empty"] = span.call_id
+        return result
+
     async def _run_step(
         self,
         step: Runnable,
@@ -454,7 +500,7 @@ class Workflow(Runnable):
     async def _enqueue_step_events(
         self,
         step: Runnable,
-        queue: asyncio.Queue,
+        queue: _StepEvents,
         statuses: dict[str, StepStatus],
         **kwargs: Any,
     ) -> None:
@@ -585,7 +631,7 @@ class Workflow(Runnable):
                         raise asyncio.CancelledError
                     _record_signal(statuses[step.name].signal)
             else:
-                queue = asyncio.Queue()
+                queue = _StepEvents()
                 tasks = [
                     asyncio.create_task(self._enqueue_step_events(step, queue, statuses, **kwargs))
                     for step in remaining_steps
