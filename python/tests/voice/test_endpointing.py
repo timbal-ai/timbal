@@ -653,3 +653,58 @@ class TestEndpointingFloorsOnSession:
             VoiceSession(**kwargs, min_delay_secs=-1)
         with pytest.raises(ValueError):
             VoiceSession(**kwargs, stop_silence_secs=True)
+
+
+async def test_initial_silence_requires_continuous_audio(monkeypatch: pytest.MonkeyPatch) -> None:
+    from types import SimpleNamespace
+
+    from timbal.voice import endpointing
+
+    now = 100.0
+    monkeypatch.setattr(endpointing, "time", SimpleNamespace(monotonic=lambda: now))
+    async with asyncio.timeout(5):
+        ep = await _started(_endpointer(), _Recorder())
+        try:
+            assert not ep.only_initial_silence
+            ep.push(b".." * 8)
+            assert ep.only_initial_silence
+            now += 1.1
+            assert not ep.only_initial_silence
+            ep.push(b"." * 32)
+            assert not ep.only_initial_silence
+        finally:
+            await ep.close()
+
+
+async def test_first_voice_frame_outlives_the_history() -> None:
+    async with asyncio.timeout(5):
+        ep = await _started(_endpointer(), _Recorder())
+        try:
+            ep.push(b"S")
+            ep._recent_speech.clear()
+            ep.push(b"." * 128)
+            assert not ep.only_initial_silence
+        finally:
+            await ep.close()
+
+
+@pytest.mark.parametrize("fails", [True, False])
+async def test_uncertain_frame_disarms_startup_suppression(fails: bool) -> None:
+    class Uncertain(FakeVad):
+        def process(self, chunk: bytes) -> list[float]:
+            if chunk == b"?":
+                if fails:
+                    raise RuntimeError("frame unavailable")
+                return [0.2]
+            return super().process(chunk)
+
+    async with asyncio.timeout(5):
+        ep = await _started(_endpointer(Uncertain()), _Recorder())
+        try:
+            ep.push(b"." * 32)
+            assert ep.only_initial_silence
+            ep.push(b"?")
+            ep.push(b"." * 32)
+            assert not ep.only_initial_silence
+        finally:
+            await ep.close()

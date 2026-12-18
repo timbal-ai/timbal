@@ -722,6 +722,14 @@ def _clean_pronunciation_terms(terms: Any) -> dict[str, str]:
     return cleaned
 
 
+def validate_digit_readback_lengths(value: Any) -> list[int] | None:
+    if value is None:
+        return None
+    if not isinstance(value, list) or any(type(n) is not int or not 4 <= n <= 15 for n in value):
+        raise ValueError("digit_readback_lengths must be a list of integer lengths from 4 to 15")
+    return sorted(set(value)) or None
+
+
 def validate_pronunciations(value: Any) -> dict[str, str] | dict[str, dict[str, str]] | None:
     """``{term: spoken}``, or ``{language: {term: spoken}}`` with ``"*"`` for every language. Empty is unset."""
     if value is None:
@@ -1262,6 +1270,10 @@ class VoiceConfig(BaseModel):
     entity_patience_secs: float = Field(default=2.5, gt=0.0, le=10.0)
     """Silence budget while an entity is still open. Ignored when
     ``entity_patience`` is off."""
+    phone_fragment_grace_secs: float = Field(default=0.0, ge=0.0, le=1.0)
+    """With entity patience, return up to this much of the silence already
+    charged on a six-digit phone fragment. For calls where numbers are
+    dictated in three groups of three. Disabled by default."""
     prompt_call_context_keys: list[str] | None = None
     """``call_context`` fields every voice turn shows the model, as
     ``key: value`` lines after the static prompt (for example
@@ -1358,6 +1370,11 @@ class VoiceConfig(BaseModel):
     ``timbal.voice.audio_tags.DEFAULT_AUDIO_TAGS``, a list names the marks,
     ``False`` and ``{}`` are off. Server-side: a caller hello cannot set it.
     See :class:`AudioTagsConfig`."""
+    digit_readback_lengths: list[int] | None = None
+    """Agent-only opt-in for reading matching digit strings one digit at a
+    time in English, Spanish or Catalan. Use [9] for nine-digit references.
+    Applies to model replies at synthesis only. Ordinary quantities with
+    those lengths can also match. Disabled by default."""
     pronunciations: dict[str, str] | dict[str, dict[str, str]] | None = None
     """How to say terms the voice reads badly, in the text sent to the voice
     and nowhere else: ``{"DNI": "deneí", "NIE": "níe"}``, or by reply language
@@ -1499,6 +1516,11 @@ class VoiceConfig(BaseModel):
     @classmethod
     def _coerce_audio_tags(cls, v: Any) -> Any:
         return coerce_audio_tags(v)
+
+    @field_validator("digit_readback_lengths", mode="before")
+    @classmethod
+    def _clean_digit_lengths(cls, v: Any) -> list[int] | None:
+        return validate_digit_readback_lengths(v)
 
     @field_validator("pronunciations", mode="before")
     @classmethod

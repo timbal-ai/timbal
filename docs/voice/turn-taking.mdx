@@ -49,6 +49,7 @@ agent.voice_config["turn_detector"] = "lexical"
 Available modes are:
 
 - `local`: combines audio and text evidence and can hold an unfinished thought. Install the voice extra; explicitly choosing this mode without its dependencies loses audio detection.
+- `local_streaming` (experimental) adds [turn-1-mini](https://huggingface.co/p99lab/turn-1-mini) (Apache-2.0) to `local`. During a pause it checks the audio every 80 ms. After at least 0.5 seconds of silence, a confident score can trigger a transcript commit. Unfinished words and dictation can extend the wait. A held fragment can end early if the words sound complete and the caller stays quiet. An earlier commit doesn't guarantee earlier reply audio. The 22 MB model downloads from Hugging Face on first use. Set `TIMBAL_TURN_MINI_PATH` to use a local copy. Flux and Munsit use `provider` mode either way.
 - `lexical`: uses punctuation and unfinished phrases to decide whether to hold a committed transcript.
 - `provider`: trusts the provider's committed transcript as the boundary.
 - `heuristic`: lightweight text filtering without holding unfinished thoughts.

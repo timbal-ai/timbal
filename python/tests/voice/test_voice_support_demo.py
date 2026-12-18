@@ -75,6 +75,7 @@ def test_config_is_spanish_hint_and_follow_reply() -> None:
     assert cfg["language"] == "es"
     assert cfg["reply_language"] == "follow"
     assert cfg["entity_patience"] is True
+    assert cfg["digit_readback_lengths"] == [9]
     assert cfg["hangup_grace_secs"] == 1.2
     assert cfg["filler"]["message"] == "Un momento."
     assert cfg["speculative_generation"]["enabled"] is True
@@ -105,6 +106,22 @@ def test_config_is_spanish_hint_and_follow_reply() -> None:
     order_schema = demo.agent.tools[0].params_model.model_json_schema()
     assert "order_id" in order_schema["properties"]
     assert "order_id" in order_schema["required"]
+
+
+@pytest.mark.parametrize("spoken", ["mil u", "Mil UNO.", "one thousand one", "one thousand and one"])
+def test_demo_recognizes_exact_spoken_order_ids(spoken: str) -> None:
+    assert demo._norm_id(spoken) == "1001"
+    assert demo._norm_id("On és la comanda mil dos.") == "On és la comanda mil dos."
+    assert demo._norm_id("Milú") == "Milú"
+
+
+async def test_spoken_order_id_still_needs_a_real_order(monkeypatch: pytest.MonkeyPatch) -> None:
+    import asyncio
+
+    monkeypatch.setattr(demo, "FAST_SECS", 0)
+    async with asyncio.timeout(5):
+        assert "Ana Ruiz" in await demo.lookup_order("mil uno")
+        assert "No simulated order 1004" in await demo.lookup_order("Mil quatre.")
 
 
 async def test_unknown_slow_and_retry_stay_inside_one_session(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -153,3 +170,93 @@ async def test_writes_wait_for_apply_and_do_not_cross_sessions(monkeypatch: pyte
         assert "Nothing is staged" in await demo.apply_pending()
     finally:
         _current_voice_session.reset(second)
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        (
+            "Take down my phone number. 061. 234. 567.",
+            "Your phone number is zero six one, two three four, five six seven. Is that correct?",
+        ),
+        (
+            "Apunta mi teléfono: 661. Dos, nueve, cero. 735.",
+            "Tu número de teléfono es seis seis uno, dos nueve cero, siete tres cinco. ¿Es correcto?",
+        ),
+        (
+            "Apunta el meu telèfon. Sis u dos, tres quatre cinc, tres quatre cinc.",
+            "El teu número de telèfon és sis u dos, tres quatre cinc, tres quatre cinc. És correcte?",
+        ),
+    ],
+)
+def test_phone_reply_keeps_each_digit_in_the_callers_language(text: str, expected: str) -> None:
+    assert demo._phone_reply(text) == expected
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "612345678",
+        "Order 612345678",
+        "My phone number is 612345678 extension 12",
+        "My phone number is 612345678. Cancel my order.",
+        "Apunta mi teléfono: 612345678. Perdón, cambia el último dígito por un nueve.",
+        "Apunta el meu telèfon: +34 612345678.",
+        "Apunta mi teléfono: 612\n345678",
+        "My phone number is 612345678 or 654321098",
+    ],
+)
+def test_phone_reply_leaves_other_requests_to_the_agent(text: str) -> None:
+    assert demo._phone_reply(text) is None
+
+
+@pytest.mark.parametrize("body", ["6- 612. 345. 678", "Se- 612. 345. 678", "612345"])
+def test_phone_reply_asks_for_new_digits_without_repairing_uncertain_input(body: str) -> None:
+    question = demo._phone_reply(f"Apunta mi teléfono: {body}")
+    assert question == "¿Puedes repetir las nueve cifras del teléfono?"
+    assert (
+        demo._phone_reply("987654321", question)
+        == "Tu número de teléfono es nueve ocho siete, seis cinco cuatro, tres dos uno. ¿Es correcto?"
+    )
+    assert demo._phone_reply("987654321", question[:-1]) is None
+
+
+def test_phone_reply_does_not_repeat_a_question_for_the_tail_of_a_split_turn() -> None:
+    question = demo._phone_reply("Take down my phone number, 612- 345")
+    assert question == "Could you repeat all nine digits of your phone number?"
+    assert demo._phone_reply("678.", question) is None
+    assert demo._phone_reply("612 345 678.", question) == demo._phone_reply("My phone number is 612345678")
+
+
+@pytest.mark.parametrize("case", ["dictation", "pending", "uncommitted", "other"])
+async def test_phone_route_is_local_only_on_a_clean_phone_turn(case: str) -> None:
+    import asyncio
+
+    from timbal.core.test_model import TestModel
+    from timbal.voice import VoiceSession
+    from timbal.voice.events import TranscriptEntry
+    from timbal.voice.session import _current_voice_session
+
+    from .test_session import MockSTT, StreamingMockTTS
+
+    model = TestModel(responses=["Normal reply."])
+    agent = demo._PhoneSupport(name="shop", model=model)
+    tts = StreamingMockTTS()
+    session = VoiceSession(agent=agent, stt=MockSTT(), tts=tts, turn_detector="heuristic")
+    token = _current_voice_session.set(session)
+    try:
+        if case == "pending":
+            demo._bag()["pending"] = {"kind": "delivery"}
+        text = "Apunta el meu telèfon: sis u dos, tres quatre cinc, sis set vuit."
+        if case == "other":
+            text = "Where is my order?"
+        if case != "uncommitted":
+            session._transcript.append(TranscriptEntry(role="user", text=text))
+        await asyncio.wait_for(session._run_turn(text), timeout=5)
+        expected = demo._phone_reply(text) if case == "dictation" else "Normal reply."
+        assert "".join(tts.streams[0].fed) == expected
+        assert session.transcript[-1].text == expected
+        assert model.call_count == int(case != "dictation")
+        assert bool(demo._bag()["pending"]) == (case == "pending")
+    finally:
+        _current_voice_session.reset(token)

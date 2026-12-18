@@ -17,6 +17,7 @@ import base64
 import contextlib
 import json
 import os
+import re
 import time
 from collections.abc import AsyncIterator
 from typing import Any
@@ -250,7 +251,10 @@ class ElevenLabsRealtimeSTT(SpeechToText):
         self._turn_commit_hits = 0
         self._turn_commit_text = ""
         self._turn_commit_sent = False
+        self._last_commit_words: list[str] | None = None
         self._commit_requested_at = 0.0
+        self._empty_answer_at = 0.0
+        self._skipped_commit_at = 0.0  # a request of the session's sent as no commit: nothing answers it
         self._committed_at = 0.0
         self._partial_text, self._partial_text_since = "", 0.0
         self._silence_ceiling = 1.5
@@ -273,6 +277,8 @@ class ElevenLabsRealtimeSTT(SpeechToText):
         self._turn_commit_threshold = float(threshold) if threshold else None
         self._turn_commit_partials = max(1, int(extra.pop("turn_commit_partials", 1)))
         self._turn_commit_hits, self._turn_commit_text, self._turn_commit_sent = 0, "", False
+        # A manual session may rely entirely on this rule. Only defer a replay if Scribe's VAD can also commit.
+        self._last_commit_words = [] if commit_strategy == "vad" and self._turn_commit_threshold is not None else None
         self._partial_text, self._partial_text_since = "", 0.0
         self._silence_ceiling = float(extra.get("vad_silence_threshold_secs") or 1.5)
         if self._turn_commit_threshold is not None and commit_strategy == "turn_prediction":
@@ -336,6 +342,22 @@ class ElevenLabsRealtimeSTT(SpeechToText):
         """Force-commit the current STT buffer (manual commit strategy)."""
         await self._flush_audio(commit=True)
 
+    @property
+    def last_commit_requested_at(self) -> float | None:
+        """Monotonic time of the last commit asked of Scribe (the session's or the turn-probability rule's), if any.
+
+        The committed text that answers it covers the audio sent up to then: speech after it is not in that text.
+        """
+        if not self._commit_requested_at or self._empty_answer_at >= self._commit_requested_at:
+            return None  # none, or one Scribe answered with nothing: the next commit is its own
+        return self._commit_requested_at
+
+    @property
+    def last_empty_answer_at(self) -> float | None:
+        """Monotonic time of the last commit request Scribe answered with nothing, passed on as no commit: a pause
+        score fired before it ended a pause that got no commit, and decides no later one."""
+        return max(self._empty_answer_at, self._skipped_commit_at) or None
+
     def _commit_too_soon(self, now: float) -> bool:
         """A commit now would follow the previous one too closely.
 
@@ -359,6 +381,9 @@ class ElevenLabsRealtimeSTT(SpeechToText):
             if self._commit_too_soon(now):
                 logger.info("el_stt_commit_skipped", reason="too close to the previous commit")
                 commit = False
+                if self._commit_requested_at <= max(self._committed_at, self._empty_answer_at):
+                    # No earlier request is still waiting for the words of this pause: nothing answers this one.
+                    self._skipped_commit_at = now
             else:
                 self._commit_requested_at = now
         if not raw and not commit:
@@ -418,6 +443,13 @@ class ElevenLabsRealtimeSTT(SpeechToText):
         self._turn_commit_hits += 1
         if self._turn_commit_hits < self._turn_commit_partials:
             return
+        # A partial can replay just the tail of the previous commit. After "Eso es todo. Adiós.",
+        # a high-scoring "Adiós." committed the caller's next sentence at "Espera." Require a second
+        # hit on a proper suffix. A whole answer repeated ("Yes." twice) still qualifies immediately.
+        if self._turn_commit_hits == 1 and self._last_commit_words:
+            words = re.findall(r"\w+", text.casefold())
+            if 0 < len(words) < len(self._last_commit_words) and words == self._last_commit_words[-len(words) :]:
+                return
         self._turn_commit_sent = True
         logger.info("el_stt_turn_commit", turn_probability=probability, threshold=threshold, text_preview=text[:80])
         await self._flush_audio(commit=True)
@@ -430,12 +462,24 @@ class ElevenLabsRealtimeSTT(SpeechToText):
         # speech: their stable time starts now, not at the last utterance.
         self._partial_text, self._partial_text_since = "", 0.0
 
+    def _remember_commit(self, text: str) -> None:
+        """Only remember words delivered to the session. Empty replies and timestamp twins add no words."""
+        if self._last_commit_words is not None:
+            self._last_commit_words = re.findall(r"\w+", text.casefold())
+
     async def _receive_loop(self) -> None:
         assert self._ws is not None
         try:
             async for raw_msg in self._ws:
                 msg = json.loads(raw_msg)
                 mt = msg.get("message_type", "")
+
+                # A probability-triggered request logs a partial. Trace a later
+                # revision without recording either transcript a second time.
+                if self._partial_text and mt in ("committed_transcript", "committed_transcript_with_timestamps"):
+                    final = (msg.get("text") or "").strip()
+                    if final and final != self._partial_text.strip():
+                        logger.info("el_stt_final_differs_from_partial", turn_commit_sent=self._turn_commit_sent)
 
                 if mt == "session_started":
                     logger.info("el_stt_session_started", session_id=msg.get("session_id"))
@@ -463,7 +507,10 @@ class ElevenLabsRealtimeSTT(SpeechToText):
                     is_twin = bool(text) and text == already_committed
                     self._untimed_commit = None if is_twin else (text or None)
                     self._turn_committed()
+                    if not text:
+                        self._empty_answer_at = time.monotonic()  # nothing to pass on, but a request is answered
                     if text and not is_twin:
+                        self._remember_commit(text)
                         await self._queue.put(TranscriptEvent(type="committed", text=text))
 
                 elif mt == "committed_transcript_with_timestamps":
@@ -479,6 +526,7 @@ class ElevenLabsRealtimeSTT(SpeechToText):
                     self._turn_committed()
                     if text and text != already_committed:
                         self._timed_commit = text
+                        self._remember_commit(text)
                         await self._queue.put(TranscriptEvent(type="committed", text=text, language=language))
                     elif text and language:
                         # Both options on: the language is named after the commit went out.

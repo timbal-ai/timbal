@@ -91,7 +91,9 @@ voice_config={
 
 In the replay harness, with the local turn detector, the default took median dead air from 1.36 to 1.02 seconds and passed every run, where the same sessions without it lost 7 of 156. That is two batches of synthetic audio, not a measurement on your calls.
 
-`turn_commit_partials` (default 1) asks for that many consecutive partials at or above the score with the same words. At 0.75 a caller is rarely cut off mid-sentence. At 0.6 it happens often enough to hear. An utterance Scribe scores low, such as a bare number, waits for the silence ceiling, so a higher ceiling makes those turns slower. Measurements are in `benchmarks/voice/README.md`.
+`turn_commit_partials` (default 1) asks for that many consecutive partials at or above the score with the same words. With `commit_strategy="vad"`, a partial that repeats only the last word or words of the previous commit needs at least two such partials. For example, Scribe can repeat “Adiós” from “Eso es todo. Adiós.” while the caller is already saying something else. Repeating an entire answer such as “Yes.” still uses the configured count.
+
+At 0.75 a caller is rarely cut off mid-sentence. At 0.6 it happens often enough to hear. An utterance Scribe scores low, such as a bare number, waits for the silence ceiling, so a higher ceiling makes those turns slower. Measurements are in `benchmarks/voice/README.md`.
 
 ## Speech providers
 

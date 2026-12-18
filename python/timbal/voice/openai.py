@@ -11,6 +11,7 @@ import base64
 import contextlib
 import json
 import os
+import time
 from collections import deque
 from collections.abc import AsyncIterator, Callable
 from typing import Any
@@ -127,6 +128,7 @@ class OpenAIRealtimeSTT(SpeechToText):
         self._remainder = b""
         self._uncommitted_bytes = 0
         self._commit_counter = 0
+        self._empty_answer_at = 0.0
         self._commit_ids: deque[str] = deque(maxlen=128)
         self._order: deque[str] = deque()
         self._partials: dict[str, str] = {}
@@ -201,9 +203,25 @@ class OpenAIRealtimeSTT(SpeechToText):
             with contextlib.suppress(ConnectionClosed):
                 await self._append(pcm)
 
+    @property
+    def last_empty_answer_at(self) -> float | None:
+        """Monotonic time a commit request last got nothing back (too little audio to send, an empty transcript):
+        a pause score fired before it ended a pause that got no commit, and decides no later one."""
+        return self._empty_answer_at or None
+
+    def _answered_empty(self) -> None:
+        """A commit request got nothing back, unless a committed item still waits for its transcript: the server's
+        VAD can commit the pause's audio first (our commit then gets ``commit_empty``), and that transcript is the
+        answer."""
+        if not self._order:
+            self._empty_answer_at = time.monotonic()
+
     async def commit(self) -> None:
         async with self._wire_lock:
-            if self._closed or self._ws is None or not self._uncommitted_bytes:
+            if self._closed or self._ws is None:
+                return
+            if not self._uncommitted_bytes:
+                self._answered_empty()  # nothing to commit
                 return
             # Include the resampler tail before checking the API's 100 ms
             # minimum; exactly 100 ms at 16 kHz otherwise looks too short.
@@ -211,6 +229,7 @@ class OpenAIRealtimeSTT(SpeechToText):
                 with contextlib.suppress(ConnectionClosed):
                     await self._append(self._resampler.flush())
             if self._uncommitted_bytes < WIRE_RATE // 10 * 2:
+                self._answered_empty()  # too short to commit
                 return
             self._commit_counter += 1
             event_id = f"timbal_commit_{self._commit_counter}"
@@ -242,6 +261,7 @@ class OpenAIRealtimeSTT(SpeechToText):
             # A server VAD commit may win the race against local force-commit.
             if error.get("code") == "input_audio_buffer_commit_empty" and error.get("event_id") in self._commit_ids:
                 self._commit_ids.remove(error["event_id"])
+                self._answered_empty()
                 return
             raise RuntimeError(f"OpenAI STT error: {error.get('message', error)}")
         elif kind == "conversation.item.input_audio_transcription.failed":
@@ -252,6 +272,8 @@ class OpenAIRealtimeSTT(SpeechToText):
             self._partials.pop(item, None)
             if text.strip():
                 self._queue.put_nowait(TranscriptEvent(type="committed", text=text))
+            else:
+                self._answered_empty()
         if self._order and self._order[0] != previous_head:
             text = self._partials.get(self._order[0])
             if text:

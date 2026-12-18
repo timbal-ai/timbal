@@ -70,3 +70,48 @@ class Pronouncer:
             return text
         pattern, terms = compiled
         return pattern.sub(lambda match: terms[match.group()], text)
+
+
+_DIGITS = {
+    "en": "zero one two three four five six seven eight nine".split(),
+    "es": "cero uno dos tres cuatro cinco seis siete ocho nueve".split(),
+    "ca": "zero u dos tres quatre cinc sis set vuit nou".split(),
+}
+_DIGIT_HINTS = {
+    "en": re.compile(r"\b(?:repeat|digits?|number|phone|read back|it is|it's)\b"),
+    "es": re.compile(r"\b(?:repite|dígitos?|teléfono|qué número|es)\b"),
+    "ca": re.compile(r"\b(?:repeteix|dígits?|telèfon|quin número|és)\b"),
+}
+
+
+def digit_language_hint(text: str) -> str | None:
+    """Only unambiguous readback cues can override a transcriber's language hint."""
+    words = text.casefold().replace("’", "'")
+    matches = [lang for lang, pattern in _DIGIT_HINTS.items() if pattern.search(words)]
+    return matches[0] if len(matches) == 1 else None
+
+
+# Consume the whole run before checking its length. Never voice the last
+# nine digits of a longer, grouped number as a separate reference.
+_DIGIT_SEQUENCE = re.compile(r"[0-9]+(?:[ \u00a0-][0-9]+)*")
+_BEFORE = re.compile(r"(?:[\w./@#=+-]|[0-9],|[$€£¥]\s*)$")
+_AFTER = re.compile(r"(?:[\w/@=-]|[.,][\w]|[\s]*(?:[%€$£¥]|(?:euros?|dollars?|USD|EUR|GBP)\b))", re.I)
+
+
+def read_digits(text: str, lengths: list[int], language: str | None) -> str:
+    """Speak selected plain digit strings, preserving zeros and grouping by threes."""
+    words = _DIGITS.get(language_key(language))
+    if not words:
+        return text
+
+    def expand(match: re.Match[str]) -> str:
+        token = match.group()
+        groups = re.split(r"[ \u00a0-]", token)
+        if len(groups) > 1 and any(len(group) != 3 for group in groups):
+            return token
+        digits = "".join(groups)
+        if len(digits) not in lengths or _BEFORE.search(text[: match.start()]) or _AFTER.match(text, match.end()):
+            return token
+        return ", ".join(" ".join(words[int(d)] for d in digits[i : i + 3]) for i in range(0, len(digits), 3))
+
+    return _DIGIT_SEQUENCE.sub(expand, text)

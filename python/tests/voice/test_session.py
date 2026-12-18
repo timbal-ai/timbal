@@ -34,6 +34,7 @@ from timbal.voice import (
     VoiceSession,
     VoiceSessionEvent,
 )
+from timbal.voice.events import TranscriptEntry
 from timbal.voice.metrics import TurnMetricsEvent
 from timbal.voice.playback import PlaybackTracker, map_played_bytes_to_text
 from timbal.voice.session import _flush_segment, _strip_markdown
@@ -785,6 +786,25 @@ class TestStripMarkdown:
 
     def test_numbered_list(self) -> None:
         assert _strip_markdown("1. First\n2. Second") == "First\nSecond"
+
+    def test_list_numbers_and_readbacks(self) -> None:
+        assert _strip_markdown("10. Ten\n999. Last") == "Ten\nLast"
+        assert _strip_markdown("1000. Is that correct?") == "1000. Is that correct?"
+        assert _strip_markdown("061284573. Correct?") == "061284573. Correct?"
+        assert _strip_markdown("Here it is.\n612345678. Correct?") == "Here it is.\n612345678. Correct?"
+
+    @pytest.mark.parametrize("streaming", [False, True])
+    @pytest.mark.parametrize("suffix", [" Is that correct?", " ¿Es correcto?", " És correcte?"])
+    async def test_number_readback_reaches_speech(self, streaming: bool, suffix: str) -> None:
+        tts = StreamingMockTTS() if streaming else MockTTS()
+        session = VoiceSession(
+            agent=Agent(name="desk", model=TestModel()), stt=MockSTT(), tts=tts, turn_detector="heuristic"
+        )
+        reply = "612345678." + suffix
+        session._schedule_tts(reply)
+        await asyncio.wait_for(session._await_tts_chain(), timeout=5)
+        spoken = "".join(tts.streams[0].fed if streaming else tts.synthesized_texts)
+        assert spoken == reply
 
     def test_bullet_list(self) -> None:
         assert _strip_markdown("- Item A\n- Item B") == "Item A\nItem B"
@@ -2275,6 +2295,8 @@ class TestProviderCleanup:
 class _FakeEndpointer:
     """Stands in for VadEndpointer: scripted speech-energy window."""
 
+    only_initial_silence = False
+
     def __init__(self, speech_secs: float | None) -> None:
         self.speech_secs = speech_secs
 
@@ -2521,6 +2543,88 @@ class _AlwaysHoldOnceDetector(TurnDetector):
 
 
 class TestHoldExpiryTiming:
+    def test_hold_vad_recheck_respects_the_shared_budget(self, monkeypatch):
+        from timbal.voice import VadEndpointer
+
+        session, _, _ = _make_session()
+        ep = VadEndpointer()
+        _arm_vad(session, ep)
+        clock = SimpleNamespace(monotonic=lambda: 100.0)
+        monkeypatch.setattr("timbal.voice.session.time", clock)
+        monkeypatch.setattr("timbal.voice.endpointing.time", clock)
+        ep._started = True
+        ep._last_frame_at = 100.0
+        ep._recent_speech.extend([99.46, 99.49, 99.52, 99.55])
+        assert session._hold_vad_extension(99.0) == 0.1
+        session._hold_vad_extended_secs = 0.1
+        assert session._hold_vad_extension(99.0) == 0.0
+        assert not session._vad_hears_speech_now(99.0)  # hangup still uses the normal window
+        ep._recent_speech.extend([99.86, 99.89, 99.92, 99.95])
+        session._hold_vad_extended_secs = session.HOLD_VAD_MAX_EXTENSION_SECS - 0.05
+        assert session._hold_vad_extension(99.0) == pytest.approx(0.05)
+        session._hold_vad_extended_secs = session.HOLD_VAD_MAX_EXTENSION_SECS
+        assert session._hold_vad_extension(99.0) == 0.0
+
+    @pytest.mark.parametrize("tick", [0.0, 0.015625])
+    @pytest.mark.parametrize(
+        ("age", "frames", "timeout", "partial", "expected"),
+        [
+            (0.445, 4, 0.94, False, [0.1]),  # no new caption, retry just once
+            (0.445, 10, 0.94, True, [0.1]),  # a partial arrives during the retry
+            (0.445, 3, 0.94, False, []),  # less than 100 ms of speech
+            (0.445, 4, 0.40, False, []),  # speech predates this commit
+            (0.570, 4, 0.94, False, []),  # speech too old
+            (0.240, 4, 0.94, False, [0.5]),  # ordinary resumed speech
+        ],
+    )
+    async def test_hold_expiry_rechecks_recent_speech(self, monkeypatch, tick, age, frames, timeout, partial, expected):
+        from timbal.voice import VadEndpointer
+
+        session, _, _ = _make_session()
+        ep = VadEndpointer()
+        _arm_vad(session, ep)
+        now = 100.0 - timeout
+
+        def stamp(t):
+            return (t // tick) * tick if tick else t
+
+        clock = SimpleNamespace(monotonic=lambda: stamp(now))
+        monkeypatch.setattr("timbal.voice.session.time", clock)
+        monkeypatch.setattr("timbal.voice.endpointing.time", clock)
+        waits = []
+
+        async def advance(delay):
+            nonlocal now
+            assert len(waits) < 4
+            waits.append(delay)
+            if partial and len(waits) == 2:
+                session._last_partial_at = stamp(now + 0.071)
+                session._latest_partial_text = "a room"
+            now += delay
+            ep._started = True
+            ep._last_frame_at = stamp(now)
+            if len(waits) == 1:
+                ep._recent_speech.extend(stamp(now - age - i * 0.032) for i in reversed(range(frames)))
+
+        monkeypatch.setattr("timbal.voice.session.asyncio", SimpleNamespace(**(vars(asyncio) | {"sleep": advance})))
+        monkeypatch.setattr(session, "interrupt", AsyncMock())
+        begin_turn = AsyncMock()
+        monkeypatch.setattr(session, "_begin_user_turn", begin_turn)
+        # On Python 3.11 wait_for can run the entire virtual timer before
+        # returning from _arm_hold. Capture the task before yielding to it.
+        async with asyncio.timeout(2):
+            await session._arm_hold("I would like to book", timeout)
+            task = session._hold_task
+            assert task is not None
+            await task
+        if partial:
+            assert len(waits) == 3
+            assert waits[:2] == [timeout, *expected]
+            assert waits[2] == pytest.approx(session._hold_partial_grace_secs - 0.029, abs=tick + 1e-6)
+        else:
+            assert waits == [timeout, *expected]
+        begin_turn.assert_awaited_once_with("I would like to book", replace_user_entry=False)
+
     async def _run_hold_scenario(
         self,
         *,
@@ -2751,6 +2855,58 @@ class _StuckPartialSTT(DelayedMockSTT):
 
 
 class TestStalePartialSweeper:
+    @pytest.mark.parametrize(
+        ("words", "late", "speech", "skip"),
+        [
+            ("Obriu els diumenges.", "Obriu els diumeng", 0.0, True),
+            ("¿Abrís los domingos?", "Abrís los doming", 0.0, True),
+            ("Are you open Sundays?", "Are you open Sund", 0.0, True),
+            ("Obriu els diumenges.", "Obriu els diumeng", 0.032, False),
+            ("Obriu els diumenges.", "Obriu els diumeng", None, False),
+            ("Obriu els diumenges.", "Obriu els dissabtes", 0.0, False),
+            ("Obriu els diumenges.", "Obriu els diumenges al matí", 0.0, False),
+            ("Obriu els diumenges.", "Obriu els diumenges", 0.0, False),
+            ("My order is 1003.", "My order is 100", 0.0, False),
+            ("Wait for me.", "Wait", 0.0, False),
+        ],
+    )
+    async def test_clipped_replay_after_answer(self, words: str, late: str, speech: float | None, skip: bool) -> None:
+        """A stray partial after an answered question used to arm the watchdog for a second answer."""
+        session, stt, _ = _make_session([TranscriptEvent(type="partial", text=late)])
+        session._transcript.extend(
+            [TranscriptEntry(role="user", text=words), TranscriptEntry(role="assistant", text="OK")]
+        )
+        session._latest_partial_text = words
+        session._last_commit_at = session._taken_commit_at = time.monotonic() - 0.6
+        _arm_vad(session, _FakeEndpointer(speech))
+        async with asyncio.timeout(3):
+            await stt.connect(session.audio_input)
+            await session._process_stt_events()
+        assert (session._last_partial_at <= session._last_commit_at) is skip
+        assert session._latest_partial_text == (words if skip else late)
+
+    @pytest.mark.parametrize("reason", ["disabled", "shared_tick", "old", "other_commit", "new_partial", "hold"])
+    def test_clipped_replay_needs_reliable_evidence_from_the_same_turn(self, reason: str) -> None:
+        session, _, _ = _make_session()
+        _arm_vad(session, _FakeEndpointer(0.0))
+        words = "Obriu els diumenges."
+        session._transcript.append(TranscriptEntry(role="user", text=words))
+        session._latest_partial_text = words
+        session._last_commit_at = session._taken_commit_at = time.monotonic() - 0.6
+        if reason == "disabled":
+            session._vad_evidence = False
+        elif reason == "shared_tick":
+            session._last_commit_at = session._taken_commit_at = time.monotonic() + 0.1
+        elif reason == "old":
+            session._last_commit_at = session._taken_commit_at = time.monotonic() - 4.0
+        elif reason == "other_commit":
+            session._last_commit_at += 0.2
+        elif reason == "new_partial":
+            session._last_partial_at = time.monotonic()
+        elif reason == "hold":
+            session._held_user_text = words
+        assert not session._is_clipped_replay("Obriu els diumeng")
+
     async def test_stuck_partial_is_force_committed(self) -> None:
         agent = Agent(name="t", model=TestModel(responses=["ok"]), tools=[])
         stt = _StuckPartialSTT()
@@ -3684,3 +3840,47 @@ class TestLeakedVoiceDigits:
         session = VoiceSession(agent=agent, stt=MockSTT(), tts=tts, turn_detector="heuristic")
         await session._run_turn("check")
         assert "".join(tts.synthesized_texts) == "Let me check. Done."
+
+
+@pytest.mark.parametrize("silent", [True, False])
+async def test_first_short_partial_needs_evidence_to_discard(silent: bool) -> None:
+    session, _, _ = _make_session([TranscriptEvent(type="partial", text="Sí.")])
+    ep = _FakeEndpointer(0.0)
+    ep.only_initial_silence = silent
+    _arm_vad(session, ep)
+    assert session._mic_speech_since_last_commit() is (False if silent else None)
+    events = await asyncio.wait_for(_collect_events(session), 5)
+    assert [ev.text for ev in events if isinstance(ev, TranscriptPartial)] == ([] if silent else ["Sí."])
+    assert session._latest_partial_text == ("" if silent else "Sí.")
+
+
+async def test_ignored_partial_cannot_replace_the_real_caption() -> None:
+    real = "On és la comanda 1002?"
+    session, _, _ = _make_session(
+        [TranscriptEvent(type="partial", text=t) for t in (real, "Mmm.", "De hecho.", "¡Ah!")]
+    )
+    _arm_vad(session, _FakeEndpointer(0.0))
+    events = await asyncio.wait_for(_collect_events(session), 5)
+    assert [ev.text for ev in events if isinstance(ev, TranscriptPartial)] == [real]
+    assert session._latest_partial_text == real
+
+
+async def test_silent_initial_commit_does_not_start_a_reply() -> None:
+    session, _, tts = _make_session([TranscriptEvent(type="committed", text="Sí.")])
+    ep = _FakeEndpointer(0.0)
+    ep.only_initial_silence = True
+    _arm_vad(session, ep)
+    events = await asyncio.wait_for(_collect_events(session), 5)
+    assert not any(isinstance(ev, (SessionError, TranscriptCommitted)) for ev in events)
+    assert not session.transcript
+    assert not tts.synthesized_texts
+
+
+@pytest.mark.parametrize("speech", [0.0, 0.032, None])
+async def test_short_caption_after_commit_keeps_even_a_single_voiced_frame(speech: float | None) -> None:
+    session, _, _ = _make_session([TranscriptEvent(type="partial", text="Sí.")])
+    _arm_vad(session, _FakeEndpointer(speech))
+    session._last_commit_at = time.monotonic() - 0.5
+    events = await asyncio.wait_for(_collect_events(session), 5)
+    assert not any(isinstance(ev, SessionError) for ev in events)
+    assert [ev.text for ev in events if isinstance(ev, TranscriptPartial)] == ([] if speech == 0.0 else ["Sí."])

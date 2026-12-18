@@ -177,6 +177,27 @@ class TestIgnoreBackchannels:
             decision = await det.on_partial(text, _playing())
             assert decision is PartialDecision.BARGE_IN, text
 
+    @pytest.mark.parametrize("text", ["Espera, tinc-", "¡Espera! Me", "WAIT, I", "Stop. That's"])
+    async def test_command_before_a_second_word_cuts_on_the_same_partial(self, text: str) -> None:
+        for cls in (HeuristicTurnDetector, ProviderTurnDetector):
+            det = self._detector(cls)
+            assert await det.on_partial(text, _playing()) is PartialDecision.BARGE_IN
+            assert await det.on_partial(text, _state()) is PartialDecision.IGNORE
+            assert await cls().on_partial(text, _playing()) is PartialDecision.IGNORE
+
+    @pytest.mark.parametrize(
+        "text", ["Esper", "Esperarem, sí", "Espera un", "Wait for", "Stop sign", "Para mí", "No, no"]
+    )
+    async def test_short_partial_without_a_clear_command_waits(self, text: str) -> None:
+        for cls in (HeuristicTurnDetector, ProviderTurnDetector):
+            assert await self._detector(cls).on_partial(text, _playing()) is PartialDecision.IGNORE
+
+    async def test_command_with_a_clipped_second_word_can_be_echo(self) -> None:
+        state = _playing(assistant_text="Espera, tinc una altra opció.")
+        for cls in (HeuristicTurnDetector, ProviderTurnDetector):
+            for text in ("Espera, tinc", "Espera, tinc-"):
+                assert await self._detector(cls).on_partial(text, state) is PartialDecision.IGNORE
+
     @pytest.mark.parametrize("text", ["okay got it", "yeah, got it!", "got it yeah", "uh-huh, okay"])
     async def test_stacked_acknowledgements_do_not_interrupt(self, text: str) -> None:
         det = self._detector()
