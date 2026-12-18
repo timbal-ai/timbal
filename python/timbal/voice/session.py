@@ -622,7 +622,8 @@ def _trace_debug_fields() -> dict[str, Any]:
 # Strip markdown formatting before TTS so bold/headers/lists don't get read aloud.
 _MD_BOLD = re.compile(r"\*\*(.+?)\*\*")
 _MD_HEADER = re.compile(r"^#{1,6}\s+", re.MULTILINE)
-_MD_NUMBERED_LIST = re.compile(r"^\d+\.\s+", re.MULTILINE)
+# Preserve longer numbers at the start of spoken confirmations, including order IDs and phone numbers.
+_MD_NUMBERED_LIST = re.compile(r"^\d{1,3}\.\s+", re.MULTILINE)
 _MD_BULLET = re.compile(r"^[-*]\s+", re.MULTILINE)
 # A link is said as its words; a bare URL as its domain ("h t t p s colon slash
 # slash…" is never what the caller wants, and dropping it whole leaves "The source
