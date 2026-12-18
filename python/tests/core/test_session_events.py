@@ -129,6 +129,34 @@ class TestFollowup:
         followup.release()
         assert store.pending_events() == [kept, newer]
 
+    def test_drain_skips_saved_notices_and_checks_each_available_event_once(self):
+        store = BackgroundTaskStore()
+        saved = store.post_event("saved")
+        saved.kept_for = "chat"
+        live = store.post_event("live")
+        later = store.post_event("later")
+        checked = []
+
+        def take(event):
+            checked.append(event)
+            return event is live
+
+        assert store.drain_events(where=take) == [live]
+        assert checked == [live, later]
+        assert store.drain_events() == [later]
+        assert store.pending_events() == [saved] and saved.state == "pending"
+
+    def test_releasing_a_live_update_keeps_it_separate_from_a_saved_one(self):
+        store = BackgroundTaskStore()
+        saved = store.post_event("saved", key="status")
+        saved.kept_for = "chat"
+        live = store.post_event("live", key="status")
+        followup = take_followup(store)
+        assert followup.events == [live]
+        followup.release()
+        assert take_followup(store).events == [live]
+        assert saved.state == "pending" and store.pending_events() == [saved]
+
     def test_started_delivers_and_release_is_then_a_no_op(self):
         store = BackgroundTaskStore()
         event = store.post_event("x")

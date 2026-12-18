@@ -264,7 +264,6 @@ def _interrupts_waiting(pending: list[dict[str, Any]] | None, in_flight: dict[st
     )
 
 
-
 class ChatSession:
     """One agent's conversation with a user, open for messages while its turns run.
 
@@ -375,9 +374,6 @@ class ChatSession:
         # received, by sender and id, for dedupe and for the hops of a reply.
         self._peer: PeerMembership | None = None
         self._agent_messages: OrderedDict[tuple[str, str], SessionEvent] = OrderedDict()
-        # The messages a restore names, while it runs: put in the cache once it has named them all, in the order
-        # the session took their ids (_keep_agent_messages_in).
-        self._agent_messages_restoring: list[SessionEvent] | None = None
         # The number the last id of a message from an agent got as the session took it (its envelope's
         # ``arrived``, an alias's in ``aliases_arrived``): the order the cache keeps them in, the oldest dropped
         # first, which a restore puts them back in. Clocks can tie and step back; this cannot.
@@ -443,21 +439,14 @@ class ChatSession:
         self._hold_worker = False
         # Set by _recover when the parked question of an interrupted resume must be abandoned.
         self._abandon_parked: str | None = None
-        # from_store(), in the process that closed the session: the events its task store still held.
-        self._kept_events: dict[str, SessionEvent] = {}
         # Turns in a row the store would not record the start of: they did not run (see _write_ahead).
         self._store_failures = 0
         # Reads in a row that failed for the question a call left the session with (see _take_question).
         self._question_failures = 0
         # The head a call left parked whose stored trace held no question when read (_dropped_question_holds).
         self._dropped_question: str | None = None
-        # close(keep=True): the ids of the events pending in the task store when it let go of it (the
-        # user's messages among them marked SessionEvent.kept_for). From then on only those are this
-        # session's (see _mine).
-        self._left: frozenset[str] | None = None
-        # from_store(), if the restore fails: the messages that were kept for this session when it took
-        # them back (the only ones its closing marks again).
-        self._only_keep: frozenset[str] | None = None
+        # Once released, only the events reserved at close belong in the final snapshot.
+        self._reserved = False
         if self._scheduler.lent and any(self._scheduler.takes(event) for event in self._store.pending_events()):
             # Opened on a live call that holds something its user wrote: this chat's to answer from now on
             # (the call leaves it to the chat), and nothing else would start the worker.
@@ -865,9 +854,6 @@ class ChatSession:
     def _remember_agent_message(self, event: SessionEvent, key: tuple[str, str] | None = None) -> None:
         """Keep a message from an agent by its sender and id (``key``: another id it stands for): for dedupe, and
         for the hops of a reply to it."""
-        if key is None and self._agent_messages_restoring is not None:
-            self._agent_messages_restoring.append(event)  # a restore: cached once it has named them all
-            return
         if key is None:
             if event.peer is None or not event.peer.get("message_id"):
                 return
@@ -879,7 +865,7 @@ class ChatSession:
         while len(self._agent_messages) > _AGENT_MESSAGES_KEPT:
             self._agent_messages.popitem(last=False)
 
-    def _keep_agent_messages_in(self, order: list[str]) -> None:
+    def _keep_agent_messages_in(self, order: list[str], events: list[SessionEvent]) -> None:
         """At the end of a restore: the cache of messages from other agents (for dedupe), as the live session kept
         it. Each id, the message's own and its aliases, stands for the newest message the session took under it,
         and the cache keeps the ids it took last, in the order it took them. That is the number each id got then
@@ -894,7 +880,6 @@ class ChatSession:
         rank: dict[str, int] = {}
         for event_id in order:
             rank.setdefault(event_id, len(rank))
-        events, self._agent_messages_restoring = self._agent_messages_restoring or [], None
 
         def number(value: Any) -> int | None:
             return value if isinstance(value, int) and not isinstance(value, bool) else None
@@ -1158,17 +1143,11 @@ class ChatSession:
         return self.log.subscribe(after, numbered=numbered)
 
     def _mine(self, event: SessionEvent) -> bool:
-        """Whether a pending ``event`` is this session's to list, store, mark, withdraw or take back.
+        """A live chat shares the queue. Closing freezes its share before releasing the store."""
+        return not self._reserved if event.kept_for is None else event.kept_for == self.id
 
-        Not a message another session keeps for its own restore (``SessionEvent.kept_for``): that one is in
-        the other session's snapshot. And once this session has closed to be restored, only what was
-        pending when it let go of the task store (``_left``): what arrives after that is another
-        channel's (a call it shared with answers or speaks it), and stored here it would be delivered
-        again when the session comes back. The snapshot of a closed session is written after that point.
-        """
-        if self._left is not None:
-            return event.id in self._left
-        return event.kept_for is None or event.kept_for == self.id
+    def _restorable_events(self) -> list[SessionEvent]:
+        return [e for e in self._store.pending_events() if e.task_id is None and self._mine(e)]
 
     def pending_messages(self) -> list[dict[str, Any]]:
         """Receipts of the user messages no turn has taken yet, oldest first."""
@@ -1235,7 +1214,8 @@ class ChatSession:
 
         A durable session's snapshot is deleted, unless ``keep``: this process is going away (shutdown, an idle
         session let go), and :meth:`from_store` brings the session back. A turn this cuts is then recovered there
-        like one that died with its process.
+        like one that died with its process. Pending messages and notifications in the snapshot wait for
+        restore, even if a call continues on the same conversation. New notifications can still reach it.
 
         ``store_timeout``: how long to wait for the session store (its last write, the delete, letting the
         lease go). A store that hangs would hold the close for as long. Past it the session is closed here
@@ -1260,21 +1240,10 @@ class ChatSession:
                 self._in_flight = {**cut, "cut": "shutdown"}
             if self._last_context is not None:
                 self._scheduler.unmark(self._last_context)
-            if keep and self._session_store is not None:
-                # Kept in its store: restored later with what is pending now, which its snapshot holds.
-                # What the user typed and it has not answered is marked as this session's (kept_for):
-                # another channel on the session (a call it shares with, a chat opened meanwhile) must not
-                # answer that too. What arrives from here on is not this session's (_left).
-                left = []
-                for event in self._store.pending_events():
-                    if event.task_id is not None or not self._mine(event):
-                        continue
-                    if event.source == "user":
-                        if self._only_keep is not None and event.id not in self._only_keep:
-                            continue  # a restore that failed: a message sent to the call since is not its own
-                        event.kept_for = self.id
-                    left.append(event.id)
-                self._left = frozenset(left)
+            if keep and self._session_store is not None and not self._hold_worker:
+                for event in self._restorable_events():
+                    event.kept_for = self.id
+                self._reserved = True
             self._scheduler.release(self._store)
             forget_idle_background_store(self._store)
             self._record("closed", kept=keep)
@@ -1358,9 +1327,6 @@ class ChatSession:
         except BaseException:
             try:
                 if session is not None:
-                    # Put any still-unclaimed local receipts back before releasing the process claim.
-                    session._store.requeue([], list(session._kept_events.values()))
-                    session._kept_events = {}
                     session._lost = True
                     with contextlib.suppress(BaseException):
                         await session.close(keep=True)
@@ -1375,23 +1341,6 @@ class ChatSession:
         """Settle an interrupted turn before admitting the work that was queued behind it."""
         self._hold_worker = True
         self._version, self._lease_from = snapshot.version, leased_at
-        # Reuse the original event objects so their senders' receipts still settle. Queue them
-        # in snapshot order, with interrupted work first and any newer local events last.
-        self._kept_events = {
-            event.id: event
-            for event in self._store.drain_events(
-                settle=False, where=lambda event: event.task_id is None and self._mine(event)
-            )
-        }
-        # A failed restore only returns events that belonged to this session.
-        self._only_keep = frozenset(event.id for event in self._kept_events.values() if event.kept_for == self.id)
-        # Rebuild peer deduplication in arrival order after every source has supplied its events.
-        arrived = [
-            *(data.get("id") for data in (snapshot.in_flight or {}).get("events") or ()),
-            *(data.get("id") for data in snapshot.pending),
-            *self._kept_events,
-        ]
-        self._agent_messages_restoring = []
         assert self._inbox is not None
         self._inbox.restore(snapshot.inbox_seen)
         self.root_run_id = snapshot.root_run_id
@@ -1400,21 +1349,8 @@ class ChatSession:
         self.log.restart_at(snapshot.log_cursor + _LOG_RESTART_GAP)
         self._wakes = [_Wake.from_dict(data) for data in snapshot.wakes]
         self._resume = _load_resume(snapshot.resume, snapshot.answer_format)
-        recovered = None
-        flight = snapshot.in_flight
-        if flight is None:
-            self._restore_events(snapshot.pending)
-            self._requeue_kept_events(None, ())
-        else:
-            # The interrupted turn took its messages before the pending ones. An older snapshot
-            # can still list those messages as pending, even after they reached the model.
-            recovered, taken = await self._recover(flight, snapshot.last_options, snapshot.pending)
-            self._restore_events([event for event in snapshot.pending if event["id"] not in taken])
-            self._requeue_kept_events(flight["run_id"], taken)
-            shown = [event for event in snapshot.pending if event["id"] in taken]
-            events = [*(flight.get("events") or ()), *shown]
-            self._remember_taken({**flight, "events": events})
-        self._keep_agent_messages_in(arrived)
+        # Prepare privately. A live call can deliver new work while either trace read waits.
+        recovered, replay, taken = await self._recover(snapshot)
         if self._parked and self._last_context is None:
             self._last_context = await self._load_run(self.head)
             if self._last_context is None:
@@ -1430,6 +1366,7 @@ class ChatSession:
             parked=self._parked,
             trace=self._last_context._trace if self._parked and self._last_context else None,
         )
+        self._restore_events(snapshot, replay, taken)
         return recovered
 
     def _start_restored(self, recovered: str | None, pending: int) -> None:
@@ -1437,7 +1374,6 @@ class ChatSession:
         if self.parked:
             # Restored on a question: the session is not lent to a call while it waits (see SessionScheduler).
             self._scheduler.note_parked(self._last_context.id)
-        self._only_keep = None  # restored: a later close keeps whatever is unanswered then
         self._record("restored", head=self.head, recovered=recovered, pending=pending)
         self._persist()
         self._start_lease()
@@ -1671,7 +1607,7 @@ class ChatSession:
         queued by the task store (post_event), not by a method of the session, and so is a user message an
         application posts there (store.post_event, post_session_event) instead of sending it with send(). Task
         progress is not restored, so it is left alone."""
-        restorable = [event for event in self._store.pending_events() if event.task_id is None and self._mine(event)]
+        restorable = self._restorable_events()
         for event in restorable:
             if event.source == "user":
                 # Followed as send() follows its own (once: send() posts through the task store too).
@@ -2119,7 +2055,7 @@ class ChatSession:
 
     def _drop_stopped_turn(self, followup: Followup | None, wake: _Wake | None, run_id: str) -> bool:
         """A turn its user stopped before it started (an interrupt while its start was being stored, or before
-        its task ran): what it took is not run again, as after a restart (:meth:`_drop_stopped`). Handed back,
+        its task ran): what it took is not run again, as after a restart (see :meth:`_recover`). Handed back,
         its messages ran after the stop, behind the message that interrupted when there was one and read as the
         user's latest words (a charge asked for again), and its wake redid what its user stopped. Its events are
         settled as delivered to it and named, with its wake, to the next turn in a silent notice. Finished
@@ -2419,9 +2355,7 @@ class ChatSession:
             # that serializes after its first await would write a later state than the one it was handed.
             in_flight=copy.deepcopy(self._in_flight),
             # Progress of a background task dies with the task (process-local): not worth restoring.
-            pending=[
-                event.to_dict() for event in self._store.pending_events() if event.task_id is None and self._mine(event)
-            ],
+            pending=[event.to_dict() for event in self._restorable_events()],
             wakes=[wake.to_dict() for wake in self._wakes],
             resume=_dump_resume(self._resume),
             answer_format=ANSWER_FORMAT,
@@ -2558,91 +2492,52 @@ class ChatSession:
         if self._last_context is not None:
             self._cancel_pending(self._last_context, reason)
 
-    def _restore_events(self, stored: list[dict[str, Any]], *, replay_batch: str | None = None) -> None:
-        # A snapshot can name an event twice: with the turn that took it and, handed back as that turn was
-        # cut before it started, pending again. Queued once, where it comes first.
-        queued = {event.id for event in self._store.pending_events()}
-        for data in stored:
-            if data["id"] in queued:
+    def _restore_events(self, snapshot: SessionSnapshot, replay: list[dict[str, Any]], taken: set[str]) -> None:
+        """Publish once after the last read. A turn's input precedes the snapshot and any newer local work."""
+        flight = snapshot.in_flight or {}
+        local = {event.id: event for event in self._restorable_events()}
+        if not (local or replay or snapshot.pending or flight.get("events")):
+            return
+        queued: dict[str, SessionEvent] = {}
+        replay.extend(data for data in snapshot.pending if data["id"] not in taken)
+        for data in replay:
+            # A cut turn can also list its input as pending. The first occurrence owns its position.
+            event_id = data["id"]
+            if event_id in queued:
                 continue
-            queued.add(data["id"])
-            held = self._kept_events.pop(data["id"], None)
-            if replay_batch is not None and data.get("source") == "user":
-                data = {**data, "replay_batch": replay_batch}
-            if data.get("steered") and data.get("options") is not None:
-                # It joined a running turn, whose options it did not change: back in the queue (that turn is run
-                # again, or it was never shown to it), it does not choose what runs it either.
-                data = {key: value for key, value in data.items() if key != "options"}
-                if held is not None:
-                    held._options = None
-            self._restore_event(data, held)
+            event = local.get(event_id) or SessionEvent.from_dict(data)
+            if data.get("steered"):
+                event._options = None  # Joining a running turn never chooses that turn's model.
+            event._replay_batch = data.get("replay_batch")
+            queued[event_id] = event
 
-    def _restore_event(self, data: dict[str, Any], held: SessionEvent | None) -> None:
-        event = self._store.restore_event(data, held=held)
-        if event.source == "user":
-            self._watch(event)
-        self._remember_agent_message(event)
-
-    def _drop_stopped(
-        self, events: list[dict[str, Any]], in_flight: dict[str, Any], dead_run_id: str | None, *, as_sent: bool
-    ) -> None:
-        """The input of a dead turn its user stopped, its messages or its wake: delivered to it (the messages'
-        receipts settle), and named to the next turn in a silent notice, which rides with it (that turn answers
-        the stop)."""
-        for data in events:
-            held = self._kept_events.pop(data.get("id"), None)
-            if held is not None:
-                held._settle("delivered", dead_run_id)
-        if self.on_dead_turn != "drop":
-            # As the turn had them (no dispatch recorded it: only as sent where no guardrail could have changed
-            # them), and as its trace store holds them. A wake is the application's own prompt, which the turn
-            # had as it is.
-            redact = self._storage_redactor()
-            asked = recovery.asked_before_restart(events, in_flight, redact, as_sent)
-            # And as this process's trace store would hold them (#361).
-            asked = recovery._redacted_quotes(redact, asked)
-            self._store.post_event(recovery._stopped_notice(asked), key=RECOVERY_KIND, announce="silent")
-
-    def _requeue_kept_events(self, dead_run_id: str | None, taken: Collection[str]) -> None:
-        """The events the task store held that the snapshot did not queue again: posted after its last
-        write (they go back behind the stored ones, in their order), or taken by the dead run, as its
-        stored memory shows (delivered there: queued again, they would be answered twice)."""
-        kept, self._kept_events = self._kept_events, {}
-        for event in kept.values():
-            if event.id in taken:
-                event._settle("delivered", dead_run_id)
-                self._remember_agent_message(event)  # another agent's retry of it is a duplicate
+        # A receipt held here must settle on the original object. A peer can retry a delivered
+        # message too, so keep its id and aliases even when the message is no longer queued.
+        delivered: dict[str, SessionEvent] = {}
+        for event_id, event in local.items():
+            if event_id not in queued:
+                if event_id in taken:
+                    delivered[event_id] = event
+                else:
+                    queued[event_id] = event
+        history = [*(flight.get("events") or ()), *snapshot.pending]
+        for data in history:
+            if data.get("source") != "agent" or not isinstance(data.get("peer"), dict):
                 continue
-            self._restore_event(event.to_dict(), event)
+            if data["id"] not in queued and data["id"] not in delivered:
+                delivered[data["id"]] = SessionEvent.from_dict({**data, "text": data.get("text") or ""})
+        if any(event.peer for event in queued.values()) or any(event.peer for event in delivered.values()):
+            order = [*(data["id"] for data in history), *local]
+            self._keep_agent_messages_in(order, [*queued.values(), *delivered.values()])
 
-    def _remember_taken(self, in_flight: dict[str, Any]) -> None:
-        """The messages from other agents the dead turn took and that are not queued again (its memory shows them,
-        it acted on them, its user stopped it, it ran with no trace stored): delivered to that run, and kept by
-        sender and message id, aliases included, so a sender's retry after the restore is answered as the
-        duplicate it is, and not taken as a new message (:meth:`receive_agent_message`). The ones queued again
-        are kept as they are queued (:meth:`_restore_events`)."""
-        queued = {event.id for event in self._store.pending_events()}
-        for data in in_flight.get("events") or ():
-            peer = data.get("peer")
-            if (
-                data.get("source") != "agent"
-                or data.get("id") in queued
-                or not isinstance(peer, dict)
-                or not peer.get("from")
-                or not peer.get("message_id")
-            ):
-                continue
-            event = SessionEvent(
-                data.get("text") or "",
-                key=data.get("key"),
-                source="agent",
-                announce=data.get("announce"),
-                lane=data.get("lane", "later"),
-                peer=peer,
-            )
-            event.id, event.posted_at = data["id"], data.get("posted_at", event.posted_at)
-            event._settle("delivered", in_flight.get("run_id"))
-            self._remember_agent_message(event)
+        # No await between taking the local receipts and publishing the merged queue.
+        if local:
+            self._store.drain_events(settle=False, where=lambda event: event.id in local, restoring=self.id)
+        for event in delivered.values():
+            event._settle("delivered", flight.get("run_id"))
+        for event in queued.values():
+            event.kept_for = None
+        self._store.requeue([], list(queued.values()))
 
     async def _load_run(self, run_id: str | None) -> RunContext | None:
         """A stored run of this session as a context (its trace loaded), or None when it was never stored."""
@@ -2674,7 +2569,6 @@ class ChatSession:
             self.root_run_id = None  # it did not: the turn that runs its input again does
 
     _named_for_recovery = staticmethod(recovery._named_for_recovery)
-
 
     def _storage_redactor(self) -> Callable[[Any], Any] | None:
         """The redactor of the tracing provider this session's runs store with, resolved as a run resolves it
@@ -2728,19 +2622,16 @@ class ChatSession:
             return None
         return recovery._RESULT_WITHHELD if recovery._enforces(guardrails, stage) else None
 
-    async def _recover(
-        self,
-        in_flight: dict[str, Any],
-        last_options: dict[str, Any] | None = None,
-        pending: list[dict[str, Any]] | None = None,
-    ) -> tuple[str, set[str]]:
-        """Settle the turn that was running when the session was last stored (see :meth:`from_store`).
-        ``last_options``: the snapshot's, which an older one needs to tell what the turn was allowed.
-        ``pending``: the snapshot's queued events (an interrupting message among them stopped this turn).
+    async def _recover(self, snapshot: SessionSnapshot) -> tuple[str | None, list[dict[str, Any]], set[str]]:
+        """Return the interrupted turn's outcome, events to replay first and IDs already consumed.
 
-        Return the outcome and the IDs to exclude when replaying pending and locally held events.
+        Leave the shared queue alone until the parked run and its options have also loaded.
         """
+        replay: list[dict[str, Any]] = []
         consumed: set[str] = set()
+        in_flight = snapshot.in_flight
+        if in_flight is None:
+            return None, replay, consumed
         run_id = in_flight["run_id"]
         self._in_flight = None
         context = await self._load_run(run_id)
@@ -2750,7 +2641,7 @@ class ChatSession:
         # Its user stopped it: the stop reached it (`stopped`), or only the message that was to stop it was stored
         # before the process died (it cuts nothing until it is). Live, the stop cut the turn and its input was
         # never acted on again.
-        stopped = bool(in_flight.get("stopped")) or _interrupts_waiting(pending, in_flight)
+        stopped = bool(in_flight.get("stopped")) or _interrupts_waiting(snapshot.pending, in_flight)
         shown = recovery._shown_events(root) if root is not None else set()
         dispatched = in_flight.get("dispatched")
         if "steering_from" in in_flight and (stopped or (root is None and dispatched)):
@@ -2759,7 +2650,7 @@ class ChatSession:
             start = in_flight["steering_from"]
             delivered = shown.union((root.metadata or {}).get("steered_events") or ()) if root is not None else shown
             batch = events[start:]
-            self._restore_events([{**event, "steered": False} for event in batch if event["id"] not in delivered])
+            replay.extend({**event, "steered": False} for event in batch if event["id"] not in delivered)
             confirmed = [event for event in batch if event["id"] in delivered]
             events = events[:start] + confirmed
             consumed.update(event["id"] for event in confirmed)
@@ -2778,7 +2669,7 @@ class ChatSession:
             # The snapshots that said it took them (a steered message, most of all) may never have been
             # written: what its memory shows is not pending any more.
             consumed.update(shown)
-            return "finished", consumed
+            return "finished", replay, consumed
         calls = [call for call in dispatched if isinstance(call, dict)] if isinstance(dispatched, list) else []
         # The turn recorded its quotes and its records as its trace store holds them (#361). The notice shows the
         # records as this process's store would hold them too, each redacted whole before it is cut short.
@@ -2805,11 +2696,16 @@ class ChatSession:
                 # conversation instead, as something the user stopped. A resume starts with neither: what it
                 # holds was steered into it (#360), and goes the same way.
                 consumed.update(event.get("id") for event in events)
-                self._drop_stopped(events, in_flight, run_id, as_sent=as_sent)
+                if self.on_dead_turn != "drop":
+                    asked = recovery.asked_before_restart(events, in_flight, redact, as_sent)
+                    text = recovery._stopped_notice(recovery._redacted_quotes(redact, asked))
+                    replay.append(SessionEvent(text, key=RECOVERY_KIND, source="app", announce="silent").to_dict())
             else:
                 # Pending messages may have arrived after the turn bound its options. They can still
                 # steer the replay, but cannot be collected into its initial prompt and choose its model.
-                self._restore_events(events, replay_batch=run_id)
+                replay.extend(
+                    {**event, "replay_batch": run_id} if event.get("source") == "user" else event for event in events
+                )
                 if wake is not None:
                     self._wakes.insert(0, _Wake.from_dict(wake))
             if resumed:
@@ -2821,7 +2717,7 @@ class ChatSession:
                     self._abandon_parked = "The user moved on before answering."
                 else:
                     self._resume = _load_resume(in_flight["resume"], in_flight.get("answer_format"))
-            return "requeued", consumed
+            return "requeued", replay, consumed
         if root is None:
             # It may have acted and no trace of it is stored (a provider that saves at the end of a run, or
             # in the background). Nothing is run again: the recovery turn is told what it was answering (no
@@ -2864,18 +2760,18 @@ class ChatSession:
             # it and may have run, and queued again the message would run it again: the recovery turn is told
             # about it instead (no stored run holds it), as the turn had it. Its id joins consumed, so no
             # copy is queued, and the receipt it still has in this process settles delivered to this run
-            # (_requeue_kept_events).
+            # (_restore_events).
             consumed = shown
             unshown = [event for event in events if event.get("steered") and event.get("id") not in consumed]
             if stopped:
                 # Its user stopped it. Live, the stop cut the turn with all of them in its memory, and nothing acted
                 # on them again; queued behind the stop, one would be taken for the user's latest words and acted
                 # on. None goes back in the queue: the next turn is told about them with what the turn did, as
-                # something the user stopped, as for a stopped turn that had run no tool call (_drop_stopped).
+                # something the user stopped.
                 taken = unshown
             else:
                 taken = [event for event in unshown if recovery._acted_on(event, in_flight)]
-                self._restore_events([event for event in unshown if event not in taken])
+                replay.extend(event for event in unshown if event not in taken)
             consumed.update(event.get("id") for event in taken)
             # Calls the session recorded and the trace does not show (saved before them) are unconfirmed.
             shown_calls = [{**call, "input": recovery._shown_input(call, redact, as_stored)} for call in calls]
@@ -2887,16 +2783,15 @@ class ChatSession:
                 "stopped": stopped,
             }
         if self.on_dead_turn == "drop":
-            return "dropped", consumed
+            return "dropped", replay, consumed
         notice = recovery._redacted_notice(self._storage_redactor(), notice)
         if self.on_dead_turn == "notify":
             # Rides with the next turn: it does not start one. A session event holds MAX_SESSION_EVENT_CHARS
             # (past it, post_event raised and failed every restore): the quotes are cut short to fit, never what
             # is said of the calls before them.
-            self._store.post_event(
-                recovery._recovery_notice(**notice, limit=MAX_SESSION_EVENT_CHARS), key=RECOVERY_KIND, announce="silent"
-            )
-            return "notified", consumed
+            text = recovery._recovery_notice(**notice, limit=MAX_SESSION_EVENT_CHARS)
+            replay.append(SessionEvent(text, key=RECOVERY_KIND, source="app", announce="silent").to_dict())
+            return "notified", replay, consumed
         self._wakes.insert(
             0,
             _Wake(
@@ -2906,7 +2801,7 @@ class ChatSession:
                 # run under a narrow policy must not reach past it, however read-only what it reaches is.
                 tool_policy=read_only_within(
                     chat_snapshot.load_policy(
-                        chat_snapshot.stored_turn_policy(in_flight, last_options),
+                        chat_snapshot.stored_turn_policy(in_flight, snapshot.last_options),
                         context._trace if context is not None else None,
                     )
                 ),
@@ -2917,7 +2812,7 @@ class ChatSession:
                 options=chat_snapshot.load_run_options(in_flight.get("run_options")),
             ),
         )
-        return "continued", consumed
+        return "continued", replay, consumed
 
     def _watch(self, event: SessionEvent) -> None:
         """Follow a user message until a turn takes it (see :meth:`_keep_with_turn`): one :meth:`send` posted, one
@@ -2938,7 +2833,10 @@ class ChatSession:
         if self._close_done.is_set():
             return
         self._followed_events.discard(event.id)
-        if self._keep_with_turn(event) and not self.closed:
+        # A call can deliver a queued notification while it owns the session. No chat turn
+        # will finish to remove that notification from the durable snapshot.
+        changed = self._keep_with_turn(event) or (event.state == "delivered" and self._scheduler.lent)
+        if changed and not self.closed and not self._hold_worker:
             self._persist()
 
     async def _store_steering(self, flight: dict[str, Any], events: list[SessionEvent]) -> None:

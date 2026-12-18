@@ -316,9 +316,7 @@ def take_followup(
     if not others:
         return None
     completions = store.drain_completions()
-    events = store.drain_events(
-        settle=False, where=lambda event: event.kept_for is None and (users or event.source != "user")
-    )
+    events = store.drain_events(settle=False, where=None if users else lambda event: event.source != "user")
     if not completions and not events:
         return None
     return Followup(

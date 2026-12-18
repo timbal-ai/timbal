@@ -2,18 +2,24 @@
 
 import asyncio
 import contextvars
+from pathlib import Path
 
 import pytest
 from timbal import Agent
 from timbal.core.chat_session import RECOVERY_KIND, ChatSession, _Wake
 from timbal.core.tool import Tool
-from timbal.state.chat_store import InMemoryChatSessionStore
+from timbal.state.chat_store import InMemoryChatSessionStore, SqliteChatSessionStore
 from timbal.state.tracing.providers import InMemoryTracingProvider, JsonlTracingProvider
 from timbal.types.events import ApprovalEvent, OutputEvent
 from timbal.voice import AgentApproval, TranscriptEvent, VoiceSession, VoiceSessionEvent
 
 from .test_session import DelayedMockSTT, MockTTS
 from .test_voice_events import _GatedModel, _in_order, _Model, _run, _seen, _texts, _tool_call, _until
+
+
+@pytest.fixture(params=["memory", "sqlite"])
+def durable_store(request, tmp_path: Path):
+    return SqliteChatSessionStore(tmp_path / "chat.db") if request.param == "sqlite" else InMemoryChatSessionStore()
 
 
 def _agent(model: _Model, tools: list | None = None, provider: type = InMemoryTracingProvider) -> Agent:
@@ -245,7 +251,8 @@ class TestWhoAnswersAUserMessage:
         assert sum("escrito 2" in text for text in last) == 1 and sum("¿qué hora es?" in text for text in last) == 1
         assert len(model.calls) == 5
 
-    async def test_a_restore_that_fails_does_not_claim_what_was_sent_to_the_call_since(self) -> None:
+    @pytest.mark.parametrize("source", ["user", "app"])
+    async def test_a_restore_that_fails_does_not_claim_what_was_sent_to_the_call_since(self, source: str) -> None:
         # The kept session is restored while its trace store is away: the restore fails and lets go
         # again. A message sent to the call in between was never the chat's, and is not marked as kept.
         _Flaky.down = False
@@ -268,7 +275,7 @@ class TestWhoAnswersAUserMessage:
                 await chat.flush()
                 await chat.close(keep=True)  # cuts the turn: the restore has to read its run
                 model.opened.set()  # the gate is for that turn only
-                later = await call.notify("¿qué hora es?", source="user", announce="when_idle")
+                later = await call.notify("¿qué hora es?", source=source, announce="when_idle")
                 _Flaky.down = True
                 with pytest.raises(ConnectionError):
                     await ChatSession.from_store(agent, store, chat.id)
@@ -417,21 +424,12 @@ class TestTheCallsEventsStayTheCalls:
         await _run(call, stt, drive)
         assert len(model.calls) == 3 and _seen(model.calls[2])[-1] == "escrito 2"
 
-    @pytest.mark.xfail(
-        strict=True,
-        reason=(
-            "Known gap: a call and a durable chat on one conversation are not durable together. An event "
-            "pending when the chat closes to be restored is in its snapshot, the call speaks it, and the "
-            "restored chat queues it again from that snapshot (the closed session no longer follows what "
-            "the call takes)."
-        ),
-    )
-    async def test_an_event_the_call_spoke_is_not_spoken_again_when_a_kept_chat_comes_back(self) -> None:
-        # The chat's snapshot lists the event (it was pending when the chat closed to be restored), and
-        # the call then speaks it. Restored in the same process, the chat should not queue it a second time.
-        # Call 2 (the call's second turn) holds until opened.
-        model = _GatedModel("Hola por chat.", "Hola por voz.", "Larga por voz.", "Aviso uno.", "Aviso dos.", gate_at=2)
-        store = InMemoryChatSessionStore()
+    @pytest.mark.parametrize("caller_first", [False, True], ids=["new-notice", "caller"])
+    async def test_saved_notification_waits_for_restore_and_reaches_the_call_once(
+        self, caller_first: bool, durable_store
+    ) -> None:
+        model = _GatedModel("Hola por chat.", "Hola por voz.", "Larga por voz.", "Ahora.", "Aviso.", gate_at=2)
+        store = durable_store
         agent = _agent(model)
         chat = ChatSession(agent, session_store=store)
         restored: list[ChatSession] = []
@@ -446,18 +444,31 @@ class TestTheCallsEventsStayTheCalls:
                 await _until(lambda: _owner(chat) is call._scheduler)
                 await stt.inject(TranscriptEvent(type="committed", text="hablado 2"))
                 await asyncio.wait_for(model.entered.wait(), 30)
-                receipt = await call.notify("informe listo")
+                receipt = await call.notify("informe listo", key=None if caller_first else "status")
                 await chat.flush()
                 await chat.close(keep=True)
-                assert [event["text"] for event in (await store.load(chat.id)).pending] == ["informe listo"]
+                assert [event["id"] for event in (await store.load(chat.id)).pending] == [receipt.id]
                 model.opened.set()
                 await _said(call, events, "Larga por voz.")
-                await _said(call, events, "Aviso uno.")
-                assert receipt.state == "delivered"
+
+                # A new turn can take its own notification, or pick up notices alongside caller speech.
+                if caller_first:
+                    await stt.inject(TranscriptEvent(type="committed", text="hablado 3"))
+                else:
+                    await call.notify("aviso nuevo", key="status")
+                await _said(call, events, "Ahora.")
+                expected = "hablado 3" if caller_first else "aviso nuevo"
+                assert any(expected in text for text in _seen(model.calls[3]))
+                assert receipt.state == "pending"
+                assert not any("informe listo" in text for text in _seen(model.calls[3]))
+
                 restored.append(await ChatSession.from_store(agent, store, chat.id))
-                await _until(lambda: call._event_turn_blocker() is None)
-                await asyncio.sleep(0.4)
-                assert "Aviso dos." not in _texts(events) and len(model.calls) == 4
+                await _said(call, events, "Aviso.")
+                assert receipt.state == "delivered" and receipt.run_id == call._last_run_context.id
+                assert sum("informe listo" in text for text in _seen(model.calls[4])) == 1
+                assert len(model.calls) == 5 and not chat.store.pending_events()
+                await restored[0].flush()
+                assert (await store.load(chat.id)).pending == []
 
             await _run(call, stt, drive)
         finally:
@@ -1256,6 +1267,95 @@ class _Flaky(InMemoryTracingProvider):
         if cls.down:
             raise ConnectionError("trace store away")
         return await super().get_strict(run_context)
+
+
+class TestRestoreDuringACall:
+    async def test_saved_notice_stays_reserved_through_a_failed_parked_read(self, durable_store, monkeypatch) -> None:
+        tools = _wire()
+        model = _Model(_tool_call("wire_money"), "Cancelado.", "Aviso.")
+        agent = _agent(model, tools, provider=_Flaky)
+        chat = ChatSession(agent, session_store=durable_store)
+        restored = []
+        during_read = []
+        try:
+            chat.send("paga")
+            await _until(lambda: chat.parked)
+            approval = _approval(chat)
+            call, stt = _call(model, tools, provider=_Flaky, parent_run_id=chat.head)
+
+            async def drive(events: list[VoiceSessionEvent]) -> None:
+                await _until(lambda: chat._scheduler._borrower is not None)
+                saved = await call.notify("informe listo")
+                await chat.flush()
+                await chat.close(keep=True)
+                # The call can speak again while the parked chat looks up its last run.
+                await call.agent(prompt="paga", parent_id=chat.head, resume={approval: False}).collect()
+
+                async def fail_read(_run_context):
+                    during_read.append((saved.kept_for, call._scheduler.pending_turn()))
+                    raise ConnectionError("trace store away")
+
+                with monkeypatch.context() as patch:
+                    patch.setattr(_Flaky, "get_strict", staticmethod(fail_read))
+                    with pytest.raises(ConnectionError):
+                        await ChatSession.from_store(agent, durable_store, chat.id)
+                assert saved.state == "pending" and saved.kept_for == chat.id
+                assert [e["id"] for e in (await durable_store.load(chat.id)).pending] == [saved.id]
+
+                restored.append(await ChatSession.from_store(agent, durable_store, chat.id))
+                await _said(call, events, "Aviso.")
+                assert saved.state == "delivered" and saved.run_id == call._last_run_context.id
+                assert sum(saved.id in str(_seen(messages)) for messages in model.calls) == 1
+                await restored[0].flush()
+                assert (await durable_store.load(chat.id)).pending == []
+
+            await _run(call, stt, drive)
+            assert during_read == [(chat.id, None)]
+            assert not tools[0].runs
+        finally:
+            for session in (chat, *restored):
+                await session.close()
+
+    async def test_newer_status_wins_during_interrupted_turn_recovery(self, durable_store, monkeypatch) -> None:
+        model = _GatedModel("Hola por chat.", "Hola por voz.", "Sigo.", gate_at=2)
+        agent = _agent(model, provider=_Flaky)
+        chat = ChatSession(agent, session_store=durable_store)
+        restored = []
+        receipts = []
+        pending = []
+        try:
+            chat.send("escrito 1")
+            await _turns(chat, 1)
+            call, stt = _call(model, provider=_Flaky, parent_run_id=chat.head)
+
+            async def drive(events: list[VoiceSessionEvent]) -> None:
+                await stt.inject(TranscriptEvent(type="committed", text="hablado 1"))
+                await _said(call, events, "Hola por voz.")
+                await _until(lambda: _owner(chat) is call._scheduler)
+                chat.send("escrito 2")
+                await asyncio.wait_for(model.entered.wait(), 30)
+                receipts.append(await call.notify("antes", key="status", announce="silent"))
+                await chat.flush()
+                await chat.close(keep=True)
+                model.opened.set()
+                read = _Flaky.get_strict
+
+                async def update_during_read(run_context):
+                    receipts.append(await call.notify("ahora", key="status", announce="silent"))
+                    return await read(run_context)
+
+                with monkeypatch.context() as patch:
+                    patch.setattr(_Flaky, "get_strict", staticmethod(update_during_read))
+                    restored.append(await ChatSession.from_store(agent, durable_store, chat.id))
+                pending.extend(e for e in restored[0].store.pending_events() if e.key == "status")
+
+            await _run(call, stt, drive)
+            [saved, live] = receipts
+            assert saved.state == "superseded" and live.state != "superseded"
+            assert pending == [live]
+        finally:
+            for session in (chat, *restored):
+                await session.close()
 
 
 class TestAQuestionTheChatCannotRead:
