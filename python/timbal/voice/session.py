@@ -103,6 +103,7 @@ from .config import (
     language_key,
     normalize_hangup_grace_secs,
     omit_empty_voice_blocks,
+    validate_digit_readback_lengths,
     validate_pronunciations,
 )
 from .entity_patience import (
@@ -143,7 +144,7 @@ from .language import (
 from .metrics import TurnMetrics, TurnMetricsEvent
 from .mic_activity import MicActivity
 from .playback import BufferedPlaybackTracker, PlaybackTracker, map_played_bytes_to_text
-from .pronunciation import Pronouncer
+from .pronunciation import Pronouncer, digit_language_hint, read_digits
 from .providers import (
     AudioInputConfig,
     AudioOutputConfig,
@@ -2041,6 +2042,7 @@ class VoiceSession:
         adaptive_tempo: AdaptiveTempoConfig | dict[str, Any] | bool | None = None,
         backchannel: BackchannelConfig | dict[str, Any] | bool | None = None,
         audio_tags: AudioTagsConfig | dict[str, Any] | list[str] | bool | None = None,
+        digit_readback_lengths: list[int] | None = None,
         pronunciations: dict[str, str] | dict[str, dict[str, str]] | None = None,
         greeting: GreetingConfig | dict[str, Any] | str | None = None,
         user_idle: UserIdleConfig | dict[str, Any] | None = None,
@@ -2408,6 +2410,8 @@ class VoiceSession:
         self._audio_tags_rewind: tuple[int, int] | None = None
         # Spoken forms for terms the voice reads badly (see ``timbal.voice.pronunciation``):
         # in the text sent to the voice, never in the reply's own text.
+        self.digit_readback_lengths = validate_digit_readback_lengths(digit_readback_lengths)
+        self._turn_digit_language: str | None = None
         self.pronunciations = validate_pronunciations(pronunciations)
         self._pronouncer: Pronouncer | None = Pronouncer(self.pronunciations) if self.pronunciations else None
         # Audio counters when the current soft-timeout quiet window opened.
@@ -7880,6 +7884,10 @@ class VoiceSession:
             await self._scheduler.until_no_other_turn(include_queued=False)
         self._is_speaking = True
         self._turn_is_event = followup is not None
+        if self.digit_readback_lengths and self.reply_language == "follow":
+            # A bare number has no language. A single-language transcriber
+            # may report none even on an explicit request to repeat one.
+            self._turn_digit_language = digit_language_hint(user_text)
         # One clock for every LLM call in this turn, including an empty retry.
         self._turn_prompt_now = datetime.now(UTC)
         self._turn_asked_caller = False
@@ -10011,6 +10019,11 @@ class VoiceSession:
                 logger.info("tts_audio_tag", count=kept, text_preview=text.strip()[:60], **_trace_debug_fields())
         if self._pronouncer is not None:
             text = self._pronouncer.apply(text, self._pronunciation_language())
+        if reply and self.digit_readback_lengths and any(ch.isdigit() for ch in text):
+            language = self._pronunciation_language()
+            if self.reply_language == "follow" and not self._spoken_language_set:
+                language = digit_language_hint(text) or self._turn_digit_language or language
+            text = read_digits(text, self.digit_readback_lengths, language)
         return text
 
     def _heard_segments(self) -> list[tuple[str, int]]:

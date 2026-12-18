@@ -75,6 +75,7 @@ def test_config_is_spanish_hint_and_follow_reply() -> None:
     assert cfg["language"] == "es"
     assert cfg["reply_language"] == "follow"
     assert cfg["entity_patience"] is True
+    assert cfg["digit_readback_lengths"] == [9]
     assert cfg["hangup_grace_secs"] == 1.2
     assert cfg["filler"]["message"] == "Un momento."
     assert cfg["speculative_generation"]["enabled"] is True
@@ -105,6 +106,22 @@ def test_config_is_spanish_hint_and_follow_reply() -> None:
     order_schema = demo.agent.tools[0].params_model.model_json_schema()
     assert "order_id" in order_schema["properties"]
     assert "order_id" in order_schema["required"]
+
+
+@pytest.mark.parametrize("spoken", ["mil u", "Mil UNO.", "one thousand one", "one thousand and one"])
+def test_demo_recognizes_exact_spoken_order_ids(spoken: str) -> None:
+    assert demo._norm_id(spoken) == "1001"
+    assert demo._norm_id("On és la comanda mil dos.") == "On és la comanda mil dos."
+    assert demo._norm_id("Milú") == "Milú"
+
+
+async def test_spoken_order_id_still_needs_a_real_order(monkeypatch: pytest.MonkeyPatch) -> None:
+    import asyncio
+
+    monkeypatch.setattr(demo, "FAST_SECS", 0)
+    async with asyncio.timeout(5):
+        assert "Ana Ruiz" in await demo.lookup_order("mil uno")
+        assert "No simulated order 1004" in await demo.lookup_order("Mil quatre.")
 
 
 async def test_unknown_slow_and_retry_stay_inside_one_session(monkeypatch: pytest.MonkeyPatch) -> None:
