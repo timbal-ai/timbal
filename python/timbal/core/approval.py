@@ -243,6 +243,11 @@ async def apply_approval_gate(
         # A legacy ID recovers the claim alone. Answers must use the current ID.
         claim = waiting.get((_approval_id_for(span.path, inputs), call))
     if answer is None:
+        # Re-approval stops the call before it can re-ask its question. Keep the original claim.
+        questions = ctx.__dict__.get("_gated_questions")
+        if questions and (question := questions.get((key, call))):
+            if origin_run := ctx._question_origin(question):
+                audit["pending_question"] = {"id": question, "pending_since": origin_run}
         if claim is not None:
             audit["pending_since"] = claim[0]
             if claim[1] != key:

@@ -77,6 +77,7 @@ class PendingBatch:
     record: dict
     delivery: dict
     approvals: list[tuple[str, str | None, str, str]]
+    gated_questions: dict[tuple[str, str | None], str] | None = None
 
     @classmethod
     def from_root(cls, root: Span, parent_id: str, record: dict) -> PendingBatch:
@@ -96,6 +97,14 @@ class PendingBatch:
         carried = {**self.record, "call_id": span.call_id, "source_run": self.record.get("source_run", self.parent_id)}
         if self.approvals:
             carried["approvals"] = [row for row in self.approvals if row[0] in cards]
+        if self.gated_questions:
+            # The same call may have stopped at either its gate or the question behind it.
+            carried["gated_questions"] = [
+                [gate, call, question]
+                for (gate, call), question in self.gated_questions.items()
+                if gate in cards or question in cards
+            ]
+            cards.update(row[2] for row in carried["gated_questions"])
         if questions is None:
             carried["questions"] = None
         elif questions:

@@ -431,8 +431,7 @@ class _InflightCall:
     The handler races ``call_tool`` against it instead of waiting forever."""
     pending_payload: dict[str, Any] | None = None
     pending_schema: dict[str, Any] | None = None
-    cancel: Cancel | None = None
-    invalid_resume: str | None = None
+    resume_error: Exception | None = None
     ambiguous_with: int = 0
     bound: dict[str, str] | None = None
     """Whose tools the call and the calls it runs in are (``state._call_bindings``), taken in the calling task:
@@ -1930,15 +1929,22 @@ class MCPServer(_RunScopedToolSet):
         if suspension_id in resume_values:
             call.run_context._used_resume_ids.add(suspension_id)
             value = resume_values[suspension_id]
-            if isinstance(value, Cancel):
-                call.cancel = value
+            # Validate before claiming so a malformed submission can be corrected. The receive
+            # loop must reply to the server even when the calling run has to stop.
+            try:
+                if isinstance(value, Cancel):
+                    call.run_context._claim_question(suspension_id)
+                    raise RunCancelled(value.reason or "Run cancelled by user.")
+                result, error = _coerce_elicit_resume(value, response_schema)
+                if error is not None:
+                    name = self._qualified_tool_name(call.tool_name)
+                    raise ValueError(f"Invalid resume value for MCP elicitation on '{name}': {error}")
+                assert result is not None
+                call.run_context._claim_question(suspension_id)
+                return result
+            except Exception as exc:
+                call.resume_error = exc
                 return mcp_types.ElicitResult(action="cancel")
-            result, error = _coerce_elicit_resume(value, response_schema)
-            if error is not None:
-                call.invalid_resume = error
-                return mcp_types.ElicitResult(action="cancel")
-            assert result is not None
-            return result
         if call.bound and resume_values:
             _answered_unbound(
                 resume_values, _suspension_id_for(call.path, payload, call.tool_call_id), suspension_id, call.path
@@ -2183,13 +2189,16 @@ class MCPServer(_RunScopedToolSet):
                     call=call,
                     timeout=self._tool_timeout(bare_name),
                 )
+            except Exception:
+                # The server may fail after we send cancel. A lost claim still stops the run.
+                if isinstance(call.resume_error, RunCancelled):
+                    raise call.resume_error from None
+                raise
             finally:
                 self._end_call(call)
 
-            if call.cancel is not None:
-                raise RunCancelled(call.cancel.reason or "Run cancelled by user.")
-            if call.invalid_resume is not None:
-                raise ValueError(f"Invalid resume value for MCP elicitation on '{exposed_name}': {call.invalid_resume}")
+            if call.resume_error is not None:
+                raise call.resume_error
             if call.pending_payload is not None:
                 # Raises Suspend: the callback already checked the same id against the resume values.
                 suspend(call.pending_payload, kind=ELICITATION_KIND, response_schema=call.pending_schema)

@@ -62,10 +62,16 @@ def _inputs_changed(original: Any, stored: Any) -> bool:
 
 
 def _question_key(span: Span) -> tuple | None:
-    from ...pending import waiting_metadata
+    from ...pending import record_of, waiting_metadata
 
     card = waiting_metadata(span, "input_required", "suspension")
-    return (card["id"], card.get("pending_since")) if card else None
+    if not card and (gate := waiting_metadata(span, "approval_required", "approval")):
+        card = gate.get("pending_question")
+    key = (card.get("id"), card.get("pending_since")) if isinstance(card, dict) else None
+    record = record_of(span)
+    if record and record.get("gated_questions"):
+        return key, record["gated_questions"], record.get("questions")
+    return key
 
 
 def _redacted_trace(trace: Trace, redact: Callable[[Any], Any]) -> Trace:
