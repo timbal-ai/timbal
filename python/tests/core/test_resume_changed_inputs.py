@@ -340,6 +340,31 @@ async def test_redacting_original_run_cannot_rekey_a_reissued_question(store):
     assert winner.status.code == "success"
 
 
+async def test_redacting_a_question_behind_a_reissued_gate_cannot_renew_its_claim(store):
+    effects = []
+
+    def redact(value):
+        if isinstance(value, dict) and "approval" in value:
+            value["approval"].pop("pending_question", None)
+        return value
+
+    def ask():
+        effects.append(suspend({"question": "Name?"}))
+
+    tool = Tool(handler=ask, requires_approval=True, tracing_provider=store.configured(_trace_redactor=redact))
+    first = await tool().collect()
+    approve = {first.output["approval_id"]: True}
+    original = await tool(parent_id=first.run_id, resume=approve).collect()
+    question = original.output["suspension_id"]
+    again = await tool(parent_id=original.run_id).collect()
+    assert again.status.reason == "approval_required"
+
+    refused = await tool(parent_id=again.run_id, resume={**approve, question: "Grace"}).collect()
+    assert refused.status.reason == "resume_input_changed" and not effects
+    winner = await tool(parent_id=original.run_id, resume={**approve, question: "Ada"}).collect()
+    assert winner.status.code == "success" and effects == ["Ada"]
+
+
 async def test_old_pause_with_missing_suspension_metadata_cannot_release_an_answer():
     effects = []
 

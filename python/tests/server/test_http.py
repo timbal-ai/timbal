@@ -617,16 +617,26 @@ class TestContextToolPolicy:
         return app
 
     @pytest.mark.parametrize("field", ["context", "run_context"])
-    def test_request_context_uses_runnable_trace_store(self, app, field):
+    def test_request_context_uses_runnable_trace_store(self, app, field, monkeypatch):
         from timbal.state.tracing.providers import InMemoryTracingProvider
 
-        class Store(InMemoryTracingProvider):
-            _storage = {}
+        store = InMemoryTracingProvider.configured(_storage={})
+        monkeypatch.setattr(app.state.runnable, "tracing_provider", store)
+        client = TestClient(app)
+        parent, card = _pause_read_only_gate(client, field)
+        assert parent in store._storage
 
-        app.state.runnable.tracing_provider = Store
-        result = TestClient(app).post("/run", json={"prompt": "go", field: {"id": "request-id"}})
-        assert result.status_code == 200
-        assert "request-id" in Store._storage
+        def resume(run_id):
+            response = client.post(
+                "/run", json={"prompt": "gate", "resume": {card: True}, field: {"id": run_id, "parent_id": parent}}
+            )
+            assert response.status_code == 200, response.text
+            assert store._storage[run_id].parent_id == parent
+            return response.json()["status"]
+
+        assert resume("request-id")["code"] == "success"
+        assert resume("duplicate")["reason"] == "approval_already_claimed"
+        assert fixture().WRITES == []  # Both requests inherited the paused run's read-only policy.
 
     @pytest.mark.parametrize(
         ("context", "ran"),
@@ -783,11 +793,11 @@ class TestContextToolPolicy:
         assert fixture().WRITES == []
 
 
-def _pause_read_only_gate(client) -> tuple[str, str]:
+def _pause_read_only_gate(client, field="context") -> tuple[str, str]:
     """Run the fixture's ``gate`` prompt read-only until it pauses for approval: ``(run_id, approval_id)``."""
     import json
 
-    paused = client.post("/stream", json={"prompt": "gate", "context": {"tool_policy": "read_only"}})
+    paused = client.post("/stream", json={"prompt": "gate", field: {"tool_policy": "read_only"}})
     events = [json.loads(line[len("data: ") :]) for line in paused.text.splitlines() if line.startswith("data: ")]
     assert events[-1]["status"]["reason"] == "approval_required"
     return events[0]["run_id"], next(e["approval_id"] for e in events if e.get("approval_id"))
