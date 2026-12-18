@@ -444,6 +444,31 @@ def entity_capture_partial(text: str) -> str | None:
     return entity_capture(_GROWING_LETTER.sub("", (text or "").rstrip()))
 
 
+_PHONE_CUE = re.compile(r"\b(?:phone|telephone|mobile|telefono|telefon|movil|mobil)\b")
+_CODE_CUE = re.compile(r"\b(?:pin|otp|code|codigo|codi|order|pedido|comanda|reference|referencia|id)\b")
+_SIX_DIGITS = re.compile(r"(?<!\w)([0-9]{3}) ?([0-9]{3})$")
+
+
+def _phone_fragment(text: str, state: TurnState) -> bool:
+    """Two groups of three in a phone exchange. Never infer a phone from a bare PIN."""
+    words = _normalize_spoken(text)
+    match = _SIX_DIGITS.search(words)
+    if not match:
+        return False
+    lead = words[: match.start()].strip()
+    if any(ch.isdigit() for ch in lead) or _CODE_CUE.search(lead):
+        return False
+    if _PHONE_CUE.search(lead):
+        return True
+    question = _normalize_spoken(state.assistant_text) if state.assistant_asked else ""
+    if _CODE_CUE.search(question):
+        return False
+    if _PHONE_CUE.search(question):
+        return True
+    # Some callers volunteer a trunk prefix after a short introduction.
+    return match[1].startswith("0") and bool(re.fullmatch(r"(?:(?:vale|ok|okay|si) )?(?:es|it is|it's)", lead))
+
+
 def apply_entity_patience(
     decision: CommitDecision,
     text: str,
@@ -453,6 +478,7 @@ def apply_entity_patience(
     hold_secs: float,
     provider_patience_live: bool = False,
     waited_secs: float = 0.0,
+    phone_fragment_grace_secs: float = 0.0,
 ) -> CommitDecision:
     """Raise a hold while ``decision`` still ends inside an entity.
 
@@ -497,6 +523,18 @@ def apply_entity_patience(
         return CommitDecision(action=CommitAction.CONTINUE_TURN, text=piece, reason=decision.reason)
 
     timeout = max(0.0, hold_secs - waited_secs)
+    # A late provider final can leave too little time for the third group.
+    # Only give back time already charged. Never restart an expired hold,
+    # extend a repeated caption, or add time after Flux already waited.
+    if (
+        phone_fragment_grace_secs
+        and kind == "digits"
+        and 0 < timeout < hold_secs
+        and not provider_patience_live
+        and not (held and repeats_held(held, piece))
+        and _phone_fragment(piece, state)
+    ):
+        timeout = min(hold_secs, timeout + phone_fragment_grace_secs)
     if decision.action is CommitAction.HOLD:
         own = decision.hold_timeout_secs
         timeout = hold_secs if own is None else max(own, timeout)

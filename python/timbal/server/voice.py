@@ -1440,6 +1440,7 @@ def build_voice_session(
             logger.warning("voice_ws_bad_turn_timeout_secs", value=repr(merged.turn_timeout_secs))
     if merged.entity_patience:
         session_kwargs["entity_patience"] = True
+        session_kwargs["phone_fragment_grace_secs"] = merged.phone_fragment_grace_secs
     session_kwargs["entity_patience_secs"] = merged.entity_patience_secs
     # Server-side only: not in the hello allowlist, so this is the agent's.
     if merged.keyterms_from_call:

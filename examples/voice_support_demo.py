@@ -93,6 +93,7 @@ def demo_voice_config(model: str | None = None) -> dict[str, Any]:
         "filler": {"enabled": True, "soft_timeout_secs": 0.8, "message": "Un momento."},
         "hangup_grace_secs": 1.2,
         "entity_patience": True,
+        "phone_fragment_grace_secs": 0.5,
     }
     # Local experiments: ``TIMBAL_VOICE_DEMO_TUNING='{"voice": "...", "tts_tempo": 1.2}'``
     # overrides any key above. Unset in tests and in the shipped demo.

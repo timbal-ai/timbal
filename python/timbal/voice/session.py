@@ -2019,6 +2019,7 @@ class VoiceSession:
         hold_unfinished_secs: float | None = None,
         entity_patience: bool = False,
         entity_patience_secs: float = 2.5,
+        phone_fragment_grace_secs: float = 0.0,
         keyterms_from_call: bool = False,
         tool_beat_secs: float | None = None,
         max_tts_pause_secs: float | None = None,
@@ -2089,6 +2090,9 @@ class VoiceSession:
         if not math.isfinite(entity_patience_secs) or entity_patience_secs <= 0:
             raise ValueError("entity_patience_secs must be finite and > 0")
         self.entity_patience_secs = float(entity_patience_secs)
+        if not 0 <= phone_fragment_grace_secs <= 1:
+            raise ValueError("phone_fragment_grace_secs must be between 0 and 1")
+        self.phone_fragment_grace_secs = float(phone_fragment_grace_secs)
         # Opt-in. Off → the transcriber keeps the list it connected with.
         self._call_terms: CallTerms | None = CallTerms() if keyterms_from_call else None
         # The application's own phrases: the agent's, or the last ``set_keyterms``.
@@ -7167,6 +7171,7 @@ class VoiceSession:
             hold_secs=self.entity_patience_secs,
             provider_patience_live=bool(getattr(self.stt, "patient_thresholds_live", False)),
             waited_secs=self._silence_since_speech(),
+            phone_fragment_grace_secs=self.phone_fragment_grace_secs,
         )
         # The detector await yields to the event loop (local audio EOU runs on
         # the executor; a cold model load can take seconds) and close() may land
