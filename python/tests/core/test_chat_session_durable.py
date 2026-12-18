@@ -2255,9 +2255,10 @@ class TestRecoveryRecordsFollowTraceRedaction:
             paying_agent(provider, again, seen), store, session.id, on_dead_turn=on_dead_turn
         )
         try:
+            # The recovery worker can consume the queued notice during the trace lookup.
+            notice = the_recovery_notice(restored)
             dead = await restored._load_run(stored.in_flight["run_id"])
             assert (dead is None) == (trace == "none")
-            notice = the_recovery_notice(restored)
             assert SECRET not in notice
             assert "send(" in notice and "[scrubbed]" in notice
             if trace == "none":
