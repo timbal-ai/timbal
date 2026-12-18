@@ -9,7 +9,10 @@ When the run cancels, `OutputEvent.status.reason` carries one of:
 
 - `approval_required` — a gate emitted an `ApprovalEvent` and is waiting on a decision
 - `approval_denied` — a denying resolution was consumed (direct call only; agents convert this to a tool result)
-- `approval_already_claimed` — durable claim said another worker already resumed this gate
+- `approval_already_claimed` — another run owns the pending approval
+- `interaction_already_claimed` — another run owns the pending question
+- `workflow_resume_unavailable` — reconcile completed steps before retrying a workflow
+- `resume_input_changed` — the stored input could not be verified, so request a fresh decision
 - `approval_policy_error` — a `requires_approval` / `approval_prompt` callable raised
 - `input_required` — a `suspend()` call emitted an `InteractionEvent` and is waiting on a value
 - `cancelled` — a `Cancel` was supplied on resume (approval or suspension); the whole run aborted and nothing was fed back to the model
@@ -33,11 +36,11 @@ These propagate through the usage merge tree just like token counts, so a parent
 
 <AccordionGroup>
 <Accordion title="Approve from a UI, resume from a worker">
-1. Configure a durable provider (`JsonlTracingProvider` / `SqliteTracingProvider` / `PlatformTracingProvider`).
-2. UI calls `agent(prompt=...)`, captures `ApprovalEvent` (or polls the trace for `pending_approvals()`), shows reviewer the prompt + redacted input.
-3. Reviewer clicks Approve/Deny. UI persists `(approval_id, ApprovalResolution)` to a queue.
-4. Worker pulls the message and calls `agent(prompt=..., parent_id=run_id, resume={approval_id: resolution})`.
-5. If `result.status.reason == "approval_already_claimed"`, no-op. Otherwise, the handler executed exactly once.
+1. Configure a [shared claim store](/human-in-the-loop/resuming#duplicate-worker-protection).
+2. Show the reviewer the pending action and its redacted input. Check permission for the original run.
+3. Queue the paused run ID, the approval ID and the reviewer's decision together.
+4. Resume the same agent with `parent_id=run_id` and `resume={approval_id: resolution}`.
+5. If another run owns the claim, check its outcome. Reconcile any uncertain external effect before retrying.
 </Accordion>
 
 <Accordion title="Ask the user a clarifying question mid-task">
@@ -49,11 +52,13 @@ The agent may call multiple gated/suspending tools in parallel. Each pause emits
 </Accordion>
 
 <Accordion title="Force a fresh decision for each call">
-The default `approval_id` is stable across retries of the same `(path, input)` on the same tool (see [`approval_id` semantics](/human-in-the-loop/approval-gates#approval-id-semantics)). To require a fresh decision per invocation, include a per-call unique value in the input, typically an `idempotency_key=str(uuid4())`, so each call derives a distinct id.
+For a fresh decision, use a new operation ID for each intended action and disable session grants.
+Keep that ID unchanged across retries. See [approval IDs](/human-in-the-loop/approval-gates#approval-id-semantics).
 </Accordion>
 
 <Accordion title="Hide secrets from reviewers">
-Use `approval_redact_keys=["api_key", "password"]` for the simple case. Use `approval_redactor=lambda input: {...}` for partial masking (e.g. mask the local-part of an email but keep the domain). The handler still receives the unredacted input.
+Use `approval_redact_keys` for named fields or `approval_redactor` for partial masking. For short secrets,
+also [protect approval IDs](/human-in-the-loop/approval-gates#protecting-short-secrets-in-approval-ids).
 </Accordion>
 
 <Accordion title="Approve with a correction (edit on approve)">

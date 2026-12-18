@@ -225,8 +225,19 @@ Sampled-out checks record nothing. `sample_rate` exists for shadow/`warn` monito
 
 ## Streaming
 
-- Rails that only **redact** (deterministic detectors) transform text **and thinking** deltas **in flight**, with a per-content-block holdback window so patterns spanning chunk boundaries are still caught.
-- Any rail that can **block / retry / escalate** forces **buffer-until-verdict**: deltas are withheld and replayed once the rails allow the message — a blocked response never leaks a single chunk. This trades streaming latency for enforcement; use `warn`/shadow rails if you need live streaming with observation only.
+- Deterministic **redaction** checks each model reply as one stream of visible text. A match can span
+  block starts, later deltas and changes of text ID. Thinking blocks are checked separately.
+- During incremental redaction, a replacement belongs to the first block it touches. Clean text keeps
+  its original ID and order. A whole-message rewrite sends the new text once on the first piece.
+  The number and size of deltas may change.
+- Each detector keeps a rolling window of context on both sides of the release point. With more than
+  one redactor, each checks the previous one's output and adds its own delay. An unfinished match
+  waits until the detector can safely release it.
+- Set `scrub_window` large enough for the longest match and the context the detector needs on either
+  side. For patterns with no reliable bound, set `scrub_window=0` to hold the reply until it finishes.
+  A custom `scrub()` override also waits for the full reply. Use `redact_match()` for streaming replacements.
+- A rail that can **block, retry or escalate** holds deltas until it allows the reply. The SDK replays
+  the checked replacement if a rail rewrote the text. A rejected draft releases no deltas.
 - Thinking blocks on stored messages are scrubbed by the redact rails too, so reasoning never carries PII into memory.
 - `GuardrailEvent` is a first-class stream event, so UIs can show "response withheld" the moment a rail fires.
 - With [`delivery="tool"`](/agents#replying-through-a-tool), the `model_output` rails check each message when it is sent, before its `message` event goes out. A block or retry verdict returns an error to the model, which rewrites the message. The text is also in the tool call's input, which streams unchecked like any tool's arguments, so show the `message` events. These checks are recorded in `metadata.guardrails` and do not emit a `GuardrailEvent`.
@@ -269,8 +280,16 @@ agent = Agent(
 The redactor runs inside the provider's `put()` on **copies** of every span — inputs, outputs, memory dumps, errors, metadata — before storage and before every exporter fires. The live run is never mutated. It works with any provider (JSONL, SQLite, platform, custom) and accepts the same specs as `guardrails=`, restricted to **deterministic** rails (`trace_redactor("pii:redact", DetectPII(types=["ssn"], redaction="hash"))`) — an LLM call per span store would be a footgun, so judgment rails are rejected loudly.
 
 <Note>
-Resumed sessions load memory from stored traces, so chained turns see the redacted history. That is usually exactly what you want for compliance — the raw text exists only inside the run that produced it.
+Resumed sessions load memory from stored traces, so chained turns see the redacted history.
+Check durable session storage and application logs separately.
 </Note>
+
+<Warning>
+If redaction changes a waiting call's arguments or slash command, the agent can no longer verify the
+original input. It stops with `resume_input_changed`. Start a new request and review it again.
+Keep secrets out of resumable inputs where possible. The SDK keeps no separate unredacted copy for replay.
+See [resuming a run](/human-in-the-loop/resuming).
+</Warning>
 
 A durable `ChatSession` (`session_store=`, or `TIMBAL_CHAT_STORE` on the server) also stores its own state, separate from the traces. The redactor covers part of that state:
 
