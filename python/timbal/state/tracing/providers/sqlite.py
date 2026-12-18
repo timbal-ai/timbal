@@ -5,6 +5,7 @@ import sqlite3
 import threading
 import time
 from collections import OrderedDict
+from contextvars import ContextVar
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -80,8 +81,7 @@ class _Database:
         # Per run with a write on its way: what orders them (_Writes). Not in ``runs``: that cache lets go
         # of a run however many of its writes are still out, and one parked on its worker meanwhile would
         # then be compared with nothing. Bounded by the writes in flight. Shared by every connection to the
-        # file (_FileOrder): two connections are two writers of the same rows. The lock is held while a
-        # snapshot is numbered and read, on the event loop too: never while the connection is in use.
+        # file (_FileOrder). The lock covers numbering and cleanup. Reads and redaction run outside it.
         self.order = _FileOrder() if order is None else order
         self.writing = self.order.writing
         self.writing_lock = self.order.lock
@@ -369,6 +369,35 @@ def database(path: Path | str, synchronous: str = "NORMAL") -> _Database:
         stale = current
 
 
+class _Snapshot:
+    """One position per save. A copied trace keeps its position across retries of the same put."""
+
+    __slots__ = ("provider", "db", "run_id", "writes", "number", "closed", "superseded")
+
+    def __init__(self, provider: type["SqliteTracingProvider"], run_id: str) -> None:
+        self.provider, self.run_id = provider, run_id
+        self.db = db = provider._db()
+        self.closed = self.superseded = False
+        with db.writing_lock:
+            writes = db.writing.get(run_id)
+            if writes is None:
+                writes = db.writing[run_id] = _Writes()
+            writes.pending += 1
+            self.writes = writes
+            self.number = writes.snapshots = writes.snapshots + 1
+
+    def finish(self) -> None:
+        """Release under the file's writing_lock."""
+        self.writes.pending -= 1
+        if not self.writes.pending and self.db.writing.get(self.run_id) is self.writes:
+            del self.db.writing[self.run_id]
+
+
+# A subclass may delegate _store in a shielded task or retry it. The task inherits the same
+# snapshot object, so neither the order nor the outcome depends on the wrapper's return value.
+_saving: ContextVar[_Snapshot | None] = ContextVar("sqlite_saving", default=None)
+
+
 class SqliteTracingProvider(TracingProvider):
     """SQLite tracing provider — local, persistent, and performant.
 
@@ -524,33 +553,48 @@ class SqliteTracingProvider(TracingProvider):
 
     @classmethod
     @override
+    async def put(cls, run_context: "RunContext") -> None:
+        """Number before copying and export only if the save was not superseded."""
+        needs_view = cls._trace_redactor is not None or getattr(run_context._trace, "_has_span_views", False)
+        # A new put in a child task must replace any reservation inherited from its caller.
+        if not needs_view and not cls._exporters and _saving.get() is None:
+            await cls._store(run_context)
+            return
+
+        # Keep the number until the wrapper returns, including between failed attempts.
+        snapshot = _Snapshot(cls, str(run_context.id))
+        token = _saving.set(snapshot)
+        try:
+            await super().put(run_context)
+        finally:
+            with snapshot.db.writing_lock:
+                snapshot.closed = True
+                snapshot.finish()
+            try:
+                _saving.reset(token)
+            except ValueError:
+                # An abandoned coroutine can be closed from another context. Nothing was set there.
+                pass
+
+    @staticmethod
+    def _skip_export() -> bool:
+        saving = _saving.get()
+        return saving is not None and saving.superseded
+
+    @classmethod
+    @override
     async def _store(cls, run_context: "RunContext") -> None:
-        """Store the spans of the current run that changed since its last save.
-
-        Raises:
-            RuntimeError: If ``_path`` has not been set via ``configured()``.
-        """
-        db = cls._db()
+        """Store the spans that changed since the previous save."""
         run_id = str(run_context.id)
-
-        # Commits are not in snapshot order: each write is on a worker thread of its own, whichever takes the
-        # connection first goes first, and the write of a save whose caller was cancelled still happens. The
-        # number tells an older snapshot from a newer one then. It is taken before the run is read (its spans
-        # and its parent): a save numbered after this one read the run after it. The lock is held for the
-        # number alone, not for the read, which other runs of the file never wait for.
-        with db.writing_lock:
-            writes = db.writing.get(run_id)
-            if writes is None:
-                writes = db.writing[run_id] = _Writes()
-            writes.pending += 1
-            snapshot = writes.snapshots = writes.snapshots + 1
-
-        def over() -> None:
-            """This write can no longer commit. Called with ``db.writing_lock`` held."""
-            writes.pending -= 1
-            if not writes.pending and db.writing.get(run_id) is writes:
-                del db.writing[run_id]
-
+        snapshot = _saving.get()
+        if snapshot is None or snapshot.provider is not cls or snapshot.run_id != run_id:
+            snapshot = _Snapshot(cls, run_id)
+        else:
+            with snapshot.db.writing_lock:
+                if snapshot.closed:
+                    return  # the caller was cancelled before this task started
+                snapshot.writes.pending += 1  # this attempt's worker can outlive put
+        db, writes = snapshot.db, snapshot.writes
         try:
             parent_id = str(run_context.parent_id) if run_context.parent_id else None
             spans = run_context._trace.as_records()
@@ -569,7 +613,7 @@ class SqliteTracingProvider(TracingProvider):
                     finished.append(span.call_id)
         except BaseException:
             with db.writing_lock:
-                over()  # nothing to write: this number orders nothing
+                snapshot.finish()
             raise
         stored_at = int(time.time() * 1000)
         # An ended run also gets the whole trace in runs.spans, as before: one write per run
@@ -588,12 +632,13 @@ class SqliteTracingProvider(TracingProvider):
                 # with the other ``synchronous``) compares and commits the same runs. Nothing holds the commit lock
                 # while it asks for a connection's, so the two cannot wait for each other.
                 with db.lock, db.order.commit:
-                    if writes.committed > snapshot:
+                    if writes.committed > snapshot.number:
                         # A newer snapshot of this run is stored. It holds everything this one does (each
                         # span as it was then or later; a span this one has and that one left out was
                         # finished and stored before), so this one would only take the run back: the root's
                         # end over the late output of background work, or a run still going over one that
                         # ended.
+                        snapshot.superseded = True
                         return
                     with db.conn:  # one transaction: committed whole, or rolled back on any error
                         db.conn.execute(
@@ -607,10 +652,10 @@ class SqliteTracingProvider(TracingProvider):
                         db.conn.executemany(
                             "INSERT OR REPLACE INTO spans (run_id, call_id, seq, span) VALUES (?, ?, ?, ?)", rows
                         )
-                    writes.committed = snapshot
+                    writes.committed = snapshot.number
             finally:
                 with db.writing_lock:
-                    over()
+                    snapshot.finish()
 
         try:
             await asyncio.to_thread(_write)
@@ -621,8 +666,10 @@ class SqliteTracingProvider(TracingProvider):
             with db.writing_lock:
                 if not began:
                     dropped = True
-                    over()
+                    snapshot.finish()
             raise
+        if snapshot.superseded:
+            return
         # Only once committed: a save that failed leaves them for the next one to write.
         if ended:
             # Later saves (background work outliving the root) rewrite everything again.
