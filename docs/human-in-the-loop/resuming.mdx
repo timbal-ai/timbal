@@ -157,11 +157,14 @@ A submission with only a message history and no stored parent falls outside this
 | In memory | One process reusing the same configured provider, trace dictionary and claim table. |
 | SQLite | Workers sharing one database on a single host. |
 | JSONL | One writer at a time, keeping the trace and its claim files together. |
-| Platform or custom | Verify atomic claims for both kinds of card or coordinate submissions externally. |
+| Platform | Coordinate submissions externally. The Python provider accepts every approval and question claim. |
+| Custom | Implement atomic claims for both kinds of card or coordinate submissions externally. |
 
 A provider claims the original pending card before applying its resolution. If a partial resume
 shows the same card again, the original and reissued copies compete for the same claim.
-Keep the original IDs and ownership fields such as `approval.pending_since` during redaction.
+Keep the original IDs and ownership fields during redaction. These include `pending_since` on
+approvals and questions, `approval.pending_question` when a gate interrupts a question, and the
+claim records in `paused_calls` when setup pauses before a tool can run.
 
 - `approval_already_claimed` means another run owns the decision. The losing run skips the gated handler.
 - `interaction_already_claimed` stops a second run at `suspend()`. Code before it can run again.
@@ -178,6 +181,11 @@ A custom provider needs atomic `claim_approval(parent_id, approval_id, run_id)` 
 Accept the first run and its own replays, reject a competing run, and raise on storage errors.
 The base methods accept every submission. An external coordinator must also reject later duplicates
 after the first worker exits, including submissions through a reissued card.
+
+Question claims run synchronously. A busy SQLite writer or a locked JSONL file can stall the
+event loop of an async handler while it waits for the claim. Keep write transactions short.
+If other requests have strict latency limits, isolate these resumes in a separate worker
+that shares the same claim store and follows the provider's writer limits.
 
 ## Enumerating what's pending
 
