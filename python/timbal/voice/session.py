@@ -6349,12 +6349,11 @@ class VoiceSession:
             mode = "disable_during_tool"
         return mode
 
-    def _direct_tool_name(self, path: str) -> str | None:
-        """Tool name for a direct child of the session agent, else None.
+    def _tracked_tool_name(self, path: str) -> str | None:
+        """Track direct tools and any descendant bridge that can hand off this call.
 
-        Nested runnables (an agent used as a tool, its own LLM) keep their
-        events off this counter. The outer tool's start and output are the
-        window that matters.
+        Other nested tools follow the outer agent's interruption policy. A bridge
+        owns its ring and handover even when an agent used as a tool dials it.
         """
         if not isinstance(path, str):
             return None
@@ -6370,9 +6369,10 @@ class VoiceSession:
             _, dot, rest = path.partition(".")
             if not dot:
                 return None
-        if not rest or "." in rest or rest == "llm":
-            return None
-        return rest
+        if "." in rest:
+            leaf = rest.rsplit(".", 1)[1]
+            return leaf if _is_bridge_tool_name(leaf) else None
+        return rest if rest and rest != "llm" else None
 
     def _note_tool_call(
         self, name: str, call_id: str, arguments: Any = None, *, step_tools: list | None = None
@@ -6452,7 +6452,7 @@ class VoiceSession:
         Resumed approvals and ``/command`` runs start here. A start that belongs
         to a call already armed via :meth:`_note_tool_call` is not counted twice.
         """
-        name = self._direct_tool_name(path)
+        name = self._tracked_tool_name(path)
         if name is None or not call_id:
             return
         key = f"start:{call_id}"
@@ -6481,14 +6481,14 @@ class VoiceSession:
         if _INTERRUPTION_RANK[mode] > _INTERRUPTION_RANK[self._turn_tool_batch_mode]:
             self._turn_tool_batch_mode = mode
 
-    def _note_tool_output(self, path: str, *, paused: bool) -> None:
-        """One direct tool finished. A non-pause ``disable_during_tool_and_turn`` latches the reply."""
-        name = self._direct_tool_name(path)
+    def _note_tool_output(self, path: str, *, paused: bool) -> str | None:
+        """Finish a tracked tool. Even without a matching start, its result can hand off the call."""
+        name = self._tracked_tool_name(path)
         if name is None:
-            return
+            return None
         open_count = self._turn_open_tools.get(name, 0)
         if open_count <= 0:
-            return
+            return name
         if open_count == 1:
             self._turn_open_tools.pop(name, None)
         else:
@@ -6502,6 +6502,7 @@ class VoiceSession:
             self._turn_uninterruptible_reply = True
         if self._turn_tool_batch_inflight == 0:
             self._turn_tool_batch_mode = "allow"
+        return name
 
     def _close_tool_busy_span(self) -> None:
         """The agent's tools stopped running: keep the span for the idle clock, and drop the ones it no longer
@@ -8308,6 +8309,15 @@ class VoiceSession:
                     await self._flush_speculative_outputs()
 
                 if isinstance(event, StartEvent):
+                    # An events-only agent can still identify its own model from <root>.llm.
+                    # Otherwise a nested agent's answer is spoken again by the outer agent.
+                    if (
+                        own_llm_path is None
+                        and isinstance(event.path, str)
+                        and event.path.endswith(".llm")
+                        and event.path.count(".") == 1
+                    ):
+                        own_llm_path = event.path
                     self._note_tool_start(event.path, event.call_id)
                     if event.path == own_llm_path:
                         llm_steps += 1
@@ -8491,11 +8501,10 @@ class VoiceSession:
 
                 elif isinstance(event, OutputEvent):
                     paused = event.status.code == "cancelled" and event.status.reason in _PAUSE_OUTPUT_REASONS
-                    self._note_tool_output(event.path, paused=paused)
-                    bridge_tool = self._direct_tool_name(event.path)
+                    tool_name = self._note_tool_output(event.path, paused=paused)
                     if (
-                        bridge_tool is not None
-                        and _is_bridge_tool_name(bridge_tool)
+                        tool_name is not None
+                        and _is_bridge_tool_name(tool_name)
                         and event.status.code == "success"
                         and (status := handover_status(event.output)) is not None
                     ):
@@ -8507,11 +8516,7 @@ class VoiceSession:
                             "turn_agent_loop_break", reason="handed_over", status=status, **_trace_debug_fields()
                         )
                         break
-                    if (
-                        self._hangup_committed
-                        and self._turn_tool_batch_inflight == 0
-                        and self._direct_tool_name(event.path) is not None
-                    ):
+                    if self._hangup_committed and self._turn_tool_batch_inflight == 0 and tool_name is not None:
                         # The farewell played and teardown is requested. The next
                         # pull would start an LLM call whose text is never spoken.
                         # The tool result is already in memory, so a hangup the
@@ -8970,8 +8975,8 @@ class VoiceSession:
     def _own_llm_path(self) -> str | None:
         """Path of the session agent's own LLM events — the only text that is spoken.
 
-        ``None`` for a duck-typed agent with no path: then every LLM's text is
-        spoken, as before agents called as tools were told apart.
+        For an agent without a local path, the turn learns it from the first
+        top-level LLM start if the event stream provides one.
         """
         path = getattr(self.agent, "_path", None)
         return f"{path}.llm" if isinstance(path, str) and path else None

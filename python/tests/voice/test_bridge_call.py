@@ -309,6 +309,81 @@ async def test_a_ring_longer_than_the_turn_deadline_gets_no_apology(deadline: fl
     assert ran == ["started", "finished"]
 
 
+def _nested_agent(status: str, ring: asyncio.Event, ran: list[str], *, remote: bool) -> Agent:
+    """The session sees a call to reception. Only reception knows how to bridge it."""
+    reception = _agent({"status": status}, ring=ring, ran=ran)._inner
+
+    def reply(messages: list[Message]) -> str | Message:
+        last = messages[-1]
+        if any(block.type == "tool_result" for block in last.content):
+            return NOBODY if status == "no_answer" else NEVER_HEARD
+        if REQUEST in last.collect_text():
+            return Message(
+                role="assistant",
+                stop_reason="tool_use",
+                content=[ToolUseContent(id="r1", name="reception", input={"prompt": REQUEST})],
+            )
+        return "Noted."
+
+    frontdesk = Agent(name="frontdesk", model=TestModel(handler=reply), tools=[reception])
+    return _EventsOnly(frontdesk) if remote else frontdesk
+
+
+def test_only_bridges_under_this_agent_are_tracked_at_depth() -> None:
+    session, _ = _session(_nested_agent("no_answer", asyncio.Event(), [], remote=False))
+    assert session._tracked_tool_name("frontdesk.reception.sales.bridge_call") == "bridge_call"
+    assert session._tracked_tool_name("elsewhere.reception.bridge_call") is None
+    assert session._tracked_tool_name("frontdesk.reception.lookup") is None
+    assert session._tracked_tool_name("frontdesk.reception.bridge_call.llm") is None
+
+
+@pytest.mark.parametrize("remote", [False, True], ids=["local", "events-only"])
+@pytest.mark.parametrize("status", ["bridged", "call_ended", "unresolved"])
+async def test_nested_handover_stops_both_agents(status: str, remote: bool) -> None:
+    ran: list[str] = []
+    ring = asyncio.Event()
+    ring.set()
+    session, stt = _session(_nested_agent(status, ring, ran, remote=remote))
+
+    async def drive(events: list[Any]) -> None:
+        await stt.inject(TranscriptEvent(type="committed", text=REQUEST))
+        await _until(lambda: bool(_texts(events)) and _turn_over(session))
+        if session._handover_status in ("bridged", "call_ended"):
+            await _until(lambda: _ended(events))
+
+    events = await _run(session, stt, drive)
+    assert ran == ["started", "finished"]
+    assert session._handover_status == status
+    assert _texts(events) == [""]
+    assert not any(isinstance(event, AudioOutput) for event in events)
+
+
+@pytest.mark.parametrize("remote", [False, True], ids=["local", "events-only"])
+async def test_nested_ring_defers_speech_and_resumes_once_on_no_answer(remote: bool) -> None:
+    ran: list[str] = []
+    ring = asyncio.Event()
+    session, stt = _session(_nested_agent("no_answer", ring, ran, remote=remote), turn_timeout_secs=10)
+    ring_started = 0.0
+    deadline = None
+
+    async def drive(events: list[Any]) -> None:
+        nonlocal ring_started, deadline
+        await stt.inject(TranscriptEvent(type="committed", text=REQUEST))
+        await _until(lambda: "started" in ran)
+        ring_started, deadline = time.monotonic(), session._turn_deadline
+        await stt.inject(TranscriptEvent(type="committed", text=TALKING_OVER))
+        await _until(lambda: bool(session._deferred_user_text) or "cancelled" in ran)
+        ring.set()
+        await _until(lambda: "Noted." in _texts(events) or "cancelled" in ran)
+
+    events = await _run(session, stt, drive)
+    assert ran == ["started", "finished"]
+    assert deadline is not None and deadline > ring_started + 10
+    assert session._handover_status is None
+    assert _texts(events) == [NOBODY, "Noted."]
+    assert not session._interruptions_suppressed()
+
+
 async def test_another_tool_the_caller_talks_over_is_still_cut() -> None:
     """Only the bridge is protected by its name. Seeing tools through events doesn't change the others."""
     ran: list[str] = []
