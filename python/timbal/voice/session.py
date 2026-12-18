@@ -4839,9 +4839,26 @@ class VoiceSession:
     # imperfect canceller carries energy, so without a cap the assistant's own
     # playback could hold a turn open for as long as it speaks.
     HOLD_VAD_MAX_EXTENSION_SECS = 3.0
+    HOLD_VAD_RECHECK_SECS = 0.1
 
-    def _vad_hears_speech_now(self, since_monotonic: float) -> bool:
-        """Silero saw speech in the last :attr:`HOLD_VAD_SPEECH_WINDOW_SECS`,
+    def _hold_vad_extension(self, anchor: float) -> float:
+        """Wait for a caption when the caller resumed after the held commit."""
+        budget = self.HOLD_VAD_MAX_EXTENSION_SECS - self._hold_vad_extended_secs
+        if budget <= 0 or self._endpointer is None:
+            return 0.0
+        if self._vad_hears_speech_now(anchor):
+            return min(self.HOLD_VAD_SPEECH_WINDOW_SECS, budget)
+        # A pause between words can age the first syllable out of the
+        # window just before its caption arrives. On the first VAD check,
+        # give that borderline evidence one short retry, never a full poll.
+        if self._hold_vad_extended_secs == 0 and self._vad_hears_speech_now(
+            anchor, extra_lookback_secs=self.HOLD_VAD_RECHECK_SECS
+        ):
+            return min(self.HOLD_VAD_RECHECK_SECS, budget)
+        return 0.0
+
+    def _vad_hears_speech_now(self, since_monotonic: float, *, extra_lookback_secs: float = 0.0) -> bool:
+        """Silero saw speech in the trailing window plus any extra lookback,
         counting only after ``since_monotonic``.
 
         Two departures from the neighbouring VAD gates, both because this one
@@ -4866,7 +4883,7 @@ class VoiceSession:
         """
         if self._endpointer is None:
             return False
-        window = min(self.HOLD_VAD_SPEECH_WINDOW_SECS, time.monotonic() - since_monotonic)
+        window = min(self.HOLD_VAD_SPEECH_WINDOW_SECS + extra_lookback_secs, time.monotonic() - since_monotonic)
         if window <= 0:
             return False
         speech_secs = self._endpointer.speech_secs_in_window(window)
@@ -6027,13 +6044,9 @@ class VoiceSession:
                     # committed the fragment and the next one's audio was in
                     # flight ~1.3s before any partial existed to extend on, so
                     # a 1.2s hold fired mid-sentence and split the utterance.
-                    vad_extended_secs = self._hold_vad_extended_secs
-                    if vad_extended_secs < self.HOLD_VAD_MAX_EXTENSION_SECS and self._vad_hears_speech_now(anchor):
-                        remaining = min(
-                            self.HOLD_VAD_SPEECH_WINDOW_SECS,
-                            self.HOLD_VAD_MAX_EXTENSION_SECS - vad_extended_secs,
-                        )
-                        self._hold_vad_extended_secs = vad_extended_secs + remaining
+                    remaining = self._hold_vad_extension(anchor)
+                    if remaining > 0:
+                        self._hold_vad_extended_secs += remaining
                         logger.debug(
                             "stt_hold_extended_vad",
                             remaining=round(remaining, 3),
