@@ -108,7 +108,15 @@ def get_call_control(run_context: Any = None) -> CallControl | None:
 
 def handover_status(output: Any) -> str | None:
     """The outcome a ``bridge_call`` result reports when it means the agent must say nothing more, else None."""
-    status = output.get("status") if isinstance(output, Mapping) else getattr(output, "status", None)
+    if isinstance(output, Mapping):
+        status = output.get("status")
+    elif hasattr(output, "status"):
+        status = output.status
+    else:
+        return None
+    # A remote tool can bypass _ask_platform. An unrecognized outcome is no assurance that the line is free.
+    if not isinstance(status, str) or status not in OUTCOMES:
+        return "unresolved"
     return status if status in HANDOVER_STATUSES else None
 
 
@@ -155,7 +163,7 @@ async def _ask_platform(control: CallControl, body: dict[str, Any], timeout_secs
         except ValueError:
             answer = None
         status = answer.get("status") if isinstance(answer, dict) else None
-        if status not in OUTCOMES or status == "unavailable":
+        if not isinstance(status, str) or status not in OUTCOMES or status == "unavailable":
             return {"status": "unresolved", "detail": "the platform's answer could not be read"}
         outcome: dict[str, Any] = {"status": status}
         if isinstance(answer.get("sip_status_code"), int):
@@ -163,8 +171,8 @@ async def _ask_platform(control: CallControl, body: dict[str, Any], timeout_secs
         if isinstance(answer.get("detail"), str):
             outcome["detail"] = answer["detail"]
         return outcome
-    if response.status_code >= 500:
-        # It may have acted before failing.
+    if not 400 <= response.status_code < 500:
+        # Only a refusal rules out a dial. A 202 may still be ringing and a 204 gives no final outcome.
         return {"status": "unresolved", "detail": f"the platform answered {response.status_code}"}
     # Refused before any dial: not available on this call (409), or a configuration the platform does not accept.
     if response.status_code != 409:

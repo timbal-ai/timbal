@@ -141,6 +141,20 @@ class TestWhatEachAnswerBecomes:
             platform["reply"] = (200, body)
             assert (await _bridge("operator"))["status"] == "unresolved"
 
+    @pytest.mark.parametrize("status", [["bridged"], {"result": "bridged"}])
+    async def test_a_malformed_status_is_unresolved(self, platform: dict[str, Any], status: Any) -> None:
+        platform["reply"] = (200, {"status": status})
+        assert (await _bridge("operator"))["status"] == "unresolved"
+        assert len(platform["requests"]) == 1
+
+    @pytest.mark.parametrize("code", [201, 202, 204, 303])
+    async def test_acceptance_or_redirect_without_a_final_outcome_is_unresolved(
+        self, platform: dict[str, Any], code: int
+    ) -> None:
+        platform["reply"] = (code, None)
+        assert (await _bridge("operator"))["status"] == "unresolved"
+        assert len(platform["requests"]) == 1
+
     async def test_a_refusal_before_any_dial_is_unavailable(self, platform: dict[str, Any]) -> None:
         for code in (409, 400, 403):
             platform["reply"] = (code, {"error": "no"})
@@ -168,3 +182,8 @@ def test_the_outcomes_after_which_the_agent_says_nothing_more() -> None:
     }
     assert handover_status("bridged") is None
     assert handover_status(None) is None
+
+
+@pytest.mark.parametrize("status", [["bridged"], {"result": "bridged"}, None, "transferred"])
+def test_a_malformed_remote_bridge_status_keeps_the_agent_silent(status: Any) -> None:
+    assert handover_status({"status": status}) == "unresolved"

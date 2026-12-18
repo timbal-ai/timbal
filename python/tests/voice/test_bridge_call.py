@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import time
+from collections.abc import AsyncIterator
 from typing import Any
 
 import pytest
@@ -16,9 +17,19 @@ from timbal import Agent
 from timbal.core.test_model import TestModel
 from timbal.types.content import ToolUseContent
 from timbal.types.message import Message
-from timbal.voice import AgentTextDone, SessionEnded, TranscriptEvent, UserIdleConfig, VoiceSession
+from timbal.voice import (
+    AgentTextDone,
+    AudioOutput,
+    FillerConfig,
+    FillerSpoken,
+    SessionEnded,
+    SessionInterrupted,
+    TranscriptEvent,
+    UserIdleConfig,
+    VoiceSession,
+)
 
-from .test_session import DelayedMockSTT, SlowMockTTS
+from .test_session import DelayedMockSTT, FakePlaybackTracker, SlowMockTTS
 from .test_voice_events import _run, _texts, _until
 
 REQUEST = "put me through to the operator"
@@ -39,13 +50,16 @@ class _EventsOnly(Agent):
         return self._inner(**kwargs)
 
 
-def _agent(outcome: dict[str, Any], *, ring: float, ran: list[str]) -> _EventsOnly:
-    """Asks for the bridge on the caller's request; the bridge rings ``ring`` seconds and ends with ``outcome``."""
+def _agent(outcome: dict[str, Any], *, ring: float | asyncio.Event, ran: list[str]) -> _EventsOnly:
+    """The requested bridge rings until a delay expires or an event fires."""
 
     async def bridge_call(destination: str) -> dict[str, Any]:
         ran.append("started")
         try:
-            await asyncio.sleep(ring)
+            if isinstance(ring, asyncio.Event):
+                await asyncio.wait_for(ring.wait(), timeout=5)
+            elif ring:
+                await asyncio.sleep(ring)
         except asyncio.CancelledError:
             ran.append("cancelled")
             raise
@@ -128,6 +142,111 @@ async def test_after_unresolved_the_agent_stays_silent_and_takes_no_turn() -> No
     # The bridge's turn ends with nothing said, and no turn follows.
     assert [text for text in _texts(events) if text] == []
     assert sum(isinstance(event, AgentTextDone) for event in events) == 1
+
+
+async def test_handover_stops_event_turns_but_keeps_pending_work_for_chat() -> None:
+    session, _ = _session(_agent({"status": "unresolved"}, ring=0, ran=[]))
+    # Do this in one loop step. On regression a watcher left running could retry the same event
+    # without yielding, so cancel it before giving control back to the event loop.
+    async with asyncio.timeout(5):
+        try:
+            first = await session.notify("First update")
+            watcher = session._event_task
+            assert watcher is not None
+            session._hand_over("unresolved")
+            second = await session.notify("Urgent update", announce="interrupt")
+            session._watch_for_event_turns()
+            assert session._event_task is None
+            assert session._session_store().pending_events() == [first, second]
+        finally:
+            session._stop_event_watch()
+            await session.close()
+        await asyncio.wait({watcher})
+        assert watcher.cancelled()
+
+
+async def test_after_unresolved_matching_eager_and_committed_speech_cannot_start_a_reply() -> None:
+    session, stt = _session(_agent({"status": "unresolved"}, ring=0, ran=[]), speculative_generation=True)
+
+    async def drive(_events: list[Any]) -> None:
+        await stt.inject(TranscriptEvent(type="committed", text=REQUEST))
+        await _until(lambda: session._handover_status == "unresolved" and _turn_over(session))
+        await stt.inject(TranscriptEvent(type="eager", text=TALKING_OVER))
+        await stt.inject(TranscriptEvent(type="committed", text=TALKING_OVER))
+
+    events = await _run(session, stt, drive)
+    assert session.speculative_generations_started == 0
+    assert _texts(events) == [""]
+    assert not any(isinstance(event, AudioOutput) for event in events)
+
+
+async def test_handover_discards_an_unconfirmed_attempt_before_a_late_commit() -> None:
+    ran: list[str] = []
+    agent = _agent({"status": "unresolved"}, ring=0, ran=ran)
+    session, stt = _session(agent, speculative_generation=True)
+
+    async def drive(_events: list[Any]) -> None:
+        await session._maybe_start_speculative(REQUEST, source="smart_turn")
+        await _until(lambda: agent.model.call_count == 1)
+        session._hand_over("unresolved")
+        await session._confirm_speculative(REQUEST, vad_endpointed=False)
+
+    events = await _run(session, stt, drive)
+    assert session.speculative_generations_discarded == 1
+    assert ran == []
+    assert not any(isinstance(event, AudioOutput) for event in events)
+
+
+async def test_handover_clears_queued_audio_and_drops_late_frames() -> None:
+    tracker = FakePlaybackTracker()
+    session, _ = _session(_agent({"status": "unresolved"}, ring=0, ran=[]), playback_tracker=tracker)
+    async with asyncio.timeout(5):
+        try:
+            await session._emit_pcm(b"queued", ["", 0], turnless=True)
+            session._hand_over("unresolved")
+            await session._emit_pcm(b"late", ["", 0], turnless=True)
+            assert tracker.interrupt_calls == 1
+            assert tracker.emitted_bytes == len(b"queued")
+            assert isinstance(session._event_queue.get_nowait(), SessionInterrupted)
+            assert session._event_queue.empty()
+        finally:
+            await session.close()
+
+
+@pytest.mark.parametrize("status", ["bridged", "call_ended", "unresolved"])
+async def test_handover_cancels_filler_in_progress(status: str) -> None:
+    synthesizing = asyncio.Event()
+    cancelled = asyncio.Event()
+
+    class FillerTTS(SlowMockTTS):
+        async def synthesize(self, text: str) -> AsyncIterator[bytes]:
+            assert "Still dialing" in text
+            synthesizing.set()
+            try:
+                await _until(lambda: session._handover_status is not None)
+            except asyncio.CancelledError:
+                cancelled.set()
+                raise
+            yield b"late filler"
+
+    stt = DelayedMockSTT()
+    session = VoiceSession(
+        agent=_agent({"status": status}, ring=synthesizing, ran=[]),
+        stt=stt,
+        tts=FillerTTS(),
+        turn_detector="heuristic",
+        filler=FillerConfig(phrases=["Still dialing."], delay_secs=0),
+    )
+
+    async def drive(events: list[Any]) -> None:
+        await stt.inject(TranscriptEvent(type="committed", text=REQUEST))
+        await _until(lambda: bool(_texts(events)) and _turn_over(session))
+
+    events = await _run(session, stt, drive)
+    assert session._handover_status == status
+    assert cancelled.is_set()
+    assert _texts(events) == [""]
+    assert not any(isinstance(event, (AudioOutput, FillerSpoken)) for event in events)
 
 
 async def test_after_unresolved_the_idle_hangup_does_not_end_the_call() -> None:

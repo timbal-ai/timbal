@@ -6531,6 +6531,21 @@ class VoiceSession:
         if self._handover_status is not None:
             return
         self._handover_status = status
+        # The store may still have work for a later chat. A voice turn can never consume it now.
+        self._stop_event_watch()
+        attempt = self._speculative_attempt
+        if attempt is not None:
+            self._abandon_speculative_attempt(reason="handed_over")
+            if attempt.task is not None and attempt.task is not asyncio.current_task():
+                attempt.task.cancel()
+        if self._backchannel_task is not None:
+            self._backchannel_task.cancel()
+        # Clear both the session queue and the transport's playback buffer. The turn's finally
+        # cancels synthesis and aborts its stream without interrupting the bridge turn itself.
+        if self._drop_queued_audio_output() or self.playback.is_playing:
+            self.playback.on_interrupted()
+            self._audio_plays_until = time.monotonic()
+            self._event_queue.put_nowait(SessionInterrupted())
         logger.info("bridge_handover", status=status, **_trace_debug_fields())
         if status in ("bridged", "call_ended") and not self._closed:
             turn = self._current_turn_task
@@ -6762,7 +6777,7 @@ class VoiceSession:
             await self._maybe_start_speculative_held(text, source=source)
 
     async def _maybe_start_speculative_held(self, text: str, *, source: str) -> None:
-        if self._closed or self._assistant_audio_playing:
+        if self._closed or self._handover_status is not None or self._assistant_audio_playing:
             return
         if not _spoken_tokens(text, strict=True) or is_contentless_utterance(text):
             # Nothing a detector would make a turn of ("...", "uh", "the"): nothing to answer, and its final
@@ -6795,6 +6810,8 @@ class VoiceSession:
             self._caller_speech_started_at = time.monotonic()
         if self._speculative_attempt is not None:
             await self._discard_speculative_held(reason="superseded")
+            if self._closed or self._handover_status is not None:
+                return
         await self._start_speculative_held(text, source=source)
 
     async def _start_speculative_held(self, text: str, *, source: str) -> None:
@@ -7019,7 +7036,7 @@ class VoiceSession:
     async def _confirm_speculative(self, final_text: str, *, vad_endpointed: bool) -> None:
         """The committed transcript matches the attempt. Release its audio."""
         attempt = self._speculative_attempt
-        if attempt is None or attempt.settled:
+        if self._handover_status is not None or attempt is None or attempt.settled:
             return
         attempt.settled = True
         self._move_caller_audio_window()
@@ -7131,6 +7148,8 @@ class VoiceSession:
         await self._emit_pcm(chunk, record, turnless=turnless)
 
     async def _emit_pcm(self, chunk: bytes, record: list, *, turnless: bool) -> None:
+        if self._handover_status is not None:
+            return
         self._backchannel_only = False
         if not turnless:
             self._latest_turn_unheard = False
@@ -7783,7 +7802,9 @@ class VoiceSession:
         return outcome.text, list(outcome.triggered)
 
     def _ensure_event_watch(self) -> None:
-        if self._closed or (self._event_task is not None and not self._event_task.done()):
+        if self._closed or self._handover_status is not None:
+            return
+        if self._event_task is not None and not self._event_task.done():
             return
         self._event_task = self._spawn_session_task(self._event_watch(), name="voice-event-watch")
 
@@ -7808,7 +7829,7 @@ class VoiceSession:
         caller's audio has finished playing" is an estimate with no event.
         """
         try:
-            while not self._closed:
+            while not self._closed and self._handover_status is None:
                 if self._session_store() is None:
                     return
                 urgency = await self._scheduler.wait_ready(self._until_line_allows)
@@ -8646,19 +8667,23 @@ class VoiceSession:
             if self._turn_llm_done_at is None:
                 self._turn_llm_done_at = time.monotonic()
 
-            if speculative:
-                turn_phase = "await_speculative_confirm"
-                await self._wait_speculative_release()
+            # A handover still completes the turn, but leaves pending speech for teardown, never playback.
+            if self._handover_status is None:
+                if speculative:
+                    turn_phase = "await_speculative_confirm"
+                    await self._wait_speculative_release()
 
-            if text_buffer and not self._cancel_turn.is_set():
-                turn_phase = "tts_synthesize_tail_buffer"
-                self._schedule_tts(text_buffer)
+                if text_buffer and not self._cancel_turn.is_set():
+                    turn_phase = "tts_synthesize_tail_buffer"
+                    self._schedule_tts(text_buffer)
+
+                if not self._cancel_turn.is_set():
+                    turn_phase = "await_tts_before_done"
+                    await self._await_turn_deadline(self._await_tts_chain())
+                    if not self._speculative_unconfirmed():
+                        await self._finish_hangup_rearm(user_text, full_response)
 
             if not self._cancel_turn.is_set():
-                turn_phase = "await_tts_before_done"
-                await self._await_turn_deadline(self._await_tts_chain())
-                if not self._speculative_unconfirmed():
-                    await self._finish_hangup_rearm(user_text, full_response)
                 turn_phase = "emit_agent_text_done"
                 done_text = full_response
                 if full_response.strip():
@@ -8761,10 +8786,9 @@ class VoiceSession:
                         await asyncio.shield(asyncio.gather(self._turn_filler_task, return_exceptions=True))
                     except asyncio.CancelledError:
                         pass
-                # Normal turn already awaited the chain; cancel only if we bailed before
-                # ``AgentTextDone`` (interrupt / error) and tasks may still be running.
+                # Only a normal completion drained the chain. Handover skips that drain.
                 self._tts_tail = None
-                if turn_phase != "emit_agent_text_done":
+                if turn_phase != "emit_agent_text_done" or self._handover_status is not None:
                     for t in list(self._tts_tasks):
                         if not t.done():
                             t.cancel()
@@ -10552,7 +10576,7 @@ class VoiceSession:
 
     async def _maybe_backchannel(self) -> None:
         chan, mic = self._backchanneler, self._mic_activity
-        if chan is None or mic is None:
+        if self._handover_status is not None or chan is None or mic is None:
             return
         quiet = mic.quiet_secs()
         if not chan.pause_due(quiet):

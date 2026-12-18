@@ -302,6 +302,17 @@ async def test_a_pause_while_dictating_a_number_gets_a_sound(tmp_path: Path):
     assert session.output_audio == b"" and session.transcript == []
 
 
+async def test_no_backchannel_after_an_uncertain_handover(tmp_path: Path) -> None:
+    session = make_session(tmp_path)
+    assert await asyncio.wait_for(clips_ready(session), timeout=5)
+    session._hand_over("unresolved")
+    caller_pauses(session, "Mi DNI es el 12 34")
+    await asyncio.wait_for(session._maybe_backchannel(), timeout=5)
+    events = emitted(session)
+    assert not sounds(events)
+    assert not any(isinstance(event, AudioOutput) for event in events)
+
+
 async def test_it_is_not_the_assistant_speaking(tmp_path: Path):
     session = make_session(tmp_path)
     await clips_ready(session)
