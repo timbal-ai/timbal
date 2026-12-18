@@ -34,6 +34,7 @@ from timbal.voice import (
     VoiceSession,
     VoiceSessionEvent,
 )
+from timbal.voice.events import TranscriptEntry
 from timbal.voice.metrics import TurnMetricsEvent
 from timbal.voice.playback import PlaybackTracker, map_played_bytes_to_text
 from timbal.voice.session import _flush_segment, _strip_markdown
@@ -2854,6 +2855,58 @@ class _StuckPartialSTT(DelayedMockSTT):
 
 
 class TestStalePartialSweeper:
+    @pytest.mark.parametrize(
+        ("words", "late", "speech", "skip"),
+        [
+            ("Obriu els diumenges.", "Obriu els diumeng", 0.0, True),
+            ("¿Abrís los domingos?", "Abrís los doming", 0.0, True),
+            ("Are you open Sundays?", "Are you open Sund", 0.0, True),
+            ("Obriu els diumenges.", "Obriu els diumeng", 0.032, False),
+            ("Obriu els diumenges.", "Obriu els diumeng", None, False),
+            ("Obriu els diumenges.", "Obriu els dissabtes", 0.0, False),
+            ("Obriu els diumenges.", "Obriu els diumenges al matí", 0.0, False),
+            ("Obriu els diumenges.", "Obriu els diumenges", 0.0, False),
+            ("My order is 1003.", "My order is 100", 0.0, False),
+            ("Wait for me.", "Wait", 0.0, False),
+        ],
+    )
+    async def test_clipped_replay_after_answer(self, words: str, late: str, speech: float | None, skip: bool) -> None:
+        """A stray partial after an answered question used to arm the watchdog for a second answer."""
+        session, stt, _ = _make_session([TranscriptEvent(type="partial", text=late)])
+        session._transcript.extend(
+            [TranscriptEntry(role="user", text=words), TranscriptEntry(role="assistant", text="OK")]
+        )
+        session._latest_partial_text = words
+        session._last_commit_at = session._taken_commit_at = time.monotonic() - 0.6
+        _arm_vad(session, _FakeEndpointer(speech))
+        async with asyncio.timeout(3):
+            await stt.connect(session.audio_input)
+            await session._process_stt_events()
+        assert (session._last_partial_at <= session._last_commit_at) is skip
+        assert session._latest_partial_text == (words if skip else late)
+
+    @pytest.mark.parametrize("reason", ["disabled", "shared_tick", "old", "other_commit", "new_partial", "hold"])
+    def test_clipped_replay_needs_reliable_evidence_from_the_same_turn(self, reason: str) -> None:
+        session, _, _ = _make_session()
+        _arm_vad(session, _FakeEndpointer(0.0))
+        words = "Obriu els diumenges."
+        session._transcript.append(TranscriptEntry(role="user", text=words))
+        session._latest_partial_text = words
+        session._last_commit_at = session._taken_commit_at = time.monotonic() - 0.6
+        if reason == "disabled":
+            session._vad_evidence = False
+        elif reason == "shared_tick":
+            session._last_commit_at = session._taken_commit_at = time.monotonic() + 0.1
+        elif reason == "old":
+            session._last_commit_at = session._taken_commit_at = time.monotonic() - 4.0
+        elif reason == "other_commit":
+            session._last_commit_at += 0.2
+        elif reason == "new_partial":
+            session._last_partial_at = time.monotonic()
+        elif reason == "hold":
+            session._held_user_text = words
+        assert not session._is_clipped_replay("Obriu els diumeng")
+
     async def test_stuck_partial_is_force_committed(self) -> None:
         agent = Agent(name="t", model=TestModel(responses=["ok"]), tools=[])
         stt = _StuckPartialSTT()
