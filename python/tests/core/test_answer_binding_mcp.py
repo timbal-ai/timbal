@@ -339,9 +339,9 @@ async def test_reapproved_project_call_can_resume_a_followup_question(legacy_pro
     assert wire_calls == ["swap", "swap"]
 
 
-async def test_a_project_tools_session_grant_holds_for_the_caller_it_was_given_under(servers, monkeypatch):
-    """A project MCP tool's "don't ask again" (#398) is bound to the route and caller, as the tool's approvals
-    are: it approves the next turns' calls made under the same credential, and not one made under another."""
+@pytest.mark.parametrize("rotate", [False, True])
+async def test_a_project_tools_session_grant_holds_for_the_caller_it_was_given_under(servers, monkeypatch, rotate):
+    """The same caller can use a grant after a verified refresh. A different caller must ask again."""
     from .test_approval_grants import REMEMBER, _calling
 
     credentials = {"Authorization": "alice"}
@@ -349,7 +349,13 @@ async def test_a_project_tools_session_grant_holds_for_the_caller_it_was_given_u
         "timbal.platform.utils._resolve_url_and_headers", lambda *_: ("https://project", credentials.copy())
     )
     monkeypatch.setattr(MCPServer, "_new_project_server", lambda *_: servers[0].model_copy())
-    service = MCPServer(transport="http", service="api", approval="destructive")
+
+    def verified(_url, headers):
+        return {"alice": "a", "alice-new": "a", "bob": "b"}[headers["Authorization"]]
+
+    service = MCPServer(
+        transport="http", service="api", approval="destructive", project_principal=verified if rotate else None
+    )
 
     async def turn(caller, parent_id=None, **kwargs):
         credentials["Authorization"] = caller
@@ -369,7 +375,7 @@ async def test_a_project_tools_session_grant_holds_for_the_caller_it_was_given_u
         cards, remembered = await turn("alice", parked.run_id, resume={card.approval_id: REMEMBER})
         assert not cards and remembered.usage.get("approvals:remembered") == 1
 
-        cards, granted = await turn("alice", remembered.run_id)
+        cards, granted = await turn("alice-new" if rotate else "alice", remembered.run_id)
         assert not cards and granted.status.code == "success" and granted.usage.get("approvals:granted") == 1
         assert "deleted x on a" in results(memory_of(granted)[0])
 

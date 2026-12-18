@@ -421,12 +421,13 @@ class TestPlatformConnectionPerRun:
         await service.close()
 
     @pytest.mark.asyncio
-    async def test_a_changed_credential_gets_a_new_connection(self, platform):
+    @pytest.mark.parametrize("principal", [None, lambda _url, _headers: "same-caller"], ids=["default", "verified"])
+    async def test_a_changed_credential_gets_a_new_connection(self, platform, principal):
         from timbal.core.test_model import TestModel
         from timbal.state import set_call_id, set_parent_call_id, set_run_context
 
         opened, credential = platform
-        service = MCPServer(transport="http", service="api")
+        service = MCPServer(transport="http", service="api", project_principal=principal)
         set_run_context(None)
         set_call_id(None)
         set_parent_call_id(None)
