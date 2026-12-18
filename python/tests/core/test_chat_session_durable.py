@@ -9034,6 +9034,9 @@ class TestSaveScheduling:
 
         monkeypatch.setattr(store, "save", hold_first)
         try:
+            # The first save opens SQLite to identify the file before entering hold_first.
+            # Keep database and schema creation outside the five-second scheduling check.
+            assert await asyncio.wait_for(store.load(session.id), 30) is None
             first = session.send("one")
             first_mark = session.mark()
             await asyncio.wait_for(started.wait(), 5)
