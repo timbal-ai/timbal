@@ -37,6 +37,7 @@ if TYPE_CHECKING:
         AsanaUpdateTask,
     )
     from .bash import Bash
+    from .bridge_call import BridgeCall, BridgeDestination
     from .cala import CalaQuery, CalaSearch
     from .cloudflare import (
         CloudflareCrawlCancel,
@@ -260,6 +261,7 @@ if TYPE_CHECKING:
         FathomListTeamMembers,
         FathomListTeams,
     )
+    from .firecrawl import FirecrawlCrawl, FirecrawlExtract, FirecrawlMap, FirecrawlScrape, FirecrawlSearch
     from .freematica import (
         FreematicaCreateCliente,
         FreematicaCreateContactoCliente,
@@ -342,7 +344,6 @@ if TYPE_CHECKING:
         FreematicaListFacturasElectronicas,
         FreematicaListFacturaVencimientos,
     )
-    from .firecrawl import FirecrawlCrawl, FirecrawlExtract, FirecrawlMap, FirecrawlScrape, FirecrawlSearch
     from .gemini_images import (
         GeminiImagesAnalyzeImage,
         GeminiImagesEditImage,
@@ -1432,6 +1433,8 @@ if TYPE_CHECKING:
     )
 __all__ = [
     "Bash",
+    "BridgeCall",
+    "BridgeDestination",
     "CalaQuery",
     "ask_user",
     "ask_user_multi",
@@ -2760,6 +2763,8 @@ __all__ = [
 
 _LAZY_IMPORTS = {
     "Bash": ".bash",
+    "BridgeCall": ".bridge_call",
+    "BridgeDestination": ".bridge_call",
     "ask_user": ".interaction",
     "ask_user_multi": ".interaction",
     "confirm": ".interaction",

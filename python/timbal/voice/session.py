@@ -72,6 +72,7 @@ from ..state.background import (
 )
 from ..state.context import RunContext
 from ..state.tracing.providers import TRACING_UNSET
+from ..tools.bridge_call import BRIDGE_TOOL_NAME, MAX_BRIDGE_SECS, handover_status
 from ..types.content import TextContent, ToolUseContent
 from ..types.events import ApprovalEvent, GuardrailEvent, InteractionEvent, OutputEvent, StartEvent
 from ..types.events.delta import DeltaEvent, Text, TextDelta, ToolUse
@@ -1836,6 +1837,16 @@ def _is_hangup_tool_name(name: str) -> bool:
     return key in _HANGUP_TOOL_NAMES
 
 
+def _is_bridge_tool_name(name: str) -> bool:
+    """``bridge_call`` (:class:`timbal.tools.BridgeCall`), recognized by name: where the session only sees the
+    agent's events (the platform runs the call's audio, the agent's tools run elsewhere), a name is all it has."""
+    return re.sub(r"[\s\-]+", "_", name.strip().lower()) == BRIDGE_TOOL_NAME
+
+
+#: After a bridge's ring, the turn's time for its reply.
+_BRIDGE_REPLY_SECS = 20.0
+
+
 def _hangup_farewell_phrase(language: str | None) -> str:
     return _HANGUP_FAREWELL_BY_LANGUAGE.get(language_key(language), "Goodbye.")
 
@@ -2422,6 +2433,13 @@ class VoiceSession:
         self._turn_tool_seen = asyncio.Event()
         self._turn_tool_seen_at: float | None = None
         self._turn_tool_name: str | None = None
+        # When the agent's tools started running with none before (None: none running), and the spans they ran
+        # (start, end): a tool's wait is not the caller's silence (``UserIdleConfig.hangup_after_secs``).
+        self._tools_busy_since: float | None = None
+        self._tool_busy_spans: list[tuple[float, float]] = []
+        # Set when a ``bridge_call`` reported that the agent is out of the call, or may be (``bridged``,
+        # ``call_ended``, ``unresolved``): the agent says nothing more, and no turn starts.
+        self._handover_status: str | None = None
         # The ready-made lines said this call, each once, by when it was last
         # said (oldest first), so the next turn picks one said long ago.
         self._filler_phrases_said: list[str] = []
@@ -6225,6 +6243,10 @@ class VoiceSession:
             # _closed checks and here; never start an agent turn after close().
             logger.debug("stt_turn_dropped_session_closed", text_preview=final_text[:80])
             return
+        if self._handover_status is not None:
+            # A bridge handed the caller over, or may have: what is said now is for the person, not the agent.
+            logger.info("stt_turn_dropped_handed_over", status=self._handover_status, text_preview=final_text[:80])
+            return
         self._continuation_note = ""
         tail = (self._unheard_tail or "").strip()
         resumable = bool(tail) and self._unheard_tail_resumable
@@ -6300,6 +6322,8 @@ class VoiceSession:
         Timeout, ``announce="interrupt"``, and cancel end the turn without one.
         Leaving the counter raised would keep barge-in off for the rest of the call.
         """
+        if self._turn_tool_batch_inflight > 0:
+            self._close_tool_busy_span()
         self._turn_tool_call_ids = set()
         self._turn_open_tools = {}
         self._turn_unmatched_arms = {}
@@ -6318,7 +6342,12 @@ class VoiceSession:
                     if candidate in _INTERRUPTION_RANK:
                         mode = candidate
                     break
-        return mode or "allow"
+        mode = mode or "allow"
+        # A bridge is never cut by the caller talking over its ring: the dial would go on, and the agent would
+        # never learn how it ended. By name, as the session may not have the tool object.
+        if _is_bridge_tool_name(name) and _INTERRUPTION_RANK[mode] < _INTERRUPTION_RANK["disable_during_tool"]:
+            mode = "disable_during_tool"
+        return mode
 
     def _direct_tool_name(self, path: str) -> str | None:
         """Tool name for a direct child of the session agent, else None.
@@ -6327,13 +6356,20 @@ class VoiceSession:
         events off this counter. The outer tool's start and output are the
         window that matters.
         """
+        if not isinstance(path, str):
+            return None
         agent_path = getattr(self.agent, "_path", None)
-        if not isinstance(agent_path, str) or not isinstance(path, str):
-            return None
-        prefix = agent_path + "."
-        if not path.startswith(prefix):
-            return None
-        rest = path[len(prefix) :]
+        if isinstance(agent_path, str):
+            prefix = agent_path + "."
+            if not path.startswith(prefix):
+                return None
+            rest = path[len(prefix) :]
+        else:
+            # An agent seen only through its events (one that runs elsewhere has no path of its own here): its
+            # direct tools are ``<root>.<name>``.
+            _, dot, rest = path.partition(".")
+            if not dot:
+                return None
         if not rest or "." in rest or rest == "llm":
             return None
         return rest
@@ -6433,6 +6469,12 @@ class VoiceSession:
         self._arm_tool_batch(name)
 
     def _arm_tool_batch(self, name: str) -> None:
+        if self._turn_tool_batch_inflight == 0:
+            self._tools_busy_since = time.monotonic()
+        if _is_bridge_tool_name(name) and self._turn_deadline is not None:
+            # The ring and the platform's settling, then the reply: the turn's deadline must not end the turn
+            # (and apologize) while the phone still rings.
+            self._turn_deadline = max(self._turn_deadline, time.monotonic() + MAX_BRIDGE_SECS + _BRIDGE_REPLY_SECS)
         mode = self._tool_interruption_mode(name)
         self._turn_open_tools[name] = self._turn_open_tools.get(name, 0) + 1
         self._turn_tool_batch_inflight += 1
@@ -6452,12 +6494,52 @@ class VoiceSession:
         else:
             self._turn_open_tools[name] = open_count - 1
         self._turn_tool_batch_inflight = max(0, self._turn_tool_batch_inflight - 1)
+        if self._turn_tool_batch_inflight == 0:
+            self._close_tool_busy_span()
         # Paused: the caller has to be able to answer. The turn that resumes the
         # tool runs it again and latches its reply when it finishes.
         if not paused and self._tool_interruption_mode(name) == "disable_during_tool_and_turn":
             self._turn_uninterruptible_reply = True
         if self._turn_tool_batch_inflight == 0:
             self._turn_tool_batch_mode = "allow"
+
+    def _close_tool_busy_span(self) -> None:
+        """The agent's tools stopped running: keep the span for the idle clock, and drop the ones it no longer
+        needs (ended before the caller last spoke)."""
+        started, self._tools_busy_since = self._tools_busy_since, None
+        if started is None:
+            return
+        heard = self._user_last_active_at()
+        self._tool_busy_spans = [span for span in self._tool_busy_spans if span[1] > heard]
+        self._tool_busy_spans.append((started, time.monotonic()))
+
+    def _tool_secs_since(self, since: float, now: float) -> float:
+        """How long the agent's tools ran between ``since`` and ``now``."""
+        spans = list(self._tool_busy_spans)
+        if self._tools_busy_since is not None:
+            spans.append((self._tools_busy_since, now))
+        return sum(max(0.0, min(end, now) - max(start, since)) for start, end in spans)
+
+    def _hand_over(self, status: str) -> None:
+        """A ``bridge_call`` said the agent is out of the call, or may be: it says nothing more, and no turn starts.
+
+        ``bridged``: the caller talks to the person, and the agent has left. ``call_ended``: the caller hung up.
+        Both end the session once this turn is over. ``unresolved``: the platform has not settled the handover;
+        the agent stays silent, its idle prompts and idle hang-up stop, and the platform ends the session if it
+        took the agent out.
+        """
+        if self._handover_status is not None:
+            return
+        self._handover_status = status
+        logger.info("bridge_handover", status=status, **_trace_debug_fields())
+        if status in ("bridged", "call_ended") and not self._closed:
+            turn = self._current_turn_task
+            self._spawn_session_task(self._close_after_turn(turn))
+
+    async def _close_after_turn(self, turn: asyncio.Task | None) -> None:
+        if turn is not None and turn is not asyncio.current_task():
+            await asyncio.wait({turn})
+        await self.close()
 
     def _active_interruption_mode(self) -> str:
         if self._turn_tool_batch_inflight > 0 and self._turn_tool_batch_mode != "allow":
@@ -7753,6 +7835,8 @@ class VoiceSession:
         event cuts in the way ``submit_user_text`` does.
         """
         async with self._user_turn_lock:
+            if self._handover_status is not None:
+                return False
             urgent = self._scheduler.pending_turn() == "interrupt"
             if self._event_turn_blocker(urgent=urgent) is not None:
                 return False
@@ -8387,6 +8471,21 @@ class VoiceSession:
                 elif isinstance(event, OutputEvent):
                     paused = event.status.code == "cancelled" and event.status.reason in _PAUSE_OUTPUT_REASONS
                     self._note_tool_output(event.path, paused=paused)
+                    bridge_tool = self._direct_tool_name(event.path)
+                    if (
+                        bridge_tool is not None
+                        and _is_bridge_tool_name(bridge_tool)
+                        and event.status.code == "success"
+                        and (status := handover_status(event.output)) is not None
+                    ):
+                        # The agent is out of the call, or may be. The next pull would start the model's reply to
+                        # the result, which must never be spoken.
+                        self._hand_over(status)
+                        turn_phase = "handed_over"
+                        logger.info(
+                            "turn_agent_loop_break", reason="handed_over", status=status, **_trace_debug_fields()
+                        )
+                        break
                     if (
                         self._hangup_committed
                         and self._turn_tool_batch_inflight == 0
@@ -9570,8 +9669,12 @@ class VoiceSession:
                 if self._closed:
                     return
                 now = time.monotonic()
-                if cfg.hangup_after_secs is not None and not self._agent_busy():
-                    silent_for = now - self._user_last_active_at()
+                # After a handover the platform decides when the call ends: the caller may be listening to the
+                # person a bridge brought in, and hanging up would drop them both.
+                if cfg.hangup_after_secs is not None and not self._agent_busy() and self._handover_status is None:
+                    # The agent's tools running (a bridge ringing) is not the caller's silence.
+                    heard = self._user_last_active_at()
+                    silent_for = now - heard - self._tool_secs_since(heard, now)
                     if silent_for >= cfg.hangup_after_secs:
                         logger.info(
                             "user_idle_hangup",
@@ -9580,7 +9683,7 @@ class VoiceSession:
                         )
                         await self.close()
                         return
-                if self._agent_busy():
+                if self._agent_busy() or self._handover_status is not None:
                     self._idle_since = None
                     continue
                 if self._idle_since is None:

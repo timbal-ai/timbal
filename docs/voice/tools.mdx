@@ -375,6 +375,63 @@ async def transfer_to_a_person() -> str:
 
 The carrier decides what the person who answers sees and what happens if nobody does. The transfer is a plain dial with the carrier's default caller ID and no fallback: if the number does not answer, the carrier ends the call. For anything else (a whisper, a queue, a callback when the dial fails) set your own `session.call_transferer`, an async function that takes the number and raises when the transfer is refused.
 
+## Bring a person into the call
+
+`BridgeCall` dials a person (an operator's desk, an internal extension) and, once they answer, hands the caller over to them. Unlike `transfer_call`, the call stays with the platform: the caller's carrier does not have to accept a transfer, and the person can be anything the call's outbound trunk reaches, an internal extension of your own phone system included.
+
+It works on phone calls whose audio the platform runs. On other calls (a browser, a call your own server joins) it answers `unavailable` without dialing.
+
+```python agent.py
+from timbal import Agent
+from timbal.tools import BridgeCall
+
+agent = Agent(
+    name="reception",
+    model="openai/gpt-6.1-terra",
+    system_prompt=(
+        "If the caller asks for a person, tell them you are putting them through, then call bridge_call. "
+        "Use 'emergency' only for an emergency."
+    ),
+    tools=[
+        BridgeCall(destinations={
+            "operator": {"to": "2001", "trunk_id": 1, "ringing_timeout_secs": 20,
+                         "description": "the operator on duty"},
+            "emergency": {"to": "2002", "trunk_id": 2, "ringing_timeout_secs": 20,
+                          "description": "the emergency desk"},
+        }),
+    ],
+    # A hold line every ten seconds while it rings.
+    voice_config={
+        "filler": {"phrases": {"en": ["Still putting you through, one moment."]}, "repeat_secs": 10, "max_per_turn": 2},
+    },
+)
+```
+
+The model picks a destination by its name and never types a number: what may be dialed is in your configuration. `to` is an E.164 number, or one of the outbound trunk's internal extensions. `trunk_id` is the outbound trunk to dial through; leave it out when the account has only one. `ringing_timeout_secs` is how long to let it ring, from 5 to 60 seconds (30 by default).
+
+The tool waits until the dial has settled, and its result tells the model what happened:
+
+| `status` | What happened | What the agent does |
+|---|---|---|
+| `bridged` | The person answered and is talking to the caller. The agent has left the call. | Nothing more: the session ends. |
+| `no_answer` | Nobody picked up. The caller is still with the agent. | Tells the caller and helps another way. |
+| `busy` | The line was busy or refused the call. The caller is still with the agent. | Same. `sip_status_code` may say why. |
+| `failed` | The person could not be reached. The caller is still with the agent. | Same. |
+| `call_ended` | The caller hung up first. | Nothing more: the session ends. |
+| `unresolved` | The handover could not be confirmed yet. The person may be on the line. | Nothing more: no new turn, no idle prompt or idle hang-up. The platform ends the call for the agent if it handed it over. |
+| `unavailable` | No bridge on this call: not a phone call the platform runs, no outbound trunk, or a destination the platform refused. Nothing was dialed. | Helps another way. |
+
+The session takes care of the rest on its own, recognizing the tool by its name (`bridge_call`):
+
+- The caller talking over the ring does not cut it. What they say is kept for the next turn.
+- The ring does not count as the caller's silence for [`hangup_after_secs`](/voice/silence#bound-a-quiet-call).
+- A ring longer than the turn's `turn_timeout_secs` does not end the turn with an apology.
+- After `bridged`, `call_ended` or `unresolved`, the model's reply to the result is never spoken.
+
+The tool never asks twice: when the request may have reached the platform and no answer came back, the result is `unresolved`, not a retry that could dial the person twice.
+
+While it rings, the caller hears what the agent said before the call and your [fillers](/voice/fillers): in the example, a hold line every ten seconds, at most twice.
+
 ## Run code when the call is over
 
 `session.on_close(callback)` runs `callback` once when the call ends, however it ends: the caller hung up, the agent did, the call was transferred, or the session failed. Use it to save what the call collected. The callback takes no arguments and may be async. It runs in the context it was registered in, so one registered from a tool can still read that run's context.
