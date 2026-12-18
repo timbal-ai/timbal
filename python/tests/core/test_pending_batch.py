@@ -20,7 +20,7 @@ def provider(request, tmp_path):
     return SqliteTracingProvider.configured(path=tmp_path / "trace.db")
 
 
-@pytest.mark.parametrize("kind", ["approval", "question"])
+@pytest.mark.parametrize("kind", ["approval", "question", "gated_question"])
 @pytest.mark.parametrize("original_first", [False, True])
 @pytest.mark.parametrize("reissue", [False, True])
 async def test_setup_pause_preserves_claim(provider, kind, original_first, reissue):
@@ -28,7 +28,7 @@ async def test_setup_pause_preserves_claim(provider, kind, original_first, reiss
     questions = []
 
     def charge():
-        if kind == "question":
+        if kind != "approval":
             suspend({"question": "Proceed?"})
         effects.append(1)
         return "paid"
@@ -39,12 +39,15 @@ async def test_setup_pause_preserves_claim(provider, kind, original_first, reiss
     agent = Agent(
         name="bot",
         model=TestModel(responses=[call, "done", "unexpected"]),
-        tools=[Tool(handler=charge, requires_approval=kind == "approval")],
+        tools=[Tool(handler=charge, requires_approval=kind != "question")],
         system_prompt=ask(questions),
         tracing_provider=provider,
     )
 
     first = await turn(agent)
+    if kind == "gated_question":
+        gate = card_id(first)
+        first = await turn(agent, first[-1].run_id, {gate: True})
     original = first[-1].run_id
     key = card_id(first)
     questions.append("Ready?")
@@ -55,9 +58,11 @@ async def test_setup_pause_preserves_claim(provider, kind, original_first, reiss
     child = middle[-1].run_id
     if reissue:
         waiting = await turn(agent, child, answers)
-        assert card_id(waiting) == key and not effects
+        assert card_id(waiting) == (gate if kind == "gated_question" else key) and not effects
         child = waiting[-1].run_id
 
+    if kind == "gated_question":
+        answers[gate] = True
     answers[key] = True
     paths = [(child, answers), (original, answers)]
     if original_first:

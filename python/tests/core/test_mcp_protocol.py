@@ -442,6 +442,84 @@ class TestElicitation:
         finally:
             await server.close()
 
+    @pytest.fixture
+    def actions(self, monkeypatch):
+        actions = []
+        respond = MCPServer._on_elicitation
+
+        async def record(self, context, params):
+            reply = await respond(self, context, params)
+            actions.append(reply.action)
+            return reply
+
+        monkeypatch.setattr(MCPServer, "_on_elicitation", record)
+        return actions
+
+    @pytest.mark.parametrize("timeout_after_cancel", [False, True])
+    async def test_only_one_resume_can_send_a_confirmation(
+        self, make_server, monkeypatch, actions, timeout_after_cancel
+    ):
+        server = make_server()
+        model = TestModel(responses=[_tool_call(("c1", "swap_kb", {"kb_id": 5})), "done"])
+        agent = Agent(name="a", model=model, tools=[server], max_iter=3)
+        try:
+            (question,), paused = await self._run_agent_until_pause(agent, "swap")
+
+            async def answer(value):
+                return await agent(
+                    prompt="swap", parent_id=paused.run_id, resume={question.interaction_id: value}
+                ).collect()
+
+            await answer({"nope": 1})  # An invalid submission leaves the original question pending.
+            assert (await answer({"confirm": True})).status.code == "success"
+            if timeout_after_cancel:
+                request = MCPServer._request
+
+                async def timeout(self, *args, **kwargs):
+                    result = await request(self, *args, **kwargs)
+                    if kwargs.get("call") is not None:
+                        raise TimeoutError("Server timed out after the cancel reply")
+                    return result
+
+                monkeypatch.setattr(MCPServer, "_request", timeout)
+
+            before = model.call_count
+            assert (await answer({"confirm": True})).status.reason == "interaction_already_claimed"
+            assert model.call_count == before
+            assert actions == ["cancel", "cancel", "accept", "cancel"]
+        finally:
+            await server.close()
+
+    @pytest.mark.parametrize("reask", [False, True])
+    async def test_reapproval_preserves_the_original_confirmation(self, make_server, actions, reask):
+        server = make_server(approval="all")
+        model = TestModel(responses=[_tool_call(("c1", "swap_kb", {"kb_id": 5})), "done"])
+        agent = Agent(name="a", model=model, tools=[server], max_iter=3)
+
+        async def turn(**kwargs):
+            set_run_context(None)
+            return [event async for event in agent(prompt="swap", **kwargs)]
+
+        try:
+            first = await turn()
+            gate = next(e.approval_id for e in first if isinstance(e, ApprovalEvent))
+            original = await turn(parent_id=first[-1].run_id, resume={gate: True})
+            question = next(e.interaction_id for e in original if isinstance(e, InteractionEvent))
+            answer = {question: {"confirm": True}}
+            again = await turn(parent_id=original[-1].run_id, resume=answer)
+            assert again[-1].status.reason == "approval_required"
+            if reask:
+                again = await turn(parent_id=again[-1].run_id, resume={gate: True})
+                assert [e.interaction_id for e in again if isinstance(e, InteractionEvent)] == [question]
+            both = {gate: True, **answer}
+            winner = await turn(parent_id=again[-1].run_id, resume=both)
+            assert winner[-1].status.code == "success"
+            retry = await turn(parent_id=original[-1].run_id, resume=both)
+            assert retry[-1].status.reason == "interaction_already_claimed"
+            assert actions.count("accept") == 1
+        finally:
+            await server.close()
+
     async def test_agent_decline_reaches_server(self, make_server):
         server = make_server()
         model = TestModel(responses=[_tool_call(("c1", "swap_kb", {"kb_id": 5})), "done"])

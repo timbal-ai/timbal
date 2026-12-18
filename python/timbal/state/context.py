@@ -837,12 +837,30 @@ class RunContext(BaseModel):
                 self.__dict__["_pending_batch"] = batch
             inherited = (record or {}).get("questions", {})
             origins = dict(inherited or {})
+            gated = None
+            if record and (pairs := record.get("gated_questions")):
+                gated = {(key, call): question for key, call, question in pairs}
             for span in trace.data.values():
                 if card := pending.waiting_metadata(span, "input_required", "suspension"):
-                    origins[card["id"]] = card.get("pending_since") or parent_id
                     required -= 1
-                elif batch and (gate := pending.waiting_metadata(span, "approval_required", "approval")):
-                    batch.approvals.append(pending.approval_key(gate, parent_id))
+                    gate = span.metadata.get("approval")
+                elif gate := pending.waiting_metadata(span, "approval_required", "approval"):
+                    if batch:
+                        batch.approvals.append(pending.approval_key(gate, parent_id))
+                    card = gate.get("pending_question")
+                else:
+                    continue
+                if not card:
+                    continue
+                origins[card["id"]] = card.get("pending_since") or parent_id
+                if isinstance(gate, dict) and gate.get("id"):
+                    if gated is None:
+                        gated = {}
+                    gated[gate["id"], gate.get("tool_call_id")] = card["id"]
+            if gated:
+                self.__dict__["_gated_questions"] = gated
+                if batch:
+                    batch.gated_questions = gated
             # A provider without claims can return a projection that omits intact child spans.
             if inherited is None or (required > 0 and self._claims_questions()):
                 origins = None
@@ -897,6 +915,12 @@ class RunContext(BaseModel):
                 reason="resume_input_changed",
             )
         return known[1].get(interaction_id)
+
+    def _claim_question(self, interaction_id: str) -> None:
+        """Reserve a pending answer before a handler or an MCP server can act on it."""
+        origin = self._question_origin(interaction_id)
+        if origin is not None and not self._tracing_provider.claim_interaction(origin, interaction_id, str(self.id)):
+            raise RunCancelled("Another run already claimed this answer.", reason="interaction_already_claimed")
 
     async def _read_parent_strict(self) -> Trace | None:
         """Retry transient failures only. A definitive absence is a single strict read."""
