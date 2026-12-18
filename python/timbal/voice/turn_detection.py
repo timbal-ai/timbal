@@ -1131,8 +1131,18 @@ def _is_si_pero(text: str) -> bool:
     return any(word not in _BACKCHANNEL_WORDS for word in words[1:])
 
 
-def _cuts_through_backchannels(text: str) -> bool:
-    return _is_interrupt_command(text) or _is_si_pero(text)
+# Scribe can send "Espera, tinc-" without ever sending "Espera." on its own.
+# Require a clause boundary: "stop sign" and "wait for" still need more words.
+_LEADING_INTERRUPT = re.compile(r"^\s*[¡¿]?(?:espera|wait|stop)[,!.?…]\s+\w", re.IGNORECASE)
+
+
+def _cuts_through_backchannels(text: str, state: TurnState) -> bool:
+    if _is_interrupt_command(text) or _is_si_pero(text):
+        return True
+    if not _LEADING_INTERRUPT.match(text):
+        return False
+    # A trailing dash from the unfinished word defeats the verbatim echo check.
+    return _normalize_spoken(text) not in _normalize_spoken(state.assistant_text)
 
 
 def _verb_forms(*heads: str) -> frozenset[str]:
@@ -1365,7 +1375,7 @@ class HeuristicTurnDetector(TurnDetector):
         # The min-words gate stays for blips ("Nice."). Commands the backchannel
         # list must not swallow ("stop", "para", "sí, pero…") cut TTS on the
         # partial, or they wait out endpointing next to the words we just dropped.
-        if self.ignore_backchannels and _cuts_through_backchannels(text) and not is_noise and not is_echo:
+        if self.ignore_backchannels and _cuts_through_backchannels(text, state) and not is_noise and not is_echo:
             return PartialDecision.BARGE_IN
         too_short = len(text) < self.MIN_BARGE_IN_PARTIAL_CHARS or len(text.split()) < self.MIN_BARGE_IN_PARTIAL_WORDS
         if not is_noise and not is_hesitation and not is_echo and not too_short:
@@ -1598,7 +1608,7 @@ class ProviderTurnDetector(TurnDetector):
             return PartialDecision.IGNORE
         if self.echo_verdict(text, state):
             return PartialDecision.IGNORE
-        if self.ignore_backchannels and _cuts_through_backchannels(text):
+        if self.ignore_backchannels and _cuts_through_backchannels(text, state):
             return PartialDecision.BARGE_IN
         # Same min-words gate as HeuristicTurnDetector: one short partial while
         # the assistant is speaking is more often a mic blip than a barge-in.
