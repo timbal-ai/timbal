@@ -75,7 +75,7 @@ def endpoint(monkeypatch):
             requests.append((self.path, token, msg["method"]))
             if self.path not in ("/mcp", "/api/mcp"):
                 return self.reply(404)
-            if token not in ("Bearer alice", "Bearer bob", "Bearer carol"):
+            if token not in ("Bearer alice", "Bearer alice-new", "Bearer bob", "Bearer carol"):
                 return self.reply(401)
             if "id" not in msg:
                 return self.reply(202)
@@ -196,3 +196,81 @@ async def test_discovery_lists_every_page(endpoint):
     tools = await server.resolve()
     assert [t.name for t in tools] == ["crm__when", "crm__who"]
     assert [method for _, _, method in requests].count("tools/list") == 2
+
+
+def verified_caller(_url, headers):
+    # The application has authenticated these credentials locally. Two belong to the same scoped caller.
+    return {
+        "Bearer alice": "team-1/alice/write",
+        "Bearer alice-new": "team-1/alice/write",
+        "Bearer bob": "team-1/bob/write",
+        "Bearer carol": "team-1/alice/read",
+    }[headers["Authorization"]]
+
+
+@pytest.mark.parametrize(
+    "verify,token,move,executes",
+    [
+        (None, "alice", False, True),
+        (None, "alice-new", False, False),
+        (verified_caller, "alice-new", False, True),
+        (verified_caller, "bob", False, False),
+        (verified_caller, "carol", False, False),
+        (verified_caller, "alice-new", True, False),
+    ],
+    ids=["unchanged", "unverified", "refresh", "other-caller", "other-scope", "other-endpoint"],
+)
+async def test_project_approval_across_runs(endpoint, monkeypatch, verify, token, move, executes):
+    from timbal.state import get_run_context
+
+    from .test_answer_binding_mcp import ApprovalEvent, bot, call, collect, fresh
+
+    port, requests = endpoint
+    monkeypatch.setenv("TIMBAL_PROJECT_ENV_ID", "123")
+    monkeypatch.setenv("TIMBAL_PROJECT_ENV_ORIGIN", f"http://127.0.0.1:{port}")
+
+    async def turn(credential, parent=None, **kwargs):
+        fresh(parent)
+        get_run_context().platform_config = PlatformConfig(
+            host="unused.test", auth=PlatformAuth(type=PlatformAuthType.BEARER, token=credential)
+        )
+        service = MCPServer(transport="http", service="api", approval="all", project_principal=verify)
+        try:
+            agent = bot(service) if parent else bot(service, call("who"))
+            return await collect(agent, prompt="go", **kwargs)
+        finally:
+            await service.close()
+
+    events, parked = await turn("alice")
+    (card,) = [e for e in events if isinstance(e, ApprovalEvent)]
+    assert not any(method == "tools/call" for _, _, method in requests)
+    if move:
+        # Same HTTP fixture, different deployment URL.
+        monkeypatch.delenv("TIMBAL_PROJECT_ENV_ID")
+    _, out = await turn(token, parked.run_id, resume={card.approval_id: True})
+    assert out.status.code == "success", out.error
+    calls = [auth for _, auth, method in requests if method == "tools/call"]
+    assert calls == ([f"Bearer {token}"] if executes else [])
+
+
+@pytest.mark.parametrize("bad", [None, " ", 42, "error"])
+def test_project_principal_must_be_verified(monkeypatch, bad):
+    def verify(_url, headers):
+        if bad == "error":
+            raise ValueError(headers["Authorization"])
+        return bad
+
+    monkeypatch.setenv("TIMBAL_PROJECT_ENV_ID", "123")
+    caller("private-token")
+    try:
+        service = MCPServer(transport="http", service="api", project_principal=verify)
+        with pytest.raises(ValueError, match="project MCP principal") as err:
+            service._provider_identity()
+        assert "private-token" not in str(err.value)
+    finally:
+        set_run_context(None)
+
+
+def test_only_project_service_accepts_a_principal_verifier():
+    with pytest.raises(ValueError, match="project_principal requires"):
+        MCPServer(transport="http", url="https://example.test/mcp", project_principal=verified_caller)

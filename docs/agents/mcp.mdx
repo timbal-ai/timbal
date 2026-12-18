@@ -71,10 +71,26 @@ run whose credential changes (a refreshed token) gets a new one. Calls outside a
 run open and close their own. Discovery does not invoke application tools, and
 tool approvals still apply.
 
-Project MCP approvals and elicitation answers follow the resolved endpoint and caller credential.
-Rotating the credential changes the binding, even for the same account. If the endpoint or
-credential changes after approval and before execution, the tool returns an error so the agent
-can make a fresh call.
+### Approvals across credential refreshes
+
+By default, project approvals, elicitation answers and session grants follow the exact endpoint and
+credential. A fresh token can invalidate an outstanding decision even for the same account.
+
+If your application already verifies credentials locally, set `project_principal` on the server.
+Timbal calls this synchronous function with the resolved URL and a read-only mapping of request headers.
+Return a stable, nonempty string identifying the verified caller, tenant and authorization scope.
+Include the issuer and any delegation that affects who acts. Raise if you cannot verify the credential.
+Keep the check local and fast. It can run several times during a turn.
+
+A refreshed credential for the same verified identity can resume the call. A different endpoint,
+caller or scope cannot use that decision. Timbal checks again before dispatch and opens a new
+connection when the credential changes.
+
+<Warning>
+  Only enable this option if you can verify the exact credential being sent. A user ID in the
+  request body or an unverified token claim is insufficient. Leave the default in place otherwise.
+  Drain pending decisions before enabling or changing the verifier, since this changes their IDs.
+</Warning>
 
 Older runs recorded only the project service configuration. When you resume one of these
 pending calls with `parent_id`, a gated tool issues a new approval card for the current endpoint
@@ -91,6 +107,7 @@ If the current policy skips approval for the call, Timbal refuses it before send
 | `args` | stdio | Command arguments |
 | `env` | stdio | Environment variables for the spawned process |
 | `service` | http | `"api"` resolves the project API MCP endpoint and current caller authorization at runtime. Mutually exclusive with `url` and `headers`. |
+| `project_principal` | http | Optional [local identity verifier](#approvals-across-credential-refreshes) for `service="api"`. |
 | `url` | http | Explicit external server URL |
 | `headers` | http | HTTP headers sent with every request |
 | `timeout` | both | Seconds to wait for a request on an established session (`tools/list`, `tools/call`). Default **600** (10 minutes) — past any tool that legitimately runs long, but a server that accepted a request and will never answer becomes an error instead of a run that sits open forever. `None` = wait forever. A dead transport fails the call immediately regardless. |

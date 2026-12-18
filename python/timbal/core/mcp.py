@@ -703,19 +703,18 @@ class MCPTool(Tool):
     tool_annotations: dict[str, Any] | None = None
     """Server-declared ``ToolAnnotations`` (readOnlyHint, destructiveHint, ...) as a plain dict."""
 
-    _project_service: bool = PrivateAttr(default=False)
+    _project_service: "MCPServer | None" = PrivateAttr(default=None)
     _on_select: Callable[["MCPTool"], None] | None = PrivateAttr(default=None)
 
     @override
     async def _resolve_input_params(self, input: dict[str, Any] | None = None) -> dict[str, Any]:
         if self._on_select is not None:
             self._on_select(self)
-        if self._project_service:
-            # Capture the route before defaults, guardrails and approval. The caller's credential may
-            # have changed since discovery. Only the fingerprint is kept on the span.
+        if self._project_service is not None:
+            # Discovery may have used a different identity. Bind before defaults, guardrails and approval.
             span = get_run_context().current_span()
-            _, _, fingerprint = MCPServer._project_target()
-            span._binding = f"{getattr(span, '_binding', 'tool')}|project@{fingerprint}"
+            _, _, binding = self._project_service._project_target()
+            span._binding = f"{getattr(span, '_binding', 'tool')}|project@{binding}"
         return await super()._resolve_input_params(input)
 
     @override
@@ -891,6 +890,11 @@ def _attributes(value: Any) -> list[tuple[str, Any]]:
     return sorted(items, key=lambda entry: entry[0])
 
 
+def _project_credential(url: str, headers: dict[str, str]) -> str:
+    """Keep the original credential digest for connections and default approvals."""
+    return hashlib.sha256(json.dumps([url, sorted(headers.items())]).encode()).hexdigest()
+
+
 class MCPServer(_RunScopedToolSet):
     """A single MCP server connection that resolves its tools at runtime.
 
@@ -943,6 +947,11 @@ class MCPServer(_RunScopedToolSet):
     are never shared across runs. ``url`` and custom headers are not used in this
     mode. External MCP servers continue to use an explicit ``url``.
     """
+
+    project_principal: Callable[[str, Mapping[str, str]], str] | None = Field(default=None, exclude=True, repr=False)
+    """Optional local verifier for service="api". Given the endpoint and current request headers,
+    return a stable, nonempty identity including the verified caller, tenant and authorization scope.
+    Raise if verification fails. Without a verifier, approvals require the exact credential."""
 
     url: str | None = None
     headers: dict[str, str] = Field(default_factory=dict)
@@ -1061,11 +1070,10 @@ class MCPServer(_RunScopedToolSet):
         # Its name, where it is reached and who it is reached as (headers, env, auth: two tenants of one endpoint are
         # two backends). A server that keeps its name and moves to another endpoint is another backend, and a call
         # that paused on the first one is not run on the second on the answer given then. Kept as a digest (the
-        # agent's _provider_key): the credentials among these are never stored. A rotated token changes it too, and
-        # a call paused before is then decided on again.
+        # agent's _provider_key): the credentials among these are never stored.
         if self.service is not None:
-            _, _, fingerprint = self._project_target()
-            return ("mcp", self.name, self.transport, self.service, fingerprint)
+            _, _, binding = self._project_target()
+            return ("mcp", self.name, self.transport, self.service, binding)
         configured = self._configured_identity()
         principal = _safe_get(self.auth, "_prepared_principal")
         return (*configured, principal) if isinstance(principal, tuple) else configured
@@ -1241,6 +1249,8 @@ class MCPServer(_RunScopedToolSet):
         if self.service is not None:
             if self.transport != "http" or self.url is not None or self.headers or self.auth is not None:
                 raise ValueError("service='api' requires HTTP transport without url, headers or auth")
+        elif self.project_principal is not None:
+            raise ValueError("project_principal requires service='api'")
         if self.transport == "stdio":
             if not self.command:
                 raise ValueError("'command' is required for stdio transport")
@@ -1249,13 +1259,26 @@ class MCPServer(_RunScopedToolSet):
                 raise ValueError("'url' is required for http transport unless service='api'")
         return self
 
-    @staticmethod
-    def _project_target() -> tuple[str, dict[str, str], str]:
+    def _project_target(self) -> tuple[str, dict[str, str], str]:
+        """Resolve the request and its approval binding from the same credentials."""
         from ..platform.utils import _resolve_url_and_headers
 
         url, headers = _resolve_url_and_headers("api", "mcp", {})
-        fingerprint = hashlib.sha256(json.dumps([url, sorted(headers.items())]).encode()).hexdigest()
-        return url, headers, fingerprint
+        verify = self.project_principal
+        if verify is None:
+            return url, headers, _project_credential(url, headers)
+
+        # A verifier cannot rewrite the headers we send. Its error may contain a credential.
+        try:
+            principal = verify(url, types.MappingProxyType(headers))
+        except Exception:
+            raise ValueError("Could not verify the project MCP principal.") from None
+        if inspect.iscoroutine(principal):
+            principal.close()
+        if not isinstance(principal, str) or not principal.strip():
+            raise ValueError("Expected a nonempty verified project MCP principal.")
+        binding = hashlib.sha256(json.dumps([url, "principal", principal]).encode()).hexdigest()
+        return url, headers, binding
 
     def _new_project_server(self, url: str, headers: dict[str, str]) -> "MCPServer":
         server = MCPServer(
@@ -1287,14 +1310,14 @@ class MCPServer(_RunScopedToolSet):
         key = _run_connection_key(run_context)
         # Resolve BEFORE opening the transport's fresh-context owner task. It
         # must inherit the caller's identity, never a process service secret.
-        url, headers, fingerprint = self._project_target()
+        url, headers, binding = self._project_target()
         if handler is not None and run_context is not None:
             call_id = get_call_id()
             span = run_context._trace.get(call_id) if call_id else None
             if span is not None and getattr(span.runnable, "handler", None) is handler:
                 # Direct handler calls route as their current caller. A runnable invocation has
                 # already bound its gate to a route, which a pre-hook could have changed since.
-                if not getattr(span, "_binding", "").endswith(f"|project@{fingerprint}"):
+                if not getattr(span, "_binding", "").endswith(f"|project@{binding}"):
                     raise ValueError("The project MCP endpoint or caller changed during this tool call. Call it again.")
         if key is None:
             server = self._new_project_server(url, headers)
@@ -1303,7 +1326,9 @@ class MCPServer(_RunScopedToolSet):
             finally:
                 await server.close()
             return
-        entry = self._borrow(key, run_context, url, headers, fingerprint)
+        # A verified refresh keeps the decision but must retire the old authenticated connection.
+        credential = binding if self.project_principal is None else _project_credential(url, headers)
+        entry = self._borrow(key, run_context, url, headers, credential)
         try:
             yield entry.server
         finally:
@@ -2252,7 +2277,7 @@ class MCPServer(_RunScopedToolSet):
                 else None
             ),
         )
-        tool._project_service = self.service is not None
+        tool._project_service = self if self.service is not None else None
         return tool
 
     def _cached_tools(self, run_id: str | None) -> list[Runnable] | None:

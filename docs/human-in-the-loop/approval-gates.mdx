@@ -204,7 +204,9 @@ Rules:
 - A tool set's grant follows its current configuration. Switching tenants on a reused tool set or rotating a token in an MCP server's headers requires approval for the new configuration.
 - After upgrading, a grant stored under a plain runnable path requires fresh approval once, even for an application tool. Older records cannot identify the tool that received the grant. A gate that explicitly requests an older key can still use it when the key differs from the original runnable path.
 - A custom `ToolSet` that changes its public configuration inside `resolve()` can approve a single call. To offer session approval, keep runtime bookkeeping in private attributes, define a stable `_provider_identity()` that includes the tenant or backend, or set an explicit grant key.
-- A project MCP server's grant (`MCPServer(service="api")`) also follows the endpoint and the caller's credential, as its approvals do. It approves later calls made under the same credential, and a call made under another credential, a refreshed token of the same account included, asks again once.
+- A project MCP server's default grant follows the same endpoint and caller as its approvals.
+  A refreshed credential requires a new decision unless you configure a
+  [verified project identity](/agents/mcp#approvals-across-credential-refreshes).
 - `scope="call"` is the default and is what a bare `True` means. Other scopes (a user across sessions, an org) may be added later; they will be additive.
 
 ## Review before asking a person
@@ -309,10 +311,9 @@ the ID. For credentials that refresh, expose a stable, trusted account and user 
 object's `_provider_identity()` or your tool set's identity method. Include every field that changes
 who can act or the resource they can access. See [Snowflake MCP](/agents/tools#snowflake).
 
-For `MCPServer(service="api")`, the binding includes the resolved URL and authorization headers.
-A credential change can invalidate a pending approval even for the same user. Workers that rotate
-credentials on every request may be unable to resume a gated call. Verify the route and caller before
-issuing a new request.
+For `MCPServer(service="api")`, the default binding includes the resolved URL and authorization headers.
+If credentials rotate on every request, [configure a local verifier](/agents/mcp#approvals-across-credential-refreshes)
+that can confirm the same caller and scope, or keep credentials stable across the pause.
 
 When upgrading from a version that issued IDs without a provider binding, a tool-set or built-in
 call can ask again. An answer or `Cancel` for the old ID cannot settle the new card. Review or cancel
