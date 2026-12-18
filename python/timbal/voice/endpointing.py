@@ -189,9 +189,15 @@ class VadEndpointer:
         # _SPEECH_HISTORY_SECS. Lets the session corroborate STT partials with
         # real mic energy (hallucination veto for barge-ins).
         self._recent_speech: deque[float] = deque()
+        # A hold can outlive the barge-in window. Its two-frame speech check only needs these two stamps.
+        self._last_speech_frames: deque[float] = deque(maxlen=2)
+        self._started_at = 0.0
         self._last_frame_at = 0.0
         # Opt-in during-speech prediction. None keeps the silence-then-score path.
         self._predictor: Any = None
+        # Opt-in streaming audio model read through the pause (StreamingAudioTurnDetector).
+        self._anytime: Any = None
+        self._pause_id = 0
         self._resume_pending = False
         self.last_predictive = False
         """True when the commit just sent used the short during-speech confirmation."""
@@ -234,6 +240,18 @@ class VadEndpointer:
         """
         self._predictor = predictor
 
+    def attach_anytime(self, policy: Any) -> None:
+        """Read a streaming audio model through the pause instead of scoring it once.
+
+        ``policy`` is a :class:`~timbal.voice.turn_detection.StreamingAudioTurnDetector` (anything with its
+        ``anytime_*`` members). Each pause is read every ``anytime_poll_secs`` and committed at the first score above
+        ``anytime_threshold`` once the silence reaches ``anytime_min_silence_secs`` (the text-incomplete floor and the
+        patience floor still apply), or at ``anytime_max_silence_secs`` without one. Replaces the during-speech
+        predictor's early path and the speculative-generation score for those pauses. When the model gives no score
+        the pause falls back to the delay map.
+        """
+        self._anytime = policy
+
     async def start(self, *, sample_rate: int) -> None:
         """Load Silero (downloading/instantiating off the event loop) and arm.
 
@@ -247,6 +265,7 @@ class VadEndpointer:
 
             self._vad = SileroVad()
         await self._vad.start(sample_rate=sample_rate)
+        self._started_at = time.monotonic()
         self._started = True
 
     async def close(self) -> None:
@@ -271,6 +290,7 @@ class VadEndpointer:
         for p in probs:
             if p >= self.speech_threshold:
                 self._recent_speech.append(now)
+                self._last_speech_frames.append(now)
                 leaving_pause = self._silence_run > 0.0
                 self._speech_run += _FRAME_SECS
                 self._silence_run = 0.0
@@ -281,6 +301,8 @@ class VadEndpointer:
                 if self._speech_run >= self.SPEECH_RESUME_SECS:
                     had_pending = self._pending is not None and not self._pending.done()
                     self._cancel_pending()
+                    if self._anytime is not None:
+                        self._anytime.anytime_clear()
                     if self._resume_pending:
                         self._resume_pending = False
                         if self._predictor is not None:
@@ -343,6 +365,28 @@ class VadEndpointer:
             return None
         return self._recent_speech[-1]
 
+    def heard_speech_since(self, t: float, frames: int = 1) -> bool | None:
+        """Whether Silero called at least ``frames`` frames speech at or after monotonic time ``t``.
+
+        The last two speech frames are kept for the call, so long holds can still check their entire pause.
+        ``None`` when starved or when the requested history is unavailable.
+        """
+        now = time.monotonic()
+        if not self._started or now - self._last_frame_at > 1.0 or t < self._started_at:
+            return None
+        if frames in (1, 2):
+            return len(self._last_speech_frames) >= frames and self._last_speech_frames[-frames] >= t
+        if now - t > self._SPEECH_HISTORY_SECS:
+            return None
+        heard = 0
+        for stamp in reversed(self._recent_speech):
+            if stamp < t:
+                break
+            heard += 1
+            if heard >= frames:
+                return True
+        return False
+
     def speech_secs_in_window(self, window_secs: float) -> float | None:
         """Total Silero speech seconds in the trailing ``window_secs``.
 
@@ -373,11 +417,17 @@ class VadEndpointer:
     async def _run_endpoint(self) -> None:
         try:
             self.last_predictive = False
+            if self._anytime is not None:
+                # A new pause: a score that ended an earlier one no longer applies, whatever became of its commit.
+                self._pause_id += 1
+                self._anytime.anytime_clear()
             if not self._should_commit():
                 logger.debug("vad_endpoint_skipped", reason="session_gate")
                 return
             t0 = time.monotonic()
             silence_at_arm = self._silence_run
+            if self._anytime is not None and await self._run_anytime(t0, silence_at_arm):
+                return
             signals = None
             if self._predictor is not None:
                 signals = await self._predictor.signals()
@@ -472,20 +522,111 @@ class VadEndpointer:
                     logger.warning("vad_speculative_score_failed", error=str(e))
             if remaining > 0:
                 await asyncio.sleep(remaining)
-            if self._closed or not self._should_commit():
-                logger.debug("vad_endpoint_skipped", reason="session_gate_post_delay")
-                return
-            now = time.monotonic()
-            if now - self._last_commit_sent_at < self.min_commit_interval_secs:
-                logger.debug("vad_endpoint_skipped", reason="commit_interval")
-                return
-            self._last_commit_sent_at = now
-            self.last_predictive = early
-            logger.info("vad_endpoint_commit", p=round(p, 3), predictive=early)
-            if self._predictor is not None:
-                self._predictor.on_commit_sent()
-            await self._commit()
+            await self._send_commit(p, early=early)
         except asyncio.CancelledError:
             raise
         except Exception as e:
             logger.warning("vad_endpoint_failed", error=str(e))
+
+    async def _send_commit(self, p: float, *, early: bool) -> bool:
+        """Force the STT commit after the wait, unless the session or the commit interval says no."""
+        if self._closed or not self._should_commit():
+            logger.debug("vad_endpoint_skipped", reason="session_gate_post_delay")
+            return False
+        now = time.monotonic()
+        if now - self._last_commit_sent_at < self.min_commit_interval_secs:
+            logger.debug("vad_endpoint_skipped", reason="commit_interval")
+            return False
+        self._last_commit_sent_at = now
+        self.last_predictive = early
+        logger.info("vad_endpoint_commit", p=round(p, 3), predictive=early)
+        if self._predictor is not None:
+            self._predictor.on_commit_sent()
+        await self._commit()
+        return True
+
+    async def _run_anytime(self, t0: float, silence_at_arm: float) -> bool:
+        """The pause read by the streaming model (see :meth:`attach_anytime`). ``False``: no score, use the delay map."""
+        policy = self._anytime
+        p = await policy.anytime_score()
+        if p is None:
+            return False
+        p_text: float | None = None
+        if self._text_score is not None:
+            try:
+                p_text = await self._text_score()
+            except Exception as e:
+                logger.warning("vad_text_score_failed", error=str(e))
+        text_incomplete = p_text is not None and p_text < self.TEXT_INCOMPLETE_THRESHOLD
+        # Silence counted from the stop, as here; the delay map counts its delays from the stop, so its floors are
+        # ``stop + delay`` of silence (``silence_at_arm + delay`` without a predictor). The same floors here.
+        stop = self.stop_silence_secs if self._predictor is not None else silence_at_arm
+        start = policy.anytime_min_silence_secs
+        if text_incomplete:
+            # A mid-thought transcript gets time for its continuation.
+            start = max(start, stop + self.text_incomplete_delay_secs)
+        floor = self.patience_floor_secs
+        if floor is not None:
+            # Open number / spelling / code.
+            start = max(start, stop + floor)
+        cap = max(policy.anytime_max_silence_secs, start)
+        paused_at = t0 - silence_at_arm
+        threshold = policy.anytime_threshold
+        reads = 1
+        speculated = False
+        while True:
+            heard = time.monotonic() - paused_at
+            fired = p is not None and heard >= start - 1e-3 and p > threshold
+            if fired or heard >= cap - 1e-3:
+                break
+            if not speculated and p is not None and p > threshold and self._on_score is not None:
+                # The model already reads the pause as done, but the floor is not reached: what the delay map does
+                # with a confident score, a reply started early (speculative generation), here once per pause. Not
+                # under a text or patience floor: those pauses are not likely ends.
+                speculated = True
+                if start <= policy.anytime_min_silence_secs + 1e-9:
+                    try:
+                        await self._on_score(p, text_incomplete)
+                    except Exception as e:
+                        logger.warning("vad_speculative_score_failed", error=str(e))
+                    continue  # starting the reply took time: measure the pause again before waiting on
+            # Read every poll (an early crossing starts a speculative reply), right at the floor, and at the cap.
+            wait = min(policy.anytime_poll_secs, cap - heard)
+            if heard < start:
+                wait = min(wait, start - heard)
+            await asyncio.sleep(max(wait, 0.0))
+            p = await policy.anytime_score()
+            reads += 1
+            if p is None:
+                # The stream stopped reading (fell behind, failed): the delay map decides this pause, from now.
+                logger.info("vad_anytime_lost_score", silence_secs=round(time.monotonic() - paused_at, 3), reads=reads)
+                return False
+        # INFO on purpose, as vad_eou_score: once per pause, the whole decision.
+        logger.info(
+            "vad_eou_score",
+            p=None if p is None else round(p, 3),
+            driver="anytime",
+            fired=fired,
+            silence_secs=round(heard, 3),
+            min_silence_secs=round(start, 3),
+            max_silence_secs=round(cap, 3),
+            reads=reads,
+            p_text=round(p_text, 3) if p_text is not None else None,
+            text_incomplete_bump=text_incomplete and start > policy.anytime_min_silence_secs,
+            patience_floor_secs=None if floor is None else round(floor, 3),
+        )
+        if fired:
+            # Marked before the commit goes out: the commit can come back before _send_commit returns.
+            policy.anytime_fired(p)
+        pause_id = self._pause_id
+        try:
+            sent = await self._send_commit(p if p is not None else 0.0, early=False)
+        except BaseException:
+            # The commit failed or was cut: the next transcript is judged as any other, not on this score.
+            # A cancelled send can finish unwinding after the next pause has already fired.
+            if fired and self._pause_id == pause_id:
+                policy.anytime_clear()
+            raise
+        if not sent and fired:
+            policy.anytime_clear()  # no commit went out for that score to decide
+        return True

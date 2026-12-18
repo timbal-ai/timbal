@@ -24,6 +24,7 @@ import contextlib
 import dataclasses
 import json
 import os
+import time
 from collections.abc import AsyncIterator
 from typing import Any
 from urllib.parse import urlencode
@@ -892,6 +893,7 @@ class DeepgramNovaSTT(_DeepgramSTTBase):
     def __init__(self, api_key: str | SecretStr | None = None) -> None:
         super().__init__(api_key)
         self._segments: list[str] = []
+        self._empty_answer_at = 0.0
         # ``(words, language)`` of the longest final segment of the utterance being put together. Nova reports
         # a language per segment with ``language="multi"``, and a longer segment is the better guess.
         self._segment_language: tuple[int, str] | None = None
@@ -953,6 +955,12 @@ class DeepgramNovaSTT(_DeepgramSTTBase):
         self._segments, self._segment_language = [], None
         return TranscriptEvent(type="committed", text=utterance, language=language)
 
+    @property
+    def last_empty_answer_at(self) -> float | None:
+        """Monotonic time of the last commit request Nova finalized with no words, passed on as no commit: a pause
+        score fired before it ended a pause that got no commit, and decides no later one."""
+        return self._empty_answer_at or None
+
     async def commit(self) -> None:
         """Force-finalize whatever Deepgram is holding (VAD endpointing path)."""
         await self._flush_audio()
@@ -980,6 +988,8 @@ class DeepgramNovaSTT(_DeepgramSTTBase):
             # (from_finalize) also arrives as is_final and must flush too.
             if (speech_final or msg.get("from_finalize")) and self._segments:
                 await self._queue.put(self._take_utterance())
+            elif msg.get("from_finalize"):
+                self._empty_answer_at = time.monotonic()  # a Finalize with no words: nothing to pass on
             return
         if mt == "UtteranceEnd":
             # Only reachable when the caller opted into utterance_end_ms.

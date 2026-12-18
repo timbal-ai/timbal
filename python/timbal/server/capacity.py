@@ -126,6 +126,10 @@ _DETECTOR_PROFILES = {
     "local": "audio_eou",
     "audio": "audio_eou",
     "smart_turn": "audio_eou",
+    # Not measured: turn-1-mini steps every 160 ms of every call (~1.5% of a core, off the loop) and reads each
+    # pause a few times, against Smart Turn's ~100 ms per pause; priced as Smart Turn until the harness runs it.
+    "local_streaming": "audio_eou",
+    "streaming": "audio_eou",
     "lexical": "text_eou",
     "semantic": "text_eou",
     "punctuation": "text_eou",

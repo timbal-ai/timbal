@@ -188,6 +188,108 @@ _LETTER_SAYINGS = frozenset({("ni", "jota")})
 _DOUBLE = "double"
 
 
+# Spoken numbers past nine (English, Spanish, Catalan): a number dictated in groups ("six one two, twenty-three")
+# ends a group on them. Only for :func:`ends_in_number`; "once" and "deu" are words too, which costs that sentence
+# an early end, never a cut.
+_SPOKEN_GROUP_WORDS = frozenset(
+    {
+        "ten", "eleven", "twelve", "thirteen", "fourteen", "fifteen", "sixteen", "seventeen", "eighteen",
+        "nineteen", "twenty", "thirty", "forty", "fifty", "sixty", "seventy", "eighty", "ninety", "hundred",
+        "thousand", "oh", "double", "triple",
+        "diez", "once", "doce", "trece", "catorce", "quince", "dieciséis", "dieciseis", "diecisiete", "dieciocho",
+        "diecinueve", "veinte", "treinta", "cuarenta", "cincuenta", "sesenta", "setenta", "ochenta", "noventa",
+        "cien", "ciento", "mil",
+        "deu", "onze", "dotze", "tretze", "catorze", "quinze", "setze", "disset", "divuit", "dinou", "vint",
+        "trenta", "quaranta", "cinquanta", "seixanta", "setanta", "vuitanta", "noranta", "cent",
+    }
+)  # fmt: skip
+
+
+def ends_in_number(text: str) -> bool:
+    """The last word is a number (digits, or spoken: English, Spanish, Catalan, ``u`` included) or a lone letter.
+
+    Wider than :func:`entity_capture`, which needs two digits and knows them up to nine: the first digit or letter
+    of a code dictated one at a time ("My PIN is 4.", "The code is seven") and a group said as one number ("six
+    one two, twenty") end a sentence too. A trailing filler does not hide it ("My PIN is 4, um."). For decisions
+    that only ever wait longer on it.
+    """
+    raw = _strip_trailing_hesitation((text or "").strip())
+    tokens = _TOKEN_RE.findall(raw)
+    if not tokens:
+        return False
+    last = tokens[-1].strip(".,;:!?¿¡\"'()").lower()
+    if not last:
+        return False
+    asked = raw.endswith(("?", "!"))
+    if any(c.isdigit() for c in last):
+        # Digits are dictated even with a rising tone ("My PIN is 4?"), not in a question that asks something
+        # ("What's the status of order 1001?", "¿Dónde está el pedido 1001?").
+        return not (asked and _opens_a_question(raw))
+    if asked:
+        return False  # "Which one?", "Is it seven?": asked, not dictated
+    if not _dictated_word(last):
+        return False
+    # A number word is also a word ("The blue one.", "We're all set.", "Just once."): dictated when it stands alone
+    # ("Six."), follows another number or letter ("six one two", "J O"), or what a number is said after ("The code
+    # is seven", "telèfon: sis", "cuarenta y dos").
+    if len(tokens) == 1:
+        return True
+    prev = tokens[-2].strip(".,;:!?¿¡\"'()").lower()
+    return tokens[-2].endswith(":") or any(c.isdigit() for c in prev) or _dictated_word(prev) or prev in _NUMBER_CUES
+
+
+# How a question opens: a question word or an auxiliary first. Only for :func:`ends_in_number`.
+_QUESTION_OPENERS = frozenset(
+    {
+        "what", "what's", "whats", "where", "where's", "when", "which", "who", "whose", "how", "why", "is", "are",
+        "was", "can", "could", "do", "does", "did", "will", "would", "have", "has", "may", "should",
+        "qué", "que", "cuál", "cual", "cuándo", "dónde", "donde", "cómo", "como", "quién", "cuánto", "cuánta",
+        "cuántos", "puede", "puedes", "podría", "hay", "tiene", "tienen", "está", "es",
+        "què", "quin", "quina", "quan", "on", "com", "qui", "quant", "pot", "pots", "podria", "hi", "té", "teniu",
+        "està",
+    }
+)  # fmt: skip
+
+
+def _opens_a_question(text: str) -> bool:
+    """The last sentence of ``text`` opens with a question word or an auxiliary ("What's…?", "¿Dónde…?")."""
+    sentence = re.split(r"(?<=[.!?])\s+", text.strip())[-1]
+    if sentence.startswith("¿"):
+        return True
+    tokens = _TOKEN_RE.findall(sentence)
+    return bool(tokens) and tokens[0].strip(".,;:!?¿¡\"'()").lower() in _QUESTION_OPENERS
+
+
+# What a number is said after. Only for :func:`ends_in_number`.
+_NUMBER_CUES = frozenset(
+    {
+        "is", "are", "was", "es", "son", "era", "és", "són", "and", "y", "i", "number", "numbers", "pin", "code",
+        "zip", "account", "phone", "extension", "digits", "número", "numero", "código", "cuenta", "teléfono",
+        "extensión", "dígitos", "codi", "compte", "telèfon", "telefon", "dígits",
+        # a date being given ("Third of March, nineteen")
+        "january", "february", "march", "april", "may", "june", "july", "august", "september", "october",
+        "november", "december", "enero", "febrero", "marzo", "mayo", "junio", "julio", "agosto", "septiembre",
+        "setiembre", "octubre", "noviembre", "diciembre", "gener", "febrer", "març", "maig", "juny", "juliol",
+        "agost", "setembre", "novembre", "desembre",
+    }
+)  # fmt: skip
+
+
+def _dictated_word(token: str) -> bool:
+    """A spoken digit or number, or a lone letter: "twenty-three", "vint-i-tres", "veintitrés", "u", "B"."""
+    if len(token) == 1 or token == "u":
+        return True
+    parts = [p for p in token.replace("-", " ").split() if p]
+    return any(
+        p in _NUMBER_WORDS
+        or p in _SPOKEN_GROUP_WORDS
+        or p.startswith(("veinti", "dieci"))
+        or p.endswith(("ientos", "ientas", "cents", "centes"))  # "quinientos", "tres-cents"
+        or p in ("million", "millions", "millón", "millones", "milió", "milions", "billion")
+        for p in parts[-1:]
+    )
+
+
 def entity_capture(text: str) -> str | None:
     """``"digits"`` / ``"spelling"`` / ``"email"`` / ``"code"`` when ``text`` ends in an open entity.
 

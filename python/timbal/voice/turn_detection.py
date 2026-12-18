@@ -31,12 +31,14 @@ deprecated text-classifier ONNX models.
 
 from __future__ import annotations
 
+import contextvars
 import copy
 import math
 import re
 import unicodedata
 from abc import ABC, abstractmethod
 from collections import deque
+from dataclasses import dataclass
 from difflib import SequenceMatcher
 from enum import StrEnum
 from typing import TYPE_CHECKING, Any
@@ -95,6 +97,12 @@ class TurnState(BaseModel):
     """Session is debouncing an incomplete commit (:attr:`CommitAction.HOLD`)."""
     assistant_asked: bool = False
     """The assistant's last spoken line ends in a question: "sí" / "okay" now answer it."""
+    answers_commit_request: bool | None = None
+    """The commit being decided answers a commit request sent since the previous commit (an endpoint the session
+    asked for), or not (one the provider made by itself). ``None``: not known."""
+    empty_answer_at: float | None = None
+    """Monotonic time the transcriber last answered a commit request with nothing and passed on no commit
+    (``last_empty_answer_at``: Scribe, Nova, OpenAI). ``None``: never, or not known."""
 
 
 class PartialDecision(StrEnum):
@@ -123,6 +131,10 @@ class CommitDecision(BaseModel):
     """Why, for debug logs ("echo", "refinement", "continuation", "hold", ...)."""
     hold_timeout_secs: float | None = None
     """Optional per-decision override for how long the session may HOLD."""
+    release_on_audio_eou: bool = False
+    """A HOLD the audio model called unfinished: the session may end it early once a streaming audio model reads the
+    pause as the end of the turn (:class:`StreamingAudioTurnDetector`). Never set on a hold the text asked for, on a
+    transcript that reads mid-thought, or on a number being dictated."""
 
 
 class TurnDetector(ABC):
@@ -596,6 +608,217 @@ def _ends_with_correction_marker(text: str) -> bool:
         return False
     tail = " ".join(_WORD_RE.findall(m.group("tail"))).lower()
     return tail in _CORRECTION_MARKERS
+
+
+# For the early release of a hold only (:class:`StreamingAudioTurnDetector`), where a false hit costs the hold's
+# full wait and a miss ends the turn on a caller who is not done. Read on the words alone: a period an STT puts after
+# a pause makes any fragment look finished to the text tiers.
+#
+# Words a sentence does not end on ("I want to go to the.", "Quiero ir a la.", "I live at.", "john dot."): articles,
+# possessives, conjunctions, prepositions, the words of an email being spelled. Narrower than ``_DANGLING_TOKENS``,
+# whose "you" / "it" end "Thank you." and "That's it.". Not read on a question ("Where are you from?").
+_UNFINISHED_LAST_WORDS = frozenset(
+    {
+        # English
+        "the", "a", "an", "my", "your", "our", "their", "its", "and", "or", "but", "because", "if", "than",
+        "of", "to", "for", "with", "from", "into", "about", "at", "by", "in", "on", "dot", "underscore", "dash",
+        # Spanish
+        "el", "la", "los", "las", "un", "unos", "unas", "mi", "mis", "tu", "tus", "su", "sus", "y", "e", "o",
+        "pero", "porque", "que", "si", "de", "del", "al", "para", "por", "con", "sin", "en", "arroba", "punto",
+        "guion", "barra",
+        # Catalan
+        "els", "les", "dels", "als", "per", "amb", "però", "perquè", "punt",
+    }
+)  # fmt: skip
+# A sentence that ends on its verb "to be" is a preamble ("My number is.", "Mi número es.", "El meu telèfon és."),
+# unless a pronoun or adverb is its subject ("Here it is.", "Así es.", "Això és.").
+_COPULAS = frozenset({"is", "are", "was", "were", "es", "son", "era", "eran", "fue", "és", "són", "eren"})
+_COPULA_SUBJECTS = frozenset(
+    {
+        "it", "that", "this", "there", "here", "he", "she", "they", "we", "you", "i", "so", "not", "eso", "esto",
+        "ello", "lo", "así", "aquí", "ahí", "allí", "no", "también", "tampoco", "això", "açò", "allò", "així", "ell",
+        "ella", "ells", "elles", "també", "tampoc", "ho",
+    }
+)  # fmt: skip
+# Asking for time, anywhere in the last sentence ("Wait a second.", "One moment, please.", "Un momento, por favor.",
+# "Wait, let me check my calendar."): the caller is not done, even when it is a sentence of its own.
+_WAIT_PHRASES = frozenset(
+    {
+        "wait", "hold on", "hang on", "one sec", "one second", "one moment", "one minute", "a sec", "a second",
+        "a moment", "a minute", "bear with me", "let me check", "let me see", "let me think", "let me look",
+        "let me find", "let me grab", "let me get",
+        "espera", "espere", "esperá", "esperad", "un momento", "un momentito", "un segundo", "un segundito",
+        "un minuto", "un minutito", "dame un", "deme un", "déjame", "déjeme", "a ver",
+        "esperi", "un moment", "un momentet", "un segon", "un segonet", "un minut", "deixa m", "deixi m", "a veure",
+    }
+)  # fmt: skip
+# A last clause that only opens what comes next ("Actually.", "So.", "Okay, so.", "And then."): the rest is coming.
+_OPENER_CLAUSES = frozenset(
+    {
+        "actually", "so", "well", "and", "and then", "but", "also", "and also", "bueno", "pues", "entonces",
+        "y", "y luego", "y también", "pero", "doncs", "llavors", "i", "i després", "però", "també",
+        # and a bare request for time ("Momento.")
+        "momento", "momentito", "momentet",
+    }
+)  # fmt: skip
+# A last clause of helper words only, a request or a want with nothing yet asked for ("Can you.", "Could you
+# please.", "Hi, I'd like.", "Let me.", "I just.", "Sí, quiero.", "Bon dia, voldria."). A trailing "please" is not a
+# word of its own here. Answers made of them are not: "Just me.", and a clause that is exactly a pronoun and a modal
+# whose verb is understood ("Yes, I can.", "We will."; not "I'd." or "And I would."), when nothing but answers or
+# greetings come before it ("So, I would." is "So I would.").
+_HELPER_WORDS = frozenset(
+    {
+        "can", "could", "would", "will", "should", "may", "might", "must", "shall", "you", "i", "we", "d", "ll",
+        "like", "let", "me", "us", "just", "want", "need", "wanna", "gonna", "to", "also", "and", "so",
+        "quiero", "quisiera", "gustaría", "puede", "puedes", "podría", "podrías", "necesito", "y", "también",
+        "vull", "voldria", "podria", "podries", "pots", "pot", "necessito", "m", "agradaria",
+    }
+)  # fmt: skip
+_ANSWER_MODALS = frozenset({"can", "could", "would", "will", "should", "may", "might", "must", "shall"})
+_SUBJECT_PRONOUNS = frozenset({"i", "you", "we"})
+_HELPER_ANSWERS = frozenset({"me", "just me", "us", "just us"})
+_GREETINGS = frozenset(
+    {
+        "hi", "hello", "hey", "good morning", "good afternoon", "good evening", "hola", "buenas", "buenos días",
+        "buenos dias", "buenas tardes", "buenas noches", "bon dia", "bona tarda", "bona nit", "ei",
+    }
+)  # fmt: skip
+_PLEASE_RE = re.compile(r"[\s,]*\b(?:please|por favor|si us plau|sisplau)\W*$", re.IGNORECASE)
+# A short sentence that names what is about to be given ("My phone number.", "Mi correo.", "El meu codi.").
+_ENTITY_NOUNS = frozenset(
+    {
+        "number", "email", "address", "name", "code", "pin", "zip", "postcode", "account", "phone", "número",
+        "correo", "dirección", "nombre", "código", "teléfono", "cuenta", "telèfon", "correu", "adreça", "nom", "codi",
+        "compte", "dni", "nie",
+    }
+)  # fmt: skip
+_SAYING_VERBS = frozenset({"think", "thought", "said", "say", "know", "believe", "guess", "hope", "mean", "sure"})
+# An email being given ("My email is john.", "Mi correo es juan."): after "is", unfinished until its ending, unless
+# what follows is a verdict on it ("My email is correct.").
+_EMAIL_NAMES = frozenset({"email", "mail", "correo", "correu", "e"})
+_EMAIL_NOT_GIVEN = frozenset({"not", "no", "being", "still", "already", "also"})  # "My email is not working."
+_EMAIL_IS = frozenset({"is", "es", "és", "was", "era"})
+_EMAIL_VERDICTS = frozenset(
+    {
+        "correct", "right", "fine", "same", "wrong", "different", "ok", "okay", "changed", "file", "correcto",
+        "correcta", "correcte", "bien", "bé", "igual", "mismo", "misma", "mateix", "mateixa", "diferente", "diferent",
+        "incorrecto", "incorrecte", "malament", "mal",
+    }
+)  # fmt: skip
+# An email being spelled out ("john at gmail.", "juan arroba gmail."): unfinished until it reaches its ending.
+_EMAIL_CUES = frozenset(
+    {"email", "mail", "correo", "correu", "arroba", "gmail", "hotmail", "yahoo", "outlook", "icloud"}
+)
+_EMAIL_ENDINGS = frozenset(
+    {"com", "net", "org", "es", "cat", "eu", "io", "co", "uk", "edu", "gov", "info", "biz", "me", "de", "fr", "it"}
+)
+# A letter spelled by a word ("S as in Sam.", "S de Sevilla.", "B for boy."): more letters are coming.
+_SPELLED_LETTER_RE = re.compile(r"(?:^| )[a-z] (?:as in|like in|for|de|com|como) \S+ $")
+# Fillers after a comma that end a fragment ("I want to, like.", "Quiero ir a, este."): read without them too.
+_RELEASE_FILLERS = frozenset({"like", "you know", "este", "esto", "pues", "bueno", "eh", "em", "mm", "doncs", "bé"})
+
+
+def _release_core(text: str) -> str:
+    """``text`` without trailing fillers (hesitations, and ``_RELEASE_FILLERS`` after a comma)."""
+    from .entity_patience import _strip_trailing_hesitation
+
+    t = _strip_trailing_hesitation(text.strip()) or text.strip()
+    while True:
+        m = re.match(r"^(?P<head>.*\S)\s*,\s*(?P<tail>[^,]+?)[.!…]*$", t, re.DOTALL)
+        if m is None or " ".join(w.lower() for w in _WORD_RE.findall(m.group("tail"))) not in _RELEASE_FILLERS:
+            return t
+        t = _strip_trailing_hesitation(m.group("head")) or m.group("head")
+
+
+# Taking back what was said, as a clause of its own after other words ("…447, sorry.", "Send it Monday, I mean."):
+# not a bare "Sorry." or "I'm sorry.", which are whole turns, nor "Sorry?".
+_CORRECTION_CLAUSES = frozenset(
+    {
+        "sorry", "actually", "i mean", "scratch that", "my bad", "perdón", "perdona", "perdone", "digo", "o sea",
+        "mejor dicho", "perdó", "vull dir", "o sigui", "no", "no no",
+    }
+)  # fmt: skip
+# ...but a "no" or an apology is part of the answer when everything said before it is an answer alone ("Oh, sorry.",
+# "Uh, no.", "Bueno, no.", "Sorry, no.", "Not really, no."). Not after content, digits included ("Send it Monday.
+# Uh, no.", "Uh, 447, no."), and never a clause that announces what follows ("No, I mean.").
+_ANSWER_CORRECTIONS = frozenset({"no", "no no", "sorry", "perdón", "perdona", "perdone", "perdó"})
+_ANSWER_CLAUSES = frozenset(
+    {
+        "oh", "ah", "uh", "um", "eh", "er", "erm", "hmm", "mm", "well", "yes", "yeah", "yep", "no", "nope", "okay",
+        "ok", "sorry", "oh sorry", "bueno", "pues", "vale", "sí", "si", "ay", "uy", "vaya", "perdón",
+        "perdona", "doncs", "bé", "d acord", "vaja", "ui", "perdó", "no no",
+        "not really", "not at all", "i don t think so", "i don t think", "no thanks", "creo que no", "no creo",
+        "para nada", "crec que no", "no ho crec", "gens",
+    }
+)  # fmt: skip
+
+
+def _reads_unfinished(text: str) -> bool:
+    """``text`` stops mid-thought, asks for time, or takes back what was said (see above)."""
+    # "My number's." is "My number is.".
+    stripped = re.sub(r"(?<=[^\W\d_])['’]s\b", " is", text.strip())
+    words = [w.lower() for w in _WORD_RE.findall(stripped)]
+    if not words:
+        return False
+    sentence = re.split(r"(?<=[.!?¿¡])\s+", stripped)[-1]
+    norm = " " + " ".join(w.lower() for w in _WORD_RE.findall(sentence)) + " "
+    if any(f" {p} " in norm for p in _WAIT_PHRASES):
+        return True
+    if stripped.endswith(("?", "？")):
+        return False
+    if words[-1] in _UNFINISHED_LAST_WORDS:
+        return True
+    sent = norm.split()
+    if _SPELLED_LETTER_RE.search(norm):
+        return True
+    if (any(w in _EMAIL_CUES for w in sent) or "@" in sentence) and sent and sent[-1] not in _EMAIL_ENDINGS:
+        if "at" in sent or "arroba" in sent or "@" in sentence:
+            return True
+    named = next(
+        (i for i, w in enumerate(sent) if w in _EMAIL_NAMES and (w != "e" or sent[i + 1 : i + 2] == ["mail"])), None
+    )
+    if named is not None:
+        rest = sent[named + 1 :]
+        k = next((j for j, w in enumerate(rest) if w in _EMAIL_IS), None)
+        if (
+            k is not None
+            and len(rest) > k + 1
+            and rest[k + 1] not in _EMAIL_NOT_GIVEN
+            and sent[-1] not in _EMAIL_ENDINGS | _EMAIL_VERDICTS
+        ):
+            return True
+    if len(sent) <= 5 and sent and sent[-1] in _ENTITY_NOUNS:
+        return True
+    if words[-1] == "that" and len(words) >= 2 and words[-2] in _SAYING_VERBS:
+        return True
+    # Every clause of the text, digits included: an answer's words count as one only after answers or greetings,
+    # in any sentence ("So. I would." is a held "So." with "I would." merged into it).
+    asked = [
+        " ".join(re.findall(r"[^\W_]+", c.lower()))
+        for c in re.split(r"[.!?¿¡,;:]+", _PLEASE_RE.sub("", stripped))
+        if re.search(r"[^\W_]", c)
+    ]
+    helpers = asked[-1].split() if asked else []
+    if helpers and all(w in _HELPER_WORDS for w in helpers):
+        answer = " ".join(helpers) in _HELPER_ANSWERS or (
+            len(helpers) == 2 and helpers[0] in _SUBJECT_PRONOUNS and helpers[1] in _ANSWER_MODALS
+        )
+        if not answer or not all(c in _ANSWER_CLAUSES or c in _GREETINGS for c in asked[:-1]):
+            return True
+    if words[-1] in _COPULAS and (len(words) < 2 or words[-2] not in _COPULA_SUBJECTS):
+        return True
+    # Digits make a clause too ("447, sorry.").
+    clauses = [c for c in re.split(r"[.!,;:]+", stripped) if re.search(r"[^\W_]", c)]
+    last = " ".join(w.lower() for w in _WORD_RE.findall(clauses[-1])) if clauses else ""
+    if last in _OPENER_CLAUSES:
+        return True
+    if len(clauses) < 2 or last not in _CORRECTION_CLAUSES:
+        return False
+    # Everything before it, digits included: answers alone make a "no" or an apology part of the answer.
+    before = [
+        " ".join(re.findall(r"[^\W_]+", c.lower())) for c in re.split(r"[.!,;:]+", stripped) if re.search(r"[^\W_]", c)
+    ][:-1]
+    return not (last in _ANSWER_CORRECTIONS and before and all(c in _ANSWER_CLAUSES for c in before))
 
 
 _TERMINAL_END_CHARS = frozenset(".?!。？！")
@@ -1736,6 +1959,13 @@ class LocalAudioTurnDetector(HeuristicTurnDetector):
             logger.warning("audio_eou_predict_failed", error=str(e))
             return None
 
+    async def _score_commit_audio(self) -> float | None:
+        """``P(complete)`` for the committed turn's audio, or ``None`` when there is too little to score (< ~0.5s)."""
+        pcm = self._recent_pcm()
+        if len(pcm) < self._sample_rate:
+            return None
+        return await self.audio_eou.predict_complete(pcm, sample_rate=self._sample_rate)
+
     async def on_committed(self, text: str, state: TurnState) -> CommitDecision:
         decision = await super().on_committed(text, state)
         if decision.action is CommitAction.IGNORE:
@@ -1791,8 +2021,12 @@ class LocalAudioTurnDetector(HeuristicTurnDetector):
         if decision.action not in (CommitAction.NEW_TURN, CommitAction.HOLD):
             return decision
         candidate = decision.text or text
-        pcm = self._recent_pcm()
-        if len(pcm) < self._sample_rate:  # < ~0.5s of audio — not enough signal
+        try:
+            p = await self._score_commit_audio()
+        except Exception as e:
+            logger.warning("audio_eou_predict_failed", error=str(e))
+            return decision
+        if p is None:  # < ~0.5s of audio — not enough signal
             # Parent HOLD stands; but don't let a NEW_TURN through unchecked —
             # score the text lexically so an incomplete fast commit still HOLDs.
             if decision.action is not CommitAction.NEW_TURN:
@@ -1806,11 +2040,6 @@ class LocalAudioTurnDetector(HeuristicTurnDetector):
                 reason="audio_short_lexical_hold",
                 hold_timeout_secs=self.hold_timeout_secs,
             )
-        try:
-            p = await self.audio_eou.predict_complete(pcm, sample_rate=self._sample_rate)
-        except Exception as e:
-            logger.warning("audio_eou_predict_failed", error=str(e))
-            return decision
         # INFO on purpose: the score is the whole point of "local" mode and
         # fires at most once per STT commit — without it there is no way to
         # tell "model said complete" apart from "hold expired" in server logs.
@@ -1913,6 +2142,252 @@ class LocalAudioTurnDetector(HeuristicTurnDetector):
         )
 
 
+@dataclass
+class _StreamingCommit:
+    fired: float | None  # the score that ended this commit's pause, until read
+
+
+_STREAMING_COMMIT: contextvars.ContextVar[_StreamingCommit | None] = contextvars.ContextVar(
+    "timbal_streaming_commit", default=None
+)
+
+
+class StreamingAudioTurnDetector(LocalAudioTurnDetector):
+    """turn-1-mini read while the pause grows, instead of Smart Turn scored once (``turn_detector="local_streaming"``).
+
+    Prototype, off unless named. :class:`~timbal.voice.turn_mini.TurnMiniStream` hears every mic chunk and can be read
+    at any time. The VAD endpointer (:meth:`~timbal.voice.endpointing.VadEndpointer.attach_anytime`) reads it every
+    :attr:`anytime_poll_secs` once the caller stops, and commits at the first reading above
+    :attr:`completion_threshold` once the pause has lasted :attr:`anytime_min_silence_secs`, or at
+    :attr:`anytime_max_silence_secs` without one. The commit is then decided as in :class:`LocalAudioTurnDetector`, on
+    the score that ended the pause, with two shorter holds. A hold the audio called unfinished, on a transcript that does
+    not read mid-thought and is not a number being dictated, ends as soon as a later reading crosses the threshold
+    (``CommitDecision.release_on_audio_eou``) while the caller stays quiet.
+
+    Pauses the stream reads ignore the endpointer's delay map (``min_delay_secs`` / ``max_delay_secs``); its text and
+    patience floors still apply. They are the endpointer's, for the commits it forces: a commit the provider made by
+    itself is decided on the stream's reading when it arrives, as ``local`` decides it on Smart Turn's.
+
+    Defaults were picked on LiveKit's eot-bench (English and Spanish) with Scribe live text, one setting for both
+    languages: 4.7% / 4.8% of mid-turn pauses cut, mean wait 1094 / 881 ms, against 6.7% / 9.2% and 1291 / 882 ms for
+    Smart Turn scored once as shipped. Without the model (no ``timbal[voice]``, a failed load) the detector decides on
+    the text, like ``local`` without Smart Turn.
+    """
+
+    completion_threshold: float = 0.55
+    DEFAULT_HOLD_TIMEOUT_SECS = 2.25
+    TEXT_COMPLETE_HOLD_TIMEOUT_SECS = 0.8
+    ANYTIME_MIN_SILENCE_SECS = 0.5
+    """The endpointer forces no commit before this much silence, however sure the model is: 0.5s left 4.7% of
+    eot-bench's English pauses cut; ending sooner is where the cut-offs come from. (A commit the provider makes by
+    itself is decided when it arrives.)"""
+    ANYTIME_MAX_SILENCE_SECS = 1.0
+    """Commit anyway after this much silence; the hold tiers decide from there."""
+    ANYTIME_POLL_SECS = 0.08
+    """How often a pause is read (each read is one model step, about 2.4 ms of CPU)."""
+    streams_audio_eou = True
+
+    def __init__(
+        self,
+        audio_eou: AudioEouModel | None = None,
+        *,
+        anytime_min_silence_secs: float | None = None,
+        anytime_max_silence_secs: float | None = None,
+        anytime_poll_secs: float | None = None,
+        **kwargs: Any,
+    ) -> None:
+        if audio_eou is not None and not callable(getattr(audio_eou, "stream", None)):
+            raise TypeError(
+                f"StreamingAudioTurnDetector needs a streaming model with .stream(sample_rate) (turn-1-mini), "
+                f"not {type(audio_eou).__name__}; use LocalAudioTurnDetector for a window scorer"
+            )
+        super().__init__(audio_eou=audio_eou, **kwargs)
+        # What the detector was built with. ``audio_eou`` is this instance's working copy: start() clears it when the
+        # model cannot load, and that must not reach the sessions cloned from it later (warmup starts the configured
+        # instance itself).
+        self._configured_audio_eou = audio_eou
+        self._text_memo: tuple[str, float] | None = None
+        self.anytime_min_silence_secs = (
+            anytime_min_silence_secs if anytime_min_silence_secs is not None else self.ANYTIME_MIN_SILENCE_SECS
+        )
+        self.anytime_max_silence_secs = (
+            anytime_max_silence_secs if anytime_max_silence_secs is not None else self.ANYTIME_MAX_SILENCE_SECS
+        )
+        self.anytime_poll_secs = anytime_poll_secs if anytime_poll_secs is not None else self.ANYTIME_POLL_SECS
+        self._stream: Any = None
+
+    @property
+    def anytime_threshold(self) -> float:
+        return self.completion_threshold
+
+    def clone(self) -> StreamingAudioTurnDetector:
+        cloned = type(self)(
+            audio_eou=self._configured_audio_eou,
+            anytime_min_silence_secs=self.anytime_min_silence_secs,
+            anytime_max_silence_secs=self.anytime_max_silence_secs,
+            anytime_poll_secs=self.anytime_poll_secs,
+            completion_threshold=self.completion_threshold,
+            hold_timeout_secs=self.hold_timeout_secs,
+            text_complete_hold_timeout_secs=self.text_complete_hold_timeout_secs,
+            text_incomplete_hold_timeout_secs=self.text_incomplete_hold_timeout_secs,
+            fallback_text_eou=self.fallback_text_eou,
+        )
+        cloned.ignore_backchannels = self.ignore_backchannels
+        return cloned
+
+    async def start(self, config: AudioInputConfig) -> None:
+        model, self.audio_eou = self._configured_audio_eou, None
+        # Audio settings and the text model, exactly as ``local`` (a text model that fails raises as it does there).
+        await super().start(config)
+        if model is None:
+            return
+        try:
+            await model.start(sample_rate=self._sample_rate)
+            stream = model.stream(self._sample_rate)
+        except Exception as e:
+            # A model that cannot load must not take the call down: decide on the text instead.
+            logger.warning("turn_mini_unavailable", error=str(e))
+            return
+        self.audio_eou, self._stream = model, stream
+
+    async def close(self) -> None:
+        stream, self._stream = self._stream, None
+        try:
+            if stream is not None:
+                await stream.close()
+        finally:
+            await super().close()
+
+    async def effective_text_eou(self, text: str) -> float:
+        # One entry: a commit's decision asks twice for the same transcript (the base tiers, then the release).
+        memo = self._text_memo
+        if memo is not None and memo[0] == text:
+            return memo[1]
+        p = await super().effective_text_eou(text)
+        self._text_memo = (text, p)
+        return p
+
+    def push_audio(self, chunk: bytes) -> None:
+        # Not the base class's window buffer: every score here comes from the stream.
+        if self._stream is not None and chunk:
+            self._stream.push(chunk)
+
+    def caller_turn_taken(self) -> None:
+        super().caller_turn_taken()
+        self.anytime_clear()
+
+    async def anytime_score(self) -> float | None:
+        """The model's ``P(end of turn)`` now, or ``None`` when it is not running."""
+        if self._stream is None:
+            return None
+        return await self._stream.score_now()
+
+    def anytime_fired(self, p: float) -> None:
+        """The endpointer ended a pause on ``p``: the commit it sent is decided on that score."""
+        if self._stream is not None:
+            self._stream.mark_fired(p)
+
+    def anytime_clear(self) -> None:
+        """The caller spoke again (or the turn was taken): a pending endpoint score no longer applies."""
+        if self._stream is not None:
+            self._stream.clear_fired()
+
+    async def audio_says_done(self, silence_secs: float) -> bool:
+        """Whether a hold the audio called unfinished may end now: a reading above the threshold, in a long enough pause."""
+        if silence_secs < self.anytime_min_silence_secs:
+            return False
+        p = await self.anytime_score()
+        return p is not None and p > self.completion_threshold
+
+    async def score_recent_audio(self) -> float | None:
+        if self._stream is None:
+            return None
+        return await self._stream.score_now()
+
+    async def _score_commit_audio(self) -> float | None:
+        if self._stream is None:
+            return None
+        commit = _STREAMING_COMMIT.get()
+        fired = None
+        if commit is not None:
+            fired, commit.fired = commit.fired, None
+        now = await self._stream.score_now()
+        if fired is not None:
+            # The endpointer applied the floors before it fired.
+            return max(fired, now) if now is not None else fired
+        return now
+
+    async def on_committed(self, text: str, state: TurnState) -> CommitDecision:
+        # Whatever the decision, the score that ended this commit's pause is used here or not at all. Per commit (a
+        # context variable, not the detector): two commits decided at once each read their own.
+        # The score that ended a pause stands for the commit that answers its request: a commit the provider made
+        # by itself meanwhile leaves it to that answer.
+        fired = None
+        if self._stream is not None and state.answers_commit_request is not False:
+            # Not one fired before a request the transcriber answered with nothing: that pause got no commit.
+            fired = self._stream.take_fired(answered_empty_at=state.empty_answer_at)
+        token = _STREAMING_COMMIT.set(_StreamingCommit(fired=fired))
+        try:
+            decision = await super().on_committed(text, state)
+        finally:
+            _STREAMING_COMMIT.reset(token)
+        if decision.action is not CommitAction.HOLD or decision.reason not in (
+            "audio_hold",
+            "audio_hold_text_complete",
+        ):
+            return decision
+        held = decision.text or text
+        from .entity_patience import ends_in_number, entity_capture
+
+        # The release rules below read the words, and a trailing filler ("…447. Sorry, um.", "I would like to, um.")
+        # is not one: each also reads them without it. (Only for the release: with confident audio the base decides
+        # on the raw text, as ``local`` does.) They read the commit's own words too: a refinement can hold on to
+        # longer words already held while the caller restarts ("I'd like to order the").
+        texts: list[str] = []
+        cores: list[str] = []
+        own = (text or "").strip()
+        for base in (held, *((own,) if own and own != held.strip() else ())):
+            texts.append(base)
+            core = _release_core(base)
+            if core and core != base.strip():
+                texts.append(core)
+                cores.append(core)
+        if any(_ends_with_correction_marker(t) for t in texts):
+            # "Send it to account 447. Sorry.": the speaker announced a correction. With the audio at or above the
+            # threshold the base holds it on the correction tier; below it, the same hold, never shorter, and not
+            # released by the audio either.
+            return CommitDecision(
+                action=CommitAction.HOLD,
+                text=held,
+                reason="trailing_correction_marker",
+                hold_timeout_secs=max(
+                    decision.hold_timeout_secs or 0.0,
+                    min(self.text_incomplete_hold_timeout_secs, self.hold_timeout_secs),
+                ),
+            )
+        if any(entity_capture(t) is not None or ends_in_number(t) for t in texts):
+            # A number, code or address being dictated (its first digit or letter too): its groups pause by
+            # nature, and the stream reads a pause between them as done as readily as any other. The hold's full
+            # wait is what keeps them together.
+            return decision
+        # Words that read mid-thought keep a hold without release, as they would if the audio had called them done
+        # (``audio_complete_text_incomplete`` is not released either): otherwise a less confident audio score would
+        # end the turn sooner. The text-complete tier may owe its score to a period alone ("I want to go to the.",
+        # "Hold on."): its words are read for that. ``audio_hold`` covers every transcript below that tier, and the
+        # text model reads them (the filler-less core too); on the text-complete tier it reads only that core.
+        if any(_reads_unfinished(t) for t in texts):
+            return decision
+        for t in texts if decision.reason == "audio_hold" else cores:
+            try:
+                p_text = await self.effective_text_eou(t)
+            except Exception as e:
+                logger.warning("text_eou_predict_failed", error=str(e))
+                return decision
+            if p_text < self.TEXT_INCOMPLETE_TIER_THRESHOLD:
+                return decision
+        return decision.model_copy(update={"release_on_audio_eou": True})
+
+
 def _default_audio_eou() -> AudioEouModel | None:
     """Smart Turn v3 when ``timbal[voice]`` is installed, else ``None``.
 
@@ -1958,7 +2433,25 @@ def _default_text_eou() -> TextEouPredictor:
     return _DEFAULT_TEXT_EOU
 
 
+def _default_streaming_eou() -> AudioEouModel | None:
+    """turn-1-mini when ``timbal[voice]`` is installed, else ``None`` (shared, like :func:`_default_audio_eou`)."""
+    global _DEFAULT_STREAMING_EOU
+    if _DEFAULT_STREAMING_EOU is not _AUDIO_EOU_UNSET:
+        return _DEFAULT_STREAMING_EOU
+    try:
+        import onnxruntime  # noqa: F401
+
+        from .turn_mini import TurnMiniModel
+    except ImportError:
+        logger.warning("turn_mini_unavailable", hint="turn_detector='local_streaming' needs timbal[voice]")
+        _DEFAULT_STREAMING_EOU = None
+        return None
+    _DEFAULT_STREAMING_EOU = TurnMiniModel()
+    return _DEFAULT_STREAMING_EOU
+
+
 _AUDIO_EOU_UNSET: Any = object()
+_DEFAULT_STREAMING_EOU: AudioEouModel | None = _AUDIO_EOU_UNSET
 _DEFAULT_AUDIO_EOU: AudioEouModel | None = _AUDIO_EOU_UNSET
 _TEXT_EOU_UNSET: Any = object()
 _DEFAULT_TEXT_EOU: TextEouPredictor | Any = _TEXT_EOU_UNSET
@@ -2010,13 +2503,18 @@ def resolve_turn_detector(spec: Any = None) -> TurnDetector:
                 audio_eou=_default_audio_eou(),
                 fallback_text_eou=_default_text_eou(),
             )
+        if key in ("local_streaming", "streaming"):
+            return StreamingAudioTurnDetector(
+                audio_eou=_default_streaming_eou(),
+                fallback_text_eou=_default_text_eou(),
+            )
         if key in ("lexical", "semantic", "punctuation"):
             return LexicalTurnDetector(text_eou=_default_text_eou())
         if key in ("raw", "none", "off"):
             return RawTurnDetector()
         raise ValueError(
             f"Unknown turn_detector {spec!r}; expected one of "
-            "'local', 'provider', 'lexical', 'heuristic', 'raw', a TurnDetector "
+            "'local', 'local_streaming', 'provider', 'lexical', 'heuristic', 'raw', a TurnDetector "
             "instance, or a zero-arg factory returning one"
         )
     if callable(spec):
