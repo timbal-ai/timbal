@@ -4939,6 +4939,21 @@ class VoiceSession:
     # the pause is the signal, not during one.
     HALLUCINATION_QUIET_WINDOW_SECS = 0.5
 
+    def _entity_partial_is_silent(self, anchor: float) -> bool:
+        """Only veto an extension when the entire hold has reliable, silent mic history.
+
+        A dropped STT final can re-arm an expired hold at zero while its partial
+        still looks fresh. Count from the original hold, so even one frame of
+        resumed speech before that drop protects a short digit group. Without
+        VAD (e.g. Flux), or with incomplete history, trust the partial as before.
+        """
+        if self._endpointer is None or not self._vad_evidence:
+            return False
+        window = time.monotonic() - anchor
+        if not 0 < window <= self.MAX_HALLUCINATION_LOOKBACK_SECS:
+            return False
+        return self._endpointer.speech_secs_in_window(window) == 0
+
     def _partial_clobbers_stranded(self, text: str) -> bool:
         """A partial that is neither the stranded utterance refined nor backed by mic energy.
 
@@ -6035,6 +6050,7 @@ class VoiceSession:
                             self._last_partial_at > anchor
                             and since_entity_partial < self.entity_patience_secs
                             and not repeats_held(held_text, partial)
+                            and not self._entity_partial_is_silent(anchor)
                             # The agent's own reply leaking back during playback is not the caller.
                             and not _likely_stt_echo(partial, self._spoken_assistant_text())
                         ):

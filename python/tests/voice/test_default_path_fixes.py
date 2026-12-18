@@ -26,7 +26,7 @@ from timbal.voice.turn_detection import (
     _ends_unfinished,
 )
 
-from .test_session import DelayedMockSTT, MockTTS
+from .test_session import DelayedMockSTT, MockTTS, _arm_vad, _FakeEndpointer
 
 
 @pytest.mark.parametrize(
@@ -197,6 +197,56 @@ class TestDroppedCommitDuringAHold:
         before, after, _ = await self._deadline_after_drop(reason)
         assert after > before + 20.0
         assert self.anchors[1] > self.anchors[0]
+
+    @pytest.mark.parametrize(
+        ("speech", "age", "silent"),
+        [(0.0, 1.0, True), (0.032, 1.0, False), (None, 1.0, False), (0.0, 4.0, False), (0.0, -0.1, False)],
+    )
+    def test_entity_extension_needs_reliable_silence_to_veto(
+        self, speech: float | None, age: float, silent: bool
+    ) -> None:
+        session = VoiceSession(
+            agent=Agent(name="t", model=TestModel(responses=["ok"]), tools=[]),
+            stt=DelayedMockSTT(),
+            tts=MockTTS(),
+            turn_detector="heuristic",
+        )
+        anchor = _session_now() - age
+        assert not session._entity_partial_is_silent(anchor)
+        _arm_vad(session, _FakeEndpointer(speech))
+        assert session._entity_partial_is_silent(anchor) is silent
+        session._vad_evidence = False
+        assert not session._entity_partial_is_silent(anchor)
+
+    async def test_silent_partial_cannot_renew_an_expired_order_number(self) -> None:
+        """A discarded final used to give its partial another full entity wait."""
+        stt = DelayedMockSTT()
+        session = VoiceSession(
+            agent=Agent(name="t", model=TestModel(responses=["ok"]), tools=[]),
+            stt=stt,
+            tts=MockTTS(),
+            turn_detector=_HoldThenDrop("hallucination_no_vad"),
+            entity_patience=True,
+            entity_patience_secs=30,
+        )
+        _arm_vad(session, _FakeEndpointer(0.0))
+        order = "Vull saber com va la comanda 1002."
+        async with asyncio.timeout(8):
+            consumer = asyncio.create_task(session._process_stt_events())
+            try:
+                await stt.inject(TranscriptEvent(type="committed", text=order))
+                await _until(lambda: session._held_user_text == order)
+                # The original deadline has elapsed. The dropped final re-arms
+                # the hold at zero, even on a clock that has not ticked yet.
+                session._hold_anchor = _session_now() - 1.0
+                session._hold_deadline = _session_now() - 0.1
+                await stt.inject(TranscriptEvent(type="partial", text="Vale."))
+                await stt.inject(TranscriptEvent(type="committed", text="Vale."))
+                await _until(lambda: bool(session.transcript))
+                assert [line.text for line in session.transcript if line.role == "user"] == [order]
+            finally:
+                await stt.finish()
+                await consumer
 
     async def test_a_dropped_commit_does_not_end_a_hold_the_callers_speech_extended(self) -> None:
         # The caller went on speaking after the held fragment, past the hold's deadline. A noise commit in the middle
