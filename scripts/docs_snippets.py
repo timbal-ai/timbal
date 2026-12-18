@@ -380,6 +380,7 @@ def _validate_voice(namespace: dict) -> None:
 
 def execute_python_snippets(docs: Path, *, split_fences) -> tuple[list[str], int]:
     from timbal.core import TestModel
+    from timbal.state.tracing.providers.sqlite import _close_databases
 
     errors: list[str] = []
     executed = 0
@@ -418,6 +419,8 @@ def execute_python_snippets(docs: Path, *, split_fences) -> tuple[list[str], int
                             errors.append(f"{rel}:{number}: snippet failed: {type(exc).__name__}: {message}")
         finally:
             os.chdir(cwd)
+            # Windows cannot delete a temporary database while the provider still holds it open.
+            _close_databases(work)
     return errors, executed
 
 

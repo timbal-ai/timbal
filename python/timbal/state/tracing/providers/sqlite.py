@@ -216,6 +216,18 @@ _RUN_STATE_MAX = 2048
 _INHERITED_AFTER_FORK: list[_Database] = []
 
 
+def _close_databases(path: Path | str) -> int:
+    """Release cached connections at or under a temporary path once its callers have finished."""
+    root = Path(path).resolve()
+    with _DATABASES_LOCK:
+        keys = [key for key in _DATABASES if Path(key[0]).is_relative_to(root)]
+        closing = [_DATABASES.pop(key) for key in keys]
+    for db in closing:
+        with db.lock:
+            db.conn.close()
+    return len(closing)
+
+
 def _forget_databases_after_fork() -> None:
     """In a forked child (a server that opened a file and then forked its workers): open again.
 

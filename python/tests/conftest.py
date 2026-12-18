@@ -257,25 +257,9 @@ def clear_in_memory_tracing_storage():
 
 
 def close_sqlite_databases(path) -> int:
-    """Close this process's connections to the SQLite file at ``path``, or to every file under it when it is a
-    directory, and forget them. Returns how many were closed.
+    from timbal.state.tracing.providers.sqlite import _close_databases
 
-    The provider and the chat-session store keep one connection per file for the life of the process
-    (``timbal.state.tracing.providers.sqlite._DATABASES``), and both look it up on every call: the next use of a
-    file opens it again. Closed under the connection's own lock, which every read and write holds.
-    """
-    from pathlib import Path
-
-    from timbal.state.tracing.providers import sqlite
-
-    root = Path(path).resolve()
-    with sqlite._DATABASES_LOCK:
-        keys = [key for key in sqlite._DATABASES if (found := Path(key[0])) == root or root in found.parents]
-        closing = [sqlite._DATABASES.pop(key) for key in keys]
-    for db in closing:
-        with db.lock:
-            db.conn.close()
-    return len(closing)
+    return _close_databases(path)
 
 
 @pytest.fixture(autouse=True)
