@@ -531,12 +531,21 @@ class TestAnytimeEndpointer:
         await ep.close()
 
     async def test_score_that_crosses_later_ends_the_pause_then(self) -> None:
-        policy, rec = FakePolicy(lambda n: 0.8 if n >= 6 else 0.1), _Rec()
+        # On Windows a 20 ms poll can wake after 15.6 ms, putting the sixth read before the silence floor.
+        # Let the score rise one poll past the floor and require a commit on the first read that sees it.
+        def score(_: int) -> float:
+            return 0.8 if policy.reads[-1] >= policy.reads[0] + delay else 0.1
+
+        policy, rec = FakePolicy(score), _Rec()
+        delay = policy.anytime_min_silence_secs - STOP + policy.anytime_poll_secs
         ep = await _anytime(policy, rec)
-        await _until(lambda: len(rec.commits) == 1)
-        assert len(policy.reads) == 6
-        assert policy.fired == 0.8
-        await ep.close()
+        try:
+            await _until(lambda: len(rec.commits) == 1)
+            assert policy.fired == 0.8
+            assert policy.reads[-2] < policy.reads[0] + delay <= policy.reads[-1]
+            assert rec.on_score_calls == []
+        finally:
+            await ep.close()
 
     async def test_no_crossing_commits_at_the_cap_unfired(self) -> None:
         policy, rec = FakePolicy(lambda n: 0.1), _Rec()
