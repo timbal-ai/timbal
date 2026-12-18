@@ -44,6 +44,8 @@ from ..state.chat_store import (
     SessionLeased,
     SessionNotStored,
     SqliteChatSessionStore,
+    WakeLookup,
+    load_for_wake,
     process_owner,
 )
 from ..state.chat_store import _encode as _encode_json
@@ -334,12 +336,13 @@ async def _oversized(store: ChatSessionStore, session_id: str, item: dict[str, A
     return found[0]
 
 
-def _restore_soon(app: Any, agent: Any, store: ChatSessionStore, session_id: str) -> None:
-    """A keyed retry answered from the store needs nothing of the session, and asks for it all the same, as any
-    request does: one nobody serves (its owner died as its turn ran, or let it go) is restored here in the
-    background, so that its dead turn is recovered and what waits is applied, as a request that looked the session
-    up did at once. Best effort, off the retry's answer: a session this worker cannot restore is left to one that can
-    (a watch, the sweep, a start), and is logged. Cancelled at shutdown."""
+def _restore_soon(
+    app: Any, agent: Any, store: ChatSessionStore, session_id: str, *, acked: bool, lookup: WakeLookup | None
+) -> None:
+    """Restore the session without delaying the receipt. An inbox watch covers pending items.
+    An owner can die mid-turn after acknowledging a wake. If the first restore misses, the startup
+    retry loop checks for unfinished work until it clears or the server shuts down.
+    """
     if getattr(app.state, "chat_closing", False):
         return
     tasks: set[asyncio.Task] | None = getattr(app.state, "chat_restoring_soon", None)
@@ -348,26 +351,40 @@ def _restore_soon(app: Any, agent: Any, store: ChatSessionStore, session_id: str
 
     async def restore() -> None:
         try:
-            if not await _held(store, session_id):
+            if lookup is not None and lookup.held():
+                if not lookup.has_work:
+                    return  # The same read saw a live owner and no unfinished turn.
+            elif not await _held(store, session_id):
                 await asyncio.wait_for(_restore_once(app, agent, store, session_id), _STARTUP_DISCOVERY_S)
-        except (SessionLeased, LookupError):
-            pass  # served elsewhere now, or gone
+                return
+        except SessionLeased:
+            pass  # The lease may outlive its owner.
+        except LookupError:
+            return  # gone
         except Exception as e:
             logger.warning("chat_session_restore_failed", session_id=session_id, error=str(e) or type(e).__name__)
+
+        if not acked or app.state.chat_closing or session_id in app.state.chat_recovering:
+            return
+        app.state.chat_recovering.add(session_id)
+        try:
+            await _retry_restores(app, agent, store, [session_id])
+        finally:
+            app.state.chat_recovering.discard(session_id)
 
     task = asyncio.get_running_loop().create_task(restore())
     tasks.add(task)
     task.add_done_callback(tasks.discard)
 
 
-async def _of_this_agent(request: Request, session_id: str) -> None:
-    """The wake route's check before it queues for a session another worker holds, or answers a key: the stored
-    session is open and this agent's, from its snapshot (a read, no lease), else the ``404``. Several agents can share
-    a store, and the lease is met before whose session it is; a wake queued for another agent's session would be run
-    by that agent. A read that fails or does not answer in the routes' bound is a ``503`` with ``Retry-After``."""
-    snapshot = await _bounded(_store(request).load(session_id), session_id)
+async def _of_this_agent(request: Request, session_id: str, key: str | None = None) -> WakeLookup | None:
+    """Check that the remote session is open and belongs to this agent before queueing or answering a key.
+    SQLite can include the receipt and lease in the same read. Other stores look up the key after this check.
+    """
+    snapshot, lookup = await _bounded(load_for_wake(_store(request), session_id, key), session_id)
     if snapshot is None or snapshot.closed or snapshot.agent != _agent(request).name:
         raise HTTPException(status_code=404, detail=f"No chat session {session_id!r}.")
+    return lookup
 
 
 def _queued_size(item: dict[str, Any]) -> int:
@@ -647,6 +664,7 @@ async def restore_chat_sessions(app: Any) -> list[str]:
     from ..core.agent import Agent
 
     app.state.chat_closing = app.state.chat_restores_cut = False
+    app.state.chat_recovering = set()
     runnable = getattr(app.state, "runnable", None)
     if not isinstance(runnable, Agent):
         return []
@@ -739,19 +757,20 @@ async def _restore_discovered(
 
 
 async def _retry_restores(app: Any, agent: Any, store: ChatSessionStore, session_ids: list[str]) -> None:
-    """Retry restoring sessions skipped at startup, every third of a lease, while they still have work waiting
-    and nobody here holds them. A live worker that serves one keeps its lease, and clears the work.
+    """Retry missed restores from startup or a keyed wake, every third of a lease, while work remains
+    and nobody here holds the session. A live worker that serves one keeps its lease, and clears the work.
 
     Each store call is given ``_STARTUP_DISCOVERY_S``. One that gets no answer ends the round (a store that
     has stopped answering is not waited for once per session) and its session goes last in the next: the
     others are not kept waiting behind it for as long as it hangs."""
     waiting = list(dict.fromkeys(session_ids))
     interval = _RESTORE_RETRY_S if _RESTORE_RETRY_S is not None else max(store.lease_ttl_s / 3, 0.05)
-    while waiting:
+    while waiting and not getattr(app.state, "chat_closing", False):
         await asyncio.sleep(interval)
         sessions = getattr(app.state, "chat_sessions", None) or {}
         for session_id in list(waiting):
-            if session_id in sessions:
+            current = sessions.get(session_id)
+            if current is not None and not current.handed_off:
                 waiting.remove(session_id)
                 continue
             try:
@@ -1233,10 +1252,11 @@ async def wake_session(request: Request, session_id: str) -> JSONResponse:
             # though the item its key names may still be stored until the close's save drops it.
             raise HTTPException(status_code=404, detail=f"No chat session {session_id!r}.")
         elsewhere = here is None or here.handed_off
-        if elsewhere:
-            await _of_this_agent(request, session_id)  # (a session served here is this agent's)
+        lookup = await _of_this_agent(request, session_id, key) if elsewhere else None
         store = _store(request)
-        found = await _bounded(store.find_inbox_key(session_id, key), session_id)
+        found = (
+            lookup.receipt if lookup is not None else await _bounded(store.find_inbox_key(session_id, key), session_id)
+        )
         if found is not None:
             # A retry: the item it was given, whatever this body holds and whoever serves the session now. Looked
             # up after the session, restoring it was in the way (a worker that cannot restore it answered 404).
@@ -1244,7 +1264,7 @@ async def wake_session(request: Request, session_id: str) -> JSONResponse:
             if not acked:
                 _watch_queued(request.app, _agent(request), store, session_id)  # still waiting: watched, as its post
             if elsewhere:
-                _restore_soon(request.app, _agent(request), store, session_id)
+                _restore_soon(request.app, _agent(request), store, session_id, acked=acked, lookup=lookup)
             return _json({"queued": "inbox", "inbox_id": inbox_id, "session_id": session_id}, status_code=202)
         await _oversized(store, session_id, item, None)  # a new key: refused before anything is done for it
         session, held = await _session_or_held(request, session_id)

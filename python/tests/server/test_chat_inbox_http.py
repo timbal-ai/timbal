@@ -54,10 +54,11 @@ def client(tmp_path, monkeypatch):
         yield client
 
 
-def served_elsewhere(client) -> str:
+def served_elsewhere(client, *, keep_copy=False) -> str:
     """A stored session that another live process serves now: this one let it go, the other took it."""
     session_id = client.post("/chat/sessions", json={"busy_mode": "followup"}).json()["session_id"]
-    session = client.app.state.chat_sessions.pop(session_id)
+    sessions = client.app.state.chat_sessions
+    session = sessions[session_id] if keep_copy else sessions.pop(session_id)
     client.portal.call(lambda: session.close(keep=True))
     client.portal.call(client.app.state.chat_store.acquire_lease, session_id, ELSEWHERE)
     return session_id
@@ -227,6 +228,101 @@ class TestIdempotency:
         response = post(client, session_id, "wake", {"text": "w"}, **{"Idempotency-Key": key})
         assert response.status_code == 400, response.text
         assert waiting(client, session_id) == []
+
+
+@pytest.mark.parametrize("first", ["leased", "wrapped", "failed"])
+def test_a_keyed_retry_recovers_an_acknowledged_wake_after_a_missed_restore(client, monkeypatch, first):
+    """The owner saved the wake and died during its turn. The inbox is empty, so no sweep can recover it."""
+    import timbal.server.chat as chat
+
+    monkeypatch.setattr(chat, "_RESTORE_RETRY_S", 0.05)
+    store = client.app.state.chat_store
+    call = client.portal.call
+    # A handed-off copy can still be in the local map when the retry arrives.
+    session_id = served_elsewhere(client, keep_copy=first == "leased")
+    item = call(lambda: store.post_inbox(session_id, "wake", wake_item(), idempotency_key="fire"))
+    snapshot = call(store.load, session_id)
+    wake = dict(wake_item(), id="original")
+    snapshot.in_flight = {"run_id": "dead", "parent_id": None, "events": [], "trigger": {}, "wake": wake}
+    call(lambda: store.save(snapshot, expect_version=snapshot.version, owner=ELSEWHERE, inbox_acked=[item]))
+    assert inbox_waiting(client, session_id) == 0
+
+    if first == "wrapped":
+        # An overridden lease check must still run, even on SQLite.
+        held = store.lease_held
+
+        async def expiring(*args, **kwargs):
+            result = await held(*args, **kwargs)
+            monkeypatch.setattr(store, "lease_held", held)
+            await store.release_lease(session_id, ELSEWHERE)
+            return result
+
+        monkeypatch.setattr(store, "lease_held", expiring)
+    elif first == "failed":
+        call(store.release_lease, session_id, ELSEWHERE)
+        acquire = store.acquire_lease
+
+        async def fail_once(*_args, **_kwargs):
+            monkeypatch.setattr(store, "acquire_lease", acquire)
+            raise OSError("transient store failure")
+
+        monkeypatch.setattr(store, "acquire_lease", fail_once)
+
+    response = post(client, session_id, "wake", {"text": "retry"}, **{"Idempotency-Key": "fire"})
+    assert response.status_code == 202 and response.json()["inbox_id"] == item, response.text
+    if first == "leased":
+        until(lambda: session_id in client.app.state.chat_recovering, timeout=5)
+        call(store.release_lease, session_id, ELSEWHERE)
+    ran_here(client, session_id, timeout=5)  # No request to the session before its turn runs.
+    _, records = settled(client, session_id, lambda state, _: state["turns"] == 1)
+    assert wake_turns(records) == ["original"]
+    assert not applied(records)
+    assert call(store.find_inbox_key, session_id, "fire") == (item, True)
+    call(client.app.state.chat_sessions[session_id].flush)
+    assert not call(store.load, session_id).has_work()
+
+
+@pytest.fixture
+def completed_wake(client):
+    session_id = served_elsewhere(client)
+    store = client.app.state.chat_store
+    item = client.portal.call(lambda: store.post_inbox(session_id, "wake", wake_item(), idempotency_key="fire"))
+    client.portal.call(store.ack_inbox, session_id, ELSEWHERE, [item])
+    return session_id, item
+
+
+def test_a_completed_remote_retry_reads_sqlite_once(client, completed_wake, monkeypatch):
+    """The owner finished. Read its lease and receipt together and leave no polling task."""
+    session_id, item = completed_wake
+    state = client.app.state
+    store = state.chat_store
+    run = store._run
+    reads = 0
+
+    async def counted(*args, **kwargs):
+        nonlocal reads
+        reads += 1
+        return await run(*args, **kwargs)
+
+    monkeypatch.setattr(store, "_run", counted)
+    response = post(client, session_id, "wake", {"text": "retry"}, **{"Idempotency-Key": "fire"})
+    assert response.status_code == 202 and response.json()["inbox_id"] == item, response.text
+    until(lambda: not state.chat_restoring_soon, timeout=5)
+    assert reads == 1
+    assert session_id not in state.chat_sessions
+
+
+def test_expired_key_is_new_on_another_worker(client, completed_wake, monkeypatch):
+    from timbal.state import chat_store
+
+    session_id, item = completed_wake
+    store = client.app.state.chat_store
+    later = time.time() + chat_store.INBOX_KEY_KEPT_S + 60
+    monkeypatch.setattr(time, "time", lambda: later)
+    client.portal.call(store.acquire_lease, session_id, ELSEWHERE)
+    response = post(client, session_id, "wake", {"text": "next"}, **{"Idempotency-Key": "fire"})
+    assert response.status_code == 202 and response.json()["inbox_id"] != item, response.text
+    assert [row["id"] for row in waiting(client, session_id)] == [response.json()["inbox_id"]]
 
 
 class TestRefusedBeforeQueuing:

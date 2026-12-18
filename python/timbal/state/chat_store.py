@@ -1286,9 +1286,55 @@ class SqliteChatSessionStore(ChatSessionStore):
         await self._run(write)
 
 
-# An implementation can wrap either operation on a class or a single store.
+# An implementation can wrap these operations on a class or a single store.
 _SQLITE_LOAD = SqliteChatSessionStore.load
 _SQLITE_ACQUIRE = SqliteChatSessionStore.acquire_lease
+_SQLITE_FIND_KEY = SqliteChatSessionStore.find_inbox_key
+_SQLITE_HELD = SqliteChatSessionStore.lease_held
+
+
+@dataclass(slots=True)
+class WakeLookup:
+    """The receipt and lease from the same read. A retry need not retain the session snapshot."""
+
+    receipt: tuple[str, bool] | None
+    has_work: bool
+    owner: str | None
+    until: float | None
+
+    def held(self) -> bool:
+        return _lease_live(self.owner, self.until, time.time(), ignoring=process_owner())
+
+
+async def load_for_wake(
+    store: ChatSessionStore, session_id: str, key: str | None
+) -> tuple[SessionSnapshot | None, WakeLookup | None]:
+    """Read the session and, on unmodified SQLite, its keyed receipt and lease in one trip to the store.
+    Otherwise the caller looks up the key separately after checking the session's agent.
+    """
+    if (
+        key is None
+        or not isinstance(store, SqliteChatSessionStore)
+        or getattr(store.load, "__func__", None) is not _SQLITE_LOAD
+        or getattr(store.find_inbox_key, "__func__", None) is not _SQLITE_FIND_KEY
+        or getattr(store.lease_held, "__func__", None) is not _SQLITE_HELD
+    ):
+        return await store.load(session_id), None
+
+    def query(conn):
+        sql = (
+            "SELECT s.snapshot, s.version, i.id, i.acked_at, s.lease_owner, s.lease_until "
+            "FROM chat_sessions s LEFT JOIN chat_inbox i ON i.session_id = s.session_id "
+            "AND i.idempotency_key = ? AND (i.acked_at IS NULL OR i.acked_at >= ?) WHERE s.session_id = ?"
+        )
+        return _settled(conn).execute(sql, (key, time.time() - INBOX_KEY_KEPT_S, session_id)).fetchone()
+
+    row = await store._run(query)
+    snapshot = store._decode_row(row)
+    if snapshot is None:
+        return None, None
+    receipt = (row[2], row[3] is not None) if row[2] is not None else None
+    return snapshot, WakeLookup(receipt, snapshot.has_work(), row[4], row[5])
 
 
 async def load_leased(store: ChatSessionStore, session_id: str, owner: str) -> SessionSnapshot | None:
