@@ -161,7 +161,8 @@ With a shared inbox, `POST /chat/sessions/{id}/wake` can queue work for the leas
 `key` coalesces pending work. A `202` response confirms acceptance and the turn may still be pending.
 Other operations on a session held by another worker can return `409`.
 
-If the worker stops after acknowledging the wake, a retry can return the original receipt while the
-turn still needs recovery. The receiving worker tries to restore the session in the background. If the
-lease still looks held or that attempt fails, recovery can wait for another request or worker startup.
-Check session progress before sending more work. Reuse the original idempotency key on retries.
+If the owner stops after acknowledging a wake, retry with the same idempotency key. The server
+returns the original receipt and tries to recover the turn in the background. If the lease still
+appears held or the store fails temporarily, the receiving worker checks again while work remains.
+It respects the current owner's lease and stops checking on shutdown. Check session progress before
+sending more work.
