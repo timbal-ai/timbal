@@ -72,6 +72,7 @@ from ..state.background import (
 )
 from ..state.context import RunContext
 from ..state.tracing.providers import TRACING_UNSET
+from ..tools.bridge_call import BRIDGE_TOOL_NAME, MAX_BRIDGE_SECS, handover_status
 from ..types.content import TextContent, ToolUseContent
 from ..types.events import ApprovalEvent, GuardrailEvent, InteractionEvent, OutputEvent, StartEvent
 from ..types.events.delta import DeltaEvent, Text, TextDelta, ToolUse
@@ -1836,6 +1837,16 @@ def _is_hangup_tool_name(name: str) -> bool:
     return key in _HANGUP_TOOL_NAMES
 
 
+def _is_bridge_tool_name(name: str) -> bool:
+    """``bridge_call`` (:class:`timbal.tools.BridgeCall`), recognized by name: where the session only sees the
+    agent's events (the platform runs the call's audio, the agent's tools run elsewhere), a name is all it has."""
+    return re.sub(r"[\s\-]+", "_", name.strip().lower()) == BRIDGE_TOOL_NAME
+
+
+#: After a bridge's ring, the turn's time for its reply.
+_BRIDGE_REPLY_SECS = 20.0
+
+
 def _hangup_farewell_phrase(language: str | None) -> str:
     return _HANGUP_FAREWELL_BY_LANGUAGE.get(language_key(language), "Goodbye.")
 
@@ -2422,6 +2433,13 @@ class VoiceSession:
         self._turn_tool_seen = asyncio.Event()
         self._turn_tool_seen_at: float | None = None
         self._turn_tool_name: str | None = None
+        # When the agent's tools started running with none before (None: none running), and the spans they ran
+        # (start, end): a tool's wait is not the caller's silence (``UserIdleConfig.hangup_after_secs``).
+        self._tools_busy_since: float | None = None
+        self._tool_busy_spans: list[tuple[float, float]] = []
+        # Set when a ``bridge_call`` reported that the agent is out of the call, or may be (``bridged``,
+        # ``call_ended``, ``unresolved``): the agent says nothing more, and no turn starts.
+        self._handover_status: str | None = None
         # The ready-made lines said this call, each once, by when it was last
         # said (oldest first), so the next turn picks one said long ago.
         self._filler_phrases_said: list[str] = []
@@ -6225,6 +6243,10 @@ class VoiceSession:
             # _closed checks and here; never start an agent turn after close().
             logger.debug("stt_turn_dropped_session_closed", text_preview=final_text[:80])
             return
+        if self._handover_status is not None:
+            # A bridge handed the caller over, or may have: what is said now is for the person, not the agent.
+            logger.info("stt_turn_dropped_handed_over", status=self._handover_status, text_preview=final_text[:80])
+            return
         self._continuation_note = ""
         tail = (self._unheard_tail or "").strip()
         resumable = bool(tail) and self._unheard_tail_resumable
@@ -6300,6 +6322,8 @@ class VoiceSession:
         Timeout, ``announce="interrupt"``, and cancel end the turn without one.
         Leaving the counter raised would keep barge-in off for the rest of the call.
         """
+        if self._turn_tool_batch_inflight > 0:
+            self._close_tool_busy_span()
         self._turn_tool_call_ids = set()
         self._turn_open_tools = {}
         self._turn_unmatched_arms = {}
@@ -6318,25 +6342,37 @@ class VoiceSession:
                     if candidate in _INTERRUPTION_RANK:
                         mode = candidate
                     break
-        return mode or "allow"
+        mode = mode or "allow"
+        # A bridge is never cut by the caller talking over its ring: the dial would go on, and the agent would
+        # never learn how it ended. By name, as the session may not have the tool object.
+        if _is_bridge_tool_name(name) and _INTERRUPTION_RANK[mode] < _INTERRUPTION_RANK["disable_during_tool"]:
+            mode = "disable_during_tool"
+        return mode
 
-    def _direct_tool_name(self, path: str) -> str | None:
-        """Tool name for a direct child of the session agent, else None.
+    def _tracked_tool_path(self, path: str) -> str | None:
+        """The tool path relative to the session agent, for direct tools and nested bridges.
 
-        Nested runnables (an agent used as a tool, its own LLM) keep their
-        events off this counter. The outer tool's start and output are the
-        window that matters.
+        Only direct tools can match the top-level model's announcements. Keeping
+        the parent path on nested bridges gives each its own count even when
+        a direct bridge is waiting to start. Other nested tools follow their parent.
         """
+        if not isinstance(path, str):
+            return None
         agent_path = getattr(self.agent, "_path", None)
-        if not isinstance(agent_path, str) or not isinstance(path, str):
+        if isinstance(agent_path, str):
+            prefix = agent_path + "."
+            if not path.startswith(prefix):
+                return None
+            rest = path[len(prefix) :]
+        else:
+            # An agent seen only through its events (one that runs elsewhere has no path of its own here): its
+            # direct tools are ``<root>.<name>``.
+            _, dot, rest = path.partition(".")
+            if not dot:
+                return None
+        if "." in rest and not _is_bridge_tool_name(rest.rpartition(".")[2]):
             return None
-        prefix = agent_path + "."
-        if not path.startswith(prefix):
-            return None
-        rest = path[len(prefix) :]
-        if not rest or "." in rest or rest == "llm":
-            return None
-        return rest
+        return rest if rest and rest != "llm" else None
 
     def _note_tool_call(
         self, name: str, call_id: str, arguments: Any = None, *, step_tools: list | None = None
@@ -6416,48 +6452,112 @@ class VoiceSession:
         Resumed approvals and ``/command`` runs start here. A start that belongs
         to a call already armed via :meth:`_note_tool_call` is not counted twice.
         """
-        name = self._direct_tool_name(path)
-        if name is None or not call_id:
+        tool_path = self._tracked_tool_path(path)
+        if tool_path is None or not call_id:
             return
-        key = f"start:{call_id}"
+        key = f"start:{tool_path}:{call_id}"
         if key in self._turn_tool_call_ids:
             return
         self._turn_tool_call_ids.add(key)
-        pending = self._turn_unmatched_arms.get(name, 0)
+        pending = self._turn_unmatched_arms.get(tool_path, 0)
         if pending > 0:
             if pending == 1:
-                self._turn_unmatched_arms.pop(name, None)
+                self._turn_unmatched_arms.pop(tool_path, None)
             else:
-                self._turn_unmatched_arms[name] = pending - 1
+                self._turn_unmatched_arms[tool_path] = pending - 1
             return
-        self._arm_tool_batch(name)
+        self._arm_tool_batch(tool_path)
 
-    def _arm_tool_batch(self, name: str) -> None:
+    def _arm_tool_batch(self, tool_path: str) -> None:
+        name = tool_path.rpartition(".")[2]
+        if self._turn_tool_batch_inflight == 0:
+            self._tools_busy_since = time.monotonic()
+        if _is_bridge_tool_name(name) and self._turn_deadline is not None:
+            # The ring and the platform's settling, then the reply: the turn's deadline must not end the turn
+            # (and apologize) while the phone still rings.
+            self._turn_deadline = max(self._turn_deadline, time.monotonic() + MAX_BRIDGE_SECS + _BRIDGE_REPLY_SECS)
         mode = self._tool_interruption_mode(name)
-        self._turn_open_tools[name] = self._turn_open_tools.get(name, 0) + 1
+        self._turn_open_tools[tool_path] = self._turn_open_tools.get(tool_path, 0) + 1
         self._turn_tool_batch_inflight += 1
         if _INTERRUPTION_RANK[mode] > _INTERRUPTION_RANK[self._turn_tool_batch_mode]:
             self._turn_tool_batch_mode = mode
 
-    def _note_tool_output(self, path: str, *, paused: bool) -> None:
-        """One direct tool finished. A non-pause ``disable_during_tool_and_turn`` latches the reply."""
-        name = self._direct_tool_name(path)
-        if name is None:
-            return
-        open_count = self._turn_open_tools.get(name, 0)
+    def _note_tool_output(self, path: str, *, paused: bool) -> str | None:
+        """Finish a tracked tool. Even without a matching start, its result can hand off the call."""
+        tool_path = self._tracked_tool_path(path)
+        if tool_path is None:
+            return None
+        name = tool_path.rpartition(".")[2]
+        open_count = self._turn_open_tools.get(tool_path, 0)
         if open_count <= 0:
-            return
+            return name
         if open_count == 1:
-            self._turn_open_tools.pop(name, None)
+            self._turn_open_tools.pop(tool_path, None)
         else:
-            self._turn_open_tools[name] = open_count - 1
+            self._turn_open_tools[tool_path] = open_count - 1
         self._turn_tool_batch_inflight = max(0, self._turn_tool_batch_inflight - 1)
+        if self._turn_tool_batch_inflight == 0:
+            self._close_tool_busy_span()
         # Paused: the caller has to be able to answer. The turn that resumes the
         # tool runs it again and latches its reply when it finishes.
         if not paused and self._tool_interruption_mode(name) == "disable_during_tool_and_turn":
             self._turn_uninterruptible_reply = True
         if self._turn_tool_batch_inflight == 0:
             self._turn_tool_batch_mode = "allow"
+        return name
+
+    def _close_tool_busy_span(self) -> None:
+        """The agent's tools stopped running: keep the span for the idle clock, and drop the ones it no longer
+        needs (ended before the caller last spoke)."""
+        started, self._tools_busy_since = self._tools_busy_since, None
+        if started is None:
+            return
+        heard = self._user_last_active_at()
+        self._tool_busy_spans = [span for span in self._tool_busy_spans if span[1] > heard]
+        self._tool_busy_spans.append((started, time.monotonic()))
+
+    def _tool_secs_since(self, since: float, now: float) -> float:
+        """How long the agent's tools ran between ``since`` and ``now``."""
+        spans = list(self._tool_busy_spans)
+        if self._tools_busy_since is not None:
+            spans.append((self._tools_busy_since, now))
+        return sum(max(0.0, min(end, now) - max(start, since)) for start, end in spans)
+
+    def _hand_over(self, status: str) -> None:
+        """A ``bridge_call`` said the agent is out of the call, or may be: it says nothing more, and no turn starts.
+
+        ``bridged``: the caller talks to the person, and the agent has left. ``call_ended``: the caller hung up.
+        Both end the session once this turn is over. ``unresolved``: the platform has not settled the handover;
+        the agent stays silent, its idle prompts and idle hang-up stop, and the platform ends the session if it
+        took the agent out.
+        """
+        if self._handover_status is not None:
+            return
+        self._handover_status = status
+        # The store may still have work for a later chat. A voice turn can never consume it now.
+        self._stop_event_watch()
+        attempt = self._speculative_attempt
+        if attempt is not None:
+            self._abandon_speculative_attempt(reason="handed_over")
+            if attempt.task is not None and attempt.task is not asyncio.current_task():
+                attempt.task.cancel()
+        if self._backchannel_task is not None:
+            self._backchannel_task.cancel()
+        # Clear both the session queue and the transport's playback buffer. The turn's finally
+        # cancels synthesis and aborts its stream without interrupting the bridge turn itself.
+        if self._drop_queued_audio_output() or self.playback.is_playing:
+            self.playback.on_interrupted()
+            self._audio_plays_until = time.monotonic()
+            self._event_queue.put_nowait(SessionInterrupted())
+        logger.info("bridge_handover", status=status, **_trace_debug_fields())
+        if status in ("bridged", "call_ended") and not self._closed:
+            turn = self._current_turn_task
+            self._spawn_session_task(self._close_after_turn(turn))
+
+    async def _close_after_turn(self, turn: asyncio.Task | None) -> None:
+        if turn is not None and turn is not asyncio.current_task():
+            await asyncio.wait({turn})
+        await self.close()
 
     def _active_interruption_mode(self) -> str:
         if self._turn_tool_batch_inflight > 0 and self._turn_tool_batch_mode != "allow":
@@ -6680,7 +6780,7 @@ class VoiceSession:
             await self._maybe_start_speculative_held(text, source=source)
 
     async def _maybe_start_speculative_held(self, text: str, *, source: str) -> None:
-        if self._closed or self._assistant_audio_playing:
+        if self._closed or self._handover_status is not None or self._assistant_audio_playing:
             return
         if not _spoken_tokens(text, strict=True) or is_contentless_utterance(text):
             # Nothing a detector would make a turn of ("...", "uh", "the"): nothing to answer, and its final
@@ -6713,6 +6813,8 @@ class VoiceSession:
             self._caller_speech_started_at = time.monotonic()
         if self._speculative_attempt is not None:
             await self._discard_speculative_held(reason="superseded")
+            if self._closed or self._handover_status is not None:
+                return
         await self._start_speculative_held(text, source=source)
 
     async def _start_speculative_held(self, text: str, *, source: str) -> None:
@@ -6937,7 +7039,7 @@ class VoiceSession:
     async def _confirm_speculative(self, final_text: str, *, vad_endpointed: bool) -> None:
         """The committed transcript matches the attempt. Release its audio."""
         attempt = self._speculative_attempt
-        if attempt is None or attempt.settled:
+        if self._handover_status is not None or attempt is None or attempt.settled:
             return
         attempt.settled = True
         self._move_caller_audio_window()
@@ -7049,6 +7151,8 @@ class VoiceSession:
         await self._emit_pcm(chunk, record, turnless=turnless)
 
     async def _emit_pcm(self, chunk: bytes, record: list, *, turnless: bool) -> None:
+        if self._handover_status is not None:
+            return
         self._backchannel_only = False
         if not turnless:
             self._latest_turn_unheard = False
@@ -7701,7 +7805,9 @@ class VoiceSession:
         return outcome.text, list(outcome.triggered)
 
     def _ensure_event_watch(self) -> None:
-        if self._closed or (self._event_task is not None and not self._event_task.done()):
+        if self._closed or self._handover_status is not None:
+            return
+        if self._event_task is not None and not self._event_task.done():
             return
         self._event_task = self._spawn_session_task(self._event_watch(), name="voice-event-watch")
 
@@ -7726,7 +7832,7 @@ class VoiceSession:
         caller's audio has finished playing" is an estimate with no event.
         """
         try:
-            while not self._closed:
+            while not self._closed and self._handover_status is None:
                 if self._session_store() is None:
                     return
                 urgency = await self._scheduler.wait_ready(self._until_line_allows)
@@ -7753,6 +7859,8 @@ class VoiceSession:
         event cuts in the way ``submit_user_text`` does.
         """
         async with self._user_turn_lock:
+            if self._handover_status is not None:
+                return False
             urgent = self._scheduler.pending_turn() == "interrupt"
             if self._event_turn_blocker(urgent=urgent) is not None:
                 return False
@@ -8202,6 +8310,13 @@ class VoiceSession:
                 if speculative and not self._speculative_unconfirmed():
                     await self._flush_speculative_outputs()
 
+                # A remote run may resume a nested agent before the outer model starts.
+                # Even a first delta or output at <root>.<child>.llm identifies <root>.llm.
+                if own_llm_path is None:
+                    path = getattr(event, "path", None)
+                    if isinstance(path, str) and path.endswith(".llm"):
+                        own_llm_path = f"{path.partition('.')[0]}.llm"
+
                 if isinstance(event, StartEvent):
                     self._note_tool_start(event.path, event.call_id)
                     if event.path == own_llm_path:
@@ -8386,12 +8501,22 @@ class VoiceSession:
 
                 elif isinstance(event, OutputEvent):
                     paused = event.status.code == "cancelled" and event.status.reason in _PAUSE_OUTPUT_REASONS
-                    self._note_tool_output(event.path, paused=paused)
+                    tool_name = self._note_tool_output(event.path, paused=paused)
                     if (
-                        self._hangup_committed
-                        and self._turn_tool_batch_inflight == 0
-                        and self._direct_tool_name(event.path) is not None
+                        tool_name is not None
+                        and _is_bridge_tool_name(tool_name)
+                        and event.status.code == "success"
+                        and (status := handover_status(event.output)) is not None
                     ):
+                        # The agent is out of the call, or may be. The next pull would start the model's reply to
+                        # the result, which must never be spoken.
+                        self._hand_over(status)
+                        turn_phase = "handed_over"
+                        logger.info(
+                            "turn_agent_loop_break", reason="handed_over", status=status, **_trace_debug_fields()
+                        )
+                        break
+                    if self._hangup_committed and self._turn_tool_batch_inflight == 0 and tool_name is not None:
                         # The farewell played and teardown is requested. The next
                         # pull would start an LLM call whose text is never spoken.
                         # The tool result is already in memory, so a hangup the
@@ -8547,19 +8672,23 @@ class VoiceSession:
             if self._turn_llm_done_at is None:
                 self._turn_llm_done_at = time.monotonic()
 
-            if speculative:
-                turn_phase = "await_speculative_confirm"
-                await self._wait_speculative_release()
+            # A handover still completes the turn, but leaves pending speech for teardown, never playback.
+            if self._handover_status is None:
+                if speculative:
+                    turn_phase = "await_speculative_confirm"
+                    await self._wait_speculative_release()
 
-            if text_buffer and not self._cancel_turn.is_set():
-                turn_phase = "tts_synthesize_tail_buffer"
-                self._schedule_tts(text_buffer)
+                if text_buffer and not self._cancel_turn.is_set():
+                    turn_phase = "tts_synthesize_tail_buffer"
+                    self._schedule_tts(text_buffer)
+
+                if not self._cancel_turn.is_set():
+                    turn_phase = "await_tts_before_done"
+                    await self._await_turn_deadline(self._await_tts_chain())
+                    if not self._speculative_unconfirmed():
+                        await self._finish_hangup_rearm(user_text, full_response)
 
             if not self._cancel_turn.is_set():
-                turn_phase = "await_tts_before_done"
-                await self._await_turn_deadline(self._await_tts_chain())
-                if not self._speculative_unconfirmed():
-                    await self._finish_hangup_rearm(user_text, full_response)
                 turn_phase = "emit_agent_text_done"
                 done_text = full_response
                 if full_response.strip():
@@ -8662,10 +8791,9 @@ class VoiceSession:
                         await asyncio.shield(asyncio.gather(self._turn_filler_task, return_exceptions=True))
                     except asyncio.CancelledError:
                         pass
-                # Normal turn already awaited the chain; cancel only if we bailed before
-                # ``AgentTextDone`` (interrupt / error) and tasks may still be running.
+                # Only a normal completion drained the chain. Handover skips that drain.
                 self._tts_tail = None
-                if turn_phase != "emit_agent_text_done":
+                if turn_phase != "emit_agent_text_done" or self._handover_status is not None:
                     for t in list(self._tts_tasks):
                         if not t.done():
                             t.cancel()
@@ -8847,8 +8975,8 @@ class VoiceSession:
     def _own_llm_path(self) -> str | None:
         """Path of the session agent's own LLM events — the only text that is spoken.
 
-        ``None`` for a duck-typed agent with no path: then every LLM's text is
-        spoken, as before agents called as tools were told apart.
+        For an agent without a local path, the turn infers it from the root of
+        the first model event, including one from a nested agent.
         """
         path = getattr(self.agent, "_path", None)
         return f"{path}.llm" if isinstance(path, str) and path else None
@@ -9570,8 +9698,12 @@ class VoiceSession:
                 if self._closed:
                     return
                 now = time.monotonic()
-                if cfg.hangup_after_secs is not None and not self._agent_busy():
-                    silent_for = now - self._user_last_active_at()
+                # After a handover the platform decides when the call ends: the caller may be listening to the
+                # person a bridge brought in, and hanging up would drop them both.
+                if cfg.hangup_after_secs is not None and not self._agent_busy() and self._handover_status is None:
+                    # The agent's tools running (a bridge ringing) is not the caller's silence.
+                    heard = self._user_last_active_at()
+                    silent_for = now - heard - self._tool_secs_since(heard, now)
                     if silent_for >= cfg.hangup_after_secs:
                         logger.info(
                             "user_idle_hangup",
@@ -9580,7 +9712,7 @@ class VoiceSession:
                         )
                         await self.close()
                         return
-                if self._agent_busy():
+                if self._agent_busy() or self._handover_status is not None:
                     self._idle_since = None
                     continue
                 if self._idle_since is None:
@@ -10449,7 +10581,7 @@ class VoiceSession:
 
     async def _maybe_backchannel(self) -> None:
         chan, mic = self._backchanneler, self._mic_activity
-        if chan is None or mic is None:
+        if self._handover_status is not None or chan is None or mic is None:
             return
         quiet = mic.quiet_secs()
         if not chan.pause_due(quiet):
