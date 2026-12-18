@@ -474,6 +474,13 @@ class ElevenLabsRealtimeSTT(SpeechToText):
                 msg = json.loads(raw_msg)
                 mt = msg.get("message_type", "")
 
+                # A probability-triggered request logs a partial. Trace a later
+                # revision without recording either transcript a second time.
+                if self._partial_text and mt in ("committed_transcript", "committed_transcript_with_timestamps"):
+                    final = (msg.get("text") or "").strip()
+                    if final and final != self._partial_text.strip():
+                        logger.info("el_stt_final_differs_from_partial", turn_commit_sent=self._turn_commit_sent)
+
                 if mt == "session_started":
                     logger.info("el_stt_session_started", session_id=msg.get("session_id"))
 

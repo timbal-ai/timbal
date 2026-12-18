@@ -2294,6 +2294,8 @@ class TestProviderCleanup:
 class _FakeEndpointer:
     """Stands in for VadEndpointer: scripted speech-energy window."""
 
+    only_initial_silence = False
+
     def __init__(self, speech_secs: float | None) -> None:
         self.speech_secs = speech_secs
 
@@ -3785,3 +3787,47 @@ class TestLeakedVoiceDigits:
         session = VoiceSession(agent=agent, stt=MockSTT(), tts=tts, turn_detector="heuristic")
         await session._run_turn("check")
         assert "".join(tts.synthesized_texts) == "Let me check. Done."
+
+
+@pytest.mark.parametrize("silent", [True, False])
+async def test_first_short_partial_needs_evidence_to_discard(silent: bool) -> None:
+    session, _, _ = _make_session([TranscriptEvent(type="partial", text="Sí.")])
+    ep = _FakeEndpointer(0.0)
+    ep.only_initial_silence = silent
+    _arm_vad(session, ep)
+    assert session._mic_speech_since_last_commit() is (False if silent else None)
+    events = await asyncio.wait_for(_collect_events(session), 5)
+    assert [ev.text for ev in events if isinstance(ev, TranscriptPartial)] == ([] if silent else ["Sí."])
+    assert session._latest_partial_text == ("" if silent else "Sí.")
+
+
+async def test_ignored_partial_cannot_replace_the_real_caption() -> None:
+    real = "On és la comanda 1002?"
+    session, _, _ = _make_session(
+        [TranscriptEvent(type="partial", text=t) for t in (real, "Mmm.", "De hecho.", "¡Ah!")]
+    )
+    _arm_vad(session, _FakeEndpointer(0.0))
+    events = await asyncio.wait_for(_collect_events(session), 5)
+    assert [ev.text for ev in events if isinstance(ev, TranscriptPartial)] == [real]
+    assert session._latest_partial_text == real
+
+
+async def test_silent_initial_commit_does_not_start_a_reply() -> None:
+    session, _, tts = _make_session([TranscriptEvent(type="committed", text="Sí.")])
+    ep = _FakeEndpointer(0.0)
+    ep.only_initial_silence = True
+    _arm_vad(session, ep)
+    events = await asyncio.wait_for(_collect_events(session), 5)
+    assert not any(isinstance(ev, (SessionError, TranscriptCommitted)) for ev in events)
+    assert not session.transcript
+    assert not tts.synthesized_texts
+
+
+@pytest.mark.parametrize("speech", [0.0, 0.032, None])
+async def test_short_caption_after_commit_keeps_even_a_single_voiced_frame(speech: float | None) -> None:
+    session, _, _ = _make_session([TranscriptEvent(type="partial", text="Sí.")])
+    _arm_vad(session, _FakeEndpointer(speech))
+    session._last_commit_at = time.monotonic() - 0.5
+    events = await asyncio.wait_for(_collect_events(session), 5)
+    assert not any(isinstance(ev, SessionError) for ev in events)
+    assert [ev.text for ev in events if isinstance(ev, TranscriptPartial)] == ([] if speech == 0.0 else ["Sí."])
