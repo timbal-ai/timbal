@@ -1845,12 +1845,25 @@ class TestHoldRelease:
         assert await VoiceSession._hold_wait(host, 5.0, True, t0) is True
         assert time.monotonic() - t0 < 1.0
 
-    async def test_speech_since_the_hold_means_no_early_release(self) -> None:
+    async def _assert_full_hold(self, host: _HoldHost, monkeypatch: pytest.MonkeyPatch) -> None:
+        # Windows timers can wake almost a tick early. Check that the session requests the entire remaining
+        # hold, keeping the event loop's own clock real for the timeout.
+        start = now = 100.0
+
+        async def advance(delay: float) -> None:
+            nonlocal now
+            now += delay
+            await asyncio.sleep(0)
+
+        monkeypatch.setattr("timbal.voice.session.time", SimpleNamespace(monotonic=lambda: now))
+        monkeypatch.setattr("timbal.voice.session.asyncio", SimpleNamespace(**(vars(asyncio) | {"sleep": advance})))
+        assert await asyncio.wait_for(VoiceSession._hold_wait(host, 0.2, True, start), 1.0) is False
+        assert now - start == pytest.approx(0.2)
+
+    async def test_speech_since_the_hold_means_no_early_release(self, monkeypatch: pytest.MonkeyPatch) -> None:
         host = _HoldHost(await self._det(0.9))
         host.quiet = False  # the caller said more; its transcript may still be on the way
-        t0 = time.monotonic()
-        assert await VoiceSession._hold_wait(host, 0.2, True, t0) is False
-        assert time.monotonic() - t0 >= 0.19
+        await self._assert_full_hold(host, monkeypatch)
 
     async def test_a_speculative_reply_on_the_held_words_does_not_hold_it_back(self) -> None:
         # Its audio waits for the hold: ending the hold is what confirms it.
@@ -1940,12 +1953,10 @@ class TestHoldRelease:
         host._held_user_text = None
         assert anchors(host, "I want to change my order", 5.0, 5.5) == (5.0, 5.5)  # nothing held before
 
-    async def test_not_for_a_held_text_it_was_not_granted_on(self) -> None:
+    async def test_not_for_a_held_text_it_was_not_granted_on(self, monkeypatch: pytest.MonkeyPatch) -> None:
         host = _HoldHost(await self._det(0.9))
         host._held_user_text = "I want to"  # replaced under the live hold (Flux eager cancel)
-        t0 = time.monotonic()
-        assert await VoiceSession._hold_wait(host, 0.2, True, t0) is False
-        assert time.monotonic() - t0 >= 0.19
+        await self._assert_full_hold(host, monkeypatch)
 
     async def test_new_words_captioned_since_the_commit_mean_no_early_release(self) -> None:
         host = _HoldHost(await self._det(0.9))
