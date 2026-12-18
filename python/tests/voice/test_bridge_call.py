@@ -130,6 +130,25 @@ async def test_after_unresolved_the_agent_stays_silent_and_takes_no_turn() -> No
     assert sum(isinstance(event, AgentTextDone) for event in events) == 1
 
 
+async def test_after_unresolved_the_idle_hangup_does_not_end_the_call() -> None:
+    """The caller may be listening to the person a bridge brought in: silence is not a reason to hang up."""
+    ran: list[str] = []
+    session, stt = _session(
+        _agent({"status": "unresolved"}, ring=0.1, ran=ran),
+        user_idle=UserIdleConfig(timeout_secs=0.2, text="Are you still there?", max_count=2, hangup_after_secs=0.3),
+    )
+
+    async def drive(events: list[Any]) -> None:
+        await stt.inject(TranscriptEvent(type="committed", text=REQUEST))
+        await _until(lambda: session._handover_status == "unresolved" and _turn_over(session))
+        await asyncio.sleep(1.0)
+        assert not _ended(events)
+
+    events = await _run(session, stt, drive)
+    # No idle prompt either.
+    assert [text for text in _texts(events) if text] == []
+
+
 async def test_a_ring_is_not_the_callers_silence() -> None:
     """``hangup_after_secs`` counts the caller's silence, not the time a bridge rings."""
     ran: list[str] = []

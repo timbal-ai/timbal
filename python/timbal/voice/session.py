@@ -6525,7 +6525,8 @@ class VoiceSession:
 
         ``bridged``: the caller talks to the person, and the agent has left. ``call_ended``: the caller hung up.
         Both end the session once this turn is over. ``unresolved``: the platform has not settled the handover;
-        the agent stays silent, and the platform ends the session if it took the agent out.
+        the agent stays silent, its idle prompts and idle hang-up stop, and the platform ends the session if it
+        took the agent out.
         """
         if self._handover_status is not None:
             return
@@ -9668,7 +9669,9 @@ class VoiceSession:
                 if self._closed:
                     return
                 now = time.monotonic()
-                if cfg.hangup_after_secs is not None and not self._agent_busy():
+                # After a handover the platform decides when the call ends: the caller may be listening to the
+                # person a bridge brought in, and hanging up would drop them both.
+                if cfg.hangup_after_secs is not None and not self._agent_busy() and self._handover_status is None:
                     # The agent's tools running (a bridge ringing) is not the caller's silence.
                     heard = self._user_last_active_at()
                     silent_for = now - heard - self._tool_secs_since(heard, now)

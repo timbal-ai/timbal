@@ -418,7 +418,7 @@ The tool waits until the dial has settled, and its result tells the model what h
 | `busy` | The line was busy or refused the call. The caller is still with the agent. | Same. `sip_status_code` may say why. |
 | `failed` | The person could not be reached. The caller is still with the agent. | Same. |
 | `call_ended` | The caller hung up first. | Nothing more: the session ends. |
-| `unresolved` | The handover could not be confirmed yet. The person may be on the line. | Nothing more, and no new turn. The platform ends the call for the agent if it handed it over. |
+| `unresolved` | The handover could not be confirmed yet. The person may be on the line. | Nothing more: no new turn, no idle prompt or idle hang-up. The platform ends the call for the agent if it handed it over. |
 | `unavailable` | No bridge on this call: not a phone call the platform runs, no outbound trunk, or a destination the platform refused. Nothing was dialed. | Helps another way. |
 
 The session takes care of the rest on its own, recognizing the tool by its name (`bridge_call`):
