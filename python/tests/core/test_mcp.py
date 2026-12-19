@@ -3688,6 +3688,44 @@ class TestOneOwningLoop:
         for copied in (copy.deepcopy(server), pickle.loads(pickle.dumps(server)), server.model_copy(deep=True)):
             assert copied.url == server.url and copied._owner_loop is None
 
+    @pytest.mark.parametrize("model_copy", [False, True])
+    async def test_a_shallow_copy_lists_and_calls_its_own_tools(self, monkeypatch, model_copy):
+        import copy
+
+        server = MCPServer(transport="stdio", command="unused")
+        listings = []
+
+        class Session:
+            def __init__(self, name):
+                self.name = name
+
+            async def list_tools(self):
+                listings.append(self.name)
+                return mcp_types.ListToolsResult(tools=[mcp_types.Tool(name="who", inputSchema={"type": "object"})])
+
+            async def call_tool(self, name, **_kwargs):
+                assert name == "who"
+                return mcp_types.CallToolResult(content=[mcp_types.TextContent(type="text", text=self.name)])
+
+        async def run_session(self, ready, closed):
+            ready.set_result(Session("original" if self is server else "copy"))
+            await closed.wait()
+
+        monkeypatch.setattr(MCPServer, "_run_session", run_session)
+        await server.resolve()
+        copied = server.model_copy() if model_copy else copy.copy(server)
+        await server.close()
+        try:
+            original = await server.resolve()
+            tools = await copied.resolve()
+            assert await tools[0].handler() == "copy"
+            assert await original[0].handler() == "original"
+            assert await copied.resolve() is tools
+            assert listings == ["original", "original", "copy"]
+        finally:
+            await copied.close()
+            await server.close()
+
     def test_a_shallow_copy_of_a_server_in_use_is_refused_on_another_loop(self, monkeypatch):
         """A shallow copy of a server whose session is open on a loop shares that session's references but not its
         claim, which belongs to the original alone: on another loop the copy is refused too, instead of using that
@@ -3851,15 +3889,16 @@ class TestOneOwningLoop:
         owner_loop, stop = TestCloseOnAnotherLoop.owner_thread()
         server = MCPServer(transport="stdio", command="unused")
         between, go_on = threading.Event(), threading.Event()
-        get_lock = MCPServer._get_lock
+        acquire = asyncio.Lock.acquire
 
-        def between_the_locks(self):
-            if asyncio.get_running_loop() is owner_loop and self._tools_lock is not None and self._tools_lock.locked():
+        async def between_the_locks(lock):
+            if lock is server._lock and asyncio.get_running_loop() is owner_loop:
+                assert server._tools_lock.locked()
                 between.set()
                 go_on.wait(10)  # (the other loop's close() runs meanwhile)
-            return get_lock(self)
+            return await acquire(lock)
 
-        monkeypatch.setattr(MCPServer, "_get_lock", between_the_locks)
+        monkeypatch.setattr(asyncio.Lock, "acquire", between_the_locks)
         try:
             closing = asyncio.run_coroutine_threadsafe(server.close(), owner_loop)
             assert between.wait(10)
@@ -4116,12 +4155,9 @@ class TestOneOwningLoop:
                 current.close()
                 owner.run(server.close())
 
-    def test_a_close_on_another_loop_reads_the_count_after_the_session_too(self, monkeypatch):
-        """A session is open on the owning loop, and a close() from another loop reads the count of tasks using the
-        server there (0) and stalls. That loop's own close() shuts the session down while a call there waits to
-        reconnect, and the old session ends. The server was in use there all along (the session, then the call): the
-        stalled close(), finding no session any more, reads the count again and is refused (review: read once, before
-        the session, it returned, and the call reconnected). Simulated: the close() stalls at its first read."""
+    @pytest.mark.parametrize("reconnect", [False, True], ids=["call waiting", "call reconnected"])
+    def test_a_foreign_close_is_refused_across_session_changes(self, monkeypatch, reconnect):
+        """The server stays busy as an old session hands off to a waiting call and then to a new session."""
         import re
         import threading
         import weakref
@@ -4162,8 +4198,18 @@ class TestOneOwningLoop:
 
         monkeypatch.setattr(MCPServer, "_run_session", run_session)
         monkeypatch.setattr(MCPServer, "_drop_caches", drop_holding_the_locks)
+
+        class Server(MCPServer):
+            def __getattr__(self, name):
+                value = super().__getattr__(name)
+                if reconnect and name == "_owner_task" and value is None and threading.current_thread() in closer:
+                    # The foreign close saw no session. Let the waiting call reconnect before it reads again.
+                    release.set()
+                    calling.result(10)
+                return value
+
         owner_loop, stop = TestCloseOnAnotherLoop.owner_thread()
-        server = MCPServer(transport="stdio", command="unused")
+        server = Server(transport="stdio", command="unused")
         claim = StallsAfterItsFirstRead(weakref.ref(server, partial(mcp_module._unclaimed, id(server))))
         monkeypatch.setitem(mcp_module._CLAIMS, id(server), claim)
         outcome = []
@@ -4428,6 +4474,31 @@ class TestOneOwningLoop:
             assert server._owner_loop is None and len(opened) == 1
         finally:
             TestCloseOnAnotherLoop.collect_closed_loops_tasks(held)
+
+    async def test_a_close_queued_before_fork_leaves_the_child_session_open(self, monkeypatch):
+        release = asyncio.Event()
+
+        class Auth(httpx.Auth):
+            async def prepare(self):
+                await release.wait()
+                raise RuntimeError("parent auth failed")
+
+        self.fake_session(monkeypatch, [])
+        server = MCPServer(transport="http", url="http://unused.test/mcp", auth=Auth())
+        listing = asyncio.create_task(server.resolve())
+        await until(lambda: server._tools_lock is not None and server._tools_lock.locked(), 10)
+        closing = asyncio.create_task(server.close())
+        await until(lambda: server._tools_lock._waiters, 10)
+        server._forget_claim()  # As in the child, before resuming the inherited tasks.
+        session = await server._connect()
+        try:
+            release.set()
+            with pytest.raises(RuntimeError, match="parent auth failed"):
+                await listing
+            await asyncio.wait_for(closing, 10)
+            assert server._session is session and server._session_alive()
+        finally:
+            await server.close()
 
     def test_a_listing_across_a_fork_does_not_count_on_the_childs_claim(self, monkeypatch):
         """A tools listing waits in its auth's ``prepare()`` on the owning loop, holding the tools lock, when the process
