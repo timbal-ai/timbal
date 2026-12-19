@@ -4819,6 +4819,30 @@ class TestOneOwningLoop:
         assert len(opened) == 2 and opened[1][1] is not gone
         assert session is opened[1][0] and ran_on is opened[1][1]
 
+    def test_a_forked_child_lists_its_own_tools_after_the_parent_loop_closed(self, monkeypatch):
+        from types import SimpleNamespace
+
+        catalogs = iter(("parent", "child"))
+
+        async def run_session(_self, ready, closed):
+            tool = mcp_types.Tool(name=next(catalogs), inputSchema={"type": "object"})
+            listing = mcp_types.ListToolsResult(tools=[tool])
+            ready.set_result(SimpleNamespace(list_tools=AsyncMock(return_value=listing)))
+            await closed.wait()
+
+        monkeypatch.setattr(MCPServer, "_run_session", run_session)
+        server = MCPServer(transport="stdio", command="unused")
+
+        async def catalog():
+            tools = await server.resolve()
+            assert await server.resolve() is tools
+            return [tool.name for tool in tools]
+
+        assert asyncio.run(catalog()) == ["parent"]
+        assert server._owner_task is None
+        server._forget_claim()  # The fork hook runs this for each server.
+        assert asyncio.run(catalog()) == ["child"]
+
     @pytest.mark.parametrize("first", ["a call", "close()"])
     @pytest.mark.parametrize("use_copy", [False, True], ids=["original", "unused shallow copy"])
     def test_a_forked_child_lets_go_of_the_parents_claim(self, monkeypatch, first, use_copy):
