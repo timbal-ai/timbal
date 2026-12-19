@@ -915,8 +915,8 @@ class TestBuildVoiceSession:
         session.turn_detector.push_audio(b"\x01\x00" * 8000)
         assert session._eou_predictor is not None
         session._eou_predictor.note_partial("Hello there.")
-        session._latest_partial_text = "Hello there."
-        session._last_partial_at = time.monotonic()
+        session._caller.partial_text = "Hello there."
+        session._caller.partial_at = time.monotonic()
         session._endpointer.push(b"SS" + bytes(3))
         # Armed at 96 ms of silence; the short confirmation is 160 ms.
         await asyncio.sleep(0.15)
@@ -1051,7 +1051,7 @@ class TestEagerGateOwnership:
         session = self._session(monkeypatch, ran)
         session.turn_detector.hold_unfinished_secs = 1.0
         await session._handle_provider_commit("I want to")
-        assert session._held_user_text == "I want to"
+        assert session._caller.held_text == "I want to"
         await session._handle_provider_prediction(
             TranscriptEvent(type="eager", text="cancel my booking.", confidence=0.9)
         )

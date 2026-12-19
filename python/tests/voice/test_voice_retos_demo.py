@@ -236,7 +236,7 @@ class TestPasarAPersonaEnUnaLlamada:
         """«Vale» a "te paso con una compañera" es escuchar, no pedir otra cosa: la llamada se pasa igual."""
         session, stt, tracker, model, _events, call, outcome = await self._llamada()
         await stt.inject(_committed("Vale."))
-        await _until(lambda: session._dropped_commit_text == "Vale.")
+        await _until(lambda: session._caller.dropped_text == "Vale.")
         tracker.playing = False
         await asyncio.wait_for(call, timeout=5.0)
         assert session.closed and outcome.result() == "transferred"

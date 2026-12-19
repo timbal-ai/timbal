@@ -75,7 +75,7 @@ class TestASmartTurnFinalSettlesItsAttempt:
         session._stale_partial_commit_secs = 60.0
         async with _Drive(session, stt):
             await stt.inject(TranscriptEvent(type="partial", text="um okay"))
-            await _until(lambda: session._latest_partial_text == "um okay")
+            await _until(lambda: session._caller.partial_text == "um okay")
             await session._maybe_start_speculative("um okay", source="smart_turn")
             await _until(lambda: model.call_count >= 1)
             await stt.inject(TranscriptEvent(type="committed", text="Um."))  # dropped: a hesitation
@@ -92,7 +92,7 @@ class TestASmartTurnFinalSettlesItsAttempt:
             await _heard_reply(session, stt, drive, "I want to eat out")
             clock[0] += 0.3
             await stt.inject(TranscriptEvent(type="partial", text="book a table"))
-            await _until(lambda: session._latest_partial_text == "book a table")
+            await _until(lambda: session._caller.partial_text == "book a table")
             await session._maybe_start_speculative("book a table", source="smart_turn")
             await _until(lambda: model.call_count >= 2)
             clock[0] += 0.5
@@ -102,7 +102,7 @@ class TestASmartTurnFinalSettlesItsAttempt:
     @pytest.mark.xfail(
         strict=True,
         reason="The stale-partial sweep (on main) still rescues a partial whose final was dropped: an IGNOREd "
-        "commit does not move _last_commit_at, by design for echo the AEC let through.",
+        "commit does not move _caller.settled_at, by design for echo the AEC let through.",
     )
     async def test_the_sweep_does_not_answer_a_partial_the_final_revised_away(self) -> None:
         session, stt, _tts, model = _session(["Reply to um okay.", "Other."])
@@ -111,7 +111,7 @@ class TestASmartTurnFinalSettlesItsAttempt:
         decisions = _record_decisions(session)
         async with _Drive(session, stt) as drive:
             await stt.inject(TranscriptEvent(type="partial", text="um okay"))
-            await _until(lambda: session._latest_partial_text == "um okay")
+            await _until(lambda: session._caller.partial_text == "um okay")
             await session._maybe_start_speculative("um okay", source="smart_turn")
             await _until(lambda: model.call_count >= 1)
             await stt.inject(TranscriptEvent(type="committed", text="Um."))
@@ -183,7 +183,7 @@ class TestAHeldReplyIsSilence:
                 await stt.inject(TranscriptEvent(type="eager", text="okay"))
                 await _until(lambda: model.call_count >= 2)
             await stt.inject(TranscriptEvent(type="committed", text="Okay."))
-            await _until(lambda: session._dropped_commit_text == "Okay.")
+            await _until(lambda: session._caller.dropped_text == "Okay.")
             await _until(lambda: session._speculative_attempt is None and not session._is_speaking)
             await _until(lambda: session._current_turn_task is None or session._current_turn_task.done())
             assert len(drive.audio()) == heard
@@ -235,7 +235,7 @@ class TestAHeldReplyIsSilence:
             await session._maybe_start_speculative("okay", source="smart_turn")
             await _until(lambda: model.call_count >= 2 and session._is_speaking)
             release.set()
-            await _until(lambda: session._dropped_commit_text == "Okay.")
+            await _until(lambda: session._caller.dropped_text == "Okay.")
             await _until(lambda: session._speculative_attempt is None and not session._is_speaking)
             assert len(drive.audio()) == heard
         assert [e.text for e in session.transcript if e.role == "user"] == ["I need a table"]
@@ -267,7 +267,7 @@ class TestAHeldReplyIsSilence:
                 await session._maybe_start_speculative("vale", source="smart_turn")
                 await _until(lambda: model.call_count >= 2 and session._is_speaking)
                 release.set()
-            await _until(lambda: session._dropped_commit_text == "Vale, vale.")
+            await _until(lambda: session._caller.dropped_text == "Vale, vale.")
             await _until(lambda: session._speculative_attempt is None and not session._is_speaking)
             assert not session._end_call_output_busy()
             assert len(drive.audio()) == heard
@@ -293,7 +293,7 @@ class TestAHeldReplyIsSilence:
             await session._maybe_start_speculative(partial, source="smart_turn")
             await _until(lambda: model.call_count >= 2 and session._is_speaking)
             await stt.inject(TranscriptEvent(type="committed", text=final))
-            await _until(lambda: session._dropped_commit_text == final)
+            await _until(lambda: session._caller.dropped_text == final)
             await _until(lambda: session._speculative_attempt is None and not session._is_speaking)
             assert not session._end_call_output_busy()
             assert len(drive.audio()) == heard
@@ -312,7 +312,7 @@ class TestAHeldReplyIsSilence:
                 await stt.inject(TranscriptEvent(type="eager", text="I need it for the"))
                 await _until(lambda: model.call_count >= 1)
             await stt.inject(TranscriptEvent(type="committed", text="I need it for the"))
-            await _until(lambda: session._held_user_text == "I need it for the")
+            await _until(lambda: session._caller.held_text == "I need it for the")
 
 
 class TestTheEchoReferenceAroundADiscardedAttempt:
@@ -428,7 +428,7 @@ async def _discarded_while_unwinding(session, stt, model: _UnwindsSlowly, partia
     """Smart Turn starts a reply on ``partial``, and VAD hears the caller go on: the reply is discarded, and its task
     is still unwinding when this returns."""
     await stt.inject(TranscriptEvent(type="partial", text=partial))
-    await _until(lambda: session._latest_partial_text == partial)
+    await _until(lambda: session._caller.partial_text == partial)
     await session._maybe_start_speculative(partial, source="smart_turn")
     await _until(lambda: session._speculative_attempt is not None and session._is_speaking)
     session._on_vad_speech_resume()
@@ -486,7 +486,7 @@ class TestADiscardedReplyIsGoneWhileItsTaskUnwinds:
         decisions = _record_decisions(session)
         async with _Drive(session, stt) as drive, _opens(model):
             await stt.inject(TranscriptEvent(type="partial", text="book a table"))
-            await _until(lambda: session._latest_partial_text == "book a table")
+            await _until(lambda: session._caller.partial_text == "book a table")
             if speculate:
                 await session._maybe_start_speculative("book a table", source="smart_turn")
                 await _until(lambda: session._speculative_attempt is not None and session._is_speaking)

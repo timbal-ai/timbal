@@ -20,6 +20,7 @@ import pytest
 from timbal import Agent
 from timbal.core.test_model import TestModel
 from timbal.voice import AudioInputConfig, TranscriptEvent, VadEndpointer, VoiceSession, turn_mini
+from timbal.voice._caller_turn import CallerTurn
 from timbal.voice.eou import AudioEouModel
 from timbal.voice.metrics import TurnMetricsEvent
 from timbal.voice.turn_detection import (
@@ -1271,11 +1272,11 @@ class TestSessionStreaming:
             hold_timeout_secs=30.0,
         )
         session, stt, events, stop = await _session(det, "I want to change my order")
-        await _until(lambda: session._held_user_text is not None)
-        assert session._hold_release_for == "I want to change my order"
+        await _until(lambda: session._caller.held_text is not None)
+        assert session._caller.release_for == "I want to change my order"
         # The endpointer forced this commit after a pause it watched: quiet is measured from that send.
         last_speech = session._endpointer.last_speech_at()
-        assert last_speech is not None and last_speech < session._hold_quiet_since <= session._commit_event_at
+        assert last_speech is not None and last_speech < session._caller.quiet_since <= session._caller.arrived_at
         model.stream_obj.p = 0.9
         # The hold is 30 s: only the release can start the turn this soon.
         await _until(lambda: any(isinstance(e, TurnMetricsEvent) for e in events), timeout=5.0)
@@ -1489,11 +1490,11 @@ class TestFiredScoreAndItsCommit:
             await session._endpoint_commit()
             if adapter_stamp:
                 # Scribe records the send itself, slightly after the endpointer requested it.
-                stt.last_commit_requested_at = session._event_stamp()
+                stt.last_commit_requested_at = session._caller.stamp()
             await _until(
-                lambda: session._held_user_text is not None or any(isinstance(e, TurnMetricsEvent) for e in events)
+                lambda: session._caller.held_text is not None or any(isinstance(e, TurnMetricsEvent) for e in events)
             )
-            assert session._held_user_text is None
+            assert session._caller.held_text is None
             assert [e.text for e in session.transcript if e.role == "user"] == [text]
         finally:
             await stop()
@@ -1513,9 +1514,9 @@ class TestFiredScoreAndItsCommit:
                 stt._queue.put_nowait(TranscriptEvent(type="committed", text=" "))
             await stt.inject_partial("and the date")
             stt._queue.put_nowait(TranscriptEvent(type="committed", text=text))
-            await _until(lambda: session._held_user_text == text)
-            assert session._hold_quiet_since == (session._commit_event_at if empty_first else asked)
-            assert session._hold_partial_since == asked < session._last_partial_at
+            await _until(lambda: session._caller.held_text == text)
+            assert session._caller.quiet_since == (session._caller.arrived_at if empty_first else asked)
+            assert session._caller.partial_since == asked < session._caller.partial_at
         finally:
             await stop()
 
@@ -1558,7 +1559,7 @@ class TestFiredScoreAndItsCommit:
         model.stream_obj.mark_fired = lambda p: (fired.append(p), mark(p))
         session, stt, events, stop = await _session(det, "I want to change my order", stt=_EmptyAnswerSTT())
         try:
-            await _until(lambda: session._empty_commit_at > 0)
+            await _until(lambda: session._caller.empty_at > 0)
             assert fired == [0.9] and stt.commit_calls == 1
             assert model.stream_obj.fired is None
         finally:
@@ -1619,16 +1620,16 @@ class TestHoldReArm:
         try:
             await _until(lambda: session._endpointer.last_speech_at() is not None)
             stt._queue.put_nowait(TranscriptEvent(type="committed", text=text))
-            await _until(lambda: session._held_user_text == text)
+            await _until(lambda: session._caller.held_text == text)
             session._cancel_hold()
             await stt.inject_partial("and the date")
             await stt.inject_partial("my order")
-            await _until(lambda: session._latest_partial_text == "my order")
+            await _until(lambda: session._caller.partial_text == "my order")
             session.turn_detector.anytime_min_silence_secs = 0.0
             session._caller_quiet_since = lambda t: True
             model.stream_obj.p = 0.9
             assert not await asyncio.wait_for(
-                session._hold_wait(0.2, True, session._hold_quiet_since, session._hold_partial_since), 2.0
+                session._hold_wait(0.2, True, session._caller.quiet_since, session._caller.partial_since), 2.0
             )
         finally:
             await stop()
@@ -1643,15 +1644,15 @@ class TestHoldReArm:
             hold_timeout_secs=0.8,
         )
         session, stt, events, stop = await _session(det, "I want to change my order")
-        await _until(lambda: session._held_user_text is not None)
-        assert session._hold_release_for == "I want to change my order"
-        first, held_at = session._hold_partial_since, session._commit_event_at
+        await _until(lambda: session._caller.held_text is not None)
+        assert session._caller.release_for == "I want to change my order"
+        first, held_at = session._caller.partial_since, session._caller.arrived_at
         # "um": captioned and committed (ignored, the hold re-armed), too soft for the VAD.
         await stt.inject_partial("um")
         stt.pending_text = ""
         await stt._queue.put(TranscriptEvent(type="committed", text="um"))
-        await _until(lambda: session._commit_event_at > held_at and session._hold_task is not None)
-        assert session._hold_partial_since == first and session._last_partial_at > first
+        await _until(lambda: session._caller.arrived_at > held_at and session._hold_task is not None)
+        assert session._caller.partial_since == first and session._caller.partial_at > first
         t0 = time.monotonic()
         model.stream_obj.p = 0.9  # the stream reads the pause as done: the words since the commit say otherwise
         await _until(lambda: any(isinstance(e, TurnMetricsEvent) for e in events), timeout=5.0)
@@ -1671,11 +1672,11 @@ class TestHoldReArmCommitOnly:
             hold_timeout_secs=0.8,
         )
         session, stt, events, stop = await _session(det, "I want to change my order")
-        await _until(lambda: session._held_user_text is not None)
-        held_at = session._commit_event_at
+        await _until(lambda: session._caller.held_text is not None)
+        held_at = session._caller.arrived_at
         stt.pending_text = ""
         await stt._queue.put(TranscriptEvent(type="committed", text="um"))
-        await _until(lambda: session._commit_event_at > held_at and session._hold_task is not None)
+        await _until(lambda: session._caller.arrived_at > held_at and session._hold_task is not None)
         t0 = time.monotonic()
         model.stream_obj.p = 0.9
         await _until(lambda: any(isinstance(e, TurnMetricsEvent) for e in events), timeout=5.0)
@@ -1699,13 +1700,13 @@ class TestReleaseAnchor:
         sent = time.monotonic()
         stt.pending_text = ""
         await stt._queue.put(TranscriptEvent(type="committed", text=text))
-        await _until(lambda: session._held_user_text is not None)
+        await _until(lambda: session._caller.held_text is not None)
         return sent
 
     async def test_a_commit_the_provider_made_by_itself_counts_from_its_arrival(self) -> None:
         session, stt, events, stop = await _session(self._det(), "I want to change my order")
         await self._provider_commit(stt, session, "I want to change my order")
-        assert session._hold_quiet_since == session._commit_event_at
+        assert session._caller.quiet_since == session._caller.arrived_at
         await stop()
 
     async def test_a_provider_commit_the_stream_reads_done_is_a_turn_at_once(self) -> None:
@@ -1720,14 +1721,14 @@ class TestReleaseAnchor:
         model.stream_obj.p = 0.9
         await stt._queue.put(TranscriptEvent(type="committed", text="I want to change my order"))
         await _until(lambda: any(isinstance(e, TurnMetricsEvent) for e in events), timeout=5.0)
-        assert session._hold_release_for is None  # never held
+        assert session._caller.release_for is None  # never held
         await stop()
 
     async def test_a_commit_the_stt_was_asked_for_counts_from_the_request(self) -> None:
         session, stt, events, stop = await _session(self._det(), "I want to change my order")
         stt.last_commit_requested_at = time.monotonic()  # the adapter's own turn rule asked for it
         await self._provider_commit(stt, session, "I want to change my order")
-        assert session._hold_quiet_since == stt.last_commit_requested_at
+        assert session._caller.quiet_since == stt.last_commit_requested_at
         await stop()
 
     async def test_a_request_answered_by_an_empty_commit_does_not_count(self) -> None:
@@ -1736,9 +1737,9 @@ class TestReleaseAnchor:
         stt.last_commit_requested_at = time.monotonic()
         stt.pending_text = ""
         await stt._queue.put(TranscriptEvent(type="committed", text=" "))  # the fake drops a bare ""
-        await _until(lambda: session._empty_commit_at > stt.last_commit_requested_at)
+        await _until(lambda: session._caller.empty_at > stt.last_commit_requested_at)
         await self._provider_commit(stt, session, "I want to change my order")
-        assert session._hold_quiet_since == session._commit_event_at
+        assert session._caller.quiet_since == session._caller.arrived_at
         await stop()
 
     async def test_words_after_a_request_an_empty_commit_may_have_answered_still_count(self) -> None:
@@ -1749,17 +1750,17 @@ class TestReleaseAnchor:
         stt.last_commit_requested_at = session._endpoint_commit_asked_at = asked
         stt.pending_text = ""
         await stt._queue.put(TranscriptEvent(type="committed", text=" "))
-        await _until(lambda: session._empty_commit_at > asked)
+        await _until(lambda: session._caller.empty_at > asked)
         await self._provider_commit(stt, session, "I want to change my order")
-        assert session._hold_quiet_since == session._commit_event_at
-        assert session._hold_partial_since == asked
+        assert session._caller.quiet_since == session._caller.arrived_at
+        assert session._caller.partial_since == asked
         await stop()
 
     async def test_a_request_with_no_answer_in_time_does_not_count(self) -> None:
         session, stt, events, stop = await _session(self._det(), "I want to change my order")
         stt.last_commit_requested_at = time.monotonic() - VoiceSession.COMMIT_ANSWER_SECS - 0.5
         await self._provider_commit(stt, session, "I want to change my order")
-        assert session._hold_quiet_since == session._commit_event_at
+        assert session._caller.quiet_since == session._caller.arrived_at
         await stop()
 
     async def test_a_request_the_adapter_skipped_does_not_count(self) -> None:
@@ -1768,15 +1769,15 @@ class TestReleaseAnchor:
         stt.last_commit_requested_at = None
         session._endpoint_commit_sent_at = time.monotonic()
         await self._provider_commit(stt, session, "I want to change my order")
-        assert session._hold_quiet_since == session._commit_event_at
+        assert session._caller.quiet_since == session._caller.arrived_at
         await stop()
 
     async def test_a_request_answered_by_an_earlier_commit_does_not_count(self) -> None:
         session, stt, events, stop = await _session(self._det(), "I want to change my order")
         stt.last_commit_requested_at = 1.0  # long before the previous commit
-        session._commit_event_at = 2.0
+        session._caller.arrived_at = 2.0
         await self._provider_commit(stt, session, "I want to change my order")
-        assert session._hold_quiet_since == session._commit_event_at
+        assert session._caller.quiet_since == session._caller.arrived_at
         await stop()
 
 
@@ -1787,14 +1788,9 @@ class _HoldHost:
         self.turn_detector = det
         self._assistant_audio_playing = False
         self._is_speaking = False
-        self._held_user_text = self._hold_release_for = "I want to change my order"
-        self._hold_more_words = False
+        self._caller = CallerTurn(held_text="I want to change my order", release_for="I want to change my order")
         self._audio_hold = None
         self._greeting_speaking = self._idle_prompt_speaking = False
-        self._last_partial_at = 0.0
-        self._latest_partial_text = ""
-        self._caller_commit_at = 0.0
-        self._caller_commit_text = ""
         self.playback = SimpleNamespace(is_playing=False)
         self._tts_tasks: set = set()
         self._greeting_task = None
@@ -1829,6 +1825,7 @@ class TestHoldRelease:
         fake_time = SimpleNamespace(monotonic=lambda: clock.now)
         monkeypatch.setattr(endpointing, "time", fake_time)
         monkeypatch.setattr(session, "time", fake_time)
+        monkeypatch.setattr("timbal.voice._caller_turn.time", fake_time)
         ep = VadEndpointer(FakeVad())
         rec = _Rec()
         ep.bind(score=rec.score, commit=rec.commit, should_commit=rec.should_commit)
@@ -1956,27 +1953,25 @@ class TestHoldRelease:
         blocker.cancel()
 
     def test_the_same_words_held_again_keep_their_first_anchors(self) -> None:
-        host = SimpleNamespace(
-            _held_user_text="I want to change my order", _hold_quiet_since=1.0, _hold_partial_since=1.5
-        )
-        anchors = VoiceSession._hold_release_anchors
-        assert anchors(host, "I want to change my order", 5.0, 5.5) == (1.0, 1.5)  # a refinement kept them
-        assert anchors(host, "I want to change my order.", 5.0, 5.5) == (1.0, 1.5)  # punctuation only
-        assert anchors(host, "I want to change my order and the date", 5.0, 5.5) == (5.0, 5.5)  # merged: new words
-        host._held_user_text = None
-        assert anchors(host, "I want to change my order", 5.0, 5.5) == (5.0, 5.5)  # nothing held before
+        caller = CallerTurn(held_text="I want to change my order", quiet_since=1.0, partial_since=1.5)
+        anchors = caller.release_anchors
+        assert anchors("I want to change my order", 5.0, 5.5) == (1.0, 1.5)  # a refinement kept them
+        assert anchors("I want to change my order.", 5.0, 5.5) == (1.0, 1.5)  # punctuation only
+        assert anchors("I want to change my order and the date", 5.0, 5.5) == (5.0, 5.5)  # merged: new words
+        caller.clear_hold()
+        assert anchors("I want to change my order", 5.0, 5.5) == (5.0, 5.5)  # nothing held before
 
     async def test_not_for_a_held_text_it_was_not_granted_on(self, monkeypatch: pytest.MonkeyPatch) -> None:
         host = _HoldHost(await self._det(0.9))
-        host._held_user_text = "I want to"  # replaced under the live hold (Flux eager cancel)
+        host._caller.held_text = "I want to"  # replaced under the live hold (Flux eager cancel)
         await self._assert_full_hold(host, monkeypatch)
 
     async def test_new_words_captioned_since_the_commit_mean_no_early_release(self) -> None:
         host = _HoldHost(await self._det(0.9))
         t0 = time.monotonic()
-        host._last_partial_at, host._latest_partial_text = t0 + 1e-3, "and also"
+        host._caller.partial_at, host._caller.partial_text = t0 + 1e-3, "and also"
         assert await VoiceSession._hold_wait(host, 0.2, True, t0, t0) is False
-        host._latest_partial_text = "I want to change"  # the held words captioned again: not new
+        host._caller.partial_text = "I want to change"  # the held words captioned again: not new
         assert await VoiceSession._hold_wait(host, 5.0, True, t0, t0) is True
 
     @pytest.mark.parametrize("caption", ["my order.", "I want to change", "change my order.", "", "Order."])
@@ -1984,15 +1979,15 @@ class TestHoldRelease:
         # Their tail, a prefix, the trailing caption of a commit merged into them: nothing new was said.
         host = _HoldHost(await self._det(0.9))
         t0 = time.monotonic()
-        host._last_partial_at, host._latest_partial_text = t0 + 1e-3, caption
+        host._caller.partial_at, host._caller.partial_text = t0 + 1e-3, caption
         assert await VoiceSession._hold_wait(host, 5.0, True, t0, t0) is True
 
     async def test_new_words_committed_since_the_commit_mean_no_early_release(self) -> None:
         host = _HoldHost(await self._det(0.9))
         t0 = time.monotonic()
-        host._caller_commit_at, host._caller_commit_text = t0 + 1e-3, "and"
+        host._caller.commit_at, host._caller.commit_text = t0 + 1e-3, "and"
         assert await VoiceSession._hold_wait(host, 0.2, True, t0, t0) is False
-        host._caller_commit_text = "I want to change my order."  # the held words committed again: not new
+        host._caller.commit_text = "I want to change my order."  # the held words committed again: not new
         assert await VoiceSession._hold_wait(host, 5.0, True, t0, t0) is True
 
     async def test_a_reply_that_starts_during_the_read_holds_the_release(self) -> None:

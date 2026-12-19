@@ -174,14 +174,14 @@ class TestARefinementThatRewritesAConfirmedWord:
         await session._handle_provider_commit("I want to check the booking for")
         await session._handle_provider_prediction(_eager("I want to check the bookings for the"))
         await session._handle_provider_prediction(_resumed())
-        assert session._held_user_text == "I want to check the booking for"
+        assert session._caller.held_text == "I want to check the booking for"
 
     async def test_a_held_number_comes_back_as_written(self, monkeypatch: pytest.MonkeyPatch) -> None:
         session = _flux_session(monkeypatch, [], entity_patience=True, entity_patience_secs=5.0)
         await session._handle_provider_commit("My booking code is 415 555")
         await session._handle_provider_prediction(_eager("My booking code is 415-555-12"))
         await session._handle_provider_prediction(_resumed())
-        assert session._held_user_text == "My booking code is 415 555"
+        assert session._caller.held_text == "My booking code is 415 555"
 
 
 class TestTheBufferRewrittenSinceTheRefinement:
@@ -231,9 +231,9 @@ class TestTwoEagerEvents:
     async def test_the_prefix_keeps_neither_unconfirmed_event(self, monkeypatch: pytest.MonkeyPatch) -> None:
         session = _flux_session(monkeypatch, [], entity_patience=True, entity_patience_secs=5.0)
         await session._handle_provider_prediction(_eager("My booking code is 415 555"))
-        assert session._held_user_text == "My booking code is 415 555"
+        assert session._caller.held_text == "My booking code is 415 555"
         await session._handle_provider_prediction(_eager("My booking code is 415 555 1212, that's all."))
         await _until(lambda: session._eager_turn_task is not None)
         prefix = session._eager_prefix
         await session._handle_provider_prediction(_resumed())
-        assert (prefix, session._held_user_text) == ("", None)
+        assert (prefix, session._caller.held_text) == ("", None)

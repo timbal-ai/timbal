@@ -450,7 +450,7 @@ class TestEntityPatienceSession:
         await stt.inject(TranscriptEvent(type="partial", text="order AB12"))
         await _until(lambda: bool(stt.configure_calls) and stt.eager_suppressed, msg="eager suppressed")
         await stt.inject(TranscriptEvent(type="committed", text="order AB12"))
-        await _until(lambda: session._held_user_text == "order AB12", msg="hold")
+        await _until(lambda: session._caller.held_text == "order AB12", msg="hold")
         assert session.transcript == []
         assert not any(getattr(e, "type", None) == "transcript_committed" for e in events)
         assert stt.configure_calls[0]["patient"] is True
@@ -483,7 +483,7 @@ class TestEntityPatienceSession:
             lambda: any(getattr(e, "type", None) == "transcript_committed" for e in events),
             msg="commit",
         )
-        assert session._held_user_text is None
+        assert session._caller.held_text is None
         assert session.transcript[0].text == "my number is 415 555 1212"
         await self._finish(stt)
 
@@ -520,9 +520,9 @@ class TestEntityPatienceSession:
                 lambda: any(getattr(e, "type", None) == "transcript_committed" for e in events),
                 msg="commit",
             )
-            assert session._held_user_text is None
+            assert session._caller.held_text is None
         else:
-            await _until(lambda: session._held_user_text is not None, msg="hold")
+            await _until(lambda: session._caller.held_text is not None, msg="hold")
             assert not any(getattr(e, "type", None) == "transcript_committed" for e in events)
         session._endpointer = None
         await self._finish(stt)
@@ -537,7 +537,7 @@ class TestEntityPatienceSession:
             lambda: any(getattr(e, "type", None) == "transcript_committed" for e in events),
             msg="commit",
         )
-        assert session._held_user_text is None
+        assert session._caller.held_text is None
         assert session.transcript[0].text == "order AB12"
         assert stt.configure_calls == []
         assert True not in stt.eager_log
@@ -562,11 +562,11 @@ class TestHoldKeepsFluxPatient(TestEntityPatienceSession):
         await stt.inject(TranscriptEvent(type="partial", text="mi telefono es 612 345"))
         await _until(lambda: stt.eager_suppressed, msg="patient")
         await stt.inject(TranscriptEvent(type="committed", text="mi telefono es 612 345"))
-        await _until(lambda: session._held_user_text is not None, msg="hold")
+        await _until(lambda: session._caller.held_text is not None, msg="hold")
         sent = len(stt.configure_calls)
         for text in ("seis", "seis siete", "Z"):
             await stt.inject(TranscriptEvent(type="partial", text=text))
-            await _until(lambda t=text: session._latest_partial_text == t, msg=text)
+            await _until(lambda t=text: session._caller.partial_text == t, msg=text)
             await session._sync_entity_patience(text)  # settle this partial's sync before reading
             assert stt.eager_suppressed, text
         assert all(call["patient"] for call in stt.configure_calls[sent:])
@@ -655,12 +655,12 @@ async def test_phone_pause_keeps_both_groups_in_one_session_turn(monkeypatch: py
     async with asyncio.timeout(5):
         try:
             await session._handle_committed("Sí, es 012345")
-            assert session._hold_armed_timeout_secs == pytest.approx(1.52)
+            assert session._caller.hold_timeout == pytest.approx(1.52)
             assert not session.transcript
             elapsed = 1.31
             await session._handle_committed("678")
-            assert session._held_user_text == "Sí, es 012345 678"
-            assert session._hold_armed_timeout_secs == pytest.approx(1.19)
+            assert session._caller.held_text == "Sí, es 012345 678"
+            assert session._caller.hold_timeout == pytest.approx(1.19)
             assert not session.transcript
             await _until(lambda: bool(session.transcript), msg="complete dictation")
             assert [entry.text for entry in session.transcript if entry.role == "user"] == ["Sí, es 012345 678"]

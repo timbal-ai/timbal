@@ -259,8 +259,8 @@ async def clips_ready(session: VoiceSession) -> dict[str, bytes]:
 def caller_pauses(session: VoiceSession, said: str, *, speech_secs: float = 2.0, quiet_secs: float = 0.5) -> None:
     """The caller talks for ``speech_secs``, the caption reads ``said``, and they go quiet."""
     session._mic_activity.push(talk(speech_secs) + silence(quiet_secs))
-    session._latest_partial_text = said
-    session._last_partial_at = time.monotonic()
+    session._caller.partial_text = said
+    session._caller.partial_at = time.monotonic()
 
 
 def emitted(session: VoiceSession) -> list:
@@ -377,7 +377,7 @@ async def test_a_commit_held_for_the_rest_of_the_phrase_gets_one(tmp_path: Path)
     session = make_session(tmp_path)
     await clips_ready(session)
     session._mic_activity.push(talk(2.0) + silence(0.5))
-    session._held_user_text = "Quería saber si"
+    session._caller.held_text = "Quería saber si"
     await session._maybe_backchannel()
     assert [why for _, why in sounds(emitted(session))] == ["held"]
 
@@ -386,7 +386,7 @@ async def test_a_caption_older_than_the_last_commit_is_not_read(tmp_path: Path):
     session = make_session(tmp_path)
     await clips_ready(session)
     caller_pauses(session, "Mi DNI es el 12 34")
-    session._last_commit_at = time.monotonic() + 1
+    session._caller.settled_at = time.monotonic() + 1
     await session._maybe_backchannel()
     assert sounds(emitted(session)) == []
 

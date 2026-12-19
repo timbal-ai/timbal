@@ -233,7 +233,7 @@ class TestRepeatedRequestWhileProtected:
         await session._handle_provider_prediction(
             TranscriptEvent(type="eager", text="My booking code is 415 555", confidence=0.9)
         )
-        assert session._held_user_text == "My booking code is 415 555"  # an open number: held
+        assert session._caller.held_text == "My booking code is 415 555"  # an open number: held
         await _until(lambda: session._deferred_user_text == "My booking code is 415 555")  # expired, deferred
         await session._handle_provider_prediction(TranscriptEvent(type="resumed", text="", confidence=0.1))
         assert session._deferred_user_text == ""
@@ -268,11 +268,11 @@ class TestRepeatedRequestWhileProtected:
         session = _flux_session(monkeypatch, [], entity_patience=True)
         _protect(session)
         await session._handle_provider_commit("My booking code is 415 555")  # confirmed, held: an open number
-        assert session._held_user_text == "My booking code is 415 555"
+        assert session._caller.held_text == "My booking code is 415 555"
         await session._handle_provider_prediction(
             TranscriptEvent(type="eager", text="1212, that's all.", confidence=0.9)
         )
-        assert session._held_user_text is None
+        assert session._caller.held_text is None
         assert session._deferred_user_text.startswith("My booking code is 415 555")
         await session._handle_provider_prediction(TranscriptEvent(type="resumed", text="", confidence=0.1))
         assert session._deferred_user_text == "My booking code is 415 555"
@@ -391,10 +391,10 @@ class TestEagerCancellation:
         await session._handle_provider_prediction(
             TranscriptEvent(type="eager", text="Cancel my booking and", confidence=0.9)
         )
-        assert session._held_user_text == "Cancel my booking and"
+        assert session._caller.held_text == "Cancel my booking and"
         await session._handle_provider_prediction(TranscriptEvent(type="resumed", text="", confidence=0.1))
         # The hold and its timer are gone: nothing can start a turn on the retracted words.
-        assert session._held_user_text is None
+        assert session._caller.held_text is None
         assert session._hold_task is None
         assert session._current_turn_task is None
         assert ran == []
@@ -430,7 +430,7 @@ class TestEagerCancellation:
         await session._handle_provider_prediction(TranscriptEvent(type="resumed", text="", confidence=0.1))
         # The merged row is retracted and its prefix is held again for the final transcript.
         assert [e.text for e in session.transcript if e.role == "user"] == []
-        assert session._held_user_text == "I want to"
+        assert session._caller.held_text == "I want to"
         await session._handle_provider_commit("keep my room, thanks.")
         assert [e.text for e in session.transcript if e.role == "user"] == ["I want to keep my room, thanks."]
         assert ran == []
@@ -516,7 +516,7 @@ class TestHangupGoodbye:
             agent=agent, stt=MockSTT(script=[]), tts=MockTTS(), turn_detector="heuristic", hangup_grace_secs=0.2
         )
         session._is_speaking = True  # the hangup tool runs inside the turn
-        session._last_commit_at = time.monotonic()
+        session._caller.settled_at = time.monotonic()
         assert not session._hangup_audio_pending()
         started = time.monotonic()
         assert await asyncio.wait_for(session.commit_hangup(), 5.0) is True
@@ -910,7 +910,7 @@ class TestRetractionAndHoldEnd:
         session._transcript.append(TranscriptEntry(role="assistant", text="Let me check that."))
         await session._handle_provider_prediction(TranscriptEvent(type="resumed", text="", confidence=0.1))
         assert [e.text for e in session.transcript if e.role == "user"] == ["I want to cancel my booking."]
-        assert session._held_user_text is None
+        assert session._caller.held_text is None
         assert ran == []
 
     async def test_the_hold_stays_until_a_running_flush_has_drained(self) -> None:

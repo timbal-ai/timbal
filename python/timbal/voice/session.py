@@ -78,6 +78,7 @@ from ..types.events import ApprovalEvent, GuardrailEvent, InteractionEvent, Outp
 from ..types.events.delta import DeltaEvent, Text, TextDelta, ToolUse
 from ..types.message import Message
 from ..utils import dump
+from ._caller_turn import CallerTurn, spoken_words
 from ._tasks import reap
 from .adaptive_tempo import CallerPace
 from .audio_tags import AudioTagPolicy, audio_tags_note
@@ -1156,23 +1157,6 @@ def _drop_result(task: asyncio.Future) -> None:
         task.exception()
 
 
-def _only_held_words(held: str, text: str) -> bool:
-    """``text`` says nothing the held fragment does not: a run of its words (all of them, a prefix, a tail like
-    "my order.", the trailing caption of a commit merged into it), or a revision of them. For the early release,
-    where new words stop it and repeats need not."""
-    words = _normalize_spoken(text).split()
-    have = _normalize_spoken(held).split()
-    n = len(words)
-    return any(have[i : i + n] == words for i in range(len(have) - n + 1)) or _repeats_consumed(held, text)
-
-
-def _repeats_consumed(consumed: str, text: str) -> bool:
-    """``text`` is the handled utterance again, or a revision of it, with no words past it."""
-    if len(_normalize_spoken(text).split()) > len(_normalize_spoken(consumed).split()):
-        return False
-    return _is_same_user_utterance_refinement(consumed, text) or _is_same_user_utterance_refinement(text, consumed)
-
-
 def _hangup_marker_in(norm: str, marker: str) -> bool:
     return f" {marker} " in f" {norm} "
 
@@ -1485,8 +1469,6 @@ def _has_spanish_pause(text: str, norm: str, *, stops_only: bool = False) -> boo
 
 # How a caller withdraws "wait" / "one more thing" before saying goodbye after all ("Una cosa más. No, déjalo.
 # Adiós.", "Wait. Never mind. Bye.", "Una cosa més. No, és igual. Adeu.").
-# Commits dropped as turns that are still the caller speaking: they restart a hold's wait (see the IGNORE branch).
-_HOLD_RESTARTING_DROPS = frozenset({"hesitation", "contentless", "backchannel"})
 _RETRACT_WITHDRAWALS = frozenset(
     _normalize_spoken(p)
     for p in (
@@ -2574,27 +2556,8 @@ class VoiceSession:
         self._hangup_ignored_text = ""
         #: STT/TTS connections opened (``prepare()``), so ``run()`` skips them.
         self._prepared = False
-        self._held_user_text: str | None = None
-        self._held_user_segment = ""  # provider words that ended this hold, even through ignored commits
+        self._caller = CallerTurn()
         self._hold_task: asyncio.Task | None = None
-        self._hold_armed_timeout_secs: float | None = None
-        # The held text whose hold may end early when a streaming audio model reads the pause as done (None: no
-        # release). Kept as the text, not a flag, so it never carries over to a fragment held some other way.
-        self._hold_release_for: str | None = None
-        # Since when the caller must have been quiet for that hold to end early: when its fragment ended.
-        self._hold_quiet_since = 0.0
-        self._hold_partial_since = 0.0  # and with no new words captioned after this (the commit it held)
-        self._hold_more_words = False  # a later repeat of the held words must not erase a continuation
-        # The last commit of the caller's words (not a replay of words already taken) and when it came: new words
-        # since a held fragment stop its early release.
-        self._caller_commit_at = 0.0
-        self._caller_commit_text = ""
-        self._empty_commit_at = 0.0  # the last empty commit: it answers a commit request as much as a full one
-        self._hold_deadline = 0.0  # when the hold armed last expires, before any extension for resumed speech
-        # What the hold armed last measures resumed speech from, and the VAD extension it has used: a hold that
-        # continues after a dropped commit keeps both.
-        self._hold_anchor = 0.0
-        self._hold_vad_extended_secs = 0.0
         # Serializes interrupt + _begin_user_turn. Speech commits run on the
         # STT loop (one at a time); taps arrive as fire-and-forget tasks and
         # would otherwise both pass interrupt() and orphan the first turn.
@@ -2656,30 +2619,11 @@ class VoiceSession:
         # we treat it as barge-in and cancel the agent mid-reply.
         self._active_turn_user_text: str = ""
         self._turn_started_at: float = 0.0
-        self._last_commit_at: float = 0.0
-        # The last commit the session took as caller speech (a turn, a hold). ``_last_commit_at`` also moves
-        # for one it dropped (an acknowledgement over the reply, an echo, a late twin), whose words are kept
-        # in ``_dropped_commit_text``: they are in no transcript row.
-        self._taken_commit_at: float = 0.0
-        self._taken_commit_segment = ""
-        self._dropped_commit_text = ""
-        self._partials_since_last_commit: int = 0
-        self._last_partial_at: float = 0.0
-        self._partial_words_at: float = 0.0
-        # Latest non-empty STT partial text — fed to the VAD endpointer's
-        # optional text_score so a mid-thought hedge can bump the delay even
-        # before the provider commits.
-        self._latest_partial_text: str = ""
         # A pending HOLD must not expire while the user is audibly mid-utterance
         # (recent STT partial): the upcoming commit merges with / supersedes the
         # hold. Must exceed the STT VAD silence threshold (~1.2s default) so the
         # commit always lands before the extended expiry re-fires.
         self._hold_partial_grace_secs = 2.0
-        # When the last STT commit event arrived. Anchors the hold-expiry
-        # extension: only partials *newer* than the commit mean the user
-        # resumed speaking — the committed fragment's own trailing partial
-        # refinements must not stretch the hold.
-        self._commit_event_at: float = 0.0
         # Committed STT utterances currently in ``_handle_committed`` (awaiting
         # ``turn_detector.on_committed`` or starting the turn).
         self._commits_in_flight: int = 0
@@ -2691,14 +2635,6 @@ class VoiceSession:
         # only fires when the provider clearly won't), force ``stt.commit()``.
         self._stale_partial_commit_secs = 2.5
         self._stale_partial_poll_secs = 0.5
-        self._stale_commit_sent_at = 0.0
-        # Last value ``_event_stamp`` handed out (caller events are ordered by their stamps).
-        self._last_event_stamp = 0.0
-        # Words of a commit we already handled (ignored ack, noise). The
-        # stranded-partial watchdog must not turn that same caption into a
-        # later turn. Cleared when a different utterance arrives.
-        self._consumed_utterance = ""
-        self._consumed_utterance_at = 0.0
 
         # Serial TTS runs off the agent ``async for`` critical path so we keep pulling
         # LLM/Agent events (and emit trace OUTPUT) while audio still synthesizes.
@@ -2879,9 +2815,7 @@ class VoiceSession:
                 return False
             # Same disarm as a real STT accept — a pending HOLD expiry would
             # otherwise interrupt() this tap and start a turn on leftover speech.
-            self._cancel_hold()
-            self._held_user_text = None
-            self._hold_armed_timeout_secs = None
+            self._drop_hold()
             if self._interruptions_suppressed():
                 # A tap during a protected tool is caller speech, not a forced cut.
                 self._defer_user_speech(text)
@@ -2980,7 +2914,7 @@ class VoiceSession:
         if (
             self._end_call_task is not None
             and not self._end_call_task.done()
-            and (self._last_commit_at <= self._end_call_commit_at or self._transfer_to is not None)
+            and (self._caller.settled_at <= self._end_call_commit_at or self._transfer_to is not None)
         ):
             # Also while a transfer waits: the caller was told they are being put through, and a model
             # that answers their "thanks, bye" with a hangup tool must not drop them instead.
@@ -2998,9 +2932,9 @@ class VoiceSession:
         grace = self.hangup_grace_secs if grace_secs is None else normalize_hangup_grace_secs(grace_secs)
         self._stop_end_call()
         self._turn_call_ending.set()
-        self._end_call_commit_at = self._last_commit_at
+        self._end_call_commit_at = self._caller.settled_at
         self._end_call_grace_secs = grace
-        baseline = max(self._last_commit_at, self._last_partial_at if self._turn_is_event else 0.0)
+        baseline = max(self._caller.settled_at, self._caller.partial_at if self._turn_is_event else 0.0)
         logger.info("end_call_requested", grace_secs=grace)
         self._end_call_task = self._spawn_session_task(
             self._end_call_when_heard(baseline, committed=self._hangup_committed, ending=self._turn_call_ending),
@@ -3071,11 +3005,11 @@ class VoiceSession:
         self._turn_call_ending.set()
         outcome: asyncio.Future[CallTransferOutcome] = asyncio.get_running_loop().create_future()
         self._transfer_to, self._transfer_outcome = target, outcome
-        self._end_call_commit_at = self._last_commit_at
+        self._end_call_commit_at = self._caller.settled_at
         # No quiet window of its own: a hangup's is there to catch "wait" after a goodbye, and that retraction
         # is read from the caller's words here (``committed``), not from any sound in a window.
         self._end_call_grace_secs = 0.0
-        baseline = max(self._last_commit_at, self._last_partial_at if self._turn_is_event else 0.0)
+        baseline = max(self._caller.settled_at, self._caller.partial_at if self._turn_is_event else 0.0)
         logger.info("call_transfer_requested", to=target)
         self._end_call_task = self._spawn_session_task(
             self._end_call_when_heard(baseline, committed=True, ending=self._turn_call_ending),
@@ -3161,11 +3095,11 @@ class VoiceSession:
         :meth:`transfer_call`, which wait the same way.
         """
         # Commits the session takes. One it drops (a «vale» over the reply) is not the caller taking the floor.
-        commit_at, interrupts = self._taken_commit_at, self._interrupt_serial
+        commit_at, interrupts = self._caller.taken_at, self._interrupt_serial
         give_up_at = time.monotonic() + self.END_CALL_MAX_WAIT_SECS
 
         def cut() -> bool:
-            return self._closed or self._taken_commit_at > commit_at or self._interrupt_serial != interrupts
+            return self._closed or self._caller.taken_at > commit_at or self._interrupt_serial != interrupts
 
         while not cut():
             if self._end_call_output_busy():
@@ -3205,18 +3139,18 @@ class VoiceSession:
         retracts: a timestamp with no transcript is the old "any commit" case.
         Echo of the goodbye does not count.
         """
-        partial = (self._latest_partial_text or "").strip()
+        partial = (self._caller.partial_text or "").strip()
         partial_new = bool(
             partial
-            and self._last_partial_at > baseline
+            and self._caller.partial_at > baseline
             and not _likely_stt_echo(partial, self._hangup_echo_reference())
         )
-        if partial_new and (self._last_commit_at <= baseline or self._last_partial_at >= self._last_commit_at):
+        if partial_new and (self._caller.settled_at <= baseline or self._caller.partial_at >= self._caller.settled_at):
             return partial
-        if self._last_commit_at <= baseline:
+        if self._caller.settled_at <= baseline:
             return None
-        dropped = self._dropped_commit_text
-        if dropped and self._taken_commit_at <= baseline:
+        dropped = self._caller.dropped_text
+        if dropped and self._caller.taken_at <= baseline:
             # Every commit since ``baseline`` is one the session dropped, so the last transcript row is from
             # before it: the caller's «vale» over "I'll put you through" read as the request that had asked
             # for the transfer, and took it back. The dropped words are what was said. A late twin of that
@@ -3227,7 +3161,7 @@ class VoiceSession:
             if last and _is_same_user_utterance_refinement(last, dropped):
                 return None
             return dropped
-        held = (self._held_user_text or "").strip()
+        held = (self._caller.held_text or "").strip()
         if held and not _likely_stt_echo(held, self._hangup_echo_reference()):
             return held
         for entry in reversed(self._transcript):
@@ -3392,7 +3326,7 @@ class VoiceSession:
 
     async def _commit_hangup_past_gate(self) -> bool:
         """``commit_hangup`` once the caller's words end the call: the farewell, the window, the teardown."""
-        baseline = self._last_commit_at
+        baseline = self._caller.settled_at
         await self._ensure_hangup_farewell()
         if self._closed:
             return False
@@ -3482,26 +3416,6 @@ class VoiceSession:
         self._end_call_task = None
         self._end_call_committed = False
 
-    def _stamp_taken_commit(self, segment: str = "") -> None:
-        """Stamp a commit the session takes as caller speech: a turn, a hold, a confirmed speculative turn."""
-        self._last_commit_at = self._taken_commit_at = self._event_stamp()
-        # Only a provider segment that actually made it into a user row can be replayed.
-        # The latest detector input may already be an ignored commit. Taps have no segment.
-        self._taken_commit_segment = segment
-
-    def _event_stamp(self) -> float:
-        """``time.monotonic()`` for a caller event (commit, partial), strictly after the previous stamp.
-
-        The session orders caller events by these stamps: a commit after ``end_call`` keeps the call up,
-        a partial newer than the last commit means the caller is speaking. Before Python 3.13,
-        ``time.monotonic()`` on Windows ticks every 15.6 ms, so two events in one tick compared equal
-        and the later one read as not newer (the call hung up on a caller who had just spoken). A stamp
-        is never more than microseconds ahead of the clock, so durations measured from it hold.
-        """
-        stamp = max(time.monotonic(), self._last_event_stamp + 1e-6)
-        self._last_event_stamp = stamp
-        return stamp
-
     def _end_call_output_busy(self) -> bool:
         """The goodbye, or another turn, is still going out, or a caller commit is still being decided.
 
@@ -3527,17 +3441,17 @@ class VoiceSession:
 
     def _caller_commit_undecided(self) -> bool:
         """A caller commit the session has not decided on: in the turn detector, or held for more words."""
-        return self._held_user_text is not None or self._commits_in_flight > 0
+        return self._caller.held_text is not None or self._commits_in_flight > 0
 
     def _end_call_busy(self, commit_at: float) -> bool:
         if self._end_call_output_busy():
             return True
         now = time.monotonic()
-        partial = (self._latest_partial_text or "").strip()
+        partial = (self._caller.partial_text or "").strip()
         partial_fresh = (
             bool(partial)
-            and self._last_partial_at > max(commit_at, self._commit_event_at)
-            and now - self._last_partial_at < self.EVENT_TURN_STRANDED_PARTIAL_SECS
+            and self._caller.partial_at > max(commit_at, self._caller.arrived_at)
+            and now - self._caller.partial_at < self.EVENT_TURN_STRANDED_PARTIAL_SECS
             and not _likely_stt_echo(partial, self._hangup_echo_reference())
         )
         if partial_fresh:
@@ -3545,15 +3459,15 @@ class VoiceSession:
             # for the stranded-partial window. A real retract still does.
             if not (self._hangup_committed and _answers_farewell(partial, self._hangup_line())):
                 return True
-        dropped = (self._dropped_commit_text or "").strip()
+        dropped = (self._caller.dropped_text or "").strip()
         if (
             partial
             and dropped
-            and self._taken_commit_at < self._commit_event_at
+            and self._caller.taken_at < self._caller.arrived_at
             # The partial is the dropped commit's utterance, not that of the turn taken before it (the caller's own
             # goodbye, whose last partial stays the latest one).
-            and self._last_partial_at > self._taken_commit_at
-            and now - self._commit_event_at < self.CALL_ENDING_LEFT_REPLY_SECS
+            and self._caller.partial_at > self._caller.taken_at
+            and now - self._caller.arrived_at < self.CALL_ENDING_LEFT_REPLY_SECS
             and _goes_on_past(partial, dropped)
             # Unless it answers the agent's goodbye or handoff, read as the wait reads the caller
             # (``_caller_retracted_since``): no request is coming. A goodbye all of it is ends the call however it goes
@@ -3613,12 +3527,12 @@ class VoiceSession:
 
     def _hangup_grace_transcript(self, commit_at: float, *, since: float) -> bool:
         """A commit or non-echo partial after ``since``. Not a phrase list."""
-        if self._last_commit_at > commit_at:
+        if self._caller.settled_at > commit_at:
             return True
-        anchor = max(commit_at, self._commit_event_at, since)
-        text = self._latest_partial_text.strip()
+        anchor = max(commit_at, self._caller.arrived_at, since)
+        text = self._caller.partial_text.strip()
         return bool(
-            text and self._last_partial_at > anchor and not _likely_stt_echo(text, self._hangup_echo_reference())
+            text and self._caller.partial_at > anchor and not _likely_stt_echo(text, self._hangup_echo_reference())
         )
 
     def _hangup_grace_speech(self, commit_at: float, *, since: float) -> bool:
@@ -3693,10 +3607,10 @@ class VoiceSession:
     def _left_reply_last_heard(self, since: float) -> float:
         """When the utterance a left reply waits on last showed itself: ``since`` (it was left then), a commit, a
         partial that is not the agent's goodbye coming back, or local VAD speech."""
-        last = max(since, self._commit_event_at)
-        partial = (self._latest_partial_text or "").strip()
-        if partial and self._last_partial_at > last and not _likely_stt_echo(partial, self._hangup_echo_reference()):
-            last = self._last_partial_at
+        last = max(since, self._caller.arrived_at)
+        partial = (self._caller.partial_text or "").strip()
+        if partial and self._caller.partial_at > last and not _likely_stt_echo(partial, self._hangup_echo_reference()):
+            last = self._caller.partial_at
         last_speech_at = getattr(self._endpointer, "last_speech_at", None)
         speech = last_speech_at() if callable(last_speech_at) else None
         return last if speech is None else max(last, speech)
@@ -3748,7 +3662,7 @@ class VoiceSession:
         def caller_spoke() -> bool:
             if committed or self._end_call_committed:
                 return self._caller_retracted_since(commit_at)
-            return self._last_commit_at > commit_at
+            return self._caller.settled_at > commit_at
 
         try:
             while not self._closed:
@@ -4569,19 +4483,18 @@ class VoiceSession:
         """Gracefully shut down the session."""
         if self._closed:
             return
-        # A HOLD during a protected window lives in ``_held_user_text``, not
+        # A HOLD during a protected window lives with the caller, outside
         # the deferred buffer. Merge it the same way a later commit would
         # (refinement replaces, a new fragment is appended) before the hold
         # is cancelled. Only then: any other hold (likely echo or noise the
         # detector parked while the agent spoke, or a fragment no turn took)
         # was never caller speech a turn was going to carry.
-        held = (self._held_user_text or "").strip()
-        self._held_user_text = None
+        held = (self._caller.held_text or "").strip()
+        self._caller.clear_hold()
         if held and (self._deferred_user_text or self._interruptions_suppressed()):
             self._merge_deferred_user_text(held)
         self._closed = True
         self._cancel_hold()
-        self._held_user_text = None
         # Words captured while barge-in was off must survive a hang-up. The
         # carried turn will not start; the transcript is the record of them.
         self._keep_deferred_transcript()
@@ -4779,7 +4692,7 @@ class VoiceSession:
         """
         if self._closed:
             return False
-        return self._last_partial_at > self._last_commit_at
+        return self._caller.pending_partial
 
     async def _endpoint_text_score(self) -> float | None:
         """``P(complete)`` for the latest STT partial, for VAD delay bumping.
@@ -4790,17 +4703,17 @@ class VoiceSession:
         ``fallback_text_eou`` / punctuation baseline. Returns ``None`` when
         there is no fresh partial — endpointer keeps the audio-only delay.
         """
-        if self._last_partial_at <= self._last_commit_at or not self._latest_partial_text:
+        if not self._caller.pending_partial or not self._caller.partial_text:
             return None
         effective = getattr(self.turn_detector, "effective_text_eou", None)
         if callable(effective):
-            return await effective(self._latest_partial_text)
+            return await effective(self._caller.partial_text)
         text_eou = getattr(self.turn_detector, "fallback_text_eou", None)
         if text_eou is None:
             from .eou import PunctuationEouPredictor
 
             text_eou = PunctuationEouPredictor()
-        return await text_eou.predict_eou(self._latest_partial_text)
+        return await text_eou.predict_eou(self._caller.partial_text)
 
     async def _endpoint_commit(self) -> None:
         if getattr(self.turn_detector, "streams_audio_eou", False):
@@ -4887,7 +4800,7 @@ class VoiceSession:
 
     def _hold_vad_extension(self, anchor: float) -> float:
         """Wait for a caption when the caller resumed after the held commit."""
-        budget = self.HOLD_VAD_MAX_EXTENSION_SECS - self._hold_vad_extended_secs
+        budget = self.HOLD_VAD_MAX_EXTENSION_SECS - self._caller.vad_extension
         if budget <= 0 or self._endpointer is None:
             return 0.0
         if self._vad_hears_speech_now(anchor):
@@ -4895,7 +4808,7 @@ class VoiceSession:
         # A pause between words can age the first syllable out of the
         # window just before its caption arrives. On the first VAD check,
         # give that borderline evidence one short retry, never a full poll.
-        if self._hold_vad_extended_secs == 0 and self._vad_hears_speech_now(
+        if self._caller.vad_extension == 0 and self._vad_hears_speech_now(
             anchor, extra_lookback_secs=self.HOLD_VAD_RECHECK_SECS
         ):
             return min(self.HOLD_VAD_RECHECK_SECS, budget)
@@ -4959,9 +4872,9 @@ class VoiceSession:
         """
         if self._endpointer is None:
             return None
-        if not self._last_commit_at:
+        if not self._caller.settled_at:
             return False if getattr(self._endpointer, "only_initial_silence", False) is True else None
-        window = time.monotonic() - self._last_commit_at
+        window = time.monotonic() - self._caller.settled_at
         if window <= 0 or window > self.MAX_HALLUCINATION_LOOKBACK_SECS:
             return None
         speech_secs = self._endpointer.speech_secs_in_window(window)
@@ -5011,9 +4924,9 @@ class VoiceSession:
         and the caption. Deciding whether to interrupt on it is
         :meth:`_vad_vetoes_barge_in`'s job, and it applies a stricter standard.
         """
-        if not self._latest_partial_text or self._last_partial_at <= self._last_commit_at:
+        if not self._caller.partial_text or not self._caller.pending_partial:
             return False
-        if _is_same_user_utterance_refinement(self._latest_partial_text, text):
+        if _is_same_user_utterance_refinement(self._caller.partial_text, text):
             return False
         return self._mic_quiet_for(self.HALLUCINATION_QUIET_WINDOW_SECS)
 
@@ -5057,41 +4970,6 @@ class VoiceSession:
             logger.error("audio_forward_error", error=str(e), exc_info=True)
             await self._emit(SessionError(message=f"Audio input error: {e}"))
 
-    def _settle_consumed_commit(self, text: str) -> None:
-        """This commit was handled. Do not synthesize it again later.
-
-        The stranded-partial watchdog treats a caption newer than the last
-        commit as speech the provider forgot. An ignored acknowledgement is
-        such a caption: Flux already committed it, and a few seconds later the
-        watchdog would commit it again, after the backchannel window closed.
-
-        The words are not remembered past the stale window. A later partial
-        that is not this utterance, or a later provider commit of the same
-        words, is a new turn.
-        """
-        now = time.monotonic()
-        self._consumed_utterance = (text or "").strip()
-        self._consumed_utterance_at = now
-        self._stale_commit_sent_at = max(self._stale_commit_sent_at, now)
-        # A caller event: after the partial before it also in that partial's tick of a coarse clock, where ``now``
-        # would read as older, the caller still speaking (and a hangup taken back on the words just dropped).
-        self._last_commit_at = max(self._last_commit_at, self._event_stamp())
-        self._dropped_commit_text = self._consumed_utterance
-
-    def _is_replay_of_consumed(self, text: str) -> bool:
-        """Same utterance as a commit we already handled, still inside its window.
-
-        A provider commit of those words after the window, or after a different
-        partial, is a new turn. So is one that carries words past them
-        ("Okay." then "Okay. What about 1002?"). The match is not permanent.
-        """
-        consumed = self._consumed_utterance
-        if not consumed or not (text or "").strip():
-            return False
-        if time.monotonic() - self._consumed_utterance_at > 3.0:
-            return False
-        return _repeats_consumed(consumed, text)
-
     def _is_clipped_replay(self, text: str) -> bool:
         """A late caption rolled back the last word of the turn we just took.
 
@@ -5102,27 +4980,27 @@ class VoiceSession:
         if (
             not self._vad_evidence
             or self._endpointer is None
-            or not self._taken_commit_at
-            or self._last_commit_at != self._taken_commit_at
-            or self._last_partial_at > self._last_commit_at
-            or self._held_user_text is not None
+            or not self._caller.taken_at
+            or self._caller.settled_at != self._caller.taken_at
+            or self._caller.pending_partial
+            or self._caller.held_text is not None
         ):
             return False
-        window = time.monotonic() - self._taken_commit_at
+        window = time.monotonic() - self._caller.taken_at
         if not 0 < window <= self.MAX_HALLUCINATION_LOOKBACK_SECS:
             return False
-        words = _spoken_words(text)
+        words = spoken_words(text)
         if len(words) < 3 or not words[-1].isalpha():
             return False
         last = next((row.text for row in reversed(self._transcript[-2:]) if row.role == "user"), "")
-        original = _spoken_words(last)
+        original = spoken_words(last)
         return (
             len(original) == len(words)
             and original[:-1] == words[:-1]
             and original[-1].isalpha()
             and original[-1] != words[-1]
             and original[-1].startswith(words[-1])
-            and original == _spoken_words(self._latest_partial_text)
+            and original == spoken_words(self._caller.partial_text)
             and self._endpointer.speech_secs_in_window(window) == 0
         )
 
@@ -5133,32 +5011,23 @@ class VoiceSession:
         ("Enviaments") was dropped in between, so measure silence from the taken turn,
         not from that drop. Only the watchdog skips recovery. Provider finals still count.
         """
-        if not self._vad_evidence or self._endpointer is None or self._held_user_text is not None:
+        if not self._vad_evidence or self._endpointer is None or self._caller.held_text is not None:
             return False
-        window = time.monotonic() - self._taken_commit_at
-        if not self._taken_commit_at or not 0 < window <= self.MAX_HALLUCINATION_LOOKBACK_SECS:
+        window = time.monotonic() - self._caller.taken_at
+        if not self._caller.taken_at or not 0 < window <= self.MAX_HALLUCINATION_LOOKBACK_SECS:
             return False
-        words = _spoken_words(text)
-        if len(words) < 3 or words != _spoken_words(self._taken_commit_segment):
+        words = spoken_words(text)
+        if len(words) < 3 or words != spoken_words(self._caller.taken_segment):
             return False
         if not all(word.isalpha() for word in words) or ends_in_number(text) or entity_capture(text) is not None:
             return False
         last = next((row.text for row in reversed(self._transcript) if row.role == "user"), "")
-        original = _spoken_words(last)
+        original = spoken_words(last)
         return (
             len(original) > len(words)
             and original[-len(words) :] == words
             and self._endpointer.speech_secs_in_window(window) == 0
         )
-
-    def _partial_extends_consumed(self, text: str) -> bool:
-        """A trailing caption of a commit we already handled, not new speech."""
-        consumed = self._consumed_utterance
-        if not consumed or not text.strip():
-            return False
-        if time.monotonic() - self._consumed_utterance_at > self._stale_partial_commit_secs:
-            return False
-        return _repeats_consumed(consumed, text)
 
     async def _sweep_stale_partials(self) -> None:
         """Watchdog: force-commit transcripts the provider never commits.
@@ -5192,19 +5061,19 @@ class VoiceSession:
                 await asyncio.sleep(self._stale_partial_poll_secs)
                 if self._closed:
                     return
-                if self._last_partial_at <= self._last_commit_at:
+                if not self._caller.pending_partial:
                     continue
                 # One forced commit per stranded partial: an IGNOREd commit
-                # does not bump _last_commit_at, so without this guard a noise
+                # does not settle the caption, so without this guard a noise
                 # partial would retrigger a commit every poll.
-                if self._last_partial_at <= self._stale_commit_sent_at:
+                if self._caller.partial_at <= self._caller.checked_at:
                     continue
-                stale_secs = time.monotonic() - self._last_partial_at
+                stale_secs = time.monotonic() - self._caller.partial_at
                 mic_quiet = self._mic_quiet_for(self._stale_partial_commit_secs)
                 if stale_secs < self._stale_partial_commit_secs and not mic_quiet:
                     continue
                 # Never rescue the assistant's own voice. An IGNOREd commit does
-                # not bump _last_commit_at, so suppressed echo still looks like a
+                # not settle the caption, so suppressed echo still looks like a
                 # stranded partial — and this path is where it comes back to life:
                 # traced under --aec-leak, "memory access." was refused as echo
                 # while the reply played, then synthesized into a turn of its own
@@ -5217,11 +5086,10 @@ class VoiceSession:
                 # Verbatim only, deliberately: this runs outside the detector and so
                 # outside its leak latch, and rescuing is the last chance a stranded
                 # utterance gets. The traced case was an exact substring anyway.
-                if _likely_stt_echo(self._latest_partial_text, self._spoken_assistant_text()):
-                    logger.debug("stt_stale_partial_echo_skipped", text_preview=self._latest_partial_text[:80])
+                if _likely_stt_echo(self._caller.partial_text, self._spoken_assistant_text()):
+                    logger.debug("stt_stale_partial_echo_skipped", text_preview=self._caller.partial_text[:80])
                     continue
-                self._stale_commit_sent_at = self._event_stamp()
-                stranded = self._latest_partial_text
+                stranded = self._caller.check_partial()
                 if self._is_replayed_commit_tail(stranded):
                     logger.debug("stt_stale_partial_tail_skipped")
                     continue
@@ -5243,7 +5111,7 @@ class VoiceSession:
                 # was measured at 4/12 on the ElevenLabs barge-ins versus 7/12
                 # with it, and synthesized a hallucinated ``"Yeah."`` as a turn of
                 # its own. A stranded turn is better than an invented one.
-                if self._latest_partial_text == stranded and self._last_partial_at > self._last_commit_at:
+                if self._caller.partial_text == stranded and self._caller.pending_partial:
                     logger.info(
                         "stt_stale_partial_synthesized",
                         text_preview=stranded[:80],
@@ -5390,19 +5258,15 @@ class VoiceSession:
             if rest != self._deferred_user_text:
                 self._deferred_user_segment = ""
                 self._deferred_user_text = rest
-        if "held" in appended and self._held_user_text:
-            rest = _without_addition(self._held_user_text, appended["held"])
-            if rest != self._held_user_text:
-                self._held_user_segment = ""
+        if "held" in appended and self._caller.held_text:
+            rest = _without_addition(self._caller.held_text, appended["held"])
             if rest:
-                self._held_user_text = rest  # the timer reads it when it fires
+                self._caller.revise_hold(rest)
             else:
-                self._cancel_hold()
-                self._held_user_text = None
-                self._hold_armed_timeout_secs = None
+                self._drop_hold()
         if turn is None or turn is not self._current_turn_task:
             return  # the words started no turn, or a later turn has taken over: nothing of theirs to retract
-        timeout = self._hold_armed_timeout_secs or self.hold_timeout_secs
+        timeout = self._caller.hold_timeout or self.hold_timeout_secs
         # Generation may be over while its audio still waits to play: that reply is cut too, and the
         # transcript and memory keep only what the caller heard (nothing, when no byte was played).
         if not turn.done() or self._assistant_active:
@@ -5420,7 +5284,7 @@ class VoiceSession:
         if prefix and not self._closed:
             # What the caller said before the eager words is still theirs: held again, so the final transcript
             # (or the hold's own timeout) makes the turn. Only with the row gone: a kept row already says it.
-            await self._arm_hold(prefix, timeout)
+            self._arm_hold(prefix, timeout)
 
     async def _handle_provider_prediction(self, event: TranscriptEvent) -> None:
         """Flux ``EagerEndOfTurn`` / ``TurnResumed``.
@@ -5461,7 +5325,7 @@ class VoiceSession:
         self._eager_gate_text = text
         self._eager_gate_taken = False
         self._eager_commit = True
-        buffers_before = {"held": self._held_user_text or "", "deferred": self._deferred_user_text or ""}
+        buffers_before = {"held": self._caller.held_text or "", "deferred": self._deferred_user_text or ""}
         if self._eager_unconfirmed:
             # An earlier eager event is still unconfirmed: its words are no more the caller's than these, so what
             # a retraction gives back is the buffer from before that one.
@@ -5482,7 +5346,7 @@ class VoiceSession:
         # the later EndOfTurn. Set this after the detector decides, from what the
         # words changed: a buffer or turn that already said them (a repeat of a
         # confirmed request, deduplicated) gained nothing that TurnResumed may take.
-        buffers_after = {"held": self._held_user_text or "", "deferred": self._deferred_user_text or ""}
+        buffers_after = {"held": self._caller.held_text or "", "deferred": self._deferred_user_text or ""}
         held_moved = buffers_before["held"]
         if (
             held_moved
@@ -5593,39 +5457,24 @@ class VoiceSession:
                     # Never arm the stale-partial rescue with a short invention
                     # on a mic that has been silent for the entire call.
                     short = bool(text) and len(text.split()) <= MAX_UNVOICED_COMMIT_WORDS
-                    if short and not self._last_commit_at and self._mic_speech_since_last_commit() is False:
+                    if short and not self._caller.settled_at and self._mic_speech_since_last_commit() is False:
                         logger.info("stt_partial_initial_silence")
                         continue
-                    self._partials_since_last_commit += 1
                     clobbers = bool(text) and self._partial_clobbers_stranded(text)
+                    starts_speech = self._caller.note_partial("" if clobbers else text, self._stale_partial_commit_secs)
                     if clobbers:
                         # INFO on purpose: this is the only trace that a real
                         # utterance was kept alive against provider churn.
                         logger.info(
                             "stt_partial_hallucination_ignored",
                             text_preview=text[:80],
-                            stranded_preview=self._latest_partial_text[:80],
+                            stranded_preview=self._caller.partial_text[:80],
                         )
                     elif text:
-                        if self._partial_extends_consumed(text):
-                            # Keep the caption, but do not re-arm the watchdog.
-                            # That is how an ignored "Yeah. Okay." came back
-                            # as its own turn two seconds later.
-                            self._latest_partial_text = text
-                        else:
-                            self._consumed_utterance = ""
-                            stamp = self._event_stamp()
-                            if self._last_partial_at <= self._last_commit_at or _spoken_words(text) != _spoken_words(
-                                self._latest_partial_text
-                            ):
-                                self._partial_words_at = stamp
-                            self._last_partial_at = stamp
-                            self._latest_partial_text = text
-                            self._note_hold_words(text)
                         if self._eou_predictor is not None:
                             self._eou_predictor.note_partial(text)
-                        if self._partials_since_last_commit == 1:
-                            self._caller_speech_started_at = self._last_partial_at
+                        if starts_speech:
+                            self._caller_speech_started_at = self._caller.partial_at
                         if self._speculative_attempt is not None and not transcripts_equivalent(
                             self._speculative_attempt.text, text
                         ):
@@ -5699,8 +5548,8 @@ class VoiceSession:
                     if getattr(event, "_created_ns", self._endpoint_commit_sent_ns) < self._endpoint_commit_sent_ns:
                         await self._on_empty_commit()
                         continue
-                    stamp = self._event_stamp()
-                    if self._commit_asked_at(max(self._commit_event_at, self._empty_commit_at), stamp) is not None:
+                    stamp = self._caller.stamp()
+                    if self._commit_asked_at(max(self._caller.arrived_at, self._caller.empty_at), stamp) is not None:
                         # A request that got nothing back: the score that ended its pause decides no later commit.
                         clear = getattr(self.turn_detector, "anytime_clear", None)
                         if callable(clear):
@@ -5708,7 +5557,7 @@ class VoiceSession:
                         if self._endpoint_commit_sent_ns:
                             self._endpoint_commit_sent_ns = 0
                             self._endpoint_commit_sent_at = None
-                    self._empty_commit_at = stamp
+                    self._caller.empty_at = stamp
                     await self._on_empty_commit()
                 elif event.type == "language":
                     self._note_heard_language(event.language, event.text)
@@ -5737,11 +5586,11 @@ class VoiceSession:
     def _turn_state(self) -> TurnState:
         """Snapshot of session state for :class:`TurnDetector` decisions."""
         now = time.monotonic()
-        holding = self._held_user_text is not None
+        holding = self._caller.held_text is not None
         # While HOLDing an incomplete commit, expose it as the active user text
         # so the next commit can refine/merge against it — but do NOT fold HOLD
         # into assistant_active (that breaks hallucination filters + refinements).
-        active = self._held_user_text if holding else self._active_turn_user_text
+        active = self._caller.held_text if holding else self._active_turn_user_text
         # As the caller hears it: an unconfirmed speculative reply is silence (its audio is held), so the
         # caller's "Okay." to the question they heard is an answer, not a backchannel over the agent, and an
         # unfinished phrase is held as it would be without speculation.
@@ -5757,12 +5606,12 @@ class VoiceSession:
             assistant_text=self._spoken_assistant_text(),
             active_user_text=active,
             seconds_since_turn_start=now - self._turn_started_at,
-            seconds_since_last_commit=now - self._last_commit_at,
+            seconds_since_last_commit=now - self._caller.settled_at,
             seconds_since_assistant_active=(
                 None if assistant_active or not last_audible else max(0.0, now - last_audible)
             ),
             mic_speech_since_last_commit=self._mic_speech_since_last_commit(),
-            partials_since_last_commit=self._partials_since_last_commit,
+            partials_since_last_commit=self._caller.partial_count,
             holding=holding,
             assistant_asked=self._assistant_asked(),
         )
@@ -5833,7 +5682,7 @@ class VoiceSession:
         # During a hold, a new group ("seis", "Z") is read after the parked fragment: alone it is too short
         # to count, and patience would flap off and on in the middle of the number. A caption that is
         # still growing ignores the trailing letter of an unfinished word.
-        kind = entity_capture_with_held(self._held_user_text, text, partial=partial) if text else None
+        kind = entity_capture_with_held(self._caller.held_text, text, partial=partial) if text else None
         self._entity_kind = kind
         if self._endpointer is not None:
             self._endpointer.patience_floor_secs = self.entity_patience_secs if kind else None
@@ -5914,8 +5763,7 @@ class VoiceSession:
     def _drop_hold(self) -> None:
         """Forget a held fragment: a decision on the commit that superseded it consumed it."""
         self._cancel_hold()
-        self._held_user_text = None
-        self._hold_armed_timeout_secs = None
+        self._caller.clear_hold()
 
     def _silence_since_speech(self) -> float:
         """Seconds since the local VAD last heard the caller; 0 without VAD evidence."""
@@ -5932,12 +5780,6 @@ class VoiceSession:
         # Two frames, as the endpointer's resumed speech: one is a breath or a click.
         return callable(heard_since) and heard_since(t, frames=2) is False
 
-    def _note_hold_words(self, text: str) -> None:
-        """Remember new words even when another caption or commit replaces them before the next audio poll."""
-        held = self._hold_release_for
-        if held and self._held_user_text == held and not self._hold_more_words and not _only_held_words(held, text):
-            self._hold_more_words = True
-
     @staticmethod
     def _commit_quiet_anchor(arrived: float, asked_at: float | None) -> float:
         """Since when the caller must be quiet for a commit's hold to end early.
@@ -5949,21 +5791,6 @@ class VoiceSession:
         still being said are speech after it.
         """
         return asked_at if asked_at is not None else arrived
-
-    def _hold_release_anchors(self, text: str, quiet_since: float, commit_at: float) -> tuple[float, float]:
-        """Since when a hold of ``text`` must have been quiet, and without new words, to end early.
-
-        From this commit, unless it holds the words already held (a refinement that kept them while the caller
-        restarts, a twin): then from when they were first held, as an ignored commit keeps them. Words said since
-        are still since then.
-        """
-        if (
-            self._held_user_text is not None
-            and self._hold_partial_since > 0
-            and _normalize_spoken(text) == _normalize_spoken(self._held_user_text)  # "my order" / "My order."
-        ):
-            return self._hold_quiet_since, self._hold_partial_since
-        return quiet_since, commit_at
 
     # A requested commit's answer comes within this: live, Scribe and Nova answered 373 requests in at most 0.4 s.
     COMMIT_ANSWER_SECS = 1.0
@@ -6023,19 +5850,8 @@ class VoiceSession:
         deadline = time.monotonic() + secs
 
         def may_release() -> bool:
-            held = self._hold_release_for or ""
-            if (
-                self._held_user_text != self._hold_release_for
-                # New words since the commit, captioned or committed. A commit may come with no caption before it,
-                # and an ignored one ("um") still says the caller went on.
-                or self._hold_more_words
-                or (self._last_partial_at > partial_since and not _only_held_words(held, self._latest_partial_text))
-                or (self._caller_commit_at > partial_since and not _only_held_words(held, self._caller_commit_text))
-                # Extensions and re-arms keep the original anchor, even after the VAD's rolling window passes.
-                or not self._caller_quiet_since(quiet_since)
-            ):
-                return False
-            return True
+            # Keep the original quiet anchor across extensions, even after the VAD window rolls past it.
+            return self._caller.can_release(partial_since) and self._caller_quiet_since(quiet_since)
 
         while True:
             left = deadline - time.monotonic()
@@ -6074,7 +5890,7 @@ class VoiceSession:
                     return False
                 return True
 
-    async def _arm_hold(
+    def _arm_hold(
         self,
         text: str,
         timeout_secs: float,
@@ -6083,8 +5899,6 @@ class VoiceSession:
         release_on_audio: bool = False,
         quiet_since: float | None = None,
         partial_since: float | None = None,
-        continues: bool = False,
-        deadline: float | None = None,
     ) -> None:
         """Defer starting a turn until more speech arrives or ``timeout_secs`` elapses.
 
@@ -6095,45 +5909,33 @@ class VoiceSession:
         (:meth:`_commit_quiet_anchor`; re-arming the same fragment, the time it was first measured from).
         ``partial_since``: re-arming the same fragment, the commit it was first held on: words captioned after that
         commit stop the release even when a commit of theirs was ignored meanwhile.
-        ``continues``: the hold armed last goes on (a commit dropped while it ran): speech since its own commit
-        still extends it, and its VAD extension budget is not given back. ``deadline``: the ``_hold_deadline`` the
-        caller computed ``timeout_secs`` from, kept as it is (a second clock read would move it by a tick).
         """
         self._cancel_hold()
-        self._held_user_text = text
-        self._held_user_segment = segment
-        self._hold_armed_timeout_secs = timeout_secs
-        self._hold_release_for = text if release_on_audio else None
-        self._hold_deadline = time.monotonic() + timeout_secs if deadline is None else deadline
-        self._stamp_taken_commit()
-        if quiet_since is None:
-            quiet_since = self._commit_quiet_anchor(
-                self._commit_event_at if self._commit_event_at > 0 else time.monotonic(), None
-            )
-        self._hold_quiet_since = quiet_since
+        self._caller.hold(
+            text,
+            timeout_secs,
+            segment=segment,
+            release_on_audio=release_on_audio,
+            quiet_since=quiet_since,
+            partial_since=partial_since,
+        )
+        self._start_hold_timer(timeout_secs)
 
-        # Anchor for "user resumed speaking": partials older than the commit
-        # event are the held fragment's own trailing refinements and must not
-        # stretch the hold (they otherwise floor every expiry at the grace
-        # window instead of ``timeout_secs``).
-        if continues and self._hold_anchor > 0:
-            anchor = self._hold_anchor
-        else:
-            anchor = self._commit_event_at if self._commit_event_at > 0 else time.monotonic()
-            self._hold_vad_extended_secs = 0.0
-        self._hold_anchor = anchor
-        release_partial_since = anchor if partial_since is None else partial_since
-        if release_partial_since != self._hold_partial_since:
-            self._hold_more_words = False
-        self._hold_partial_since = release_partial_since
+    def _start_hold_timer(self, timeout_secs: float) -> None:
+        caller = self._caller
+        held_text = caller.held_text
+        assert held_text is not None
+        release_on_audio = caller.release_for == held_text
+        # Snapshot this timer's anchors before another decision can replace the hold.
+        anchor, quiet_since, release_partial_since = caller.anchor, caller.quiet_since, caller.partial_since
         # Flux has no local VAD, so the grace below would never see "the caller
         # resumed" and a dictation hold would expire between digit groups.
         # A partial that is not the held fragment captioned again is new speech
         # (after a Flux EndOfTurn the next group is a new, shorter transcript);
         # a repeated caption of the same fragment is not, and must not pin the hold open.
-        entity_hold = self.entity_patience and entity_capture(text) is not None
-        held_text = text
-        release = release_on_audio and entity_capture(text) is None
+        entity = (self.entity_patience or release_on_audio) and entity_capture(held_text) is not None
+        entity_hold = self.entity_patience and entity
+        release = release_on_audio and not entity
 
         async def _expire() -> None:
             me = asyncio.current_task()
@@ -6151,10 +5953,10 @@ class VoiceSession:
                             silence_secs=round(self._silence_since_speech(), 3),
                         )
                     if entity_hold:
-                        since_entity_partial = time.monotonic() - self._last_partial_at
-                        partial = self._latest_partial_text
+                        since_entity_partial = time.monotonic() - self._caller.partial_at
+                        partial = self._caller.partial_text
                         if (
-                            self._last_partial_at > anchor
+                            self._caller.partial_at > anchor
                             and since_entity_partial < self.entity_patience_secs
                             and not repeats_held(held_text, partial)
                             and not self._entity_partial_is_silent(anchor)
@@ -6174,9 +5976,9 @@ class VoiceSession:
                     # post-commit mic energy — not "any speech in the last 2s",
                     # which still includes the held utterance itself and used
                     # to stretch every short HOLD out to the grace window.
-                    since_partial = time.monotonic() - self._last_partial_at
+                    since_partial = time.monotonic() - self._caller.partial_at
                     if (
-                        self._last_partial_at > anchor
+                        self._caller.partial_at > anchor
                         and since_partial < self._hold_partial_grace_secs
                         and self._vad_confirms_speech_since(anchor)
                     ):
@@ -6196,11 +5998,11 @@ class VoiceSession:
                     # a 1.2s hold fired mid-sentence and split the utterance.
                     remaining = self._hold_vad_extension(anchor)
                     if remaining > 0:
-                        self._hold_vad_extended_secs += remaining
+                        self._caller.vad_extension += remaining
                         logger.debug(
                             "stt_hold_extended_vad",
                             remaining=round(remaining, 3),
-                            extended_secs=round(self._hold_vad_extended_secs, 3),
+                            extended_secs=round(self._caller.vad_extension, 3),
                             timeout_secs=timeout_secs,
                         )
                         continue
@@ -6215,10 +6017,8 @@ class VoiceSession:
                 # woke and before we claim the turn.
                 if self._hold_task is not me or self._closed:
                     return
-                held, held_segment = self._held_user_text, self._held_user_segment
-                self._held_user_text = None
-                self._held_user_segment = ""
-                self._hold_armed_timeout_secs = None
+                held, held_segment = self._caller.held_text, self._caller.held_segment
+                self._caller.clear_hold()
                 self._hold_task = None
                 if not held:
                     return
@@ -6252,7 +6052,7 @@ class VoiceSession:
                 if self._hangup_open and _answers_farewell(held, self._hangup_line()):
                     # As on the commit path: an answer to the goodbye, not a turn.
                     logger.info("end_call_caller_ack", action="hold_expired", text_preview=held[:160])
-                    self._settle_consumed_commit(held)
+                    self._caller.consume(held)
                     return
                 with self._scheduler.holding():
                     if self._speculative_matches(held):
@@ -6269,7 +6069,7 @@ class VoiceSession:
         self._hold_task = asyncio.create_task(_expire())
         logger.info(
             "stt_hold_armed",
-            text_preview=text[:120],
+            text_preview=held_text[:120],
             timeout_secs=timeout_secs,
             **_trace_debug_fields(),
         )
@@ -6323,7 +6123,7 @@ class VoiceSession:
         self._turn_predictive_endpoint = predictive_endpoint
         self._turn_stt_latency = self._pending_stt_latency
         self._pending_stt_latency = None
-        self._stamp_taken_commit(segment)
+        self._caller.take(segment)
         # A confirmed real turn closes the speculative budget for this utterance.
         self._speculative_attempts = 0
         self._caller_speech_started_at = None
@@ -6724,7 +6524,7 @@ class VoiceSession:
             return True
         if self._is_speaking or self.playback.is_playing or self._tts_tasks:
             return True
-        if self._interruptions_suppressed() or self._held_user_text is not None:
+        if self._interruptions_suppressed() or self._caller.held_text is not None:
             return True
         return False
 
@@ -6757,9 +6557,7 @@ class VoiceSession:
                     text, segment = self._deferred_user_text, self._deferred_user_segment
                     self._deferred_user_text = ""
                     self._deferred_user_segment = ""
-                    self._cancel_hold()
-                    self._held_user_text = None
-                    self._hold_armed_timeout_secs = None
+                    self._drop_hold()
                     self._cancel_turn.clear()
                     await self._begin_user_turn(text, replace_user_entry=False, segment=segment)
                 return
@@ -6785,8 +6583,8 @@ class VoiceSession:
         if callable(last_speech_at):
             speech_end = last_speech_at()
             source = "vad"
-        if speech_end is None and self._last_partial_at > self._last_commit_at:
-            speech_end, source = self._partial_words_at, "partial"
+        if speech_end is None and self._caller.pending_partial:
+            speech_end, source = self._caller.words_at, "partial"
         if speech_end is None:
             return None
         gap = transcript_at - speech_end
@@ -6818,7 +6616,7 @@ class VoiceSession:
             or probability < self.speculative_generation.eou_threshold
         ):
             return
-        text = self._latest_partial_text.strip()
+        text = self._caller.partial_text.strip()
         if not text:
             return
         await self._maybe_start_speculative(text, source="smart_turn")
@@ -7114,15 +6912,13 @@ class VoiceSession:
         self._turn_vad_endpointed = vad_endpointed
         self._turn_stt_latency = self._pending_stt_latency
         self._pending_stt_latency = None
-        self._stamp_taken_commit(segment)
+        self._caller.take(segment)
         # The headline clocks start at confirmation, not at the eager start.
         self._turn_eou_at = time.monotonic()
         self._active_turn_user_text = final_text
         # The attempt does not write a user row. Always append, so a caller who
         # repeats the previous turn's words does not overwrite that row.
-        self._cancel_hold()
-        self._held_user_text = None
-        self._hold_armed_timeout_secs = None
+        self._drop_hold()
         self._transcript.append(TranscriptEntry(role="user", text=final_text))
         self._note_caller_utterance(final_text)
         await self._emit(TranscriptCommitted(text=final_text, replace=False))
@@ -7279,13 +7075,13 @@ class VoiceSession:
             self._commits_in_flight -= 1
 
     async def _handle_committed_inner(self, text: str, *, created_ns: int | None = None) -> None:
-        previous_commit_at = self._commit_event_at
-        self._commit_event_at = commit_at = self._event_stamp()
+        previous_commit_at = self._caller.arrived_at
+        commit_at = self._caller.commit_arrived()
         # Measured now (the VAD / partial stamps are freshest here) but only
         # published once the commit is *accepted* below: a noise commit the
         # detector ignores mid-HOLD, or a late duplicate, must not overwrite the
         # measurement of the utterance that actually opens the turn.
-        stt_latency = self._measure_stt_latency(self._commit_event_at)
+        stt_latency = self._measure_stt_latency(commit_at)
         # Only cancel an endpoint for the segment that just closed. A queued commit can predate the next send.
         newer_endpoint = created_ns is not None and created_ns < self._endpoint_commit_sent_ns
         if self._endpointer is not None and not newer_endpoint:
@@ -7308,7 +7104,7 @@ class VoiceSession:
             )
         # Taken now, for this commit's own hold: another commit handled meanwhile has its own.
         asked_at = (
-            None if newer_endpoint else self._commit_asked_at(max(previous_commit_at, self._empty_commit_at), commit_at)
+            None if newer_endpoint else self._commit_asked_at(max(previous_commit_at, self._caller.empty_at), commit_at)
         )
         commit_quiet_since = self._commit_quiet_anchor(commit_at, asked_at)
         # Words captioned after a request may be new, not this commit's: from the request on, when one went out
@@ -7332,10 +7128,10 @@ class VoiceSession:
         # CONTINUE_TURN / merge can run.
         if (
             not self._active_turn_user_text
-            and self._held_user_text is None
+            and self._caller.held_text is None
             and self._transcript
             and self._transcript[-1].role == "user"
-            and time.monotonic() - self._last_commit_at < 3.0
+            and time.monotonic() - self._caller.settled_at < 3.0
             and _is_same_user_utterance_refinement(self._transcript[-1].text, text)
         ):
             logger.info(
@@ -7343,15 +7139,14 @@ class VoiceSession:
                 reason="late_duplicate",
                 text_preview=text[:160],
             )
-            self._partials_since_last_commit = 0
-            self._settle_consumed_commit(text)
+            self._caller.partial_count = 0
+            self._caller.consume(text)
             return
-        if self._is_replay_of_consumed(text):
+        if self._caller.repeats_consumed(text):
             logger.info("stt_commit_ignored", reason="consumed_replay", text_preview=text[:160])
-            self._partials_since_last_commit = 0
+            self._caller.partial_count = 0
             return
-        self._caller_commit_at, self._caller_commit_text = commit_at, text
-        self._note_hold_words(text)
+        self._caller.note_commit(text, commit_at)
         state = self._turn_state()
         state.answers_commit_request = asked_at is not None
         empty_at = getattr(self.stt, "last_empty_answer_at", None)
@@ -7365,12 +7160,12 @@ class VoiceSession:
         if self._speculative_attempt is not None and not self._speculative_attempt.settled:
             pending_attempt = self._speculative_attempt
             pending_speculative = pending_attempt.text
-        self._partials_since_last_commit = 0
+        self._caller.partial_count = 0
         # Cancel the hold *timer* before awaiting the detector. Local audio EOU
         # yields to the event loop (executor), and a racing hold-expiry task can
         # otherwise start a turn on the old fragment while we are mid-decision
         # — then this path starts a second turn for the merge/continuation.
-        # Keep ``_held_user_text`` so ``state.holding`` / active text stay correct;
+        # Keep the held words so ``state.holding`` / active text stay correct;
         # HOLD re-arms below, NEW_TURN/CONTINUE clear it.
         self._cancel_hold()
         logger.debug(
@@ -7382,7 +7177,7 @@ class VoiceSession:
             audio_playing=state.audio_playing,
             active_user_preview=(state.active_user_text[:100] if state.active_user_text else ""),
             assistant_so_far_chars=len(state.assistant_text),
-            holding=self._held_user_text is not None,
+            holding=self._caller.held_text is not None,
             **_trace_debug_fields(),
         )
         decision = await self.turn_detector.on_committed(text, state)
@@ -7488,7 +7283,7 @@ class VoiceSession:
                 "refinement",
                 "early_duplicate",
                 "speculative_confirm_superseded",
-            ) and not (self._held_user_text is not None and self._speculative_matches(self._held_user_text)):
+            ) and not (self._caller.held_text is not None and self._speculative_matches(self._caller.held_text)):
                 # The final of the attempt's utterance was dropped (backchannel, echo, noise, hesitation): it is
                 # not a turn, and nothing else would confirm or discard the attempt, which keeps the line busy.
                 # So for an attempt started while the detector decided too (Smart Turn on this same pause). Any
@@ -7501,37 +7296,11 @@ class VoiceSession:
                 self._note_left_attempt(decision.text or text)
             # Timer was cancelled at the top of this method; re-arm so a noise/
             # hesitation commit mid-hold does not freeze the fragment forever.
-            if self._held_user_text is not None and (self._hold_task is None or self._hold_task.done()):
-                full = (
-                    self._hold_armed_timeout_secs
-                    if self._hold_armed_timeout_secs is not None
-                    else self.hold_timeout_secs
-                )
-                # Caller speech dropped as a turn ("um", a lone "the", "mm-hmm") is the caller still going: the wait
-                # starts again. Anything else dropped (noise, an echo, a hallucination with no voice behind it) is
-                # not: the hold goes on as it was, with its deadline and what it measures resumed speech from, so a
-                # run of them neither keeps the turn from starting nor ends a hold the caller's speech extended.
-                timeout, deadline = full, None
-                continues = decision.reason not in _HOLD_RESTARTING_DROPS and self._hold_deadline > 0
-                if continues:
-                    now = time.monotonic()
-                    deadline = max(now, min(self._hold_deadline, now + full))
-                    timeout = deadline - now
-                await self._arm_hold(
-                    self._held_user_text,
-                    timeout,
-                    segment=self._held_user_segment,
-                    # Only for the very text the release was granted on, and still needing quiet since it was held.
-                    release_on_audio=self._hold_release_for is not None
-                    and self._hold_release_for == self._held_user_text,
-                    quiet_since=self._hold_quiet_since,
-                    partial_since=self._hold_partial_since,
-                    continues=continues,
-                    deadline=deadline,
-                )
-                self._hold_armed_timeout_secs = full
+            if self._caller.held_text is not None and (self._hold_task is None or self._hold_task.done()):
+                wait = self._caller.rearm(decision.reason, self.hold_timeout_secs)
+                self._start_hold_timer(wait)
             else:
-                self._settle_consumed_commit(text)
+                self._caller.consume(text)
             return
 
         final_text = decision.text or text
@@ -7567,54 +7336,35 @@ class VoiceSession:
             # timer was cancelled above; left set, it would keep the hangup's teardown waiting on a commit no one
             # decides.
             self._drop_hold()
-            self._settle_consumed_commit(final_text)
+            self._caller.consume(final_text)
             return
 
         if decision.action is CommitAction.HOLD:
-            release_since = self._hold_release_anchors(final_text, commit_quiet_since, commit_words_since)
+            release_since = self._caller.release_anchors(final_text, commit_quiet_since, commit_words_since)
             # A speculative reply on this same text stays held. The expiry
             # confirms it; resumed speech discards it. Interrupting here would
             # throw the attempt away on a pause the detector merely wants to
             # wait out.
-            if self._speculative_matches(final_text):
-                timeout = (
-                    decision.hold_timeout_secs if decision.hold_timeout_secs is not None else self.hold_timeout_secs
-                )
-                await self._arm_hold(
-                    final_text,
-                    timeout,
-                    segment=text,
-                    release_on_audio=decision.release_on_audio_eou,
-                    quiet_since=release_since[0],
-                    partial_since=release_since[1],
-                )
-                return
-            if self._speculative_attempt is not None:
-                await self._discard_speculative(reason="transcript_changed")
-            # HOLD = "not sure yet" — do NOT chop an audible reply for a
-            # deferred fragment (echo-ish "Hello, hello." mid-TTS was wiping
-            # greetings). Partials that meant barge-in already interrupted.
-            # NEW_TURN / hold expiry / CONTINUE interrupt when the turn starts.
-            # A protected tool is the same: arm the hold, never cancel the call.
-            if self._interruptions_suppressed():
-                logger.info(
-                    "stt_hold_deferred",
-                    text_preview=final_text[:80],
-                    reason=decision.reason,
-                    interruption_mode=self._active_interruption_mode(),
-                )
-            elif self._assistant_audio_playing:
-                logger.info(
-                    "stt_hold_defer_during_tts",
-                    text_preview=final_text[:80],
-                    reason=decision.reason,
-                )
-            else:
-                await self.interrupt()
-                self._cancel_turn.clear()
+            speculative = self._speculative_matches(final_text)
+            if not speculative:
+                if self._speculative_attempt is not None:
+                    await self._discard_speculative(reason="transcript_changed")
+                # A deferred fragment must not cut an audible reply or a protected tool.
+                if self._interruptions_suppressed():
+                    logger.info(
+                        "stt_hold_deferred",
+                        text_preview=final_text[:80],
+                        reason=decision.reason,
+                        interruption_mode=self._active_interruption_mode(),
+                    )
+                elif self._assistant_audio_playing:
+                    logger.info("stt_hold_defer_during_tts", text_preview=final_text[:80], reason=decision.reason)
+                else:
+                    await self.interrupt()
+                    self._cancel_turn.clear()
             # Detector returns the full utterance to hold (refine/merge already applied).
             timeout = decision.hold_timeout_secs if decision.hold_timeout_secs is not None else self.hold_timeout_secs
-            await self._arm_hold(
+            self._arm_hold(
                 final_text,
                 timeout,
                 segment=text,
@@ -7622,7 +7372,8 @@ class VoiceSession:
                 quiet_since=release_since[0],
                 partial_since=release_since[1],
             )
-            await self._sync_entity_patience(final_text)
+            if not speculative:
+                await self._sync_entity_patience(final_text)
             return
 
         # A protected tool or uninterruptible reply keeps this utterance for the
@@ -7650,8 +7401,7 @@ class VoiceSession:
             # The detector already folded a pending hold into ``final_text`` when
             # it superseded one. Drop the hold itself so it cannot block the
             # carried turn (its timer was cancelled at the top of this method).
-            self._held_user_text = None
-            self._hold_armed_timeout_secs = None
+            self._caller.clear_hold()
             self._defer_user_speech(self._carried_commit_text(text, final_text), segment=text)
             return
 
@@ -7666,7 +7416,7 @@ class VoiceSession:
             await self._discard_speculative_on(final_text, reason="backchannel")
             # Like a turn would, this decision consumed any hold the detector folded into it.
             self._drop_hold()
-            self._settle_consumed_commit(final_text)
+            self._caller.consume(final_text)
             return
 
         # A real accept cancels any pending HOLD, then interrupts so truncation
@@ -7680,9 +7430,7 @@ class VoiceSession:
                 return
             if self._speculative_attempt is not None:
                 await self._discard_speculative_held(reason="transcript_changed")
-            self._cancel_hold()
-            self._held_user_text = None
-            self._hold_armed_timeout_secs = None
+            self._drop_hold()
             # Speech captured while a tool blocked barge-in rides along, so it
             # is not dropped when the caller later interrupts the reply.
             final_text = self._take_deferred_prefix(final_text)
@@ -7936,9 +7684,7 @@ class VoiceSession:
                 if urgent:
                     # Same disarm as submit_user_text: a pending HOLD expiry would
                     # otherwise interrupt() the event turn with leftover speech.
-                    self._cancel_hold()
-                    self._held_user_text = None
-                    self._hold_armed_timeout_secs = None
+                    self._drop_hold()
                     await self.interrupt()
                     # The cut turn may have ended parked on its caller: a turn now would resume it.
                     if self._event_turn_blocker(urgent=True) is not None:
@@ -8012,15 +7758,12 @@ class VoiceSession:
             return "greeting_pending"
         if self.playback.is_playing or self._greeting_pending_bytes() > 0:
             return "audio_playing"
-        if self._held_user_text is not None:
+        if self._caller.held_text is not None:
             return "user_holding"
         now = time.monotonic()
-        if (
-            self._last_partial_at > self._last_commit_at
-            and now - self._last_partial_at < self.EVENT_TURN_STRANDED_PARTIAL_SECS
-        ):
+        if self._caller.pending_partial and now - self._caller.partial_at < self.EVENT_TURN_STRANDED_PARTIAL_SECS:
             return "user_speaking"
-        if now - max(self._last_partial_at, self._commit_event_at) < self.EVENT_TURN_QUIET_SECS:
+        if now - max(self._caller.partial_at, self._caller.arrived_at) < self.EVENT_TURN_QUIET_SECS:
             return "user_speaking"
         if self._endpointer is not None:
             speech_secs = self._endpointer.speech_secs_in_window(self.HOLD_VAD_SPEECH_WINDOW_SECS)
@@ -9685,14 +9428,14 @@ class VoiceSession:
         """
         if self._closed:
             return False
-        if self._current_turn_task is not None or self._held_user_text is not None:
+        if self._current_turn_task is not None or self._caller.held_text is not None:
             logger.info("greeting_skipped", reason="user_spoke_first")
             return False
         return True
 
     def _user_has_spoken(self) -> bool:
         """Any user speech at all this session — a partial counts, a commit counts."""
-        return self._last_partial_at > 0 or self._last_commit_at > 0
+        return self._caller.partial_at > 0 or self._caller.settled_at > 0
 
     async def _greeting_flow(self) -> None:
         """Hold ``delay_ms``, optionally give the other side first go, resolve the line, speak it."""
@@ -9741,14 +9484,14 @@ class VoiceSession:
             return True
         if self._greeting_task is not None and not self._greeting_task.done():
             return True  # opener still pending (delay_ms / after_user_silence window)
-        if self._held_user_text is not None:
+        if self._caller.held_text is not None:
             return True  # a commit is being held for the user to finish
-        if self._last_partial_at > self._last_commit_at:
+        if self._caller.pending_partial:
             return True  # the user is mid-utterance
         return self.playback.is_playing or self._greeting_pending_bytes() > 0
 
     def _user_last_active_at(self) -> float:
-        return max(self._last_partial_at, self._last_commit_at, self._last_user_activity_at or 0.0)
+        return max(self._caller.partial_at, self._caller.settled_at, self._last_user_activity_at or 0.0)
 
     async def _user_idle_watch(self) -> None:
         """Speak a prompt after ``timeout_secs`` of user silence; hang up after ``hangup_after_secs``.
@@ -10627,8 +10370,8 @@ class VoiceSession:
 
     def _backchannel_reason(self, utterance_secs: float) -> str | None:
         """What says the caller, who has just paused, is not done. ``None`` when nothing does."""
-        held = self._held_user_text
-        partial = self._latest_partial_text if self._last_partial_at > self._last_commit_at else ""
+        held = self._caller.held_text
+        partial = self._caller.partial_text if self._caller.pending_partial else ""
         text = (partial or held or "").strip()
         if not text:
             return None
@@ -11322,8 +11065,7 @@ class VoiceSession:
             await self._stop_session_tasks()
 
     async def _stop_session_tasks(self) -> None:
-        self._cancel_hold()
-        self._held_user_text = None
+        self._drop_hold()
         self._stop_event_watch()
         self._stop_end_call()
         store = self._session_store()
@@ -11463,10 +11205,6 @@ def _outside_links(text: str, ends: list[int]) -> list[int]:
             continue
         kept.append(end)
     return kept
-
-
-def _spoken_words(text: str) -> list[str]:
-    return re.findall(r"\w+", text.casefold())
 
 
 def _sentence_boundary_ends(text: str) -> list[int]:
