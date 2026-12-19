@@ -2575,6 +2575,7 @@ class VoiceSession:
         #: STT/TTS connections opened (``prepare()``), so ``run()`` skips them.
         self._prepared = False
         self._held_user_text: str | None = None
+        self._held_user_segment = ""  # provider words that ended this hold, even through ignored commits
         self._hold_task: asyncio.Task | None = None
         self._hold_armed_timeout_secs: float | None = None
         # The held text whose hold may end early when a streaming audio model reads the pause as done (None: no
@@ -2739,6 +2740,7 @@ class VoiceSession:
         # Caller speech accepted while barge-in was suppressed. Opens the next
         # turn once the protected tool and (if latched) its reply have played.
         self._deferred_user_text = ""
+        self._deferred_user_segment = ""
         self._deferred_turn_task: asyncio.Task[None] | None = None
 
         # -- Session recording --------------------------------------------------
@@ -3480,10 +3482,12 @@ class VoiceSession:
         self._end_call_task = None
         self._end_call_committed = False
 
-    def _stamp_taken_commit(self) -> None:
+    def _stamp_taken_commit(self, segment: str = "") -> None:
         """Stamp a commit the session takes as caller speech: a turn, a hold, a confirmed speculative turn."""
         self._last_commit_at = self._taken_commit_at = self._event_stamp()
-        self._taken_commit_segment = self._caller_commit_text
+        # Only a provider segment that actually made it into a user row can be replayed.
+        # The latest detector input may already be an ignored commit. Taps have no segment.
+        self._taken_commit_segment = segment
 
     def _event_stamp(self) -> float:
         """``time.monotonic()`` for a caller event (commit, partial), strictly after the previous stamp.
@@ -5382,9 +5386,14 @@ class VoiceSession:
         appended, self._eager_appended = self._eager_appended, {}
         logger.info("flux_eager_cancelled")
         if "deferred" in appended:
-            self._deferred_user_text = _without_addition(self._deferred_user_text, appended["deferred"])
+            rest = _without_addition(self._deferred_user_text, appended["deferred"])
+            if rest != self._deferred_user_text:
+                self._deferred_user_segment = ""
+                self._deferred_user_text = rest
         if "held" in appended and self._held_user_text:
             rest = _without_addition(self._held_user_text, appended["held"])
+            if rest != self._held_user_text:
+                self._held_user_segment = ""
             if rest:
                 self._held_user_text = rest  # the timer reads it when it fires
             else:
@@ -6070,6 +6079,7 @@ class VoiceSession:
         text: str,
         timeout_secs: float,
         *,
+        segment: str = "",
         release_on_audio: bool = False,
         quiet_since: float | None = None,
         partial_since: float | None = None,
@@ -6091,6 +6101,7 @@ class VoiceSession:
         """
         self._cancel_hold()
         self._held_user_text = text
+        self._held_user_segment = segment
         self._hold_armed_timeout_secs = timeout_secs
         self._hold_release_for = text if release_on_audio else None
         self._hold_deadline = time.monotonic() + timeout_secs if deadline is None else deadline
@@ -6204,8 +6215,9 @@ class VoiceSession:
                 # woke and before we claim the turn.
                 if self._hold_task is not me or self._closed:
                     return
-                held = self._held_user_text
+                held, held_segment = self._held_user_text, self._held_user_segment
                 self._held_user_text = None
+                self._held_user_segment = ""
                 self._hold_armed_timeout_secs = None
                 self._hold_task = None
                 if not held:
@@ -6235,7 +6247,7 @@ class VoiceSession:
                 if self._interruptions_suppressed():
                     # The fragment is real speech. Do not cut the protected tool
                     # or the uninterruptible reply to deliver it.
-                    self._defer_held_user_speech(held)
+                    self._defer_held_user_speech(held, segment=held_segment)
                     return
                 if self._hangup_open and _answers_farewell(held, self._hangup_line()):
                     # As on the commit path: an answer to the goodbye, not a turn.
@@ -6244,13 +6256,15 @@ class VoiceSession:
                     return
                 with self._scheduler.holding():
                     if self._speculative_matches(held):
-                        await self._confirm_speculative(held, vad_endpointed=False)
+                        await self._confirm_speculative(held, vad_endpointed=False, segment=held_segment)
                         return
                     await self.interrupt()
                     if self._closed:
                         return
                     self._cancel_turn.clear()
-                    await self._begin_user_turn(self._take_deferred_prefix(held), replace_user_entry=False)
+                    await self._begin_user_turn(
+                        self._take_deferred_prefix(held), replace_user_entry=False, segment=held_segment
+                    )
 
         self._hold_task = asyncio.create_task(_expire())
         logger.info(
@@ -6265,6 +6279,7 @@ class VoiceSession:
         final_text: str,
         *,
         replace_user_entry: bool,
+        segment: str = "",
         vad_endpointed: bool = False,
         predictive_endpoint: bool = False,
     ) -> None:
@@ -6308,7 +6323,7 @@ class VoiceSession:
         self._turn_predictive_endpoint = predictive_endpoint
         self._turn_stt_latency = self._pending_stt_latency
         self._pending_stt_latency = None
-        self._stamp_taken_commit()
+        self._stamp_taken_commit(segment)
         # A confirmed real turn closes the speculative budget for this utterance.
         self._speculative_attempts = 0
         self._caller_speech_started_at = None
@@ -6626,12 +6641,12 @@ class VoiceSession:
             carried = carried[len(active) :].strip(" ,")
         return carried or raw.strip()
 
-    def _defer_user_speech(self, text: str) -> None:
+    def _defer_user_speech(self, text: str, *, segment: str = "") -> None:
         """Remember ``text`` and open a turn with it once barge-in is allowed again."""
         text = text.strip()
         if not text or self._closed:
             return
-        self._merge_deferred_user_text(text)
+        self._merge_deferred_user_text(text, segment=segment)
         logger.info(
             "stt_commit_deferred",
             text_preview=self._deferred_user_text[:160],
@@ -6640,7 +6655,7 @@ class VoiceSession:
         )
         self._schedule_deferred_turn()
 
-    def _merge_deferred_user_text(self, text: str) -> None:
+    def _merge_deferred_user_text(self, text: str, *, segment: str = "") -> None:
         """Add ``text`` to the deferred buffer: a refinement replaces, a new fragment is appended.
 
         Text other than the eager event's own (a typed answer, a confirmed commit) that the buffer becomes
@@ -6658,14 +6673,17 @@ class VoiceSession:
                 # Nothing of the eager event is left anywhere: no turn may wait on its gate (EndOfTurn with the
                 # same words still settles it as confirmed, TurnResumed finds nothing to retract).
                 self._settle_eager_gate(confirm=False)
+        # A shorter refinement can leave the previous text intact, including its last segment.
+        if merged != prev or merged == text.strip():
+            self._deferred_user_segment = segment
         self._deferred_user_text = merged
 
-    def _defer_held_user_speech(self, held: str) -> None:
+    def _defer_held_user_speech(self, held: str, *, segment: str) -> None:
         """A hold expired while barge-in is off: its words wait in the deferred buffer, and so does what an
         unconfirmed eager event added to them, so a ``TurnResumed`` still takes exactly those words back."""
         addition = self._eager_appended.pop("held", None) if self._eager_unconfirmed else None
         deferred_before = self._deferred_user_text
-        self._defer_user_speech(held)
+        self._defer_user_speech(held, segment=segment)
         if addition is not None:
             # The same words, now in the deferred buffer after what it held.
             before = _merged_deferred(deferred_before, addition.before) if addition.before else deferred_before
@@ -6683,6 +6701,7 @@ class VoiceSession:
         if not extra:
             return text
         self._deferred_user_text = ""
+        self._deferred_user_segment = ""
         if text.startswith(extra):
             return text
         return f"{extra.rstrip()} {text.lstrip()}"
@@ -6693,6 +6712,7 @@ class VoiceSession:
         if not text:
             return
         self._deferred_user_text = ""
+        self._deferred_user_segment = ""
         if self._transcript and self._transcript[-1].role == "user" and self._transcript[-1].text == text:
             return
         self._transcript.append(TranscriptEntry(role="user", text=text))
@@ -6734,13 +6754,14 @@ class VoiceSession:
                         if self._closed or not self._deferred_user_text:
                             return
                         continue
-                    text = self._deferred_user_text
+                    text, segment = self._deferred_user_text, self._deferred_user_segment
                     self._deferred_user_text = ""
+                    self._deferred_user_segment = ""
                     self._cancel_hold()
                     self._held_user_text = None
                     self._hold_armed_timeout_secs = None
                     self._cancel_turn.clear()
-                    await self._begin_user_turn(text, replace_user_entry=False)
+                    await self._begin_user_turn(text, replace_user_entry=False, segment=segment)
                 return
         except asyncio.CancelledError:
             return
@@ -7077,7 +7098,7 @@ class VoiceSession:
             self._scheduler.head = self._speculative_prior_head
         self._drop_speculative_context = False
 
-    async def _confirm_speculative(self, final_text: str, *, vad_endpointed: bool) -> None:
+    async def _confirm_speculative(self, final_text: str, *, vad_endpointed: bool, segment: str = "") -> None:
         """The committed transcript matches the attempt. Release its audio."""
         attempt = self._speculative_attempt
         if self._handover_status is not None or attempt is None or attempt.settled:
@@ -7093,7 +7114,7 @@ class VoiceSession:
         self._turn_vad_endpointed = vad_endpointed
         self._turn_stt_latency = self._pending_stt_latency
         self._pending_stt_latency = None
-        self._stamp_taken_commit()
+        self._stamp_taken_commit(segment)
         # The headline clocks start at confirmation, not at the eager start.
         self._turn_eou_at = time.monotonic()
         self._active_turn_user_text = final_text
@@ -7407,7 +7428,7 @@ class VoiceSession:
                     confirmed = False
                     async with self._user_turn_lock:
                         if self._speculative_matches(candidate):
-                            await self._confirm_speculative(candidate, vad_endpointed=vad_endpointed)
+                            await self._confirm_speculative(candidate, vad_endpointed=vad_endpointed, segment=text)
                             confirmed = True
                     if confirmed:
                         return
@@ -7499,6 +7520,7 @@ class VoiceSession:
                 await self._arm_hold(
                     self._held_user_text,
                     timeout,
+                    segment=self._held_user_segment,
                     # Only for the very text the release was granted on, and still needing quiet since it was held.
                     release_on_audio=self._hold_release_for is not None
                     and self._hold_release_for == self._held_user_text,
@@ -7561,6 +7583,7 @@ class VoiceSession:
                 await self._arm_hold(
                     final_text,
                     timeout,
+                    segment=text,
                     release_on_audio=decision.release_on_audio_eou,
                     quiet_since=release_since[0],
                     partial_since=release_since[1],
@@ -7594,6 +7617,7 @@ class VoiceSession:
             await self._arm_hold(
                 final_text,
                 timeout,
+                segment=text,
                 release_on_audio=decision.release_on_audio_eou,
                 quiet_since=release_since[0],
                 partial_since=release_since[1],
@@ -7628,7 +7652,7 @@ class VoiceSession:
             # carried turn (its timer was cancelled at the top of this method).
             self._held_user_text = None
             self._hold_armed_timeout_secs = None
-            self._defer_user_speech(self._carried_commit_text(text, final_text))
+            self._defer_user_speech(self._carried_commit_text(text, final_text), segment=text)
             return
 
         # A pure "Yeah." / "Yeah. Okay." while the reply or its resumed tail is
@@ -7652,7 +7676,7 @@ class VoiceSession:
             if self._closed:
                 return
             if self._speculative_matches(final_text):
-                await self._confirm_speculative(final_text, vad_endpointed=vad_endpointed)
+                await self._confirm_speculative(final_text, vad_endpointed=vad_endpointed, segment=text)
                 return
             if self._speculative_attempt is not None:
                 await self._discard_speculative_held(reason="transcript_changed")
@@ -7693,6 +7717,7 @@ class VoiceSession:
                 await self._begin_user_turn(
                     final_text,
                     replace_user_entry=replace,
+                    segment=text,
                     vad_endpointed=vad_endpointed,
                     predictive_endpoint=predictive_endpoint,
                 )
