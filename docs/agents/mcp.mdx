@@ -315,9 +315,9 @@ A shallow copy can reuse cached tools whose handlers still call the original ser
 owner an independent connection and catalog, construct a new `MCPServer` with the same configuration.
 
 <Warning>
-In a server that forks workers, construct each worker's `MCPServer` after the fork. An inherited server
-can return the parent's cached tool list even after its event loop closes. Running the inherited loop
-can also resume the parent's tasks. They can close a connection that the parent or child still needs.
+In a server that forks workers, construct each worker's `MCPServer` after the fork. The SDK clears the
+parent's cached tool list in the child. Running the inherited event loop can still resume the parent's
+tasks and close a connection that the parent or child needs.
 </Warning>
 
 Failure handling on top of the SDK:
