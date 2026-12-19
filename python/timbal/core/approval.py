@@ -242,6 +242,16 @@ async def apply_approval_gate(
     if claim is None and bound and waiting:
         # A legacy ID recovers the claim alone. Answers must use the current ID.
         claim = waiting.get((_approval_id_for(span.path, inputs), call))
+    # A denial or grant covers the shared card. A one-call approval goes
+    # to its reserved invocation only, even if a later step reuses the ID.
+    if explicit and call is not None and isinstance(answer, ApprovalResolution) and answer.approved:
+        if answer.scope == "call" or not decision.grantable:
+            targets = ctx._approval_targets
+            if targets.get(key, call) == call:
+                targets[key] = None
+            else:
+                # Ask again without consulting the reviewer or carrying over the spent claim.
+                answer = claim = None
     if answer is None:
         # Re-approval stops the call before it can re-ask its question. Keep the original claim.
         questions = ctx.__dict__.get("_gated_questions")

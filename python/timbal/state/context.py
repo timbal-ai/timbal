@@ -451,6 +451,11 @@ class RunContext(BaseModel):
             return next(iter(active.values()))
         return MappingProxyType({key: value for answers in active.values() for key, value in answers.items()})
 
+    @property
+    def _approval_targets(self) -> dict[str, str | None]:
+        """One-call approvals by card ID. Missing means unreserved, a tool call ID reserves it, None means spent."""
+        return self.__dict__.setdefault("_approval_targets", {})
+
     def _install_resume_values(self, call_id: str, answers: dict[str, Any]) -> str | None:
         task_id = current_background_task_id()
         active = self.__dict__.setdefault("_resume_scopes", {}).setdefault(task_id, {})

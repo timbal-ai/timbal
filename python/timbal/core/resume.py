@@ -335,11 +335,21 @@ def check_calls(
             running.append(call)
         else:
             refused[key] = call
+    run_context = turn.run_context
+    waiting_on = paused.get("waiting_on")
+    # Identical requests can share a card. Reserve its one-call answer in
+    # model order, before asynchronous validation can reorder the siblings.
+    if len(running) > 1 and isinstance(waiting_on, dict) and (values := run_context._resume_values):
+        targets = run_context._approval_targets
+        for call in running:
+            cards = waiting_on.get(call_key(call))
+            if isinstance(cards, list | tuple):
+                for card in cards:
+                    if card in values:
+                        targets.setdefault(card, call.id)
     if not refused:
         return calls, ()
 
-    run_context = turn.run_context
-    waiting_on = paused.get("waiting_on")
     retired = _answers_of_refused(run_context, waiting_on, refused, running)
     # A Cancel on any waiting card ends the batch, even when its tool has disappeared.
     stop = _stop_answer(run_context, _card_ids(waiting_on) | retired)

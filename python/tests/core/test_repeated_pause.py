@@ -1,9 +1,11 @@
 """One provider ID can refer to several independent calls in the same model response."""
 
+import asyncio
+
 import pytest
 from timbal import Agent, Tool
 from timbal.core.test_model import TestModel
-from timbal.state import set_run_context, suspend
+from timbal.state import get_run_context, set_run_context, suspend
 from timbal.state.tracing.providers import InMemoryTracingProvider, JsonlTracingProvider, SqliteTracingProvider
 from timbal.types.content import ToolResultContent, ToolUseContent
 from timbal.types.events import ApprovalEvent, InteractionEvent
@@ -184,3 +186,105 @@ async def test_pause_snapshots_are_independent_and_the_catalog_is_scanned_once(m
     snapshots[0]["waiting_on"].clear()
     assert snapshots[-1]["tool_names"]["send_message"] == "send_message"
     assert len(snapshots[-1]["bindings"]) == len(snapshots[-1]["waiting_on"]) == 8
+
+
+def payment_model(steps):
+    def model(messages):
+        step = sum(m.role == "tool" for m in messages)
+        if step >= len(steps):
+            return "done"
+        return Message(
+            role="assistant",
+            content=[ToolUseContent(id=key, name="pay", input={}) for key in steps[step]],
+            stop_reason="tool_use",
+        )
+
+    return TestModel(handler=model)
+
+
+@pytest.mark.parametrize(
+    "steps",
+    [[["a", "b"]], [["a"], ["b"]], [["a"], ["a"]]],
+    ids=["parallel", "later", "reused_id"],
+)
+@pytest.mark.parametrize("provider", [InMemoryTracingProvider, JsonlTracingProvider, SqliteTracingProvider])
+@pytest.mark.parametrize("allow_second", [False, True])
+async def test_allow_once_does_not_cover_an_identical_call(tmp_path, steps, provider, allow_second):
+    if provider is not InMemoryTracingProvider:
+        provider = provider.configured(_path=tmp_path / "trace")
+    effects = []
+
+    def pay():
+        effects.append("paid")
+        return "paid"
+
+    bot = Agent(
+        name="bot",
+        model=payment_model(steps),
+        tools=[Tool(handler=pay, requires_approval=True)],
+        tracing_provider=provider,
+    )
+    parent, cards = await run(bot)
+    middle, [other] = await run(bot, parent_id=parent.run_id, resume={cards[0].approval_id: True})
+    assert effects == ["paid"] and middle.status.reason == "approval_required"
+    end, cards = await run(bot, parent_id=middle.run_id, resume={other.approval_id: allow_second})
+    assert end.status.code == "success" and not cards
+    assert effects == ["paid"] * (2 if allow_second else 1)
+
+
+@pytest.mark.parametrize("provider", [InMemoryTracingProvider, JsonlTracingProvider, SqliteTracingProvider])
+@pytest.mark.parametrize("review", [False, True])
+@pytest.mark.parametrize(
+    "decision, grantable, expected",
+    [
+        pytest.param(True, True, ["a"], id="once"),
+        pytest.param(False, True, [], id="deny"),
+        pytest.param({"approved": True, "scope": "session"}, True, ["a", "b"], id="session"),
+        pytest.param({"approved": True, "scope": "session"}, False, ["a"], id="cannot-grant"),
+    ],
+)
+async def test_shared_approval_survives_reordering_and_retry(tmp_path, provider, review, decision, grantable, expected):
+    if provider is not InMemoryTracingProvider:
+        provider = provider.configured(_path=tmp_path / "trace")
+    effects = []
+    resuming = False
+    second_ready = asyncio.Event()
+
+    def call_id():
+        return get_run_context().current_span().metadata["tool_call_id"]
+
+    async def policy():
+        # Force the second call through the gate first for single-use decisions.
+        if resuming and expected == ["a"]:
+            if call_id() == "a":
+                await asyncio.wait_for(second_ready.wait(), timeout=2)
+            else:
+                second_ready.set()
+        return True
+
+    def pay():
+        effects.append(call_id())
+        return "paid"
+
+    bot = Agent(
+        name="bot",
+        model=payment_model([["a", "b"]]),
+        tools=[Tool(handler=pay, requires_approval=policy, approval_grantable=grantable)],
+        tracing_provider=provider,
+        approval_reviewer=lambda _req: "approve" if resuming and review else "escalate",
+    )
+    parent, cards = await run(bot)
+    [key] = {card.approval_id for card in cards}
+    resuming = True
+    result, pending = await run(bot, parent_id=parent.run_id, resume={key: decision})
+    assert sorted(effects) == expected
+    if expected == ["a"]:
+        assert result.status.reason == "approval_required"
+        assert [card.tool_call_id for card in pending] == ["b"]
+    else:
+        assert result.status.code == "success" and not pending
+
+    second_ready.clear()
+    replay, _ = await run(bot, parent_id=parent.run_id, resume={key: decision})
+    assert replay.status.reason == "approval_already_claimed"
+    assert sorted(effects) == expected
