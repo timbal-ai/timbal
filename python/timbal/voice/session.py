@@ -79,6 +79,7 @@ from ..types.events.delta import DeltaEvent, Text, TextDelta, ToolUse
 from ..types.message import Message
 from ..utils import dump
 from ._caller_turn import CallerTurn, spoken_words
+from ._reply import Reply
 from ._tasks import reap
 from .adaptive_tempo import CallerPace
 from .audio_tags import AudioTagPolicy, audio_tags_note
@@ -692,26 +693,6 @@ MAX_TTS_BUFFER_CHARS = 200
 _CLAUSE_END_CHARS = frozenset(".!?;\n:\uff1f\uff01\u061f\u061b")
 # What a caption that reads as a finished sentence ends in (a listening sound is not due after one).
 _SENTENCE_CLOSED = (".", "!", "?", "\u3002", "\uff1f", "\uff01", "\u061f")
-
-
-def _nfc(s: str) -> str:
-    return unicodedata.normalize("NFC", s)
-
-
-def _nfc_aligned_prefix_end(final_assistant: str, scheduled: str) -> int | None:
-    """Byte index in ``final_assistant`` after a prefix whose NFC equals NFC(``scheduled``)."""
-    sn = _nfc(scheduled)
-    if not sn:
-        return 0
-    acc = ""
-    for i, ch in enumerate(final_assistant):
-        acc += ch
-        na = _nfc(acc)
-        if na == sn:
-            return i + 1
-        if not sn.startswith(na):
-            return None
-    return None
 
 
 def _optional_min_words(value: int | None) -> int | None:
@@ -1937,27 +1918,6 @@ def false_interrupt_followup(text: str) -> bool:
     if not stripped:
         return True
     return _is_pure_backchannel(stripped)
-
-
-def _pending_tts_after_scheduled(scheduled: str, final_assistant: str) -> str:
-    """Substring of ``final_assistant`` not yet passed to TTS this turn.
-
-    We concatenate every ``_schedule_tts`` argument into ``scheduled``; if streaming
-    flush rules skip a tail (or a delta is dropped), this catches it at LLM OUTPUT.
-
-    Uses NFC-aligned prefix matching because the streamed deltas and the terminal
-    ``Message`` text can differ in Unicode normalization (Gemini / OpenAI-compatible).
-    """
-    if not final_assistant:
-        return ""
-    if not scheduled:
-        return final_assistant
-    if final_assistant.startswith(scheduled):
-        return final_assistant[len(scheduled) :]
-    end = _nfc_aligned_prefix_end(final_assistant, scheduled)
-    if end is not None:
-        return final_assistant[end:]
-    return ""
 
 
 class VoiceSession:
@@ -6231,13 +6191,16 @@ class VoiceSession:
         return rest if rest and rest != "llm" else None
 
     def _note_tool_call(
-        self, name: str, call_id: str, arguments: Any = None, *, step_tools: list | None = None
+        self,
+        name: str,
+        call_id: str,
+        arguments: Any = None,
+        *,
+        llm_call_id: str | None = None,
+        reply: Reply | None = None,
+        streamed: bool = False,
     ) -> None:
-        """Count one LLM tool call toward this turn's parallel batch.
-
-        Called when the call is announced, before the tool starts, so a barge-in
-        in that gap cannot cancel a tool that opted out. ``call_id`` dedupes a
-        streaming ``ToolUse`` delta and the same call on the output message.
+        """Arm a call before barge-in can reach it. Match deltas and final calls by resolved target.
 
         A ``call_tool`` dispatch (``tool_search="dispatch"``) runs, starts and
         finishes as its target: it is counted under the target's name, once its
@@ -6250,18 +6213,29 @@ class VoiceSession:
         not an object) is not counted either: the dispatcher answers it itself,
         and its own start and output count it then.
         """
-        if not name or not call_id or call_id in self._turn_tool_call_ids:
+        if not name or not call_id:
             return
         if (
             getattr(self.agent, "tool_search", None) == "dispatch"
             and is_call_tool_name(name)
-            and (step_tools is None or is_dispatcher(step_tools, name))
+            and ((step_tools := self._model_call_tools(llm_call_id)) is None or is_dispatcher(step_tools, name))
         ):
             target = self._dispatch_target(arguments)
             if target is None:
                 return
             name = target
-        self._turn_tool_call_ids.add(call_id)
+
+        # Streaming item IDs are scoped to a model step. Only final call IDs
+        # belong in the turn-wide set, even when the two IDs happen to match.
+        if reply is not None and streamed:
+            if not reply.count_streamed_tool(name, call_id):
+                return
+        else:
+            if call_id in self._turn_tool_call_ids:
+                return
+            self._turn_tool_call_ids.add(call_id)
+            if reply is not None and reply.consume_streamed_tool(name):
+                return
         self._turn_unmatched_arms[name] = self._turn_unmatched_arms.get(name, 0) + 1
         self._arm_tool_batch(name)
 
@@ -6290,7 +6264,7 @@ class VoiceSession:
             return None
         return target
 
-    def _model_call_tools(self, llm_call_id: str | None) -> list | None:
+    def _model_call_tools(self, llm_call_id: str | None) -> list | tuple | None:
         """The tools the model call ``llm_call_id`` was given (its span's input), or None when not known."""
         ctx = self._turn_run_context
         if ctx is None or not llm_call_id:
@@ -6300,7 +6274,7 @@ class VoiceSession:
         if not isinstance(inputs, dict):
             return None
         tools = inputs.get("tools")
-        return list(tools) if isinstance(tools, list | tuple) else []
+        return tools if isinstance(tools, list | tuple) else ()
 
     def _note_tool_start(self, path: str, call_id: str) -> None:
         """Count a tool execution that had no preceding tool-call announcement.
@@ -7852,6 +7826,81 @@ class VoiceSession:
         if self._scheduler.other_turn_active:
             # Another channel's turn on this conversation runs: the call's goes after it.
             await self._scheduler.until_no_other_turn(include_queued=False)
+        self._prepare_reply(user_text, followup, speculative)
+        path = getattr(self.agent, "_path", None)
+        reply = Reply(user_text, followup, speculative, f"{path}.llm" if isinstance(path, str) and path else None)
+        try:
+            # Direct ``_run_turn`` callers (and anything that did not enter
+            # through ``run``) still need this session current so the
+            # reply-language line and the greeting note are applied.
+            if current_voice_session() is None:
+                voice_token = _current_voice_session.set(self)
+            if speculative and self._speculative_gate is not None:
+                speculative_token = install_speculative_gate(self._speculative_gate)
+            elif tool_gate is not None:
+                # A turn an EagerEndOfTurn started: its tools wait for EndOfTurn (audio is not held).
+                speculative_token = install_speculative_gate(tool_gate)
+            if self._last_run_context is not None:
+                set_run_context(self._last_run_context)
+
+            # ``RunContext.parent_id`` is the session parent chain, not "previous run for trace".
+            # Runnable chains the next voice_live run using ``parent_id = prior_ctx.id``.
+            logger.debug(
+                "turn_begin",
+                user_preview=user_text[:160],
+                resume_from_saved_run_id=(self._last_run_context.id if self._last_run_context else None),
+                saved_run_parent_id=(self._last_run_context.parent_id if self._last_run_context else None),
+                turn_timeout_secs=self.turn_timeout_secs,
+                **_trace_debug_fields(),
+            )
+            self._turn_tts_scheduled_text = ""
+            reply.phase = "creating_agent_generator"
+            options = await self._reply_options(user_text, followup)
+            await self._stream_reply(reply, options)
+            await self._finish_reply(reply)
+        except asyncio.CancelledError:
+            logger.debug(
+                "turn_cancelled_error",
+                turn_phase_at_cancel=reply.phase,
+                response_chars=len(reply.text),
+                **_trace_debug_fields(),
+            )
+            reply.interrupted = True
+            reply.phase = f"cancelled_during_{reply.phase}"
+            raise
+        except TimeoutError:
+            await self._reply_timeout(reply)
+        except Exception as e:
+            reply.phase = "exception"
+            if self._abandon_own_unconfirmed_attempt(reason="turn_error"):
+                reply.interrupted = True
+                reply.phase = "cancelled_during_speculative_error"  # reported as interrupted, like any discard
+                logger.warning("speculative_turn_error", error=str(e), exc_info=True)
+                return
+            logger.error("turn_error", error=str(e), exc_info=True)
+            await self._emit(SessionError(message=f"Turn failed: {e}"))
+        finally:
+            if voice_token is not None:
+                _current_voice_session.reset(voice_token)
+            if speculative_token is not None:
+                reset_speculative_gate(speculative_token)
+            # Cancel-hard: ``interrupt()`` may cancel this task while finally is
+            # awaiting TTS gather / metrics emit. Those awaits must not skip
+            # truncation, ``_last_run_context`` update, or trace re-save.
+            logger.debug(
+                "turn_finally",
+                turn_phase=reply.phase,
+                will_aclose=reply.stream is not None,
+                response_chars=len(reply.text),
+                **_trace_debug_fields(),
+            )
+            try:
+                await self._close_reply(reply)
+            finally:
+                await self._release_reply(reply)
+
+    def _prepare_reply(self, user_text: str, followup: Followup | None, speculative: bool) -> None:
+        """Reset the session state also observed by playback, interruption and hangup."""
         self._is_speaking = True
         self._turn_is_event = followup is not None
         if self.digit_readback_lengths and self.reply_language == "follow":
@@ -7936,805 +7985,605 @@ class VoiceSession:
         self._turn_tool_seen_at = None
         self._turn_tool_name = None
         self._reset_tool_interruption()
-        own_llm_path = self._own_llm_path()
-        agen = None
-        # Where we were when cancel / finally ran (loop_exit is only set on break/else/exception;
-        # CancelledError inside ``await _speak`` left the old code stuck at "not_started").
-        turn_phase = "init"
-        full_response = ""
-        # LLM OutputEvent text is per iteration, not cumulative across tools.
-        iteration_text = ""
-        iteration_prefix = ""
-        empty_retried = False
-        first_llm_memory: list[Message] | None = None
-        llm_steps = 0
-        # Names of this LLM step's calls already counted from their ToolUse delta.
-        # Providers stream a call under their item id (``fc_…``, a block index)
-        # and finish it under the call id, so the id cannot dedupe the two.
-        streamed_tool_names: list[str] = []
-        empty_llm_reply = False
-        retry_blocked = False
-        # This task's run, not ``_turn_run_context`` (a newer turn can replace that).
-        speculative_run_id: str | None = None
-        try:
-            # Direct ``_run_turn`` callers (and anything that did not enter
-            # through ``run``) still need this session current so the
-            # reply-language line and the greeting note are applied.
-            if current_voice_session() is None:
-                voice_token = _current_voice_session.set(self)
-            if speculative and self._speculative_gate is not None:
-                speculative_token = install_speculative_gate(self._speculative_gate)
-            elif tool_gate is not None:
-                # A turn an EagerEndOfTurn started: its tools wait for EndOfTurn (audio is not held).
-                speculative_token = install_speculative_gate(tool_gate)
-            if self._last_run_context is not None:
-                set_run_context(self._last_run_context)
 
-            # ``RunContext.parent_id`` is the session parent chain, not "previous run for trace".
-            # Runnable chains the next voice_live run using ``parent_id = prior_ctx.id``.
-            logger.debug(
-                "turn_begin",
-                user_preview=user_text[:160],
-                resume_from_saved_run_id=(self._last_run_context.id if self._last_run_context else None),
-                saved_run_parent_id=(self._last_run_context.parent_id if self._last_run_context else None),
-                turn_timeout_secs=self.turn_timeout_secs,
-                **_trace_debug_fields(),
-            )
-            text_buffer = ""
-            self._turn_tts_scheduled_text = ""
-
-            turn_phase = "creating_agent_generator"
-            if followup is not None:
-                msg = followup.prompt
+    async def _reply_options(self, user_text: str, followup: Followup | None) -> dict[str, Any]:
+        if followup is not None:
+            msg = followup.prompt
+        else:
+            msg = Message(role="user", content=[TextContent(text=user_text)])
+        agent_kwargs: dict[str, Any] = {"prompt": msg}
+        if self.model:
+            agent_kwargs["model"] = self.model
+        if followup is not None:
+            apply_message_options(agent_kwargs, followup.options, self.agent)
+        if getattr(self.agent, "delivery", "text") != "text":
+            # A call reads the reply aloud as it streams. With delivery="tool" that text is a
+            # private draft and the reply is a tool call's argument, so here the agent answers
+            # in text, whatever it does on other channels.
+            agent_kwargs["delivery"] = "text"
+        # Another channel's turn ran on this conversation since the call's
+        # last one (or before its first): continue from it, not from the
+        # call's own last run or the parent it was started with.
+        head = self._scheduler.head
+        if head is not None and (self._last_run_context is None or head != self._last_run_context.id):
+            seed = get_run_context() if self._last_run_context is None else None
+            if seed is not None and not seed._trace:
+                # Turn one reuses the seeded context, which ignores a parent_id kwarg.
+                if seed.parent_id != head:
+                    await seed._continue_from(head)
+                    (await seed.get_session()).update(self.call_context)
             else:
-                msg = Message(role="user", content=[TextContent(text=user_text)])
-            agent_kwargs: dict[str, Any] = {"prompt": msg}
-            if self.model:
-                agent_kwargs["model"] = self.model
-            if followup is not None:
-                apply_message_options(agent_kwargs, followup.options, self.agent)
-            if getattr(self.agent, "delivery", "text") != "text":
-                # A call reads the reply aloud as it streams. With delivery="tool" that text is a
-                # private draft and the reply is a tool call's argument, so here the agent answers
-                # in text, whatever it does on other channels.
-                agent_kwargs["delivery"] = "text"
-            # Another channel's turn ran on this conversation since the call's
-            # last one (or before its first): continue from it, not from the
-            # call's own last run or the parent it was started with.
-            head = self._scheduler.head
-            if head is not None and (self._last_run_context is None or head != self._last_run_context.id):
-                seed = get_run_context() if self._last_run_context is None else None
-                if seed is not None and not seed._trace:
-                    # Turn one reuses the seeded context, which ignores a parent_id kwarg.
-                    if seed.parent_id != head:
-                        await seed._continue_from(head)
-                        (await seed.get_session()).update(self.call_context)
-                else:
-                    agent_kwargs["parent_id"] = head
-            # First turn after an opener. The opener was spoken outside any run,
-            # so it is in no memory the agent can resolve — without telling it,
-            # the model opens by greeting a caller it has already greeted. Turn
-            # one only: from turn two on, memory chains through turn one and
-            # carries the exchange that followed the greeting. Resolving the
-            # agent's own prompt here is not extra work, only earlier work — the
-            # override is exactly what ``Agent.handler`` would have resolved.
-            #
-            # What the caller *heard*, not what was configured: an interruptible
-            # opener cut mid-sentence leaves a prefix, and one cut before a
-            # single word landed leaves nothing to not-repeat.
-            # The reply-language line is not a call kwarg. ``prompt_for_turn``
-            # appends it after the greeting note, so the static prefix can
-            # still cache and the pin stays last.
-            agen = self.agent(**agent_kwargs)
-            # Armed at turn start rather than at the first tool call: a model
-            # that thinks for seconds before calling anything is dead air too.
-            # Never on an event turn: the agent chose to speak, and may choose
-            # to say nothing at all.
+                agent_kwargs["parent_id"] = head
+        # prompt_for_turn adds what the caller heard of the opener and the reply language.
+        return agent_kwargs
+
+    async def _stream_reply(self, reply: Reply, options: dict[str, Any]) -> None:
+        """Pull in this task so the agent's run context reaches speech, tools and trace finalization."""
+        while True:
+            stream = reply.stream = self.agent(**options)
+            # Think time includes the first pull. Start the filler task only once the
+            # new run exists, so it inherits that run's context and usage accounting.
             arm_think_filler = (
-                self.filler is not None
+                not self._turn_is_event
+                and self.filler is not None
                 and self.filler.enabled
                 and self.filler.think_delay_secs is not None
-                and not self._turn_is_event
             )
             run_started = False
-            # Timed ``__anext__`` so a hung LLM/tool cannot stall forever. The
-            # for-body is unchanged; only the pull is deadline-aware.
             while True:
                 try:
-                    event = await self._await_turn_deadline(agen.__anext__())
+                    event = await self._await_turn_deadline(stream.__anext__())
                 except StopAsyncIteration:
-                    ctx = get_run_context()
-                    root = ctx.root_span() if ctx is not None else None
-                    if (
-                        not empty_retried
-                        and not self._turn_is_event
-                        and not self._cancel_turn.is_set()
-                        and not self._turn_asked_caller
-                        and not self._turn_tool_seen.is_set()
-                        and not retry_blocked
-                        and llm_steps == 1
-                        and empty_llm_reply
-                        and first_llm_memory
-                        and not full_response.strip()
-                        and not text_buffer.strip()
-                        and root is not None
-                        and root.status.code == "success"
-                    ):
-                        # Chain the attempt for tracing/session state, but replay the
-                        # pre-LLM messages explicitly: no duplicate caller prompt or
-                        # empty assistant message, and no lost runtime notifications.
-                        # Keep the original turn deadline and metrics budget.
-                        empty_retried = True
-                        logger.info("voice_empty_turn_retry", run_id=ctx.id)
-                        await self._await_turn_deadline(agen.aclose())
-                        if self._turn_filler_task is not None:
-                            self._turn_filler_task.cancel()
-                            await self._await_turn_deadline(
-                                asyncio.gather(self._turn_filler_task, return_exceptions=True)
-                            )
-                        # The empty attempt emitted no reply audio. A cancelled
-                        # filler may still have emitted a partial segment: retain
-                        # those counters, but do not mistake it for reply speech
-                        # that should suppress the retry's fillers.
-                        self._turn_filler_segments_baseline = self._turn_tts_segments
-                        self._turn_filler_audio_baseline = self._turn_audio_bytes
-                        self._turn_filler_task = None
-                        # Re-arm after the retry's first event so filler work uses
-                        # its live run context. Keep the caller turn's grace period,
-                        # spoken phrases, repeat cadence, and remaining budget.
-                        arm_think_filler = (
-                            self.filler is not None and self.filler.enabled and self.filler.think_delay_secs is not None
-                        )
-                        retry_kwargs = dict(agent_kwargs)
-                        retry_kwargs.pop("prompt", None)
-                        retry_kwargs.pop("parent_id", None)
-                        retry_kwargs["messages"] = deepcopy(first_llm_memory)
-                        full_response = text_buffer = iteration_text = iteration_prefix = ""
-                        self._turn_assistant_text = self._turn_iteration_prefix = ""
-                        self._turn_tts_scheduled_text = ""
-                        self._turn_tts_boundary_chars = 0
-                        self._turn_completed_replies = []
-                        self._turn_first_token_at = None
-                        self._turn_llm_done_at = None
-                        set_run_context(ctx)
-                        agen = self.agent(**retry_kwargs)
-                        run_started = False
-                        continue
-                    turn_phase = "agent_generator_exhausted"
-                    logger.debug(
-                        "turn_agent_loop_complete",
-                        reason="generator_exhausted",
-                        response_chars=len(full_response),
-                        **_trace_debug_fields(),
-                    )
                     break
-
                 if not run_started:
                     run_started = True
-                    self._on_turn_run_started(followup)
-                    if speculative:
+                    self._on_turn_run_started(reply.followup)
+                    if reply.speculative:
                         ctx = get_run_context()
                         if ctx is not None:
-                            speculative_run_id = ctx.id
+                            reply.speculative_run_id = ctx.id
                             ctx.update_usage("speculative_generations:started", 1)
 
-                if speculative and not self._speculative_unconfirmed():
+                if reply.speculative and not self._speculative_unconfirmed():
                     await self._flush_speculative_outputs()
 
                 # A remote run may resume a nested agent before the outer model starts.
-                # Even a first delta or output at <root>.<child>.llm identifies <root>.llm.
-                if own_llm_path is None:
+                if reply.llm_path is None:
                     path = getattr(event, "path", None)
                     if isinstance(path, str) and path.endswith(".llm"):
-                        own_llm_path = f"{path.partition('.')[0]}.llm"
-
+                        reply.llm_path = f"{path.partition('.')[0]}.llm"
                 if isinstance(event, StartEvent):
                     self._note_tool_start(event.path, event.call_id)
-                    if event.path == own_llm_path:
-                        llm_steps += 1
-                        streamed_tool_names = []
-                        if llm_steps == 1:
-                            ctx = get_run_context()
-                            root = ctx.root_span() if ctx is not None else None
-                            if root is not None and isinstance(root.memory, list):
-                                first_llm_memory = list(root.memory)
+                    if event.path == reply.llm_path:
+                        ctx = get_run_context() if not reply.steps else None
+                        root = ctx.root_span() if ctx is not None else None
+                        reply.start_step(root.memory if root is not None else None)
                     elif event.path != getattr(self.agent, "_path", None):
                         # Includes tools resumed before the first LLM step.
-                        retry_blocked = True
+                        reply.retry_blocked = True
                 elif (
                     isinstance(event, GuardrailEvent)
                     and not event.shadow
                     and event.action not in ("warn", "error")
                     and (event.stage != "input" or event.action != "replace")
                 ):
-                    # A deliberately suppressed/blocked answer is not dead air to retry.
-                    retry_blocked = True
+                    reply.retry_blocked = True
 
                 if arm_think_filler:
-                    # Not before the run's first event: the flow task copies this
-                    # task's context, which holds the previous turn's finished
-                    # RunContext until the run starts. A filler generated from it
-                    # chains to that run as a continuation, and filler TTS usage
-                    # lands on it. The deadline still counts from turn start.
                     arm_think_filler = False
                     self._turn_filler_task = asyncio.create_task(self._filler_flow())
-
-                turn_phase = "awaiting_agent_event"
+                reply.phase = "awaiting_agent_event"
                 if self._cancel_turn.is_set():
-                    turn_phase = "cancel_turn_flag_at_iter_start"
+                    reply.phase = "cancel_turn_flag_at_iter_start"
                     logger.debug(
                         "turn_agent_loop_break",
                         reason="cancel_turn_set",
-                        response_chars=len(full_response),
+                        response_chars=len(reply.text),
                         **_trace_debug_fields(),
                     )
-                    break
+                    return
 
-                if isinstance(event, DeltaEvent) and isinstance(event.item, ToolUse) and event.item.name:
-                    # Arm before the emit await so a barge-in cannot land in the
-                    # gap between "the model called the tool" and the tool starting.
-                    if (own_llm_path is None or event.path == own_llm_path) and not event.item.is_server_tool_use:
-                        counted = event.item.id in self._turn_tool_call_ids
-                        self._note_tool_call(
-                            event.item.name,
-                            event.item.id,
-                            getattr(event.item, "input", None),
-                            step_tools=self._model_call_tools(event.call_id),
-                        )
-                        if not counted and event.item.id in self._turn_tool_call_ids:
-                            streamed_tool_names.append(event.item.name)
-                    # Dead air while a tool runs — surface it so the playground
-                    # doesn't look hung (live: get_datetime slept 3–5s with no UI).
-                    await self._emit(AgentStatus(text=f"Calling {event.item.name}…"))
-                    # Earliest tool-call signal for streaming providers. An agent
-                    # called as a tool reports its own tools here too; those are
-                    # not what the caller asked for, so fillers never name them.
-                    if own_llm_path is None or event.path == own_llm_path:
-                        if text_buffer and not self._cancel_turn.is_set():
-                            self._schedule_tts(text_buffer)
-                            text_buffer = ""
-                        # A punctuation-flushed clause may already be scheduled.
-                        # Flush that too, without waiting for tool argument deltas.
-                        self._schedule_tool_boundary()
-                        self._maybe_schedule_filler(event.item.name)
-                    continue
-
-                # The run parked waiting for a value or a decision. Nothing else on
-                # the wire says so — a caller just hears silence — so lift it into a
-                # session event here, at the event, not after the generator drains:
-                # end-of-turn would put it behind the span close-out, the terminal
-                # OutputEvent and a trace save. The run still ends ``cancelled``
-                # (reason ``input_required`` / ``approval_required``); resuming is an
-                # HTTP call against ``run_id``, which is why it is carried.
-                if isinstance(event, InteractionEvent):
-                    turn_phase = "emit_agent_interaction"
-                    self._turn_parks_on_caller()
-                    await self._emit(
-                        AgentInteraction(
-                            run_id=event.run_id,
-                            interaction_id=event.interaction_id,
-                            kind=event.kind,
-                            payload=event.payload or {},
-                            response_schema=event.response_schema,
-                            tool_call_id=event.tool_call_id,
-                        )
-                    )
-                    continue
-
-                if isinstance(event, ApprovalEvent):
-                    turn_phase = "emit_agent_approval"
-                    self._turn_parks_on_caller()
-                    await self._emit(
-                        AgentApproval(
-                            run_id=event.run_id,
-                            approval_id=event.approval_id,
-                            kind=event.kind,
-                            prompt=event.prompt,
-                            ui=event.ui,
-                            input=event.input,
-                            input_schema=event.input_schema,
-                            description=event.description,
-                            tool_call_id=event.tool_call_id,
-                        )
-                    )
-                    continue
-
-                if (
-                    isinstance(event, DeltaEvent)
-                    and isinstance(event.item, TextDelta | Text)
-                    and own_llm_path is not None
-                    and event.path != own_llm_path
-                ):
-                    # An agent called as a tool streams its own text through
-                    # this generator: its working notes, a document it drafts.
-                    # That is not the reply, and none of it is read aloud.
-                    continue
-
-                if isinstance(event, DeltaEvent) and isinstance(event.item, TextDelta | Text):
-                    # The farewell already played and teardown is requested.
-                    # Another "Goodbye." after the tool result is not spoken.
-                    if self._hangup_committed:
-                        continue
-                    # Google (and others) often emit a full ``Text`` block first, then ``TextDelta`` tails.
-                    chunk = event.item.text if isinstance(event.item, Text) else event.item.text_delta
-                    if not chunk:
-                        continue
-                    if self._turn_first_token_at is None and chunk.strip():
-                        self._turn_first_token_at = time.monotonic()
-                    if not iteration_text:
-                        separator = (
-                            " " if full_response and not full_response[-1].isspace() and not chunk[0].isspace() else ""
-                        )
-                        iteration_prefix = full_response + separator
-                        self._turn_iteration_prefix = iteration_prefix
-                        iteration_text = chunk
-                        chunk = separator + chunk
-                    else:
-                        iteration_text += chunk
-                    full_response += chunk
-                    text_buffer += chunk
-                    self._turn_assistant_text += chunk
-                    turn_phase = "emit_agent_text_delta"
-                    await self._emit_reply_delta(chunk)
-
-                    # Flush from ``full_response`` vs ``_turn_tts_scheduled_text`` so we never
-                    # depend on ``text_buffer`` drifting from the true unscheduled suffix (Gemini
-                    # splits ``Text`` + ``text_delta`` unpredictably).
-                    if full_response.startswith(self._turn_tts_scheduled_text):
-                        tts_tail = full_response[len(self._turn_tts_scheduled_text) :]
-                    else:
-                        logger.warning(
-                            "tts_stream_scheduled_mismatch",
-                            scheduled_len=len(self._turn_tts_scheduled_text),
-                            full_len=len(full_response),
-                            **_trace_debug_fields(),
-                        )
-                        tts_tail = text_buffer
-                    if tts_tail != text_buffer:
-                        text_buffer = tts_tail
-                    flush_text = _flush_segment(
-                        tts_tail,
-                        first_segment=len(self._turn_tts_scheduled_text) == 0,
-                        audio_playing=self._assistant_audio_playing,
-                        first_flush_min_words=self._first_flush_min_words,
-                    )
-                    if flush_text is not None:
-                        turn_phase = "tts_synthesize_flush"
-                        logger.debug(
-                            "turn_tts_flush_decision",
-                            flush_chars=len(flush_text),
-                            remainder_chars=len(tts_tail) - len(flush_text),
-                            is_partial=flush_text != tts_tail,
-                            **_trace_debug_fields(),
-                        )
-                        self._schedule_tts(flush_text)
-                        text_buffer = tts_tail[len(flush_text) :]
-
+                if isinstance(event, DeltaEvent):
+                    await self._reply_delta(reply, event)
                 elif isinstance(event, OutputEvent):
-                    paused = event.status.code == "cancelled" and event.status.reason in _PAUSE_OUTPUT_REASONS
-                    tool_name = self._note_tool_output(event.path, paused=paused)
-                    if (
-                        tool_name is not None
-                        and _is_bridge_tool_name(tool_name)
-                        and event.status.code == "success"
-                        and (status := handover_status(event.output)) is not None
-                    ):
-                        # The agent is out of the call, or may be. The next pull would start the model's reply to
-                        # the result, which must never be spoken.
-                        self._hand_over(status)
-                        turn_phase = "handed_over"
-                        logger.info(
-                            "turn_agent_loop_break", reason="handed_over", status=status, **_trace_debug_fields()
-                        )
-                        break
-                    if self._hangup_committed and self._turn_tool_batch_inflight == 0 and tool_name is not None:
-                        # The farewell played and teardown is requested. The next
-                        # pull would start an LLM call whose text is never spoken.
-                        # The tool result is already in memory, so a hangup the
-                        # caller still cancels continues from a complete history.
-                        turn_phase = "hangup_committed"
-                        logger.info("turn_agent_loop_break", reason="hangup_committed", **_trace_debug_fields())
-                        break
-                    # Outer Agent OUTPUT mirrors the LLM message; handling both would
-                    # double-run reconcile / optional suffix TTS. A nested agent's
-                    # LLM output is skipped for the reason its deltas are.
-                    if not str(event.path).endswith(".llm") or (
-                        own_llm_path is not None and event.path != own_llm_path
-                    ):
-                        logger.debug(
-                            "turn_skip_non_llm_output_event",
-                            event_path=event.path,
-                            **_trace_debug_fields(),
-                        )
-                        continue
-                    turn_phase = "process_agent_output_event"
-                    logger.debug(
-                        "turn_agent_runnable_output_event",
-                        event_path=event.path,
-                        status_code=event.status.code,
-                        status_reason=getattr(event.status, "reason", None),
-                        output_is_none=event.output is None,
-                        **_trace_debug_fields(),
-                    )
-                    if event.status.code == "success":
-                        out = event.output
-                        if isinstance(out, Message):
-                            msg_text = out.collect_text()
-                            empty_llm_reply = (
-                                not msg_text.strip()
-                                and out.stop_reason in (None, "end_turn", "stop", "completed")
-                                and not any(isinstance(c, ToolUseContent) for c in out.content)
-                            )
-                            # Already said goodbye. Do not fold this line into the
-                            # spoken reply; _schedule_tts drops it too.
-                            if self._hangup_committed:
-                                msg_text = ""
-                                text_buffer = ""
-                            # Models that skip streaming deliver all text here — this is
-                            # the first moment LLM text exists, so stamp first-token now.
-                            if msg_text and self._turn_first_token_at is None:
-                                self._turn_first_token_at = time.monotonic()
-                            # LLM generation for this iteration is complete; stamp before
-                            # the TTS drain below so llm_total_ms excludes synthesis time.
-                            # Multi-iteration agents overwrite — the last iteration wins.
-                            self._turn_llm_done_at = time.monotonic()
-                            if msg_text:
-                                merged, suffix = _reconcile_final_assistant_text(iteration_text, msg_text)
-                                if suffix is not None and merged != iteration_text:
-                                    if not iteration_text:
-                                        separator = (
-                                            " "
-                                            if full_response
-                                            and not full_response[-1].isspace()
-                                            and not msg_text[0].isspace()
-                                            else ""
-                                        )
-                                        iteration_prefix = full_response + separator
-                                        self._turn_iteration_prefix = iteration_prefix
-                                        suffix = separator + suffix
-                                    iteration_text = merged
-                                    full_response = iteration_prefix + merged
-                                    self._turn_assistant_text = full_response
-                                    turn_phase = "emit_agent_text_delta_from_output"
-                                    await self._emit_reply_delta(suffix)
-                                    text_buffer += suffix
-                            # Anything still buffered from deltas (plus any reconciled
-                            # suffix above) must hit TTS before we ``anext`` again: the
-                            # next event pull runs the outer Runnable's post-hook,
-                            # ``dump(output)``, and trace save — and the loop would not
-                            # flush ``text_buffer`` until after the outer Agent OUTPUT.
-                            if text_buffer and not self._cancel_turn.is_set():
-                                turn_phase = "tts_flush_buffer_on_llm_output"
-                                self._schedule_tts(text_buffer)
-                                text_buffer = ""
-                            # Non-streaming providers (and TestModel) surface
-                            # tool calls only here, on the final Message — the
-                            # second filler hook point, after the text handling
-                            # above so spoken text this turn suppresses it.
-                            # Also the backup UI status when there was no
-                            # ToolUse delta.
-                            step_tools = self._model_call_tools(event.call_id)
-                            for block in out.content:
-                                if isinstance(block, ToolUseContent) and block.name and not block.is_server_tool_use:
-                                    if block.name in streamed_tool_names:
-                                        streamed_tool_names.remove(block.name)
-                                    else:
-                                        self._note_tool_call(block.name, block.id, block.input, step_tools=step_tools)
-                            for block in out.content:
-                                if isinstance(block, ToolUseContent) and block.name:
-                                    await self._emit(AgentStatus(text=f"Calling {block.name}…"))
-                                    self._maybe_schedule_filler(block.name)
-                                    break
-                            if not self._cancel_turn.is_set():
-                                # Prefer API ``Message`` text, then streamed ``full_response``, so a
-                                # Unicode/stream mismatch does not drop ``_pending_tts_after_scheduled``.
-                                pending_sources: list[str] = []
-                                if msg_text and msg_text.strip():
-                                    pending_sources.append(iteration_prefix + msg_text)
-                                pending_sources.append(full_response)
-                                for assistant_final in pending_sources:
-                                    if not str(assistant_final).strip():
-                                        continue
-                                    pending = _pending_tts_after_scheduled(
-                                        self._turn_tts_scheduled_text,
-                                        assistant_final,
-                                    )
-                                    if pending.strip():
-                                        logger.debug(
-                                            "tts_pending_final_tail",
-                                            pending_chars=len(pending),
-                                            scheduled_chars=len(self._turn_tts_scheduled_text),
-                                            **_trace_debug_fields(),
-                                        )
-                                        turn_phase = "tts_synthesize_pending_final_tail"
-                                        self._schedule_tts(pending)
-                                        break
-                            if msg_text:
-                                if not self._turn_completed_replies:
-                                    ctx = get_run_context()
-                                    root = ctx.root_span() if ctx is not None else None
-                                    if root is not None and isinstance(root.memory, list):
-                                        self._turn_memory_baseline = max(0, len(root.memory) - 1)
-                                cleaned_out = out.without_empty_text_blocks() or out
-                                self._turn_completed_replies.append((cleaned_out, iteration_prefix))
-                            calls_tool = out.stop_reason == "tool_use" or any(
-                                isinstance(block, ToolUseContent) for block in out.content
-                            )
-                            iteration_text = ""
-                            iteration_prefix = full_response
-                            if calls_tool and not self._cancel_turn.is_set():
-                                # Synthesis and any optional beat run on the TTS chain,
-                                # concurrently with the tool, never on the agent's pull path.
-                                self._schedule_tool_boundary()
-                                await asyncio.sleep(0)
-                            # Only the final LLM iteration drains before trace persistence.
-                            elif not self._cancel_turn.is_set():
-                                turn_phase = "await_tts_after_llm_output"
-                                await self._await_turn_deadline(self._await_tts_chain())
-                                # Attach provisional metrics: the outer Agent's trace is first
-                                # persisted in its generator ``finally``, before this turn's own
-                                # ``finally`` builds the final numbers. The finally re-saves the
-                                # trace with final metrics; this keeps the intermediate snapshot
-                                # meaningful if the process dies before then.
-                                self._attach_metrics_to_trace(self._build_turn_metrics(user_text, interrupted=False))
+                    if self._ends_reply(event, reply):
+                        return
+                    if event.path == reply.llm_path and reply.llm_path is not None:
+                        await self._reply_output(reply, event)
+                    else:
+                        logger.debug("turn_skip_non_llm_output_event", event_path=event.path, **_trace_debug_fields())
+                elif isinstance(event, InteractionEvent | ApprovalEvent):
+                    await self._park_reply(reply, event)
 
-            # Normally stamped at the .llm OUTPUT event (before the TTS drain);
-            # fall back here for runs that never produced one.
-            if self._turn_llm_done_at is None:
-                self._turn_llm_done_at = time.monotonic()
-
-            # A handover still completes the turn, but leaves pending speech for teardown, never playback.
-            if self._handover_status is None:
-                if speculative:
-                    turn_phase = "await_speculative_confirm"
-                    await self._wait_speculative_release()
-
-                if text_buffer and not self._cancel_turn.is_set():
-                    turn_phase = "tts_synthesize_tail_buffer"
-                    self._schedule_tts(text_buffer)
-
-                if not self._cancel_turn.is_set():
-                    turn_phase = "await_tts_before_done"
-                    await self._await_turn_deadline(self._await_tts_chain())
-                    if not self._speculative_unconfirmed():
-                        await self._finish_hangup_rearm(user_text, full_response)
-
-            if not self._cancel_turn.is_set():
-                turn_phase = "emit_agent_text_done"
-                done_text = full_response
-                if full_response.strip():
-                    self._transcript.append(TranscriptEntry(role="assistant", text=full_response))
-                elif self._hangup_farewell_text:
-                    # The model never produced a reply. The farewell already
-                    # went to the transcript inside the hangup wait.
-                    done_text = self._hangup_farewell_text
-                # run_id makes this a current pointer to the conversation: pass
-                # it as parent_id over HTTP to continue on another transport.
-                await self._emit(AgentTextDone(text=done_text, run_id=self._turn_run_id()))
-                self._turn_finalized_ok = True
+            if not await self._retry_empty_reply(reply, options):
+                reply.phase = "agent_generator_exhausted"
                 logger.debug(
-                    "turn_agent_text_done_emitted",
-                    response_chars=len(full_response),
+                    "turn_agent_loop_complete",
+                    reason="generator_exhausted",
+                    response_chars=len(reply.text),
                     **_trace_debug_fields(),
                 )
+                return
 
-        except asyncio.CancelledError:
+    async def _retry_empty_reply(self, reply: Reply, options: dict[str, Any]) -> bool:
+        """Retry one successful but silent caller run under the original deadline and filler budget."""
+        if (
+            not reply.can_retry()
+            or self._turn_is_event
+            or self._cancel_turn.is_set()
+            or self._turn_asked_caller
+            or self._turn_tool_seen.is_set()
+        ):
+            return False
+        ctx = get_run_context()
+        root = ctx.root_span() if ctx is not None else None
+        if ctx is None or root is None or root.status.code != "success" or reply.stream is None:
+            return False
+        reply.retry_blocked = True
+        logger.info("voice_empty_turn_retry", run_id=ctx.id)
+        await self._await_turn_deadline(reply.stream.aclose())
+        if self._turn_filler_task is not None:
+            self._turn_filler_task.cancel()
+            await self._await_turn_deadline(asyncio.gather(self._turn_filler_task, return_exceptions=True))
+        # A partial filler still counts toward the budget but must not suppress the retry's fillers.
+        self._turn_filler_segments_baseline = self._turn_tts_segments
+        self._turn_filler_audio_baseline = self._turn_audio_bytes
+        self._turn_filler_task = None
+        # Chain for tracing, replay pre-LLM messages to retain notifications without duplicating the caller.
+        options.pop("prompt", None)
+        options.pop("parent_id", None)
+        options["messages"] = deepcopy(reply.first_memory)
+        reply.text = reply.buffer = reply.prefix = ""
+        self._turn_assistant_text = self._turn_iteration_prefix = ""
+        self._turn_tts_scheduled_text = ""
+        self._turn_tts_boundary_chars = 0
+        self._turn_completed_replies = []
+        self._turn_first_token_at = None
+        self._turn_llm_done_at = None
+        set_run_context(ctx)
+        return True
+
+    async def _park_reply(self, reply: Reply, event: InteractionEvent | ApprovalEvent) -> None:
+        """Tell the caller about a parked run before the terminal output and trace save."""
+        self._turn_parks_on_caller()
+        if isinstance(event, InteractionEvent):
+            reply.phase = "emit_agent_interaction"
+            await self._emit(
+                AgentInteraction(
+                    run_id=event.run_id,
+                    interaction_id=event.interaction_id,
+                    kind=event.kind,
+                    payload=event.payload or {},
+                    response_schema=event.response_schema,
+                    tool_call_id=event.tool_call_id,
+                )
+            )
+
+        else:
+            reply.phase = "emit_agent_approval"
+            await self._emit(
+                AgentApproval(
+                    run_id=event.run_id,
+                    approval_id=event.approval_id,
+                    kind=event.kind,
+                    prompt=event.prompt,
+                    ui=event.ui,
+                    input=event.input,
+                    input_schema=event.input_schema,
+                    description=event.description,
+                    tool_call_id=event.tool_call_id,
+                )
+            )
+
+    async def _reply_delta(self, reply: Reply, event: DeltaEvent) -> None:
+        item = event.item
+        own = reply.llm_path is None or event.path == reply.llm_path
+        if isinstance(item, ToolUse) and item.name:
+            # Arm before the emit await, so a barge-in cannot land between
+            # announcement and a tool that disables interruptions.
+            if own and not item.is_server_tool_use:
+                self._note_tool_call(
+                    item.name, item.id, item.input, llm_call_id=event.call_id, reply=reply, streamed=True
+                )
+            await self._emit(AgentStatus(text=f"Calling {item.name}…"))
+            if own:
+                self._flush_reply_buffer(reply)
+                self._schedule_tool_boundary()
+                self._maybe_schedule_filler(item.name)
+            return
+        # A nested agent's working notes are never read aloud.
+        if not own or self._hangup_committed or not isinstance(item, TextDelta | Text):
+            return
+        chunk = item.text if isinstance(item, Text) else item.text_delta
+        if not chunk:
+            return
+        if self._turn_first_token_at is None and chunk.strip():
+            self._turn_first_token_at = time.monotonic()
+        chunk = reply.append(chunk)
+        self._turn_iteration_prefix = reply.prefix
+        # A session-spoken farewell belongs to heard audio, not the model's answer.
+        if self._hangup_farewell_text:
+            self._turn_assistant_text += chunk
+        else:
+            self._turn_assistant_text = reply.text
+        reply.phase = "emit_agent_text_delta"
+        await self._emit_reply_delta(chunk)
+
+        # The scheduled cursor includes speculative speech held for confirmation.
+        scheduled = self._turn_tts_scheduled_text
+        if reply.text.startswith(scheduled):
+            reply.buffer = reply.text[len(scheduled) :]
+        else:
+            logger.warning(
+                "tts_stream_scheduled_mismatch",
+                scheduled_len=len(scheduled),
+                full_len=len(reply.text),
+                **_trace_debug_fields(),
+            )
+            reply.buffer += chunk
+        flush = _flush_segment(
+            reply.buffer,
+            first_segment=not scheduled,
+            audio_playing=self._assistant_audio_playing,
+            first_flush_min_words=self._first_flush_min_words,
+        )
+        if flush is not None:
+            reply.phase = "tts_synthesize_flush"
             logger.debug(
-                "turn_cancelled_error",
-                turn_phase_at_cancel=turn_phase,
-                response_chars=len(full_response),
+                "turn_tts_flush_decision",
+                flush_chars=len(flush),
+                remainder_chars=len(reply.buffer) - len(flush),
+                is_partial=flush != reply.buffer,
                 **_trace_debug_fields(),
             )
-            turn_phase = f"cancelled_during_{turn_phase}"
-            raise
-        except TimeoutError:
-            # Hung LLM / tool / TTS drain hit the wall-clock cap. Surface an
-            # error, speak a short apology if the caller heard nothing, and let
-            # the session stay open for a retry — do not re-raise.
-            turn_phase = "timeout"
-            # A deadline can expire while the final drain shields earlier feeds.
-            # Stop the whole chain before fallback speech opens another context.
-            tasks = list(self._tts_tasks)
-            for task in tasks:
-                task.cancel()
-            if tasks:
-                await asyncio.gather(*tasks, return_exceptions=True)
-            self._tts_tail = None
-            await self._abort_tts_stream()
-            if self._abandon_own_unconfirmed_attempt(reason="turn_timeout"):
-                turn_phase = "cancelled_during_speculative_timeout"  # reported as interrupted, like any discard
-                return
-            logger.error(
-                "turn_timeout",
-                timeout_secs=self.turn_timeout_secs,
-                response_chars=len(full_response),
-                had_audio=self._turn_first_audio_at is not None,
-                **_trace_debug_fields(),
-            )
-            await self._emit(SessionError(message=f"Turn timed out after {self.turn_timeout_secs:g}s"))
-            fallback = (self.turn_timeout_fallback or "").strip()
-            if fallback and self._turn_first_audio_at is None and not self._cancel_turn.is_set():
-                try:
-                    await self._abort_tts_stream()
-                    # The hung component may be the TTS itself, in which case an
-                    # unbounded rescue would hang exactly like the turn it is
-                    # rescuing. Bound it; on expiry we give up on the apology.
-                    async with asyncio.timeout(min(self.turn_timeout_secs, 10.0)):
-                        await self._speak(fallback)
-                    self._transcript.append(TranscriptEntry(role="assistant", text=fallback))
-                    # The apology is session-synthesized, but the timed-out run
-                    # persisted in the generator's aclose — its id still names
-                    # the thread. None if the run never started.
-                    await self._emit(AgentTextDone(text=fallback, run_id=self._turn_run_id()))
-                    self._turn_finalized_ok = True
-                except Exception as e:
-                    logger.warning("turn_timeout_fallback_failed", error=str(e), exc_info=True)
-        except Exception as e:
-            turn_phase = "exception"
-            if self._abandon_own_unconfirmed_attempt(reason="turn_error"):
-                turn_phase = "cancelled_during_speculative_error"  # reported as interrupted, like any discard
-                logger.warning("speculative_turn_error", error=str(e), exc_info=True)
-                return
-            logger.error("turn_error", error=str(e), exc_info=True)
-            await self._emit(SessionError(message=f"Turn failed: {e}"))
-        finally:
-            if voice_token is not None:
-                _current_voice_session.reset(voice_token)
-            if speculative_token is not None:
-                reset_speculative_gate(speculative_token)
-            # Cancel-hard: ``interrupt()`` may cancel this task while finally is
-            # awaiting TTS gather / metrics emit. Those awaits must not skip
-            # truncation, ``_last_run_context`` update, or trace re-save.
+            self._schedule_tts(flush)
+            reply.buffer = reply.buffer[len(flush) :]
+
+    def _flush_reply_buffer(self, reply: Reply, phase: str | None = None) -> None:
+        if reply.buffer and not self._cancel_turn.is_set():
+            if phase is not None:
+                reply.phase = phase
+            self._schedule_tts(reply.buffer)
+            reply.buffer = ""
+
+    def _ends_reply(self, event: OutputEvent, reply: Reply) -> bool:
+        """Record a tool result. After a bridge or final goodbye, never pull another model step."""
+        paused = event.status.code == "cancelled" and event.status.reason in _PAUSE_OUTPUT_REASONS
+        tool_name = self._note_tool_output(event.path, paused=paused)
+        if (
+            tool_name is not None
+            and _is_bridge_tool_name(tool_name)
+            and event.status.code == "success"
+            and (status := handover_status(event.output)) is not None
+        ):
+            # The agent is out of the call, or may be. The next pull would start the model's reply to
+            # the result, which must never be spoken.
+            self._hand_over(status)
+            reply.phase = "handed_over"
+            logger.info("turn_agent_loop_break", reason="handed_over", status=status, **_trace_debug_fields())
+            return True
+        if self._hangup_committed and self._turn_tool_batch_inflight == 0 and tool_name is not None:
+            # The farewell played and teardown is requested. The next
+            # pull would start an LLM call whose text is never spoken.
+            # The tool result is already in memory, so a hangup the
+            # caller still cancels continues from a complete history.
+            reply.phase = "hangup_committed"
+            logger.info("turn_agent_loop_break", reason="hangup_committed", **_trace_debug_fields())
+            return True
+        return False
+
+    async def _reply_output(self, reply: Reply, event: OutputEvent) -> None:
+        """Reconcile the outer model's final message before the next pull can persist its trace."""
+        reply.phase = "process_agent_output_event"
+        logger.debug(
+            "turn_agent_runnable_output_event",
+            event_path=event.path,
+            status_code=event.status.code,
+            status_reason=getattr(event.status, "reason", None),
+            output_is_none=event.output is None,
+            **_trace_debug_fields(),
+        )
+        out = event.output
+        if event.status.code != "success" or not isinstance(out, Message):
+            return
+        msg_text = out.collect_text()
+        reply.empty = (
+            not msg_text.strip()
+            and out.stop_reason in (None, "end_turn", "stop", "completed")
+            and not any(isinstance(c, ToolUseContent) for c in out.content)
+        )
+        if self._hangup_committed:
+            msg_text = reply.buffer = ""
+        # Non-streaming models first produce text here. Exclude synthesis from LLM time.
+        if msg_text and self._turn_first_token_at is None:
+            self._turn_first_token_at = time.monotonic()
+        self._turn_llm_done_at = time.monotonic()
+        if msg_text and (delta := reply.reconcile(msg_text)) is not None:
+            self._turn_iteration_prefix = reply.prefix
+            self._turn_assistant_text = reply.text
+            reply.phase = "emit_agent_text_delta_from_output"
+            await self._emit_reply_delta(delta)
+            reply.buffer += delta
+
+        # Flush before announcing a tool so a spoken preamble suppresses filler.
+        self._flush_reply_buffer(reply, "tts_flush_buffer_on_llm_output")
+
+        calls_tool = out.stop_reason == "tool_use"
+        first_tool = None
+        for block in out.content:
+            if not isinstance(block, ToolUseContent):
+                continue
+            calls_tool = True
+            if block.name:
+                first_tool = first_tool or block.name
+                if not block.is_server_tool_use:
+                    self._note_tool_call(block.name, block.id, block.input, llm_call_id=event.call_id, reply=reply)
+        if first_tool:
+            await self._emit(AgentStatus(text=f"Calling {first_tool}…"))
+            self._maybe_schedule_filler(first_tool)
+
+        if not self._cancel_turn.is_set():
+            pending = reply.pending_speech(self._turn_tts_scheduled_text, msg_text)
+            if pending.strip():
+                logger.debug(
+                    "tts_pending_final_tail",
+                    pending_chars=len(pending),
+                    scheduled_chars=len(self._turn_tts_scheduled_text),
+                    **_trace_debug_fields(),
+                )
+                reply.phase = "tts_synthesize_pending_final_tail"
+                self._schedule_tts(pending)
+        if msg_text:
+            if not self._turn_completed_replies:
+                ctx = get_run_context()
+                root = ctx.root_span() if ctx is not None else None
+                if root is not None and isinstance(root.memory, list):
+                    self._turn_memory_baseline = max(0, len(root.memory) - 1)
+            cleaned_out = out.without_empty_text_blocks() or out
+            self._turn_completed_replies.append((cleaned_out, reply.prefix))
+        reply.prefix = reply.text
+        if self._cancel_turn.is_set():
+            return
+        if calls_tool:
+            # Speech and any beat run concurrently with the tool.
+            self._schedule_tool_boundary()
+            await asyncio.sleep(0)
+        else:
+            reply.phase = "await_tts_after_llm_output"
+            await self._await_turn_deadline(self._await_tts_chain())
+            # The agent saves on exhaustion. Include provisional metrics in that snapshot.
+            self._attach_metrics_to_trace(self._build_turn_metrics(reply.user_text, interrupted=False))
+
+    async def _finish_reply(self, reply: Reply) -> None:
+        # Normally stamped at the .llm OUTPUT event (before the TTS drain);
+        # fall back here for runs that never produced one.
+        if self._turn_llm_done_at is None:
+            self._turn_llm_done_at = time.monotonic()
+
+        # A handover still completes the turn, but leaves pending speech for teardown, never playback.
+        if self._handover_status is None:
+            if reply.speculative:
+                reply.phase = "await_speculative_confirm"
+                await self._wait_speculative_release()
+
+            self._flush_reply_buffer(reply, "tts_synthesize_tail_buffer")
+
+            if not self._cancel_turn.is_set():
+                reply.phase = "await_tts_before_done"
+                await self._await_turn_deadline(self._await_tts_chain())
+                if not self._speculative_unconfirmed():
+                    await self._finish_hangup_rearm(reply.user_text, reply.text)
+
+        if not self._cancel_turn.is_set():
+            reply.phase = "emit_agent_text_done"
+            done_text = reply.text
+            if reply.text.strip():
+                self._transcript.append(TranscriptEntry(role="assistant", text=reply.text))
+            elif self._hangup_farewell_text:
+                # The model never produced a reply. The farewell already
+                # went to the transcript inside the hangup wait.
+                done_text = self._hangup_farewell_text
+            # run_id makes this a current pointer to the conversation: pass
+            # it as parent_id over HTTP to continue on another transport.
+            await self._emit(AgentTextDone(text=done_text, run_id=self._turn_run_id()))
+            self._turn_finalized_ok = True
             logger.debug(
-                "turn_finally",
-                turn_phase=turn_phase,
-                will_aclose=agen is not None,
-                response_chars=len(full_response),
+                "turn_agent_text_done_emitted",
+                response_chars=len(reply.text),
                 **_trace_debug_fields(),
             )
+            reply.completed = True
+
+    async def _reply_timeout(self, reply: Reply) -> None:
+        # Hung LLM / tool / TTS drain hit the wall-clock cap. Surface an
+        # error, speak a short apology if the caller heard nothing, and let
+        # the session stay open for a retry — do not re-raise.
+        reply.phase = "timeout"
+        # A deadline can expire while the final drain shields earlier feeds.
+        # Stop the whole chain before fallback speech opens another context.
+        tasks = list(self._tts_tasks)
+        for task in tasks:
+            task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+        self._tts_tail = None
+        await self._abort_tts_stream()
+        if self._abandon_own_unconfirmed_attempt(reason="turn_timeout"):
+            reply.interrupted = True
+            reply.phase = "cancelled_during_speculative_timeout"  # reported as interrupted, like any discard
+            return
+        logger.error(
+            "turn_timeout",
+            timeout_secs=self.turn_timeout_secs,
+            response_chars=len(reply.text),
+            had_audio=self._turn_first_audio_at is not None,
+            **_trace_debug_fields(),
+        )
+        await self._emit(SessionError(message=f"Turn timed out after {self.turn_timeout_secs:g}s"))
+        fallback = (self.turn_timeout_fallback or "").strip()
+        if fallback and self._turn_first_audio_at is None and not self._cancel_turn.is_set():
             try:
-                # A filler that hasn't spoken yet is pointless once the turn is
-                # over (reply done, interrupted, or errored) — cancel it before
-                # the TTS teardown below.
-                if self._turn_filler_task is not None and not self._turn_filler_task.done():
-                    self._turn_filler_task.cancel()
-                    try:
-                        await asyncio.shield(asyncio.gather(self._turn_filler_task, return_exceptions=True))
-                    except asyncio.CancelledError:
-                        pass
-                # Only a normal completion drained the chain. Handover skips that drain.
-                self._tts_tail = None
-                if turn_phase != "emit_agent_text_done" or self._handover_status is not None:
-                    for t in list(self._tts_tasks):
-                        if not t.done():
-                            t.cancel()
-                    if self._tts_tasks:
-                        try:
-                            await asyncio.shield(asyncio.gather(*self._tts_tasks, return_exceptions=True))
-                        except asyncio.CancelledError:
-                            pass
-                    try:
-                        await asyncio.shield(self._abort_tts_stream())
-                    except asyncio.CancelledError:
-                        pass
-                self._tts_tasks.clear()
-                # Metrics: finalize and emit exactly once per turn attempt (interrupted included).
-                # Runs before ``agen.aclose()`` so interrupted turns still get final metrics
-                # attached to the trace before it is persisted.
-                interrupted = self._cancel_turn.is_set() or turn_phase.startswith("cancelled_during")
+                await self._abort_tts_stream()
+                # The hung component may be the TTS itself, in which case an
+                # unbounded rescue would hang exactly like the turn it is
+                # rescuing. Bound it; on expiry we give up on the apology.
+                async with asyncio.timeout(min(self.turn_timeout_secs, 10.0)):
+                    await self._speak(fallback)
+                self._transcript.append(TranscriptEntry(role="assistant", text=fallback))
+                # The apology is session-synthesized, but the timed-out run
+                # persisted in the generator's aclose — its id still names
+                # the thread. None if the run never started.
+                await self._emit(AgentTextDone(text=fallback, run_id=self._turn_run_id()))
+                self._turn_finalized_ok = True
+            except Exception as e:
+                logger.warning("turn_timeout_fallback_failed", error=str(e), exc_info=True)
+
+    async def _close_reply(self, reply: Reply) -> None:
+        """Stop speech, attach metrics, close the agent, then repair interrupted memory and save."""
+        # A filler that hasn't spoken yet is pointless once the turn is
+        # over (reply done, interrupted, or errored) — cancel it before
+        # the TTS teardown below.
+        if self._turn_filler_task is not None and not self._turn_filler_task.done():
+            self._turn_filler_task.cancel()
+            try:
+                await asyncio.shield(asyncio.gather(self._turn_filler_task, return_exceptions=True))
+            except asyncio.CancelledError:
+                pass
+        # Only a normal completion drained the chain. Handover skips that drain.
+        self._tts_tail = None
+        if not reply.completed or self._handover_status is not None:
+            for t in list(self._tts_tasks):
+                if not t.done():
+                    t.cancel()
+            if self._tts_tasks:
                 try:
-                    turn_metrics = self._build_turn_metrics(user_text, interrupted=interrupted)
-                    self._metrics.append(turn_metrics)
-                    self._attach_metrics_to_trace(turn_metrics)
-                    await self._emit(TurnMetricsEvent(metrics=turn_metrics))
+                    await asyncio.shield(asyncio.gather(*self._tts_tasks, return_exceptions=True))
                 except asyncio.CancelledError:
                     pass
-                except Exception as e:
-                    logger.debug("turn_metrics_failed", error=str(e))
-                # Close the Agent async generator *before* mutating session state so nested
-                # ``voice_live.llm`` spans flush OUTPUT while the run context is still valid.
-                # ``task.cancel()`` does not trigger ``async for``'s implicit ``aclose()``.
-                #
-                # STT often commits again (segment end / refinement) while we're still in
-                # ``await _speak`` — ``interrupt()`` cancels this task.  ``CancelledError`` is
-                # not a subclass of ``Exception``, so ``suppress(Exception)`` alone lets
-                # ``aclose()`` abort before Runnable ``finally`` runs → no OUTPUT in logs.
-                if agen is not None:
-                    logger.debug("turn_agent_aclose_begin", **_trace_debug_fields())
-                    try:
-                        await asyncio.shield(agen.aclose())
-                    except asyncio.CancelledError:
-                        logger.debug(
-                            "turn_agent_aclose_swallowed_cancelled_error",
-                            **_trace_debug_fields(),
-                        )
-                    except Exception as e:
-                        logger.debug(
-                            "turn_agent_aclose_error",
-                            error=str(e),
-                            **_trace_debug_fields(),
-                        )
-                    else:
-                        logger.debug("turn_agent_aclose_ok", **_trace_debug_fields())
+            try:
+                await asyncio.shield(self._abort_tts_stream())
+            except asyncio.CancelledError:
+                pass
+        self._tts_tasks.clear()
+        # Metrics: finalize and emit exactly once per turn attempt (interrupted included).
+        # Runs before ``reply.stream.aclose()`` so interrupted turns still get final metrics
+        # attached to the trace before it is persisted.
+        interrupted = self._cancel_turn.is_set() or reply.interrupted
+        try:
+            turn_metrics = self._build_turn_metrics(reply.user_text, interrupted=interrupted)
+            self._metrics.append(turn_metrics)
+            self._attach_metrics_to_trace(turn_metrics)
+            await self._emit(TurnMetricsEvent(metrics=turn_metrics))
+        except asyncio.CancelledError:
+            pass
+        except Exception as e:
+            logger.debug("turn_metrics_failed", error=str(e))
+        # Close the Agent async generator *before* mutating session state so nested
+        # ``voice_live.llm`` spans flush OUTPUT while the run context is still valid.
+        # ``task.cancel()`` does not trigger ``async for``'s implicit ``aclose()``.
+        #
+        # STT often commits again (segment end / refinement) while we're still in
+        # ``await _speak`` — ``interrupt()`` cancels this task.  ``CancelledError`` is
+        # not a subclass of ``Exception``, so ``suppress(Exception)`` alone lets
+        # ``aclose()`` abort before Runnable ``finally`` runs → no OUTPUT in logs.
+        if reply.stream is not None:
+            logger.debug("turn_agent_aclose_begin", **_trace_debug_fields())
+            try:
+                await asyncio.shield(reply.stream.aclose())
+            except asyncio.CancelledError:
+                logger.debug(
+                    "turn_agent_aclose_swallowed_cancelled_error",
+                    **_trace_debug_fields(),
+                )
+            except Exception as e:
+                logger.debug(
+                    "turn_agent_aclose_error",
+                    error=str(e),
+                    **_trace_debug_fields(),
+                )
+            else:
+                logger.debug("turn_agent_aclose_ok", **_trace_debug_fields())
 
-                # Interruption truncation runs after aclose so the salvaged partial
-                # assistant message is already in the root span's memory.
-                #
-                # ``replace_last``: the barge-in can land while this turn awaits the
-                # final TTS chain — ``_await_tts_chain`` swallows the cancellation of
-                # the TTS tasks, so the turn resumes normally and commits the *full*
-                # reply (transcript + AgentTextDone) with ``_cancel_turn`` already
-                # set. In that case the committed entry must be rewritten in place;
-                # appending would leave the full entry plus a duplicate heard-prefix
-                # entry (and ``interrupt()`` skips its own rewrite once
-                # ``_last_interruption_heard_text`` is set here).
-                truncated = False
-                if interrupted:
-                    try:
-                        truncated = self._apply_interruption_truncation(
-                            ctx=get_run_context(),
-                            replace_last=self._turn_finalized_ok,
-                        )
-                    except Exception as e:
-                        logger.warning("turn_truncation_failed", error=str(e), exc_info=True)
-                ctx = get_run_context()
-                # An empty trace means no run happened this turn — the ambient
-                # context is the pre-turn seed (call_context / parent_run_id)
-                # after a pre-run timeout or cancel. Adopting it would make the
-                # NEXT turn's run invisible to _turn_run_id: the agent reuses
-                # the empty-trace seed, so the retry's context is identical to
-                # _last_run_context and its genuine run would report None.
-                # A discarded speculative attempt must not become the parent of
-                # the turn that replaces it.
-                if self._drop_speculative_context:
-                    self._last_run_context = self._speculative_prior_context
-                elif ctx is not None and ctx._trace:
-                    self._last_run_context = ctx
-                    # Re-persist the trace: the agent's own generator saved it on
-                    # exhaustion, *before* this finally attached the final metrics.
-                    # Live-object providers (in-memory) see the mutation anyway, but
-                    # serializing providers (jsonl, platform) captured the provisional
-                    # snapshot — without this re-save, stored voice_turn_metrics stay
-                    # incomplete (e.g. null llm_total_ms). Providers already receive
-                    # one put() per span completion and keep the latest snapshot per
-                    # run id, so an extra save is consistent with their contract.
-                    try:
-                        await asyncio.shield(
-                            self._save_turn_trace(ctx, rewritten=truncated or self._turn_memory_reconciled)
-                        )
-                    except asyncio.CancelledError:
-                        pass
-                    except Exception as e:
-                        logger.debug("turn_trace_resave_failed", error=str(e))
-            finally:
-                # Last step of this task, after any note_run it still managed.
-                # Only rewind when the head is still this task's run, so a
-                # newer turn that already took it is left alone.
-                if speculative and self._drop_speculative_context:
-                    self._last_run_context = self._speculative_prior_context
-                    if speculative_run_id is not None:
-                        self._speculative_discarded_run_id = speculative_run_id
-                    self._rewind_discarded_speculative_head()
-                self._is_speaking = False
-                # A tool announced but never finished must not keep the next
-                # caller turn from starting.
-                self._release_unfinished_tool_batch()
-                self._active_turn_user_text = ""
-                self._turn_speculative = False
-                self._drop_speculative_context = False
-                await self._settle_audio_hold_at_turn_end()
-                self._turn_is_event = False
-                self._turn_asked_caller = False
-                ran, self._turn_run_context = self._turn_run_context, None
-                if followup is not None:
-                    # Cut before its run started (a barge-in right after the
-                    # start): what it carried goes back for the caller's turn.
-                    followup.release()
-                # With how the turn's run ended: a chat sharing the conversation holds what is typed
-                # while the call's question waits, and gets the session back knowing it does.
-                root = ran.root_span() if ran is not None else None
-                self._scheduler.turn_finished(is_parked(root.status) if root is not None else None)
-                self._watch_for_event_turns()
+        await self._save_reply(interrupted)
+
+    async def _save_reply(self, interrupted: bool) -> None:
+        # Interruption truncation runs after aclose so the salvaged partial
+        # assistant message is already in the root span's memory.
+        #
+        # ``replace_last``: the barge-in can land while this turn awaits the
+        # final TTS chain — ``_await_tts_chain`` swallows the cancellation of
+        # the TTS tasks, so the turn resumes normally and commits the *full*
+        # reply (transcript + AgentTextDone) with ``_cancel_turn`` already
+        # set. In that case the committed entry must be rewritten in place;
+        # appending would leave the full entry plus a duplicate heard-prefix
+        # entry (and ``interrupt()`` skips its own rewrite once
+        # ``_last_interruption_heard_text`` is set here).
+        truncated = False
+        if interrupted:
+            try:
+                truncated = self._apply_interruption_truncation(
+                    ctx=get_run_context(),
+                    replace_last=self._turn_finalized_ok,
+                )
+            except Exception as e:
+                logger.warning("turn_truncation_failed", error=str(e), exc_info=True)
+        ctx = get_run_context()
+        # An empty trace means no run happened this turn — the ambient
+        # context is the pre-turn seed (call_context / parent_run_id)
+        # after a pre-run timeout or cancel. Adopting it would make the
+        # NEXT turn's run invisible to _turn_run_id: the agent reuses
+        # the empty-trace seed, so the retry's context is identical to
+        # _last_run_context and its genuine run would report None.
+        # A discarded speculative attempt must not become the parent of
+        # the turn that replaces it.
+        if self._drop_speculative_context:
+            self._last_run_context = self._speculative_prior_context
+        elif ctx is not None and ctx._trace:
+            self._last_run_context = ctx
+            # Re-persist the trace: the agent's own generator saved it on
+            # exhaustion, *before* this finally attached the final metrics.
+            # Live-object providers (in-memory) see the mutation anyway, but
+            # serializing providers (jsonl, platform) captured the provisional
+            # snapshot — without this re-save, stored voice_turn_metrics stay
+            # incomplete (e.g. null llm_total_ms). Providers already receive
+            # one put() per span completion and keep the latest snapshot per
+            # run id, so an extra save is consistent with their contract.
+            try:
+                await asyncio.shield(self._save_turn_trace(ctx, rewritten=truncated or self._turn_memory_reconciled))
+            except asyncio.CancelledError:
+                pass
+            except Exception as e:
+                logger.debug("turn_trace_resave_failed", error=str(e))
+
+    async def _release_reply(self, reply: Reply) -> None:
+        # Last step of this task, after any note_run it still managed.
+        # Only rewind when the head is still this task's run, so a
+        # newer turn that already took it is left alone.
+        if reply.speculative and self._drop_speculative_context:
+            self._last_run_context = self._speculative_prior_context
+            if reply.speculative_run_id is not None:
+                self._speculative_discarded_run_id = reply.speculative_run_id
+            self._rewind_discarded_speculative_head()
+        self._is_speaking = False
+        # A tool announced but never finished must not keep the next
+        # caller turn from starting.
+        self._release_unfinished_tool_batch()
+        self._active_turn_user_text = ""
+        self._turn_speculative = False
+        self._drop_speculative_context = False
+        await self._settle_audio_hold_at_turn_end()
+        self._turn_is_event = False
+        self._turn_asked_caller = False
+        ran, self._turn_run_context = self._turn_run_context, None
+        if reply.followup is not None:
+            # Cut before its run started (a barge-in right after the
+            # start): what it carried goes back for the caller's turn.
+            reply.followup.release()
+        # With how the turn's run ended: a chat sharing the conversation holds what is typed
+        # while the call's question waits, and gets the session back knowing it does.
+        root = ran.root_span() if ran is not None else None
+        self._scheduler.turn_finished(is_parked(root.status) if root is not None else None)
+        self._watch_for_event_turns()
 
     # -- Internal: tool-call filler ------------------------------------------
 
@@ -8782,15 +8631,6 @@ class VoiceSession:
         ):
             return f"{self._greeting_text} {spoken}".strip()
         return spoken
-
-    def _own_llm_path(self) -> str | None:
-        """Path of the session agent's own LLM events — the only text that is spoken.
-
-        For an agent without a local path, the turn infers it from the root of
-        the first model event, including one from a nested agent.
-        """
-        path = getattr(self.agent, "_path", None)
-        return f"{path}.llm" if isinstance(path, str) and path else None
 
     def _maybe_schedule_filler(self, tool_name: str) -> None:
         """Note a tool call, and kick off the filler flow if the turn has none yet.
@@ -11145,32 +10985,6 @@ class VoiceSession:
                 await hook(result)
             except Exception as e:
                 logger.error("recording_on_saved_failed", error=str(e), exc_info=True)
-
-
-def _reconcile_final_assistant_text(streamed: str, final_text: str) -> tuple[str, str | None]:
-    """If the model's final ``Message`` extends streamed deltas, return (canonical, suffix).
-
-    Some providers stream only a prefix then put the full reply on the terminal
-    ``OutputEvent``; without this, the UI and TTS stop at the streamed prefix.
-
-    If a leading ``Text`` block was skipped and only tail deltas were processed,
-    ``streamed`` can equal ``final_text``'s suffix — recover the missing prefix.
-    """
-    if not final_text:
-        return streamed, None
-    if not streamed:
-        return final_text, final_text
-    if final_text.startswith(streamed) and len(final_text) > len(streamed):
-        return final_text, final_text[len(streamed) :]
-    end = _nfc_aligned_prefix_end(final_text, streamed)
-    if end is not None and end < len(final_text):
-        return final_text, final_text[end:]
-    # Tail-only stream (e.g. missed first ``Text`` item): require non-trivial overlap.
-    if len(final_text) > len(streamed) >= 12 and final_text.endswith(streamed):
-        prefix = final_text[: -len(streamed)]
-        if prefix.strip():
-            return final_text, prefix
-    return streamed, None
 
 
 def _already_greeted_note(greeting: str) -> str:
