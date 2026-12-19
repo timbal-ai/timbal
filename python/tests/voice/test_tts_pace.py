@@ -367,8 +367,8 @@ class TestByteAccounting:
         session, recorder = _session(_PcmTTS(raw), tmp_path, max_tts_pause_secs=0.10, tts_tempo=1.25)
         stream = _PieceStream(raw)
         record: list = [TEXT, 0]
-        session._turn_tts_stream = stream
-        session._turn_stream_record = record
+        session._speech.stream = stream
+        session._speech.record = record
         session._turn_tts_segment_records.append(record)
         try:
             await session._pump_tts_stream(stream, record)

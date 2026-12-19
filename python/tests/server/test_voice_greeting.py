@@ -897,7 +897,7 @@ class TestGreetingInterruptions:
         session._greeting_task = asyncio.create_task(session._greeting_flow())
         await asyncio.sleep(0.12)
         assert session._greeting_speaking is True
-        speak = session._tts_tail
+        speak = session._speech.tail
 
         await asyncio.wait_for(session.close(), timeout=1.0)
         await asyncio.gather(session._greeting_task, speak, return_exceptions=True)
@@ -1136,7 +1136,7 @@ class TestGreetingConcurrentTurns:
         assert session._greeting_speaking is True  # the opener kept the wire
         assert session._greeting_holds_interrupt() is True
         # ...and kept the TTS chain, which the torn-down turn had nulled.
-        assert session._tts_tail is speak
+        assert session._speech.tail is speak
 
         session._cancel_turn.clear()
         await session._begin_user_turn("Are you there?", replace_user_entry=False)
@@ -1160,7 +1160,7 @@ class TestGreetingConcurrentTurns:
         await asyncio.sleep(0.05)
 
         session._schedule_tts("A reply that is about to be abandoned.")
-        reply_segment = session._tts_tail
+        reply_segment = session._speech.tail
         assert reply_segment is not speak
         await asyncio.sleep(0.01)
 

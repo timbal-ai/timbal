@@ -1792,7 +1792,7 @@ class _HoldHost:
         self._audio_hold = None
         self._greeting_speaking = self._idle_prompt_speaking = False
         self.playback = SimpleNamespace(is_playing=False)
-        self._tts_tasks: set = set()
+        self._speech = SimpleNamespace(tasks=set())
         self._greeting_task = None
         self.greeting_pending = 0
         self.quiet = True
@@ -1900,13 +1900,13 @@ class TestHoldRelease:
         host = _HoldHost(await self._det(0.9))
         blocker = asyncio.get_running_loop().create_future()
         if what == "synthesizing":
-            host._tts_tasks = {blocker}
+            host._speech.tasks = {blocker}
         else:
             host.greeting_pending = 3200
         task = asyncio.create_task(VoiceSession._hold_wait(host, 5.0, True, time.monotonic()))
         await asyncio.sleep(0.1)
         assert not task.done()
-        host._tts_tasks, host.playback.is_playing, host.greeting_pending = set(), False, 0
+        host._speech.tasks, host.playback.is_playing, host.greeting_pending = set(), False, 0
         assert await asyncio.wait_for(task, 1.0) is True
         blocker.cancel()
 
@@ -1948,7 +1948,7 @@ class TestHoldRelease:
     async def test_the_speculative_replys_own_synthesis_does_not_hold_it_back(self) -> None:
         host = _HoldHost(await self._det(0.9))
         blocker = asyncio.get_running_loop().create_future()
-        host._tts_tasks, host._audio_hold = {blocker}, type("Hold", (), {"released": False})()
+        host._speech.tasks, host._audio_hold = {blocker}, type("Hold", (), {"released": False})()
         assert await asyncio.wait_for(VoiceSession._hold_wait(host, 5.0, True, time.monotonic()), 1.0) is True
         blocker.cancel()
 

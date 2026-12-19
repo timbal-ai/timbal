@@ -39,10 +39,10 @@ class HungStream(MockTTSStream):
 async def test_interrupt_aborts_stream_and_pump_while_draining(at_boundary):
     session = make_session(tool_beat_secs=0.1)
     stream = HungStream()
-    session._turn_tts_stream = stream
-    session._turn_tts_pump = asyncio.create_task(session._pump_tts_stream(stream, ["Checking", 0]))
-    pump = session._turn_tts_pump
-    session._turn_tts_scheduled_text = "Checking"
+    session._speech.stream = stream
+    session._speech.pump = asyncio.create_task(session._pump_tts_stream(stream, ["Checking", 0]))
+    pump = session._speech.pump
+    session._speech.scheduled = "Checking"
     if at_boundary:
         session._schedule_tool_boundary()
     session._current_turn_task = asyncio.create_task(session._await_tts_chain())
@@ -62,11 +62,11 @@ async def test_timeout_preserves_stream_until_cleanup_without_second_drain(durin
 
     session = make_session()
     stream = HungStream()
-    session._turn_tts_stream = stream
-    session._turn_tts_pump = asyncio.create_task(session._pump_tts_stream(stream, ["Checking", 0]))
-    pump = session._turn_tts_pump
+    session._speech.stream = stream
+    session._speech.pump = asyncio.create_task(session._pump_tts_stream(stream, ["Checking", 0]))
+    pump = session._speech.pump
     if during_feed:
-        session._tts_tail = asyncio.create_task(asyncio.Event().wait())
+        session._speech.tail = asyncio.create_task(asyncio.Event().wait())
     session._turn_deadline = time.monotonic() + 0.02
 
     async def expire():
@@ -78,15 +78,15 @@ async def test_timeout_preserves_stream_until_cleanup_without_second_drain(durin
         done, _ = await asyncio.wait([task], timeout=0.5)
         assert task in done, "expired turn entered another stream drain"
         await task
-        await session._abort_tts_stream()
+        await session._speech.abort_stream()
         assert stream.aborted
         assert pump.done()
     finally:
         task.cancel()
         pump.cancel()
-        if session._tts_tail is not None:
-            session._tts_tail.cancel()
-            await asyncio.gather(session._tts_tail, return_exceptions=True)
+        if session._speech.tail is not None:
+            session._speech.tail.cancel()
+            await asyncio.gather(session._speech.tail, return_exceptions=True)
         await asyncio.gather(task, pump, return_exceptions=True)
 
 
@@ -181,8 +181,8 @@ async def test_boundary_survives_failed_or_cancelled_predecessor(failed):
     session = make_session()
     stream = FlushStream()
     stream.drained.set()
-    session._turn_tts_stream = stream
-    session._turn_tts_scheduled_text = "Checking"
+    session._speech.stream = stream
+    session._speech.scheduled = "Checking"
 
     async def predecessor():
         if failed:
@@ -191,9 +191,9 @@ async def test_boundary_survives_failed_or_cancelled_predecessor(failed):
 
     prev = asyncio.create_task(predecessor())
     await asyncio.gather(prev, return_exceptions=True)
-    session._tts_tail = prev
+    session._speech.tail = prev
     session._schedule_tool_boundary()
-    await asyncio.gather(session._tts_tail, return_exceptions=True)
+    await asyncio.gather(session._speech.tail, return_exceptions=True)
     assert stream.flushes == 1
 
 
@@ -201,12 +201,12 @@ async def test_silent_second_tool_does_not_schedule_another_boundary():
     session = make_session()
     stream = FlushStream()
     stream.drained.set()
-    session._turn_tts_stream = stream
-    session._turn_tts_scheduled_text = "Checking"
+    session._speech.stream = stream
+    session._speech.scheduled = "Checking"
     session._schedule_tool_boundary()
-    await session._tts_tail
+    await session._speech.tail
     session._schedule_tool_boundary()
-    await session._tts_tail
+    await session._speech.tail
     assert stream.flushes == 1
 
 
@@ -227,20 +227,63 @@ async def test_new_iteration_does_not_mark_unemitted_text_as_heard():
     tts = TTS()
     session = make_session(tts)
     session._schedule_tts("Checking…")
-    await session._tts_tail
+    await session._speech.tail
     while not session._turn_audio_bytes:
         await asyncio.sleep(0)
     before = session._turn_audio_bytes
     tts.streams[0].drained.set()
     session._schedule_tool_boundary()
-    await session._tts_tail
+    await session._speech.tail
     session._schedule_tts(" Order has shipped.")
-    await session._tts_tail
+    await session._speech.tail
     try:
         assert len(tts.streams) == 1
         assert map_played_bytes_to_text(session._turn_tts_segment_records, before) == "Checking…"
     finally:
-        await session._abort_tts_stream()
+        await session._speech.abort_stream()
+
+
+async def test_deferred_tool_boundary_runs_after_the_held_preamble():
+    from timbal.voice.speculative import AudioHold
+
+    class PreambleOnly(MockTTSStream):
+        async def feed(self, text):
+            if text == "Checking.":
+                await super().feed(text)
+            else:
+                self.fed.append(text)  # Result text arrived, but its audio has not.
+
+    class TTS(StreamingMockTTS):
+        def open_stream(self):
+            stream = PreambleOnly()
+            self.streams.append(stream)
+            return stream
+
+    tts = TTS()
+    session = make_session(tts, tool_beat_secs=0.1)
+    hold = session._audio_hold = AudioHold()
+    beats = []
+
+    async def beat():
+        beats.append(session._turn_audio_bytes)
+
+    session._await_tool_beat = beat
+    session._schedule_tts("Checking.")
+    session._schedule_tool_boundary()
+    session._schedule_tool_boundary()  # The final tool call repeats its streamed announcement.
+    await session._await_tts_chain()
+    assert not tts.streams
+
+    hold.release()
+    await session._flush_speculative_outputs()
+    await session._flush_speculative_outputs()
+    session._schedule_tts(" Order shipped.")
+    await session._await_tts_chain()
+
+    heard = session._turn_audio_bytes
+    assert map_played_bytes_to_text(session._heard_segments(), heard) == "Checking."
+    assert beats == [heard]
+    assert [stream.fed for stream in tts.streams] == [["Checking."], [" Order shipped."]]
 
 
 async def test_beat_does_not_restart_at_late_poll_wakeup(monkeypatch):
@@ -263,11 +306,11 @@ async def test_beat_does_not_restart_at_late_poll_wakeup(monkeypatch):
 
     session = make_session(tool_beat_secs=0.6)
     session.playback = Playback()
-    session._turn_tts_scheduled_text = "Checking"
+    session._speech.scheduled = "Checking"
     session._turn_audio_bytes = 320
     session._turn_audio_playing_until = 0.01
     session._schedule_tool_boundary()
-    await session._tts_tail
+    await session._speech.tail
     assert now[0] == pytest.approx(0.61)
 
 
@@ -341,7 +384,7 @@ async def test_punctuated_text_flushes_before_tool_arguments_finish():
 async def test_cancelled_turn_cannot_enter_a_new_drain():
     session = make_session()
     stream = HungStream()
-    session._turn_tts_stream = stream
+    session._speech.stream = stream
 
     async def cancelled_turn():
         asyncio.current_task().cancel()
@@ -355,5 +398,5 @@ async def test_cancelled_turn_cannot_enter_a_new_drain():
     with pytest.raises(asyncio.CancelledError):
         await task
     assert not stream.end_started.is_set()
-    assert session._turn_tts_stream is stream
-    await session._abort_tts_stream()
+    assert session._speech.stream is stream
+    await session._speech.abort_stream()
