@@ -86,7 +86,7 @@ def compose_voice_system_prompt(
 def _utc_stamp(now: datetime) -> str:
     if now.tzinfo is None:
         now = now.replace(tzinfo=UTC)
-    return now.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+    return now.astimezone(UTC).isoformat(timespec="seconds").replace("+00:00", "Z")
 
 
 def _caller_and_customer(call_context: Mapping[str, str], keys: Collection[str]) -> str:

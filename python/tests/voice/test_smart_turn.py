@@ -160,6 +160,134 @@ class TestSmartTurnEouModel:
         assert feats.shape == (1, 80, 800)
         assert feats.dtype == np.float32
 
+    async def test_commit_reuses_only_an_identical_prepared_endpoint_window(self):
+        from timbal.voice import AudioInputConfig
+
+        model = SmartTurnEouModel()
+        model._session = fake = _FakeOrtSession(probability=0.1)
+        detector = LocalAudioTurnDetector(audio_eou=model)
+        await detector.start(AudioInputConfig())
+        detector.push_audio(_pcm_tone(1.0) + _pcm_silence(0.3))
+        assert await detector.score_recent_audio() == pytest.approx(0.1)
+        detector.push_audio(_pcm_silence(0.6))  # provider debounce falls outside the scored window
+        assert await detector._score_commit_audio() == pytest.approx(0.1)
+        assert len(fake.calls) == 1
+        # The endpoint result is single-use, even for an identical follow-up commit.
+        assert await detector._score_commit_audio() == pytest.approx(0.1)
+        assert len(fake.calls) == 2
+
+        assert await detector.score_recent_audio() == pytest.approx(0.1)
+        fake.probability = 0.9
+        detector.push_audio(_pcm_tone(0.02))
+        assert await detector._score_commit_audio() == pytest.approx(0.9)
+        assert len(fake.calls) == 4
+        await detector.close()
+
+    async def test_endpoint_score_is_private_to_one_caller_turn(self):
+        from timbal.voice import AudioInputConfig
+
+        model = SmartTurnEouModel()
+        model._session = fake = _FakeOrtSession()
+        detector = LocalAudioTurnDetector(audio_eou=model)
+        other = detector.clone()
+        pcm = _pcm_tone(1.0)
+        for session in (detector, other):
+            await session.start(AudioInputConfig())
+            session.push_audio(pcm)
+        await detector.score_recent_audio()
+        await other._score_commit_audio()
+        detector.caller_turn_taken()
+        detector.push_audio(pcm)
+        await detector._score_commit_audio()
+        assert len(fake.calls) == 3
+        await detector.close()
+        await other.close()
+
+    async def test_custom_predictor_always_receives_the_original_pcm(self):
+        from timbal.voice import AudioInputConfig
+
+        class Custom(SmartTurnEouModel):
+            async def predict_complete(self, pcm: bytes, *, sample_rate: int) -> float:
+                return len(pcm) / (2 * sample_rate)
+
+        model = Custom()
+        model._session = _FakeOrtSession()
+        detector = LocalAudioTurnDetector(audio_eou=model)
+        await detector.start(AudioInputConfig())
+        detector.push_audio(_pcm_tone(0.5) + _pcm_silence(0.3))
+        assert await detector.score_recent_audio() == 0.8
+        detector.push_audio(_pcm_silence(0.2))
+        assert await detector._score_commit_audio() == 1.0
+        await detector.close()
+
+    async def test_forwarding_wrapper_keeps_its_own_score(self):
+        from timbal.voice import AudioInputConfig
+
+        class Calibrated:
+            def __getattr__(self, name):
+                return getattr(model, name)
+
+            async def predict_complete(self, pcm: bytes, *, sample_rate: int) -> float:
+                return 0.2 * await model.predict_complete(pcm, sample_rate=sample_rate)
+
+        model = SmartTurnEouModel()
+        model._session = fake = _FakeOrtSession(probability=0.95)
+        detector = LocalAudioTurnDetector(audio_eou=Calibrated())
+        await detector.start(AudioInputConfig())
+        detector.push_audio(_pcm_tone(1.0))
+        assert await detector.score_recent_audio() == pytest.approx(0.19)
+        assert await detector._score_commit_audio() == pytest.approx(0.19)
+        assert len(fake.calls) == 2
+        await detector.close()
+
+    async def test_replacing_predictor_discards_endpoint_score(self):
+        from timbal.voice import AudioInputConfig
+
+        original, replacement = SmartTurnEouModel(), SmartTurnEouModel()
+        original._session = _FakeOrtSession(probability=0.95)
+        replacement._session = fake = _FakeOrtSession(probability=0.1)
+        detector = LocalAudioTurnDetector(audio_eou=original)
+        await detector.start(AudioInputConfig())
+        detector.push_audio(_pcm_tone(1.0))
+        assert await detector.score_recent_audio() == pytest.approx(0.95)
+        detector.audio_eou = replacement
+        assert await detector._score_commit_audio() == pytest.approx(0.1)
+        assert len(fake.calls) == 1
+        await detector.close()
+
+    async def test_predictor_override_between_endpoint_and_commit_takes_precedence(self, monkeypatch):
+        from unittest.mock import AsyncMock
+
+        from timbal.voice import AudioInputConfig
+
+        model = SmartTurnEouModel()
+        model._session = _FakeOrtSession()
+        detector = LocalAudioTurnDetector(audio_eou=model)
+        await detector.start(AudioInputConfig())
+        detector.push_audio(_pcm_tone(1.0))
+        assert await detector.score_recent_audio() == pytest.approx(0.9)
+        monkeypatch.setattr(model, "predict_complete", AsyncMock(return_value=0.1))
+        assert await detector._score_commit_audio() == 0.1
+        await detector.close()
+
+    async def test_unpaired_predictions_skip_hashing(self, monkeypatch):
+        from unittest.mock import Mock
+
+        from timbal.voice import AudioInputConfig, smart_turn
+
+        hashes = Mock()
+        monkeypatch.setattr(smart_turn, "hashlib", hashes)
+        model = SmartTurnEouModel()
+        model._session = _FakeOrtSession()
+        detector = LocalAudioTurnDetector(audio_eou=model)
+        await detector.start(AudioInputConfig())
+        pcm = _pcm_tone(1.0)
+        detector.push_audio(pcm)
+        assert await model.predict_complete(pcm, sample_rate=16_000) == pytest.approx(0.9)
+        assert await detector._score_commit_audio() == pytest.approx(0.9)
+        hashes.sha256.assert_not_called()
+        await detector.close()
+
     async def test_close_keeps_session(self):
         # Shared default instance: one session closing must not unload the model.
         model = SmartTurnEouModel()

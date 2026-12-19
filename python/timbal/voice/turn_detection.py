@@ -1865,6 +1865,7 @@ class LocalAudioTurnDetector(HeuristicTurnDetector):
         # and where the caller's current turn (the scored window) starts.
         self._pcm_end = 0
         self._turn_start = 0
+        self._endpoint_score: tuple[AudioEouModel, tuple[bytes, float]] | None = None
 
     async def effective_text_eou(self, text: str) -> float:
         """``P(complete)`` for HOLD tiers / VAD delay — Namo with lexical rescue.
@@ -1902,6 +1903,7 @@ class LocalAudioTurnDetector(HeuristicTurnDetector):
         self._pcm.clear()
         self._pcm_bytes = 0
         self._pcm_end = self._turn_start = 0
+        self._endpoint_score = None
 
     def clone(self) -> LocalAudioTurnDetector:
         """Fresh PCM buffer per session; the ``audio_eou`` model stays shared."""
@@ -1939,6 +1941,7 @@ class LocalAudioTurnDetector(HeuristicTurnDetector):
         held fragment stays in the window with the words that finish it.
         """
         self._turn_start = self._pcm_end
+        self._endpoint_score = None
 
     def _recent_pcm(self) -> bytes:
         """Mic audio of the caller's current turn: since the last take, at most the buffer."""
@@ -1958,23 +1961,35 @@ class LocalAudioTurnDetector(HeuristicTurnDetector):
         enough buffered signal (< ~0.5s), or inference fails; the endpointer
         then does nothing and the provider debounce commits as usual.
         """
-        if self.audio_eou is None:
-            return None
-        pcm = self._recent_pcm()
-        if len(pcm) < self._sample_rate:  # < ~0.5s of PCM16 — not enough signal
-            return None
         try:
-            return await self.audio_eou.predict_complete(pcm, sample_rate=self._sample_rate)
+            return await self._score_audio(endpoint=True)
         except Exception as e:
             logger.warning("audio_eou_predict_failed", error=str(e))
             return None
 
     async def _score_commit_audio(self) -> float | None:
-        """``P(complete)`` for the committed turn's audio, or ``None`` when there is too little to score (< ~0.5s)."""
-        pcm = self._recent_pcm()
-        if len(pcm) < self._sample_rate:
+        return await self._score_audio(endpoint=False)
+
+    async def _score_audio(self, *, endpoint: bool) -> float | None:
+        saved, self._endpoint_score = self._endpoint_score, None
+        model = self.audio_eou
+        if model is None:
             return None
-        return await self.audio_eou.predict_complete(pcm, sample_rate=self._sample_rate)
+        pcm = self._recent_pcm()
+        if len(pcm) < self._sample_rate:  # < ~0.5s of PCM16
+            return None
+
+        # Only a concrete predictor can opt in. Wrappers may forward attributes and adjust the score.
+        window = vars(type(model)).get("_smart_turn_window")
+        if window is None or "predict_complete" in vars(model):
+            return await model.predict_complete(pcm, sample_rate=self._sample_rate)
+
+        start = self._turn_start
+        previous = saved[1] if not endpoint and saved is not None and saved[0] is model else None
+        result = await window(model, pcm, self._sample_rate, endpoint=endpoint, previous=previous)
+        if endpoint and start == self._turn_start:
+            self._endpoint_score = (model, result)
+        return result[1]
 
     async def on_committed(self, text: str, state: TurnState) -> CommitDecision:
         decision = await super().on_committed(text, state)

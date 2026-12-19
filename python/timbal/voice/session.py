@@ -4605,13 +4605,23 @@ class VoiceSession:
     # -- Internal: first-reply warmup -----------------------------------------
 
     def _start_llm_warmup(self) -> None:
-        """Fire-and-forget: pre-establish the LLM provider's connection pool.
+        """Prepare local turn dependencies and start the provider connection in the background.
 
         The first turn of a session otherwise pays the provider's TCP+TLS
         handshake inside its TTFT (measured: 1.84s cold vs 0.54s warm against
         OpenAI). Only applies to string model specs — a ``TestModel`` (or any
         custom model object) has no provider connection to warm.
         """
+        # Prime the process-wide router schema and collectors before the first caller finishes
+        # speaking. No model request, run context or credentials are needed to prepare them.
+        if isinstance(self.agent, Agent):
+            from ..collectors import get_collector_registry
+            from ..core.llm.router import _llm_params_model
+            from ..state import config_loader  # noqa: F401 — imported by the first RunContext
+
+            get_collector_registry()
+            _llm_params_model()
+
         # Prefer the per-session override (playground model picker) — turns use
         # ``self.model`` the same way. Warming ``agent.model`` alone misses the
         # provider the first reply will actually hit.
@@ -8071,8 +8081,10 @@ class VoiceSession:
         self._turn_played_baseline = self.playback.played_bytes
         self._turn_tts_segment_records = []
         self._turn_tts_added = {}
-        # The reply to a goodbye is a goodbye: said clean.
-        self._turn_hesitation_due = not (user_text.strip() and _hangup_utterance_kind(user_text) == "goodbye")
+        # A goodbye should sound clean. Only a hesitation or an open hangup needs this decision.
+        check_hangup = self._hesitator is not None or (self._hangup_open and not speculative)
+        hangup_kind = _hangup_utterance_kind(user_text) if check_hangup and user_text.strip() else ""
+        self._turn_hesitation_due = hangup_kind != "goodbye"
         self._turn_hesitations = 0
         # A speculative reply that is dropped was never heard: its hesitation
         # must not make the confirmed reply open clean.
@@ -8119,7 +8131,7 @@ class VoiceSession:
         # A retract on the previous turn must not block a later goodbye.
         # A speculative attempt can be discarded; it must not clear an open hangup.
         self._hangup_retracted = False
-        if not speculative and user_text.strip() and _hangup_utterance_kind(user_text) == "retract":
+        if not speculative and hangup_kind == "retract":
             self._hangup_open = False
         self._turn_tool_seen = asyncio.Event()
         self._turn_tool_seen_at = None

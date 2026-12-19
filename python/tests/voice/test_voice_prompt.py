@@ -1,6 +1,6 @@
 """Voice turns keep a stable prompt prefix and a per-session cache key."""
 
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta, timezone
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -35,6 +35,16 @@ def _session(**kwargs) -> VoiceSession:
 
 
 class TestPromptForTurn:
+    @pytest.mark.parametrize(
+        "now",
+        [datetime(2026, 11, 4, 9, 40, 0, 123456), datetime(2026, 11, 4, 10, 40, tzinfo=timezone(timedelta(hours=1)))],
+    )
+    def test_clock_is_utc_to_the_second(self, now):
+        session = _session()
+        session._turn_prompt_now = now
+        prompt = session.prompt_for_turn("Be brief.")
+        assert prompt.dynamic.splitlines()[0] == "Current date and time (UTC): 2026-11-04T09:40:00Z"
+
     def test_call_context_is_not_in_the_prompt_by_default(self):
         session = _session(call_context={"from": "+1555", "crm_token": "sk-live-1"})
         session._turn_prompt_now = datetime(2026, 11, 4, 9, 40, tzinfo=UTC)

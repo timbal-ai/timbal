@@ -437,6 +437,25 @@ def test_session_is_off_by_default_and_takes_a_block_a_model_or_a_boolean():
             hesitation(bad)
 
 
+@pytest.mark.parametrize(("hesitation", "open_hangup"), [(False, False), (False, True), (True, True), (True, False)])
+async def test_one_hangup_decision_for_the_turn(monkeypatch, hesitation, open_hangup):
+    from timbal.voice import session as voice
+
+    classify = voice._hangup_utterance_kind
+    checked = []
+
+    def observe(text):
+        checked.append(text)
+        return classify(text)
+
+    monkeypatch.setattr(voice, "_hangup_utterance_kind", observe)
+    session = make_session([PLAIN], hesitation=hesitation)
+    session._hangup_open = open_hangup
+    await session._run_turn("¿cuánto es?")
+    assert checked == (["¿cuánto es?"] if hesitation or open_hangup else [])
+    assert not session._hangup_open
+
+
 async def test_off_leaves_the_reply_as_the_model_wrote_it():
     reply = "Son diez con sesenta. Pasa a la ventanilla de pago."
     tts = StreamingMockTTS()

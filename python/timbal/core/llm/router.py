@@ -2,6 +2,7 @@
 file loading, and per-API request dispatch through the shared retry loop."""
 
 import asyncio
+from functools import cache
 from typing import Any
 
 import structlog
@@ -9,6 +10,7 @@ from pydantic import BaseModel, SecretStr
 
 from ...state import get_call_id, get_or_create_run_context, get_run_context, set_billing_id
 from ...types.message import Message
+from ...utils import create_model_from_handler
 from ..attachment_limit import bound_unfittable_attachments
 from ..runnable import Runnable
 from .chat_completions import prepare_chat_completions_request
@@ -45,6 +47,12 @@ def _note_effort_change(model: str, change: EffortChange, error: str | None = No
     else:
         # The catalog was wrong or silent about this model: worth fixing there.
         logger.warning("reasoning_effort_rejected", model=model, error=error, **change.as_metadata())
+
+
+@cache
+def _llm_params_model():
+    """All agents use the same router signature. Defaults and inputs stay on the individual tool."""
+    return create_model_from_handler(name="LlmParams", handler=_llm_router)
 
 
 async def _llm_router(
@@ -198,7 +206,9 @@ async def _llm_router(
                 provider=provider, **request_kwargs, provider_params=params, deferred_tools=deferred_tools
             )
         # OpenAI Chat Completions compatible providers
-        return prepare_chat_completions_request(provider=provider, config=config, **request_kwargs, provider_params=params)
+        return prepare_chat_completions_request(
+            provider=provider, config=config, **request_kwargs, provider_params=params
+        )
 
     def stream(params: dict[str, Any]):
         create_stream, context = prepare(params)
