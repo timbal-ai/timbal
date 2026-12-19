@@ -80,6 +80,7 @@ from ..types.message import Message
 from ..utils import dump
 from ._caller_turn import CallerTurn, spoken_words
 from ._reply import Reply
+from ._speech import SpeechQueue
 from ._tasks import reap
 from .adaptive_tempo import CallerPace
 from .audio_tags import AudioTagPolicy, audio_tags_note
@@ -659,7 +660,13 @@ _LEAKED_DIGITS = re.compile(r"(?<!\d)([.!?…;:])\d{12,}")
 _TRAILING_DIGITS = re.compile(r"\d+$")
 
 
+# Every substitution above needs a digit, a Markdown marker or a URL. Most spoken segments have none.
+_SPEECH_MARKER = re.compile(r"[#*`\[\d-]|://")
+
+
 def _strip_markdown(text: str, *, previous_text: str = "") -> str:
+    if not _SPEECH_MARKER.search(text):
+        return text
     # A punctuation-only segment may already have been sent to TTS when the
     # number arrives. Carry enough raw context to recognize that boundary.
     prefix = previous_text[-2:]
@@ -2134,7 +2141,6 @@ class VoiceSession:
         self._left_for_ending: SpeculativeAttempt | None = None
         self._speculative_gate: SpeculativeGate | None = None
         self._audio_hold: AudioHold | None = None
-        self._speculative_tts_stash: list[tuple[str, str]] = []
         self._speculative_text_deltas: list[str] = []
         self._speculative_final_text: str | None = None
         self._speculative_prior_context: Any = None
@@ -2400,7 +2406,7 @@ class VoiceSession:
         # this — until the audio has actually drained — see
         # _greeting_holds_interrupt.
         self._greeting_speaking = False
-        # The opener's speak task. Held separately from ``_tts_tail`` because a
+        # The opener's speak task. Held separately from ``_speech.tail`` because a
         # reply cancelled behind the opener nulls the tail in its ``finally``,
         # and the next reply must still chain behind the opener rather than
         # interleave with it.
@@ -2565,7 +2571,6 @@ class VoiceSession:
         self._turn_iteration_prefix = ""
         self._turn_completed_replies: list[tuple[Message, str]] = []
         self._turn_memory_baseline = 0
-        self._turn_tts_boundary_chars = 0
         # Last time the assistant was observed speaking, for the echo grace window.
         # Sampled rather than hooked because `_assistant_active` is derived from
         # playback draining, which has no event to hang a callback on. Every partial
@@ -2596,18 +2601,7 @@ class VoiceSession:
         self._stale_partial_commit_secs = 2.5
         self._stale_partial_poll_secs = 0.5
 
-        # Serial TTS runs off the agent ``async for`` critical path so we keep pulling
-        # LLM/Agent events (and emit trace OUTPUT) while audio still synthesizes.
-        self._tts_tail: asyncio.Task | None = None
-        self._tts_tasks: set[asyncio.Task] = set()
-        # Concatenation of all strings passed to ``_schedule_tts`` this turn (OUTPUT tail catch-up).
-        self._turn_tts_scheduled_text: str = ""
-        # Streaming TTS (providers with ``open_stream``): one context per reply,
-        # fed incrementally, drained by one pump task. ``None`` → per-segment
-        # ``synthesize`` fallback.
-        self._turn_tts_stream: TTSStream | None = None
-        self._turn_tts_pump: asyncio.Task | None = None
-        self._turn_stream_record: list | None = None
+        self._speech = SpeechQueue()
 
         # Per-turn playback accounting for interruption truncation: played bytes
         # at turn start, spoken (text, bytes) records per TTS segment, and the
@@ -3083,7 +3077,7 @@ class VoiceSession:
         LiveKit's EndCallTool waits on the speech handle the same way, not on
         the tool task itself.
         """
-        if self._tts_tasks or self.playback.is_playing:
+        if self._speech.tasks or self.playback.is_playing:
             return True
         hold = self._audio_hold
         if hold is not None and hold.chunks and not hold.discarded:
@@ -3158,7 +3152,7 @@ class VoiceSession:
 
     def _turn_reply_spoken(self) -> bool:
         """The model already produced reply text this turn. Filler does not count."""
-        return bool((self._turn_assistant_text or "").strip() or (self._turn_tts_scheduled_text or "").strip())
+        return bool((self._turn_assistant_text or "").strip() or (self._speech.scheduled or "").strip())
 
     async def _speak_hangup_farewell(self) -> None:
         """One short goodbye when the model called hangup without speaking.
@@ -3272,17 +3266,14 @@ class VoiceSession:
         turn = self._current_turn_task
         if cut is None or cut != (ending, turn) or turn is None or turn.done() or self._cancel_turn.is_set():
             return
-        prev = self._tts_tail
+        prev = self._speech.tail
 
         async def owed() -> None:
-            await self._await_tts_predecessor(prev)
+            await self._speech.wait_for(prev)
             if not self._cancel_turn.is_set():
                 await self._await_tool_beat()
 
-        task = asyncio.create_task(owed())
-        self._tts_tasks.add(task)
-        task.add_done_callback(lambda done: self._tts_tasks.discard(done))
-        self._tts_tail = task
+        self._speech.start(owed())
 
     async def _commit_hangup_past_gate(self) -> bool:
         """``commit_hangup`` once the caller's words end the call: the farewell, the window, the teardown."""
@@ -3393,7 +3384,12 @@ class VoiceSession:
             # A parallel tool may still be saving data after the farewell.
             return self._turn_tool_batch_inflight > 0 or self._hangup_audio_pending()
         turn = self._current_turn_task
-        if (turn is not None and not turn.done()) or self._is_speaking or self._tts_tasks or self.playback.is_playing:
+        if (
+            (turn is not None and not turn.done())
+            or self._is_speaking
+            or self._speech.tasks
+            or self.playback.is_playing
+        ):
             return True
         if self._greeting_speaking or self._idle_prompt_speaking or self._greeting_pending_bytes() > 0:
             return True
@@ -4365,16 +4361,11 @@ class VoiceSession:
             self._last_assistant_active_at = min(self._last_assistant_active_at, time.monotonic())
             self._audio_plays_until = min(self._audio_plays_until, time.monotonic())
         self._cancel_turn.set()
-        for t in list(self._tts_tasks):
-            if not t.done():
-                t.cancel()
-        if self._tts_tasks:
-            await asyncio.gather(*self._tts_tasks, return_exceptions=True)
-        self._tts_tasks.clear()
-        self._tts_tail = None
+        await self._speech.cancel_tasks()
+        self._speech.tail = None
         # Streaming TTS: closing the context stops generation server-side and
         # unblocks the pump (which the turn task may be draining right now).
-        await self._abort_tts_stream()
+        await self._speech.abort_stream()
         if has_turn:
             self._current_turn_task.cancel()
             with contextlib.suppress(Exception):
@@ -4464,7 +4455,7 @@ class VoiceSession:
             self._call_terms_task.cancel()
         self._stop_event_watch()
         self._stop_end_call()
-        # A non-interruptible opener is deliberately outside ``_tts_tasks``, so
+        # A non-interruptible opener is deliberately outside ``_speech.tasks``, so
         # ``interrupt()`` cannot reach it. The caller has hung up — cut it here
         # (cancelling the flow propagates to its speak task).
         if self._greeting_task is not None and not self._greeting_task.done():
@@ -5790,7 +5781,7 @@ class VoiceSession:
             or (self._greeting_task is not None and not self._greeting_task.done())
             # Speech still being synthesized, before its first byte plays: the caller will hear it, unless it is
             # the speculative reply whose audio the hold keeps.
-            or (bool(self._tts_tasks) and (hold is None or hold.released))
+            or (bool(self._speech.tasks) and (hold is None or hold.released))
         )
 
     async def _hold_wait(self, secs: float, release: bool, quiet_since: float, partial_since: float = 0.0) -> bool:
@@ -6496,7 +6487,7 @@ class VoiceSession:
         task = self._current_turn_task
         if task is not None and not task.done():
             return True
-        if self._is_speaking or self.playback.is_playing or self._tts_tasks:
+        if self._is_speaking or self.playback.is_playing or self._speech.tasks:
             return True
         if self._interruptions_suppressed() or self._caller.held_text is not None:
             return True
@@ -6672,7 +6663,7 @@ class VoiceSession:
         self._speculative_gate = gate
         self._audio_hold = hold
         self._latest_turn_unheard = True
-        self._speculative_tts_stash = []
+        self._speech.deferred.clear()
         self._speculative_text_deltas = []
         self._speculative_final_text = None
         self._speculative_attempts += 1
@@ -6812,7 +6803,7 @@ class VoiceSession:
         if self._audio_tag_policy is not None and self._audio_tags_rewind is not None:
             self._audio_tag_policy.restore(self._audio_tags_rewind)
             self._audio_tags_rewind = None
-        self._speculative_tts_stash.clear()
+        self._speech.deferred.clear()
         self._speculative_text_deltas.clear()
         self._speculative_final_text = None
         self._drop_speculative_context = True
@@ -6932,10 +6923,15 @@ class VoiceSession:
         self._speculative_text_deltas = []
         for chunk in deltas:
             await self._emit(AgentTextDelta(text=chunk))
-        stash = self._speculative_tts_stash
-        self._speculative_tts_stash = []
-        for text, previous_text in stash:
-            self._schedule_tts_now(text, advance_cursor=False, previous_text=previous_text)
+        speech = self._speech
+        if speech.deferred:
+            pending, speech.deferred = speech.deferred, []
+            for segment in pending:
+                if segment is None:
+                    self._queue_tool_boundary()
+                else:
+                    text, previous_text = segment
+                    speech.start(self._feed_reply(speech.tail, text, previous_text))
         await self._flush_audio_hold(hold)
 
     def _reconcile_speculative_user_text(self) -> None:
@@ -6986,20 +6982,21 @@ class VoiceSession:
         if self._handover_status is not None:
             return
         self._backchannel_only = False
+        size = len(chunk)
         if not turnless:
             self._latest_turn_unheard = False
             if self._turn_first_audio_at is None:
                 self._turn_first_audio_at = time.monotonic()
-            self._note_turn_audio(len(chunk))
+            self._note_turn_audio(size)
         if self._record_audio:
             self._output_audio_chunks.append(chunk)
         if self._recorder is not None:
             self._recorder.add_agent(chunk)
-        record[1] += len(chunk)
+        record[1] += size
         now = time.monotonic()
-        self._audio_plays_until = max(now, self._audio_plays_until) + len(chunk) / self._output_bytes_per_second
+        self._audio_plays_until = max(now, self._audio_plays_until) + size / self._output_bytes_per_second
         await self._emit(AudioOutput(data=chunk))
-        self.playback.on_audio_emitted(len(chunk))
+        self.playback.on_audio_emitted(size)
 
     async def _settle_audio_hold_at_turn_end(self) -> None:
         """At a turn's end: confirmed audio still queued plays (after a flush in progress, the one confirmation
@@ -7726,7 +7723,7 @@ class VoiceSession:
             return None
         if self._current_turn_task is not None and not self._current_turn_task.done():
             return "turn_running"
-        if self._is_speaking or self._greeting_speaking or self._idle_prompt_speaking or self._tts_tasks:
+        if self._is_speaking or self._greeting_speaking or self._idle_prompt_speaking or self._speech.tasks:
             return "agent_speaking"
         if self._greeting_task is not None and not self._greeting_task.done():
             return "greeting_pending"
@@ -7853,7 +7850,6 @@ class VoiceSession:
                 turn_timeout_secs=self.turn_timeout_secs,
                 **_trace_debug_fields(),
             )
-            self._turn_tts_scheduled_text = ""
             reply.phase = "creating_agent_generator"
             options = await self._reply_options(user_text, followup)
             await self._stream_reply(reply, options)
@@ -7914,7 +7910,7 @@ class VoiceSession:
         self._turn_iteration_prefix = ""
         self._turn_completed_replies = []
         self._turn_memory_baseline = 0
-        self._turn_tts_boundary_chars = 0
+        self._speech.start_turn()
         self._turn_started_at = time.monotonic()
         self._turn_deadline = self._turn_started_at + self.turn_timeout_secs if self.turn_timeout_secs > 0 else None
         self._turn_index += 1
@@ -7958,9 +7954,6 @@ class VoiceSession:
             self._turn_tts_segment_records.append(["", backchannel_pending])
         self._turn_heard_bytes = None
         self._turn_finalized_ok = False
-        self._turn_tts_stream = None
-        self._turn_tts_pump = None
-        self._turn_stream_record = None
         self._turn_filler_task = None
         self._turn_filler_count = 0
         self._turn_filler_spoken = []
@@ -8135,8 +8128,7 @@ class VoiceSession:
         options["messages"] = deepcopy(reply.first_memory)
         reply.text = reply.buffer = reply.prefix = ""
         self._turn_assistant_text = self._turn_iteration_prefix = ""
-        self._turn_tts_scheduled_text = ""
-        self._turn_tts_boundary_chars = 0
+        self._speech.reset_text()
         self._turn_completed_replies = []
         self._turn_first_token_at = None
         self._turn_llm_done_at = None
@@ -8210,7 +8202,7 @@ class VoiceSession:
         await self._emit_reply_delta(chunk)
 
         # The scheduled cursor includes speculative speech held for confirmation.
-        scheduled = self._turn_tts_scheduled_text
+        scheduled = self._speech.scheduled
         if reply.text.startswith(scheduled):
             reply.buffer = reply.text[len(scheduled) :]
         else:
@@ -8323,12 +8315,12 @@ class VoiceSession:
             self._maybe_schedule_filler(first_tool)
 
         if not self._cancel_turn.is_set():
-            pending = reply.pending_speech(self._turn_tts_scheduled_text, msg_text)
+            pending = reply.pending_speech(self._speech.scheduled, msg_text)
             if pending.strip():
                 logger.debug(
                     "tts_pending_final_tail",
                     pending_chars=len(pending),
-                    scheduled_chars=len(self._turn_tts_scheduled_text),
+                    scheduled_chars=len(self._speech.scheduled),
                     **_trace_debug_fields(),
                 )
                 reply.phase = "tts_synthesize_pending_final_tail"
@@ -8401,13 +8393,9 @@ class VoiceSession:
         reply.phase = "timeout"
         # A deadline can expire while the final drain shields earlier feeds.
         # Stop the whole chain before fallback speech opens another context.
-        tasks = list(self._tts_tasks)
-        for task in tasks:
-            task.cancel()
-        if tasks:
-            await asyncio.gather(*tasks, return_exceptions=True)
-        self._tts_tail = None
-        await self._abort_tts_stream()
+        await self._speech.cancel_tasks()
+        self._speech.tail = None
+        await self._speech.abort_stream()
         if self._abandon_own_unconfirmed_attempt(reason="turn_timeout"):
             reply.interrupted = True
             reply.phase = "cancelled_during_speculative_timeout"  # reported as interrupted, like any discard
@@ -8423,7 +8411,7 @@ class VoiceSession:
         fallback = (self.turn_timeout_fallback or "").strip()
         if fallback and self._turn_first_audio_at is None and not self._cancel_turn.is_set():
             try:
-                await self._abort_tts_stream()
+                await self._speech.abort_stream()
                 # The hung component may be the TTS itself, in which case an
                 # unbounded rescue would hang exactly like the turn it is
                 # rescuing. Bound it; on expiry we give up on the apology.
@@ -8449,22 +8437,7 @@ class VoiceSession:
                 await asyncio.shield(asyncio.gather(self._turn_filler_task, return_exceptions=True))
             except asyncio.CancelledError:
                 pass
-        # Only a normal completion drained the chain. Handover skips that drain.
-        self._tts_tail = None
-        if not reply.completed or self._handover_status is not None:
-            for t in list(self._tts_tasks):
-                if not t.done():
-                    t.cancel()
-            if self._tts_tasks:
-                try:
-                    await asyncio.shield(asyncio.gather(*self._tts_tasks, return_exceptions=True))
-                except asyncio.CancelledError:
-                    pass
-            try:
-                await asyncio.shield(self._abort_tts_stream())
-            except asyncio.CancelledError:
-                pass
-        self._tts_tasks.clear()
+        await self._speech.close_turn(drained=reply.completed and self._handover_status is None)
         # Metrics: finalize and emit exactly once per turn attempt (interrupted included).
         # Runs before ``reply.stream.aclose()`` so interrupted turns still get final metrics
         # attached to the trace before it is persisted.
@@ -8720,7 +8693,7 @@ class VoiceSession:
             and not self._turn_finalized_ok
             and not self._speculative_unconfirmed()
             and not self._turn_assistant_text.strip()
-            and not self._turn_tts_scheduled_text
+            and not self._speech.scheduled
             and self._turn_tts_segments == self._turn_filler_segments_baseline
             and self._turn_audio_bytes == self._turn_filler_audio_baseline
         )
@@ -8859,10 +8832,10 @@ class VoiceSession:
         starts after it. Unscheduled reply text is busy so a filler does not
         start in the gap before that text is handed to speech.
         """
-        if self._tts_tasks or self.playback.is_playing:
+        if self._speech.tasks or self.playback.is_playing:
             return True
         text = self._turn_assistant_text
-        scheduled = self._turn_tts_scheduled_text
+        scheduled = self._speech.scheduled
         return bool(text.strip()) and len(scheduled) < len(text) and bool(text[len(scheduled) :].strip())
 
     def _soft_timeout_still_quiet(self) -> bool:
@@ -9024,7 +8997,7 @@ class VoiceSession:
     async def _speak_filler(self, phrase: str, tool_name: str) -> None:
         """Synthesize one filler phrase as a dedicated task on the TTS chain.
 
-        A *separate* task claims ``_tts_tail`` (not the flow task, which lives
+        A *separate* task claims ``_speech.tail`` (not the flow task, which lives
         through repeat windows) so reply text scheduled mid-filler waits only
         for the speech, never for a sleeping repeat loop.
 
@@ -9036,10 +9009,7 @@ class VoiceSession:
         if self._hangup_filler_blocked:
             return
         # No await between the caller's ok-check and this claim.
-        speak_task = asyncio.create_task(self._speak_filler_task(phrase, tool_name))
-        self._tts_tail = speak_task
-        self._tts_tasks.add(speak_task)
-        speak_task.add_done_callback(lambda t: self._tts_tasks.discard(t))
+        speak_task = self._speech.start(self._speak_filler_task(phrase, tool_name))
         if self.tool_beat_secs:
             self._schedule_filler_beat(speak_task)
         try:
@@ -9193,7 +9163,7 @@ class VoiceSession:
 
         Barge-in is deferred, not dropped — the commit behind it still reaches
         ``_begin_user_turn``, and that turn's TTS chains behind the opener on
-        ``_tts_tail``. Same contract as Vapi's
+        ``_speech.tail``. Same contract as Vapi's
         ``firstMessageInterruptionsEnabled: false`` and LiveKit's ``on_enter``
         reply node (``allow_interruptions=False``).
 
@@ -9228,15 +9198,10 @@ class VoiceSession:
             **_trace_debug_fields(),
         )
         self._cancel_turn.set()
-        # The opener is deliberately outside ``_tts_tasks`` while it is
+        # The opener is deliberately outside ``_speech.tasks`` while it is
         # non-interruptible, so this drains the reply's segments only.
-        for t in list(self._tts_tasks):
-            if not t.done():
-                t.cancel()
-        if self._tts_tasks:
-            await asyncio.gather(*self._tts_tasks, return_exceptions=True)
-        self._tts_tasks.clear()
-        await self._abort_tts_stream()
+        await self._speech.cancel_tasks()
+        await self._speech.abort_stream()
         self._current_turn_task.cancel()
         with contextlib.suppress(Exception):
             await reap(self._current_turn_task)
@@ -9252,11 +9217,11 @@ class VoiceSession:
         # the client drop the opener instead.
         if streamed:
             await self._emit(SessionInterrupted(heard_text=heard or ""))
-        # The cancelled turn nulled ``_tts_tail`` in its ``finally``. The opener
+        # The cancelled turn nulled ``_speech.tail`` in its ``finally``. The opener
         # is still speaking and still owns the chain — put it back, or the next
         # reply will talk over it.
         if self._greeting_speak_task is not None and not self._greeting_speak_task.done():
-            self._tts_tail = self._greeting_speak_task
+            self._speech.tail = self._greeting_speak_task
 
     def _greeting_still_wanted(self) -> bool:
         """False once the caller has spoken first (or the session is closing).
@@ -9402,7 +9367,7 @@ class VoiceSession:
           the prompt as active from the first synthesized byte, not only once
           the client reports playback — a callee answering "are you still
           there?" barges in either way.
-        * The prompt is in ``_tts_tasks``, so ``interrupt()`` cancels it; the
+        * The prompt is in ``_speech.tasks``, so ``interrupt()`` cancels it; the
           cancel path seals the client's bubble with what was heard
           (``_truncate_idle_prompt`` ran inside ``interrupt()`` first).
         * It only ever starts once the previous reply has fully drained
@@ -9417,10 +9382,7 @@ class VoiceSession:
         self._idle_entry = TranscriptEntry(role="assistant", text=text)
         self._transcript.append(self._idle_entry)
         await self._emit(AgentTextDelta(text=text))
-        speak_task = asyncio.create_task(self._speak(text, idle=True))
-        self._tts_tail = speak_task
-        self._tts_tasks.add(speak_task)
-        speak_task.add_done_callback(lambda t: self._tts_tasks.discard(t))
+        speak_task = self._speech.start(self._speak(text, idle=True))
         try:
             # Barge-in stops just the prompt. Cancelling the watch must stop its loop too.
             await reap(speak_task)
@@ -9514,7 +9476,7 @@ class VoiceSession:
         in the gap and leave the opener half-armed.
 
         Same shape as :meth:`_speak_filler`: the *speak* task holds
-        ``_tts_tail`` so a first reply scheduled mid-greeting queues behind this
+        ``_speech.tail`` so a first reply scheduled mid-greeting queues behind this
         audio instead of interleaving with it.
         """
         self._greeting_text = text
@@ -9532,18 +9494,9 @@ class VoiceSession:
             interruptible=self.greeting.interruptible,
             generated=not (self.greeting.text or "").strip(),
         )
-        speak_task = asyncio.create_task(self._speak_greeting_task(text))
-        self._tts_tail = speak_task
+        # Even a protected opener orders the next reply. Only the greeting flow can cancel it.
+        speak_task = self._speech.start(self._speak_greeting_task(text), interruptible=self.greeting.interruptible)
         self._greeting_speak_task = speak_task
-        if self.greeting.interruptible:
-            # ``_tts_tasks`` is the pool ``interrupt()`` cancels, so an
-            # interruptible opener is cut like any other speech. A
-            # non-interruptible one deliberately stays out of it: that also keeps
-            # it out of reach of the *other* thing that drains that pool — a
-            # first turn tearing down on an error while we are mid-sentence.
-            # ``close()`` still reaches it by cancelling the flow task.
-            self._tts_tasks.add(speak_task)
-            speak_task.add_done_callback(lambda t: self._tts_tasks.discard(t))
         return speak_task
 
     async def _await_greeting_speech(self, speak_task: asyncio.Task[None]) -> None:
@@ -9770,20 +9723,6 @@ class VoiceSession:
 
     # -- Internal: TTS ------------------------------------------------------
 
-    @staticmethod
-    async def _await_tts_predecessor(prev: asyncio.Task | None) -> None:
-        if prev is None:
-            return
-        try:
-            # A cancelled predecessor must not kill its successor; cancelling
-            # this task must still propagate, including simultaneous cancellation.
-            await asyncio.shield(prev)
-        except asyncio.CancelledError:
-            if asyncio.current_task().cancelling() or not prev.cancelled():
-                raise
-        except Exception as e:  # noqa: BLE001 - a failed predecessor must not cancel later speech
-            logger.debug("tts_predecessor_failed", error=str(e))
-
     def _schedule_tts(self, text: str) -> None:
         """Queue ``text`` for serial synthesis without blocking the agent event loop.
 
@@ -9798,13 +9737,13 @@ class VoiceSession:
         """
         if not text or self._hangup_committed:
             return
+        speech = self._speech
+        previous_text = speech.scheduled[-2:]
+        speech.scheduled += text
         if self._speculative_unconfirmed() and not self.speculative_generation.preemptive_tts:
-            # Capture the preceding tail before the cursor moves, so synthesis
-            # on confirmation sees the same markdown context it would have.
-            self._speculative_tts_stash.append((text, self._turn_tts_scheduled_text[-2:]))
-            self._turn_tts_scheduled_text += text
+            speech.deferred.append((text, previous_text))
             return
-        self._schedule_tts_now(text)
+        speech.start(self._feed_reply(speech.tail, text, previous_text))
 
     def _hesitate(self, clean: str, *, previous_text: str = "") -> Hesitated | None:
         """``clean`` with a hesitation sound, when it opens a model step and gets one.
@@ -9893,64 +9832,46 @@ class VoiceSession:
             segments.append((text[offset:], num_bytes - before - sound))
         return segments
 
-    def _schedule_tts_now(self, text: str, *, advance_cursor: bool = True, previous_text: str | None = None) -> None:
-        if not text:
+    async def _feed_reply(self, prev: asyncio.Task | None, text: str, previous_text: str) -> None:
+        """Prepare each segment once, in speech order, for either kind of provider."""
+        speech = self._speech
+        await speech.wait_for(prev)
+        await self._await_greeting_drain()
+        if self._cancel_turn.is_set():
             return
-        if previous_text is None:
-            previous_text = self._turn_tts_scheduled_text[-2:]
-        if advance_cursor:
-            self._turn_tts_scheduled_text += text
-        prev = self._tts_tail
+        clean = _strip_markdown(text, previous_text=previous_text)
+        if not clean.strip():
+            return
+        hesitated = self._hesitate(clean, previous_text=previous_text)
+        # A tool boundary may have finished the previous stream or just drained its current segment.
+        stream = speech.stream
+        if stream is None and speech.pump is None and not self._cancel_turn.is_set():
+            stream = self.tts.open_stream()
+        if stream is None:
+            await self._speak(clean, hesitated=hesitated, reply=True)
+            return
 
-        async def chain() -> None:
-            await self._await_tts_predecessor(prev)
-            await self._await_greeting_drain()
-            if self._cancel_turn.is_set():
-                return
-            clean = _strip_markdown(text, previous_text=previous_text)
-            if not clean.strip():
-                return
-            hesitated = self._hesitate(clean, previous_text=previous_text)
-            # Resolve the context after the preceding boundary: an enabled beat
-            # may have finished it. Otherwise reuse it to keep prosody continuous.
-            if self._turn_tts_stream is None and self._turn_tts_pump is None and not self._cancel_turn.is_set():
-                stream = self.tts.open_stream()
-                if stream is not None:
-                    self._turn_tts_stream = stream
-                    record: list = ["", 0]
-                    self._turn_stream_record = record
-                    self._turn_tts_segment_records.append(record)
-                    if self._turn_tts_started_at is None:
-                        self._turn_tts_started_at = time.monotonic()
-                    self._turn_tts_pump = asyncio.create_task(self._pump_tts_stream(stream, record))
-            stream = self._turn_tts_stream
-            record = self._turn_stream_record
-            if stream is not None:
-                if record is None:
-                    record = ["", 0]
-                    self._turn_stream_record = record
-                    self._turn_tts_segment_records.append(record)
-                self._turn_tts_segments += 1
-                if record is not None:
-                    if hesitated is not None:
-                        self._turn_tts_added[id(record)] = (len(record[0]) + hesitated.offset, len(hesitated.opener))
-                    record[0] += clean
-                voiced = self._voiced(clean if hesitated is None else hesitated.spoken, reply=True)
-                if not voiced.strip():
-                    # Only a mark this voice does not perform: nothing to say.
-                    return
-                try:
-                    await stream.feed(voiced)
-                except Exception as e:
-                    logger.error("tts_feed_error", error=str(e), text_preview=clean[:80], exc_info=True)
-                    await self._emit(SessionError(message=f"TTS failed: {e}"))
-                return
-            await self._speak(text, previous_text=previous_text, hesitated=hesitated, reply=True)
-
-        t = asyncio.create_task(chain())
-        self._tts_tasks.add(t)
-        t.add_done_callback(lambda _t: self._tts_tasks.discard(_t))
-        self._tts_tail = t
+        record = speech.record
+        if speech.stream is None or record is None:
+            record = speech.record = ["", 0]
+            self._turn_tts_segment_records.append(record)
+        if speech.stream is None:
+            speech.stream = stream
+            if self._turn_tts_started_at is None:
+                self._turn_tts_started_at = time.monotonic()
+            speech.pump = asyncio.create_task(self._pump_tts_stream(stream, record))
+        self._turn_tts_segments += 1
+        if hesitated is not None:
+            self._turn_tts_added[id(record)] = (len(record[0]) + hesitated.offset, len(hesitated.opener))
+        record[0] += clean
+        voiced = self._voiced(clean if hesitated is None else hesitated.spoken, reply=True)
+        if not voiced.strip():
+            return
+        try:
+            await stream.feed(voiced)
+        except Exception as e:
+            logger.error("tts_feed_error", error=str(e), text_preview=clean[:80], exc_info=True)
+            await self._emit(SessionError(message=f"TTS failed: {e}"))
 
     def _schedule_tool_boundary(self) -> None:
         """Flush speech before a tool; optionally finish its context for a measured beat.
@@ -9958,19 +9879,19 @@ class VoiceSession:
         The barrier is queued behind existing feeds and ahead of post-tool speech.
         It starts while the tool runs, so slow tools consume the beat naturally.
         """
-        scheduled = len(self._turn_tts_scheduled_text)
-        if scheduled <= self._turn_tts_boundary_chars or not self._turn_tts_scheduled_text.strip():
-            return
-        self._turn_tts_boundary_chars = scheduled
-        prev = self._tts_tail
+        if self._speech.take_boundary():
+            self._queue_tool_boundary()
+
+    def _queue_tool_boundary(self) -> None:
+        prev = self._speech.tail
 
         async def boundary() -> None:
-            await self._await_tts_predecessor(prev)
+            await self._speech.wait_for(prev)
             if self._cancel_turn.is_set():
                 return
             # Whatever is spoken next is the opening of the step after the tool.
             self._turn_hesitation_due = True
-            stream = self._turn_tts_stream
+            stream = self._speech.stream
             beat = self.tool_beat_secs or 0.0
             if stream is not None:
                 # Reuse only after the provider has delivered all pre-tool PCM.
@@ -9978,22 +9899,19 @@ class VoiceSession:
                 # Providers without a segment drain finish their context instead.
                 try:
                     if beat > 0 or not await stream.flush() or not await stream.drain():
-                        await self._finish_tts_stream()
-                    elif self._turn_tts_stream is stream:
-                        self._turn_stream_record = None
+                        await self._speech.finish_stream()
+                    elif self._speech.stream is stream:
+                        self._speech.record = None
                 except Exception as e:  # noqa: BLE001 - isolate provider errors and abort its context
                     logger.error("tts_boundary_failed", error=str(e))
                     await self._emit(SessionError(message=f"TTS failed: {e}"))
-                    if self._turn_tts_stream is stream:
-                        await self._abort_tts_stream()
+                    if self._speech.stream is stream:
+                        await self._speech.abort_stream()
             if self._cancel_turn.is_set():
                 return
             await self._await_tool_beat()
 
-        task = asyncio.create_task(boundary())
-        self._tts_tasks.add(task)
-        task.add_done_callback(lambda done: self._tts_tasks.discard(done))
-        self._tts_tail = task
+        self._speech.start(boundary())
 
     async def _await_tool_beat(self) -> None:
         """Wait until ``tool_beat_secs`` after the turn's audio so far has played.
@@ -10068,17 +9986,14 @@ class VoiceSession:
         """
 
         async def beat() -> None:
-            await self._await_tts_predecessor(spoken)
+            await self._speech.wait_for(spoken)
             if spoken.cancelled() or self._cancel_turn.is_set() or self._hangup_filler_blocked:
                 return
             if self._turn_tool_seen_at is None:
                 return
             await self._await_tool_beat()
 
-        task = asyncio.create_task(beat())
-        self._tts_tasks.add(task)
-        task.add_done_callback(lambda done: self._tts_tasks.discard(done))
-        self._tts_tail = task
+        self._speech.start(beat())
 
     # -- Mic level ------------------------------------------------------------
 
@@ -10162,7 +10077,7 @@ class VoiceSession:
 
     def _agent_voice_busy(self) -> bool:
         """The agent is speaking, or about to: a reply, the greeting, an idle prompt, a filler."""
-        if self._is_speaking or self._greeting_speaking or self._idle_prompt_speaking or self._tts_tasks:
+        if self._is_speaking or self._greeting_speaking or self._idle_prompt_speaking or self._speech.tasks:
             return True
         if self._current_turn_task is not None and not self._current_turn_task.done():
             return True
@@ -10420,45 +10335,13 @@ class VoiceSession:
         drain the pump until the provider signals the reply is fully
         synthesized.
         """
-        await self._await_tts_predecessor(self._tts_tail)
-        self._tts_tail = None
+        await self._speech.wait_for(self._speech.tail)
+        self._speech.tail = None
         if asyncio.current_task().cancelling():
             raise asyncio.CancelledError
         if self._cancel_turn.is_set():
             return
-        await self._finish_tts_stream()
-
-    async def _finish_tts_stream(self) -> None:
-        """Drain owned resources; cancellation leaves them reachable for abort."""
-        stream = self._turn_tts_stream
-        pump = self._turn_tts_pump
-        if stream is not None:
-            try:
-                await stream.end()
-            except Exception as e:
-                logger.debug("tts_stream_end_failed", error=str(e))
-                if self._turn_tts_stream is stream and self._turn_tts_pump is pump:
-                    await self._abort_tts_stream()
-                return
-        if pump is not None:
-            try:
-                await asyncio.wait_for(asyncio.shield(pump), timeout=30.0)
-            except TimeoutError:
-                logger.warning("tts_stream_drain_timeout")
-                if self._turn_tts_stream is stream and self._turn_tts_pump is pump:
-                    await self._abort_tts_stream()
-                return
-            except Exception as e:  # noqa: BLE001 - preserve teardown for any provider failure
-                logger.debug("tts_stream_drain_failed", error=str(e))
-                if self._turn_tts_stream is stream and self._turn_tts_pump is pump:
-                    await self._abort_tts_stream()
-                return
-        # CancelledError propagates without dropping references. Teardown can
-        # now abort the context and cancel its shielded pump, even at a boundary.
-        if self._turn_tts_stream is stream:
-            self._turn_tts_stream = None
-        if self._turn_tts_pump is pump:
-            self._turn_tts_pump = None
+        await self._speech.finish_stream()
 
     async def _pump_tts_stream(self, stream: TTSStream, record: list) -> None:
         """Drain one streaming TTS context; mirrors ``_speak``'s accounting."""
@@ -10479,7 +10362,7 @@ class VoiceSession:
                     break
                 chunk_count += 1
                 total_bytes += len(chunk)
-                current_record = self._turn_stream_record if self._turn_tts_stream is stream else None
+                current_record = self._speech.record if self._speech.stream is stream else None
                 if current_record is not None and current_record is not record:
                     record = current_record
                     records.append(record)
@@ -10504,22 +10387,6 @@ class VoiceSession:
         finally:
             self._turn_tts_ended_at = time.monotonic()
 
-    async def _abort_tts_stream(self) -> None:
-        """Barge-in / teardown: stop the streaming context and its pump task."""
-        stream = self._turn_tts_stream
-        pump = self._turn_tts_pump
-        self._turn_tts_stream = None
-        self._turn_tts_pump = None
-        if stream is not None:
-            try:
-                await stream.abort()
-            except Exception as e:
-                logger.debug("tts_stream_abort_failed", error=str(e))
-        if pump is not None and not pump.done():
-            pump.cancel()
-            with contextlib.suppress(Exception):
-                await reap(pump)
-
     async def _speak(
         self,
         text: str,
@@ -10527,7 +10394,6 @@ class VoiceSession:
         filler: bool = False,
         greeting: bool = False,
         idle: bool = False,
-        previous_text: str = "",
         hesitated: Hesitated | None = None,
         reply: bool = False,
         resumed: bool = False,
@@ -10545,7 +10411,9 @@ class VoiceSession:
         reply of a turn (see :meth:`_voiced`). ``resumed`` marks the resumed
         tail of one: its record is also the tail's, for a barge-in over it.
         """
-        text = _strip_markdown(text, previous_text=previous_text)
+        # Model text was already cleaned with its preceding segment in _feed_reply.
+        if not reply:
+            text = _strip_markdown(text)
         turnless = greeting or idle
         logger.debug(
             "turn_tts_synthesize_begin",
@@ -10866,8 +10734,8 @@ class VoiceSession:
             return None
         return ctx.id
 
-    async def _emit(self, event: VoiceSessionEvent | None) -> None:
-        await self._event_queue.put(event)
+    def _emit(self, event: VoiceSessionEvent | None) -> Coroutine[Any, Any, None]:
+        return self._event_queue.put(event)
 
     def _drop_queued_audio_output(self) -> int:
         """Remove pending :class:`AudioOutput` frames so interrupt is not delayed.
@@ -10901,7 +10769,7 @@ class VoiceSession:
             cleanup.push_async_callback(self.tts.close)
             cleanup.push_async_callback(self.stt.close)
             cleanup.push_async_callback(self._cancel_current_turn)
-            cleanup.push_async_callback(self._abort_tts_stream)
+            cleanup.push_async_callback(self._speech.abort_stream)
             await self._stop_session_tasks()
 
     async def _stop_session_tasks(self) -> None:
@@ -10929,7 +10797,7 @@ class VoiceSession:
             self._deferred_turn_task.cancel()
         self._deferred_turn_task = None
         # The flow may be sleeping out ``delay_ms`` or waiting on a generation;
-        # its speak task is cancelled with the rest of ``_tts_tasks`` below.
+        # its speak task is cancelled with the rest of ``_speech.tasks`` below.
         if self._greeting_task is not None and not self._greeting_task.done():
             self._greeting_task.cancel()
         self._greeting_task = None
@@ -10942,13 +10810,8 @@ class VoiceSession:
         if self._eou_predictor is not None:
             await self._eou_predictor.close()
             self._eou_predictor = None
-        for t in list(self._tts_tasks):
-            if not t.done():
-                t.cancel()
-        if self._tts_tasks:
-            await asyncio.gather(*self._tts_tasks, return_exceptions=True)
-        self._tts_tasks.clear()
-        self._tts_tail = None
+        await self._speech.cancel_tasks()
+        self._speech.tail = None
 
     async def _cancel_current_turn(self) -> None:
         if self._current_turn_task and not self._current_turn_task.done():

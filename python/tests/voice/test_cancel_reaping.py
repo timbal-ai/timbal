@@ -247,8 +247,8 @@ class TestASessionTaskStoppedWhileItWaits:
     async def test_aborting_the_tts_stream_on_its_pump(self) -> None:
         session = _bare_session()
         pump = _Unwinds()
-        session._turn_tts_pump = pump.task
-        task = await _cancel_once(asyncio.create_task(session._abort_tts_stream()), pump.cancelled)
+        session._speech.pump = pump.task
+        task = await _cancel_once(asyncio.create_task(session._speech.abort_stream()), pump.cancelled)
         assert task.cancelled()
 
     async def test_the_turn_behind_a_greeting(self) -> None:
@@ -293,7 +293,7 @@ class TestASessionTaskStoppedWhileItWaits:
         session._speak = speak
         task = asyncio.create_task(session._speak_idle_prompt("¿Sigue ahí?"))
         await asyncio.wait_for(speaking.wait(), DEADLINE)
-        session._tts_tail.cancel()
+        session._speech.tail.cancel()
         assert await asyncio.wait_for(task, DEADLINE) is None
 
     @pytest.mark.parametrize("save", ["interrupted_reply", "resumed_tail", "unheard_tail", "continued_turn"])
@@ -337,10 +337,13 @@ class TestASessionTaskStoppedWhileItWaits:
 
 
 class TestTheRunEnds:
-    @pytest.mark.parametrize("target", ["_current_turn_task", "_turn_tts_pump"])
+    @pytest.mark.parametrize("target", ["turn", "pump"])
     async def test_cancel_during_cleanup_still_closes_providers_and_recording(self, target: str) -> None:
         session, other = _bare_session(), _Unwinds()
-        setattr(session, target, other.task)
+        if target == "turn":
+            session._current_turn_task = other.task
+        else:
+            session._speech.pump = other.task
         closed = []
 
         async def close_stt() -> None:

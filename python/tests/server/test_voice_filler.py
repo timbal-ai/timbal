@@ -199,7 +199,7 @@ class TestFillerTurnFlow:
 
     async def test_reply_queues_behind_slow_filler(self) -> None:
         """Tool finishes while the filler is mid-speech → the reply chains
-        behind it via ``_tts_tail``; audio never interleaves."""
+        behind it via ``_speech.tail``; audio never interleaves."""
         from timbal.voice import AudioOutput, TextToSpeech
 
         class SlowTTS(TextToSpeech):
@@ -881,7 +881,7 @@ class TestFillerInternals:
         session = _make_session(filler=_default_filler())
         assert session._filler_ok_to_speak() is True
         session._turn_assistant_text = "Sure,"  # streamed delta, below flush threshold
-        assert session._turn_tts_scheduled_text == ""
+        assert session._speech.scheduled == ""
         assert session._filler_ok_to_speak() is False
 
     async def test_cancel_mid_speech_commits_nothing(self) -> None:
