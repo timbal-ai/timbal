@@ -338,6 +338,33 @@ async def _note_response_headers(response: httpx.Response) -> None:
         answered.successful_request = response.request
 
 
+def _iterate_reconnections(transport: Any) -> None:
+    """MCP 1.x calls itself before leaving the previous SSE stream (#372). Let each attempt unwind first."""
+    reconnect = getattr(transport, "_handle_reconnection", None)
+    if reconnect is None:
+        return
+
+    pending: dict[int, tuple[tuple, dict] | None] = {}
+
+    async def resume(ctx: Any, *args: Any, **kwargs: Any) -> None:
+        key = id(ctx)  # Concurrent requests on this transport have separate SDK contexts.
+        if key in pending:
+            pending[key] = args, kwargs  # The SDK chose the next event ID, delay and retry count.
+            return
+        try:
+            while True:
+                pending[key] = None
+                await reconnect(ctx, *args, **kwargs)
+                again = pending[key]
+                if again is None:
+                    return
+                args, kwargs = again
+        finally:
+            del pending[key]
+
+    transport._handle_reconnection = resume
+
+
 def _fail_unanswered(get_session_id: Any) -> _Requests | None:
     """A failed POST ends only its own request. Handling ends when its caller leaves. The SDK's transport (of
     which ``get_session_id`` is a method) handles each POST in ``_handle_post_request``, a request's in a task of its
@@ -380,6 +407,7 @@ def _fail_unanswered(get_session_id: Any) -> _Requests | None:
     read_other = getattr(transport, "_handle_unexpected_content_type", None)
     if post is None or read_json is None or read_sse is None:
         return None
+    _iterate_reconnections(transport)
     requests = _Requests()
 
     def own_status(answered: _Answered, error: BaseException) -> bool:
