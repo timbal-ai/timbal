@@ -594,7 +594,7 @@ def _register_claim(server: "MCPServer") -> _Claim:
 
 
 def _forget_claims_in_child() -> None:
-    """In a forked child: every server lets go of the parent's claim, session and locks, closing nothing (the
+    """In a forked child: every server drops the parent's claim, session, locks and tool list, closing nothing (the
     transport is the parent's), so the child's first use opens a session of its own. Nothing protects the parent's
     transport from tasks the child goes on running on an inherited loop: open MCP connections after forking."""
     global _CLAIM_LOCK, _TOOL_CACHE_LOCK
@@ -1232,8 +1232,9 @@ class MCPServer(_RunScopedToolSet):
                 self._lock = self._tools_lock = None
 
     def _forget_claim(self) -> None:
-        """A forked child's copy lets go of the parent's claim, session and locks (``_forget_claims_in_child``)."""
+        """A child must discover its own tools even if the parent's session already ended."""
         self._forget_session()
+        self._clear_tool_cache()
         self._owner_task = None
         self._owners_closing = set()
         self._lock = self._tools_lock = None
@@ -2496,6 +2497,11 @@ class MCPServer(_RunScopedToolSet):
                 await self._shutdown_owner(task, closed)
             self._drop_caches()
 
+    def _clear_tool_cache(self) -> None:
+        self._tools_cache = None
+        self._tools_cache_run_id = None
+        self._tools_stale = False
+
     def _drop_caches(self) -> None:
         """What every close() clears with the session: the tool list, and the records of the calls whose loop has
         closed (they can never end). A record lives as long as its call, which removes it as it ends (``_end_call``,
@@ -2509,9 +2515,7 @@ class MCPServer(_RunScopedToolSet):
         with _TOOL_CACHE_LOCK:
             # A foreign close may have observed a dropped transport before the owner reconnected.
             if self._owner_task is None:
-                self._tools_cache = None
-                self._tools_cache_run_id = None
-                self._tools_stale = False
+                self._clear_tool_cache()
         for key, call in list(self._inflight.items()):
             if call.abort.get_loop().is_closed():
                 self._inflight.pop(key, None)
