@@ -2623,7 +2623,7 @@ class TestHoldExpiryTiming:
             assert waits[2] == pytest.approx(session._hold_partial_grace_secs - 0.029, abs=tick + 1e-6)
         else:
             assert waits == [timeout, *expected]
-        begin_turn.assert_awaited_once_with("I would like to book", replace_user_entry=False)
+        begin_turn.assert_awaited_once_with("I would like to book", replace_user_entry=False, segment="")
 
     async def _run_hold_scenario(
         self,
@@ -2763,7 +2763,7 @@ class TestHoldExpiryTiming:
 
         assert sleeps == [0.2], "pre-commit VAD speech stretched the grace"
         interrupt.assert_awaited_once_with()
-        begin_turn.assert_awaited_once_with("Thank you.", replace_user_entry=False)
+        begin_turn.assert_awaited_once_with("Thank you.", replace_user_entry=False, segment="")
         assert session._hold_task is None
 
     async def test_live_mic_extends_hold_without_any_partial(self) -> None:
@@ -2855,6 +2855,115 @@ class _StuckPartialSTT(DelayedMockSTT):
 
 
 class TestStalePartialSweeper:
+    @pytest.mark.parametrize("route", ["direct", "hold", "deferred", "held_then_deferred"])
+    async def test_replay_tail_belongs_to_the_accepted_segment(
+        self, route: str, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A dropped final must not become the segment of a delayed turn."""
+        session, _, _ = _make_session()
+        segment = "shipping to London"
+        merged = f"Can you check {segment}"
+        hold = route in ("hold", "held_then_deferred")
+        blocked = route in ("deferred", "held_then_deferred")
+        monkeypatch.setattr(session, "_interruptions_suppressed", lambda: blocked)
+        monkeypatch.setattr(session, "_run_turn", AsyncMock())
+        monkeypatch.setattr(
+            session.turn_detector,
+            "on_committed",
+            AsyncMock(
+                side_effect=[
+                    CommitDecision(
+                        action=CommitAction.HOLD if hold else CommitAction.NEW_TURN,
+                        text=merged,
+                        reason="merge",
+                        hold_timeout_secs=60,
+                    ),
+                    CommitDecision(action=CommitAction.IGNORE, text="noise", reason="noise"),
+                ]
+            ),
+        )
+        async with asyncio.timeout(2):
+            await session._handle_committed(segment)
+            # Let the original hold expire immediately when the ignored event re-arms it.
+            if hold:
+                session._hold_deadline = time.monotonic()
+            await session._handle_committed("noise")
+            if hold:
+                assert session._hold_task is not None
+                await session._hold_task
+            if blocked:
+                blocked = False
+                assert session._deferred_turn_task is not None
+                await session._deferred_turn_task
+            assert session._current_turn_task is not None
+            await session._current_turn_task
+        assert session._transcript[-1].text == merged
+        _arm_vad(session, _FakeEndpointer(0.0))
+        session._taken_commit_at = time.monotonic() - 0.5
+        assert session._is_replayed_commit_tail(segment)
+
+    @pytest.mark.parametrize("deferred", [False, True])
+    async def test_tap_does_not_inherit_a_matching_ignored_segment(
+        self, deferred: bool, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        session, _, _ = _make_session()
+        session.started_at = time.time()
+        segment = "shipping to London"
+        monkeypatch.setattr(session, "_run_turn", AsyncMock())
+        monkeypatch.setattr(session, "_interruptions_suppressed", lambda: deferred)
+        monkeypatch.setattr(
+            session.turn_detector,
+            "on_committed",
+            AsyncMock(return_value=CommitDecision(action=CommitAction.IGNORE, text=segment, reason="noise")),
+        )
+        async with asyncio.timeout(2):
+            await session._handle_committed(segment)
+            assert await session.submit_user_text(f"Can you check {segment}")
+            if deferred:
+                deferred = False
+                assert session._deferred_turn_task is not None
+                await session._deferred_turn_task
+            assert session._current_turn_task is not None
+            await session._current_turn_task
+        _arm_vad(session, _FakeEndpointer(0.0))
+        session._taken_commit_at = time.monotonic() - 0.5
+        assert not session._is_replayed_commit_tail(segment)
+
+    @pytest.mark.parametrize("dropped_prefix", [False, True])
+    async def test_watchdog_does_not_rescue_the_last_segment_of_a_merged_turn(
+        self, dropped_prefix: bool, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Scribe repeated the last segment after the merged question was already answered."""
+        session, stt, _ = _make_session()
+        _arm_vad(session, _FakeEndpointer(0.0))
+        session._stamp_taken_commit("Enviaments a Girona.")
+        session._taken_commit_at = session._last_commit_at = time.monotonic() - 2
+        session._transcript.extend(
+            [
+                TranscriptEntry(role="user", text="Em podeu dir si. Feu amb Enviaments a Girona."),
+                TranscriptEntry(role="assistant", text="No ho veig aquí."),
+            ]
+        )
+        if dropped_prefix:
+            # In the recording the watchdog first tried the one-word partial. It was ignored as noise.
+            session._caller_commit_text = "Enviaments"
+            session._settle_consumed_commit("Enviaments")
+        session._latest_partial_text = "Enviaments a Girona"
+        session._last_partial_at = session._event_stamp()
+        session._stale_partial_poll_secs = 0
+        request = AsyncMock()
+        monkeypatch.setattr(stt, "commit", request)
+
+        async with asyncio.timeout(2):
+            sweeper = asyncio.create_task(session._sweep_stale_partials())
+            try:
+                while session._stale_commit_sent_at < session._last_partial_at:
+                    await asyncio.sleep(0)
+                request.assert_not_awaited()
+            finally:
+                sweeper.cancel()
+                await sweeper
+
     @pytest.mark.parametrize(
         ("words", "late", "speech", "skip"),
         [
@@ -2906,6 +3015,53 @@ class TestStalePartialSweeper:
         elif reason == "hold":
             session._held_user_text = words
         assert not session._is_clipped_replay("Obriu els diumeng")
+
+    @pytest.mark.parametrize(
+        ("segment", "partial"),
+        [
+            ("Shipping to London?", "Shipping to London"),
+            ("Envíos a Girona.", "¿Envíos a Girona?"),
+            ("Enviaments a Girona.", "Enviaments a Girona"),
+        ],
+    )
+    def test_silent_merged_tail_needs_the_same_turn_and_reliable_vad(self, segment: str, partial: str) -> None:
+        session, _, _ = _make_session()
+        _arm_vad(session, _FakeEndpointer(0.0))
+        session._stamp_taken_commit(segment)
+        session._taken_commit_at = time.monotonic() - 0.5
+        session._transcript.append(TranscriptEntry(role="user", text=f"Hello. {segment}"))
+        assert session._is_replayed_commit_tail(partial)
+        assert not session._is_replayed_commit_tail(partial + " tomorrow")
+        session._held_user_text = "Hello."
+        assert not session._is_replayed_commit_tail(partial)
+        session._held_user_text = None
+        session._vad_evidence = False
+        assert not session._is_replayed_commit_tail(partial)
+        session._vad_evidence = True
+        session._taken_commit_at = time.monotonic() - 4.0
+        assert not session._is_replayed_commit_tail(partial)
+
+    @pytest.mark.parametrize(
+        ("prefix", "segment", "partial", "speech"),
+        [
+            ("Can you check", "shipping to London?", "Shipping to London", 0.032),
+            ("Can you check", "shipping to London?", "Shipping to London", None),
+            ("", "Shipping to London?", "Shipping to London", 0.0),
+            ("Can you check", "shipping to London?", "Shipping to York", 0.0),
+            ("Can you check", "shipping to London?", "to London", 0.0),
+            ("Can you check", "order number 1003?", "Order number 1003", 0.0),
+            ("The number is", "one two three", "one two three", 0.0),
+        ],
+    )
+    def test_keep_rescuing_real_repeats_revisions_and_numbers(
+        self, prefix: str, segment: str, partial: str, speech: float | None
+    ) -> None:
+        session, _, _ = _make_session()
+        _arm_vad(session, _FakeEndpointer(speech))
+        session._stamp_taken_commit(segment)
+        session._taken_commit_at = time.monotonic() - 0.5
+        session._transcript.append(TranscriptEntry(role="user", text=f"{prefix} {segment}"))
+        assert not session._is_replayed_commit_tail(partial)
 
     async def test_stuck_partial_is_force_committed(self) -> None:
         agent = Agent(name="t", model=TestModel(responses=["ok"]), tools=[])
