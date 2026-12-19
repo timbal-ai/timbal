@@ -173,10 +173,11 @@ class _Requests:
     that keeps ending cleanly for as long as the server lets it (the SDK's retry count starts again after each one),
     and holding a response nobody would read open for as long as the server does (the read timeout is unbounded)."""
 
-    __slots__ = ("asked", "handling", "waiting")
+    __slots__ = ("asked", "handling", "headers_only", "waiting")
 
     def __init__(self) -> None:
         self.handling: dict[Any, _Answered] = {}
+        self.headers_only = False
         self.waiting: _Waiters | None = None
         self.asked: dict[Any, _Answered] = {}  # a server's request id → the request on whose stream it came
 
@@ -464,11 +465,15 @@ def _fail_unanswered(get_session_id: Any) -> _Requests | None:
     async def handle_json_response(response: Any, read_stream_writer: Any, *args: Any, **kwargs: Any) -> None:
         if isinstance(read_stream_writer, _Answered):
             read_stream_writer.read = True
+            if requests.headers_only:  # The SDK has the ID. End the abandoned initialize as unanswered.
+                return
         return await read_json(response, read_stream_writer, *args, **kwargs)
 
     async def handle_sse_response(response: Any, ctx: Any, *args: Any, **kwargs: Any) -> None:
         if isinstance(getattr(ctx, "read_stream_writer", None), _Answered):
             ctx.read_stream_writer.read = True
+            if requests.headers_only:
+                return
         return await read_sse(response, ctx, *args, **kwargs)
 
     async def handle_unexpected_content_type(content_type: Any, read_stream_writer: Any, *args: Any, **kwargs: Any):

@@ -1542,14 +1542,15 @@ class MCPServer(_RunScopedToolSet):
                 # the connect_timeout wait leaves ready to the owner), also when the wait below is cut too (review on
                 # #345).
                 ready.add_done_callback(self._read_after_caller_left)
+            waiting: set[asyncio.Future] = {task}
             if deadline is not None and self.transport != "stdio" and not task.done():
-                # HTTP's handshake is not cut (_handshake): the caller let go of it, but the owner waits for the
-                # answer no longer than connect_timeout would have (_stop_at_deadline). Armed on the loop, so a second
-                # cut of the wait below cannot skip it, and disarmed when the owner ends (review on #345).
-                stop = loop.call_at(deadline, self._stop_at_deadline, task, connecting)
+                # Arm cleanup independently of the caller so a second cancellation cannot skip it.
+                detached = loop.create_future()
+                stop = loop.call_at(deadline, self._stop_at_deadline, task, connecting, detached)
                 task.add_done_callback(lambda _task: stop.cancel())
+                waiting.add(detached)
             try:
-                await asyncio.wait({task})
+                await asyncio.wait(waiting, return_when=asyncio.FIRST_COMPLETED)
             finally:  # also when this wait is cut too (a connect cancelled twice)
                 if not task.done():  # signalled and still shutting down: the next close() waits for it
                     self._owners_closing.add(task)
@@ -1576,13 +1577,20 @@ class MCPServer(_RunScopedToolSet):
         if self.transport != "stdio" or connecting.stage == "starting":
             task.cancel()
 
-    def _stop_at_deadline(self, task: asyncio.Task, connecting: _Connecting) -> None:
-        """The ``connect_timeout`` deadline of an HTTP connect whose caller was cut (``closed`` set): while the
-        transport starts or its handshake runs, the owner is cancelled, as the timeout does. Once the handshake has
-        ended, the owner is closing the transport, the server's session included (``DELETE``), which a cancel would
-        cut (Bugbot on #345). The transport gives the session its own teardown deadline."""
-        if connecting.stage != "ended":
-            task.cancel()
+    def _stop_at_deadline(self, task: asyncio.Task, connecting: _Connecting, detached: asyncio.Future) -> None:
+        """Release the cancelled caller at its deadline. Leave a DELETE already in progress alone."""
+        if connecting.stage == "ended":
+            return
+        if connecting.pending_http is not None:
+            scope, get_session_id, requests = connecting.pending_http
+            if get_session_id() is None:
+                # The owner gets one shared budget for late headers and DELETE. close() still waits for it.
+                mcp_transport.bound_teardown(scope)
+                if requests is not None:
+                    requests.headers_only = True
+                detached.set_result(None)
+                return
+        task.cancel()  # No transport yet, or the ID is known and we can start DELETE now.
 
     def _read_after_caller_left(self, ready: asyncio.Future) -> None:
         """``ready``'s outcome once its opener has left: a connect error nobody waits for, which asyncio would log as

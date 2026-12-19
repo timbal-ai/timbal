@@ -5695,7 +5695,7 @@ class TestCancelledHttpHandshake:
 
     @staticmethod
     @contextlib.contextmanager
-    def stateful_server(release, hold=10, version=None, *, hold_body=False):
+    def stateful_server(release, hold=10, version=None, *, release_body=None):
         """``version``: the protocol version it answers with (by default the client's own)."""
         import json
         import threading
@@ -5726,8 +5726,7 @@ class TestCancelledHttpHandshake:
                 if body.get("method") != "initialize":
                     return self._empty(202)
                 seen["initialize"].set()  # the session is allocated
-                if not hold_body:
-                    release.wait(hold)  # hold the entire answer, including the session ID
+                release.wait(hold)  # hold the entire answer, including the session ID
                 result = {
                     "protocolVersion": version or body["params"]["protocolVersion"],
                     "capabilities": {"tools": {}},
@@ -5740,8 +5739,8 @@ class TestCancelledHttpHandshake:
                 self.send_header("Content-Length", str(len(out)))
                 self.end_headers()
                 seen["headers"].set()
-                if hold_body:
-                    release.wait(hold)  # the client has the ID but still needs the JSON body
+                if release_body is not None:
+                    release_body.wait(hold)  # the client has the ID but still needs the JSON body
                 with contextlib.suppress(OSError):  # the timeout may have closed the socket
                     self.wfile.write(out)
 
@@ -5752,15 +5751,15 @@ class TestCancelledHttpHandshake:
             yield f"http://127.0.0.1:{server.server_address[1]}/mcp", seen
         finally:
             release.set()
+            if release_body is not None:
+                release_body.set()
             server.shutdown()
             server.server_close()
             thread.join(10)
 
     @pytest.mark.asyncio
     async def test_a_cut_http_handshake_waits_no_longer_than_connect_timeout(self):
-        """The server never answers ``initialize`` and the caller is cut: the cut connect waits for the answer no longer
-        than what is left of ``connect_timeout``, then its owner is cancelled as on the timeout, and ``close()``
-        returns. It waited for the answer for good, holding the connect lock (review on #345)."""
+        """A silent server cannot keep the caller past its deadline or the owner past its cleanup budget."""
         import threading
         import time
 
@@ -5776,6 +5775,7 @@ class TestCancelledHttpHandshake:
                 with pytest.raises(asyncio.CancelledError):
                     await asyncio.wait_for(asyncio.shield(resolving), 10)
                 await asyncio.wait_for(server.close(), 10)
+                assert not server._owners_closing and not seen["deleted"]
                 assert time.monotonic() - started < 8  # the deadline, not the server's 60 s
             finally:
                 release.set()
@@ -5783,11 +5783,8 @@ class TestCancelledHttpHandshake:
                     await asyncio.wait_for(server.close(), 10)
 
     @pytest.mark.asyncio
-    async def test_an_http_handshake_cut_twice_is_still_stopped_at_its_deadline(self, monkeypatch):
-        """As above, and the caller is cut again while the cut connect waits (as an anyio cancel scope does at every
-        await): the owner is still stopped at the deadline, and ``close()`` returns. The second cut skipped the stop and
-        the opener's bookkeeping, leaving an owner waiting for an answer that never comes, which close() could not
-        end (review on #345)."""
+    async def test_an_http_handshake_cut_twice_still_bounds_cleanup(self, monkeypatch):
+        """A second cancellation must not disarm the owner's deadline (review on #345)."""
         import threading
 
         closing, run_session = [], MCPServer._run_session
@@ -5810,7 +5807,7 @@ class TestCancelledHttpHandshake:
                 resolving.cancel()
                 with pytest.raises(asyncio.CancelledError):
                     await asyncio.wait_for(asyncio.shield(resolving), 10)
-                await asyncio.wait_for(asyncio.wait({owner}), 8)  # stopped at the deadline
+                await asyncio.wait_for(asyncio.wait({owner}), 8)
                 assert owner.done()
                 await asyncio.wait_for(server.close(), 10)
             finally:
@@ -5882,6 +5879,32 @@ class TestCancelledHttpHandshake:
             yield stops
         finally:
             del loop.call_at
+
+    @pytest.mark.parametrize("stall_body", [False, True])
+    async def test_cancelled_handshake_deletes_a_session_id_received_after_the_deadline(self, stall_body):
+        import threading
+
+        release = threading.Event()
+        body = threading.Event() if stall_body else None
+        with self.stateful_server(release, release_body=body) as (url, seen), self.deadline_stops() as stops:
+            server = MCPServer(transport="http", url=url, connect_timeout=60)
+            resolving = asyncio.create_task(server.resolve())
+            try:
+                assert await asyncio.to_thread(seen["initialize"].wait, 5)
+                resolving.cancel()
+                await until(lambda: stops, 5)
+                [(handle, stop, args)] = stops
+                handle.cancel()
+                stop(*args)  # The connection deadline expires before the server sends headers.
+                with pytest.raises(asyncio.CancelledError):
+                    await asyncio.wait_for(asyncio.shield(resolving), 5)
+                release.set()
+                await asyncio.wait_for(server.close(), 5)
+                assert seen["deleted"] == ["the-session"]
+                assert not server._owners_closing
+            finally:
+                release.set()
+                await server.close()
 
     @pytest.mark.asyncio
     async def test_a_deadline_after_the_answer_leaves_the_servers_session_to_close(self):
@@ -5957,7 +5980,10 @@ class TestCancelledHttpHandshake:
 
         auth, release = self.holding_delete(), threading.Event()
         version = None if hold_body else "1999-01-01"
-        with self.stateful_server(release, version=version, hold_body=hold_body) as (url, seen):
+        body = threading.Event() if hold_body else None
+        if hold_body:
+            release.set()  # send headers immediately
+        with self.stateful_server(release, version=version, release_body=body) as (url, seen):
             server = MCPServer(transport="http", url=url, auth=auth, connect_timeout=timeout)
             resolving = asyncio.create_task(server.resolve())
             try:

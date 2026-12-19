@@ -6,7 +6,7 @@ to send DELETE. Both transports enter and exit the ClientSession in the same tas
 
 import asyncio
 import contextvars
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal
@@ -48,6 +48,8 @@ class _Connecting:
 
     closed: asyncio.Event
     stage: Literal["starting", "up", "ended"] = "starting"
+    # A timed HTTP handshake can finish collecting its session ID within the teardown budget.
+    pending_http: tuple[anyio.CancelScope, Callable[[], str | None], _Requests | None] | None = None
     # A refused HTTP connect still covered by the opener's timeout until that caller leaves.
     teardown: anyio.CancelScope | None = None
 
@@ -90,10 +92,8 @@ async def initialize(transport: str, session: ClientSession) -> None:
     ``connect_timeout``): anyio's process close then waits for the server to exit, which one that ignores stdin
     closing never does (review of the fix for #331).
 
-    HTTP: not cut. The answer carries the session id, which the transport needs to close the server's session on
-    its way out (``DELETE``); cut before it came, that session stayed open on the server (review on #345). A cut
-    HTTP connect waits for the answer for what is left of ``connect_timeout`` (``_open_session``), and without one
-    for as long as it takes, as before."""
+    HTTP needs the session ID to send DELETE. After caller cancellation, a timed handshake can use the
+    cleanup budget to learn the ID (``_stop_at_deadline``). Without a deadline it waits for the answer."""
     connecting = _CONNECTING.get()
     if connecting is None:
         await session.initialize()
@@ -171,7 +171,8 @@ def bound_teardown(scope: anyio.CancelScope | None, timeout: float | None = None
     """Give HTTP shutdown its own deadline, preserving a shorter reset or request deadline."""
     if scope is not None:
         grace = _DELETE_TIMEOUT_S if timeout is None else min(timeout, _DELETE_TIMEOUT_S)
-        scope.deadline = min(scope.deadline, anyio.current_time() + grace)
+        # A connection deadline can fire in a loop callback, outside an AnyIO task.
+        scope.deadline = min(scope.deadline, asyncio.get_running_loop().time() + grace)
 
 
 @asynccontextmanager
@@ -192,8 +193,14 @@ async def connect_http(server: "MCPServer") -> AsyncIterator[ClientSession]:
                 requests = _fail_unanswered(get_session_id)  # before any request goes out
                 # A timed opener owns a refused handshake until it leaves or initialization succeeds.
                 opener = _CONNECTING.get() if server.connect_timeout is not None else None
+                if opener is not None:
+                    opener.pending_http = (transport_scope, get_session_id, requests)
                 try:
                     async with _initialized_session(server, read, write, requests) as session:
+                        if opener is not None:
+                            opener.pending_http = None
+                            if opener.closed.is_set():
+                                raise _HandshakeCut  # A retry may already own the server.
                         opener = None
                         server._get_session_id = get_session_id
                         logger.info("Connected to MCP server via http", url=server.url)
