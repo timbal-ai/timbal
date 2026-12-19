@@ -616,13 +616,13 @@ async def test_an_acknowledgement_spoken_on_its_own_leaves_the_sound_to_the_next
     session._turn_hesitation_due = True
     for segment in segments:
         session._schedule_tts(segment)
-    await session._tts_tail
+    await session._speech.tail
     try:
         assert tts.streams[0].fed == ["Perfecto.", " Eh... tu factura es de cuarenta euros.", segments[2]]
         assert session._turn_hesitations == 1
         assert session._turn_hesitation_due is False
     finally:
-        await session._abort_tts_stream()
+        await session._speech.abort_stream()
 
 
 async def test_a_segment_after_a_comma_gets_the_sound_in_lower_case():
@@ -631,11 +631,11 @@ async def test_a_segment_after_a_comma_gets_the_sound_in_lower_case():
     session._turn_hesitation_due = True
     session._schedule_tts("Vale,")
     session._schedule_tts(" te paso con un compañero.")
-    await session._tts_tail
+    await session._speech.tail
     try:
         assert tts.streams[0].fed == ["Vale,", " eh... te paso con un compañero."]
     finally:
-        await session._abort_tts_stream()
+        await session._speech.abort_stream()
 
 
 async def test_the_reply_to_a_goodbye_is_said_clean():
@@ -655,12 +655,12 @@ async def test_only_the_first_segment_of_a_step_is_considered():
     session._turn_hesitation_due = True
     for segment in segments:
         session._schedule_tts(segment)
-    await session._tts_tail
+    await session._speech.tail
     try:
         assert tts.streams[0].fed == ["Eh... son diez con sesenta.", *segments[1:]]
         assert session._turn_hesitations == 1
     finally:
-        await session._abort_tts_stream()
+        await session._speech.abort_stream()
 
 
 @pytest.mark.parametrize("flags", [{"greeting": True}, {"filler": True}, {"idle": True}, {}])
@@ -685,7 +685,7 @@ async def test_a_cut_inside_the_sound_means_no_word_was_heard():
     session = make_session(["hi"], tts=tts, hesitation=ALWAYS)
     session._turn_hesitation_due = True
     session._schedule_tts(text)
-    await session._tts_tail
+    await session._speech.tail
     spoken_bytes = len("Eh... " + text) * 10
     while session._turn_audio_bytes < spoken_bytes:
         await asyncio.sleep(0)
@@ -713,7 +713,7 @@ async def test_a_cut_inside_the_sound_means_no_word_was_heard():
         assert session._unheard_tail == text
         assert session.transcript == []
     finally:
-        await session._abort_tts_stream()
+        await session._speech.abort_stream()
 
 
 def test_a_sound_after_a_tool_call_keeps_the_space_between_the_two_steps():

@@ -1557,7 +1557,7 @@ class TestInterruptionTruncation:
 
         task = asyncio.create_task(tts())
         await asyncio.sleep(0)
-        session._tts_tasks.add(task)
+        session._speech.tasks.add(task)
         session._is_speaking = True
         await session.interrupt()
         assert queued_while_stopping == [0]
@@ -1655,7 +1655,7 @@ class TestInterruptionTruncation:
         rewrite the committed entry in place — append mode would leave the
         full entry plus a duplicate heard-prefix entry. TestModel never
         streams deltas (no pending tail segment), so the window is simulated
-        with a held fake TTS task registered in ``_tts_tasks``."""
+        with a held fake TTS task registered in ``_speech.tasks``."""
 
         class _RaceSession(VoiceSession):
             def __init__(self, *args, **kwargs) -> None:
@@ -1671,7 +1671,7 @@ class TestInterruptionTruncation:
                 # pending segment there until interrupt() cancels it.
                 if self._turn_index == 1 and self._chain_calls == 2:
                     waiter = asyncio.ensure_future(asyncio.Event().wait())
-                    self._tts_tasks.add(waiter)
+                    self._speech.tasks.add(waiter)
                     self.holding.set()
                     try:
                         await waiter
@@ -2488,8 +2488,8 @@ class TestStreamingTTS:
 
         assert len(tts.streams) == 1
         assert tts.streams[0].aborted is True
-        assert session._turn_tts_stream is None
-        assert session._turn_tts_pump is None
+        assert session._speech.stream is None
+        assert session._speech.pump is None
         assert any(isinstance(e, SessionInterrupted) for e in events)
 
     async def test_streaming_tts_feeds_call_recorder(self, tmp_path: Path) -> None:
@@ -3591,7 +3591,7 @@ class TestToolSpeech:
         await asyncio.sleep(0.02)
         await asyncio.wait_for(session.interrupt(), 1)
         assert "Must not be heard." not in tts.synthesized_texts
-        assert not any(not task.done() for task in session._tts_tasks)
+        assert not any(not task.done() for task in session._speech.tasks)
 
     @pytest.mark.parametrize("tool_delay", [0, 0.9])
     async def test_beat_follows_a_filler_spoken_for_the_tool(self, tool_delay):
@@ -3694,7 +3694,7 @@ class TestToolSpeech:
         await asyncio.sleep(0.02)
         await asyncio.wait_for(session.interrupt(), 1)
         assert tts.synthesized_texts == ["One moment."]
-        assert not any(not task.done() for task in session._tts_tasks)
+        assert not any(not task.done() for task in session._speech.tasks)
 
     async def test_filler_cut_by_a_hangup_leaves_no_beat_before_the_farewell(self):
         started = asyncio.Event()
@@ -4033,7 +4033,7 @@ class TestLeakedVoiceDigits:
         pending = ""
         for chunk in ["Let me check.", *digits, " Done."]:
             pending += chunk
-            segment = _flush_segment(pending, first_segment=not session._turn_tts_scheduled_text)
+            segment = _flush_segment(pending, first_segment=not session._speech.scheduled)
             if segment:
                 session._schedule_tts(segment)
                 pending = pending[len(segment) :]
@@ -4054,6 +4054,29 @@ class TestLeakedVoiceDigits:
         await session._await_tts_chain()
         spoken = "".join(tts.streams[0].fed if streaming else tts.synthesized_texts)
         assert spoken == "1. Sample"
+
+    @pytest.mark.parametrize("streaming", [False, True])
+    async def test_deferred_speech_keeps_segment_context_and_order(self, streaming):
+        from timbal.voice.speculative import AudioHold
+
+        tts = StreamingMockTTS() if streaming else MockTTS()
+        session = VoiceSession(
+            agent=Agent(name="desk", model=TestModel()), stt=MockSTT(), tts=tts, turn_detector="heuristic"
+        )
+        hold = session._audio_hold = AudioHold()
+        session._schedule_tts("Checking.")
+        session._schedule_tts("١٢٣٤٥٦٧٨٩٠١٢ [1. Sample](https://example.com)")
+        await session._await_tts_chain()
+        assert not (tts.streams if streaming else tts.synthesized_texts)
+
+        hold.release()
+        await session._flush_speculative_outputs()
+        await session._flush_speculative_outputs()
+        session._schedule_tts(" Done.")
+        await session._await_tts_chain()
+        spoken = [part for stream in tts.streams for part in stream.fed] if streaming else tts.synthesized_texts
+        assert spoken == ["Checking.", " 1. Sample", " Done."]
+        assert "".join(record[0] for record in session._turn_tts_segment_records) == "".join(spoken)
 
     async def test_digits_split_between_stream_delta_and_final_message_never_reach_tts(self):
         from contextlib import aclosing

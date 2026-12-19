@@ -90,7 +90,7 @@ def _quiet_secs(session, grace_secs: float) -> float:
 def _turn_over(session) -> bool:
     """Nothing of the agent's turn is still running, so only playback or the caller can be holding the line."""
     turn = session._current_turn_task
-    return (turn is None or turn.done()) and not session._is_speaking and not session._tts_tasks
+    return (turn is None or turn.done()) and not session._is_speaking and not session._speech.tasks
 
 
 class _Hangup:
@@ -1662,7 +1662,7 @@ class TestHangupCutsToolBeats:
     async def test_a_hangup_after_a_filler_does_not_wait_out_its_beat(self) -> None:
         async def lookup() -> str:
             # Back once the phrase has been said and only its beat is left, waiting.
-            await _until(lambda: "One moment." in tts.synthesized_texts and session._tts_tasks == {session._tts_tail})
+            await _until(lambda: "One moment." in tts.synthesized_texts and session._speech.tasks == {session._speech.tail})
             return "Order 1002 ships tomorrow."
 
         model = _Model(_tool_only("lookup"), _tool_only("end_call", "c2"))
