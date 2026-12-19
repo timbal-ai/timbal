@@ -3302,6 +3302,94 @@ class TestStalePartialSweeper:
 
 
 class TestToolSpeech:
+    async def _run_parallel_reply(self, tools, calls, deltas, **agent_options):
+        from timbal.state.tracing.providers import InMemoryTracingProvider
+        from timbal.types.content import TextContent
+        from timbal.types.events import DeltaEvent, OutputEvent
+        from timbal.types.events.delta import Text, TextDelta
+        from timbal.types.message import Message
+
+        batches = []
+
+        class MixedAgent(Agent):
+            async def __call__(self, **kwargs):
+                async with aclosing(super().__call__(**kwargs)) as source:
+                    async for event in source:
+                        if not isinstance(event, OutputEvent) or event.path != "desk.llm":
+                            yield event
+                            continue
+                        # Only part of the batch may stream, under item ids instead of final call ids.
+                        if event.output.stop_reason == "tool_use":
+                            items = [Text(id="t", text="Checking"), *deltas]
+                        else:
+                            items = [Text(id="t", text="Both"), TextDelta(id="t", text_delta=" orders")]
+                        for item in items:
+                            yield DeltaEvent(run_id=event.run_id, path=event.path, call_id=event.call_id, item=item)
+                        yield event
+                        # Observe before tool start and after both results, before turn cleanup.
+                        batches.append((dict(session._turn_open_tools), session._interruptions_suppressed()))
+
+        preamble = Message(
+            role="assistant",
+            content=[TextContent(text="Checking now."), *calls],
+            stop_reason="tool_use",
+        )
+        model = TestModel(responses=[preamble, "Both orders shipped."])
+        agent = MixedAgent(
+            name="desk", tools=tools, model=model, tracing_provider=InMemoryTracingProvider, **agent_options
+        )
+        stt = MockSTT([TranscriptEvent(type="committed", text="Check both orders")])
+        tts = MockTTS()
+        session = VoiceSession(agent=agent, stt=stt, tts=tts, turn_detector="heuristic")
+        events = await _collect_events(session)
+
+        expected = "Checking now. Both orders shipped."
+        assert "".join(e.text for e in events if isinstance(e, AgentTextDelta)) == expected
+        assert [e.text for e in events if isinstance(e, AgentTextDone)] == [expected]
+        assert "".join(tts.synthesized_texts) == expected
+        assert [e.text for e in session.transcript if e.role == "assistant"] == [expected]
+        return batches
+
+    @pytest.mark.parametrize("streamed_ids", [("fc_a",), ("fc_a", "fc_b"), pytest.param(("b",), id="only-second-id")])
+    async def test_reply_joins_partial_text_and_parallel_calls_once(self, streamed_ids):
+        from timbal.types.content import ToolUseContent
+        from timbal.types.events.delta import ToolUse
+
+        async def lookup() -> str:
+            return "shipped"
+
+        calls = [ToolUseContent(id=i, name="lookup", input={}) for i in ("a", "b")]
+        deltas = [ToolUse(id=i, name="lookup") for i in streamed_ids]
+        batches = await self._run_parallel_reply([lookup], calls, deltas)
+        assert batches == [({"lookup": 2}, False), ({}, False)]
+
+    async def test_parallel_dispatch_protects_the_right_tool_until_completion(self):
+        from timbal import Tool
+        from timbal.types.content import ToolUseContent
+        from timbal.types.events.delta import ToolUse
+
+        async def reserve() -> str:
+            return "reserved"
+
+        async def lookup() -> str:
+            return "shipped"
+
+        tools = [
+            Tool(handler=reserve, defer_loading=True, interruption_mode="disable_during_tool"),
+            Tool(handler=lookup, defer_loading=True),
+        ]
+        calls = [
+            ToolUseContent(id="a", name="call_tool", input={"name": "reserve", "arguments": {}}),
+            ToolUseContent(id="b", name="call_tool", input={"name": "lookup", "arguments": {}}),
+        ]
+        # Only the second target is known before the final message. Both IDs change.
+        deltas = [
+            ToolUse(id="fc_1", name="call_tool"),
+            ToolUse(id="fc_2", name="call_tool", input='{"name":"lookup","arguments":{}}'),
+        ]
+        batches = await self._run_parallel_reply(tools, calls, deltas, tool_search="dispatch")
+        assert batches == [({"reserve": 1, "lookup": 1}, True), ({}, False)]
+
     @pytest.mark.parametrize("streamed", [False, True])
     @pytest.mark.parametrize("prefix", ["Checking...", "Checking…", "Let me check that for you."])
     async def test_tool_runs_before_pre_tool_synthesis_finishes(self, streamed, prefix):
