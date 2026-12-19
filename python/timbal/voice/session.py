@@ -110,6 +110,7 @@ from .config import (
 from .entity_patience import (
     FLUX_PATIENCE_EOT_THRESHOLD,
     apply_entity_patience,
+    ends_in_number,
     entity_capture,
     entity_capture_with_held,
     repeats_held,
@@ -2659,6 +2660,7 @@ class VoiceSession:
         # for one it dropped (an acknowledgement over the reply, an echo, a late twin), whose words are kept
         # in ``_dropped_commit_text``: they are in no transcript row.
         self._taken_commit_at: float = 0.0
+        self._taken_commit_segment = ""
         self._dropped_commit_text = ""
         self._partials_since_last_commit: int = 0
         self._last_partial_at: float = 0.0
@@ -3481,6 +3483,7 @@ class VoiceSession:
     def _stamp_taken_commit(self) -> None:
         """Stamp a commit the session takes as caller speech: a turn, a hold, a confirmed speculative turn."""
         self._last_commit_at = self._taken_commit_at = self._event_stamp()
+        self._taken_commit_segment = self._caller_commit_text
 
     def _event_stamp(self) -> float:
         """``time.monotonic()`` for a caller event (commit, partial), strictly after the previous stamp.
@@ -5119,6 +5122,31 @@ class VoiceSession:
             and self._endpointer.speech_secs_in_window(window) == 0
         )
 
+    def _is_replayed_commit_tail(self, text: str) -> bool:
+        """A stranded caption repeats the final segment of a merged turn on a silent mic.
+
+        Scribe replayed "Enviaments a Girona" after the answer started. A shorter replay
+        ("Enviaments") was dropped in between, so measure silence from the taken turn,
+        not from that drop. Only the watchdog skips recovery. Provider finals still count.
+        """
+        if not self._vad_evidence or self._endpointer is None or self._held_user_text is not None:
+            return False
+        window = time.monotonic() - self._taken_commit_at
+        if not self._taken_commit_at or not 0 < window <= self.MAX_HALLUCINATION_LOOKBACK_SECS:
+            return False
+        words = _spoken_words(text)
+        if len(words) < 3 or words != _spoken_words(self._taken_commit_segment):
+            return False
+        if not all(word.isalpha() for word in words) or ends_in_number(text) or entity_capture(text) is not None:
+            return False
+        last = next((row.text for row in reversed(self._transcript) if row.role == "user"), "")
+        original = _spoken_words(last)
+        return (
+            len(original) > len(words)
+            and original[-len(words) :] == words
+            and self._endpointer.speech_secs_in_window(window) == 0
+        )
+
     def _partial_extends_consumed(self, text: str) -> bool:
         """A trailing caption of a commit we already handled, not new speech."""
         consumed = self._consumed_utterance
@@ -5190,6 +5218,9 @@ class VoiceSession:
                     continue
                 self._stale_commit_sent_at = self._event_stamp()
                 stranded = self._latest_partial_text
+                if self._is_replayed_commit_tail(stranded):
+                    logger.debug("stt_stale_partial_tail_skipped")
+                    continue
                 # INFO on purpose: this is the only trace that a transcript was
                 # rescued from a provider that silently refused to commit.
                 logger.info("stt_stale_partial_commit", stale_secs=round(stale_secs, 1), mic_quiet=mic_quiet)

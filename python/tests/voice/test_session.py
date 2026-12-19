@@ -2855,6 +2855,42 @@ class _StuckPartialSTT(DelayedMockSTT):
 
 
 class TestStalePartialSweeper:
+    @pytest.mark.parametrize("dropped_prefix", [False, True])
+    async def test_watchdog_does_not_rescue_the_last_segment_of_a_merged_turn(
+        self, dropped_prefix: bool, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Scribe repeated the last segment after the merged question was already answered."""
+        session, stt, _ = _make_session()
+        _arm_vad(session, _FakeEndpointer(0.0))
+        session._caller_commit_text = "Enviaments a Girona."
+        session._stamp_taken_commit()
+        session._taken_commit_at = session._last_commit_at = time.monotonic() - 2
+        session._transcript.extend(
+            [
+                TranscriptEntry(role="user", text="Em podeu dir si. Feu amb Enviaments a Girona."),
+                TranscriptEntry(role="assistant", text="No ho veig aquí."),
+            ]
+        )
+        if dropped_prefix:
+            # In the recording the watchdog first tried the one-word partial. It was ignored as noise.
+            session._caller_commit_text = "Enviaments"
+            session._settle_consumed_commit("Enviaments")
+        session._latest_partial_text = "Enviaments a Girona"
+        session._last_partial_at = session._event_stamp()
+        session._stale_partial_poll_secs = 0
+        request = AsyncMock()
+        monkeypatch.setattr(stt, "commit", request)
+
+        async with asyncio.timeout(2):
+            sweeper = asyncio.create_task(session._sweep_stale_partials())
+            try:
+                while session._stale_commit_sent_at < session._last_partial_at:
+                    await asyncio.sleep(0)
+                request.assert_not_awaited()
+            finally:
+                sweeper.cancel()
+                await sweeper
+
     @pytest.mark.parametrize(
         ("words", "late", "speech", "skip"),
         [
@@ -2906,6 +2942,55 @@ class TestStalePartialSweeper:
         elif reason == "hold":
             session._held_user_text = words
         assert not session._is_clipped_replay("Obriu els diumeng")
+
+    @pytest.mark.parametrize(
+        ("segment", "partial"),
+        [
+            ("Shipping to London?", "Shipping to London"),
+            ("Envíos a Girona.", "¿Envíos a Girona?"),
+            ("Enviaments a Girona.", "Enviaments a Girona"),
+        ],
+    )
+    def test_silent_merged_tail_needs_the_same_turn_and_reliable_vad(self, segment: str, partial: str) -> None:
+        session, _, _ = _make_session()
+        _arm_vad(session, _FakeEndpointer(0.0))
+        session._caller_commit_text = segment
+        session._stamp_taken_commit()
+        session._taken_commit_at = time.monotonic() - 0.5
+        session._transcript.append(TranscriptEntry(role="user", text=f"Hello. {segment}"))
+        assert session._is_replayed_commit_tail(partial)
+        assert not session._is_replayed_commit_tail(partial + " tomorrow")
+        session._held_user_text = "Hello."
+        assert not session._is_replayed_commit_tail(partial)
+        session._held_user_text = None
+        session._vad_evidence = False
+        assert not session._is_replayed_commit_tail(partial)
+        session._vad_evidence = True
+        session._taken_commit_at = time.monotonic() - 4.0
+        assert not session._is_replayed_commit_tail(partial)
+
+    @pytest.mark.parametrize(
+        ("prefix", "segment", "partial", "speech"),
+        [
+            ("Can you check", "shipping to London?", "Shipping to London", 0.032),
+            ("Can you check", "shipping to London?", "Shipping to London", None),
+            ("", "Shipping to London?", "Shipping to London", 0.0),
+            ("Can you check", "shipping to London?", "Shipping to York", 0.0),
+            ("Can you check", "shipping to London?", "to London", 0.0),
+            ("Can you check", "order number 1003?", "Order number 1003", 0.0),
+            ("The number is", "one two three", "one two three", 0.0),
+        ],
+    )
+    def test_keep_rescuing_real_repeats_revisions_and_numbers(
+        self, prefix: str, segment: str, partial: str, speech: float | None
+    ) -> None:
+        session, _, _ = _make_session()
+        _arm_vad(session, _FakeEndpointer(speech))
+        session._caller_commit_text = segment
+        session._stamp_taken_commit()
+        session._taken_commit_at = time.monotonic() - 0.5
+        session._transcript.append(TranscriptEntry(role="user", text=f"{prefix} {segment}"))
+        assert not session._is_replayed_commit_tail(partial)
 
     async def test_stuck_partial_is_force_committed(self) -> None:
         agent = Agent(name="t", model=TestModel(responses=["ok"]), tools=[])
