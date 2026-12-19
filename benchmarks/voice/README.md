@@ -114,6 +114,16 @@ uv run python benchmarks/voice/bench_cpu.py --detector provider \
 ```
 
 The benchmark uses in-memory tracing and feeds each session 20 ms frames in real time.
+It starts the sessions together by default. To spread 16 callers over Turn Mini's 160 ms step,
+run the same command a second time with `--stagger-ms 10`. Settling starts after the last launch.
+Compare the two workloads separately. A `local_streaming` run with a missing or failed Turn Mini
+stream cannot establish capacity.
+
+```sh
+uv run python benchmarks/voice/bench_cpu.py --detector local_streaming --sessions 16
+uv run python benchmarks/voice/bench_cpu.py --detector local_streaming --sessions 16 --stagger-ms 10
+```
+
 A load fails if no turn produces audio, p99 event-loop lag exceeds 20 ms, frames stay late,
 or the SDK's p95 time to first audio exceeds its budget.
 

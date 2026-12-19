@@ -3,7 +3,7 @@
 import asyncio
 
 import pytest
-from timbal import Agent, FallbackModel
+from timbal import Agent, FallbackModel, Tool
 from timbal.core.llm import router
 from timbal.core.test_model import TestModel
 from timbal.state import get_run_context
@@ -47,6 +47,22 @@ async def collect_llm(agent, **kwargs):
     assert trace[event.call_id].metadata == event.metadata
     assert trace[event.parent_call_id].metadata["context_measurement"]["model_api"] == event.metadata["model_api"]
     return event
+
+
+@pytest.mark.usefixtures("provider_streams")
+async def test_agents_share_only_the_router_schema():
+    first = Agent(name="one", model="openai/one", temperature=0.2)
+    second = Agent(name="two", model="openai/two", temperature=0.8)
+    a, b = await asyncio.gather(collect_llm(first), collect_llm(second))
+    assert first._llm.params_model is second._llm.params_model
+    assert [a.metadata["model_name"], b.metadata["model_name"]] == ["one", "two"]
+    assert [a.input["temperature"], b.input["temperature"]] == [0.2, 0.8]
+
+    def word_count(text: str) -> int:
+        return len(text.split())
+
+    custom = Tool(name="llm", handler=word_count)
+    assert set(custom.params_model.model_fields) == {"text"}
 
 
 @pytest.mark.parametrize("configured", ["openai/default", FallbackModel("openai/default", "google/backup")])

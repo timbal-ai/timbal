@@ -77,6 +77,18 @@ class TestLinearResampler:
         np.testing.assert_allclose(parts, whole, atol=1e-6)
         assert abs(len(whole) - 16_000) <= 1
 
+    @pytest.mark.parametrize("stride", [2, 3, 6])
+    def test_integer_downsampling_preserves_filter_and_phase(self, stride: int) -> None:
+        rate = 16_000 * stride
+        resample = _LinearResampler(rate, 16_000)
+        reference = _LinearResampler(rate, 16_000)
+        signal = np.random.default_rng(42).standard_normal(4097).astype(np.float32)
+        # Some chunks end before the next output, and only the filter sees those samples.
+        chunks = np.split(signal, [1, 2, 3, 4, 17, 319, 320, 960, 1024, 2047])
+        filtered = np.concatenate([reference._low_pass(chunk) for chunk in chunks])
+        actual = np.concatenate([resample(chunk) for chunk in chunks])
+        np.testing.assert_array_equal(actual, filtered[::stride])
+
     def test_identity_at_16k(self) -> None:
         x = np.arange(10, dtype=np.float32)
         assert _LinearResampler(16_000, 16_000)(x) is x
@@ -323,9 +335,10 @@ class TestTurnMiniStream:
         assert await read is None
         await stream.close()
 
-    def test_odd_length_chunks_keep_the_samples_aligned(self) -> None:
+    @pytest.mark.parametrize("rate", [16_000, 48_000])
+    def test_odd_length_chunks_keep_the_samples_aligned(self, rate: int) -> None:
         pcm = _pcm(np.linspace(-0.5, 0.5, 1_001))
-        whole, split = TurnMiniStream(FakeStepModel(), 16_000), TurnMiniStream(FakeStepModel(), 16_000)
+        whole, split = TurnMiniStream(FakeStepModel(), rate), TurnMiniStream(FakeStepModel(), rate)
         whole.push(pcm)
         for a, b in ((0, 3), (3, 4), (4, 1_001), (1_001, len(pcm))):
             split.push(pcm[a:b])

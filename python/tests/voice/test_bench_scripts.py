@@ -53,6 +53,41 @@ def backchannel() -> ModuleType:
 
 
 class TestVoiceCpuBench:
+    @pytest.mark.parametrize("stagger_ms", [0, 10])
+    async def test_starts_use_one_clock(self, monkeypatch, stagger_ms):
+        bench = _load("bench_cpu")
+        starts = []
+        now = 0.0
+
+        def start():
+            nonlocal now
+            starts.append(now)
+            now += 0.002  # work between launches
+
+        async def sleep(delay):
+            nonlocal now
+            assert stagger_ms
+            now += delay
+
+        monkeypatch.setattr(bench, "time", SimpleNamespace(perf_counter=lambda: now))
+        monkeypatch.setattr(bench, "asyncio", SimpleNamespace(sleep=sleep))
+        await bench._start_sessions([SimpleNamespace(start=start) for _ in range(3)], stagger_ms)
+        assert starts == pytest.approx([0, 0.010, 0.020] if stagger_ms else [0, 0.002, 0.004])
+
+    @pytest.mark.parametrize("available", [None, False, True])
+    async def test_streaming_benchmark_needs_live_audio_scoring(self, available):
+        from unittest.mock import AsyncMock
+
+        bench = _load("bench_cpu")
+        detector = bench.StreamingAudioTurnDetector()
+        if available is not None:
+            detector._stream = SimpleNamespace(available=available)
+        session = SimpleNamespace(turn_detector=detector, close=AsyncMock())
+        window = bench.Window()
+        await bench.SessionRunner(session, b"", window).stop()
+        assert window.errors == ([] if available else ["Turn Mini unavailable during local_streaming benchmark"])
+        session.close.assert_awaited_once()
+
     def test_a_silent_run_cannot_define_capacity(self):
         bench = _load("bench_cpu")
         rung = bench.Rung(

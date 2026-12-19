@@ -21,8 +21,10 @@ Concretely, per session, *inline on the event loop*:
   only").
 * Per-chunk bookkeeping: detector buffer append, STT socket write.
 
-And *off* the loop, in the default executor: Smart Turn (~50-100ms) and Namo,
-once per utterance boundary rather than per frame.
+The default executor runs Smart Turn and Namo at utterance boundaries.
+With local_streaming, Turn Mini runs every 160 ms and during pauses. Simultaneous
+starts can put every caller's model step in the same burst. Use --stagger-ms
+to measure a separate workload with calls arriving at different times.
 
 That shape is why one scalar is suspect. The inline work scales with the *event
 loop*, and a worker has exactly one — so handing a single-worker process four
@@ -48,6 +50,7 @@ Usage::
 
     uv run python benchmarks/voice/bench_cpu.py --quick
     uv run python benchmarks/voice/bench_cpu.py --detector local --recording
+    uv run python benchmarks/voice/bench_cpu.py --detector local_streaming --sessions 16 --stagger-ms 10
     uv run python benchmarks/voice/bench_cpu.py --sessions 8   # one data point
 
 The honest number needs a cgroup, because ``auto`` sizes from the quota::
@@ -96,6 +99,7 @@ from timbal.voice import (  # noqa: E402
     VoiceSession,
 )
 from timbal.voice.metrics import TurnMetricsEvent  # noqa: E402
+from timbal.voice.turn_detection import StreamingAudioTurnDetector  # noqa: E402
 
 SAMPLE_RATE = 16_000
 FRAME_SECS = 0.02
@@ -430,6 +434,12 @@ class SessionRunner:
         self._task = asyncio.create_task(self._consume())
 
     async def stop(self) -> None:
+        # A live call can fall back to text. That would understate the cost of streaming inference.
+        detector = self.session.turn_detector
+        if isinstance(detector, StreamingAudioTurnDetector):
+            stream = detector._stream
+            if stream is None or not stream.available:
+                self._w.errors.append("Turn Mini unavailable during local_streaming benchmark")
         self._stop.set()
         with contextlib.suppress(Exception):
             await self.session.close()
@@ -441,6 +451,15 @@ class SessionRunner:
 # ---------------------------------------------------------------------------
 # One rung of the ramp
 # ---------------------------------------------------------------------------
+
+
+async def _start_sessions(runners: list[SessionRunner], stagger_ms: float) -> None:
+    # Use one clock so startup work can't accumulate between successive callers.
+    start = time.perf_counter()
+    for i, runner in enumerate(runners):
+        if i and stagger_ms:
+            await asyncio.sleep(max(0.0, start + i * stagger_ms / 1000 - time.perf_counter()))
+        runner.start()
 
 
 async def measure(args: argparse.Namespace, sessions: int, pcm: bytes) -> Rung:
@@ -460,8 +479,7 @@ async def measure(args: argparse.Namespace, sessions: int, pcm: bytes) -> Rung:
 
     window = Window()
     runners = [SessionRunner(build_session(args, i, recording_dir), pcm, window) for i in range(sessions)]
-    for r in runners:
-        r.start()
+    await _start_sessions(runners, args.stagger_ms)
 
     # Let every session get through connect + greeting + a first turn before
     # anything counts.
@@ -600,6 +618,7 @@ def report(args: argparse.Namespace, rungs: list[Rung], latency_ms: float | None
 
     return {
         "detector": args.detector,
+        "stagger_ms": args.stagger_ms,
         "tracing": "in_memory",
         "vad": not args.no_vad,
         "recording": bool(args.recording),
@@ -650,7 +669,10 @@ async def main() -> None:
     # `heuristic`/`provider`/`raw` expose no EOU model, so the session logs
     # `vad_endpointing_unavailable` and skips the inline per-32ms VAD entirely.
     # Those modes are a real deployment shape, just a much cheaper one.
-    p.add_argument("--detector", default="lexical", help="lexical | local | heuristic | provider | raw")
+    p.add_argument(
+        "--detector", default="lexical", help="lexical | local | local_streaming | heuristic | provider | raw"
+    )
+    p.add_argument("--stagger-ms", type=float, default=0.0, help="Gap between session starts in ms (default 0).")
     p.add_argument("--no-vad", action="store_true", help="Disable the Silero endpointer.")
     p.add_argument("--recording", action="store_true", help="Enable inline MP3 recording.")
     p.add_argument("--recording-dir", default=None)
@@ -674,6 +696,8 @@ async def main() -> None:
     p.add_argument("--quick", action="store_true", help="Shorter rungs, lower ceiling.")
     p.add_argument("--json", default=None, help="Write the full result to this path.")
     args = p.parse_args()
+    if not math.isfinite(args.stagger_ms) or args.stagger_ms < 0:
+        p.error("--stagger-ms must be finite and nonnegative")
 
     # Nothing configures structlog in a standalone script, so it defaults to
     # printing every debug line — which at n=48 is both unreadable and real
@@ -692,7 +716,7 @@ async def main() -> None:
     print(  # noqa: T201
         f"voice session CPU bench — detector={args.detector} "
         f"vad={'off' if args.no_vad else 'silero'} recording={'on' if args.recording else 'off'} "
-        f"{args.duration:.0f}s/rung"
+        f"stagger={args.stagger_ms:g}ms {args.duration:.0f}s/rung"
     )
     rungs: list[Rung] = []
     latency_ms: float | None = None

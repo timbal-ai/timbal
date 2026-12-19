@@ -278,9 +278,13 @@ class Tool(Runnable):
     @cached_property
     def params_model(self) -> BaseModel:
         """See base class."""
-        params_model_name = self.name.title().replace("_", "") + "Params"
-        params_model = create_model_from_handler(name=params_model_name, handler=self.handler)
-        return params_model
+        if self.name == "llm":
+            from .llm.router import _llm_params_model, _llm_router
+
+            if self.handler is _llm_router:
+                return _llm_params_model()
+        name = self.name.title().replace("_", "") + "Params"
+        return create_model_from_handler(name=name, handler=self.handler)
 
     @override
     @computed_field

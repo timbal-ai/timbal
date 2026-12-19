@@ -168,7 +168,7 @@ class TurnMiniModel(AudioEouModel):
 def _pcm16_to_float(pcm: bytes) -> np.ndarray:
     if len(pcm) % 2:
         pcm = pcm[:-1]
-    return np.frombuffer(pcm, dtype=np.int16).astype(np.float32) / 32768.0
+    return np.multiply(np.frombuffer(pcm, dtype=np.int16), 1 / 32768, dtype=np.float32)
 
 
 _ANTI_ALIAS_HZ = 7_000.0
@@ -199,18 +199,25 @@ class _LinearResampler:
             return x
         buf = np.concatenate([self._history, x])
         self._history = buf[-(_ANTI_ALIAS_TAPS - 1) :]
-        return np.convolve(buf, self._taps, mode="valid").astype(np.float32)
+        return np.convolve(buf, self._taps, mode="valid").astype(np.float32, copy=False)
 
     def __call__(self, x: np.ndarray) -> np.ndarray:
         if self.identity or not x.size:
             return x
-        buf = np.concatenate([self._carry, self._low_pass(x)])
-        last = len(buf) - 1
+        x = self._low_pass(x)
+        if self.ratio.is_integer():
+            # At 48 kHz every third filtered sample lands exactly on the 16 kHz clock.
+            # Keep the phase even when a chunk ends between output samples.
+            start, stride = int(self._next), int(self.ratio)
+            self._next = (start - len(x)) % stride
+            return x[start::stride]
+        x = np.concatenate([self._carry, x])
+        last = len(x) - 1
         n = int(np.floor((last - self._next) / self.ratio + 1e-9)) + 1 if last >= self._next else 0
         positions = self._next + self.ratio * np.arange(n)
-        y = np.interp(positions, np.arange(len(buf)), buf).astype(np.float32)
+        y = np.interp(positions, np.arange(len(x)), x).astype(np.float32)
         self._next = (self._next + self.ratio * n) - last
-        self._carry = buf[-1:]
+        self._carry = x[-1:]
         return y
 
 
@@ -256,12 +263,14 @@ class TurnMiniStream:
     def push(self, pcm: bytes) -> None:
         if not self.available or not pcm:
             return
-        pcm = self._odd + pcm
-        cut = len(pcm) - len(pcm) % 2
-        pcm, self._odd = pcm[:cut], pcm[cut:]
+        if self._odd:
+            pcm, self._odd = self._odd + pcm, b""
+        if len(pcm) % 2:
+            pcm, self._odd = pcm[:-1], pcm[-1:]
         if not pcm:
             return
-        self._buf = np.concatenate([self._buf, self._resample(_pcm16_to_float(pcm))])
+        samples = self._resample(_pcm16_to_float(pcm))
+        self._buf = np.concatenate([self._buf, samples]) if self._buf.size else samples
         if len(self._buf) > self._max_buf:
             # Steps are seconds behind the call (a starved executor, a stalled loop): their scores would describe
             # audio long gone, and trimming the front would pair the state with the wrong samples. Drop the backlog
