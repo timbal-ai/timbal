@@ -16,14 +16,14 @@ def clock(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
 class TestCallerTurn:
     def test_caption_revisions_and_recovery_share_one_order(self, clock: SimpleNamespace) -> None:
         caller = CallerTurn()
-        caller.note_partial("Where is my order", 2.5)
+        assert caller.note_partial("Where is my order", 2.5)
         first = caller.words_at
         assert caller.check_partial() == "Where is my order"
-        caller.note_partial("Where is my order", 2.5)
-        caller.note_partial("Where is my order?", 2.5)
+        assert not caller.note_partial("Where is my order", 2.5)
+        assert not caller.note_partial("Where is my order?", 2.5)
         assert caller.partial_at > caller.checked_at > first
         assert caller.words_at == first
-        caller.note_partial("Where is my order today?", 2.5)
+        assert not caller.note_partial("Where is my order today?", 2.5)
         assert caller.words_at == caller.partial_at > first
         caller.take("Where is my order today?")
         caller.consume("Okay.")
@@ -33,11 +33,11 @@ class TestCallerTurn:
         assert not caller.pending_partial
 
         # A provider final and a trailing caption expire at different times.
-        caller.note_partial("Okay", 2.5)
+        assert not caller.note_partial("Okay", 2.5)
         assert not caller.pending_partial
         clock.now += 2.75
         assert caller.repeats_consumed("Okay")
-        caller.note_partial("Okay", 2.5)
+        assert caller.note_partial("Okay", 2.5)
         assert caller.pending_partial
         assert not caller.repeats_consumed("Okay")
 

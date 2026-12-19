@@ -1112,6 +1112,25 @@ class TestSpeculativeSession:
         user_lines = [row.text for row in session.transcript if row.role == "user"]
         assert user_lines == ["book a table", "Book a table."]
 
+    async def test_replayed_caption_does_not_start_the_next_speech_clock(self) -> None:
+        session, stt, _tts, model = _session(["Thursday."])
+        question = "When is my package arriving?"
+        async with _Drive(session, stt) as drive:
+            await stt.inject(TranscriptEvent(type="committed", text="uh"))
+            await stt.inject(TranscriptEvent(type="partial", text="uh"))
+            await stt.inject(TranscriptEvent(type="partial", text=question))
+            await _until(lambda: session._caller.partial_text == question, timeout=5)
+
+            # The detector saw both captions. Only the question starts the speculation budget.
+            assert session._turn_state().partials_since_last_commit == 2
+            assert session._caller_speech_started_at == session._caller.partial_at
+            await stt.inject(TranscriptEvent(type="eager", text=question))
+            await stt.inject(TranscriptEvent(type="committed", text=question))
+            await _until(lambda: drive.audio(), timeout=5)
+        assert session.speculative_generations_started == 1
+        assert model.call_count == 1
+        assert drive.assistant_text() == "Thursday."
+
     async def test_long_utterance_is_not_speculated(self) -> None:
         session, stt, _tts, model = _session(["Hello."])
         async with _Drive(session, stt) as drive:

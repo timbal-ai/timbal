@@ -5461,7 +5461,7 @@ class VoiceSession:
                         logger.info("stt_partial_initial_silence")
                         continue
                     clobbers = bool(text) and self._partial_clobbers_stranded(text)
-                    self._caller.note_partial("" if clobbers else text, self._stale_partial_commit_secs)
+                    starts_speech = self._caller.note_partial("" if clobbers else text, self._stale_partial_commit_secs)
                     if clobbers:
                         # INFO on purpose: this is the only trace that a real
                         # utterance was kept alive against provider churn.
@@ -5473,7 +5473,7 @@ class VoiceSession:
                     elif text:
                         if self._eou_predictor is not None:
                             self._eou_predictor.note_partial(text)
-                        if self._caller.partial_count == 1:
+                        if starts_speech:
                             self._caller_speech_started_at = self._caller.partial_at
                         if self._speculative_attempt is not None and not transcripts_equivalent(
                             self._speculative_attempt.text, text

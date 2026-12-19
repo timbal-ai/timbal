@@ -94,8 +94,8 @@ class CallerTurn:
             return False
         return _repeats(self.consumed, text)
 
-    def note_partial(self, text: str, replay_window: float) -> None:
-        """A trailing caption can update the display without rearming recovery.
+    def note_partial(self, text: str, replay_window: float) -> bool:
+        """Return whether this caption starts fresh speech. A replay only updates the display.
 
         An unchanged Flux caption refreshes the watchdog, but the latency clock
         starts at the last change of words.
@@ -103,17 +103,18 @@ class CallerTurn:
         # Empty and suppressed captions still count as detector observations.
         self.partial_count += 1
         if not text:
-            return
+            return False
+        starts_speech = False
         if not self.repeats_consumed(text, replay_window):
             self.consumed = ""
             stamp = self.stamp()
-            if not self.pending_partial or (
-                text != self.partial_text and spoken_words(text) != spoken_words(self.partial_text)
-            ):
+            starts_speech = not self.pending_partial
+            if starts_speech or (text != self.partial_text and spoken_words(text) != spoken_words(self.partial_text)):
                 self.words_at = stamp
             self.partial_at = stamp
             self._note_hold_words(text)
         self.partial_text = text
+        return starts_speech
 
     def commit_arrived(self) -> float:
         self.arrived_at = self.stamp()
