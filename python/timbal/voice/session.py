@@ -43,7 +43,6 @@ from datetime import UTC, datetime
 from difflib import SequenceMatcher
 from time import perf_counter_ns
 from typing import TYPE_CHECKING, Any, Literal
-from urllib.parse import urlsplit
 
 import structlog
 from uuid_extensions import uuid7
@@ -79,8 +78,9 @@ from ..types.events.delta import DeltaEvent, Text, TextDelta, ToolUse
 from ..types.message import Message
 from ..utils import dump
 from ._caller_turn import CallerTurn, spoken_words
+from ._heard import UnheardTail
 from ._reply import Reply
-from ._speech import SpeechQueue
+from ._speech import _MD_LINK, SpeechQueue, _strip_markdown
 from ._tasks import reap
 from .adaptive_tempo import CallerPace
 from .audio_tags import AudioTagPolicy, audio_tags_note
@@ -388,29 +388,7 @@ _CLOSING_PUNCTUATION = ".,;:!?…¿¡\"'»”"
 _ANCHOR_WORDS = 4
 
 
-@dataclass
-class _ReplyAsWritten:
-    """An interrupted turn's memory as the model wrote it, kept while its unheard tail may be resumed.
-
-    The truncation rewrote ``ctx``'s root memory (from ``start``) and output to what the caller heard.
-    A resumed tail is heard after all, so the memory is rebuilt from these: the model's messages, cut
-    again to everything heard so far. ``written`` is that slice as the session last wrote it; anything
-    else there now (another turn, a compaction) is not the session's to rewrite.
-    """
-
-    ctx: RunContext
-    start: int
-    originals: list
-    output: Any
-    completed: list
-    iteration_prefix: str
-    assistant_text: str
-    # The reply up to the tail: what had been heard when it was cut.
-    heard_before: str
-    written: list
-
-
-@dataclass
+@dataclass(slots=True)
 class _ResumedTail:
     """The unheard end of a reply, spoken on its own after an acknowledgement.
 
@@ -418,12 +396,17 @@ class _ResumedTail:
     at: a barge-in over it keeps what was heard (``heard``), as for a reply.
     """
 
-    text: str
+    tail: UnheardTail
     baseline: int
     entry: TranscriptEntry
-    reply: _ReplyAsWritten | None
+    estimated_bytes: int
+    complete: bool = False
     record: list | None = None
     heard: str | None = None
+
+    @property
+    def emitted(self) -> int:
+        return int(self.record[1]) if self.record is not None else 0
 
 
 @dataclass(frozen=True)
@@ -626,59 +609,12 @@ def _trace_debug_fields() -> dict[str, Any]:
     return out
 
 
-# Strip markdown formatting before TTS so bold/headers/lists don't get read aloud.
-_MD_BOLD = re.compile(r"\*\*(.+?)\*\*")
-_MD_HEADER = re.compile(r"^#{1,6}\s+", re.MULTILINE)
-# Preserve longer numbers at the start of spoken confirmations, including order IDs and phone numbers.
-_MD_NUMBERED_LIST = re.compile(r"^\d{1,3}\.\s+", re.MULTILINE)
-_MD_BULLET = re.compile(r"^[-*]\s+", re.MULTILINE)
-# A link is said as its words; a bare URL as its domain ("h t t p s colon slash
-# slash…" is never what the caller wants, and dropping it whole leaves "The source
-# is."). ``[warm]``-style delivery tags have no ``(…)`` after them and are left alone.
-_MD_LINK = re.compile(r"\[([^\[\]\n]+)\]\([^)\s]+\)")
-# Trailing punctuation belongs to the sentence, not the URL.
-_BARE_URL = re.compile(r"\(?\bhttps?://[^\s)]*[^\s).,;:!?…]\)?")
-_MD_INLINE_CODE = re.compile(r"`([^`\n]+)`")
 # Stripping runs per TTS segment, so a segment must not end inside a link or a
 # URL: ``https:`` and ``ine.`` end in clause characters and would flush mid-way.
 # Once ``](`` has streamed it is a link, however long its label; before that the
 # label is bounded, so a stray ``[`` cannot hold the reply back.
 _UNFINISHED_LINK_OR_URL = re.compile(r"(?:\[[^\[\]\n]*\]\([^)\s]*|\[[^\[\]\n]{0,60}|\bhttps?:/{0,2}[^\s)]*)$")
-
-
-def _url_domain(match: re.Match[str]) -> str:
-    try:
-        host = urlsplit(match.group(0).strip("()")).hostname or ""
-    except ValueError:
-        return ""
-    return host.removeprefix("www.")
-
-
-# Internal IDs sometimes leak immediately after a sentence/clause terminator.
-# Do not match +/hyphens (phone numbers), whitespace-separated IDs, or decimals.
-_LEAKED_DIGITS = re.compile(r"(?<!\d)([.!?…;:])\d{12,}")
 _TRAILING_DIGITS = re.compile(r"\d+$")
-
-
-# Every substitution above needs a digit, a Markdown marker or a URL. Most spoken segments have none.
-_SPEECH_MARKER = re.compile(r"[#*`\[\d-]|://")
-
-
-def _strip_markdown(text: str, *, previous_text: str = "") -> str:
-    if not _SPEECH_MARKER.search(text):
-        return text
-    # A punctuation-only segment may already have been sent to TTS when the
-    # number arrives. Carry enough raw context to recognize that boundary.
-    prefix = previous_text[-2:]
-    text = _LEAKED_DIGITS.sub(r"\1", prefix + text)[len(prefix) :]
-    text = _MD_BOLD.sub(r"\1", text)
-    text = _MD_HEADER.sub("", text)
-    text = _MD_NUMBERED_LIST.sub("", text)
-    text = _MD_BULLET.sub("", text)
-    text = _MD_LINK.sub(r"\1", text)
-    text = _BARE_URL.sub(_url_domain, text)
-    text = _MD_INLINE_CODE.sub(r"\1", text)
-    return text
 
 
 # TTS flush: send text once a sentence is closed so audio tracks the LLM without
@@ -1822,103 +1758,6 @@ def _hangup_farewell_phrase(language: str | None) -> str:
     return _HANGUP_FAREWELL_BY_LANGUAGE.get(language_key(language), "Goodbye.")
 
 
-def _unheard_suffix(full: str, heard: str) -> str:
-    """The generated reply the playhead did not reach. Empty when nothing remains."""
-    full_text = (full or "").strip()
-    heard_text = (heard or "").strip()
-    if not full_text:
-        return ""
-    if not heard_text:
-        return full_text
-    if full_text.startswith(heard_text):
-        return full_text[len(heard_text) :].strip()
-    return ""
-
-
-def _rewrite_reply_to_heard(
-    root: Any,
-    heard_text: str,
-    *,
-    start: int,
-    completed_replies: list,
-    iteration_prefix: str,
-    assistant_text: str,
-) -> bool:
-    """Rewrite a turn's assistant messages in ``root.memory`` (from ``start``) and its output to ``heard_text``.
-
-    ``completed_replies`` pairs each finished model message with the reply text before it, ``iteration_prefix``
-    is the text before the last iteration, ``assistant_text`` the whole reply. Returns whether anything
-    was rewritten.
-    """
-    # Completed iterations may contain tool_use blocks and must stay in
-    # memory, but only their heard text may survive. ``_append_memory`` runs
-    # ``without_empty_text_blocks()``, which returns a new ``Message`` copy
-    # whenever empty ``TextContent`` blocks were stripped, so match by
-    # identity first and fall back to a reverse text+role cursor over this
-    # turn's slice of ``root.memory``. The last iteration can also be
-    # salvaged by Agent during cancellation before its OutputEvent.
-    completed = {id(message): prefix for message, prefix in completed_replies}
-    remaining_completed = list(completed_replies)
-    rewritten = False
-    last_index = len(root.memory) - 1
-    start_index = min(max(0, start), len(root.memory))
-    for index in range(last_index, start_index - 1, -1):
-        message = root.memory[index]
-        if getattr(message, "role", None) != "assistant":
-            continue
-        text = message.collect_text()
-        if not text:
-            continue
-        if id(message) in completed:
-            prefix = completed[id(message)]
-            for comp_idx in range(len(remaining_completed) - 1, -1, -1):
-                if remaining_completed[comp_idx][0] is message:
-                    remaining_completed.pop(comp_idx)
-                    break
-        elif index == last_index and (not remaining_completed or remaining_completed[-1][1] != iteration_prefix):
-            prefix = iteration_prefix
-            iteration_text = assistant_text[len(prefix) :]
-            if not iteration_text or not (text.startswith(iteration_text) or iteration_text.startswith(text)):
-                continue
-        else:
-            matched_prefix = None
-            for comp_idx in range(len(remaining_completed) - 1, -1, -1):
-                comp_msg, comp_prefix = remaining_completed[comp_idx]
-                if comp_msg.collect_text() == text:
-                    matched_prefix = comp_prefix
-                    remaining_completed.pop(comp_idx)
-                    break
-            if matched_prefix is None:
-                continue
-            prefix = matched_prefix
-        spoken_prefix = _strip_markdown(prefix).strip()
-        spoken_text = _strip_markdown(text).strip()
-        remaining = heard_text
-        if spoken_prefix:
-            remaining = heard_text[len(spoken_prefix) :].lstrip() if heard_text.startswith(spoken_prefix) else ""
-        heard_iteration = remaining[: len(spoken_text)].rstrip()
-        non_text = [c for c in message.content if not isinstance(c, TextContent)]
-        content = [TextContent(text=heard_iteration), *non_text] if heard_iteration else non_text
-        heard_reply = Message(
-            role="assistant",
-            content=content,
-            stop_reason=message.stop_reason,
-            metadata={**message.metadata, "interrupted": True},
-        )
-        # Leave the LLM span's original Message intact for observability.
-        if content:
-            root.memory[index] = heard_reply
-        else:
-            root.memory.pop(index)
-        output = root.output
-        if isinstance(output, Message) and (
-            output is message or (index == last_index and output.collect_text() == text)
-        ):
-            root.output = heard_reply
-        rewritten = True
-    return rewritten
-
-
 def false_interrupt_followup(text: str) -> bool:
     """An empty commit or a pure acknowledgement is not a new request."""
     stripped = (text or "").strip()
@@ -2180,12 +2019,7 @@ class VoiceSession:
         # transcriber reported for an utterance long enough to tell. See ``spoken_language``.
         self._spoken_language_set: str | None = None
         self._spoken_language_heard: str | None = None
-        self._unheard_tail = ""
-        # True only when the tail is the unplayed end of a reply the model
-        # finished. A cancel mid-generation is a fragment, not a script.
-        self._unheard_tail_resumable = False
-        # The truncated reply's memory as written, while its tail may still be resumed.
-        self._unheard_tail_reply: _ReplyAsWritten | None = None
+        self._unheard_tail: UnheardTail | None = None
         # The tail being spoken, until a barge-in cuts it.
         self._resumed_tail: _ResumedTail | None = None
         self._continuation_note = ""
@@ -3868,88 +3702,50 @@ class VoiceSession:
         chosen = model if is_flux_model(model) else DEFAULT_FLUX_MODEL
         return str(chosen).endswith("-multi")
 
-    async def _on_empty_commit(self) -> None:
-        """An empty STT commit is not a new request.
-
-        Speak the unplayed end only when the model had finished that reply.
-        A fragment from a cancelled generation is dropped, so the next real
-        turn cannot recite it.
-        """
-        tail = (self._unheard_tail or "").strip()
-        resumable = bool(tail) and self._unheard_tail_resumable
-        reply, self._unheard_tail_reply = self._unheard_tail_reply, None
-        self._unheard_tail = ""
-        self._unheard_tail_resumable = False
+    def _queue_unheard_tail(self, user_text: str = "") -> bool:
+        """Consume the previous cut once. Only an acknowledgement replays a finished reply."""
+        tail, self._unheard_tail = self._unheard_tail, None
         self._continuation_note = ""
-        if resumable:
-            await self._resume_unheard_tail(tail, reply=reply)
-
-    async def _resume_unheard_tail(self, tail: str, *, reply: _ReplyAsWritten | None = None) -> None:
-        """Speak the cut-off remainder. Does not call the model and does not repeat the heard start.
-
-        What the caller hears of it is theirs as much as the transcript's: ``reply`` (the interrupted
-        turn's memory as written) gets it back, so the next turn's history holds the reply through the
-        tail. A barge-in over the tail keeps only what was heard of it (:meth:`_truncate_resumed_tail`).
-        """
-        text = (tail or "").strip()
-        self._unheard_tail = ""
-        self._unheard_tail_resumable = False
-        self._unheard_tail_reply = None
-        self._continuation_note = ""
-        if not text or self._closed:
-            return
+        if tail is None or not tail.resumable or self._closed or not false_interrupt_followup(user_text):
+            return False
+        text = tail.text
+        # An empty commit skips the normal turn start. Only a new interruption should stop this audio.
+        self._cancel_turn.clear()
         logger.info("unheard_tail_resumed", chars=len(text))
         resumed = _ResumedTail(
-            text=text,
+            tail=tail,
             baseline=self.playback.played_bytes,
             entry=TranscriptEntry(role="assistant", text=text),
-            reply=reply,
+            estimated_bytes=self._turn_audio_bytes - (self._turn_heard_bytes or 0),
         )
         self._resumed_tail = resumed
+        self._is_speaking = True
+        # The next transcript can interrupt this speech, so the STT loop must stay free to read it.
+        self._speech.start(self._play_resumed_tail(resumed))
+        return True
+
+    async def _play_resumed_tail(self, resumed: _ResumedTail) -> None:
+        text = resumed.tail.text
         self._transcript.append(resumed.entry)
-        # Written as said, before it plays: a barge-in over it cuts this back to what was heard.
-        ctx = self._write_heard_reply(resumed, text)
         await self._emit(AgentTextDelta(text=text))
-        await self._speak(text, resumed=True)
-        if ctx is not None:
-            # Shielded: the save finishes even when this task is cancelled meanwhile, and that cancellation goes on.
-            try:
-                await asyncio.shield(self._save_turn_trace(ctx, rewritten=True))
-            except Exception as e:
-                logger.debug("unheard_tail_trace_save_failed", error=str(e))
-        await self._emit(AgentTextDone(text=text if resumed.heard is None else resumed.heard))
-
-    def _write_heard_reply(self, resumed: _ResumedTail, heard_tail: str) -> RunContext | None:
-        """Rebuild the interrupted reply's memory to everything heard: the start, then ``heard_tail``.
-
-        Returns the context whose trace now needs saving, or None when there was nothing to rewrite.
-        """
-        reply = resumed.reply
-        if reply is None:
-            return None
-        ctx = reply.ctx
-        root = ctx.root_span()
-        if ctx is not self._last_run_context or root is None or not isinstance(root.memory, list):
-            return None
-        written = root.memory[reply.start :]
-        if len(written) != len(reply.written) or any(a is not b for a, b in zip(written, reply.written, strict=True)):
-            logger.info("unheard_tail_memory_moved_on", chars=len(resumed.text))
-            return None
-        root.memory[reply.start :] = reply.originals
-        root.output = reply.output
-        heard_tail = heard_tail.strip()
-        if heard_tail != resumed.text:
-            # Cut again: the model's reply up to the last word heard, as a barge-in leaves any reply.
-            _rewrite_reply_to_heard(
-                root,
-                f"{reply.heard_before}{heard_tail}".strip(),
-                start=reply.start,
-                completed_replies=reply.completed,
-                iteration_prefix=reply.iteration_prefix,
-                assistant_text=reply.assistant_text,
-            )
-        reply.written = list(root.memory[reply.start :])
-        return ctx
+        try:
+            await self._speak(text, resumed=resumed)
+            if self._resumed_tail is not resumed:
+                return
+            if resumed.complete:
+                ctx = resumed.tail.restore(self._last_run_context, text)
+            else:
+                # The provider stopped early. Only the emitted prefix could have reached the caller.
+                ctx = self._trim_resumed_tail(resumed, resumed.emitted)
+            if ctx is not None:
+                try:
+                    await asyncio.shield(self._save_turn_trace(ctx, rewritten=True))
+                except Exception as e:
+                    logger.debug("unheard_tail_trace_save_failed", error=str(e))
+        finally:
+            if self._resumed_tail is resumed:
+                self._is_speaking = False
+            await self._emit(AgentTextDone(text=text if resumed.heard is None else resumed.heard))
 
     def _truncate_resumed_tail(self) -> RunContext | None:
         """Align the resumed tail's transcript entry and memory with what the caller heard of it.
@@ -3959,29 +3755,37 @@ class VoiceSession:
         """
         resumed = self._resumed_tail
         self._resumed_tail = None
-        if resumed is None:
+        if resumed is None or resumed.record is None:
+            # Queued but not started. There is no replay caption to clear yet.
             return None
-        # No record yet: cut before any of it was synthesized.
-        total = int(resumed.record[1]) if resumed.record is not None else 0
-        played = max(0, self.playback.played_bytes - resumed.baseline)
-        if resumed.record is not None and played >= total:
-            # Heard to its end: the barge-in is over whatever came after it.
+        emitted = resumed.emitted
+        played = min(emitted, max(0, self.playback.played_bytes - resumed.baseline))
+        if played == emitted and (resumed.complete or resumed.heard is not None):
             return None
-        heard = map_played_bytes_to_text([(str(resumed.record[0]), total)], played) if total else ""
-        resumed.heard = heard
         if self._recorder is not None:
-            self._recorder.drop_agent_tail(total - played)
-        # The tail is the newest thing said: SessionInterrupted describes it.
-        self._last_interruption_heard_text = heard
-        logger.info("unheard_tail_truncation", heard_chars=len(heard), tail_chars=len(resumed.text))
+            self._recorder.drop_agent_tail(emitted - played)
+        ctx = self._trim_resumed_tail(resumed, played)
+        self._last_interruption_heard_text = resumed.heard
+        return ctx
+
+    def _trim_resumed_tail(self, resumed: _ResumedTail, played: int) -> RunContext | None:
+        """Align the transcript and memory after a cut or incomplete synthesis."""
+        total = resumed.emitted
+        if not resumed.complete:
+            # Until synthesis ends, estimate from the first playback. Even a drained buffer is still mid-sentence.
+            total = max(resumed.estimated_bytes, total + 1)
+        heard = map_played_bytes_to_text([(resumed.tail.text, total)], played)
+        resumed.heard = heard
+        logger.info("unheard_tail_truncation", heard_chars=len(heard), tail_chars=len(resumed.tail.text))
         index = next((i for i, e in enumerate(self._transcript) if e is resumed.entry), None)
         if index is not None:
             if heard:
-                self._transcript[index] = TranscriptEntry(role="assistant", text=heard)
-                self._cut_line = (self._transcript[index], resumed.text)
+                resumed.entry = TranscriptEntry(role="assistant", text=heard)
+                self._transcript[index] = resumed.entry
+                self._cut_line = (resumed.entry, resumed.tail.text)
             else:
                 self._transcript.pop(index)
-        return self._write_heard_reply(resumed, heard)
+        return resumed.tail.restore(self._last_run_context, heard) if resumed.emitted else None
 
     def _pure_ack_keeps_the_reply(self, text: str) -> bool:
         """A pure acknowledgement should not cut audio or start a model turn.
@@ -3994,7 +3798,7 @@ class VoiceSession:
         """
         if not false_interrupt_followup(text):
             return False
-        if (self._unheard_tail or "").strip() and self._unheard_tail_resumable:
+        if self._unheard_tail is not None and self._unheard_tail.resumable:
             return False
         if self._assistant_heard_speaking():
             return True
@@ -4361,21 +4165,14 @@ class VoiceSession:
             self._last_assistant_active_at = min(self._last_assistant_active_at, time.monotonic())
             self._audio_plays_until = min(self._audio_plays_until, time.monotonic())
         self._cancel_turn.set()
-        await self._speech.cancel_tasks()
-        self._speech.tail = None
-        # Streaming TTS: closing the context stops generation server-side and
-        # unblocks the pump (which the turn task may be draining right now).
-        await self._speech.abort_stream()
+        stopped_speech = await self._speech.stop()
         if has_turn:
             self._current_turn_task.cancel()
             with contextlib.suppress(Exception):
                 await reap(self._current_turn_task)
             self._rewind_discarded_speculative_head()
-        # Long replies synthesize faster than the WS can drain: dozens of
-        # AudioOutput frames sit in ``_event_queue``. Drop them *before*
-        # SessionInterrupted so the client is not still scheduling backlog PCM
-        # for seconds after a barge-in.
-        if was_active:
+        # Only a wait for a live producer can have put more audio behind the first clear.
+        if was_active and (has_turn or stopped_speech):
             dropped_audio += self._drop_queued_audio_output()
         if was_active and self._turn_finalized_ok and truncate_completed and self._last_interruption_heard_text is None:
             # The turn completed (AgentTextDone emitted, full reply committed to
@@ -5497,7 +5294,7 @@ class VoiceSession:
                     # The STT loop can be busy while the endpointer sends another request. A reply already
                     # queued then neither answers that request nor clears the score that triggered it.
                     if getattr(event, "_created_ns", self._endpoint_commit_sent_ns) < self._endpoint_commit_sent_ns:
-                        await self._on_empty_commit()
+                        self._queue_unheard_tail()
                         continue
                     stamp = self._caller.stamp()
                     if self._commit_asked_at(max(self._caller.arrived_at, self._caller.empty_at), stamp) is not None:
@@ -5509,7 +5306,7 @@ class VoiceSession:
                             self._endpoint_commit_sent_ns = 0
                             self._endpoint_commit_sent_at = None
                     self._caller.empty_at = stamp
-                    await self._on_empty_commit()
+                    self._queue_unheard_tail()
                 elif event.type == "language":
                     self._note_heard_language(event.language, event.text)
         except asyncio.CancelledError:
@@ -5532,6 +5329,9 @@ class VoiceSession:
         if self._current_turn_task is not None and not self._current_turn_task.done():
             with contextlib.suppress(Exception):
                 await reap(self._current_turn_task)
+        # A final acknowledgement can have queued speech without starting a model turn.
+        if self._resumed_tail is not None:
+            await self._speech.wait_for(self._speech.tail)
         await self.close()
 
     def _turn_state(self) -> TurnState:
@@ -6054,18 +5854,7 @@ class VoiceSession:
             # A bridge handed the caller over, or may have: what is said now is for the person, not the agent.
             logger.info("stt_turn_dropped_handed_over", status=self._handover_status, text_preview=final_text[:80])
             return
-        self._continuation_note = ""
-        tail = (self._unheard_tail or "").strip()
-        resumable = bool(tail) and self._unheard_tail_resumable
-        reply, self._unheard_tail_reply = self._unheard_tail_reply, None
-        self._unheard_tail = ""
-        self._unheard_tail_resumable = False
-        # A pure acknowledgement did not ask for anything new, so the unplayed
-        # end of a finished reply is spoken as audio. Any other commit is the
-        # request: the heard prefix is already the history entry, and the
-        # leftover text is not put in the prompt.
-        if resumable and false_interrupt_followup(final_text):
-            await self._resume_unheard_tail(tail, reply=reply)
+        if self._queue_unheard_tail(final_text):
             return
         # A turn of its own: a barge-in over this one is not over the tail.
         self._resumed_tail = None
@@ -8393,9 +8182,7 @@ class VoiceSession:
         reply.phase = "timeout"
         # A deadline can expire while the final drain shields earlier feeds.
         # Stop the whole chain before fallback speech opens another context.
-        await self._speech.cancel_tasks()
-        self._speech.tail = None
-        await self._speech.abort_stream()
+        await self._speech.stop()
         if self._abandon_own_unconfirmed_attempt(reason="turn_timeout"):
             reply.interrupted = True
             reply.phase = "cancelled_during_speculative_timeout"  # reported as interrupted, like any discard
@@ -9811,6 +9598,8 @@ class VoiceSession:
         The share is by characters, like the rest of the mapping, with the
         sound's counted ``SOUND_AUDIO_WEIGHT`` times.
         """
+        if not self._turn_tts_added:
+            return [(text, size) for text, size in self._turn_tts_segment_records]
         segments: list[tuple[str, int]] = []
         for record in self._turn_tts_segment_records:
             text, num_bytes = str(record[0]), int(record[1])
@@ -10396,7 +10185,7 @@ class VoiceSession:
         idle: bool = False,
         hesitated: Hesitated | None = None,
         reply: bool = False,
-        resumed: bool = False,
+        resumed: _ResumedTail | None = None,
     ) -> None:
         """Synthesize ``text`` and emit its audio.
 
@@ -10411,8 +10200,8 @@ class VoiceSession:
         reply of a turn (see :meth:`_voiced`). ``resumed`` marks the resumed
         tail of one: its record is also the tail's, for a barge-in over it.
         """
-        # Model text was already cleaned with its preceding segment in _feed_reply.
-        if not reply:
+        # Both the original reply and its replay were cleaned in context by _feed_reply.
+        if not (reply or resumed):
             text = _strip_markdown(text)
         turnless = greeting or idle
         logger.debug(
@@ -10449,8 +10238,8 @@ class VoiceSession:
             self._idle_record = segment_record
         else:
             self._turn_tts_segment_records.append(segment_record)
-            if resumed and self._resumed_tail is not None:
-                self._resumed_tail.record = segment_record
+            if resumed is not None:
+                resumed.record = segment_record
         voiced = self._voiced(spoken, reply=reply)
         if not voiced.strip():
             return
@@ -10482,6 +10271,8 @@ class VoiceSession:
             )
             await self._emit(SessionError(message=f"TTS failed: {e}"))
         else:
+            if resumed is not None:
+                resumed.complete = bool(resumed.emitted)
             # INFO on purpose: chars-in vs bytes-out is the only signal that
             # catches a TTS provider returning truncated audio (is_final too
             # early) — at ~16kHz PCM expect very roughly >1.5KB per char.
@@ -10541,28 +10332,11 @@ class VoiceSession:
             logger.debug("continue_memory_resave_failed", error=str(e))
 
     def _apply_interruption_truncation(self, ctx: RunContext | None, *, replace_last: bool = False) -> bool:
-        """Align transcript and agent memory with what the user actually *heard*.
+        """Keep the caller's heard prefix in the transcript, root memory and output.
 
-        Returns whether the root span's reply was rewritten (see ``_save_turn_trace``).
-
-        On barge-in the LLM has usually generated (and we may have synthesized)
-        more text than was played. The model call's span keeps the full
-        generation for observability, but:
-
-        * the session transcript gets an assistant entry with the heard prefix
-          (previously interrupted turns recorded no assistant text at all),
-        * the assistant message in the run's memory — what the next turn
-          resolves as conversation history — is replaced by the heard prefix,
-          or dropped entirely if nothing was played. Without this the agent
-          "remembers saying" things that were never spoken, and
-        * the run's output becomes that heard reply too (empty when nothing was
-          played). Both carry ``metadata["interrupted"] = True``.
-
-        Two call sites: the cancelled turn's ``finally`` (mid-generation
-        barge-in, appends the heard prefix) and ``interrupt()`` when the turn
-        already completed but buffered audio was still playing
-        (``replace_last=True`` — the full reply is already committed, so the
-        transcript entry is rewritten in place).
+        A cancelled generation adds a partial line. A completed turn with audio still playing
+        replaces its committed line. The model span always keeps the original generation.
+        Return whether the root needs re-serializing before the trace is saved.
         """
         heard_bytes = self._turn_heard_bytes
         if heard_bytes is None:
@@ -10582,53 +10356,24 @@ class VoiceSession:
             replace_last=replace_last,
             **_trace_debug_fields(),
         )
-        suffix = _unheard_suffix(self._turn_assistant_text, heard_text)
-        self._unheard_tail = suffix
-        self._unheard_tail_reply = None
-        # ``_turn_finalized_ok`` is still this turn's value: True after
-        # AgentTextDone, False when generation was cancelled first.
-        self._unheard_tail_resumable = bool(suffix) and self._turn_finalized_ok
+        tail = UnheardTail.from_playback(segments, heard_text, finished=self._turn_finalized_ok)
+        self._unheard_tail = tail if tail.text else None
 
         if replace_last and self._transcript and self._transcript[-1].role == "assistant":
-            if heard_text:
-                self._transcript[-1] = TranscriptEntry(role="assistant", text=heard_text)
-                self._cut_line = (self._transcript[-1], self._turn_assistant_text)
-            else:
-                self._transcript.pop()
-        elif heard_text:
-            self._transcript.append(TranscriptEntry(role="assistant", text=heard_text))
-            self._cut_line = (self._transcript[-1], self._turn_assistant_text)
+            self._transcript.pop()
+        if heard_text:
+            entry = TranscriptEntry(role="assistant", text=heard_text)
+            self._transcript.append(entry)
+            self._cut_line = (entry, self._turn_assistant_text)
 
-        if ctx is None:
-            return False
-        root = ctx.root_span()
-        if root is None or not isinstance(root.memory, list) or not root.memory:
-            return False
-        start = min(max(0, self._turn_memory_baseline), len(root.memory))
-        originals = list(root.memory[start:])
-        output = root.output
-        rewritten = _rewrite_reply_to_heard(
-            root,
+        return tail.cut_memory(
+            ctx,
             heard_text,
-            start=start,
-            completed_replies=list(self._turn_completed_replies),
+            start=self._turn_memory_baseline,
+            completed=self._turn_completed_replies,
             iteration_prefix=self._turn_iteration_prefix,
             assistant_text=self._turn_assistant_text,
         )
-        if self._unheard_tail_resumable:
-            full = (self._turn_assistant_text or "").strip()
-            self._unheard_tail_reply = _ReplyAsWritten(
-                ctx=ctx,
-                start=start,
-                originals=originals,
-                output=output,
-                completed=list(self._turn_completed_replies),
-                iteration_prefix=self._turn_iteration_prefix,
-                assistant_text=self._turn_assistant_text,
-                heard_before=full[: len(full) - len(suffix)],
-                written=list(root.memory[start:]),
-            )
-        return rewritten
 
     @staticmethod
     async def _save_turn_trace(ctx: RunContext, *, rewritten: bool) -> None:
@@ -10745,19 +10490,15 @@ class VoiceSession:
         queued audio is discarded the same way the client clears its buffer.
         Non-audio events stay in order.
         """
-        kept: list[VoiceSessionEvent | None] = []
+        # Rotate only the original batch. No task can add or consume events during this pass.
+        queue = self._event_queue
         dropped = 0
-        while True:
-            try:
-                event = self._event_queue.get_nowait()
-            except asyncio.QueueEmpty:
-                break
+        for _ in range(queue.qsize()):
+            event = queue.get_nowait()
             if isinstance(event, AudioOutput):
                 dropped += 1
-                continue
-            kept.append(event)
-        for event in kept:
-            self._event_queue.put_nowait(event)
+            else:
+                queue.put_nowait(event)
         return dropped
 
     async def _cleanup(self) -> None:

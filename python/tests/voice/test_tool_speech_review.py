@@ -1,17 +1,19 @@
 """Regression cases from the interruption and tool-boundary review of #231."""
 
 import asyncio
+from copy import copy
 from types import SimpleNamespace
 
 import pytest
 from timbal import Agent
 from timbal.core.test_model import TestModel
+from timbal.state.tracing.providers import InMemoryTracingProvider
 from timbal.types.content import TextContent, ToolUseContent
 from timbal.types.message import Message
 from timbal.voice import VoiceSession
 from timbal.voice.playback import map_played_bytes_to_text
 
-from .test_session import MockSTT, MockTTS, MockTTSStream, StreamingMockTTS
+from .test_session import FakePlaybackTracker, MockSTT, MockTTS, MockTTSStream, StreamingMockTTS
 
 
 def make_session(tts=None, **kwargs):
@@ -114,6 +116,75 @@ async def test_multistep_memory_keeps_only_heard_text_per_iteration(heard_post):
     else:
         assert root.memory[-1] is result
     assert post.collect_text() == "Order has shipped tomorrow.", "LLM span must retain its original output"
+
+
+@pytest.mark.parametrize("played", [0, 400], ids=["before_preamble", "after_preamble"])
+async def test_replay_retries_a_silent_tool_result_before_restoring_it(played):
+    result = "Your order has shipped."
+
+    async def lookup() -> str:
+        return "shipped"
+
+    class SilentResult(MockTTS):
+        async def synthesize(self, text):
+            if text.strip() == result and len(self.synthesized_texts) == 1:
+                self.synthesized_texts.append(text)
+                return
+            async for chunk in super().synthesize(text):
+                yield chunk
+
+    preamble = Message(
+        role="assistant",
+        content=[TextContent(text="Checking. "), ToolUseContent(id="a", name="lookup", input={})],
+        stop_reason="tool_use",
+    )
+    model = TestModel(responses=[preamble, result])
+    agent = Agent(name="desk", model=model, tools=[lookup], tracing_provider=InMemoryTracingProvider)
+    tracker = FakePlaybackTracker()
+    tts = SilentResult(chunk=b"\x00\x01" * 50, num_chunks=4)
+    session = VoiceSession(agent, MockSTT(), tts, playback_tracker=tracker, turn_detector="heuristic", tool_beat_secs=0)
+    await session._run_turn("Where is it?")
+    assert tracker.emitted_bytes == 400
+    tracker.playing, tracker.played = True, played
+    await session.interrupt()
+    tracker.playing = False
+    root = session._last_run_context.root_span()
+    assert root.output.collect_text() == ""
+
+    await session._begin_user_turn("Yeah.", replace_user_entry=False)
+    assert session._speech.tail is not None
+    await session._speech.tail
+    assert tts.synthesized_texts[2:] == [result if played else f"Checking. {result}"]
+    assert tracker.emitted_bytes == 800
+    assert root.output.collect_text() == result
+    assert root.memory[-1].collect_text() == result
+    assert model.call_count == 2
+
+
+async def test_resuming_speech_does_not_overwrite_replaced_memory_with_identical_text():
+    session = make_session()
+    full = "Your order will arrive before noon on Friday."
+    original = Message(role="assistant", content=[TextContent(text=full)])
+    root = SimpleNamespace(memory=[original], output=original)
+    ctx = session._last_run_context = SimpleNamespace(root_span=lambda: root)
+    session._turn_finalized_ok = True
+    session._turn_assistant_text = full
+    session._turn_completed_replies = [(original, "")]
+    session._turn_tts_segment_records = [[full, 100]]
+    session._turn_heard_bytes = 60
+    assert session._apply_interruption_truncation(ctx)
+    assert root.output.collect_text() == "Your order will arrive"
+
+    # Memory compaction replaced the message after the cut. The audio can still resume.
+    replacement = copy(root.memory[-1])
+    assert replacement is not root.memory[-1]
+    root.memory[-1] = root.output = replacement
+    assert session._queue_unheard_tail()
+    assert not session._queue_unheard_tail()
+    await session._speech.tail
+    assert session.tts.synthesized_texts == ["before noon on Friday."]
+    assert root.memory[-1] is root.output is replacement
+    assert original.collect_text() == full
 
 
 async def test_multistep_memory_truncates_cleaned_message_copy_on_barge_in():

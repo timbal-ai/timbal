@@ -27,6 +27,7 @@ from timbal.voice import (
     VoiceSession,
     VoiceSessionEvent,
 )
+from timbal.voice._heard import UnheardTail
 from timbal.voice.eou import AudioEouModel
 
 from .test_predictive_eou import _agent, _stub_tts
@@ -324,8 +325,7 @@ class TestFluxVoteWindow:
         # the window later, while the caller's next words are held.
         session, model = await self._session(monkeypatch)
         session.turn_detector.hold_unfinished_secs = 5.0
-        session._unheard_tail = "and that is all."
-        session._unheard_tail_resumable = True
+        session._unheard_tail = UnheardTail("and that is all.", resumable=True)
         session._push_predict_pcm(THIRD)
         await self._eager(session, "Okay.")
         await session._handle_provider_commit("Okay.")
