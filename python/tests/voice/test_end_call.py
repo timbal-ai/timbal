@@ -45,12 +45,13 @@ COARSE_TICK = 0.1
 def _session_clock(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch) -> None:
     """Every test also runs with the session's clock in coarse ticks, as on Windows with Python 3.11/3.12: a
     caller event in the same tick as the hangup decision must still count as after it (the old strict
-    timestamp comparison hung up on that caller). Only the session module's clock is coarse; asyncio's
+    timestamp comparison hung up on that caller). The caller and session share the coarse clock. Asyncio's
     timers are untouched."""
     if request.param == "coarse_clock":
         coarse = SimpleNamespace(**{name: getattr(time, name) for name in dir(time) if not name.startswith("_")})
         coarse.monotonic = lambda: time.monotonic() // COARSE_TICK * COARSE_TICK
         monkeypatch.setattr(voice_session_module, "time", coarse)
+        monkeypatch.setattr("timbal.voice._caller_turn.time", coarse)
 
 
 def _session_now() -> float:
@@ -680,11 +681,11 @@ class TestEndCall:
         self._arm_grace(session)
         session._transcript.append(TranscriptEntry(role="assistant", text=GOODBYE))
         session._endpointer = _FakeEndpointer(speech_secs=0.4)  # type: ignore[assignment]
-        session._latest_partial_text = "hold on"
-        session._last_partial_at = time.monotonic()
+        session._caller.partial_text = "hold on"
+        session._caller.partial_at = time.monotonic()
         assert session._cancel_hangup_for_speech(0.0, time.monotonic() - 0.2)
-        session._latest_partial_text = "hasta luego"
-        session._last_partial_at = time.monotonic()
+        session._caller.partial_text = "hasta luego"
+        session._caller.partial_at = time.monotonic()
         assert not session._cancel_hangup_for_speech(0.0, time.monotonic() - 0.2)
 
     async def test_vad_after_the_goodbye_cancels_without_a_commit(self) -> None:
@@ -779,14 +780,14 @@ class TestCommitHangup:
 
     async def test_quiet_window_then_requests_hangup(self) -> None:
         session, _stt, _tts = _session(_Model(), hangup_grace_secs=0.2)
-        session._last_commit_at = time.monotonic()
+        session._caller.settled_at = time.monotonic()
         assert await session.commit_hangup() is True
         assert session._end_call_task is not None
 
     async def test_no_goodbye_yet_speaks_a_farewell_and_needs_no_second_window(self) -> None:
         """The tool ran before anything was said: the session says the goodbye, and its window is the only one."""
         session, _stt, _tts = _session(_Model(), hangup_grace_secs=0.2)
-        session._last_commit_at = time.monotonic()
+        session._caller.settled_at = time.monotonic()
         assert session._turn_first_audio_at is None
         assert await session.commit_hangup() is True
         assert session._hangup_farewell_text
@@ -795,7 +796,7 @@ class TestCommitHangup:
 
     async def test_a_goodbye_heard_before_the_window_closes_without_a_second_one(self) -> None:
         session, _stt, _tts = _session(_Model(), hangup_grace_secs=0.2)
-        session._last_commit_at = time.monotonic()
+        session._caller.settled_at = time.monotonic()
         session._turn_first_audio_at = time.monotonic()  # the goodbye of this turn has gone out
         assert await session.commit_hangup() is True
         assert session._end_call_task is not None
@@ -807,10 +808,10 @@ class TestCommitHangup:
 
         async def again() -> None:
             await asyncio.sleep(0.05)
-            session._latest_partial_text = "Alright. Alright."
-            session._last_partial_at = time.monotonic()
+            session._caller.partial_text = "Alright. Alright."
+            session._caller.partial_at = time.monotonic()
 
-        session._last_commit_at = time.monotonic()
+        session._caller.settled_at = time.monotonic()
         asyncio.create_task(again())
         assert await session.commit_hangup() is True
         assert session._end_call_task is not None
@@ -866,7 +867,7 @@ class TestCommitHangup:
         if asked:
             session._transcript.append(TranscriptEntry(role="assistant", text=asked))
         session._active_turn_user_text = text
-        session._last_commit_at = time.monotonic()
+        session._caller.settled_at = time.monotonic()
         assert await session.commit_hangup() is hangs_up
 
     @pytest.mark.parametrize(
@@ -947,7 +948,7 @@ class TestCommitHangup:
     async def test_a_turn_that_closes_on_a_goodbye_hangs_up(self, text: str, hangs_up: bool) -> None:
         session, _stt, _tts = _session(_Model(), hangup_grace_secs=0.05)
         session._active_turn_user_text = text
-        session._last_commit_at = time.monotonic()
+        session._caller.settled_at = time.monotonic()
         assert await session.commit_hangup() is hangs_up
 
     @pytest.mark.parametrize(
@@ -987,7 +988,7 @@ class TestCommitHangup:
         # A filler said while the turn ran is not what the caller answered.
         session._transcript.append(TranscriptEntry(role="assistant", text="Un momento.", filler=True))
         session._active_turn_user_text = text
-        session._last_commit_at = time.monotonic()
+        session._caller.settled_at = time.monotonic()
         assert await session.commit_hangup() is hangs_up
 
     @pytest.mark.parametrize(
@@ -1011,24 +1012,24 @@ class TestCommitHangup:
         session._transcript.append(TranscriptEntry(role="assistant", text=said))
         session._transcript.append(TranscriptEntry(role="user", text=text))
         session._active_turn_user_text = text
-        session._last_commit_at = time.monotonic()
+        session._caller.settled_at = time.monotonic()
         assert await session.commit_hangup() is False
 
     @pytest.mark.parametrize("text", ["Thank you so much.", "Vamos, vámonos.", "Gracias."])
     async def test_thanks_and_vamos_do_not_start_a_hangup(self, text: str) -> None:
         session, _stt, _tts = _session(_Model(), hangup_grace_secs=0.2)
         session._active_turn_user_text = text
-        session._last_commit_at = time.monotonic()
+        session._caller.settled_at = time.monotonic()
         assert await session.commit_hangup() is False
         assert session._end_call_task is None
 
     async def test_a_later_commit_does_not_request_hangup(self) -> None:
         session, _stt, _tts = _session(_Model(), hangup_grace_secs=1.0)
-        session._last_commit_at = time.monotonic()
+        session._caller.settled_at = time.monotonic()
 
         async def retract() -> None:
             await asyncio.sleep(0.05)
-            session._last_commit_at = time.monotonic()
+            session._caller.settled_at = time.monotonic()
 
         asyncio.create_task(retract())
         assert await session.commit_hangup() is False
@@ -1898,10 +1899,10 @@ class TestHangupFillerAndRearm:
 
         async def ack() -> None:
             await asyncio.sleep(0.05)
-            session._latest_partial_text = "Alright."
-            session._last_partial_at = time.monotonic()
+            session._caller.partial_text = "Alright."
+            session._caller.partial_at = time.monotonic()
 
-        session._last_commit_at = time.monotonic()
+        session._caller.settled_at = time.monotonic()
         asyncio.create_task(ack())
         assert await session.commit_hangup() is True
         assert session._end_call_task is not None
@@ -1914,10 +1915,10 @@ class TestHangupFillerAndRearm:
 
         async def retract() -> None:
             await asyncio.sleep(0.05)
-            session._latest_partial_text = text
-            session._last_partial_at = time.monotonic()
+            session._caller.partial_text = text
+            session._caller.partial_at = time.monotonic()
 
-        session._last_commit_at = time.monotonic()
+        session._caller.settled_at = time.monotonic()
         asyncio.create_task(retract())
         assert await session.commit_hangup() is False
         assert session._end_call_task is None
@@ -2010,7 +2011,7 @@ class TestHangupFillerAndRearm:
     async def test_spanish_farewell(self) -> None:
         session, _stt, tts = _session(_Model(), hangup_grace_secs=0.05)
         session.audio_input.language = "es"
-        session._last_commit_at = time.monotonic()
+        session._caller.settled_at = time.monotonic()
         assert await session.commit_hangup() is True
         assert "Adiós." in tts.synthesized_texts
 
@@ -2034,7 +2035,7 @@ class TestHangupFillerAndRearm:
         session.audio_input.language = hint
         if spoken is not None:
             session.set_spoken_language(spoken)
-        session._last_commit_at = time.monotonic()
+        session._caller.settled_at = time.monotonic()
         assert await session.commit_hangup() is True
         assert tts.synthesized_texts == [farewell]
 
@@ -2442,12 +2443,12 @@ class TestHangupFillerAndRearm:
         await stt.inject(TranscriptEvent(type="committed", text="Vale."))
         await _until(
             lambda: (
-                session._consumed_utterance == "Vale."
+                session._caller.consumed == "Vale."
                 or sum(isinstance(e, SessionInterrupted) for e in events) > cuts
                 or session._end_call_task is not None
             )
         )
-        assert session._consumed_utterance == "Vale."
+        assert session._caller.consumed == "Vale."
         assert sum(isinstance(e, SessionInterrupted) for e in events) == cuts
         assert len(model.calls) == calls
         assert not any(e.role == "user" and e.text == "Vale." for e in session.transcript)
@@ -2506,9 +2507,9 @@ class TestHangupFillerAndRearm:
         calls = len(model.calls)
         await stt.inject(TranscriptEvent(type="committed", text="Vale."))
         await _until(
-            lambda: session._consumed_utterance == "Vale." or lookups != ["start"] or session._end_call_task is not None
+            lambda: session._caller.consumed == "Vale." or lookups != ["start"] or session._end_call_task is not None
         )
-        assert session._consumed_utterance == "Vale."
+        assert session._caller.consumed == "Vale."
         assert lookups == ["start"] and len(model.calls) == calls
         tracker.playing = False
         release.set()
@@ -2552,7 +2553,7 @@ class TestHangupFillerAndRearm:
         # Dropped as a backchannel, or a turn whose rearm has run once its reply is out.
         await _until(
             lambda: (
-                session._consumed_utterance == "Vale."
+                session._caller.consumed == "Vale."
                 or session._end_call_task is not None
                 or "De nada." in _texts(events)
             )
@@ -2607,7 +2608,7 @@ class TestHangupFillerAndRearm:
         # Dropped, or a turn whose rearm has run once its reply is out.
         await _until(
             lambda: (
-                session._consumed_utterance == "Vale."
+                session._caller.consumed == "Vale."
                 or session._end_call_task is not None
                 or "Su saldo es de 100 euros." in _texts(events)
             )
@@ -2677,13 +2678,13 @@ class TestHangupFillerAndRearm:
 
     async def test_evolving_ack_partials_do_not_cancel(self) -> None:
         session, _stt, _tts = _session(_Model(), hangup_grace_secs=0.45)
-        session._last_commit_at = time.monotonic()
+        session._caller.settled_at = time.monotonic()
 
         async def partials() -> None:
             await asyncio.sleep(0.02)
             for piece in ("Al", "All", "Alri", "Alright.", "Oka", "Okay.", "By", "Bye bye"):
-                session._latest_partial_text = piece
-                session._last_partial_at = time.monotonic()
+                session._caller.partial_text = piece
+                session._caller.partial_at = time.monotonic()
                 await asyncio.sleep(0.03)
 
         asyncio.create_task(partials())
@@ -2693,14 +2694,14 @@ class TestHangupFillerAndRearm:
     async def test_ack_partial_that_turns_into_a_retract_cancels(self) -> None:
         # The window is long so that returning before it ends proves the cancel, with room for a stalled runner.
         session, _stt, _tts = _session(_Model(), hangup_grace_secs=10.0)
-        session._last_commit_at = time.monotonic()
+        session._caller.settled_at = time.monotonic()
         started = time.monotonic()
 
         async def partials() -> None:
             await asyncio.sleep(0.02)
             for piece in ("Al", "Alright", "Alright, wait, one more thing"):
-                session._latest_partial_text = piece
-                session._last_partial_at = time.monotonic()
+                session._caller.partial_text = piece
+                session._caller.partial_at = time.monotonic()
                 await asyncio.sleep(0.03)
 
         asyncio.create_task(partials())
@@ -2711,13 +2712,13 @@ class TestHangupFillerAndRearm:
     async def test_retract_partial_cancels_before_the_commit(self) -> None:
         # The window is long so that returning before it ends proves the cancel, with room for a stalled runner.
         session, _stt, _tts = _session(_Model(), hangup_grace_secs=10.0)
-        session._last_commit_at = time.monotonic()
+        session._caller.settled_at = time.monotonic()
         started = time.monotonic()
 
         async def partials() -> None:
             await asyncio.sleep(0.04)
-            session._latest_partial_text = "Act"
-            session._last_partial_at = time.monotonic()
+            session._caller.partial_text = "Act"
+            session._caller.partial_at = time.monotonic()
 
         asyncio.create_task(partials())
         assert await session.commit_hangup() is False
@@ -3055,7 +3056,7 @@ class TestHangupEventSequences:
         await stt.inject(TranscriptEvent(type="committed", text="Please hang up."))
         await _until(lambda: results == [True] and session._end_call_task is not None)
         await stt.inject(TranscriptEvent(type="committed", text="Alright."))
-        await _until(lambda: session._consumed_utterance == "Alright.")
+        await _until(lambda: session._caller.consumed == "Alright.")
         tracker.playing = False
         await asyncio.wait_for(call, timeout=5.0)
         assert session.closed
@@ -3063,15 +3064,15 @@ class TestHangupEventSequences:
 
     async def test_grace_expires_on_an_unfinished_ack_partial(self) -> None:
         session, _stt, _tts = _session(_Model(), hangup_grace_secs=0.28)
-        session._last_commit_at = time.monotonic()
+        session._caller.settled_at = time.monotonic()
         started = time.monotonic()
 
         # "Al" stays on the line for 3 s: a window it held open would end only after that, so the bound below
         # tells the two apart with room for a stalled runner.
         async def hold_prefix() -> None:
             while time.monotonic() - started < 3.0:
-                session._latest_partial_text = "Al"
-                session._last_partial_at = time.monotonic()
+                session._caller.partial_text = "Al"
+                session._caller.partial_at = time.monotonic()
                 await asyncio.sleep(0.02)
 
         holding = asyncio.create_task(hold_prefix())
@@ -3088,12 +3089,12 @@ class TestHangupEventSequences:
         session, _stt, _tts = _session(_Model(), hangup_grace_secs=0.3)
         # Stamped the way the session stamps caller events: the "Wait" can come in the same clock tick as the
         # commit (Windows' 15.6 ms before Python 3.13), and a raw ``time.monotonic()`` would then read as not newer.
-        session._last_commit_at = session._event_stamp()
+        session._caller.settled_at = session._caller.stamp()
 
         async def retract() -> None:
             await _until(lambda: session._turn_call_ending.is_set())
-            session._latest_partial_text = "Wait"
-            session._last_partial_at = session._event_stamp()
+            session._caller.partial_text = "Wait"
+            session._caller.partial_at = session._caller.stamp()
 
         retracting = asyncio.create_task(retract())
         assert await session.commit_hangup() is False
@@ -3103,7 +3104,7 @@ class TestHangupEventSequences:
     async def test_a_committed_hangup_ends_the_turn(self) -> None:
         # Guard: a hangup that goes through ends the turn.
         session, _stt, _tts = _session(_Model(), hangup_grace_secs=0.05)
-        session._last_commit_at = time.monotonic()
+        session._caller.settled_at = time.monotonic()
         assert await session.commit_hangup() is True
         assert session._turn_call_ending.is_set()
 
@@ -3115,12 +3116,13 @@ class TestHangupEventSequences:
         manual = SimpleNamespace(**{name: getattr(time, name) for name in dir(time) if not name.startswith("_")})
         manual.monotonic = lambda: now[0]
         monkeypatch.setattr(voice_session_module, "time", manual)
+        monkeypatch.setattr("timbal.voice._caller_turn.time", manual)
         grace = 0.3
         # Playback never plays here, so the farewell is pending only while its TTS task runs: that changes in a
         # done-callback, never between two reads in one step. The real tracker's playback ends on its own clock,
         # which could end it between the audio wait's read and ``counted``'s, counting a look before the window.
         session, _stt, _tts = _session(_Model(), hangup_grace_secs=grace, tracker=FakePlaybackTracker())
-        session._last_commit_at = session._event_stamp()
+        session._caller.settled_at = session._caller.stamp()
         looks = 0
         retracted_since = session._caller_retracted_since
 
@@ -3141,8 +3143,8 @@ class TestHangupEventSequences:
         looked = looks
         await _until(lambda: looks > looked)
         assert not committing.done()
-        session._latest_partial_text = "Wait"
-        session._last_partial_at = session._event_stamp()
+        session._caller.partial_text = "Wait"
+        session._caller.partial_at = session._caller.stamp()
         assert await asyncio.wait_for(committing, timeout=5.0) is False
 
     async def test_streamed_second_goodbye_does_not_play_or_delay_disconnect(self) -> None:
@@ -3513,7 +3515,7 @@ class TestCommittedHangupEndsTheTurn:
         session_ref: list[VoiceSession] = []
 
         async def end_call() -> str:
-            await _until(lambda: session_ref[0]._held_user_text is not None)
+            await _until(lambda: session_ref[0]._caller.held_text is not None)
             return await _committing_end_call()
 
         goodbye = Message(
@@ -3541,7 +3543,7 @@ class TestCommittedHangupEndsTheTurn:
         await stt.inject(TranscriptEvent(type="committed", text="bye"))
         await asyncio.wait_for(call, timeout=3.0)
         assert session.closed
-        assert session._held_user_text is None
+        assert session._caller.held_text is None
         assert len(model.calls) == 1
 
     @pytest.mark.parametrize("merge", [CommitAction.NEW_TURN, CommitAction.HOLD])
@@ -3557,7 +3559,7 @@ class TestCommittedHangupEndsTheTurn:
         session_ref: list[VoiceSession] = []
 
         async def end_call() -> str:
-            await _until(lambda: session_ref[0]._held_user_text is not None)
+            await _until(lambda: session_ref[0]._caller.held_text is not None)
             return await _committing_end_call()
 
         goodbye = Message(
@@ -3588,12 +3590,12 @@ class TestCommittedHangupEndsTheTurn:
         await _until(lambda: session._turn_state().seconds_since_last_commit > detector.CONTINUATION_WINDOW_SECS)
         await stt.inject(TranscriptEvent(type="committed", text="My number is 6 5 5"))
         await _until(lambda: session._hangup_committed and session._end_call_task is not None)
-        assert session._held_user_text == "My number is 6 5 5"
+        assert session._caller.held_text == "My number is 6 5 5"
         tracker.playing = False
         await stt.inject(TranscriptEvent(type="committed", text="Adiós."))
         await asyncio.wait_for(call, timeout=3.0)
         assert session.closed
-        assert session._held_user_text is None
+        assert session._caller.held_text is None
         assert len(model.calls) == 1
 
     async def test_a_held_ack_folded_into_an_ack_over_the_reply_is_dropped(self) -> None:
@@ -3607,14 +3609,14 @@ class TestCommittedHangupEndsTheTurn:
 
         session, _stt, _tts = _session(_Model())
         session.turn_detector = FoldingDetector()
-        session._held_user_text = "Yeah."
-        session._hold_armed_timeout_secs = 30.0
+        session._caller.held_text = "Yeah."
+        session._caller.hold_timeout = 30.0
         session._is_speaking = True
         assert session._pure_ack_keeps_the_reply("Yeah. Okay.")
         await session._handle_committed("Okay.")
         assert session._current_turn_task is None
-        assert session._held_user_text is None
-        assert session._hold_armed_timeout_secs is None
+        assert session._caller.held_text is None
+        assert session._caller.hold_timeout is None
         assert not session._caller_commit_undecided()
 
     async def test_a_retract_after_the_commit_continues_from_the_tool_result(self) -> None:
@@ -3793,7 +3795,7 @@ class TestAReplyLeftWhileTheCallEnds:
         sent = time.monotonic()
         await stt.inject(TranscriptEvent(type="partial", text=partial))
         await stt.inject(TranscriptEvent(type="committed", text=final))
-        await _until(lambda: session._dropped_commit_text == final and not session._caller_commit_undecided())
+        await _until(lambda: session._caller.dropped_text == final and not session._caller_commit_undecided())
         tracker.playing = False
         return session, stt, events, call, sent
 
@@ -4003,7 +4005,7 @@ class TestAReplyLeftWhileTheCallEnds:
         await _until(lambda: session._end_call_task is not None and GOODBYE in _texts(events))
         await _until(lambda: not session._is_speaking and not session._active_turn_user_text)
         await stt.inject(TranscriptEvent(type="partial", text="okay so"))
-        await _until(lambda: session._latest_partial_text == "okay so")
+        await _until(lambda: session._caller.partial_text == "okay so")
         tracker.playing = False
         await session._maybe_start_speculative("okay so", source="smart_turn")
         await _until(lambda: session._speculative_attempt is not None and session._is_speaking)
@@ -4011,7 +4013,7 @@ class TestAReplyLeftWhileTheCallEnds:
         # window after the goodbye, «Okay.» is a turn).
         tracker.playing = True
         await stt.inject(TranscriptEvent(type="committed", text="Okay."))
-        await _until(lambda: session._dropped_commit_text == "Okay." and not session._caller_commit_undecided())
+        await _until(lambda: session._caller.dropped_text == "Okay." and not session._caller_commit_undecided())
         tracker.playing = False
         await _until(lambda: session._end_call_task is None)
         return session, stt, events, call
@@ -4209,12 +4211,12 @@ class TestAReplyLeftWhileTheCallEnds:
                 release = asyncio.create_task(session._release_left_reply())
                 await asyncio.sleep(0)
                 if arrived == "partial":
-                    session._latest_partial_text = "okay but I need"
-                    session._last_partial_at = time.monotonic()
+                    session._caller.partial_text = "okay but I need"
+                    session._caller.partial_at = time.monotonic()
                 elif arrived == "commit":
                     session._commits_in_flight += 1
                 else:
-                    session._held_user_text = "okay but I need"
+                    session._caller.held_text = "okay but I need"
             await asyncio.wait_for(release, timeout=2.0)
             assert session._speculative_attempt is attempt
             assert not attempt.settled

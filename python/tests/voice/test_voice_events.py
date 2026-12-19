@@ -348,7 +348,7 @@ class TestQuietLine:
 
         async def drive(events: list[VoiceSessionEvent]) -> None:
             await stt.inject(TranscriptEvent(type="partial", text="Oye, una cosa"))
-            await _until(lambda: session._last_partial_at > 0)
+            await _until(lambda: session._caller.partial_at > 0)
             receipts.append(await session.notify(NOTE))
             await asyncio.sleep(0.3)
             assert receipts[0].state == "pending" and model.calls == []
@@ -698,14 +698,14 @@ class TestBlocker:
 
     def test_held_fragment(self) -> None:
         session = self._started()
-        session._held_user_text = "y luego"
+        session._caller.held_text = "y luego"
         assert session._event_turn_blocker() == "user_holding"
 
     def test_a_partial_left_stranded_stops_counting(self) -> None:
         session = self._started()
-        session._last_partial_at = time.monotonic()
+        session._caller.partial_at = time.monotonic()
         assert session._event_turn_blocker() == "user_speaking"
-        session._last_partial_at = time.monotonic() - session.EVENT_TURN_STRANDED_PARTIAL_SECS - 1
+        session._caller.partial_at = time.monotonic() - session.EVENT_TURN_STRANDED_PARTIAL_SECS - 1
         assert session._event_turn_blocker() is None
 
     def test_run_parked_on_the_caller(self) -> None:

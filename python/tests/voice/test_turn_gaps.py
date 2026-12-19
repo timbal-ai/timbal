@@ -225,11 +225,11 @@ async def test_backchannel_resumes_and_a_real_request_does_not() -> None:
 
 def test_a_request_that_starts_with_an_ignored_ack_is_not_a_replay() -> None:
     session = VoiceSession(_agent(), MockSTT(), MockTTS(), audio_input=AudioInputConfig(language="en"))
-    session._settle_consumed_commit("Okay.")
-    assert session._is_replay_of_consumed("Okay.")
-    assert session._partial_extends_consumed("Okay")
-    assert not session._is_replay_of_consumed("Okay. What about order 1002?")
-    assert not session._partial_extends_consumed("Okay. What about order")
+    session._caller.consume("Okay.")
+    assert session._caller.repeats_consumed("Okay.")
+    assert session._caller.repeats_consumed("Okay", session._stale_partial_commit_secs)
+    assert not session._caller.repeats_consumed("Okay. What about order 1002?")
+    assert not session._caller.repeats_consumed("Okay. What about order", session._stale_partial_commit_secs)
 
 
 async def test_a_patience_update_that_was_not_sent_is_tried_again() -> None:

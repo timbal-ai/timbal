@@ -220,7 +220,7 @@ class TestSessionWindow:
         await stt.inject(TranscriptEvent(type="committed", text="(music playing)"))
         # Ignored, and the hold armed again for the fragment still waiting.
         await _until(lambda: session._hold_task is not hold and session._hold_task is not None)
-        assert session._held_user_text == "I was wondering"
+        assert session._caller.held_text == "I was wondering"
         await self._say(session, line, THIRD)
         await stt.inject(TranscriptEvent(type="committed", text="if you open on Sundays."))
         await _until(lambda: "We do." in _texts(events))
@@ -286,8 +286,8 @@ class TestFluxVoteWindow:
         session.turn_detector.hold_unfinished_secs = 0.2
         session._push_predict_pcm(FIRST)
         await self._eager(session, "I need it for the")
-        assert session._held_user_text == "I need it for the"
-        await _until(lambda: session._held_user_text is None and session._current_turn_task is not None)
+        assert session._caller.held_text == "I need it for the"
+        await _until(lambda: session._caller.held_text is None and session._current_turn_task is not None)
         assert session._eager_turn_task is session._current_turn_task
         await session._handle_provider_prediction(
             TranscriptEvent(type="resumed", text="I need it for the", confidence=0.1)
@@ -333,7 +333,7 @@ class TestFluxVoteWindow:
         session._push_predict_pcm(FIRST)
         await self._eager(session, "I want to")
         await session._handle_provider_commit("I want to")
-        assert session._held_user_text == "I want to"
+        assert session._caller.held_text == "I want to"
         session._push_predict_pcm(SECOND)
         await self._eager(session, "cancel my booking.")
         # The confirmed hold moved nothing: the vote hears the held words with the ones that finish them.

@@ -364,10 +364,10 @@ class TestSubmitUserText:
         agent = Agent(name="plain", model=TestModel(responses=["ok", "ghost"]), tools=[])
         session, events, task = await _start_hanging_session(agent)
 
-        await session._arm_hold("leftover fragment", 0.05)
-        assert session._held_user_text == "leftover fragment"
+        session._arm_hold("leftover fragment", 0.05)
+        assert session._caller.held_text == "leftover fragment"
         assert await session.submit_user_text("A spreadsheet", interaction_id="i1")
-        assert session._held_user_text is None
+        assert session._caller.held_text is None
         assert session._hold_task is None or session._hold_task.done()
 
         await asyncio.sleep(0.15)

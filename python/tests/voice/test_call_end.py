@@ -308,7 +308,7 @@ class TestWaitUntilHeard:
         heard = asyncio.create_task(session.wait_until_heard())
         await asyncio.sleep(0.1)
         await stt.inject(TranscriptEvent(type="committed", text="Vale."))
-        await _until(lambda: session._dropped_commit_text == "Vale.")
+        await _until(lambda: session._caller.dropped_text == "Vale.")
         await asyncio.sleep(0.2)
         assert not heard.done()
 
@@ -429,7 +429,7 @@ class TestTransferCall:
         await _turn_over(session, events, HANDOFF)
         outcome = _outcome(session)
         await stt.inject(TranscriptEvent(type="committed", text="Vale."))
-        await _until(lambda: session._dropped_commit_text == "Vale.")
+        await _until(lambda: session._caller.dropped_text == "Vale.")
         await asyncio.sleep(0.3)
         assert len(model.calls) == 2, "the acknowledgement started a turn"
         assert line.dialled == [] and not outcome.done()
@@ -684,7 +684,7 @@ class TestTransferCall:
         await _turn_over(session, events, HANDOFF)
         outcome = _outcome(session)
         await stt.inject(TranscriptEvent(type="partial", text="vale"))
-        await _until(lambda: session._latest_partial_text == "vale")
+        await _until(lambda: session._caller.partial_text == "vale")
         tracker.playing = False
         deciding, release = _gate_decisions(session)
         await stt.inject(TranscriptEvent(type="committed", text="Vale."))
@@ -779,10 +779,10 @@ class TestWhatTheCallerSaidMeanwhile:
     async def _waiting(self):
         session, _stt, _tts = _session(_Model())
         session._transcript.append(TranscriptEntry(role="user", text=self.REQUEST))
-        session._stamp_taken_commit()
+        session._caller.take()
         session._transcript.append(TranscriptEntry(role="assistant", text=HANDOFF))
         await asyncio.sleep(0.02)
-        return session, session._last_commit_at
+        return session, session._caller.settled_at
 
     @pytest.mark.parametrize(
         "dropped,keeps_the_call",
@@ -797,15 +797,15 @@ class TestWhatTheCallerSaidMeanwhile:
     )
     async def test_a_dropped_commit_is_read_by_its_own_words(self, dropped: str, keeps_the_call: bool) -> None:
         session, baseline = await self._waiting()
-        session._settle_consumed_commit(dropped)
-        assert session._last_commit_at > baseline
+        session._caller.consume(dropped)
+        assert session._caller.settled_at > baseline
         assert session._caller_retracted_since(baseline) is keeps_the_call
 
     async def test_a_request_taken_before_the_dropped_word_still_counts(self) -> None:
         session, baseline = await self._waiting()
         session._transcript.append(TranscriptEntry(role="user", text="Espera, una cosa más."))
-        session._stamp_taken_commit()
-        session._settle_consumed_commit("Vale.")
+        session._caller.take()
+        session._caller.consume("Vale.")
         assert session._caller_retracted_since(baseline) is True
 
     async def test_nothing_said_is_nothing_new(self) -> None:

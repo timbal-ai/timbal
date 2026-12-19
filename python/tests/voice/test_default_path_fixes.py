@@ -127,6 +127,7 @@ class TestDroppedCommitDuringAHold:
             coarse = SimpleNamespace(**{name: getattr(time, name) for name in dir(time) if not name.startswith("_")})
             coarse.monotonic = lambda: time.monotonic() // COARSE_TICK * COARSE_TICK
             monkeypatch.setattr(voice_session_module, "time", coarse)
+            monkeypatch.setattr("timbal.voice._caller_turn.time", coarse)
 
     async def _deadline_after_drop(self, reason: str) -> tuple[float, float, float | None]:
         """The hold's deadline set just before the drop, and the one after it (anchors in ``self.anchors``)."""
@@ -149,11 +150,11 @@ class TestDroppedCommitDuringAHold:
         async def _drive() -> None:
             await _until(lambda: any(getattr(e, "type", None) == "session_started" for e in events))
             await stt.inject(TranscriptEvent(type="committed", text="I would like to change the"))
-            await _until(lambda: session._held_user_text is not None and session._hold_task is not None)
+            await _until(lambda: session._caller.held_text is not None and session._hold_task is not None)
             # As if most of the hold had already gone by: 2 s of the 30 left.
-            session._hold_deadline = _session_now() + 2.0
-            result["before"] = session._hold_deadline
-            result["anchor_before"] = session._hold_anchor
+            session._caller.deadline = _session_now() + 2.0
+            result["before"] = session._caller.deadline
+            result["anchor_before"] = session._caller.anchor
             hold = session._hold_task
             await stt.inject(TranscriptEvent(type="committed", text="and the address too"))
             # The session runs a clone of the detector it was given.
@@ -162,12 +163,12 @@ class TestDroppedCommitDuringAHold:
                     session.turn_detector.n == 2 and session._hold_task is not hold and session._hold_task is not None
                 )
             )
-            result["after"] = session._hold_deadline
-            result["armed"] = session._hold_armed_timeout_secs
-            result["anchor_after"] = session._hold_anchor
+            result["after"] = session._caller.deadline
+            result["armed"] = session._caller.hold_timeout
+            result["anchor_after"] = session._caller.anchor
             # Nothing else to check: the hold is not left to expire into a turn.
             session._cancel_hold()
-            session._held_user_text = None
+            session._caller.held_text = None
             await stt.finish()
 
         async def _run() -> None:
@@ -235,11 +236,11 @@ class TestDroppedCommitDuringAHold:
             consumer = asyncio.create_task(session._process_stt_events())
             try:
                 await stt.inject(TranscriptEvent(type="committed", text=order))
-                await _until(lambda: session._held_user_text == order)
+                await _until(lambda: session._caller.held_text == order)
                 # The original deadline has elapsed. The dropped final re-arms
                 # the hold at zero, even on a clock that has not ticked yet.
-                session._hold_anchor = _session_now() - 1.0
-                session._hold_deadline = _session_now() - 0.1
+                session._caller.anchor = _session_now() - 1.0
+                session._caller.deadline = _session_now() - 0.1
                 await stt.inject(TranscriptEvent(type="partial", text="Vale."))
                 await stt.inject(TranscriptEvent(type="committed", text="Vale."))
                 await _until(lambda: bool(session.transcript))
@@ -277,22 +278,22 @@ class TestDroppedCommitDuringAHold:
         async def _drive() -> None:
             await _until(lambda: any(getattr(e, "type", None) == "session_started" for e in events))
             await stt.inject(TranscriptEvent(type="committed", text="I would like to change the"))
-            await _until(lambda: session._held_user_text is not None and session._hold_task is not None)
+            await _until(lambda: session._caller.held_text is not None and session._hold_task is not None)
             try:
-                held_anchor = session._hold_anchor
+                held_anchor = session._caller.anchor
                 # Partials extended the hold past its deadline: the caller is speaking now.
-                session._hold_deadline = _session_now() - 1.0
+                session._caller.deadline = _session_now() - 1.0
                 # Stamped as the session stamps a partial: after the held commit even in the same clock tick.
-                session._last_partial_at = session._event_stamp()
+                session._caller.partial_at = session._caller.stamp()
                 await stt.inject(TranscriptEvent(type="committed", text="mm"))
                 await _until(lambda: session.turn_detector.n == 2)
                 # Either the re-armed hold sees the caller's speech, or it expires into a turn.
-                await _until(lambda: bool(asked) or session._held_user_text is None)
-                assert session._held_user_text == "I would like to change the"
+                await _until(lambda: bool(asked) or session._caller.held_text is None)
+                assert session._caller.held_text == "I would like to change the"
                 assert asked[-1] == held_anchor
             finally:
                 session._cancel_hold()
-                session._held_user_text = None
+                session._caller.held_text = None
                 await stt.finish()
 
         async def _run() -> None:

@@ -425,7 +425,7 @@ async def test_hangup_keeps_speech_held_during_a_protected_window() -> None:
     script = _Script()
     session, _stt = _voice(script, [])
     session._deferred_user_text = "also check"
-    session._held_user_text = DURING_TOOL
+    session._caller.held_text = DURING_TOOL
     await session.close()
     # The hold is a refinement of the deferred fragment, not a second copy.
     assert [entry.text for entry in session.transcript if entry.role == "user"] == [DURING_TOOL]
@@ -438,7 +438,7 @@ async def test_hangup_keeps_a_hold_made_while_a_protected_tool_runs() -> None:
     session._tool_interruption_modes = {"wire": "disable_during_tool"}
     session._is_speaking = True
     session._note_tool_call("wire", "c1")
-    session._held_user_text = DURING_TOOL
+    session._caller.held_text = DURING_TOOL
     await session.close()
     assert [entry.text for entry in session.transcript if entry.role == "user"] == [DURING_TOOL]
 
@@ -448,7 +448,7 @@ async def test_hangup_drops_a_hold_nothing_was_carrying() -> None:
     """An echo-like fragment the detector parked while the agent spoke is not a user line."""
     script = _Script()
     session, _stt = _voice(script, [])
-    session._held_user_text = "Hello, hello."
+    session._caller.held_text = "Hello, hello."
     await session.close()
     assert [entry for entry in session.transcript if entry.role == "user"] == []
 
