@@ -1572,11 +1572,23 @@ class TestHandlingEndsWithItsCaller:
                 await client.close()
 
     async def test_a_caller_still_waiting_gets_the_answer_of_a_later_resumption(self):
+        import traceback
+
+        depths = []
+
+        class TrackResumptions(httpx.Auth):
+            def auth_flow(self, request):
+                if "Last-Event-ID" in request.headers:
+                    depths.append(sum(1 for _ in traceback.walk_stack(None)))
+                yield request
+
         with _status_server(answer_after=3) as (server, url):
-            client = MCPServer(name="st", transport="http", url=url, timeout=10)
+            client = MCPServer(name="st", transport="http", url=url, timeout=10, auth=TrackResumptions())
             try:
                 assert (await _tool(client, "resume")).content[0].text == "answered"
-                assert len(server.gets) == 4
+                assert server.calls.count("resume") == 1
+                assert len(server.gets) == len(depths) == 4
+                assert len(set(depths)) == 1, depths  # Each clean ending used to add another SDK frame (#372).
             finally:
                 await client.close()
 
