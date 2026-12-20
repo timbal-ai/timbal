@@ -380,6 +380,32 @@ class _AgentTurn:
     send_name: str | None = None
     cut_record: dict | None = None  # The current partial answer, until steering settles it.
 
+    def model_system_prompt(self) -> str | SystemPrompt | None:
+        """Apply the media host's reply policy to this request, after any prompt refresh."""
+        prompt = self.system_prompt
+        # A local VoiceSession already composed the prompt. A remote media
+        # host runs only the speaking agent's root turn over HTTP.
+        if self.span.parent_call_id is not None or CURRENT_VOICE_SESSION.get() is not None:
+            return prompt
+        if getattr(self.run_context, "modality", None) != "voice":
+            return prompt
+        context = getattr(self.run_context, "call_context", None)
+        if not isinstance(context, dict) or not context.get("reply_language"):
+            return prompt
+
+        from ..voice.language import parse_reply_language, with_reply_language
+
+        try:
+            policy = parse_reply_language(context["reply_language"])
+        except (TypeError, ValueError):
+            return prompt
+        if policy is None:
+            return prompt
+        language = None if policy == "follow" else policy
+        if isinstance(prompt, SystemPrompt):
+            return prompt.model_copy(update={"dynamic": with_reply_language(prompt.dynamic, language)})
+        return with_reply_language(prompt, language)
+
     async def select_tools(
         self, agent: "Agent", i: int, withhold: bool, paused: dict | None, builtins: BuiltinTools | None
     ) -> tuple[dict[str, Tool], list[Tool], list[str] | None, Collection[str] | None]:
@@ -2062,7 +2088,7 @@ If the file is relevant for the user query, USE the `read_skill` tool to get its
         stream = self._llm._stream(
             model=turn.llm_model,
             messages=messages,
-            system_prompt=turn.system_prompt,
+            system_prompt=turn.model_system_prompt(),
             tools=tools,
             output_model=self.output_model,
             **({"deferred_tools": deferred_tools} if deferred_tools else {}),
