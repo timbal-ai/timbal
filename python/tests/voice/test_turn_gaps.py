@@ -13,9 +13,10 @@ from pathlib import Path
 import pytest
 from timbal.core.test_model import TestModel
 from timbal.voice import AudioInputConfig, SessionStarted, TranscriptEvent, VoiceConfig, VoiceSession
+from timbal.voice._heard import UnheardTail
 from timbal.voice.deepgram import DeepgramFluxSTT
 from timbal.voice.language import parse_reply_language, resolve_reply_language
-from timbal.voice.session import _hangup_utterance_kind, _unheard_suffix, false_interrupt_followup
+from timbal.voice.session import _hangup_utterance_kind, false_interrupt_followup
 from timbal.voice.speculative import documented_speculative_preset
 
 from .test_session import DelayedMockSTT, MockSTT, MockTTS
@@ -161,17 +162,24 @@ def test_truncation_marks_only_a_finished_reply_resumable() -> None:
     session._turn_finalized_ok = False
     session._apply_interruption_truncation(None)
     assert session._unheard_tail
-    assert session._unheard_tail_resumable is False
+    assert session._unheard_tail.resumable is False
     session._turn_finalized_ok = True
     session._apply_interruption_truncation(None)
-    assert session._unheard_tail_resumable is True
+    assert session._unheard_tail.resumable is True
 
 
 def test_unheard_suffix_keeps_only_the_rest() -> None:
     full = "One autumn morning, a bright red train rolled out."
-    assert _unheard_suffix(full, "One autumn morning, a bright red") == "train rolled out."
-    assert _unheard_suffix(full, "") == full
-    assert _unheard_suffix(full, full) == ""
+    segments = [("", 900), (full, len(full) * 100)]
+    heard, tail = UnheardTail.split(segments, 900 + len("One autumn morning, a bright red ") * 100, finished=True)
+    assert heard == "One autumn morning, a bright red"
+    assert tail.text == "train rolled out."
+    # Cutting during the greeting leaves the whole reply, without the rest of the greeting's duration.
+    heard, tail = UnheardTail.split(segments, 400, finished=True)
+    assert heard == "" and tail.text == full
+    assert tail.estimated_bytes == len(full) * 100
+    heard, tail = UnheardTail.split(segments, 900 + len(full) * 100, finished=True)
+    assert heard == full and tail.text == ""
 
 
 def test_a_pure_ack_is_not_a_new_request() -> None:
@@ -194,24 +202,22 @@ def test_a_second_ack_does_not_cut_audio_and_a_request_does() -> None:
     assert session._pure_ack_keeps_the_reply("Yeah.") is False
     session._last_assistant_active_at = time.monotonic()
     assert session._pure_ack_keeps_the_reply("Yeah. Okay.") is True
-    session._unheard_tail = "train rolled out."
-    session._unheard_tail_resumable = True
+    session._unheard_tail = UnheardTail("train rolled out.", resumable=True)
     assert session._pure_ack_keeps_the_reply("Yeah.") is False
 
 
 async def test_backchannel_resumes_and_a_real_request_does_not() -> None:
     tts = MockTTS()
     session = VoiceSession(_agent(), MockSTT(), tts, audio_input=AudioInputConfig(language="en"))
-    session._unheard_tail = "train rolled out."
-    session._unheard_tail_resumable = True
+    session._unheard_tail = UnheardTail("train rolled out.", resumable=True)
     await session._begin_user_turn("Yeah.", replace_user_entry=False)
+    await session._speech.tail
     assert tts.synthesized_texts == ["train rolled out."]
     assert [entry.text for entry in session._transcript] == ["train rolled out."]
     assert session._current_turn_task is None or session._current_turn_task.done()
 
     tts.synthesized_texts.clear()
-    session._unheard_tail = "SECRET-TAIL"
-    session._unheard_tail_resumable = True
+    session._unheard_tail = UnheardTail("SECRET-TAIL", resumable=True)
     await session._begin_user_turn("What is the weather?", replace_user_entry=False)
     task = session._current_turn_task
     assert task is not None
@@ -259,11 +265,12 @@ def test_the_ack_window_opens_when_the_reply_stops_playing() -> None:
 async def test_empty_commit_speaks_the_unheard_tail_without_the_model() -> None:
     tts = MockTTS()
     session = VoiceSession(_agent(), MockSTT(), tts, audio_input=AudioInputConfig(language="en"))
-    session._unheard_tail = "train rolled out."
-    await session._resume_unheard_tail(session._unheard_tail)
+    session._unheard_tail = UnheardTail("train rolled out.", resumable=True)
+    assert session._queue_unheard_tail()
+    await session._speech.tail
     assert tts.synthesized_texts == ["train rolled out."]
     assert session._transcript[-1].text == "train rolled out."
-    assert session._unheard_tail == ""
+    assert session._unheard_tail is None
     assert not any(isinstance(item, str) and item == "One autumn morning" for item in tts.synthesized_texts)
 
 
@@ -281,8 +288,7 @@ async def test_logged_requests_leave_the_tail_out_of_the_prompt() -> None:
         tts = MockTTS()
         session = VoiceSession(_agent(), MockSTT(), tts, audio_input=AudioInputConfig(language="en"))
         session._transcript.append(TranscriptEntry(role="assistant", text=heard))
-        session._unheard_tail = remainder
-        session._unheard_tail_resumable = True
+        session._unheard_tail = UnheardTail(remainder, resumable=True)
         await session._begin_user_turn(text, replace_user_entry=False)
         task = session._current_turn_task
         assert task is not None
@@ -299,8 +305,7 @@ async def test_a_cancelled_generation_is_not_spoken_on_a_backchannel() -> None:
     """A model stop that never finished is not a remainder to recite."""
     tts = MockTTS()
     session = VoiceSession(_agent(), MockSTT(), tts, audio_input=AudioInputConfig(language="en"))
-    session._unheard_tail = "specific event or maybe a mix"
-    session._unheard_tail_resumable = False
+    session._unheard_tail = UnheardTail("specific event or maybe a mix", resumable=False)
     await session._begin_user_turn("Yeah.", replace_user_entry=False)
     assert "specific event or maybe a mix" not in "".join(tts.synthesized_texts)
     assert session._continuation_note == ""
@@ -312,14 +317,12 @@ async def test_a_cancelled_generation_is_not_spoken_on_a_backchannel() -> None:
 async def test_a_second_interruption_still_does_not_script_the_tail() -> None:
     tts = MockTTS()
     session = VoiceSession(_agent(), MockSTT(), tts, audio_input=AudioInputConfig(language="en"))
-    session._unheard_tail = "really shapes the next topic."
-    session._unheard_tail_resumable = True
+    session._unheard_tail = UnheardTail("really shapes the next topic.", resumable=True)
     await session._begin_user_turn("Okay. Let's go. Let's go.", replace_user_entry=False)
     task = session._current_turn_task
     assert task is not None
     await task
-    session._unheard_tail = "specific event or maybe a mix"
-    session._unheard_tail_resumable = True
+    session._unheard_tail = UnheardTail("specific event or maybe a mix", resumable=True)
     await session._begin_user_turn("Oh, physical.", replace_user_entry=False)
     task = session._current_turn_task
     assert task is not None
@@ -327,17 +330,6 @@ async def test_a_second_interruption_still_does_not_script_the_tail() -> None:
     prompt = session.prompt_for_turn("You are a phone agent.").dynamic
     assert "specific event or maybe a mix" not in prompt
     assert "really shapes" not in prompt
-
-
-class _EmptyCommitSTT(DelayedMockSTT):
-    """Yield an empty ``committed`` event. The stock test STT drops blank text."""
-
-    async def events(self) -> AsyncIterator[TranscriptEvent]:
-        while True:
-            item = await self._queue.get()
-            if item is None:
-                break
-            yield item
 
 
 async def _until(predicate, timeout: float = 2.0) -> None:
@@ -350,7 +342,7 @@ async def _until(predicate, timeout: float = 2.0) -> None:
 
 async def test_empty_stt_commit_skips_a_cancelled_fragment_and_clears_it() -> None:
     fragment = "specific event or maybe a mix"
-    stt = _EmptyCommitSTT()
+    stt = DelayedMockSTT()
     tts = MockTTS()
     session = VoiceSession(_agent(), stt, tts, audio_input=AudioInputConfig(language="en"))
     seen: list[object] = []
@@ -361,12 +353,11 @@ async def test_empty_stt_commit_skips_a_cancelled_fragment_and_clears_it() -> No
 
     async def _drive() -> None:
         await _until(lambda: any(isinstance(event, SessionStarted) for event in seen))
-        session._unheard_tail = fragment
-        session._unheard_tail_resumable = False
+        session._unheard_tail = UnheardTail(fragment, resumable=False)
         await stt.inject(TranscriptEvent(type="committed", text=""))
-        await _until(lambda: session._unheard_tail == "")
+        await _until(lambda: session._unheard_tail is None)
         assert fragment not in tts.synthesized_texts
-        assert session._unheard_tail_resumable is False
+        assert session._unheard_tail is None
         assert session._continuation_note == ""
         await stt.inject(TranscriptEvent(type="committed", text="What is the weather?"))
         await _until(
@@ -388,7 +379,7 @@ async def test_empty_stt_commit_skips_a_cancelled_fragment_and_clears_it() -> No
 
 async def test_empty_stt_commit_speaks_a_finished_tail_once() -> None:
     tail = "train rolled out."
-    stt = _EmptyCommitSTT()
+    stt = DelayedMockSTT()
     tts = MockTTS()
     session = VoiceSession(_agent(), stt, tts, audio_input=AudioInputConfig(language="en"))
 
@@ -400,10 +391,9 @@ async def test_empty_stt_commit_speaks_a_finished_tail_once() -> None:
 
     async def _drive() -> None:
         await _until(lambda: any(isinstance(event, SessionStarted) for event in seen))
-        session._unheard_tail = tail
-        session._unheard_tail_resumable = True
+        session._unheard_tail = UnheardTail(tail, resumable=True)
         await stt.inject(TranscriptEvent(type="committed", text=""))
-        await _until(lambda: tts.synthesized_texts == [tail] and session._unheard_tail == "")
+        await _until(lambda: tts.synthesized_texts == [tail] and session._unheard_tail is None)
         await stt.inject(TranscriptEvent(type="committed", text=""))
         await asyncio.sleep(0.05)
         assert tts.synthesized_texts == [tail]

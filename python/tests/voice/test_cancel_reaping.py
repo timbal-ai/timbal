@@ -317,20 +317,18 @@ class TestASessionTaskStoppedWhileItWaits:
             session._truncate_resumed_tail = lambda: object()
             start = session.interrupt()
         elif save == "unheard_tail":
-
-            async def speak(*_args, **_kwargs) -> None:
-                return None
-
-            session._speak = speak
-            session._write_heard_reply = lambda *_args: object()
-            start = session._resume_unheard_tail("the rest of it")
+            session._unheard_tail = types.SimpleNamespace(
+                text="the rest of it", resumable=True, restore=lambda *_: object()
+            )
+            assert session._queue_unheard_tail()
+            start = session._speech.tail
         else:
             fragment = Message(role="user", content=[TextContent(text="and for four")])
             root = types.SimpleNamespace(memory=[fragment])
             session._last_run_context = types.SimpleNamespace(root_span=lambda: root)
             start = session._align_continue_memory(fragment_user_text="and for four")
         try:
-            task = await _cancel_once(asyncio.create_task(start), saving)
+            task = await _cancel_once(asyncio.ensure_future(start), saving)
             assert task.cancelled()
         finally:
             saved.set()

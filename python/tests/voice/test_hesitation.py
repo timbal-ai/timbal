@@ -710,7 +710,7 @@ async def test_a_cut_inside_the_sound_means_no_word_was_heard():
         session._turn_heard_bytes = sound_bytes
         session._apply_interruption_truncation(None)
         assert session._last_interruption_heard_text == ""
-        assert session._unheard_tail == text
+        assert session._unheard_tail.text == text
         assert session.transcript == []
     finally:
         await session._speech.abort_stream()

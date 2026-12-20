@@ -1,17 +1,20 @@
 """Regression cases from the interruption and tool-boundary review of #231."""
 
 import asyncio
+from copy import copy
 from types import SimpleNamespace
 
 import pytest
 from timbal import Agent
 from timbal.core.test_model import TestModel
+from timbal.state.tracing.providers import InMemoryTracingProvider
 from timbal.types.content import TextContent, ToolUseContent
 from timbal.types.message import Message
 from timbal.voice import VoiceSession
+from timbal.voice._heard import UnheardTail
 from timbal.voice.playback import map_played_bytes_to_text
 
-from .test_session import MockSTT, MockTTS, MockTTSStream, StreamingMockTTS
+from .test_session import FakePlaybackTracker, MockSTT, MockTTS, MockTTSStream, StreamingMockTTS
 
 
 def make_session(tts=None, **kwargs):
@@ -114,6 +117,150 @@ async def test_multistep_memory_keeps_only_heard_text_per_iteration(heard_post):
     else:
         assert root.memory[-1] is result
     assert post.collect_text() == "Order has shipped tomorrow.", "LLM span must retain its original output"
+
+
+@pytest.mark.parametrize(("source", "pending"), [("greeting", 3000), ("backchannel", 1600)])
+@pytest.mark.parametrize("stop", ["interrupt", "fail"])
+async def test_unfinished_replay_excludes_audio_queued_before_the_reply(monkeypatch, source, pending, stop):
+    ready = asyncio.Event()
+    release = asyncio.Event()
+
+    class ReplayTTS(MockTTS):
+        async def synthesize(self, text):
+            # 100 bytes per character. Only the first word of the replay reaches the caller.
+            if text == "Your order has shipped.":
+                yield b"\x00\x01" * 250
+                if stop == "fail":
+                    raise RuntimeError("replay failed")
+                ready.set()
+                await release.wait()
+                return
+            yield b"\x00\x01" * (50 * len(text))
+
+    tracker = FakePlaybackTracker()
+    model = TestModel(responses=["Checking. Your order has shipped."])
+    agent = Agent(name="desk", model=model, tracing_provider=InMemoryTracingProvider)
+    session = VoiceSession(agent, MockSTT(), ReplayTTS(), playback_tracker=tracker, turn_detector="heuristic")
+    monkeypatch.setattr(session, f"_{source}_pending_bytes", lambda: pending)
+    await session._run_turn("Where is it?")
+    tracker.playing, tracker.played = True, pending + 1000  # Through "Checking. "
+    await session.interrupt()
+    tracker.playing = False
+    await session._begin_user_turn("Yeah.", replace_user_entry=False)
+    if stop == "interrupt":
+        try:
+            await asyncio.wait_for(ready.wait(), timeout=3)
+            tracker.played += 500
+            await session.interrupt()
+        finally:
+            release.set()
+    else:
+        await session._speech.tail
+
+    root = session._last_run_context.root_span()
+    assert [entry.text for entry in session.transcript if entry.role == "assistant"] == ["Checking.", "Your"]
+    assert root.memory[-1].collect_text() == root.output.collect_text() == "Checking. Your"
+
+
+def test_filler_alone_cannot_predict_the_duration_of_silent_speech():
+    segments = [("", 900), ("Your order has shipped.", 0)]
+    _, tail = UnheardTail.split(segments, 0, finished=True)
+    assert tail.replayed_prefix(500, emitted=500, complete=False) == ""
+    assert tail.replayed_prefix(500, emitted=2300, complete=True) == "Your"
+
+
+@pytest.mark.parametrize("played", [0, 900], ids=["before_preamble", "after_preamble"])
+@pytest.mark.parametrize("outcome", ["complete", "interrupt", "fail"])
+async def test_replay_retries_a_silent_tool_result_before_restoring_it(played, outcome):
+    result = "Your order has shipped."
+    ready = asyncio.Event()
+    release = asyncio.Event()
+
+    async def lookup() -> str:
+        return "shipped"
+
+    class SilentResult(MockTTS):
+        async def synthesize(self, text):
+            self.synthesized_texts.append(text)
+            if len(self.synthesized_texts) == 2 and text.strip() == result:
+                return
+            # 100 bytes per character. Stop the replay just after "Checking. " or "Your ".
+            audio = b"\x00\x01" * (50 * len(text))
+            if len(self.synthesized_texts) == 3 and outcome != "complete":
+                yield audio[: 500 if played else 1000]
+                if outcome == "fail":
+                    raise RuntimeError("replay failed")
+                ready.set()
+                await release.wait()
+                return
+            yield audio
+
+    preamble = Message(
+        role="assistant",
+        content=[TextContent(text="Checking. "), ToolUseContent(id="a", name="lookup", input={})],
+        stop_reason="tool_use",
+    )
+    model = TestModel(responses=[preamble, result])
+    agent = Agent(name="desk", model=model, tools=[lookup], tracing_provider=InMemoryTracingProvider)
+    tracker = FakePlaybackTracker()
+    tts = SilentResult()
+    session = VoiceSession(agent, MockSTT(), tts, playback_tracker=tracker, turn_detector="heuristic", tool_beat_secs=0)
+    await session._run_turn("Where is it?")
+    assert tracker.emitted_bytes == 900
+    tracker.playing, tracker.played = True, played
+    await session.interrupt()
+    tracker.playing = False
+    root = session._last_run_context.root_span()
+    assert root.output.collect_text() == ""
+
+    await session._begin_user_turn("Yeah.", replace_user_entry=False)
+    assert session._speech.tail is not None
+    if outcome == "interrupt":
+        try:
+            await asyncio.wait_for(ready.wait(), timeout=3)
+            tracker.played += 400 if played else 900
+            tracker.playing = True
+            await session.interrupt()
+        finally:
+            release.set()
+    else:
+        await session._speech.tail
+    replay = result if played else f"Checking. {result}"
+    assert tts.synthesized_texts[2:] == [replay]
+    if outcome == "complete":
+        assert tracker.emitted_bytes == 900 + 100 * len(replay)
+    expected = result if outcome == "complete" else ("Your" if played else "")
+    heard = f"Checking. {expected}".rstrip()
+    assert " ".join(e.text for e in session.transcript if e.role == "assistant") == heard
+    assert " ".join(m.collect_text() for m in root.memory if m.role == "assistant") == heard
+    assert root.output.collect_text() == expected
+    assert model.call_count == 2
+
+
+async def test_resuming_speech_does_not_overwrite_replaced_memory_with_identical_text():
+    session = make_session()
+    full = "Your order will arrive before noon on Friday."
+    original = Message(role="assistant", content=[TextContent(text=full)])
+    root = SimpleNamespace(memory=[original], output=original)
+    ctx = session._last_run_context = SimpleNamespace(root_span=lambda: root)
+    session._turn_finalized_ok = True
+    session._turn_assistant_text = full
+    session._turn_completed_replies = [(original, "")]
+    session._turn_tts_segment_records = [[full, 100]]
+    session._turn_heard_bytes = 60
+    assert session._apply_interruption_truncation(ctx)
+    assert root.output.collect_text() == "Your order will arrive"
+
+    # Memory compaction replaced the message after the cut. The audio can still resume.
+    replacement = copy(root.memory[-1])
+    assert replacement is not root.memory[-1]
+    root.memory[-1] = root.output = replacement
+    assert session._queue_unheard_tail()
+    assert not session._queue_unheard_tail()
+    await session._speech.tail
+    assert session.tts.synthesized_texts == ["before noon on Friday."]
+    assert root.memory[-1] is root.output is replacement
+    assert original.collect_text() == full
 
 
 async def test_multistep_memory_truncates_cleaned_message_copy_on_barge_in():

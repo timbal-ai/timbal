@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import re
 from collections.abc import Coroutine
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
+from urllib.parse import urlsplit
 
 import structlog
 
@@ -16,6 +18,55 @@ if TYPE_CHECKING:
     from .providers import TTSStream
 
 logger = structlog.get_logger("timbal.voice.session")
+
+
+# Strip markdown formatting before TTS so bold/headers/lists don't get read aloud.
+_MD_BOLD = re.compile(r"\*\*(.+?)\*\*")
+_MD_HEADER = re.compile(r"^#{1,6}\s+", re.MULTILINE)
+# Preserve longer numbers at the start of spoken confirmations, including order IDs and phone numbers.
+_MD_NUMBERED_LIST = re.compile(r"^\d{1,3}\.\s+", re.MULTILINE)
+_MD_BULLET = re.compile(r"^[-*]\s+", re.MULTILINE)
+# A link is said as its words; a bare URL as its domain ("h t t p s colon slash
+# slash…" is never what the caller wants, and dropping it whole leaves "The source
+# is."). ``[warm]``-style delivery tags have no ``(…)`` after them and are left alone.
+_MD_LINK = re.compile(r"\[([^\[\]\n]+)\]\([^)\s]+\)")
+# Trailing punctuation belongs to the sentence, not the URL.
+_BARE_URL = re.compile(r"\(?\bhttps?://[^\s)]*[^\s).,;:!?…]\)?")
+_MD_INLINE_CODE = re.compile(r"`([^`\n]+)`")
+
+
+def _url_domain(match: re.Match[str]) -> str:
+    try:
+        host = urlsplit(match.group(0).strip("()")).hostname or ""
+    except ValueError:
+        return ""
+    return host.removeprefix("www.")
+
+
+# Internal IDs sometimes leak immediately after a sentence/clause terminator.
+# Do not match +/hyphens (phone numbers), whitespace-separated IDs, or decimals.
+_LEAKED_DIGITS = re.compile(r"(?<!\d)([.!?…;:])\d{12,}")
+
+
+# Every substitution above needs a digit, a Markdown marker or a URL. Most spoken segments have none.
+_SPEECH_MARKER = re.compile(r"[#*`\[\d-]|://")
+
+
+def _strip_markdown(text: str, *, previous_text: str = "") -> str:
+    if not _SPEECH_MARKER.search(text):
+        return text
+    # A punctuation-only segment may already have been sent to TTS when the
+    # number arrives. Carry enough raw context to recognize that boundary.
+    prefix = previous_text[-2:]
+    text = _LEAKED_DIGITS.sub(r"\1", prefix + text)[len(prefix) :]
+    text = _MD_BOLD.sub(r"\1", text)
+    text = _MD_HEADER.sub("", text)
+    text = _MD_NUMBERED_LIST.sub("", text)
+    text = _MD_BULLET.sub("", text)
+    text = _MD_LINK.sub(r"\1", text)
+    text = _BARE_URL.sub(_url_domain, text)
+    text = _MD_INLINE_CODE.sub(r"\1", text)
+    return text
 
 
 @dataclass(slots=True)
@@ -76,6 +127,16 @@ class SpeechQueue:
         else:
             await stopped
         self.tasks.difference_update(pending)
+
+    async def stop(self) -> bool:
+        """Stop speech and report whether a producer could have queued audio while we waited."""
+        if not self.tasks and self.stream is None and self.pump is None:
+            self.tail = None
+            return False
+        await self.cancel_tasks()
+        self.tail = None
+        await self.abort_stream()
+        return True
 
     async def close_turn(self, *, drained: bool) -> None:
         self.tail = None
