@@ -87,6 +87,10 @@ class _Round:
         self.task: asyncio.Task[None]  # keep the queued upload alive independently of its callers
         self.writers = [writer]
 
+    def active(self) -> bool:
+        # Shutdown can request cancellation before the sender's done callback gets to retire it.
+        return not self.task.done() and not self.task.cancelling()
+
     def finish(self, error: BaseException | None = None) -> None:
         self.completion.set_result(None)
         for writer in self.writers:
@@ -101,13 +105,13 @@ class _Round:
 
 
 class _Flight:
-    """Track a run's queued round, its PATCHes on the wire and the number of saves requested."""
+    """Track a run's queued round, its PATCHes on the wire and which round covers the latest save."""
 
     __slots__ = (
         "arrival",
         "context",
-        "joins",
         "key",
+        "latest",
         "loop",
         "next",
         "on_wire",
@@ -125,7 +129,7 @@ class _Flight:
         self.sent: list[_Round] = []
         self.on_wire: dict[asyncio.Task, float] = {}  # save -> loop time it went out
         self.arrival: asyncio.Future[None] | None = None  # wakes the queued round when a save joins
-        self.joins = 0
+        self.latest: _Round  # the newest round, even if an older PATCH outlives it
 
     def waits(self) -> list[asyncio.Future[None]]:
         """The rounds not settled yet: a read of this run must not overtake them."""
@@ -926,7 +930,6 @@ class PlatformTracingProvider(TracingProvider):
             flight = flights[key] = _Flight(key, loop)
         flight.context = run_context
         flight.provider = cls
-        flight.joins += 1
         unsaved = PlatformTracingProvider._unsaved
         unsaved[key] = run_context
         unsaved.move_to_end(key)
@@ -939,8 +942,8 @@ class PlatformTracingProvider(TracingProvider):
             atexit.register(_flush_at_exit)
         writer = loop.create_future()
         joined = flight.next
-        if joined is None:
-            flight.next = joined = _Round(loop, writer)
+        if joined is None or not joined.active():
+            flight.latest = flight.next = joined = _Round(loop, writer)
             joined.task = loop.create_task(cls._send(flight, joined))
             joined.task.add_done_callback(functools.partial(_send_done, flight, joined))
         else:
@@ -1027,11 +1030,10 @@ class PlatformTracingProvider(TracingProvider):
         flight.next = None
         flight.sent.append(joined)
         flight.on_wire[task] = loop.time()
-        covers = flight.joins
         await cls._save(flight.context)
         if not flight.retire(joined, task):
             return
-        if covers == flight.joins:
+        if flight.latest is joined:
             PlatformTracingProvider._unsaved.pop(flight.key, None)
         # This PATCH also carried the state of any earlier, stalled round.
         while flight.sent:
@@ -1111,10 +1113,11 @@ class PlatformTracingProvider(TracingProvider):
             for flight in flights.values():
                 if flight.loop is loop and flight.arrival is not None and not flight.arrival.done():
                     flight.arrival.set_result(None)  # re-evaluate with _closing set
+            # A cancelled or failed round can leave an older PATCH running without the latest state.
             orphans = [
                 context
                 for key, context in PlatformTracingProvider._unsaved.items()
-                if (flight := flights.get(key)) is None or flight.loop is not loop
+                if (flight := flights.get(key)) is None or flight.loop is not loop or not flight.latest.active()
             ]
             orphans.sort(key=lambda context: not _ended(context))
             resends = [loop.create_task(_owner(context, cls)._store(context)) for context in orphans]

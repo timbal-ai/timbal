@@ -903,22 +903,32 @@ async def test_resume_after_413_only_runs_with_intact_pending_input(monkeypatch,
 
 
 class TestShutdownFlush:
-    async def test_flush_resends_an_end_cancelled_before_its_upload_starts(self):
+    @pytest.mark.parametrize("keep_first", [False, True])
+    @pytest.mark.parametrize("wait_for_cancellation", [False, True])
+    async def test_flush_resends_an_end_cancelled_before_its_upload_starts(self, keep_first, wait_for_cancellation):
         ctx, provider, request, sent, first_sent, release = TestSingleFlight.stalled_run()
         with patch("timbal.platform.utils._request", request):
             existing = asyncio.all_tasks()
             first = asyncio.create_task(provider._store(ctx))
             await first_sent.wait()
+            if keep_first:
+                existing = asyncio.all_tasks()  # the earlier PATCH is still on the wire when flush starts
             ctx._trace["r"].t1 = 1
             end = asyncio.create_task(provider._store(ctx))
             await asyncio.sleep(0)  # the writer queued the upload, but the upload has not started
             shutdown = asyncio.all_tasks() - existing
             for task in shutdown:
                 task.cancel()
-            await asyncio.gather(*shutdown, return_exceptions=True)
-            assert first.cancelled() and end.cancelled()
-            release.set()
+            if wait_for_cancellation:
+                await asyncio.gather(*shutdown, return_exceptions=True)
+            asyncio.get_running_loop().call_soon(release.set)
             assert await provider.flush(timeout=1) == []
+            await asyncio.gather(*shutdown, return_exceptions=True)
+            assert end.cancelled()
+            if keep_first:
+                await first
+            else:
+                assert first.cancelled()
         assert len(sent) == 2 and sent[-1]["trace"][0]["t1"] == 1
         assert not PlatformTracingProvider._flights
 
@@ -940,6 +950,7 @@ class TestShutdownFlush:
             assert sent[-1]["trace"][0]["t1"] == 1  # the end did not wait out the 60 s stall
             release.set()
             await flushing
+        assert len(sent) == 2  # the end already had a sender, so flush did not send it again
         assert not PlatformTracingProvider._unsaved
 
     async def test_saves_that_cannot_land_are_reported_within_the_bound(self):
