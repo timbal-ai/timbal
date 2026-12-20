@@ -544,7 +544,8 @@ class TestSingleFlight:
         assert server.patches[-1]["body"]["ended"]
         same_trace(stored, ctx, server)
 
-    async def test_a_read_waits_for_a_round_queued_behind_the_wire(self):
+    @pytest.mark.parametrize("cancel_writer", [False, True])
+    async def test_a_read_waits_for_a_round_queued_behind_the_wire(self, cancel_writer):
         server = FakePlatform(advertise=False)
         request, first_sent, release = self.held(server)
         _, provider = tool_loop(1)
@@ -558,11 +559,18 @@ class TestSingleFlight:
             await first_sent.wait()
             ctx._trace["c0"].metadata["final"] = True
             final = asyncio.create_task(provider._store(ctx))  # queued behind the first
+            if cancel_writer:
+                await asyncio.sleep(0)
+                final.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await final
             read = asyncio.create_task(provider.get(reader))
             await asyncio.sleep(0.01)
             release.set()
             trace = await read
-            await asyncio.gather(first, final)
+            await first
+            if not cancel_writer:
+                await final
         assert trace["c0"].metadata == {"final": True}
 
     async def test_resume_reads_ask_for_the_projection_once_advertised(self):
@@ -650,6 +658,42 @@ class TestSingleFlight:
         ctx.platform_config = CONFIG
         ctx._trace["r"] = {"call_id": "r", "path": "a", "t0": 0, "parent_call_id": None}
         return ctx, provider, request, sent, first_sent, release
+
+    @pytest.mark.parametrize("fail", [False, True])
+    async def test_cancelling_one_writer_preserves_the_shared_save_and_its_result(self, fail):
+        ctx, provider, request, sent, first_sent, release = self.stalled_run()
+
+        async def send(*args, **kwargs):
+            response = await request(*args, **kwargs)
+            if fail:
+                raise OSError("upload failed")
+            return response
+
+        with patch("timbal.platform.utils._request", send):
+            first = asyncio.create_task(provider._store(ctx))
+            second = asyncio.create_task(provider._store(ctx))
+            await first_sent.wait()
+            first.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await first
+            assert not second.done()
+            release.set()
+            if fail:
+                with pytest.raises(OSError, match="upload failed"):
+                    await second
+            else:
+                await second
+        assert len(sent) == 1
+        assert not PlatformTracingProvider._flights
+
+    async def test_grouped_transport_failure_reaches_every_writer(self):
+        ctx, provider, *_ = self.stalled_run()
+        error = BaseExceptionGroup("shutdown", [asyncio.CancelledError(), OSError("disconnected")])
+        with patch("timbal.platform.utils._request", side_effect=error) as request:
+            writers = asyncio.gather(provider._store(ctx), provider._store(ctx), return_exceptions=True)
+            assert await asyncio.wait_for(writers, 1) == [error, error]
+        request.assert_awaited_once()
+        assert not PlatformTracingProvider._flights
 
     async def test_mid_run_saves_wait_out_a_stalled_patch_and_the_end_does_not(self, monkeypatch):
         monkeypatch.setattr(PlatformTracingProvider, "_stall_s", 0.05)
@@ -859,6 +903,25 @@ async def test_resume_after_413_only_runs_with_intact_pending_input(monkeypatch,
 
 
 class TestShutdownFlush:
+    async def test_flush_resends_an_end_cancelled_before_its_upload_starts(self):
+        ctx, provider, request, sent, first_sent, release = TestSingleFlight.stalled_run()
+        with patch("timbal.platform.utils._request", request):
+            existing = asyncio.all_tasks()
+            first = asyncio.create_task(provider._store(ctx))
+            await first_sent.wait()
+            ctx._trace["r"].t1 = 1
+            end = asyncio.create_task(provider._store(ctx))
+            await asyncio.sleep(0)  # the writer queued the upload, but the upload has not started
+            shutdown = asyncio.all_tasks() - existing
+            for task in shutdown:
+                task.cancel()
+            await asyncio.gather(*shutdown, return_exceptions=True)
+            assert first.cancelled() and end.cancelled()
+            release.set()
+            assert await provider.flush(timeout=1) == []
+        assert len(sent) == 2 and sent[-1]["trace"][0]["t1"] == 1
+        assert not PlatformTracingProvider._flights
+
     async def test_saves_owed_land_before_shutdown_ends(self, monkeypatch):
         monkeypatch.setattr(PlatformTracingProvider, "_stall_s", 60.0)
         ctx, provider, request, sent, first_sent, release = TestSingleFlight.stalled_run()

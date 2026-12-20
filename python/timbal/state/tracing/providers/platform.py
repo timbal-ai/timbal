@@ -77,17 +77,37 @@ _MAX_ON_WIRE = 2
 _UNSAVED_MAX = 256
 
 
+class _Round:
+    """One PATCH can serve several writers. Cancelling one writer only cancels its own wait."""
+
+    __slots__ = ("completion", "task", "writers")
+
+    def __init__(self, loop: asyncio.AbstractEventLoop, writer: asyncio.Future[None]) -> None:
+        self.completion = loop.create_future()  # readers and shutdown wait even if all writers have left
+        self.task: asyncio.Task[None]  # keep the queued upload alive independently of its callers
+        self.writers = [writer]
+
+    def finish(self, error: BaseException | None = None) -> None:
+        self.completion.set_result(None)
+        for writer in self.writers:
+            if writer.done():
+                continue
+            if error is None:
+                writer.set_result(None)
+            elif isinstance(error, asyncio.CancelledError):
+                writer.cancel()
+            else:
+                writer.set_exception(error)
+
+
 class _Flight:
-    """One run's saves, single-flight: the round to send next, the PATCHes on the wire, the task sending them,
-    and how many saves were asked for against how many a successful PATCH carried."""
+    """Track a run's queued round, its PATCHes on the wire and the number of saves requested."""
 
     __slots__ = (
         "arrival",
         "context",
-        "driver",
         "joins",
         "key",
-        "landed",
         "loop",
         "next",
         "on_wire",
@@ -101,23 +121,32 @@ class _Flight:
         self.provider: type[PlatformTracingProvider] | None = None
         self.loop = loop
         self.context: RunContext | None = None
-        self.next: asyncio.Future[None] | None = None
-        self.sent: list[asyncio.Future[None]] = []
+        self.next: _Round | None = None
+        self.sent: list[_Round] = []
         self.on_wire: dict[asyncio.Task, float] = {}  # save -> loop time it went out
-        self.driver: asyncio.Task | None = None
-        self.arrival: asyncio.Future[None] | None = None  # wakes the driver when a save joins
+        self.arrival: asyncio.Future[None] | None = None  # wakes the queued round when a save joins
         self.joins = 0
-        self.landed = 0
 
     def waits(self) -> list[asyncio.Future[None]]:
         """The rounds not settled yet: a read of this run must not overtake them."""
-        rounds = [r for r in self.sent if not r.done()]
-        if self.next is not None and not self.next.done():
-            rounds.append(self.next)
+        rounds = [r.completion for r in self.sent]
+        if self.next is not None:
+            rounds.append(self.next.completion)
         return rounds
 
     def terminal(self) -> bool:
         return _ended(self.context)
+
+    def retire(self, joined: _Round, task: asyncio.Task) -> bool:
+        """Drop the sender. A newer PATCH may already have settled this round while it stalled."""
+        self.on_wire.pop(task, None)
+        if self.next is joined:
+            self.next = None
+            self.arrival = None
+        flights = PlatformTracingProvider._flights
+        if not self.on_wire and self.next is None and flights.get(self.key) is self:
+            del flights[self.key]
+        return not joined.completion.done()
 
 
 def _ended(run_context: RunContext | None) -> bool:
@@ -153,35 +182,19 @@ def _transient(exc: BaseException) -> bool:
     return isinstance(exc, httpx.TransportError | OSError | TimeoutError)
 
 
-def _settle(flight: _Flight, joined: asyncio.Future[None], covers: int, save: asyncio.Task) -> None:
-    """A round's save finished. Success also settles earlier rounds still on the wire (a stalled
-    PATCH): this one carried their state and newer."""
-    flight.on_wire.pop(save, None)
-    if joined not in flight.sent:
-        # A newer round landed while this (stalled) one was still on the wire, and settled it: it carried this
-        # state and newer, so how this one ended changes nothing.
-        if not save.cancelled():
-            save.exception()  # retrieved: nobody waits on it any more
+def _send_done(flight: _Flight, joined: _Round, task: asyncio.Task[None]) -> None:
+    """Deliver any failure, including cancellation before the sender even ran."""
+    error = asyncio.CancelledError() if task.cancelled() else task.exception()
+    if error is None:
+        return  # success wakes writers inline, without an extra event-loop turn
+    if not flight.retire(joined, task):
         return
-    if save.cancelled() or save.exception() is not None:
+    if joined in flight.sent:
         flight.sent.remove(joined)
-        if not joined.done():
-            if save.cancelled():
-                joined.cancel()
-            else:
-                joined.set_exception(save.exception())
-        if not save.cancelled() and _transient(save.exception()) and flight.terminal():
-            # No later save of an ended run is coming to carry this one.
-            (flight.provider or PlatformTracingProvider)._schedule_retry(flight)
-        return
-    flight.landed = max(flight.landed, covers)
-    if flight.landed >= flight.joins:
-        PlatformTracingProvider._unsaved.pop(flight.key, None)
-    index = flight.sent.index(joined)
-    settled, flight.sent[: index + 1] = flight.sent[: index + 1], []
-    for future in settled:
-        if not future.done():
-            future.set_result(None)
+    if _transient(error) and flight.terminal():
+        # Start the retry before waking a caller that may immediately flush and cancel it.
+        (flight.provider or PlatformTracingProvider)._schedule_retry(flight)
+    joined.finish(error)
 
 
 def _flush_timeout() -> float:
@@ -562,7 +575,7 @@ class PlatformTracingProvider(TracingProvider):
     # run key -> the run's saves in flight. Kept apart from _recent so eviction cannot lose it, and dropped
     # with the run's last save in flight: any later save takes a higher number.
     _saving: ClassVar[dict[str, _Saves]] = {}
-    # run key -> its single-flight state, while it has a round queued or a driver sending.
+    # run key -> its single-flight state while a round is queued or on the wire.
     _flights: ClassVar[dict[str, _Flight]] = {}
     # How long a run's end waits behind a PATCH still on the wire before going anyway.
     _stall_s: ClassVar[float] = 10.0
@@ -924,15 +937,21 @@ class PlatformTracingProvider(TracingProvider):
         if not PlatformTracingProvider._exit_hook:
             PlatformTracingProvider._exit_hook = True
             atexit.register(_flush_at_exit)
-        if flight.next is None:
-            flight.next = loop.create_future()
-            flight.next.add_done_callback(_retrieve)
+        writer = loop.create_future()
         joined = flight.next
-        if flight.arrival is not None and not flight.arrival.done():
-            flight.arrival.set_result(None)
-        if flight.driver is None:
-            flight.driver = loop.create_task(cls._drive(flight))
-        await asyncio.shield(joined)
+        if joined is None:
+            flight.next = joined = _Round(loop, writer)
+            joined.task = loop.create_task(cls._send(flight, joined))
+            joined.task.add_done_callback(functools.partial(_send_done, flight, joined))
+        else:
+            joined.writers.append(writer)
+            if flight.arrival is not None and not flight.arrival.done():
+                flight.arrival.set_result(None)
+        try:
+            await writer
+        except asyncio.CancelledError:
+            joined.writers.remove(writer)
+            raise
 
     @classmethod
     def _keepalive_interval(cls) -> float:
@@ -980,10 +999,6 @@ class PlatformTracingProvider(TracingProvider):
     @classmethod
     def _send_in(cls, flight: _Flight, now: float) -> float:
         """Seconds until the next round may go out (0: now; inf: only once something changes)."""
-        if flight.next is None:
-            return math.inf
-        if not flight.on_wire:
-            return 0.0
         # A second PATCH only for the run's end, and only past a stalled one: mid-run rounds are superseded
         # anyway, and more overlap when the platform is slow would feed the slowness.
         if len(flight.on_wire) >= _MAX_ON_WIRE or not flight.terminal():
@@ -993,31 +1008,37 @@ class PlatformTracingProvider(TracingProvider):
         return max(0.0, min(flight.on_wire.values()) + cls._stall_s - now)
 
     @classmethod
-    async def _drive(cls, flight: _Flight) -> None:
-        loop = asyncio.get_running_loop()
-        try:
-            while flight.next is not None or flight.on_wire:
-                wait = cls._send_in(flight, loop.time())
-                if wait == 0:
-                    joined, flight.next = flight.next, None
-                    flight.sent.append(joined)
-                    save = loop.create_task(cls._save(flight.context))
-                    flight.on_wire[save] = loop.time()
-                    save.add_done_callback(functools.partial(_settle, flight, joined, flight.joins))
-                    continue
-                flight.arrival = loop.create_future()
-                await asyncio.wait(
-                    {*flight.on_wire, flight.arrival},
-                    timeout=None if math.isinf(wait) else wait,
-                    return_when=asyncio.FIRST_COMPLETED,
-                )
-                flight.arrival = None
-        finally:
-            flight.driver = None
-            if flight.next is not None and not flight.next.done():
-                flight.next.cancel()  # the driver itself was cancelled (loop shutting down)
-            if PlatformTracingProvider._flights.get(flight.key) is flight:
-                del PlatformTracingProvider._flights[flight.key]
+    async def _send(cls, flight: _Flight, joined: _Round) -> None:
+        """One task per round. Only overlapping saves need a wait for a free slot or a stalled PATCH."""
+        loop = flight.loop
+        task = asyncio.current_task()
+        assert task is not None
+        while flight.on_wire:
+            wait = cls._send_in(flight, loop.time())
+            if wait == 0:
+                break
+            flight.arrival = loop.create_future()
+            await asyncio.wait(
+                {*flight.on_wire, flight.arrival},
+                timeout=None if math.isinf(wait) else wait,
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            flight.arrival = None
+        flight.next = None
+        flight.sent.append(joined)
+        flight.on_wire[task] = loop.time()
+        covers = flight.joins
+        await cls._save(flight.context)
+        if not flight.retire(joined, task):
+            return
+        if covers == flight.joins:
+            PlatformTracingProvider._unsaved.pop(flight.key, None)
+        # This PATCH also carried the state of any earlier, stalled round.
+        while flight.sent:
+            saved = flight.sent.pop(0)
+            saved.finish()
+            if saved is joined:
+                break
 
     @classmethod
     def _schedule_retry(cls, flight: _Flight) -> None:
@@ -1093,7 +1114,7 @@ class PlatformTracingProvider(TracingProvider):
             orphans = [
                 context
                 for key, context in PlatformTracingProvider._unsaved.items()
-                if (flight := flights.get(key)) is None or flight.loop is not loop or flight.driver is None
+                if (flight := flights.get(key)) is None or flight.loop is not loop
             ]
             orphans.sort(key=lambda context: not _ended(context))
             resends = [loop.create_task(_owner(context, cls)._store(context)) for context in orphans]
