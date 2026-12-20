@@ -90,10 +90,15 @@ On one loop, the SDK queues overlapping saves of a run, including exports. A fin
 upload or export in progress. In `sync` mode, a successful write covers requests that arrived before it
 began. Several calls ending together during one write can share the next write.
 
-The SDK still accepts saves from other loops. A second loop can take over buffered uploads once the first
-is idle or closed. Concurrent writers on different loops cannot rely on ordered reads of the live trace,
-exports of separate commits, or barriers while another loop is uploading. Direct calls to `provider.put()`
-bypass the SDK queue. Serialize them yourself.
+The SDK still accepts saves from other loops. While one loop uploads, a second loop orders its own
+buffered saves without waiting for the first loop. It keeps that order if it takes over after the first
+loop goes idle or closes. Across loops, a late upload can still overwrite another loop's save. Reads of
+a changing trace and exports of separate commits can also finish out of order. Direct calls to
+`provider.put()` bypass the SDK queue. Serialize them yourself.
+
+With platform tracing, the second loop can still combine simultaneous saves into one request. If you
+attach an exporter, the SDK waits for each save and its export before starting the next one on that loop.
+Ten simultaneous saves can then send ten requests.
 
 Give custom providers a timeout so a stalled write cannot block later saves. If a write can continue after
 cancellation, the provider must prevent it from replacing a newer commit. `SqliteTracingProvider` numbers

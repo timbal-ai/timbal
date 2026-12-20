@@ -5,9 +5,8 @@ is still going is scheduled instead of awaited: the run moves on, the provider s
 state once the flush interval since its previous save has passed, and saves requested meanwhile fold into
 that one. Barriers (:func:`write_through`) store synchronously: the end of the root run (including a run
 suspended for approval), a foreground task handed to the background, the end of that background
-continuation, and shutdown (:func:`flush_all`). A run has one write at a time, background or barrier, so a
-write that starts later stores a newer snapshot; a barrier waits for an upload in flight, never for a retry
-backoff.
+continuation, and shutdown (:func:`flush_all`). On the upload loop a run has one write at a time,
+background or barrier. A barrier waits for an upload in flight on its loop, never for a retry backoff.
 Background work that outlives the root run saves the same way: scheduled while it runs, and each piece's
 end is a barrier.
 
@@ -119,6 +118,11 @@ def count(run_context: RunContext, key: str, value: int = 1) -> None:
         run_context.update_usage(key, int(value))
 
 
+# A barrier on a second loop cannot wait on the upload loop's lock. Keep its own lock discoverable
+# until the last writer leaves, even if the original upload finishes and its _RunUploads goes away.
+_FOREIGN_LOCKS: weakref.WeakValueDictionary[tuple, asyncio.Lock] = weakref.WeakValueDictionary()
+
+
 class _RunUploads:
     __slots__ = (
         "context", "provider", "task", "pending", "sending", "started_at", "unsent_since", "failures",
@@ -137,9 +141,9 @@ class _RunUploads:
         self.sending = False
         self.started_at = float("-inf")
         self.failures = 0
-        # One write per run at a time, background upload or barrier: a write that starts later stores a
-        # newer snapshot, so an older one never lands over it.
-        self.lock = asyncio.Lock()
+        # Uploads and barriers share the lock, including a barrier already writing here at takeover.
+        existing = _FOREIGN_LOCKS.get((_key(context), weakref.ref(self.loop))) if _FOREIGN_LOCKS else None
+        self.lock = existing or asyncio.Lock()
         # Saves requested so far; a write that starts after the n-th one covers it.
         self.requests = 0
         # Barrier writes holding or waiting for the lock.
@@ -246,7 +250,7 @@ def schedule(run_context: RunContext) -> bool:
         run = _RUNS[key] = _RunUploads(run_context, provider)
     elif run.loop is not loop:
         if not _movable(run):
-            return False  # under way on another live loop: stored now, by the caller, as it comes
+            return False  # under way on another live loop: the caller saves on its own loop
         run = _take_over(key, run, run_context)
     now = loop.time()
     # At or past the limit (inclusive: on a coarse clock, Windows before Python 3.13, a backlog started in
@@ -287,9 +291,9 @@ async def write_through(run_context: RunContext, put: Callable[[Any], Awaitable[
     Saves are ordered per event loop: a save of the run from another loop (a tool whose handler runs nested
     work with ``asyncio.run()`` on the same run context) queues with that loop's saves, and is ordered against
     this loop's only by a provider that orders its own writes (``SqliteTracingProvider`` numbers its
-    snapshots). The same for a buffered run: its uploads are the loop's that started them, and a barrier from
-    another live loop is stored as it comes. A copy of the run context made while it was being written does not
-    wait for the original's write.
+    snapshots). While another loop uploads, buffered barriers follow the same rules as sync saves
+    on this loop, without skipping any calls to ``put``.
+    A copy made during a sync write does not wait for the original context's write.
 
     Returns False when this call wrote nothing because a write that began after it was asked for has stored
     its state (a ``sync`` save that waited): stored all the same, and not a write to count.
@@ -366,14 +370,18 @@ async def write_through(run_context: RunContext, put: Callable[[Any], Awaitable[
                     turn.users -= 1
                     _retire(queues, loop, turn)
         run = _RUNS[key] = _RunUploads(run_context, provider)
-    elif run.loop is not asyncio.get_running_loop():
+    elif run.loop is not (loop := asyncio.get_running_loop()):
         if _movable(run):
             # Their loop is closed or stopped, or nothing of them is under way there: this loop takes them over,
             # with what was owed, and this loop's barriers queue here.
             run = _take_over(key, run, run_context)
-        else:
-            # Under way on another live event loop, whose lock this one cannot wait on: stored as it comes.
+        elif run.provider.overlapping_saves and not run.provider._exporters:
+            # Keep providers such as the platform free to combine concurrent saves into one request.
             await put(run_context)
+            return True
+        else:
+            async with _FOREIGN_LOCKS.setdefault((key, weakref.ref(loop)), asyncio.Lock()):
+                await put(run_context)
             return True
     run.writers += 1
     try:
