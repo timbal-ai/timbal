@@ -16,7 +16,7 @@ import base64
 import json
 import os
 import time
-from contextlib import aclosing
+from contextlib import aclosing, suppress
 from pathlib import Path
 from typing import Any
 
@@ -31,9 +31,13 @@ from ..voice.ambience import PRESETS as AMBIENT_PRESETS
 from ..voice.ambience import ensure_ambient_source
 from ..voice.config import (
     DEFAULT_VOICE_ID,
+    AdaptiveTempoConfig,
     AmbientAudioConfig,
+    AudioTagsConfig,
+    BackchannelConfig,
     FillerConfig,
     GreetingConfig,
+    HesitationConfig,
     RecordingConfig,
     UserIdleConfig,
     VoiceConfig,
@@ -83,6 +87,13 @@ def default_voice_config_from_env() -> VoiceConfig:
         filler["repeat_secs"] = v
     if v := os.environ.get("TIMBAL_VOICE_FILLER_THINK_DELAY_SECS"):
         filler["think_delay_secs"] = v
+    if v := os.environ.get("TIMBAL_VOICE_FILLER_SOFT_TIMEOUT_SECS"):
+        # "-1" is the disabled sentinel (ElevenLabs). It must not count as a
+        # detail var: a lone disable would otherwise turn the classic filler on.
+        if v.strip() not in ("-1", "-1.0"):
+            filler["soft_timeout_secs"] = v
+    if v := os.environ.get("TIMBAL_VOICE_FILLER_MESSAGE"):
+        filler["message"] = v
     # TIMBAL_VOICE_FILLER=1 enables with defaults; any detail var implies it.
     enabled = os.environ.get("TIMBAL_VOICE_FILLER", "").strip().lower()
     if enabled in ("1", "true", "yes", "on") or (filler and enabled not in ("0", "false", "no", "off")):
@@ -158,6 +169,10 @@ def _normalize_declared_voice_config(runnable: Any) -> dict[str, Any] | None:
 #: default the agent never touched is not reported (or merged) as a choice.
 _SPARSE_NESTED: tuple[tuple[str, type], ...] = (
     ("filler", FillerConfig),
+    ("hesitation", HesitationConfig),
+    ("audio_tags", AudioTagsConfig),
+    ("adaptive_tempo", AdaptiveTempoConfig),
+    ("backchannel", BackchannelConfig),
     ("greeting", GreetingConfig),
     ("outbound_greeting", GreetingConfig),
     ("user_idle", UserIdleConfig),
@@ -193,6 +208,7 @@ def _portable_ambient(block: Any) -> dict[str, Any] | None:
     if isinstance(block.get("volume"), (int, float)) and not isinstance(block["volume"], bool):
         out["volume"] = float(block["volume"])
     return out
+
 
 _DROP = object()
 
@@ -305,32 +321,43 @@ def merge_voice_config(runnable: Any) -> VoiceConfig:
 # separately in :func:`select_turn_detector_spec` (mode names only, never
 # callables). ``model`` is deliberately client-settable for the playground
 # model picker; trim this set in deployments where the client is untrusted.
-CLIENT_SETTABLE_VOICE_FIELDS = frozenset({
-    "stt_provider",
-    "stt_model",
-    "tts_provider",
-    "tts_model",
-    "voice",
-    "language",
-    "sample_rate",
-    "encoding",
-    "stt_extra",
-    "tts_extra",
-    "vad_endpointing",
-    "model",
-    "tool_beat_secs",
-    "turn_timeout_secs",
-    "turn_timeout_fallback",
-    "filler",
-    # Per-call opener: the telephony webhook's <Parameter name="greeting"> and
-    # the LiveKit hello both arrive through this allowlist, and "what this call
-    # opens with" is per-call by nature (an outbound campaign sets it per dial).
-    "greeting",
-    "outbound_greeting",
-    # Silence policy is per-call tuning too (a voicemail-heavy campaign wants a
-    # short hang-up; a support line wants patient re-engagement).
-    "user_idle",
-})
+CLIENT_SETTABLE_VOICE_FIELDS = frozenset(
+    {
+        "stt_provider",
+        "stt_model",
+        "tts_provider",
+        "tts_model",
+        "voice",
+        "language",
+        "reply_language",
+        "sample_rate",
+        "encoding",
+        "stt_extra",
+        "tts_extra",
+        "vad_endpointing",
+        "predict_during_speech",
+        "model",
+        "tool_beat_secs",
+        "max_tts_pause_secs",
+        "tts_quiet_dbfs",
+        "tts_tempo",
+        "hangup_grace_secs",
+        "turn_timeout_secs",
+        "turn_timeout_fallback",
+        "filler",
+        # Per-call opener: the telephony webhook's <Parameter name="greeting"> and
+        # the LiveKit hello both arrive through this allowlist, and "what this call
+        # opens with" is per-call by nature (an outbound campaign sets it per dial).
+        "greeting",
+        "outbound_greeting",
+        # Silence policy is per-call tuning too (a voicemail-heavy campaign wants a
+        # short hang-up; a support line wants patient re-engagement).
+        "user_idle",
+        # Dictation / spelling. Off unless the agent or this call turns it on.
+        "entity_patience",
+        "entity_patience_secs",
+    }
+)
 
 #: Hello keys the transport reads directly — not ``VoiceConfig`` fields, so
 #: they must not be logged as "ignored" by the override merge.
@@ -357,6 +384,7 @@ def client_call_direction(config: dict[str, Any]) -> str | None:
         logger.info("voice_client_direction_ignored", value=raw[:40])
     return None
 
+
 # Keys a client may set *inside* ``stt_extra`` / ``tts_extra``. Tuning only.
 #
 # The adapters read the provider WebSocket host off these dicts (``stt_host``
@@ -372,44 +400,59 @@ def client_call_direction(config: dict[str, Any]) -> str | None:
 # Munsit, on-prem Deepgram or a residency endpoint.
 _OPENAI_STT_EXTRA = frozenset({"prompt", "threshold", "prefix_padding_ms", "silence_duration_ms", "noise_reduction"})
 _OPENAI_TTS_EXTRA = frozenset({"instructions"})
-CLIENT_TUNING_STT_EXTRA = _OPENAI_STT_EXTRA | frozenset({
-    # Deepgram Flux / Nova
-    "eot_timeout_ms",
-    "eot_threshold",
-    "eager_eot_threshold",
-    "endpointing",
-    "smart_format",
-    "punctuate",
-    "interim_results",
-    "keyterm",
-    "keywords",
-    # ElevenLabs Scribe + local VAD knobs (build_voice_session pops these for native-EOU providers)
-    "commit_strategy",
-    "audio_format",
-    "min_speech_duration_ms",
-    "vad_silence_threshold_secs",
-    "vad_threshold",
-    # Munsit
-    "smart_turn",
-    "hotwords",
-    "channels",
-})
-CLIENT_TUNING_TTS_EXTRA = _OPENAI_TTS_EXTRA | frozenset({
-    # ElevenLabs
-    "output_format",
-    "audio_format",
-    "auto_mode",
-    "inactivity_timeout",
-    "tts_keepalive_interval",
-    "apply_text_normalization",
-    # Munsit / Fish
-    "stability",
-    "speed",
-    "dialect",
-    "latency",
-    "volume",
-    "condition_on_previous_chunks",
-})
+# Gemini TTS takes the language and accent of a call as a tag (``language_code``: ``es-ES``, ``ca-ES``), and one
+# free-text line for the accent of a director's brief (``accent``), the only way to an accent no tag names
+# (Andalusian). A playground has to be able to set both.
+_GEMINI_TTS_EXTRA = frozenset({"accent", "language_code"})
+# Everything the Gemini adapter reads off ``tts_extra``. Only those two are client-settable; the rest is server
+# config. None of it may reach another provider when a call switches away from Gemini.
+_GEMINI_TTS_KEYS = _GEMINI_TTS_EXTRA | frozenset({"director_notes", "prefetch", "hold_ms"})
+CLIENT_TUNING_STT_EXTRA = _OPENAI_STT_EXTRA | frozenset(
+    {
+        # Deepgram Flux / Nova
+        "eot_timeout_ms",
+        "eot_threshold",
+        "eager_eot_threshold",
+        "endpointing",
+        "smart_format",
+        "punctuate",
+        "interim_results",
+        # ElevenLabs Scribe + local VAD knobs (build_voice_session pops these for native-EOU providers)
+        "commit_strategy",
+        "audio_format",
+        "min_speech_duration_ms",
+        "vad_silence_threshold_secs",
+        "vad_threshold",
+        # Munsit
+        "smart_turn",
+        "channels",
+    }
+)
+CLIENT_TUNING_TTS_EXTRA = (
+    _OPENAI_TTS_EXTRA
+    | _GEMINI_TTS_EXTRA
+    | frozenset(
+        {
+            # ElevenLabs (``speed`` / ``stability`` below are shared with Munsit / Fish)
+            "output_format",
+            "audio_format",
+            "auto_mode",
+            "similarity_boost",
+            "style",
+            "use_speaker_boost",
+            "inactivity_timeout",
+            "tts_keepalive_interval",
+            "apply_text_normalization",
+            # Munsit / Fish
+            "stability",
+            "speed",
+            "dialect",
+            "latency",
+            "volume",
+            "condition_on_previous_chunks",
+        }
+    )
+)
 
 _CLIENT_TUNING_EXTRA = {"stt_extra": CLIENT_TUNING_STT_EXTRA, "tts_extra": CLIENT_TUNING_TTS_EXTRA}
 
@@ -430,6 +473,119 @@ def _merge_client_extra(field: str, server_extra: Any, client_extra: Any) -> dic
         log = logger.warning if hostile else logger.info
         log("voice_client_config_ignored", field=field, keys=dropped)
     return {**base, **safe}
+
+
+def _coerce_client_number(updates: dict[str, Any], field: str) -> None:
+    """Validate one numeric hello field in place. A bad value is dropped.
+
+    ``model_copy`` later skips validation, and telephony parameters arrive as
+    strings. One malformed knob keeps the operator's value instead of closing
+    the socket. Booleans are rejected (``bool`` is an ``int`` subclass).
+    """
+    if field not in updates:
+        return
+    raw = updates[field]
+    if isinstance(raw, bool):
+        logger.info("voice_client_config_invalid", field=field)
+        del updates[field]
+        return
+    try:
+        updates[field] = getattr(VoiceConfig(**{field: raw}), field)
+    except (ValidationError, TypeError, ValueError):
+        logger.info("voice_client_config_invalid", field=field)
+        del updates[field]
+
+
+def _sanitize_entity_patience(updates: dict[str, Any]) -> None:
+    """Drop a malformed hello value instead of failing the socket.
+
+    ``model_copy`` does not re-validate. A non-bool or an out-of-range
+    duration keeps the server's setting.
+    """
+    if "entity_patience" in updates and not isinstance(updates["entity_patience"], bool):
+        logger.info("voice_client_entity_patience_invalid")
+        del updates["entity_patience"]
+    if "entity_patience_secs" not in updates:
+        return
+    try:
+        if isinstance(updates["entity_patience_secs"], bool):
+            raise TypeError("a boolean is not a duration")
+        updates["entity_patience_secs"] = VoiceConfig(
+            entity_patience_secs=updates["entity_patience_secs"]
+        ).entity_patience_secs
+    except (TypeError, ValueError):
+        logger.info("voice_client_entity_patience_invalid")
+        del updates["entity_patience_secs"]
+
+
+def _drop_invalid_client_transcription(server: VoiceConfig, updates: dict[str, Any]) -> None:
+    """Drop a hello that would send a hint the resolved transcriber rejects.
+
+    ``model_copy`` does not re-run ``VoiceConfig`` validators. An untrusted
+    ``language`` of ``ca`` on Flux multilingual used to replace a valid agent
+    hint. A bad value is removed and the agent's language stays. A provider
+    switch that would make the agent's language, ``stt_languages`` or keyterms illegal
+    is removed too. This does not raise: the call still starts.
+
+    The least is dropped, in this order: nothing; the hello's language; the
+    hello's transcriber (``stt_provider`` and ``stt_model`` together), keeping
+    its language for the agent's transcriber; both.
+    """
+    from ..voice.config import accepts_keyterms, flux_transcription_error
+    from ..voice.language import normalize_language_tag
+
+    if "language" in updates:
+        raw = updates["language"]
+        tag = normalize_language_tag(raw) if isinstance(raw, str) else None
+        if tag is None:
+            logger.info("voice_client_language_invalid", reason="not a language tag")
+            del updates["language"]
+        else:
+            updates["language"] = tag
+
+    if server.keyterms and ("stt_provider" in updates or "stt_model" in updates):
+        # A provider-only switch can leave a foreign model id. Check the actual
+        # adapter and model (e.g. Nova-3 for a switch from Flux to deepgram-nova).
+        from ..voice.deepgram import effective_stt_model, resolve_stt, stt_provider_id
+
+        model = str(updates.get("stt_model", server.stt_model) or "")
+        try:
+            stt = resolve_stt(str(updates.get("stt_provider", server.stt_provider) or ""), model=model)
+            compatible = accepts_keyterms(stt_provider_id(stt), effective_stt_model(stt, model) or "")
+        except ValueError:
+            compatible = False
+        if not compatible:
+            logger.info("voice_client_stt_rejected", reason="incompatible keyterms")
+            updates.pop("stt_provider", None)
+            updates.pop("stt_model", None)
+
+    def _error(*, keep_language: bool, keep_stt: bool) -> str | None:
+        hello = updates if keep_stt else {}
+        provider = str(hello.get("stt_provider", server.stt_provider) or "")
+        model = str(hello.get("stt_model", server.stt_model) or "")
+        language = updates["language"] if keep_language and "language" in updates else server.language
+        return flux_transcription_error(
+            provider=provider,
+            model=model,
+            language=language,
+            stt_languages=server.stt_languages,
+        )
+
+    # The language goes before the transcriber. Once the transcriber goes, the
+    # language is tried again: a tag the hello's Flux could not take may be one
+    # the agent's own transcriber does.
+    choices = ((True, True), (False, True), (True, False))
+    keep_language, keep_stt = next(
+        (choice for choice in choices if _error(keep_language=choice[0], keep_stt=choice[1]) is None),
+        (False, False),
+    )
+    if not keep_language and "language" in updates:
+        logger.info("voice_client_language_invalid", reason="unsupported for this transcriber")
+        del updates["language"]
+    if not keep_stt and ("stt_provider" in updates or "stt_model" in updates):
+        logger.info("voice_client_stt_rejected", reason="language hints do not match the requested transcriber")
+        updates.pop("stt_provider", None)
+        updates.pop("stt_model", None)
 
 
 def merge_client_voice_overrides(server_defaults: VoiceConfig, client: dict[str, Any]) -> VoiceConfig:
@@ -459,6 +615,36 @@ def merge_client_voice_overrides(server_defaults: VoiceConfig, client: dict[str,
         except (ValueError, TypeError):
             logger.info("voice_client_tool_beat_invalid")
             del updates["tool_beat_secs"]
+    for field in ("max_tts_pause_secs", "tts_quiet_dbfs", "tts_tempo"):
+        _coerce_client_number(updates, field)
+    if "hangup_grace_secs" in updates:
+        # Same as tool_beat_secs: telephony parameters arrive as strings, and
+        # model_copy below skips validation. A bad value keeps the server's.
+        try:
+            if isinstance(updates["hangup_grace_secs"], bool):
+                raise TypeError("a boolean is not a grace duration")
+            updates["hangup_grace_secs"] = VoiceConfig(hangup_grace_secs=updates["hangup_grace_secs"]).hangup_grace_secs
+        except (ValueError, TypeError):
+            logger.info("voice_client_hangup_grace_invalid")
+            del updates["hangup_grace_secs"]
+    if "reply_language" in updates:
+        # model_copy skips the field validator. A hello of "english" would
+        # otherwise reach VoiceSession and raise before the call starts.
+        # Blank is unset and must not wipe a server pin. Null never arrives
+        # here (None is omitted above).
+        from ..voice.language import parse_reply_language
+
+        raw_reply = updates["reply_language"]
+        try:
+            parsed_reply = parse_reply_language(raw_reply)
+        except (TypeError, ValueError):
+            logger.info("voice_client_reply_language_invalid")
+            del updates["reply_language"]
+        else:
+            if parsed_reply is None:
+                del updates["reply_language"]
+            else:
+                updates["reply_language"] = parsed_reply
     if "voice" in updates:
         voice = updates["voice"]
         if isinstance(voice, str) and voice.strip():
@@ -471,11 +657,13 @@ def merge_client_voice_overrides(server_defaults: VoiceConfig, client: dict[str,
     # read straight off the hello by the transport, not through VoiceConfig —
     # reporting them as ignored would be a lie in both directions.
     ignored = sorted(
-        k for k, v in client.items()
+        k
+        for k, v in client.items()
         if v is not None and k not in CLIENT_SETTABLE_VOICE_FIELDS and k not in _HELLO_TRANSPORT_KEYS
     )
     if ignored:
         logger.info("voice_client_config_ignored", keys=ignored)
+    _sanitize_entity_patience(updates)
     for field in ("stt_extra", "tts_extra"):
         if field in updates:
             updates[field] = _merge_client_extra(field, getattr(server_defaults, field), updates[field])
@@ -503,6 +691,7 @@ def merge_client_voice_overrides(server_defaults: VoiceConfig, client: dict[str,
         _merge_client_greeting(server_defaults, updates, "outbound_greeting")
     if "user_idle" in updates:
         _merge_client_user_idle(server_defaults, updates)
+    _drop_invalid_client_transcription(server_defaults, updates)
     # ``model_copy`` marks every update key as set, so a client ``""`` on
     # ``outbound_greeting`` reads as "declared: silence" in
     # :func:`greeting_for_direction`, exactly like the agent's own ``""``.
@@ -749,7 +938,13 @@ def voice_onnx_warmup_intended(voice_config: VoiceConfig) -> bool:
     )
     if isinstance(spec, LocalAudioTurnDetector):
         return True
-    if isinstance(spec, str) and spec.strip().lower() in ("local", "audio", "smart_turn"):
+    if isinstance(spec, str) and spec.strip().lower() in (
+        "local",
+        "audio",
+        "smart_turn",
+        "local_streaming",
+        "streaming",
+    ):
         return True
     return False
 
@@ -774,9 +969,8 @@ async def warmup_voice_stack(voice_config: VoiceConfig, *, livekit: bool | None 
       :func:`voice_onnx_warmup_intended`.
     """
     if livekit is None:
-        livekit = (
-            os.environ.get("TIMBAL_VOICE_TRANSPORT", "").strip().lower() == "livekit"
-            or bool(os.environ.get("TIMBAL_LIVEKIT_URL", "").strip())
+        livekit = os.environ.get("TIMBAL_VOICE_TRANSPORT", "").strip().lower() == "livekit" or bool(
+            os.environ.get("TIMBAL_LIVEKIT_URL", "").strip()
         )
     loop = asyncio.get_running_loop()
 
@@ -825,7 +1019,13 @@ async def warmup_voice_stack(voice_config: VoiceConfig, *, livekit: bool | None 
         detector = None
         if isinstance(td, LocalAudioTurnDetector):
             detector = td
-        elif isinstance(td, str) and td.strip().lower() in ("local", "audio", "smart_turn"):
+        elif isinstance(td, str) and td.strip().lower() in (
+            "local",
+            "audio",
+            "smart_turn",
+            "local_streaming",
+            "streaming",
+        ):
             detector = resolve_turn_detector(td)
         elif td is None:
             # "local" is the default for non-Flux STT (see the session setup), and
@@ -949,7 +1149,7 @@ def select_turn_detector_spec(server_spec: Any, client_spec: Any, *, stt_native_
         # add a second HOLD tax; they also disable the useful Provider path.
         # Force provider unless the caller explicitly picked heuristic/raw/
         # provider.
-        if mode is None or mode in ("local", "audio", "smart_turn", "lexical"):
+        if mode is None or mode in ("local", "audio", "smart_turn", "local_streaming", "streaming", "lexical"):
             if spec is not None:
                 # Includes an instance or factory from voice_config, which this
                 # overrides too — worth saying so rather than silently ignoring.
@@ -999,8 +1199,8 @@ def build_voice_session(
         resolve_stt,
         stt_provider_id,
     )
-    from ..voice.providers import AudioInputConfig, AudioOutputConfig, resolve_tts
-    from ..voice.turn_detection import resolve_turn_detector
+    from ..voice.providers import AudioInputConfig, AudioOutputConfig, is_gemini_tts_provider, resolve_tts
+    from ..voice.turn_detection import ProviderTurnDetector, resolve_turn_detector
 
     merged = merge_client_voice_overrides(defaults, client_config)
 
@@ -1068,14 +1268,43 @@ def build_voice_session(
             tts_extra.pop(key, None)
             if defaults.tts_provider != "openai" and isinstance(defaults.tts_extra, dict) and key in defaults.tts_extra:
                 tts_extra[key] = defaults.tts_extra[key]
+    if tts_provider != "gemini":
+        # ElevenLabs and Deepgram forward unknown keys into their query string: what a call set for Gemini
+        # (``language_code``, ``accent``) and a Gemini agent's ``director_notes``, ``prefetch`` and ``hold_ms``
+        # must not reach them. An agent of theirs keeps the ``language_code`` it set for its own provider.
+        gemini_defaults = is_gemini_tts_provider(defaults.tts_provider)
+        for key in _GEMINI_TTS_KEYS:
+            tts_extra.pop(key, None)
+            if not gemini_defaults and isinstance(defaults.tts_extra, dict) and key in defaults.tts_extra:
+                tts_extra[key] = defaults.tts_extra[key]
     if stt_native_eou:
         # Scribe-tuned VAD knobs don't apply to a provider-side turn machine
         # (Flux, Munsit).
         for k in ("commit_strategy", "min_speech_duration_ms", "vad_silence_threshold_secs", "vad_threshold"):
             stt_extra.pop(k, None)
+    # One helper, one query value. During-speech prediction and speculative
+    # generation both need EagerEndOfTurn. Whichever is on (or both) sets
+    # eager_eot_threshold once, strictly below eot_threshold.
+    eager_eot_threshold: float | None = None
+    wants_flux_eager = (merged.predict_during_speech is True and stt_native_eou) or (
+        merged.speculative_generation.enabled and stt_provider == "deepgram-flux"
+    )
+    if wants_flux_eager:
+        from ..voice.deepgram import DeepgramFluxSTT
+
+        if isinstance(stt, DeepgramFluxSTT):
+            # Flux emits EagerEndOfTurn only when this query param is set.
+            # Local VAD force-commit stays off: Flux commit() is a no-op.
+            from ..voice.predictive_eou import flux_eager_threshold
+
+            eager_eot_threshold = flux_eager_threshold(stt_extra)
+            stt_extra["eager_eot_threshold"] = str(eager_eot_threshold)
+    # Copy the agent's phrases. Later set_keyterms edits this session only.
     audio_in = AudioInputConfig(
         model=stt_model,
         language=merged.language,
+        languages=list(merged.stt_languages or []),
+        keyterms=list(merged.keyterms or []),
         sample_rate=merged.sample_rate,
         encoding=merged.encoding,
         extra=stt_extra,
@@ -1117,8 +1346,8 @@ def build_voice_session(
     if not isinstance(vad_endpointing, bool):
         vad_endpointing = None
     if stt_native_eou:
-        # Flux/Munsit have no force-commit (commit() is a no-op); the Silero
-        # fast path would just burn CPU scoring audio it can never act on.
+        # Flux/Munsit have no force-commit (commit() is a no-op). During-speech
+        # prediction on Flux uses EagerEndOfTurn instead of this fast path.
         vad_endpointing = False
 
     # Playground / client may override the Agent's LLM for this session only.
@@ -1140,25 +1369,84 @@ def build_voice_session(
         model=llm_model,
         turn_detector=turn_detector_label,
         vad_endpointing="auto" if vad_endpointing is None else vad_endpointing,
+        min_delay_secs=merged.min_delay_secs,
+        stop_silence_secs=merged.stop_silence_secs,
+        first_flush_min_words=merged.first_flush_min_words,
+        predict_during_speech=merged.predict_during_speech is True,
+        entity_patience=merged.entity_patience,
         direction=direction,
         greeting=(None if greeting is None else ((greeting.text or "")[:80] or "<generated>")),
         user_idle=merged.user_idle is not None,
+        hangup_grace_secs=merged.hangup_grace_secs,
+        hesitation_rate=merged.hesitation.rate if merged.hesitation is not None else None,
     )
 
     session_kwargs: dict[str, Any] = {}
     if merged.filler is not None and merged.filler.enabled:
         session_kwargs["filler"] = merged.filler
+    # Server-side only: not in the hello allowlist, so this is the agent's.
+    if merged.hesitation is not None and merged.hesitation.enabled:
+        session_kwargs["hesitation"] = merged.hesitation
+    # Server-side only, like hesitation: how the agent's own words are said.
+    if merged.audio_tags is not None and merged.audio_tags.enabled:
+        session_kwargs["audio_tags"] = merged.audio_tags
+    if merged.adaptive_tempo is not None and merged.adaptive_tempo.enabled:
+        session_kwargs["adaptive_tempo"] = merged.adaptive_tempo
+    if merged.backchannel is not None and merged.backchannel.enabled:
+        session_kwargs["backchannel"] = merged.backchannel
+    if merged.digit_readback_lengths:
+        session_kwargs["digit_readback_lengths"] = merged.digit_readback_lengths
+    if merged.pronunciations:
+        session_kwargs["pronunciations"] = merged.pronunciations
     if greeting is not None:
         session_kwargs["greeting"] = greeting
     if merged.user_idle is not None:
         session_kwargs["user_idle"] = merged.user_idle
+    if merged.ignore_backchannels:
+        session_kwargs["ignore_backchannels"] = True
+    if merged.hold_unfinished_secs is not None:
+        if isinstance(turn_detector, ProviderTurnDetector):
+            session_kwargs["hold_unfinished_secs"] = merged.hold_unfinished_secs
+        else:
+            logger.info(
+                "voice_hold_unfinished_ignored",
+                reason="turn_detector_not_provider",
+                turn_detector=turn_detector_label,
+            )
+    if merged.predict_during_speech is True:
+        session_kwargs["predict_during_speech"] = True
+        if eager_eot_threshold is not None:
+            session_kwargs["eager_eot_threshold"] = eager_eot_threshold
     if merged.tool_beat_secs is not None:
         session_kwargs["tool_beat_secs"] = merged.tool_beat_secs
+    # Always the agent's floors. A caller hello is not in the allowlist, so it
+    # cannot lower them. A custom VadEndpointer instance (Python only) ignores
+    # these and keeps the knobs it was built with.
+    session_kwargs["min_delay_secs"] = merged.min_delay_secs
+    session_kwargs["stop_silence_secs"] = merged.stop_silence_secs
+    session_kwargs["first_flush_min_words"] = merged.first_flush_min_words
+    # Pause trim and tempo default off. Always forward them so a per-call
+    # hello and the agent config land on the same VoiceSession fields.
+    session_kwargs["max_tts_pause_secs"] = merged.max_tts_pause_secs
+    session_kwargs["tts_quiet_dbfs"] = merged.tts_quiet_dbfs
+    session_kwargs["tts_tempo"] = merged.tts_tempo
+    # Server-side only: not in the hello allowlist, so this is the agent's.
+    if merged.tts_rhythm is not None and merged.tts_rhythm.enabled:
+        session_kwargs["tts_rhythm"] = merged.tts_rhythm
+    if merged.hangup_grace_secs is not None:
+        session_kwargs["hangup_grace_secs"] = merged.hangup_grace_secs
     if merged.turn_timeout_secs is not None:
         try:
             session_kwargs["turn_timeout_secs"] = float(merged.turn_timeout_secs)
         except (TypeError, ValueError):
             logger.warning("voice_ws_bad_turn_timeout_secs", value=repr(merged.turn_timeout_secs))
+    if merged.entity_patience:
+        session_kwargs["entity_patience"] = True
+        session_kwargs["phone_fragment_grace_secs"] = merged.phone_fragment_grace_secs
+    session_kwargs["entity_patience_secs"] = merged.entity_patience_secs
+    # Server-side only: not in the hello allowlist, so this is the agent's.
+    if merged.keyterms_from_call:
+        session_kwargs["keyterms_from_call"] = True
     if merged.turn_timeout_fallback is not None:
         # "" disables the spoken apology; None means "VoiceSession default".
         session_kwargs["turn_timeout_fallback"] = str(merged.turn_timeout_fallback)
@@ -1166,6 +1454,9 @@ def build_voice_session(
         session_kwargs["playback_tracker"] = playback_tracker
     if call_context:
         session_kwargs["call_context"] = call_context
+    # Server config only: which call fields reach the model is the operator's call, not the caller's.
+    if defaults.prompt_call_context_keys:
+        session_kwargs["prompt_call_context_keys"] = list(defaults.prompt_call_context_keys)
     if parent_run_id:
         session_kwargs["parent_run_id"] = parent_run_id
     # Server config only, like recording: ``events`` is not client-settable, so
@@ -1174,6 +1465,9 @@ def build_voice_session(
         session_kwargs["announce_background_results"] = defaults.events.announce_background_results
         session_kwargs["client_events"] = defaults.events.client_notify
         session_kwargs["on_busy"] = defaults.events.on_busy
+    session_kwargs["speculative_generation"] = merged.speculative_generation
+    if merged.reply_language is not None:
+        session_kwargs["reply_language"] = merged.reply_language
 
     # Call recording is read from *server* config only — env (per session,
     # CRIU-safe) under ``runnable.voice_config["recording"]`` (user keys win).
@@ -1261,6 +1555,7 @@ def event_to_payloads(event: Any, session: Any, meta: dict[str, Any]) -> list[di
         AgentTextDelta,
         AgentTextDone,
         AudioOutput,
+        BackchannelSpoken,
         EventTurnStarted,
         FillerSpoken,
         SessionEnded,
@@ -1302,6 +1597,8 @@ def event_to_payloads(event: Any, session: Any, meta: dict[str, Any]) -> list[di
         return [dump_value(event.model_dump(), mode="json")]
     if isinstance(event, FillerSpoken):
         return [{"type": "filler", "text": event.text}]
+    if isinstance(event, BackchannelSpoken):
+        return [{"type": "backchannel", "text": event.text, "reason": event.reason}]
     if isinstance(event, EventTurnStarted):
         return [
             {
@@ -1536,3 +1833,7 @@ async def _serve_voice_ws(ws: WebSocket, runnable: Any) -> None:
         except Exception as e:
             logger.debug("voice_session_close_suppressed", error=str(e))
         logger.info("voice_ws_disconnected")
+    # Returning from the ASGI handler without a close frame looks like a network failure
+    # to a client still listening after session_ended. The peer may already have left.
+    with suppress(WebSocketDisconnect, RuntimeError, OSError):
+        await ws.close()

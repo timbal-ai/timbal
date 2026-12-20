@@ -6,11 +6,11 @@ Turn-taking heuristics (garbage commits, refinements, echo) are tested in
 
 import unicodedata
 
-from timbal.voice.session import (
-    _flush_segment,
+from timbal.voice._reply import (
     _pending_tts_after_scheduled,
     _reconcile_final_assistant_text,
 )
+from timbal.voice.session import _flush_segment
 
 
 def test_pending_tts_after_scheduled_first_sentence_only():

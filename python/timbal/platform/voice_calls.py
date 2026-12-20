@@ -38,13 +38,14 @@ import os
 import re
 from collections.abc import AsyncIterator
 from datetime import datetime
+from functools import lru_cache
 from typing import Any, Literal
 
 import structlog
 from pydantic import BaseModel, ConfigDict, PrivateAttr, ValidationError
 
-from ..errors import PlatformError
-from ..state import _suspension_id_for, get_or_create_run_context, get_run_context, suspend
+from ..errors import PlatformError, Suspend
+from ..state import _UNANSWERED, _resume_answer, get_or_create_run_context, get_run_context
 from .utils import _request
 
 logger = structlog.get_logger("timbal.platform.voice_calls")
@@ -122,7 +123,7 @@ class VoiceCallResult(BaseModel):
 
     @property
     def is_final(self) -> bool:
-        return self.finalized_at is not None
+        return self.finalized_at is not None and self.outcome_status != "pending"
 
 
 def _subject() -> Any:
@@ -147,10 +148,6 @@ def _calls_path(org: str, project: str, workforce: str) -> str:
     return f"orgs/{org}/projects/{project}/workforce/{workforce}/voice/calls"
 
 
-def _json_size(value: Any) -> int:
-    return len(json.dumps(value, separators=(",", ":"), default=str).encode())
-
-
 def normalize_context(context: dict[str, Any] | None) -> dict[str, Any] | None:
     """Validate the per-call business context the way the platform will, and drop nulls."""
     if context is None:
@@ -165,9 +162,10 @@ def normalize_context(context: dict[str, Any] | None) -> dict[str, Any] | None:
             raise ValueError(f"context key {key!r} is reserved: the platform sets it on every call.")
     if len(cleaned) > MAX_CONTEXT_KEYS:
         raise ValueError(f"context has {len(cleaned)} keys; at most {MAX_CONTEXT_KEYS} are allowed.")
-    if _json_size(cleaned) > MAX_JSON_BYTES:
+    encoded = json.dumps(cleaned, separators=(",", ":"), default=str).encode()
+    if len(encoded) > MAX_JSON_BYTES:
         raise ValueError(f"context is larger than {MAX_JSON_BYTES} bytes once serialized.")
-    return json.loads(json.dumps(cleaned, default=str))
+    return json.loads(encoded)
 
 
 def _external_refs(node: Any) -> list[str]:
@@ -196,50 +194,36 @@ def outcome_schema_for(outcome: type[BaseModel] | dict[str, Any] | None) -> dict
         raise TypeError("outcome must be a Pydantic model class or a JSON Schema dict.")
     if schema.get("type") != "object":
         raise ValueError('outcome schema must have "type": "object".')
-    if _json_size(schema) > MAX_JSON_BYTES:
+    encoded = json.dumps(schema, separators=(",", ":")).encode()
+    if len(encoded) > MAX_JSON_BYTES:
         raise ValueError(f"outcome schema is larger than {MAX_JSON_BYTES} bytes once serialized.")
+    _check_schema(encoded)
+    return schema
+
+
+@lru_cache(maxsize=32)
+def _check_schema(encoded: bytes) -> None:
+    """Validate a schema once per distinct JSON value. Never cache call inputs or results."""
+    schema = json.loads(encoded)
     external = _external_refs(schema)
     if external:
         raise ValueError(f"outcome schema may only reference itself; found {external[0]!r}.")
     try:
         import jsonschema
     except ImportError:
-        return schema
+        return
     validator = jsonschema.validators.validator_for(schema, default=jsonschema.Draft202012Validator)
     try:
         validator.check_schema(schema)
     except jsonschema.SchemaError as exc:
         raise ValueError(f"outcome schema is not a valid JSON Schema: {exc.message}") from exc
-    return schema
 
 
-async def _root_run_id() -> str:
-    """The id of the run this chain of resumes started from.
-
-    A resumed run re-executes its handlers with a new run id, so an idempotency
-    key derived from ``run_context.id`` would dial again on every resume. The
-    root id is the first run's id, inherited through every resume and stamped
-    on the root span so the next resume in a chain finds it too.
-
-    A resume never substitutes another id for the root: when the chain cannot
-    be read back to a run that carries the stamp or that started the chain,
-    this raises before anything is dialled.
-    """
-    ctx = get_or_create_run_context()
-    cached = getattr(ctx, "_voice_call_root_id", None)
-    if cached:
-        return cached
-    root_id = ctx.id
-    if ctx.parent_id and ctx._resume_values:
-        root_id = await _inherited_root_run_id(ctx)
-    ctx._voice_call_root_id = root_id
+def _is_replay(ctx: Any) -> bool:
+    if not ctx.parent_id:
+        return False
     root = ctx.root_span()
-    if root is not None:
-        root.metadata[_ROOT_METADATA_KEY] = root_id
-    return root_id
-
-
-_MAX_RESUME_CHAIN = 1000
+    return bool(ctx._resume_values or (root and root.metadata.get("resumed")))
 
 
 def _unknown_root(run_id: str, why: str) -> VoiceCallError:
@@ -249,73 +233,50 @@ def _unknown_root(run_id: str, why: str) -> VoiceCallError:
     )
 
 
-def _root_metadata(trace: Any) -> dict[str, Any]:
-    root = trace.get(trace._root_call_id)
-    return getattr(root, "metadata", None) or {}
-
-
 async def _resume_chain(ctx: Any) -> AsyncIterator[tuple[str, Any]]:
-    """``(run_id, trace)`` of the earlier runs of this resume chain, nearest first.
+    """Only for handlers that run again. Separate workflow steps already restore their completed outputs.
 
-    The chain runs from the parent up to the run that started it: each run's
-    root span is marked ``resumed`` when it was a resume of its parent, so the
-    first run without the mark is the start (old traces without the mark end
-    the chain where they are). Traces are loaded lazily and once per run.
-    Raises :class:`VoiceCallError` on reaching a link that cannot be read.
+    Parallel starts and waits share one lazy read per ancestor. Stop at a new conversation turn.
     """
-    chain = getattr(ctx, "_voice_call_chain", None)
-    if chain is None:
-        resumed = bool(ctx.parent_id and ctx._resume_values)
-        chain = {
-            "runs": [],
-            "next": str(ctx.parent_id) if resumed else None,
-            "error": None,
-            # Starts and waits in parallel tasks share this run context: one loads a link at a time.
-            "lock": asyncio.Lock(),
-        }
-        ctx._voice_call_chain = chain
-    index = 0
-    while True:
-        if index < len(chain["runs"]):
-            yield chain["runs"][index]
-            index += 1
-            continue
-        async with chain["lock"]:
-            if index < len(chain["runs"]):
-                continue  # another task loaded it while this one waited
-            if chain["error"] is not None:
-                raise chain["error"]
-            run_id = chain["next"]
-            if run_id is None:
-                return
-            if len(chain["runs"]) >= _MAX_RESUME_CHAIN:
-                chain["error"] = _unknown_root(run_id, f"the chain is longer than {_MAX_RESUME_CHAIN} runs")
-                continue
-            trace = await ctx._get_parent_trace(run_id)
-            if trace is None or trace._root_call_id is None:
-                chain["error"] = _unknown_root(run_id, "its trace could not be loaded")
-                continue
-            chain["runs"].append((run_id, trace))
-            if not _root_metadata(trace).get("resumed"):
-                chain["next"] = None
-            elif trace.parent_id:
-                chain["next"] = str(trace.parent_id)
-            else:
-                chain["next"] = None
-                chain["error"] = _unknown_root(run_id, "it is a resume but its trace does not record its parent")
+    if not _is_replay(ctx):
+        return
+    if "_voice_call_chain" not in ctx.__dict__:
+        ctx.__dict__["_voice_call_chain"] = asyncio.Lock(), {}
+    lock, traces = ctx.__dict__["_voice_call_chain"]
+    run_id = str(ctx.parent_id)
+    for _ in range(1000):
+        if run_id not in traces:
+            async with lock:
+                if run_id not in traces:
+                    traces[run_id] = await ctx._get_parent_trace(run_id)
+        trace = traces[run_id]
+        if trace is None or trace._root_call_id is None or trace.get(trace._root_call_id) is None:
+            raise _unknown_root(run_id, "its trace could not be loaded")
+        yield run_id, trace
+        if not trace[trace._root_call_id].metadata.get("resumed"):
+            return
+        if not trace.parent_id:
+            raise _unknown_root(run_id, "its trace does not record its parent")
+        run_id = str(trace.parent_id)
+    raise _unknown_root(run_id, "the chain is longer than 1000 runs")
 
 
-async def _inherited_root_run_id(ctx: Any) -> str:
-    """The chain root: the nearest stamp (``voice_call_root_id``), else the run that started the chain."""
-    start = None
+async def _root_run_id() -> str:
+    """Keep the original dial identity even across an intermediate pause that never reaches the call."""
+    ctx = get_or_create_run_context()
+    root = ctx.root_span()
+    if root is None:
+        return ctx.id
+    if cached := root.metadata.get(_ROOT_METADATA_KEY):
+        return str(cached)
+    root_id = ctx.id
     async for run_id, trace in _resume_chain(ctx):
-        stamped = _root_metadata(trace).get(_ROOT_METADATA_KEY)
-        if stamped:
-            return str(stamped)
-        start = run_id
-    if start is None:
-        raise _unknown_root(str(ctx.parent_id), "its trace could not be loaded")
-    return start
+        root_id = run_id
+        if stamp := trace[trace._root_call_id].metadata.get(_ROOT_METADATA_KEY):
+            root_id = str(stamp)
+            break
+    root.metadata[_ROOT_METADATA_KEY] = root_id
+    return root_id
 
 
 async def _from_resume_chain(metadata_key: str, record_key: str) -> dict[str, Any] | None:
@@ -499,8 +460,6 @@ async def start_voice_call(
         raise ValueError("to is required.")
     org, project, revision = _resolve_scope(org_id, project_id, rev)
     trunk = _normalize_trunk_id(trunk_id)
-    body_context = normalize_context(context)
-    schema = outcome_schema_for(outcome)
     outcome_model = outcome if isinstance(outcome, type) and issubclass(outcome, BaseModel) else None
     key = idempotency_key or await default_idempotency_key(attempt)
     fingerprint = _dial_fingerprint(workforce, rev, to, from_number, trunk, greeting)
@@ -512,6 +471,9 @@ async def start_voice_call(
         _record_on_span(call, fingerprint)
         return call
 
+    # Only a new start needs a request body. A replay already has the accepted call and its schema.
+    body_context = normalize_context(context)
+    schema = outcome_schema_for(outcome)
     body: dict[str, Any] = {"to": to}
     if from_number:
         body["from_number"] = from_number
@@ -657,55 +619,27 @@ async def wait_for_voice_call(
     handle = _handle(call)
     model = outcome or handle._outcome_model
     payload = {"call_id": handle.id}
-    ctx = get_or_create_run_context()
-    span = _current_span()
-    if span is not None:
-        suspension_id = _suspension_id_for(span.path, payload, (span.metadata or {}).get("tool_call_id"))
-        if suspension_id in ctx._resume_values:
-            result = _final(suspend(payload, kind=VOICE_CALL_KIND), handle, model)
-            await _claim_delivery(ctx, suspension_id, handle.id)
-            _record_result_on_span(handle, result)
-            return result
-    prior_view = await _replayed_result_from_parent(handle)
-    if prior_view is not None:
-        result = _final(prior_view, handle, model)
-        _record_result_on_span(handle, result)
+    ctx = get_run_context()
+    if ctx is None or _current_span() is None:
+        result = await get_voice_call(handle, outcome=model)
+        if not result.is_final:
+            raise RuntimeError("Waiting for an unfinished voice call requires a running handler.")
         return result
-    current = await get_voice_call(handle, outcome=model)
-    if current.is_final:
-        _record_result_on_span(handle, current)
-        return current
-    if ctx._tracing_provider is None:
-        logger.warning(
-            "voice_call_wait_untraced",
-            call_id=handle.id,
-            hint="Tracing is off, so the platform cannot find this wait and will not resume it.",
-        )
-    return _final(suspend(payload, kind=VOICE_CALL_KIND), handle, model)
 
-
-async def _claim_delivery(ctx: Any, suspension_id: str, call_id: str) -> None:
-    """Let one resume consume a call's result. A duplicate delivery cancels its run.
-
-    Called only after :func:`_final` validates the resume value, so an early or
-    misrouted delivery fails without consuming the wait.
-
-    On the platform, cross-host resumes are serialized by the ``SipCallWaits``
-    outbox (per-run Postgres advisory lock, pinned ``resume_run_id``, and a
-    single-child check). In the worker, ``provider.claim_approval`` enforces
-    the claim across processes on ``SqliteTracingProvider`` /
-    ``JsonlTracingProvider`` and within the process on
-    ``PlatformTracingProvider`` / ``InMemoryTracingProvider``.
-    """
-    provider = ctx._tracing_provider
-    if provider is None or not ctx.parent_id:
-        return
-    claimed = await provider.claim_approval(str(ctx.parent_id), suspension_id, str(ctx.id))
-    if not claimed:
-        from ..errors import RunCancelled
-
-        logger.info("voice_call_duplicate_delivery", call_id=call_id, parent_id=ctx.parent_id)
-        raise RunCancelled(f"The result of call {call_id} was already delivered to another resume of this run.")
+    interaction_id, result = _resume_answer(ctx, payload, lambda view: _final(view, handle, model))
+    if result is _UNANSWERED:
+        # A partial resume may have answered a sibling. Keep the original question pending,
+        # even if a status read would now find the call final and skip the claim.
+        if ctx.parent_id and ctx._question_origin(interaction_id) is not None:
+            raise Suspend(interaction_id, payload, VOICE_CALL_KIND)
+        prior = await _replayed_result_from_parent(handle)
+        result = _final(prior, handle, model) if prior else await get_voice_call(handle, outcome=model)
+        if not result.is_final:
+            if ctx._tracing_provider is None:
+                logger.warning("voice_call_wait_untraced", call_id=handle.id)
+            raise Suspend(interaction_id, payload, VOICE_CALL_KIND)
+    _record_result_on_span(handle, result)
+    return result
 
 
 def _final(view: Any, call: VoiceCall, outcome_model: type[BaseModel] | None) -> VoiceCallResult:

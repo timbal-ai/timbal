@@ -20,17 +20,16 @@ When the call was started with an outcome schema, the agent gets a
 from __future__ import annotations
 
 import json
-from dataclasses import dataclass, field
 from typing import Any
 
 import structlog
 
+from ..core.voice_context import CALL_TOKEN_HEADER, CURRENT_VOICE_SESSION, CallControl, get_call_control
 from ..state import get_run_context
 
 logger = structlog.get_logger("timbal.voice.call")
 
 REPORT_CALL_OUTCOME = "report_call_outcome"
-CALL_TOKEN_HEADER = "X-Timbal-Sip-Call-Token"
 
 REPORT_CALL_OUTCOME_DESCRIPTION = (
     "Report the outcome of this phone call in the required structure. "
@@ -51,47 +50,12 @@ def call_context() -> dict[str, Any]:
         extra = getattr(ctx, "call_context", None)
         if isinstance(extra, dict):
             return dict(extra)
-    session = _current_voice_session()
+    session = CURRENT_VOICE_SESSION.get()
     if session is not None:
         stored = getattr(session, "call_context", None)
         if isinstance(stored, dict) and stored:
             return dict(stored)
     return {}
-
-
-def _current_voice_session() -> Any:
-    from .session import current_voice_session
-
-    return current_voice_session()
-
-
-@dataclass
-class CallControl:
-    """Call-scoped credential for reporting a call's outcome. Never persist or log it."""
-
-    url: str
-    token: str = field(repr=False)
-    outcome_schema: dict[str, Any] | None = None
-
-    @classmethod
-    def from_payload(cls, payload: Any) -> CallControl | None:
-        """Build from the ``context.call_control`` object the platform sends on ``/stream``."""
-        if not isinstance(payload, dict):
-            return None
-        url = str(payload.get("url") or "").strip()
-        token = str(payload.get("token") or "").strip()
-        if not url or not token:
-            return None
-        schema = payload.get("outcome_schema")
-        if isinstance(schema, str):
-            schema = _json_object(schema)
-        return cls(url=url, token=token, outcome_schema=schema if isinstance(schema, dict) else None)
-
-    def report_tool(self) -> Any:
-        """A fresh ``report_call_outcome`` tool for this call, or ``None`` when no outcome was requested."""
-        if not self.outcome_schema:
-            return None
-        return report_call_outcome_tool(self)
 
 
 def current_call_control(agent: Any = None) -> CallControl | None:
@@ -103,32 +67,10 @@ def current_call_control(agent: Any = None) -> CallControl | None:
     """
     if agent is not None and "." in getattr(agent, "_path", ""):
         return None
-    session = _current_voice_session()
+    session = CURRENT_VOICE_SESSION.get()
     if agent is not None and session is not None and getattr(session, "agent", agent) is not agent:
         return None
-    ctx = get_run_context()
-    control = getattr(ctx, "_call_control", None) if ctx is not None else None
-    if isinstance(control, CallControl):
-        return control
-    control = getattr(session, "call_control", None) if session is not None else None
-    return control if isinstance(control, CallControl) else None
-
-
-def _json_object(raw: Any) -> dict[str, Any] | None:
-    if isinstance(raw, dict):
-        return raw
-    if not isinstance(raw, str) or not raw.strip():
-        return None
-    try:
-        value = json.loads(raw)
-    except ValueError:
-        logger.warning("voice_call_attribute_not_json")
-        return None
-    return value if isinstance(value, dict) else None
-
-
-def _endpoint(url: str) -> str:
-    return f"{url.rstrip('/')}/result"
+    return get_call_control() or getattr(session, "call_control", None)
 
 
 def _outcome_client() -> Any:
@@ -143,7 +85,7 @@ async def _post_outcome(control: CallControl, outcome: dict[str, Any]) -> str:
     try:
         async with _outcome_client() as client:
             response = await client.post(
-                _endpoint(control.url),
+                f"{control.url.rstrip('/')}/result",
                 headers={CALL_TOKEN_HEADER: control.token},
                 json={"outcome": outcome},
             )
@@ -200,22 +142,3 @@ def report_call_outcome_tool(control: CallControl) -> Any:
     schema.setdefault("properties", {})
     tool.__dict__["params_model_schema"] = schema
     return tool
-
-
-def run_context_from_wire(raw: Any) -> Any:
-    """Build a RunContext from a request's ``context``, keeping ``call_control`` off its fields.
-
-    ``call_control`` is a short-lived credential: it lives on a private attribute,
-    so it never reaches the trace, the session bag or logs.
-    """
-    from ..state import RunContext
-
-    if isinstance(raw, RunContext):
-        return raw
-    if not isinstance(raw, dict):
-        return RunContext.model_validate(raw)
-    data = dict(raw)
-    control = CallControl.from_payload(data.pop("call_control", None))
-    run_context = RunContext.model_validate(data)
-    run_context._call_control = control
-    return run_context

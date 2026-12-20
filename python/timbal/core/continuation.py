@@ -10,12 +10,14 @@ from typing import TYPE_CHECKING, Any, Literal
 from ..state import get_call_id, get_run_context, set_call_id, set_parent_call_id, set_run_context
 from ..state.background import forget_idle_background_store, store_for_run, store_joined_from
 from ..types.events import BaseEvent, OutputEvent
+from .resume import pending_calls
 from .session_scheduler import (
     _OWNED_ELSEWHERE,
     Followup,
     OnBusy,
     SessionBusyError,
     SessionScheduler,
+    apply_message_options,
     take_followup,
 )
 
@@ -235,6 +237,8 @@ class AgentContinuation:
         if self._followup is not None:
             self._followup.started(context)
             context.root_span().metadata["trigger"]["continuation_index"] = self.continuations
+            if isinstance(context.trigger, dict):
+                context.trigger["continuation_index"] = self.continuations  # the run's own copy says it too
 
     def _end_run(self, output: OutputEvent) -> None:
         self._scheduler.turn_finished()
@@ -288,11 +292,7 @@ class AgentContinuation:
             nonlocal history_checked
             if not history_checked:
                 root = context.root_span()
-                if (
-                    root is None
-                    or not isinstance(root.memory, list)
-                    or self._agent._find_pending_tool_uses(root.memory)
-                ):
+                if root is None or not isinstance(root.memory, list) or pending_calls(root.memory):
                     raise _StopWaiting("paused")
                 parent = await context._get_parent_trace(context.id)
                 saved = self._agent._own_span(parent) if parent is not None else None
@@ -322,6 +322,8 @@ class AgentContinuation:
         self.continuations += 1
         self._followup = followup
         kwargs = {key: value for key, value in self._kwargs.items() if key not in _FOLLOWUP_DROPPED_KWARGS}
+        # A user message's options (model=, ...) are the follow-up's, over the stream's own arguments.
+        apply_message_options(kwargs, followup.options, self._agent)
         kwargs["prompt"] = followup.prompt
         kwargs["parent_id"] = context.id
         # The follow-up inherits the finished run's platform config from the ambient context.

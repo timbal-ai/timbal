@@ -34,6 +34,7 @@
             "pages": [
               "agents/index",
               "agents/tools",
+              "agents/sap",
               "agents/mcp",
               "agents/structured-output",
               "agents/memory",
@@ -41,7 +42,9 @@
               "agents/guardrails",
               "agents/skills",
               "agents/dynamic",
+              "agents/chat-sessions",
               "agents/background-tasks",
+              "agents/peers",
               "agents/commands"
             ]
           },
@@ -55,6 +58,7 @@
                 "pages": [
                   "voice/greetings",
                   "voice/tools",
+                  "voice/prompts",
                   "voice/thinking-sounds",
                   "voice/fillers",
                   "voice/background-audio",
@@ -134,6 +138,8 @@
             "group": "Guides",
             "pages": [
               "examples/guides/mail-assistant",
+              "examples/guides/notion-assistant",
+              "examples/guides/qlik-analyst",
               "examples/guides/slack-bot",
               "examples/guides/whatsapp-assistant"
             ]
@@ -200,6 +206,30 @@
               "examples/workflows/conditional-routing",
               "examples/workflows/parallel-fan-out",
               "examples/workflows/workflow-composition"
+            ]
+          }
+        ]
+      },
+      {
+        "tab": "Model Reference",
+        "groups": [
+          {
+            "group": "Model Reference",
+            "pages": [
+              "models/overview",
+              "models/anthropic",
+              "models/byteplus",
+              "models/cerebras",
+              "models/fireworks",
+              "models/google",
+              "models/groq",
+              "models/moonshot",
+              "models/openai",
+              "models/sambanova",
+              "models/timbal",
+              "models/togetherai",
+              "models/xai",
+              "models/xiaomi"
             ]
           }
         ]
@@ -648,30 +678,6 @@
         ]
       },
       {
-        "tab": "Model Reference",
-        "groups": [
-          {
-            "group": "Model Reference",
-            "pages": [
-              "models/overview",
-              "models/anthropic",
-              "models/byteplus",
-              "models/cerebras",
-              "models/fireworks",
-              "models/google",
-              "models/groq",
-              "models/moonshot",
-              "models/openai",
-              "models/sambanova",
-              "models/timbal",
-              "models/togetherai",
-              "models/xai",
-              "models/xiaomi"
-            ]
-          }
-        ]
-      },
-      {
         "tab": "MCP Integration",
         "pages": [
           {
@@ -687,6 +693,37 @@
               "mcp-integration/windsurf",
               "mcp-integration/zed"
             ]
+          }
+        ]
+      },
+      {
+        "tab": "Data Gateway",
+        "groups": [
+          {
+            "group": "Timbal Connect",
+            "pages": ["connect/index", "connect/network-requirements"]
+          },
+          {
+            "group": "Install",
+            "pages": ["connect/install-windows", "connect/install-linux-macos"]
+          },
+          {
+            "group": "Guided setup",
+            "pages": ["connect/guided-setup"]
+          },
+          {
+            "group": "Configure and operate",
+            "pages": [
+              "connect/connections",
+              "connect/filesystems",
+              "connect/web-services",
+              "connect/operate",
+              "connect/troubleshooting"
+            ]
+          },
+          {
+            "group": "Use your data",
+            "pages": ["connect/sync-data", "connect/mcp"]
           }
         ]
       }

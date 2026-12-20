@@ -18,7 +18,7 @@ Resume with `Cancel` (works on either an approval or a suspension id) to abort:
 from timbal import Agent
 from timbal.types.approval import Cancel
 
-agent = Agent(name="support_agent", model="openai/gpt-5")
+agent = Agent(name="support_agent", model="openai/gpt-6.1-sol")
 paused_run_id = None
 pending_id = "pending"
 
@@ -33,7 +33,8 @@ result = await agent(
 # result.status.message == "user closed the dialog"
 ```
 
-The handler never runs. The cancel reason lands on the cancelled span/status so it's queryable in traces, and a `Cancel` keyed to any pending id in a batch tears down the whole run.
+Cancelling a pending approval stops the handler before it starts. A handler that called `suspend()` runs
+again up to that call, where cancellation stops it. Earlier effects and work completed by siblings can remain.
 
 ## Across processes (durable providers)
 
@@ -55,13 +56,15 @@ provider = JsonlTracingProvider.configured(path=Path("traces.jsonl"))
 
 agent = Agent(
     name="support_agent",
-    model="openai/gpt-5",
-    tools=[Tool(name="refund", handler=refund)],
+    model="openai/gpt-6.1-sol",
+    tools=[Tool(name="refund", handler=refund, requires_approval=True)],
     tracing_provider=provider,
 )
 ```
 
-`JsonlTracingProvider` writes one record per run and uses a sidecar lock file (`traces.jsonl.approval_claims.json` + `.lock` via `fcntl`) for cross-process approval claims. Good for local dev and single-host deployments. Not recommended for high-throughput production: `_store()` rewrites the file on each run.
+Use one writer at a time per local JSONL file. Keep the trace and its claim files together.
+The SDK locks the trace during a scan or update. Claims for approvals and questions have their own lock.
+A crash during a rewrite can leave an incomplete trace. Use SQLite for competing workers on one host.
 
 </Tab>
 <Tab title="SQLite (single host, higher throughput)">
@@ -73,37 +76,58 @@ from timbal.state.tracing.providers import SqliteTracingProvider
 provider = SqliteTracingProvider.configured(path=Path("traces.db"))
 ```
 
-Same API as JSONL but uses a SQLite database with row-level locking. Better for higher write rates on a single host.
+Workers on one host can share the same SQLite database. A unique claim row arbitrates competing
+submissions, including after the process that issued the card exits.
 
 </Tab>
 <Tab title="Timbal Platform (multi-host)">
 
-When `TIMBAL_API_KEY` and a project subject are set, runs auto-select `PlatformTracingProvider`. Paused runs replicate across workers without extra config.
+A platform trace can provide the paused state to another worker. Check who arbitrates competing
+submissions in your deployment before allowing more than one consumer. The SDK's platform provider
+inherits the default claim methods.
 
 </Tab>
 </Tabs>
 
-To resume from a different process, pass the original run id as `parent_id`:
+On the worker, reconstruct the same runnable with the same provider and tool configuration. Authorize the
+caller for the paused run. Use its run ID as `parent_id` and pair the original card ID with the decision.
+The example takes the agent configured above, including the gate.
 
 ```python
-from timbal import Agent
-
-agent = Agent(name="support_agent", model="openai/gpt-5")
-paused_run_id = None
-approval_id = "approval"
-
-result = await agent(
-    prompt="Refund $250",
-    parent_id=paused_run_id,
-    resume={approval_id: True},
-).collect()
+async def resume_refund(agent, paused_run_id: str, approval_id: str):
+    return await agent(
+        prompt="Refund $250",
+        parent_id=paused_run_id,
+        resume={approval_id: True},
+    ).collect()
 ```
 
-Timbal loads the parent trace (input messages, pending gates/suspensions, prior tool calls) before executing the resolution, so the runnable sees exactly the state it was paused at.
+Timbal loads the parent trace before acting on the answer. HTTP requests with a `context` or
+`run_context` use the runnable's tracing provider, just like local invocations.
+
+If redaction or a platform size limit changed a waiting call's arguments or the text of its slash
+command, the agent stops with `resume_input_changed`. Start a new request with the correct arguments.
+The SDK does not save a separate unredacted copy for replay. A change to a completed sibling's result
+alone does not invalidate the pending call.
+
+## Resuming a paused workflow
+
+Supply the original `parent_id` and keep the workflow definition and inputs stable. A root workflow
+uses saved progress to reuse completed steps. An updated worker stops with `workflow_resume_unavailable`
+if the parent is missing or it cannot verify progress. Check the external system before retrying.
+Omit `parent_id` only for a new workflow. Use a stable idempotency key for each external operation.
+
+During a deployment, route replies and retries to compatible workers, including on rollback.
+See [workflow upgrades](/human-in-the-loop/resuming#upgrading-and-rolling-back-workflow-workers).
 
 ## Memory compaction on resume
 
-If the agent has `memory_compaction` configured, a resume turn is treated like a continuation of the paused turn, not a fresh one. The loaded memory ends with the gated/suspended `tool_use` that has **no `tool_result` yet** — that trailing block is exactly what Timbal re-executes to settle the pause without re-calling the model.
+An agent resumes a pending tool call before asking the model for another step. It protects the latest
+request and its results while compacting older messages.
+
+If an inline memory compactor calls `suspend()` at turn start or between steps, the answering run
+re-enters compaction before calling the model. Keep the same compactor configuration on the answering
+worker. Code before `suspend()` can run again, so avoid side effects there.
 
 [Tool result offloading](/agents/memory-compaction#tool-result-offloading) applies on resume the same way it does on a fresh turn: when the gated tool finally runs after approval, an oversized result is reduced once before it enters memory.
 
@@ -122,32 +146,46 @@ In a `Workflow`, compaction is a per-step concern: a `Workflow` has no LLM conte
 
 ## Duplicate worker protection
 
-When multiple workers consume the same queue, two of them might race to resume the same `(parent_id, approval_id)`. Timbal **claims** the pair before executing the resolution. The first claimer wins; later duplicates stop before handler execution with `status.reason == "approval_already_claimed"`.
+In Timbal 3.0, a claim records which run owns the decision on a pending approval or question.
+Use a shared claim store when more than one worker can answer the same card.
+Give each resume attempt a distinct run ID. Pass the original paused run ID as `parent_id`, or the
+latest paused run ID when the same card was reissued. Keep the stored trace and claim metadata intact.
+A submission with only a message history and no stored parent falls outside this guarantee.
 
-```python
-import asyncio
+| Provider | Requirements for duplicate protection |
+|---|---|
+| In memory | One process reusing the same configured provider, trace dictionary and claim table. |
+| SQLite | Workers sharing one database on a single host. |
+| JSONL | One writer at a time, keeping the trace and its claim files together. |
+| Platform | Coordinate submissions externally. The Python provider accepts every approval and question claim. |
+| Custom | Implement atomic claims for both kinds of card or coordinate submissions externally. |
 
-from timbal import Agent
+A provider claims the original pending card before applying its resolution. If a partial resume
+shows the same card again, the original and reissued copies compete for the same claim.
+Keep the original IDs and ownership fields during redaction. These include `pending_since` on
+approvals and questions, `approval.pending_question` when a gate interrupts a question, and the
+claim records in `paused_calls` when setup pauses before a tool can run.
 
+- `approval_already_claimed` means another run owns the decision. The losing run skips the gated handler.
+- `interaction_already_claimed` stops a second run at `suspend()`. Code before it can run again.
+- A denial or cancellation can also win. An unused answer does not consume a question.
 
-async def resume_if_unclaimed() -> None:
-    agent = Agent(name="support_agent", model="openai/gpt-5-mini")
-    paused_run_id = None
-    approval_id = "approval"
-    result = await agent(
-        prompt="Refund $250",
-        parent_id=paused_run_id,
-        resume={approval_id: True},
-    ).collect()
-    if result.status.reason == "approval_already_claimed":
-        # Another worker already executed this approval. Safe to no-op.
-        return
+<Warning>
+The winner can stop before completing the operation. Check the winning run and the downstream receipt
+before retrying. Give an external operation a stable idempotency key and reuse it across retries.
+A claim alone cannot tell you whether the operation completed.
+</Warning>
 
+A custom provider needs atomic `claim_approval(parent_id, approval_id, run_id)` (async) and
+`claim_interaction(parent_id, interaction_id, run_id)` (synchronous) for the corresponding protections.
+Accept the first run and its own replays, reject a competing run, and raise on storage errors.
+The base methods accept every submission. An external coordinator must also reject later duplicates
+after the first worker exits, including submissions through a reissued card.
 
-asyncio.run(resume_if_unclaimed())
-```
-
-This protection is implemented by `JsonlTracingProvider` and `SqliteTracingProvider` out of the box. **Custom providers must override `claim_approval(parent_id, approval_id, run_id)`** to get the same durable-lock behavior; the base class default is a no-op.
+Question claims run synchronously. A busy SQLite writer or a locked JSONL file can stall the
+event loop of an async handler while it waits for the claim. Keep write transactions short.
+If other requests have strict latency limits, isolate these resumes in a separate worker
+that shares the same claim store and follows the provider's writer limits.
 
 ## Enumerating what's pending
 
@@ -159,7 +197,7 @@ When a run cancels and the runnable had multiple concurrent calls, each pause em
 from timbal import Agent
 from timbal.types.events import ApprovalEvent, InteractionEvent
 
-agent = Agent(name="support_agent", model="openai/gpt-5")
+agent = Agent(name="support_agent", model="openai/gpt-6.1-sol")
 pending_approvals, pending_interactions = [], []
 async for event in agent(prompt="Refund $250"):
     if isinstance(event, ApprovalEvent):
@@ -173,7 +211,7 @@ async for event in agent(prompt="Refund $250"):
 ```python
 from timbal import Agent
 
-agent = Agent(name="support_agent", model="openai/gpt-5")
+agent = Agent(name="support_agent", model="openai/gpt-6.1-sol")
 result = await agent(prompt="Refund $250").collect()
 
 if result.status.reason == "approval_required":
@@ -190,7 +228,7 @@ Resume by passing **all** the decisions/answers you want to settle in one call:
 ```python
 from timbal import Agent
 
-agent = Agent(name="support_agent", model="openai/gpt-5")
+agent = Agent(name="support_agent", model="openai/gpt-6.1-sol")
 paused = await agent(prompt="Refund $250").collect()
 paused_run_id = paused.run_id
 resume = {
@@ -205,6 +243,28 @@ For server-side traversal of a loaded trace (e.g. building a review queue from d
 <Note>
 `metadata["pending_*"]` is added by `.collect()`. Over the HTTP server (which streams **raw** events) the frontend reads the `APPROVAL` / `INTERACTION` events directly instead. See [Client integration (HTTP)](/human-in-the-loop/client-integration).
 </Note>
+
+## Upgrading and rolling back workflow workers
+
+Keep each paused root workflow on a worker that understands its checkpoint, with the same workflow
+definition and inputs. A worker from before workflow checkpoints can repeat a completed operation
+**before** it reaches the next approval or question.
+
+- **Upgrading** — Stop sending resumes to workers that lack these checks. With an older trace that has
+  no checkpoint, the new worker permits a first pause only when the full trace shows pending cards and
+  no completed steps. An unfinished root, an ambiguous trace, or completed work inside a paused nested
+  workflow stops the run with `workflow_resume_unavailable`. The same applies if an older checkpoint
+  cannot distinguish a skipped nested workflow from a missing trace. Check the external system before retrying.
+  Dropping `parent_id` starts a fresh workflow and can repeat the operation.
+- **Approvals at two levels** — If the workflow itself needs approval again while a step is waiting,
+  submit the workflow approval and the step's answer together, using the ID of the run that paused
+  at the step. An answer to the step alone cannot replace that checkpoint with another workflow gate.
+  If that attempt stops, retry with the original paused run ID.
+- **Rolling back** — Route replies and retries for existing run IDs to a compatible worker. Send only
+  fresh workflows to the older version. If you cannot separate that traffic, drain pending workflows
+  and block stale replies before switching. The SDK cannot enforce routing on an older worker.
+
+Use a stable idempotency key for each external operation across deployments.
 
 ## See also
 

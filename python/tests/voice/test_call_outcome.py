@@ -8,12 +8,13 @@ from types import SimpleNamespace
 import pytest
 from timbal import Agent
 from timbal.core.test_model import TestModel
-from timbal.state import set_run_context
+from timbal.state import RunContext, set_run_context
+from timbal.tools import BridgeCall, bridge_call
 from timbal.types.content import ToolUseContent
 from timbal.types.events import OutputEvent
 from timbal.types.message import Message
 from timbal.voice import call_context
-from timbal.voice.call import CallControl, current_call_control, run_context_from_wire
+from timbal.voice.call import CallControl, current_call_control
 from timbal.voice.session import _current_voice_session
 
 from ..platform.voice_platform import FakeVoicePlatform
@@ -71,26 +72,55 @@ def _wire(call_id: str, token: str, schema=SCHEMA) -> dict:
 
 
 class TestWireContext:
-    def test_call_control_is_kept_off_the_context_fields(self):
-        ctx = run_context_from_wire(_wire("call_1", "secret-token"))
+    def test_call_control_is_kept_out_of_serialized_context(self):
+        ctx = RunContext.model_validate(_wire("call_1", "secret-token"))
         assert "call_control" not in ctx.model_dump()
         assert "secret-token" not in json.dumps(ctx.model_dump(), default=str)
-        assert isinstance(ctx._call_control, CallControl)
-        assert "secret-token" not in repr(ctx._call_control)
+        assert "secret-token" not in repr(ctx)
+        assert ctx.call_control["url"] == "https://api.timbal.ai/call-control/call_1"
+        control = bridge_call.get_call_control(ctx)
+        assert isinstance(control, CallControl)
+        assert "secret-token" not in repr(control)
+        assert "secret-token" not in control.model_dump_json()
 
     def test_run_context_from_wire_with_run_context_and_non_dict(self):
         from pydantic import ValidationError
 
-        ctx = run_context_from_wire(_wire("call_1", "secret-token"))
-        same = run_context_from_wire(ctx)
+        ctx = RunContext.model_validate(_wire("call_1", "secret-token"))
+        same = RunContext.model_validate(ctx)
         assert same is ctx
-        assert same._call_control is ctx._call_control
+        assert same.call_control is ctx.call_control
 
         with pytest.raises(ValidationError):
-            run_context_from_wire("not-a-mapping")
+            RunContext.model_validate("not-a-mapping")
+
+    @pytest.mark.parametrize("with_schema", [True, False])
+    async def test_report_and_bridge_share_the_platform_call(self, platform, monkeypatch, with_schema):
+        call_id, token = platform.seed(SCHEMA)
+        ctx = RunContext.model_validate(_wire(call_id, token, SCHEMA if with_schema else None))
+        set_run_context(ctx)
+        requests = []
+
+        async def bridge(control, body, _timeout_secs):
+            requests.append((control.url, control.token, body["to"]))
+            return {"status": "bridged"}
+
+        monkeypatch.setattr(bridge_call, "_ask_platform", bridge)
+        if with_schema:
+            report = current_call_control().report_tool()
+            assert await report.handler(outcome="confirmed") == "Outcome recorded."
+        result = await BridgeCall(destinations={"desk": {"to": "9800"}}).handler(destination="desk")
+        assert result["status"] == "bridged"
+        assert requests == [(f"https://api.timbal.ai/call-control/{call_id}", token, "9800")]
+
+    async def test_report_tool_obeys_the_turn_policy(self):
+        set_run_context(RunContext.model_validate(_wire("call_1", "t")))
+        agent = Agent(name="caller", model=TestModel(responses=["ok"]))
+        tools, _ = await agent._resolve_tools(0, tool_policy="read_only")
+        assert tools == []
 
     def test_call_context_from_a_stream_turn(self):
-        set_run_context(run_context_from_wire(_wire("call_1", "t")))
+        set_run_context(RunContext.model_validate(_wire("call_1", "t")))
         ctx = call_context()
         assert ctx["user_number"] == "+34600000001"
         assert ctx["appointment"] == {"at": "2026-11-02T10:00"}
@@ -130,7 +160,7 @@ class TestReportCallOutcome:
             ),
             system_prompt=system_prompt,
         )
-        ctx = run_context_from_wire(_wire(call_id, token))
+        ctx = RunContext.model_validate(_wire(call_id, token))
         set_run_context(ctx)
         events = [e async for e in agent(prompt="Sí, puedo ir")]
         final = events[-1]
@@ -147,7 +177,7 @@ class TestReportCallOutcome:
         assert "report_call_outcome" in dumped
 
     def test_no_tool_without_an_outcome_schema(self):
-        set_run_context(run_context_from_wire(_wire("call_1", "t", schema=None)))
+        set_run_context(RunContext.model_validate(_wire("call_1", "t", schema=None)))
         control = current_call_control()
         assert control is not None
         assert control.report_tool() is None

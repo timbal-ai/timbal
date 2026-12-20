@@ -1,0 +1,172 @@
+---
+title: "Chat sessions"
+description: "Accept messages during a turn, answer a pending approval and restore a conversation after a restart."
+---
+
+A `ChatSession` keeps a conversation open across runs. Use it when a user can add a correction while the agent
+is working, a tool needs approval, or a background task can finish after the reply. Each turn gets a run ID.
+Keep the session ID to reopen the conversation.
+
+## Send a message and follow the reply
+
+Use a foreground, top-level `Agent` with tracing enabled. This example uses a local test model. It stops reading
+after the first turn because the session stream stays open for later messages.
+
+```python
+import asyncio
+
+from timbal import Agent
+from timbal.core import ChatSession, TestModel
+from timbal.state.tracing.providers import InMemoryTracingProvider
+from timbal.types.events import OutputEvent
+
+
+async def main():
+    agent = Agent(
+        name="support",
+        model=TestModel(responses=["Your order ships on Tuesday."]),
+        tracing_provider=InMemoryTracingProvider,
+    )
+    async with ChatSession(agent) as session:
+        session.send("When will my order ship?")
+        async for item in session.events():
+            if isinstance(item, OutputEvent) and item.parent_call_id is None and item.status.code == "success":
+                print(item.output.collect_text())
+            if isinstance(item, dict) and item.get("kind") == "turn_finished":
+                break
+
+
+asyncio.run(main())
+```
+
+Call the session from its event loop. `send` returns a receipt immediately.
+`session.events(after=cursor, numbered=True)` yields `(cursor, item)` pairs. Save the last cursor you processed.
+The log includes [run events](/core-concepts/events) and records such as `turn_started`, `turn_finished`
+and `message_settled`. It is bounded and lives in memory.
+After a gap or restart, read `session.state()` and the stored conversation before following new events.
+
+## Choose when a message takes effect
+
+A message starts a turn when the session is idle. While a turn runs, `session.send(text, mode=...)` uses the chosen
+mode or the session's `busy_mode` (default `"steer"`).
+
+| Mode | What happens while the agent runs |
+| --- | --- |
+| `steer` | Add a correction to this turn at its next step boundary. |
+| `now` | Cut the streaming reply and interrupt eligible tools so this turn can take the correction sooner. |
+| `followup` | Give this message its own turn after the current turn. |
+| `collect` | Group messages into one later turn after `collect_window` seconds of quiet (default 1). |
+| `interrupt` | Cancel the current turn and start a new one with this message ahead of queued work. |
+
+`now` waits for tools that cannot be interrupted. By default `Tool.interruptible` follows `read_only`.
+Cancellation cannot undo an external action. With `Agent(steering=False)`,
+`steer` and `now` messages wait for another turn.
+
+Pass `options={"max_tokens": 500}` to `send` to change the turn that starts with that message. Options accept
+`model`, `max_tokens` and `temperature`. Validate the user's permission to select a model in your application.
+In a batch, the latest message with options supplies the entire set of overrides. A correction that joins a
+running turn cannot switch its model. Resuming that turn retains its options. Later turns use the session defaults.
+
+## Answer a parked turn
+
+When a turn ends waiting for an [approval](/human-in-the-loop/approval-gates) or
+[question](/human-in-the-loop/suspend), the session parks. Ordinary messages queue until the wait ends.
+Read the IDs from the events or the session state. Once parked, call `session.resume({approval_id: True})`
+or `session.resume({interaction_id: answer})`. You can answer several IDs together.
+
+Use `session.interrupt()` to abandon the pending request. To continue from a known run in a new session, use
+`ChatSession(agent, parent_id=run_id)`. Entering the context manager restores any pending request. If you manage
+the session yourself, `await session.restore()` before inspecting it.
+
+## Schedule work for the application
+
+`session.wake("Check for updates", key="daily")` requests a separate turn when user messages and events have
+been handled. A newer wake with the same key replaces one still pending. By default, the agent can use only
+[read-only tools](/agents/tools#read-only-tools) and may stay silent. A message typed during a wake waits for
+a user turn. Only use wakes for trusted application text. User input belongs in `send` so input guardrails run.
+
+[Background tasks](/agents/background-tasks) and [peer agents](/agents/peers) can also generate session events.
+When a chat and a [voice call](/voice) share the same conversation in one process, the chat answers typed
+messages while the call handles spoken input and session events. Each channel waits for the other's active turn.
+If you close a durable chat with `keep=True`, pending messages and notifications saved in its snapshot wait
+until the chat restores successfully. If a trace read fails, you can retry the restore without the call
+having announced those saved notifications. The call can still receive new notifications in the meantime.
+If a newer update with the same key is still pending when restore succeeds, it replaces the saved one.
+
+## Restore a session after a restart
+
+Keep both the traces and a session snapshot. Traces hold the conversation. The snapshot points at its latest
+run and records pending messages, wakes, answers and work in flight. A process-local trace provider cannot
+recover history after restart.
+
+This example stores both in SQLite. It waits for the turn to finish, releases the session for another worker,
+then restores it by ID. Run it in a writable directory. It creates a local `chat.db` file.
+
+```python
+import asyncio
+from pathlib import Path
+
+from timbal import Agent
+from timbal.core import ChatSession, TestModel
+from timbal.state.chat_store import SqliteChatSessionStore
+from timbal.state.tracing.providers import SqliteTracingProvider
+
+
+async def reopen(path):
+    store = SqliteChatSessionStore(path)
+    agent = Agent(
+        name="support",
+        model=TestModel(responses=["I will remember Tuesday."]),
+        tracing_provider=SqliteTracingProvider.configured(path=path),
+    )
+    session = ChatSession(agent, session_store=store)
+    try:
+        session.send("The delivery is on Tuesday.")
+        await session.flush()
+        async for item in session.events():
+            if isinstance(item, dict) and item.get("kind") == "turn_finished":
+                break
+        session_id, head = session.id, session.head
+    finally:
+        await session.close(keep=True)
+
+    restored = await ChatSession.from_store(agent, store, session_id)
+    try:
+        assert head is not None and restored.head == head
+    finally:
+        await restored.close()
+
+
+asyncio.run(reopen(Path("chat.db")))
+```
+
+- Await `session.flush()` before acknowledging a durable change to your caller. It waits for storage.
+  Use `turn_finished` to know when the agent has finished.
+- **Use `close(keep=True)` to preserve the snapshot.** Plain `close()` and leaving `async with` delete it.
+  The example deletes the restored session at the end. Detached background tasks have their own lifetime.
+- A lease allows one worker to serve the session at a time. Restore with the same agent name and store.
+  Protect the snapshot as user data. Queued work and the last prompt can remain verbatim even with
+  [trace redaction](/agents/guardrails#redacting-traces).
+
+### If a worker stops during a turn
+
+The session records the input before starting a turn and records tool dispatch before execution. On restore,
+it adopts a finished run. If no tool was dispatched, it can requeue the input unless the user stopped the turn.
+After dispatch, a missing result leaves the external effect uncertain. Check the external system before retrying.
+
+`on_dead_turn="continue"` starts a read-only recovery turn within the previous tool policy. `"notify"` leaves
+a notice for the next turn. `"drop"` skips that recovery notice. A stored dispatch cannot prove that a tool
+completed. Give operations that change external state their own idempotency keys.
+
+### Wakes across workers
+
+With a shared inbox, `POST /chat/sessions/{id}/wake` can queue work for the lease owner. Use the same
+`Idempotency-Key` header when retrying one request. The header deduplicates delivery attempts. The wake's
+`key` coalesces pending work. A `202` response confirms acceptance and the turn may still be pending.
+Other operations on a session held by another worker can return `409`.
+
+If the owner stops after acknowledging a wake, retry with the same idempotency key. The server
+returns the original receipt and tries to recover the turn in the background. If the lease still
+appears held or the store fails temporarily, the receiving worker checks again while work remains.
+It respects the current owner's lease and stops checking on shutdown. Check session progress before
+sending more work.

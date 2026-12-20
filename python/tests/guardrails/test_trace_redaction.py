@@ -4,9 +4,11 @@ import json
 
 import pytest
 from timbal import Agent
+from timbal.core.llm.prompt_cache import SystemPrompt
 from timbal.core.test_model import TestModel
 from timbal.guardrails import DetectPII, LLMJudge, trace_redactor
-from timbal.state.tracing.providers import JsonlTracingProvider
+from timbal.state import get_run_context
+from timbal.state.tracing.providers import InMemoryTracingProvider, JsonlTracingProvider
 from timbal.state.tracing.providers.base import Exporter
 
 SSN_PROMPT = "my ssn is 123-45-6789 and my email is joe@example.com"
@@ -127,6 +129,61 @@ class TestProviderIntegration:
         exported = json.dumps(exporter.traces[-1].model_dump(), default=str)
         assert "123-45-6789" not in exported
         assert "[REDACTED_SSN]" in exported
+
+    @pytest.mark.parametrize(
+        "prompt",
+        [
+            {"contact": "Contact joe@example.com"},
+            SystemPrompt(static="Contact joe@example.com", dynamic="Reply to ada@example.com"),
+        ],
+    )
+    async def test_structured_prompt_is_scrubbed_in_store_and_exporter(self, prompt):
+        exporter = _CapturingExporter()
+        provider = InMemoryTracingProvider.configured(
+            _storage={}, _trace_redactor=trace_redactor(), _exporters=[exporter]
+        )
+        agent = Agent(name="bot", model=TestModel(responses=["ok"]), system_prompt=prompt, tracing_provider=provider)
+        result = await agent(prompt="Hello").collect()
+        assert result.status.code == "success"
+        live = next(s for s in get_run_context()._trace.values() if s.path == "bot.llm").input["system_prompt"]
+        assert isinstance(live, SystemPrompt)
+        assert "joe@example.com" in live.static
+        for trace in (provider._storage[result.run_id], exporter.traces[-1]):
+            span = next(s for s in trace.values() if s.path == "bot.llm")
+            for value in (span.input["system_prompt"], span.model_dump()["input"]["system_prompt"]):
+                assert value == {
+                    "static": live.static.replace("joe@example.com", "[REDACTED_EMAIL]"),
+                    "dynamic": live.dynamic.replace("ada@example.com", "[REDACTED_EMAIL]"),
+                }
+
+    async def test_custom_redactor_and_exporter_share_only_serialized_io(self):
+        from timbal.state import RunContext
+        from timbal.state.tracing.span import Span
+
+        class LiveClient:
+            def __deepcopy__(self, _memo):
+                raise AssertionError("Raw objects should stay in the live run")
+
+        def scrub(value):
+            if isinstance(value, dict) and "nested" in value:
+                value["nested"][0] = "masked"
+            return value
+
+        exporter = _CapturingExporter()
+        provider = InMemoryTracingProvider.configured(_storage={}, _trace_redactor=scrub, _exporters=[exporter])
+        ctx = RunContext(tracing_provider=provider)
+        span = Span(path="worker", call_id="call", t0=0, input=LiveClient(), output=LiveClient())
+        span._input_dump = {"nested": ["raw input"]}
+        span._output_dump = {"nested": ["raw output"]}
+        ctx._trace["call"] = span
+        await provider.put(ctx)
+
+        assert span._input_dump == {"nested": ["raw input"]}
+        assert span._output_dump == {"nested": ["raw output"]}
+        for trace in (provider._storage[ctx.id], exporter.traces[-1]):
+            saved = trace["call"]
+            assert saved.input == saved.model_dump()["input"] == {"nested": ["masked"]}
+            assert saved.output == saved.model_dump()["output"] == {"nested": ["masked"]}
 
     @pytest.mark.asyncio
     async def test_no_redactor_stores_raw(self, tmp_path):

@@ -140,6 +140,26 @@ class TestFallbackModel:
         ]
 
     @pytest.mark.asyncio
+    async def test_selecting_a_secondary_entry_keeps_shared_settings_on_the_primary(self):
+        chain = FallbackModel("first/a", "second/b", "first/c")
+        selected = chain.select("second/b")
+        assert selected is not None
+        calls = []
+
+        async def router(**kwargs):
+            calls.append(kwargs)
+            raise ValueError("selected entry failed")
+            yield  # make this a streaming router
+
+        with pytest.raises(ValueError, match="selected entry failed"):
+            async for _ in selected.route(
+                router, api_key="example", base_url="https://primary.invalid", provider_params={"tier": "primary"}
+            ):
+                pass
+        assert [call["model"] for call in calls] == ["second/b"]
+        assert all(key not in calls[0] for key in ("api_key", "base_url", "provider_params"))
+
+    @pytest.mark.asyncio
     async def test_default_falls_back_on_auth_error(self):
         """401/403 should trigger fallback by default — conservative behavior is opt-in."""
         from timbal.core.fallback_model import is_retryable_provider_error

@@ -81,6 +81,23 @@ async def test_transfer_requires_a_call_id(monkeypatch: pytest.MonkeyPatch) -> N
     assert posted == {}
 
 
+def test_outcome_report_uses_the_sip_calls_own_handle():
+    ctrl = LivekitCallControl(
+        room=SimpleNamespace(),
+        room_name="room-1",
+        caller_identity="sip-1",
+        call_id="call-9",
+        is_sip=True,
+        call_control_url="https://api.test/voice/calls/{call_id}",
+        call_control_token="call-9-token",
+    )
+    assert ctrl.outcome_control(None) is None
+    handle = ctrl.outcome_control({"type": "object"})
+    assert handle.url == "https://api.test/voice/calls/call-9"
+    assert handle.token == "call-9-token"
+    assert "call-9-token" not in handle.model_dump_json()
+
+
 def test_tools_only_for_sip() -> None:
     assert livekit_call_control_tools(None) == []
     browser = LivekitCallControl(

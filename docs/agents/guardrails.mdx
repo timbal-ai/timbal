@@ -10,7 +10,7 @@ from timbal import Agent
 
 agent = Agent(
     name="my_agent",
-    model="openai/gpt-5-mini",
+    model="openai/gpt-6.1-terra",
     guardrails="default",  # PII redaction + secret redaction + prompt-injection blocking
 )
 ```
@@ -28,7 +28,7 @@ The edges:
 ### One string
 
 ```python
-agent = Agent(name="a", model="openai/gpt-5-mini", guardrails="default")
+agent = Agent(name="a", model="openai/gpt-6.1-terra", guardrails="default")
 ```
 
 `"default"` is deterministic and free — no classifier calls: `DetectPII(action="redact")` + `RedactSecrets()` + `PromptInjection(action="block")`.
@@ -40,7 +40,7 @@ from timbal import Agent
 
 agent = Agent(
     name="a",
-    model="openai/gpt-5-mini",
+    model="openai/gpt-6.1-terra",
     guardrails=["pii:redact", "injection:block", "secrets", "moderation:warn"],
 )
 ```
@@ -55,7 +55,7 @@ from timbal.guardrails import DetectPII, Moderate, PromptInjection, TopicGuard
 
 agent = Agent(
     name="scoped",
-    model="openai/gpt-5-mini",
+    model="openai/gpt-6.1-terra",
     guardrails=[
         DetectPII(on_input="redact", on_output="block", types=["email", "credit_card", "ssn"]),
         PromptInjection(action="block"),
@@ -81,7 +81,7 @@ def no_competitors(text: str):
 
 agent = Agent(
     name="competitor_guard",
-    model="openai/gpt-5-mini",
+    model="openai/gpt-6.1-terra",
     guardrails=[guardrail(no_competitors, stages=["model_output"])],
 )
 ```
@@ -93,7 +93,7 @@ Return-value coercion: `True`/`None` allow, `False` blocks, a `str` replaces the
 ```python
 from timbal.guardrails import LLMJudge
 
-LLMJudge("Response must not give medical advice", model="openai/gpt-5-mini", action="retry")
+LLMJudge("Response must not give medical advice", model="openai/gpt-6.1-terra", action="retry")
 ```
 
 With `action="retry"` the judge's critique is fed back to the model and the response is re-generated — bounded by `Agent(max_guardrail_retries=2)`. Exhaustion blocks with the last reason.
@@ -160,7 +160,7 @@ def gate_prod(text):
 
 agent = Agent(
     name="deploy_agent",
-    model="openai/gpt-5-mini",
+    model="openai/gpt-6.1-terra",
     tools=[deploy],
     guardrails=[guardrail(gate_prod, stages=["tool_args"])],
 )
@@ -192,7 +192,7 @@ from timbal import Agent
 
 agent = Agent(
     name="shadow_agent",
-    model="openai/gpt-5-mini",
+    model="openai/gpt-6.1-terra",
     guardrails=["pii:redact", "injection:block"],
     guardrail_mode="shadow",
 )
@@ -210,7 +210,7 @@ from timbal.guardrails import LLMJudge
 
 agent = Agent(
     name="sampled_monitor",
-    model="openai/gpt-5-mini",
+    model="openai/gpt-6.1-terra",
     guardrails=[
         LLMJudge(
             rubric=["Answers the question directly", "Cites a source"],
@@ -225,10 +225,22 @@ Sampled-out checks record nothing. `sample_rate` exists for shadow/`warn` monito
 
 ## Streaming
 
-- Rails that only **redact** (deterministic detectors) transform text **and thinking** deltas **in flight**, with a per-content-block holdback window so patterns spanning chunk boundaries are still caught.
-- Any rail that can **block / retry / escalate** forces **buffer-until-verdict**: deltas are withheld and replayed once the rails allow the message — a blocked response never leaks a single chunk. This trades streaming latency for enforcement; use `warn`/shadow rails if you need live streaming with observation only.
+- Deterministic **redaction** checks each model reply as one stream of visible text. A match can span
+  block starts, later deltas and changes of text ID. Thinking blocks are checked separately.
+- During incremental redaction, a replacement belongs to the first block it touches. Clean text keeps
+  its original ID and order. A whole-message rewrite sends the new text once on the first piece.
+  The number and size of deltas may change.
+- Each detector keeps a rolling window of context on both sides of the release point. With more than
+  one redactor, each checks the previous one's output and adds its own delay. An unfinished match
+  waits until the detector can safely release it.
+- Set `scrub_window` large enough for the longest match and the context the detector needs on either
+  side. For patterns with no reliable bound, set `scrub_window=0` to hold the reply until it finishes.
+  A custom `scrub()` override also waits for the full reply. Use `redact_match()` for streaming replacements.
+- A rail that can **block, retry or escalate** holds deltas until it allows the reply. The SDK replays
+  the checked replacement if a rail rewrote the text. A rejected draft releases no deltas.
 - Thinking blocks on stored messages are scrubbed by the redact rails too, so reasoning never carries PII into memory.
 - `GuardrailEvent` is a first-class stream event, so UIs can show "response withheld" the moment a rail fires.
+- With [`delivery="tool"`](/agents#replying-through-a-tool), the `model_output` rails check each message when it is sent, before its `message` event goes out. A block or retry verdict returns an error to the model, which rewrites the message. The text is also in the tool call's input, which streams unchecked like any tool's arguments, so show the `message` events. These checks are recorded in `metadata.guardrails` and do not emit a `GuardrailEvent`.
 
 ## Observability
 
@@ -259,7 +271,7 @@ provider = JsonlTracingProvider.configured(
 )
 agent = Agent(
     name="redacted_traces",
-    model="openai/gpt-5-mini",
+    model="openai/gpt-6.1-terra",
     tracing_provider=provider,
     guardrails="default",
 )
@@ -268,8 +280,26 @@ agent = Agent(
 The redactor runs inside the provider's `put()` on **copies** of every span — inputs, outputs, memory dumps, errors, metadata — before storage and before every exporter fires. The live run is never mutated. It works with any provider (JSONL, SQLite, platform, custom) and accepts the same specs as `guardrails=`, restricted to **deterministic** rails (`trace_redactor("pii:redact", DetectPII(types=["ssn"], redaction="hash"))`) — an LLM call per span store would be a footgun, so judgment rails are rejected loudly.
 
 <Note>
-Resumed sessions load memory from stored traces, so chained turns see the redacted history. That is usually exactly what you want for compliance — the raw text exists only inside the run that produced it.
+Resumed sessions load memory from stored traces, so chained turns see the redacted history.
+Check durable session storage and application logs separately.
 </Note>
+
+<Warning>
+If redaction changes a waiting call's arguments or slash command, the agent can no longer verify the
+original input. It stops with `resume_input_changed`. Start a new request and review it again.
+Keep secrets out of resumable inputs where possible. The SDK keeps no separate unredacted copy for replay.
+See [resuming a run](/human-in-the-loop/resuming).
+</Warning>
+
+A durable `ChatSession` (`session_store=`, or `TIMBAL_CHAT_STORE` on the server) also stores its own state, separate from the traces. The redactor covers part of that state:
+
+- **Redacted:** what the session records of what a turn did, so it can recover the turn after a crash. That is each tool call's arguments and the calls a resume approved. A recovery notice is redacted too, including the messages it quotes, before the next turn sees it. Each value is redacted as plain text, as the text of a user or runtime message, and, for tool arguments, as the tool call the model made. So a redactor that decides by a message's role, or by the tool call a value belongs to, applies here as it does in the trace. When several user messages form one prompt, recovery applies redaction to the joined text, so a match can span messages. Tool arguments keep their field names and values when the redacted object fits in the record (200 characters for a dispatch, 80 for an approval). If only display text can be stored, a restarting worker with a redactor withholds those arguments from the notice. The live call still runs with its arguments as given.
+- **Stored as given:** work the session may still have to run. That is queued messages and events, wakes, answers to a pending question, and the running turn's own messages. Redacting them would change what runs. Each one is kept until the turn that takes it has ended. Next to the running turn's messages, the session stores what a recovery notice may quote of them, redacted as that turn's trace was. A restart with a different redactor, or none, quotes no more than that. The restarted process's own redactor applies to the notice as well.
+- **Also stored as given:** the last turn's prompt, which a resume sends again. It stays in the row until the next turn replaces it.
+
+A session stored by an earlier version recovers too. Its recovery notice names the messages and events it was answering without quoting them, and leaves out a call's arguments where the stored record had already been cut short.
+
+Closing the session deletes its row. A close that keeps the session for a restore leaves the row in place: a server shutdown, idle reaping, or another process taking the session over. Protect the session store the way you protect any store of user input.
 
 ## Testing rails without an agent
 
@@ -312,7 +342,7 @@ It does not catch non-English attacks, base64 or character-separated obfuscation
 paraphrases that avoid the keywords entirely. Those need the classifier:
 
 ```python
-PromptInjection(model="openai/gpt-5-mini")  # patterns first; classifier only when they find nothing
+PromptInjection(model="openai/gpt-6.1-terra")  # patterns first; classifier only when they find nothing
 ```
 
 Treat either as defence in depth, not a boundary: the durable mitigations are least-privilege

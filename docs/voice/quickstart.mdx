@@ -40,7 +40,7 @@ from timbal import Agent
 
 agent = Agent(
     name="voice_assistant",
-    model="openai/gpt-5-mini",
+    model="openai/gpt-6.1-terra",
     system_prompt=(
         "You are a helpful voice assistant. Reply in one or two short spoken "
         "sentences. Ask one question at a time."
@@ -50,6 +50,8 @@ agent = Agent(
 ```
 
 `voice_config` configures the server's speech session. The defaults are Deepgram Flux (`flux-general-multi`) for transcription and for deciding when your turn ends, and ElevenLabs `eleven_v4_turbo` for speech. It can be a dict, a `VoiceConfig`, or a callable returning configuration. Unknown keys fail validation at server startup.
+
+`"language": "en"` pins spoken replies to English and hints transcription toward English. Omit `language` when the agent should follow the caller's latest substantive message. A Spanish-first line keeps `"es"`. To change language mid-call, see [Reply language](/voice/configuration#reply-language).
 
 ## Start and speak
 

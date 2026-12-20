@@ -102,6 +102,19 @@ class TestFillerConfig:
         cfg = VoiceConfig(filler={"enabled": True})
         assert cfg.filler is not None
         assert cfg.filler.delay_secs == 1.0
+        assert cfg.filler.soft_timeout_secs is None
+        assert cfg.filler.message is None
+
+    def test_soft_timeout_defaults_off_and_minus_one_disables(self) -> None:
+        assert FillerConfig().soft_timeout_secs is None
+        assert FillerConfig(soft_timeout_secs=-1).soft_timeout_secs is None
+        assert FillerConfig(soft_timeout_secs="-1").soft_timeout_secs is None
+        assert FillerConfig(soft_timeout_secs=" -1.0 ").soft_timeout_secs is None
+        assert FillerConfig(message="  ").message is None
+
+    def test_negative_soft_timeout_fails(self) -> None:
+        with pytest.raises(ValidationError):
+            FillerConfig(soft_timeout_secs=-0.5)
 
 
 class TestFillerTurnFlow:
@@ -186,7 +199,7 @@ class TestFillerTurnFlow:
 
     async def test_reply_queues_behind_slow_filler(self) -> None:
         """Tool finishes while the filler is mid-speech → the reply chains
-        behind it via ``_tts_tail``; audio never interleaves."""
+        behind it via ``_speech.tail``; audio never interleaves."""
         from timbal.voice import AudioOutput, TextToSpeech
 
         class SlowTTS(TextToSpeech):
@@ -575,10 +588,12 @@ class TestReadyMadePhrases:
         cfg = FillerConfig(phrases={"es": ["Un segundo."], "es-MX": ["Ahorita."], "*": ["One second."]})
         assert cfg.phrases == {"es": ["Un segundo.", "Ahorita."], "*": ["One second."]}
 
-    def test_auto_detect_uses_only_the_wildcard(self) -> None:
+    def test_auto_detect_uses_the_wildcard_until_a_language_is_known(self) -> None:
         session = _make_session(filler={"phrases": {"es": ["Un segundo."], "*": ["One second."]}})
         assert session.audio_input.language is None
         assert session._instant_filler_phrase() == "One second."
+        session._note_heard_language("es", "Hola, tengo una rueda pinchada.")
+        assert session._instant_filler_phrase() == "Un segundo."
 
     def test_language_without_entry_falls_back_to_generation(self) -> None:
         session = _make_session(filler={"phrases": {"es": ["Mmm, déjame ver."]}})
@@ -629,6 +644,168 @@ class TestReadyMadePhrases:
     def test_blank_phrases_dropped(self) -> None:
         assert FillerConfig(phrases=["  ", ""]).phrases is None
         assert FillerConfig(phrases={"ES": [" Un segundo. ", ""], "en": [" "]}).phrases == {"es": ["Un segundo."]}
+
+
+_BY_LANGUAGE = {"es": ["Un momento."], "ca": ["Un moment."], "en": ["One moment."], "*": ["Mm."]}
+
+
+class TestFillerFollowsTheSpokenLanguage:
+    """``phrases`` when the reply is not pinned to one language: the caller's language chooses."""
+
+    def _session(self, *, language: str | None = None, reply_language: str | None = "follow", **kw) -> VoiceSession:
+        session = _make_session(filler={"phrases": _BY_LANGUAGE, "delay_secs": 0.0}, **kw)
+        session.audio_input.language = language
+        session.reply_language = reply_language
+        return session
+
+    def test_the_application_says_the_language(self) -> None:
+        session = self._session(language="ca")
+        assert session.spoken_language is None
+        assert session._instant_filler_phrase() == "Un moment."
+        session.set_spoken_language("es-ES")
+        assert session.spoken_language == "es-ES"
+        assert session._instant_filler_phrase() == "Un momento."
+        # Neither the transcriber's hint nor the reply instruction moved.
+        assert session.audio_input.language == "ca"
+        assert session.effective_reply_language() is None
+        session.set_spoken_language(None)
+        assert session._instant_filler_phrase() == "Un moment."
+
+    def test_not_a_language_tag_is_refused(self) -> None:
+        session = self._session()
+        session.set_spoken_language("es")
+        with pytest.raises(ValueError, match="BCP-47"):
+            session.set_spoken_language("castellano de España")
+        assert session.spoken_language == "es"
+
+    def test_the_transcriber_reports_the_language(self) -> None:
+        session = self._session()
+        assert session._instant_filler_phrase() == "Mm."
+        session._note_heard_language("es", "Hola, tengo una rueda pinchada.")
+        assert session.spoken_language == "es"
+        assert session._instant_filler_phrase() == "Un momento."
+        session._note_heard_language("en", "Sorry, could we do this in English?")
+        assert session._instant_filler_phrase() == "One moment."
+
+    @pytest.mark.parametrize(("heard", "text"), [("te", "Okey."), ("tr", "Sí."), ("en", "No, no."), ("pl", "Yes, ok.")])
+    def test_a_short_utterance_keeps_the_language_of_the_call(self, heard: str, text: str) -> None:
+        """What Nova-3 ``multi`` and Scribe reported for these on 2026-11-28."""
+        session = self._session()
+        session._note_heard_language("es", "Hola, tengo una rueda pinchada.")
+        session._note_heard_language(heard, text)
+        assert session.spoken_language == "es"
+
+    def test_a_language_outside_stt_languages_is_not_believed(self) -> None:
+        session = self._session()
+        session.audio_input.languages = ["es-ES", "en"]
+        session._note_heard_language("pt", "Olá, tenho um pneu furado hoje.")
+        assert session.spoken_language is None
+        session._note_heard_language("es", "Hola, tengo una rueda pinchada.")
+        assert session.spoken_language == "es"
+
+    def test_what_the_application_said_wins_over_the_transcriber(self) -> None:
+        session = self._session()
+        session.set_spoken_language("ca")
+        session._note_heard_language("es", "Hola, tinc una roda punxada.")
+        assert session.spoken_language == "ca"
+        assert session._instant_filler_phrase() == "Un moment."
+
+    def test_a_pinned_reply_language_wins(self) -> None:
+        # Pinned by ``reply_language`` with the transcriber on auto-detect: only "*" was ever used before.
+        session = self._session(reply_language="ca")
+        session.set_spoken_language("es")
+        assert session._instant_filler_phrase() == "Un moment."
+        # Pinned by ``language``, as always.
+        session = self._session(language="en", reply_language=None)
+        session._note_heard_language("es", "Hola, tengo una rueda pinchada.")
+        assert session._instant_filler_phrase() == "One moment."
+
+    async def test_committed_and_language_events_reach_the_session(self) -> None:
+        from timbal.voice.providers import TranscriptEvent
+
+        session = self._session()
+        script = [
+            TranscriptEvent(type="committed", text="Hola, tengo una rueda pinchada.", language="es"),
+            # Named after its commit (Scribe with timestamps too).
+            TranscriptEvent(type="committed", text="Sorry, could we do this in English?"),
+            TranscriptEvent(type="language", text="Sorry, could we do this in English?", language="en"),
+        ]
+        heard: list[str | None] = []
+
+        async def commit(text: str) -> None:
+            heard.append(session.spoken_language)
+
+        async def events():
+            for event in script:
+                yield event
+                await asyncio.sleep(0)
+
+        session._handle_provider_commit = commit
+        session.stt.events = events
+        await session._process_stt_events()
+        assert heard == ["es", "es"]
+        assert session.spoken_language == "en"
+
+    async def test_the_phrase_is_chosen_when_it_is_due(self) -> None:
+        """An application tells the language with the turn (its system prompt, a tool), after the filler began to
+        wait: the line spoken is in the language known when it is due."""
+        session = self._session(language="ca", tool_sleep=0.4)
+        session.filler.delay_secs = 0.15
+        flow_started = asyncio.Event()
+        original = session._until_first_filler_due
+
+        async def due() -> None:
+            flow_started.set()
+            await original()
+
+        session._until_first_filler_due = due
+
+        async def tell() -> None:
+            await flow_started.wait()
+            session.set_spoken_language("es")
+
+        teller = asyncio.create_task(tell())
+        await session._run_turn("tengo una rueda pinchada")
+        await teller
+        assert [e.text for e in session.transcript if e.filler] == ["Un momento."]
+        assert session._filler_phrases_said == ["Un momento."]
+
+    async def test_no_line_for_the_language_known_when_due_is_generated(self) -> None:
+        session = _make_session(
+            tool_sleep=0.4,
+            filler={"phrases": {"ca": ["Un moment."]}, "delay_secs": 0.15, "model": TestModel(responses=["Un momento."])},
+        )
+        session.audio_input.language = "ca"
+        session.reply_language = "follow"
+        original = session._until_first_filler_due
+
+        async def due() -> None:
+            session.set_spoken_language("es")
+            await original()
+
+        session._until_first_filler_due = due
+        await session._run_turn("tengo una rueda pinchada")
+        assert [e.text for e in session.transcript if e.filler] == ["Un momento."]
+        # Generated, so not one of the ready-made lines said.
+        assert session._filler_phrases_said == []
+
+    async def test_a_generated_filler_is_asked_for_the_spoken_language(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        session = _make_session(filler={"model": TestModel(responses=["Un momento."])})
+        session.reply_language = "follow"
+        prompts: list[str] = []
+        real_call = Agent.__call__
+
+        def spy(agent, **kwargs):
+            if agent.name == "voice_filler":
+                prompts.append(kwargs["system_prompt"])
+            return real_call(agent, **kwargs)
+
+        monkeypatch.setattr(Agent, "__call__", spy)
+        await session._generate_filler("lookup")
+        session.set_spoken_language("es")
+        await session._generate_filler("lookup")
+        assert "Reply in Spanish (es)." not in prompts[0]
+        assert "Reply in Spanish (es)." in prompts[1]
 
 
 class TestFillerInternals:
@@ -704,7 +881,7 @@ class TestFillerInternals:
         session = _make_session(filler=_default_filler())
         assert session._filler_ok_to_speak() is True
         session._turn_assistant_text = "Sure,"  # streamed delta, below flush threshold
-        assert session._turn_tts_scheduled_text == ""
+        assert session._speech.scheduled == ""
         assert session._filler_ok_to_speak() is False
 
     async def test_cancel_mid_speech_commits_nothing(self) -> None:
@@ -769,6 +946,27 @@ class TestFillerEnvDefaults:
         assert cfg.filler.system_prompt == "keep it short"
         assert cfg.filler.model == "openai/gpt-4o-mini"
         assert cfg.filler.delay_secs == 0.5
+
+    def test_soft_timeout_env(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setenv("TIMBAL_VOICE_FILLER_SOFT_TIMEOUT_SECS", "1.5")
+        monkeypatch.setenv("TIMBAL_VOICE_FILLER_MESSAGE", "One moment.")
+        cfg = voice_routes.default_voice_config_from_env()
+        assert cfg.filler is not None
+        assert cfg.filler.soft_timeout_secs == 1.5
+        assert cfg.filler.message == "One moment."
+
+    def test_soft_timeout_env_minus_one_stays_off(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """The env value is a string. "-1" disables and must not enable fillers."""
+        monkeypatch.setenv("TIMBAL_VOICE_FILLER_SOFT_TIMEOUT_SECS", "-1")
+        assert voice_routes.default_voice_config_from_env().filler is None
+
+    def test_soft_timeout_env_minus_one_with_filler_on(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setenv("TIMBAL_VOICE_FILLER", "1")
+        monkeypatch.setenv("TIMBAL_VOICE_FILLER_SOFT_TIMEOUT_SECS", "-1")
+        cfg = voice_routes.default_voice_config_from_env()
+        assert cfg.filler is not None
+        assert cfg.filler.enabled is True
+        assert cfg.filler.soft_timeout_secs is None
 
     def test_explicit_off_wins_over_detail_vars(self, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setenv("TIMBAL_VOICE_FILLER", "0")
@@ -1065,3 +1263,236 @@ class TestEmptyRetryFiller:
         assert session.metrics[-1].filler_count == 1
         assert session.metrics[-1].tts_segments == 3
         assert session.metrics[-1].audio_bytes == 128 + (32 if partial_audio else 0)
+
+
+class TestSoftTimeout:
+    """Opt-in progress line after a quiet tool wait (ElevenLabs soft timeout / LiveKit with_filler)."""
+
+    async def test_no_filler_before_the_delay(self) -> None:
+        """A tool that returns inside the window stays silent, even if the classic delay is zero."""
+        session = _make_session(
+            tool_sleep=0.05,
+            filler={"message": PHRASE, "soft_timeout_secs": 0.4, "delay_secs": 0.0},
+        )
+        await session._run_turn("what is the answer?")
+        assert not any(e.filler for e in session.transcript)
+        assert session.metrics[-1].filler_spoken is False
+        assert session._filler_agent is None
+
+    async def test_fast_tool_then_slow_answer_stays_silent(self) -> None:
+        """The window is the tool's run. The model writing its answer after the tool is not a tool wait."""
+        session = _thinking_session(
+            think_secs=0.25,
+            tool_sleep=0.02,
+            responses=[_tool_call_message(), "The answer is 42."],
+            filler={"message": PHRASE, "soft_timeout_secs": 0.1, "delay_secs": 30.0},
+        )
+        await session._run_turn("what is the answer?")
+        assert not any(e.filler for e in session.transcript)
+        assert [e.text for e in session.transcript if e.role == "assistant"] == ["The answer is 42."]
+
+    async def test_message_without_soft_timeout_does_not_speak(self) -> None:
+        session = _make_session(tool_sleep=0.15, filler={"message": PHRASE, "delay_secs": 30.0})
+        await session._run_turn("what is the answer?")
+        assert not any(e.filler for e in session.transcript)
+        assert session.metrics[-1].filler_spoken is False
+
+    async def test_off_is_status_only(self) -> None:
+        """No filler config: the tool status event is still not audio."""
+        from timbal.voice import AgentStatus, FillerSpoken
+
+        session = _make_session(tool_sleep=0.05)
+        await session._run_turn("what is the answer?")
+        assert not any(e.filler for e in session.transcript)
+        assert session.metrics[-1].filler_spoken is False
+        saw_status = False
+        while not session._event_queue.empty():
+            ev = session._event_queue.get_nowait()
+            assert not isinstance(ev, FillerSpoken)
+            if isinstance(ev, AgentStatus):
+                saw_status = True
+        assert saw_status
+        assert all(text for text, _ in session._turn_tts_segment_records)
+
+    async def test_progress_line_is_spoken_audio_after_the_delay(self) -> None:
+        from timbal.voice import AgentStatus, AudioOutput, FillerSpoken
+
+        spoken_at: list[float] = []
+        session = _make_session(
+            tool_sleep=0.05,
+            wait_for_fillers=1,
+            filler={"message": PHRASE, "soft_timeout_secs": 0.12, "delay_secs": 30.0},
+        )
+        original = session._speak_filler
+
+        async def stamp(phrase: str, tool_name: str) -> None:
+            spoken_at.append(time.monotonic())
+            await original(phrase, tool_name)
+
+        session._speak_filler = stamp  # type: ignore[method-assign]
+        await session._run_turn("what is the answer?")
+
+        assert session._turn_tool_seen_at is not None
+        assert spoken_at
+        assert spoken_at[0] - session._turn_tool_seen_at >= 0.09
+        fillers = [e for e in session.transcript if e.filler]
+        assert [e.text for e in fillers] == [PHRASE]
+        replies = [e for e in session.transcript if e.role == "assistant" and not e.filler]
+        assert replies == [] or [e.text for e in replies] == ["The answer is 42."]
+        assert session.transcript.index(fillers[0]) < session.transcript.index(
+            next(e for e in session.transcript if e.role == "assistant" and not e.filler)
+        )
+        assert session.metrics[-1].filler_spoken is True
+        assert session._filler_agent is None
+        root = session._last_run_context.root_span()
+        memory_text = " ".join(m.collect_text() for m in root.memory)
+        assert PHRASE not in memory_text
+
+        audio = 0
+        saw_filler = False
+        saw_status = False
+        while not session._event_queue.empty():
+            ev = session._event_queue.get_nowait()
+            if isinstance(ev, AudioOutput):
+                audio += len(ev.data)
+            elif isinstance(ev, FillerSpoken):
+                saw_filler = ev.text == PHRASE
+            elif isinstance(ev, AgentStatus):
+                saw_status = True
+        assert audio > 0
+        assert saw_filler
+        assert saw_status
+        filler_audio = [n for text, n in session._turn_tts_segment_records if text == ""]
+        assert filler_audio and filler_audio[0] > 0
+
+    async def test_phrases_skip_the_generator(self) -> None:
+        def _boom(messages):  # noqa: ARG001
+            raise AssertionError("a ready-made progress line must not call the model")
+
+        session = _make_session(
+            tool_sleep=0.05,
+            wait_for_fillers=1,
+            filler={
+                "model": TestModel(handler=_boom),
+                "phrases": ["Mm, let me see."],
+                "soft_timeout_secs": 0.05,
+                "delay_secs": 30.0,
+            },
+        )
+        await session._run_turn("what is the answer?")
+        assert [e.text for e in session.transcript if e.filler] == ["Mm, let me see."]
+
+    async def test_generator_when_no_static_line(self) -> None:
+        session = _make_session(
+            tool_sleep=0.05,
+            wait_for_fillers=1,
+            filler={"model": TestModel(responses=[PHRASE]), "soft_timeout_secs": 0.05, "delay_secs": 30.0},
+        )
+        await session._run_turn("what is the answer?")
+        assert [e.text for e in session.transcript if e.filler] == [PHRASE]
+        assert session._filler_agent is not None
+
+    async def test_preamble_then_quiet_tool_still_gets_a_line(self) -> None:
+        """A short lead-in used to suppress every filler. Silence after it is still a tool wait."""
+        first = Message(
+            role="assistant",
+            content=[TextContent(text="Sure,"), ToolUseContent(id="c1", name="lookup", input={"q": "x"})],
+            stop_reason="tool_use",
+        )
+        session = _make_session(
+            tool_sleep=0.05,
+            wait_for_fillers=1,
+            filler={"message": "Still checking.", "soft_timeout_secs": 0.08, "delay_secs": 0.0},
+            responses=[first, "The answer is 42."],
+        )
+        await session._run_turn("what is the answer?")
+        assert [e.text for e in session.transcript if e.filler] == ["Still checking."]
+        texts = [text for text, _ in session._turn_tts_segment_records]
+        assert texts[0] == "Sure,"
+        filler_at = texts.index("")
+        answer_at = next(i for i, text in enumerate(texts) if "The answer is 42." in text)
+        assert filler_at < answer_at
+
+    async def test_no_tool_means_no_progress_line(self) -> None:
+        session = _thinking_session(
+            think_secs=0.2,
+            filler={"message": PHRASE, "soft_timeout_secs": 0.05},
+        )
+        await session._run_turn("hi")
+        assert not any(e.filler for e in session.transcript)
+        assert session._turn_filler_task is None
+
+    async def test_disabled_soft_timeout_never_schedules(self) -> None:
+        session = _make_session(
+            tool_sleep=0.05,
+            filler={"enabled": False, "message": PHRASE, "soft_timeout_secs": 0.01},
+        )
+        await session._run_turn("what is the answer?")
+        assert session._turn_filler_task is None
+        assert not any(e.filler for e in session.transcript)
+
+    async def test_repeat_while_the_tool_continues(self) -> None:
+        session = _make_session(
+            tool_sleep=0.05,
+            wait_for_fillers=2,
+            filler={
+                "message": PHRASE,
+                "soft_timeout_secs": 0.04,
+                "repeat_secs": 0.04,
+                "max_per_turn": 2,
+                "delay_secs": 30.0,
+            },
+        )
+        await session._run_turn("what is the answer?")
+        assert [e.text for e in session.transcript if e.filler] == [PHRASE, PHRASE]
+        assert session.metrics[-1].filler_count == 2
+
+    async def test_barge_in_cuts_the_progress_line(self) -> None:
+        from timbal.voice import SessionInterrupted, TextToSpeech
+
+        class SlowTTS(TextToSpeech):
+            async def connect(self, config) -> None:  # noqa: ARG002
+                pass
+
+            async def close(self) -> None:
+                pass
+
+            async def synthesize(self, text: str):  # noqa: ARG002
+                for _ in range(6):
+                    await asyncio.sleep(0.05)
+                    yield b"F" * 32
+
+        async def lookup(q: str) -> str:  # noqa: ARG001
+            await asyncio.sleep(5)
+            return "42"
+
+        agent = Agent(
+            name="voice_test",
+            model=TestModel(responses=[_tool_call_message(), "The answer is 42."]),
+            tools=[lookup],
+        )
+        session = VoiceSession(
+            agent,
+            _make_stt_class()(),
+            SlowTTS(),
+            turn_detector="heuristic",
+            filler={"message": PHRASE, "soft_timeout_secs": 0.02, "delay_secs": 30.0},
+        )
+        turn = asyncio.create_task(session._run_turn("what is the answer?"))
+        session._current_turn_task = turn
+        deadline = time.monotonic() + 2.0
+        while session._turn_audio_bytes == 0 and time.monotonic() < deadline:
+            await asyncio.sleep(0.01)
+        assert session._turn_audio_bytes > 0
+        await session.interrupt()
+        await asyncio.wait_for(turn, timeout=2.0)
+
+        assert 0 < session._turn_audio_bytes < 6 * 32
+        assert not any(e.filler for e in session.transcript)
+        assert not any(e.role == "assistant" and not e.filler and "42" in e.text for e in session.transcript)
+        assert PHRASE in session._turn_filler_text
+        saw_interrupt = False
+        while not session._event_queue.empty():
+            if isinstance(session._event_queue.get_nowait(), SessionInterrupted):
+                saw_interrupt = True
+        assert saw_interrupt

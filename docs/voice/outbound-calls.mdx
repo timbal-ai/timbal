@@ -78,9 +78,13 @@ done = await reminder(
 ).collect()
 ```
 
-The resume value is checked before the wait is claimed: it must be the final view of the call the run is waiting for, or that resume fails with `VoiceCallError` without consuming the parked wait.
+The SDK checks the call ID, finalization and typed outcome before claiming the answer. An early or invalid
+result leaves the original wait available for a corrected delivery. Reopening the paused workflow with only
+`parent_id` asks for the same result again without placing a second call.
 
-A fresh process can resume it: the call is not dialled again, because the accepted call is recorded on the run's trace, and a step that already finished is not run again.
+Use separate start and wait steps when possible. A fresh worker restores the completed start step from the
+workflow checkpoint. A handler that both starts and waits runs again from the top, so the SDK recovers
+the accepted call from the trace using its idempotency key.
 
 ### Call options
 
@@ -188,7 +192,10 @@ The context arrives before the first turn. Besides your keys it carries `call_id
 
 When the call was started with an outcome schema, the voice agent gets one more tool, `report_call_outcome`, whose parameters are that schema. Only the root `Agent` of the voice workforce gets this tool; sub-agents don't. The agent should call it as soon as the answer is clear and before saying goodbye or transferring. A rejected report returns the invalid fields so the model can correct them; a later report replaces an earlier one until the call is final. If no valid report arrives, the result is `outcome_status="unavailable"`.
 
-The tool authenticates with a per-call credential that the framework keeps out of the run context fields, the trace and the logs.
+On calls where the platform runs the audio, the agent can also use [BridgeCall](/voice/tools) to hand
+the caller to a person. Both tools use the same per-call handle. The SDK excludes the credential from
+serialized run contexts and traces. Report any known outcome before the handoff. A successful handoff
+alone says nothing about the business outcome.
 
 ## Duplicates and retries
 
@@ -196,7 +203,9 @@ The tool authenticates with a per-call credential that the framework keeps out o
 - If a start times out after the platform accepted it, retrying with the same key returns the same call instead of dialling again.
 - Reusing a key with a different workforce, revision, number, caller ID (`from_number`), trunk or greeting raises `IdempotencyKeyReused`.
 - To call the same person again on purpose, pass a new key or `attempt=1`.
-- A completion delivered twice resumes the run once; the duplicate is cancelled.
+- The platform coordinates delivery across workers. For local runs, SQLite, single-writer JSONL and a shared
+  in-memory provider use the same one-winner rule as `suspend()`. Custom stores need atomic interaction
+  claims or external coordination.
 - `cancel_voice_call(call)` cancels a call that has not ended.
 
 ## Limits

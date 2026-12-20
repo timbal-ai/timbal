@@ -1,9 +1,10 @@
 import asyncio
 import traceback
+from collections import deque
 from collections.abc import AsyncGenerator, Callable
 from enum import Enum
 from functools import cached_property
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 # `override` was introduced in Python 3.12; use `typing_extensions` for compatibility with older versions
 try:
@@ -14,11 +15,17 @@ except ImportError:
 import structlog
 from pydantic import BaseModel, ConfigDict, computed_field, create_model
 
-from ..errors import InterruptError, PauseRequired, RunCancelled, SpanNotFound, WorkflowStepError
-from ..state import get_call_id, get_parent_call_id, set_parent_call_id
+from ..errors import _STOP_REASONS, InterruptError, PauseRequired, RunCancelled, SpanNotFound, WorkflowStepError
+from ..state import get_call_id, get_parent_call_id, get_run_context, set_parent_call_id
 from ..types.events.output import OutputEvent
 from .runnable import Runnable, RunnableLike
 from .tool import Tool
+
+if TYPE_CHECKING:
+    from ..state.context import RunContext
+    from ..state.tracing.span import Span
+    from ..types.approval import ApprovalPolicyDecision
+    from ..types.events import ApprovalEvent
 
 
 class StepState(Enum):
@@ -30,17 +37,52 @@ class StepState(Enum):
     FAILED = "failed"
 
 
+class _StepEvents:
+    """One reader drains events in order. Only an empty buffer needs a wake-up."""
+
+    __slots__ = ("_items", "_ready")
+
+    def __init__(self) -> None:
+        self._items: deque[Any] = deque()
+        self._ready = asyncio.Event()
+
+    def put_nowait(self, event: Any) -> None:
+        self._items.append(event)
+        if len(self._items) == 1:
+            self._ready.set()
+
+    async def get(self) -> Any:
+        if not self._items:
+            self._ready.clear()
+            await self._ready.wait()
+        return self._items.popleft()
+
+
 class StepStatus:
-    __slots__ = ("state", "done", "error", "signal")
+    __slots__ = ("state", "done", "error", "signal", "_waiter")
 
     def __init__(self) -> None:
         self.state: StepState = StepState.PENDING
-        self.done: asyncio.Event = asyncio.Event()
+        self.done = False
+        self._waiter: asyncio.Event | None = None
         self.error: dict[str, Any] | None = None
         self.signal: BaseException | None = None
         """Deferred outcome signal recorded by _run_step: PauseRequired,
         RunCancelled, or the exception raised while streaming the step.
         Aggregated by handler() after the step finishes."""
+
+    async def wait(self) -> None:
+        # Linear steps and already-finished siblings need no event.
+        if self.done:
+            return
+        if self._waiter is None:
+            self._waiter = asyncio.Event()
+        await self._waiter.wait()
+
+    def finish(self) -> None:
+        self.done = True
+        if self._waiter is not None:
+            self._waiter.set()
 
 
 logger = structlog.get_logger("timbal.core.workflow")
@@ -262,6 +304,24 @@ class Workflow(Runnable):
 
         return self
 
+    @override
+    async def _apply_approval_gate(
+        self,
+        approval_decision: "ApprovalPolicyDecision",
+        validated_input: dict[str, Any],
+        span: "Span",
+        run_context: "RunContext",
+    ) -> tuple[bool, "ApprovalEvent | None", dict[str, Any]]:
+        result = await super()._apply_approval_gate(approval_decision, validated_input, span, run_context)
+        if result[1] is not None and span.parent_call_id is None:
+            # Publishing an empty root gate is safe only while no step has started.
+            if run_context.parent_id:
+                from ._workflow_resume import restore_completed
+
+                await restore_completed(run_context, self._steps, reasking=True)
+            span.metadata["workflow_empty"] = span.call_id
+        return result
+
     async def _run_step(
         self,
         step: Runnable,
@@ -284,11 +344,11 @@ class Workflow(Runnable):
         try:
             # Await for the completion of all ancestors. Sequential awaits are
             # equivalent to gather() for waiting on ALL events, without a task
-            # per dependency; the is_set() guard skips already-completed ones.
+            # per dependency. A completed step needs no waiter.
             for step_name in step.previous_steps:
                 dependency = statuses[step_name]
-                if not dependency.done.is_set():
-                    await dependency.done.wait()
+                if not dependency.done:
+                    await dependency.wait()
                 if dependency.state in (StepState.FAILED, StepState.BLOCKED):
                     # Distinguish failed prerequisites from conditional skips:
                     # joins may run after a when=False branch, but failures
@@ -299,7 +359,7 @@ class Workflow(Runnable):
             # This serves multiple purposes.
             # - It ensures that the step is not executed multiple times.
             # - It allows the step to be skipped from other steps, e.g. if a previous step failed.
-            if status.done.is_set():
+            if status.done:
                 logger.info(f"Skipping {step.name} as it's already marked as done.")
                 return
 
@@ -316,7 +376,6 @@ class Workflow(Runnable):
                     if not should_run:
                         logger.info(f"Skipping {step.name} because `when` condition returned False.")
                         status.state = StepState.SKIPPED
-                        status.done.set()
                         return
 
                 step_kwargs = {k: v for k, v in kwargs.items() if k not in step._default_runtime_params}
@@ -325,7 +384,6 @@ class Workflow(Runnable):
             except SpanNotFound as e:
                 logger.info(f"Skipping {step.name} because it needs span from skipped step {e.step_name}.")
                 status.state = StepState.SKIPPED
-                status.done.set()
                 return
 
             except Exception as e:
@@ -336,7 +394,6 @@ class Workflow(Runnable):
                     "message": str(e),
                     "traceback": traceback.format_exc(),
                 }
-                status.done.set()
                 return
 
             finally:
@@ -348,7 +405,7 @@ class Workflow(Runnable):
             try:
                 # Do-while: always run once, then decide whether to continue.
                 # Each iteration is a full _stream → its own span. Downstream
-                # waits on status.done, which fires after all iterations.
+                # waits until the step finishes all iterations.
                 # resolved_input is fixed across iterations; the step owns any
                 # cursor/accumulator state itself.
                 while True:
@@ -372,18 +429,21 @@ class Workflow(Runnable):
                             status.state = StepState.FAILED
                             status.signal = PauseRequired(event)
                             return
-                        if event.status.code == "cancelled" and event.status.reason == "cancelled":
-                            # A human cancelled this step via Cancel(); terminate the
-                            # whole workflow run rather than continuing other steps.
-                            logger.info(f"Step {step.name} cancelled by user.")
+                        if event.status.code == "cancelled" and event.status.reason in _STOP_REASONS:
+                            # A human cancelled this step via Cancel(), or another run continuing the same
+                            # paused one already claimed its gate: terminate the whole workflow run rather
+                            # than continuing other steps.
+                            logger.info(f"Step {step.name} stopped the run ({event.status.reason}).")
                             status.state = StepState.FAILED
-                            status.signal = RunCancelled(event.status.message or "Run cancelled by user.")
+                            status.signal = RunCancelled(
+                                event.status.message or "Run cancelled by user.", reason=event.status.reason
+                            )
                             return
                         if event.error is not None:
                             logger.info(f"Step {step.name} completed with error.")
                             status.state = StepState.FAILED
                             status.error = event.error
-                            status.done.set()
+                            status.finish()
                             return
 
                     handler_events = None
@@ -416,11 +476,8 @@ class Workflow(Runnable):
                 status.signal = e
                 return
             finally:
-                try:
-                    if handler_events is not None:
-                        await handler_events.aclose()
-                finally:
-                    status.done.set()
+                if handler_events is not None:
+                    await handler_events.aclose()
 
         except BaseException as e:
             # Catch BaseException subclasses that bypass the inner `except Exception`
@@ -434,18 +491,16 @@ class Workflow(Runnable):
                 type(e).__name__,
             )
             status.state = StepState.FAILED
-            if not status.done.is_set():
-                status.done.set()
             raise
 
         finally:
-            if not status.done.is_set():
-                status.done.set()
+            if not status.done:
+                status.finish()
 
     async def _enqueue_step_events(
         self,
         step: Runnable,
-        queue: asyncio.Queue,
+        queue: _StepEvents,
         statuses: dict[str, StepStatus],
         **kwargs: Any,
     ) -> None:
@@ -497,90 +552,125 @@ class Workflow(Runnable):
         This lets a caller collect every pending id from a single run and resume
         with all of them at once via ``resume={...}``. Mirrors the agent's
         tool-multiplexing behaviour and prevents the first pause from cancelling
-        later ones.
+        later ones. Across a partial resume of a root workflow, completed steps
+        supply their recorded results to dependents without running again.
+        A missing parent stops a root workflow even when re-asking without
+        answers. Omit the parent ID to start a new workflow.
         """
+        context = get_run_context()
         statuses = {step_name: StepStatus() for step_name in self._steps.keys()}
+        remaining_steps = self._steps.values()
+        if context is not None and context.parent_id and get_call_id() == context._trace._root_call_id:
+            from ._workflow_resume import restore_completed
+
+            restored = await restore_completed(context, self._steps)
+            if restored:
+                for name in restored:
+                    statuses[name].state = StepState.COMPLETED
+                    statuses[name].finish()
+                remaining_steps = [step for step in remaining_steps if not statuses[step.name].done]
+
+        first_stop: RunCancelled | None = None
         first_pending_pause: PauseRequired | None = None
         first_pending_exception: Exception | None = None
 
         def _record_signal(signal: BaseException | None) -> None:
-            nonlocal first_pending_pause, first_pending_exception
+            nonlocal first_stop, first_pending_pause, first_pending_exception
+            if signal is None:
+                return
             if isinstance(signal, InterruptError):
                 raise signal
-            if isinstance(signal, PauseRequired):
+            if isinstance(signal, RunCancelled):
+                if first_stop is None:
+                    first_stop = signal
+            elif isinstance(signal, PauseRequired):
                 if first_pending_pause is None:
                     first_pending_pause = signal
             elif isinstance(signal, Exception):
                 if first_pending_exception is None:
                     first_pending_exception = signal
 
-        if self._is_linear:
-            # Sequential fast path — insertion order is topological (links can
-            # only point at already-registered steps).
-            current_task = asyncio.current_task()
+        try:
+            if self._is_linear:
+                # Sequential fast path — insertion order is topological (links can
+                # only point at already-registered steps).
+                current_task = asyncio.current_task()
 
-            def _cancel_pending() -> bool:
-                # A cancelled step records 'interrupted' on its own span and
-                # swallows the CancelledError. In concurrent mode the workflow
-                # still sees the cancellation at queue.get() (and never yields
-                # the interrupted step's final event); here we share the task
-                # with the step, so detect the still-pending cancel request and
-                # re-raise before forwarding post-cancel events.
-                return current_task is not None and current_task.cancelling()
+                def _cancel_pending() -> bool:
+                    # A cancelled step records 'interrupted' on its own span and
+                    # swallows the CancelledError. In concurrent mode the workflow
+                    # still sees the cancellation at queue.get() (and never yields
+                    # the interrupted step's final event); here we share the task
+                    # with the step, so detect the still-pending cancel request and
+                    # re-raise before forwarding post-cancel events.
+                    return current_task is not None and current_task.cancelling()
 
-            for step in self._steps.values():
-                step_events = self._run_step(step, statuses, **kwargs)
+                for step in remaining_steps:
+                    step_events = self._run_step(step, statuses, **kwargs)
+                    try:
+                        async for event in step_events:
+                            if _cancel_pending():
+                                raise asyncio.CancelledError
+                            yield event
+                        step_events = None
+                    except (asyncio.CancelledError, GeneratorExit, InterruptError):
+                        raise
+                    except BaseException:  # noqa: BLE001
+                        # Parity with concurrent mode, where a BaseException from a
+                        # user `when`/resolver callable dies inside the step task
+                        # (gather(..., return_exceptions=True)) and the workflow
+                        # surfaces the failure via failed_steps below. _run_step
+                        # already marked the step FAILED and logged.
+                        pass
+                    finally:
+                        # A parent may close this workflow between yielded events.
+                        # Finish the nested step's cleanup in this task, not at GC.
+                        if step_events is not None:
+                            await step_events.aclose()
+                    if _cancel_pending():
+                        raise asyncio.CancelledError
+                    _record_signal(statuses[step.name].signal)
+            else:
+                queue = _StepEvents()
+                tasks = [
+                    asyncio.create_task(self._enqueue_step_events(step, queue, statuses, **kwargs))
+                    for step in remaining_steps
+                ]
                 try:
-                    async for event in step_events:
-                        if _cancel_pending():
-                            raise asyncio.CancelledError
-                        yield event
-                    step_events = None
-                except (asyncio.CancelledError, GeneratorExit, InterruptError):
-                    raise
-                except BaseException:  # noqa: BLE001
-                    # Parity with concurrent mode, where a BaseException from a
-                    # user `when`/resolver callable dies inside the step task
-                    # (gather(..., return_exceptions=True)) and the workflow
-                    # surfaces the failure via failed_steps below. _run_step
-                    # already marked the step FAILED and logged.
-                    pass
+                    remaining = len(tasks)
+                    while remaining > 0:
+                        item = await queue.get()
+                        if isinstance(item, StepStatus):
+                            remaining -= 1
+                            _record_signal(item.signal)
+                        else:
+                            yield item
                 finally:
-                    # A parent may close this workflow between yielded events.
-                    # Finish the nested step's cleanup in this task, not at GC.
-                    if step_events is not None:
-                        await step_events.aclose()
-                if _cancel_pending():
-                    raise asyncio.CancelledError
-                _record_signal(statuses[step.name].signal)
-        else:
-            queue = asyncio.Queue()
-            tasks = [
-                asyncio.create_task(self._enqueue_step_events(step, queue, statuses, **kwargs))
-                for step in self._steps.values()
-            ]
-            try:
-                remaining = len(tasks)
-                while remaining > 0:
-                    item = await queue.get()
-                    if isinstance(item, StepStatus):
-                        remaining -= 1
-                        _record_signal(item.signal)
-                    else:
-                        yield item
-            except (asyncio.CancelledError, InterruptError):
-                raise
-            finally:
-                for task in tasks:
-                    if not task.done():
-                        task.cancel()
-                if tasks:
-                    await asyncio.gather(*tasks, return_exceptions=True)
+                    # The sentinel follows stream cleanup. Observe completed failures directly,
+                    # and still cancel and join every unfinished worker on an early exit.
+                    pending = []
+                    for task in tasks:
+                        if not task.done():
+                            task.cancel()
+                            pending.append(task)
+                        elif not task.cancelled():
+                            task.exception()
+                    if pending:
+                        await asyncio.gather(*pending, return_exceptions=True)
 
-        # A pause (approval or suspend) takes precedence over a step error in
-        # the surfaced status; both ride the same durable resume rails.
-        if first_pending_pause is not None:
-            raise first_pending_pause
+            # Drain siblings for their trace and cleanup. A terminal decision wins
+            # over every pause, while an ordinary step error still yields to a pause.
+            if first_stop is not None:
+                raise first_stop
+            if first_pending_pause is not None:
+                raise first_pending_pause
+        except (PauseRequired, GeneratorExit) as exit_signal:
+            # Sibling cleanup has finished, but a closing consumer may have left terminal events in the queue.
+            if context is not None:
+                from ._workflow_resume import record_progress
+
+                record_progress(context, self, statuses, closing=isinstance(exit_signal, GeneratorExit))
+            raise
         if first_pending_exception is not None:
             raise first_pending_exception
         failed_steps = sorted(

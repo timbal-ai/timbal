@@ -32,16 +32,18 @@ def validate_parallel_spans(spans: list[Span], tolerance_ms: int = 0, *, label: 
     if len(spans) < 2:
         return True, ""
 
-    for i, span_a in enumerate(spans):
-        for span_b in spans[i + 1 :]:
-            if not spans_overlap(span_a, span_b, tolerance_ms):
-                name_a = get_span_name(span_a.path)
-                name_b = get_span_name(span_b.path)
-                t1_a_str = f"{span_a.t1}" if span_a.t1 else "running"
-                t1_b_str = f"{span_b.t1}" if span_b.t1 else "running"
-                return False, (
-                    f"spans '{name_a}' and '{name_b}'{label} did not run in parallel. "
-                    f"'{name_a}': {span_a.t0}-{t1_a_str}, "
-                    f"'{name_b}': {span_b.t0}-{t1_b_str}"
-                )
-    return True, ""
+    # All intervals overlap exactly when the latest start is within the earliest end plus tolerance.
+    earliest = latest = spans[0]
+    for span in spans:
+        if span.t0 > latest.t0:
+            latest = span
+        if span.t1 is not None and (earliest.t1 is None or span.t1 < earliest.t1):
+            earliest = span
+    if spans_overlap(earliest, latest, tolerance_ms):
+        return True, ""
+    first, last = get_span_name(earliest.path), get_span_name(latest.path)
+    return False, (
+        f"spans '{first}' and '{last}'{label} did not run in parallel. "
+        f"'{first}': {earliest.t0}-{earliest.t1}, "
+        f"'{last}': {latest.t0}-{latest.t1 if latest.t1 is not None else 'running'}"
+    )

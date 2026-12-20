@@ -110,6 +110,36 @@ def test_audit_rejects_navigation_api_and_price_drift(docs_fixture):
         assert any(expected in error for error in errors)
 
 
+def test_snippet_cleanup_closes_only_its_own_databases(docs_fixture, monkeypatch):
+    import sqlite3
+
+    from timbal.state.tracing.providers import sqlite
+
+    docs, catalog = docs_fixture
+    outside = sqlite.database(docs.parent / "outside.db")
+    opened = []
+    database = sqlite.database
+
+    def track(path):
+        db = database(path)
+        opened.append(db)
+        return db
+
+    monkeypatch.setattr(sqlite, "database", track)
+    (docs / "index.mdx").write_text(
+        '---\ntitle: "Example"\n---\n'
+        "```python\nfrom timbal.state.tracing.providers import sqlite\nsqlite.database('example.db')\n```\n",
+        encoding="utf-8",
+    )
+    errors, _ = audit_docs.audit(docs, catalog, execute=True)
+    assert errors == []
+    (example,) = opened
+    with pytest.raises(sqlite3.ProgrammingError, match="closed"):
+        example.conn.execute("SELECT 1")
+    assert example not in sqlite._DATABASES.values()
+    assert outside.conn.execute("SELECT 1").fetchone() == (1,)
+
+
 def test_repository_docs_pass_offline_audit():
     errors, _ = audit_docs.audit(ROOT / "docs", ROOT / "python/timbal/models.yaml", runtime=True, execute=True)
     assert errors == []

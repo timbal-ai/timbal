@@ -396,3 +396,50 @@ class TestCrossProcessRedaction:
         assert seen == [{"api_key": "TOPSECRET", "env": "prod"}], (
             "handler must run with full unredacted input on cross-process resume"
         )
+
+
+async def test_keyed_approval_masks_short_input_and_requires_the_issuing_key(monkeypatch, tmp_path):
+    import hashlib
+    import hmac
+
+    from timbal.core.runnable import _approval_id_for
+    from timbal.core.tool_calls import index_repeated
+
+    calls = []
+    variable = "TIMBAL_APPROVAL_SIGNING_KEY"
+    provider = JsonlTracingProvider.configured(path=tmp_path / "trace.jsonl")
+    tool = Tool(
+        name="verify",
+        handler=lambda pin: calls.append(pin) or "ok",
+        requires_approval=True,
+        approval_redact_keys=["pin"],
+        tracing_provider=provider,
+    )
+    pin = "0382"
+    data = json.dumps({"input": {"pin": pin}, "path": "verify"}, sort_keys=True).encode()
+    monkeypatch.delenv(variable, raising=False)
+    legacy = _approval_id_for("verify", {"pin": pin})
+    assert legacy == hashlib.sha256(data).hexdigest()[:32]
+    repeated = ToolUseContent(id="shared", name="verify", input={"pin": pin})
+    unkeyed = index_repeated([repeated, repeated])[0].key
+
+    key = "a" * 64
+    monkeypatch.setenv(variable, key)
+    events = [e async for e in tool(pin=pin)]
+    first = _approval_event(events)
+    assert first.approval_id == hmac.digest(key.encode(), data, "sha256").hex()[:32]
+    assert first.input["pin"] == "***"
+    assert index_repeated([repeated, repeated])[0].key != unkeyed
+    assert legacy not in (tmp_path / "trace.jsonl").read_text()
+    parent = _final_output(events).run_id
+    monkeypatch.setenv(variable, "b" * 64)
+    reply = {first.approval_id: True, legacy: True}
+    retry = [e async for e in tool(pin=pin, parent_id=parent, resume=reply)]
+    assert _approval_event(retry).approval_id not in reply
+    assert calls == []
+    monkeypatch.setenv(variable, key)
+    out = await tool(pin=pin, parent_id=parent, resume={first.approval_id: True}).collect()
+    assert out.status.code == "success" and calls == [pin]
+    monkeypatch.setenv(variable, " ")
+    with pytest.raises(ValueError, match=variable):
+        _approval_id_for("verify", {"pin": pin})

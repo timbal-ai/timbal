@@ -2,6 +2,7 @@
 
 import pytest
 from timbal.core.memory_compaction import (
+    _EARLIER_CONVERSATION_NOTE,
     _SUMMARY_MARKER,
     _format_message_for_summary,
     _remove_orphaned_tool_parts,
@@ -396,12 +397,14 @@ class TestKeepLastNMessages:
         ]
         compactor = keep_last_n_messages(2)
         result = compactor(memory)
-        assert len(result) == 1
-        assert result[0].role == "assistant"
-        assert result[0].content[0].text == "end"
+        # The orphaned tool result is gone. What remains opens on assistant, so a user note
+        # is prepended (providers that require a leading user turn).
+        assert [m.role for m in result] == ["user", "assistant"]
+        assert result[0].collect_text() == _EARLIER_CONVERSATION_NOTE
+        assert result[1].content[0].text == "end"
 
     def test_removes_orphaned_tool_result_when_truncating(self) -> None:
-        """When we cut before tool_use, the tool_result becomes orphaned and is removed."""
+        """A tool pair kept inside the window stays intact and is preceded by a user note."""
         memory = [
             _msg_user("1"),
             _msg_user("2"),
@@ -410,7 +413,11 @@ class TestKeepLastNMessages:
         ]
         compactor = keep_last_n_messages(2)
         result = compactor(memory)
-        assert len(result) == 2
+        # The tool pair is inside the window and stays intact. It opens the transcript, so a
+        # user note is prepended ahead of it.
+        assert [m.role for m in result] == ["user", "assistant", "tool"]
+        assert result[0].collect_text() == _EARLIER_CONVERSATION_NOTE
+        assert result[2].content[0].content[0].text == "r"
 
     def test_removes_orphaned_tool_use_when_truncating(self) -> None:
         """When we cut before tool_result, the tool_use becomes orphaned and is removed."""
@@ -425,6 +432,40 @@ class TestKeepLastNMessages:
         assert len(result) == 2
         assert result[0].content[0].text == "3"
         assert result[1].content[0].text == "4"
+
+    def test_short_assistant_first_memory_gets_a_user_opening(self) -> None:
+        """A transcript that already fits is not trimmed, but it must still open on a user."""
+        memory = [_msg_assistant_text("only assistant")]
+        result = keep_last_n_messages(5)(memory)
+        assert [m.role for m in result] == ["user", "assistant"]
+        assert result[0].collect_text() == _EARLIER_CONVERSATION_NOTE
+        assert result[1].content[0].text == "only assistant"
+
+    def test_leading_system_messages_stay_ahead_of_the_opening_note(self) -> None:
+        """System messages stay first, as in summarize. The note follows them when the
+        conversation itself would open on assistant."""
+        memory = [
+            _msg_system("rules"),
+            _msg_user("old"),
+            _msg_assistant_text("old reply"),
+            _msg_system("still"),
+            _msg_assistant_text("kept reply"),
+        ]
+        result = keep_last_n_messages(2)(memory)
+        assert [m.role for m in result] == ["system", "user", "assistant"]
+        assert result[0].collect_text() == "still"
+        assert result[1].collect_text() == _EARLIER_CONVERSATION_NOTE
+        assert result[2].collect_text() == "kept reply"
+
+        already_user = [
+            _msg_user("old"),
+            _msg_assistant_text("old"),
+            _msg_system("rules"),
+            _msg_user("new"),
+        ]
+        kept = keep_last_n_messages(2)(already_user)
+        assert [m.role for m in kept] == ["system", "user"]
+        assert kept[1].collect_text() == "new"
 
 
 # ---------------------------------------------------------------------------
@@ -479,7 +520,10 @@ class TestKeepLastNTurns:
         memory = [_msg_assistant_text("only assistant")]
         compactor = keep_last_n_turns(2)
         result = compactor(memory)
-        assert len(result) == 1
+        # Nothing is dropped, but an assistant-first transcript still gets a user opening.
+        assert [m.role for m in result] == ["user", "assistant"]
+        assert result[0].collect_text() == _EARLIER_CONVERSATION_NOTE
+        assert result[1].content[0].text == "only assistant"
 
     def test_runtime_notice_does_not_count_as_turn_but_stays_with_user(self) -> None:
         memory = [
@@ -499,6 +543,28 @@ class TestKeepLastNTurns:
             "reply3",
         ]
         assert result[0].is_runtime()
+
+    def test_pinned_pairs_stay_ahead_of_the_runtime_notice(self) -> None:
+        """A pinned pair from an older turn stays before the runtime notice + user, and
+        the transcript still opens with the user note rather than the tool call."""
+        memory = [
+            _msg_user("q1"),
+            _msg_assistant_tool("P", name="read_skill"),
+            _msg_tool_pinned("P", result_text="SKILL DOC BODY"),
+            _msg_assistant_text("a1"),
+            _msg_runtime("notice"),
+            _msg_user("q2"),
+            _msg_assistant_text("a2"),
+        ]
+        result = keep_last_n_turns(1)(memory)
+        assert [m.role for m in result] == ["user", "assistant", "tool", "user", "user", "assistant"]
+        assert result[0].collect_text() == _EARLIER_CONVERSATION_NOTE
+        assert result[1].content[0].id == "P"
+        assert result[2].content[0].content[0].text == "SKILL DOC BODY"
+        assert result[3].is_runtime()
+        assert result[3].collect_text() == "notice"
+        assert result[4].collect_text() == "q2"
+        assert result[5].collect_text() == "a2"
 
 
 # ---------------------------------------------------------------------------
@@ -1000,12 +1066,216 @@ class TestComposition:
         ]
         compacted = compact_tool_results(replacement="[{tool_name}]")(memory)
         compacted = keep_last_n_messages(3)(compacted)
-        assert len(compacted) == 3
+        # The kept window opens on the previous turn's assistant reply.
+        assert [m.role for m in compacted] == ["user", "assistant", "user", "assistant"]
+        assert compacted[0].collect_text() == _EARLIER_CONVERSATION_NOTE
+        assert [m.collect_text() for m in compacted[1:]] == ["Done.", "2", "ok"]
 
 
 # ---------------------------------------------------------------------------
 # Compaction metadata stored on span
 # ---------------------------------------------------------------------------
+
+
+class TestStrategyExecution:
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("background", [False, True])
+    async def test_order_threads_and_repeated_metadata(self, background):
+        import threading
+        from types import SimpleNamespace
+
+        from timbal.core.agent import Agent
+
+        loop_thread = threading.get_ident()
+        seen = []
+
+        def remove_first(history):
+            seen.append(("sync", threading.get_ident(), history[0].collect_text()))
+            return history[1:]
+
+        async def remove_last(history):
+            seen.append(("async", threading.get_ident(), history[-1].collect_text()))
+            return history[:-1]
+
+        agent = Agent(name="agent", model=TestModel(), memory_compaction=[remove_first, remove_last])
+        span = SimpleNamespace(input={}, metadata={"other": 1})
+        for i in range(2):
+            history = [_msg_user(text) for text in ("first", "keep", "last")]
+            if background:
+                prepared = agent._prepare_compaction(span, history, 0.412345)
+                result, steps = await prepared.task
+                assert len(prepared.workers) == 1 and prepared.workers[0].done()
+            else:
+                result, steps = await agent._run_compactors(history, "test")
+            assert [m.collect_text() for m in result] == ["keep"]
+            assert [(kind, text) for kind, _, text in seen] == [("sync", "first"), ("async", "last")]
+            assert (seen[0][1] != loop_thread) == background
+            assert seen[1][1] == loop_thread
+            seen.clear()
+            agent._record_compaction(span, 0.412345 if i else None, steps, background=background)
+            assert span.metadata["other"] == 1
+            assert span.metadata["compaction"] == {
+                "triggered": True,
+                "utilization": 0.4123 if i else None,
+                "steps": [
+                    {"compactor": "remove_first", "before": 3, "after": 2},
+                    {"compactor": "remove_last", "before": 2, "after": 1},
+                ],
+                "passes": i + 1,
+                "background": background,
+            }
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("overlap", [False, True])
+    async def test_agents_sharing_summarize_keep_their_own_stores(self, monkeypatch, overlap):
+        import asyncio
+        from types import SimpleNamespace
+
+        from timbal.core import memory_compaction
+        from timbal.core.agent import Agent
+        from timbal.core.tool_result_offload import ToolResultLimit
+
+        class Store:
+            def __init__(self):
+                self.writes = []
+
+            async def write(self, key, data):
+                self.writes.append(data.decode())
+                return key
+
+        entered, release = asyncio.Event(), asyncio.Event()
+        models = []
+
+        async def fake_summary(model, _prompt, _max_summary_tokens):
+            models.append(model)
+            if model == "first" and overlap:
+                entered.set()
+                await release.wait()
+            return "summary"
+
+        monkeypatch.setattr(memory_compaction, "_call_summarizer", fake_summary)
+        shared = summarize(threshold=1, keep_last_n=1)
+        first, second = Store(), Store()
+
+        def agent(name, store=None):
+            return Agent(
+                name=name,
+                model=TestModel(),
+                memory_compaction=shared,
+                tool_result_limit=ToolResultLimit(store=store) if store is not None else None,
+            )
+
+        parent = agent("first", first)
+        other = agent("second", second)
+        span = SimpleNamespace(input={"model": "first"})
+        work = parent._prepare_compaction(span, [_msg_user("a"), _msg_user("end")], 0.4)
+        if overlap:
+            await asyncio.wait_for(entered.wait(), 2)
+        else:
+            await work.task
+        try:
+            await other._run_compactors([_msg_user("b"), _msg_user("end")], "second")
+        finally:
+            release.set()
+            await work.task
+        no_store = agent("third")
+        await no_store._run_compactors([_msg_user("c"), _msg_user("end")], "third")
+        assert models == ["first", "second", "third"]
+        assert first.writes == ["[user]: a"]
+        assert second.writes == ["[user]: b"]
+        assert no_store._read_offloaded is None
+
+    @pytest.mark.asyncio
+    async def test_cancellation_leaves_no_model_or_store_on_a_shared_summary(self, monkeypatch):
+        import asyncio
+
+        from timbal.core import memory_compaction
+        from timbal.core.agent import Agent
+        from timbal.core.tool_result_offload import ToolResultLimit
+
+        async def cancel(*_args, **_kwargs):
+            raise asyncio.CancelledError
+
+        monkeypatch.setattr(memory_compaction, "_call_summarizer", cancel)
+        shared = summarize(threshold=1, keep_last_n=1)
+        agent = Agent(
+            name="agent", model=TestModel(), memory_compaction=shared, tool_result_limit=ToolResultLimit(store=object())
+        )
+        history = [_msg_user("a"), _msg_user("end")]
+        with pytest.raises(asyncio.CancelledError):
+            await agent._run_compactors(history, "cancelled")
+        assert await shared(history) is history
+        assert shared._state == {"agent_model": None, "store": None}
+
+    @pytest.mark.asyncio
+    async def test_explicit_summary_settings_win_over_agent_defaults(self, monkeypatch):
+        from timbal.core import memory_compaction
+        from timbal.core.agent import Agent
+        from timbal.core.tool_result_offload import ToolResultLimit
+
+        writes = []
+
+        class Store:
+            async def write(self, key, data):
+                assert data
+                writes.append(self)
+                return key
+
+        async def fake_summary(model, _prompt, _max_summary_tokens):
+            assert model == "explicit"
+            return "summary"
+
+        monkeypatch.setattr(memory_compaction, "_call_summarizer", fake_summary)
+        explicit = Store()
+        strategy = summarize(threshold=1, keep_last_n=1, model="explicit", store=explicit)
+        agent = Agent(
+            name="agent",
+            model=TestModel(),
+            memory_compaction=strategy,
+            tool_result_limit=ToolResultLimit(store=Store()),
+        )
+        await agent._run_compactors([_msg_user("a"), _msg_user("end")], "agent")
+        assert writes == [explicit]
+
+    @pytest.mark.asyncio
+    async def test_custom_strategy_receives_defaults_and_uses_fallback_name(self):
+        from timbal.core.agent import Agent
+        from timbal.core.tool_result_offload import ToolResultLimit
+
+        store = object()
+
+        class Trim:
+            _state = {"store": None}
+
+            def __repr__(self):
+                return "trim"
+
+            def __call__(self, history):
+                assert self._state == {"agent_model": "test", "store": store}
+                return history[-1:]
+
+        agent = Agent(
+            name="agent", model=TestModel(), memory_compaction=Trim(), tool_result_limit=ToolResultLimit(store=store)
+        )
+        _, steps = await agent._run_compactors([_msg_user("a"), _msg_user("end")], "test")
+        assert steps == [{"compactor": "trim", "before": 2, "after": 1}]
+
+    @pytest.mark.asyncio
+    async def test_named_strategy_does_not_render_itself_for_the_trace(self):
+        from timbal.core.agent import Agent
+
+        class Trim:
+            __name__ = "trim"
+
+            def __repr__(self):
+                raise AssertionError("a named strategy needs no fallback name")
+
+            def __call__(self, history):
+                return history[-1:]
+
+        agent = Agent(name="agent", model=TestModel(), memory_compaction=Trim())
+        _, steps = await agent._run_compactors([_msg_user("a"), _msg_user("end")], "test")
+        assert steps == [{"compactor": "trim", "before": 2, "after": 1}]
 
 
 class TestCompactionMetadata:
@@ -1233,6 +1503,7 @@ class TestPinnedResults:
         # Keep only the last 2 messages; the pinned pair is far earlier but must be hoisted in.
         result = keep_last_n_messages(2)(self._memory())
         self._assert_pinned_pair_intact(result)
+        assert result[0].role == "user"
         # Order preserved: pinned tool_use precedes its result.
         idx_use = next(
             i
@@ -1253,8 +1524,131 @@ class TestPinnedResults:
         # Keep only the last turn (after the 2nd user message); pinned pair is in the 1st turn.
         result = keep_last_n_turns(1)(self._memory())
         self._assert_pinned_pair_intact(result)
+        assert result[0].role == "user"
         assert _has_id(result, "B", "tool", ToolResultContent)  # last turn kept
         assert not _has_id(result, "A", "tool", ToolResultContent)  # earlier turn dropped
+
+    def test_older_pinned_pairs_open_with_user_and_stay_in_order(self) -> None:
+        """Pinned pairs from turns outside the window must not lead the transcript.
+
+        Both keep-last compactors insert ``(earlier conversation)`` ahead of those
+        pairs and leave them before the first kept user message (issue #257). Moving
+        the pairs to after that message would change their order relative to the
+        question. A second pass does not stack another note.
+        """
+        memory = [
+            _msg_user("q1"),
+            _msg_assistant_tool("P1", name="read_skill"),
+            _msg_tool_pinned("P1", result_text="SKILL ONE"),
+            _msg_assistant_tool("P2", name="read_skill"),
+            _msg_tool_pinned("P2", result_text="SKILL TWO"),
+            _msg_assistant_text("answered q1"),
+            _msg_user("q2"),
+            _msg_assistant_text("answered q2"),
+            _msg_user("q3"),
+            _msg_assistant_text("answered q3"),
+        ]
+        expected_roles = ["user", "assistant", "tool", "assistant", "tool", "user", "assistant"]
+        for compactor in (keep_last_n_turns(1), keep_last_n_messages(2)):
+            result = compactor(memory)
+            assert result[0].role == "user"
+            assert [m.role for m in result] == expected_roles
+            assert result[0].collect_text() == _EARLIER_CONVERSATION_NOTE
+            assert result[5].collect_text() == "q3"
+            assert result[6].collect_text() == "answered q3"
+            assert [m.content[0].id for m in result[1:5]] == ["P1", "P1", "P2", "P2"]
+            assert [m.content[0].content[0].text for m in result if m.role == "tool"] == ["SKILL ONE", "SKILL TWO"]
+            # q1 and q2 are gone; the note did not take their place in the kept tail.
+            assert [m.collect_text() for m in result if m.role == "user"] == [_EARLIER_CONVERSATION_NOTE, "q3"]
+            again = compactor(result)
+            assert [m.collect_text() for m in again if m.role == "user"] == [_EARLIER_CONVERSATION_NOTE, "q3"]
+            assert sum(m.collect_text() == _EARLIER_CONVERSATION_NOTE for m in again) == 1
+
+        # Pinned pair already inside the kept turn: the turn opens on its user message.
+        inside = [
+            _msg_user("q1"),
+            _msg_assistant_text("a1"),
+            _msg_user("q2"),
+            _msg_assistant_tool("P", name="read_skill"),
+            _msg_tool_pinned("P", result_text="SKILL DOC BODY"),
+            _msg_assistant_text("a2"),
+        ]
+        kept_turn = keep_last_n_turns(1)(inside)
+        assert [m.role for m in kept_turn] == ["user", "assistant", "tool", "assistant"]
+        assert kept_turn[0].collect_text() == "q2"
+        assert kept_turn[1].content[0].id == "P"
+        assert kept_turn[2].content[0].content[0].text == "SKILL DOC BODY"
+        assert kept_turn[3].collect_text() == "a2"
+        assert _EARLIER_CONVERSATION_NOTE not in [m.collect_text() for m in kept_turn]
+
+    def test_compaction_note_is_runtime_and_does_not_consume_a_turn(self) -> None:
+        """The opening note is a runtime message, so it is not one of the n real turns."""
+        opened = keep_last_n_turns(1)(
+            [
+                _msg_user("q1"),
+                _msg_assistant_tool("P", name="read_skill"),
+                _msg_tool_pinned("P", result_text="SKILL"),
+                _msg_assistant_text("a1"),
+                _msg_user("q2"),
+                _msg_assistant_text("a2"),
+            ]
+        )
+        note = opened[0]
+        assert note.role == "user"
+        assert note.is_runtime()
+        assert note.collect_text() == _EARLIER_CONVERSATION_NOTE
+        assert note.metadata["source"] == "runtime"
+        assert note.metadata["kind"] == "compaction_note"
+
+        # note + pinned pair + q2, then q3 and q4. keep 2 must retain q3 and q4.
+        # A plain user note would be reinserted and show up as another user utterance.
+        continued = opened + [
+            _msg_user("q3"),
+            _msg_assistant_text("a3"),
+            _msg_user("q4"),
+            _msg_assistant_text("a4"),
+        ]
+        result = keep_last_n_turns(2)(continued)
+        real_users = [m.collect_text() for m in result if m.role == "user" and not m.is_runtime()]
+        assert real_users == ["q3", "q4"]
+        notes = [m for m in result if m.collect_text() == _EARLIER_CONVERSATION_NOTE]
+        assert len(notes) == 1
+        assert notes[0].is_runtime()
+        # The pinned pair from the dropped turn stays ahead of q3, behind the note.
+        assert result[0].is_runtime()
+        assert result[1].content[0].id == "P"
+        assert result[3].collect_text() == "q3"
+
+    @pytest.mark.asyncio
+    async def test_summarize_omits_compaction_note_from_verbatim_users(self) -> None:
+        """Once the note falls into the summarized region it is not 'the user's words'."""
+        from timbal.core.memory_compaction import _VERBATIM_MARKER
+
+        note = keep_last_n_turns(1)(
+            [
+                _msg_user("q1"),
+                _msg_assistant_tool("P", name="read_skill"),
+                _msg_tool_pinned("P", result_text="SKILL"),
+                _msg_user("q2"),
+            ]
+        )[0]
+        assert note.is_runtime()
+        memory = [
+            note,
+            _msg_user("remember this"),
+            _msg_assistant_text("ok"),
+            _msg_user("and this"),
+            _msg_assistant_text("ok2"),
+            _msg_user("latest"),
+            _msg_assistant_text("done"),
+        ]
+        compactor = summarize(threshold=3, keep_last_n=2, model=TestModel(responses=["Summary text."]))
+        result = await compactor(memory)
+        text = result[0].collect_text()
+        verbatim = text.split(_VERBATIM_MARKER, 1)[1]
+        assert "remember this" in verbatim
+        assert "and this" in verbatim
+        assert _EARLIER_CONVERSATION_NOTE not in verbatim
 
     @pytest.mark.asyncio
     async def test_summarize_keeps_pinned_verbatim(self) -> None:
@@ -1322,6 +1716,7 @@ class TestPinnedResults:
         # Keep only the last message; the pinned half of the old parallel batch is hoisted back,
         # the unpinned sibling is dropped as an orphan, and alternation holds.
         result = keep_last_n_messages(1)(self._parallel_batch_memory())
+        assert result[0].role == "user"
         assert _has_id(result, "P", "assistant", ToolUseContent)
         assert _has_id(result, "P", "tool", ToolResultContent)
         assert not _has_id(result, "Q", "assistant", ToolUseContent)
@@ -2096,6 +2491,314 @@ class TestContextWindowTriggering:
         assert not compaction_called, "A ~40k context must not read as ~80k"
 
         InMemoryTracingProvider._storage.clear()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "how", ["append", "drop-and-append", "prepend", "summary", "copy-prompt", "copy-prompt-and-blocks", "truncate"]
+    )
+    async def test_compactor_note_keeps_an_unmeasured_prompt_in_the_retry_estimate(
+        self, how, monkeypatch, tmp_path
+    ) -> None:
+        """Wherever a compactor puts its note, the measured messages end where the prompt it did not cover is: a
+        note after the prompt is not measured, and one ahead of the kept messages (a summary, in place or returned
+        as a new list) stands for the ones it took out (Cursor Bugbot on #388: a leading note measured nothing)."""
+        from timbal.core.agent import Agent
+        from timbal.state import set_run_context
+        from timbal.state.context import RunContext
+        from timbal.state.tracing.providers import SqliteTracingProvider
+
+        monkeypatch.setattr("timbal.core.agent.get_context_window", lambda _model: 1_000)
+        provider = SqliteTracingProvider.configured(_path=tmp_path / "traces.db")
+        compactions = 0
+
+        def compact(memory):
+            nonlocal compactions
+            compactions += 1
+            if how == "summary":
+                return [_msg_user("Summary of the earlier conversation"), *memory[1:]]
+            if how == "prepend":
+                memory.insert(0, _msg_user("Compaction note"))
+                return memory
+            if how == "drop-and-append":
+                memory.pop(0)
+            if how == "truncate":
+                memory[-1] = _msg_user(memory[-1].collect_text()[:3_500])
+            if how in {"copy-prompt", "copy-prompt-and-blocks"}:
+                prompt = memory[-1]
+                content = (
+                    [block.model_copy(deep=True) for block in prompt.content]
+                    if how.endswith("blocks")
+                    else prompt.content
+                )
+                memory[-1] = Message(role=prompt.role, content=content, metadata={"normalized": True})
+            memory.append(_msg_user("Compaction note"))
+            return memory
+
+        responses = iter(["ok", RuntimeError("model unavailable"), "done"])
+
+        def model(_messages):
+            response = next(responses)
+            if isinstance(response, RuntimeError):
+                raise response
+            return response
+
+        agent = Agent(
+            name="bot",
+            model=TestModel(handler=model),
+            memory_compaction=compact,
+            memory_compaction_ratio=0.75,
+            tracing_provider=provider,
+        )
+        first = RunContext(tracing_provider=provider)
+        set_run_context(first)
+        assert (await agent(prompt="Hello").collect()).status.code == "success"
+        assert compactions == 0
+
+        failed = RunContext(parent_id=first.id, tracing_provider=provider)
+        set_run_context(failed)
+        assert (await agent(prompt="x" * 8_000).collect()).status.code == "error"
+        assert compactions == 1
+        measurement = failed._trace.get_path(agent._path)[0].metadata["context_measurement"]
+
+        set_run_context(RunContext(parent_id=failed.id, tracing_provider=provider))
+        assert (await agent(prompt="Retry").collect()).status.code == "success"
+        assert compactions == 2
+        # Where the long prompt is in the compacted history: Hello, ok, prompt, note | ok, prompt, note | note,
+        # Hello, ok, prompt | summary, ok, prompt.
+        assert measurement["messages"] == {"drop-and-append": 1, "prepend": 3}.get(how, 2)
+
+    def test_repeated_text_in_rebuilt_messages_preserves_the_measured_prefix(self) -> None:
+        from timbal.core.agent import _measured_after_compaction
+
+        before = [_msg_user("again"), _msg_assistant_text("again"), _msg_user("again")]
+        # The first exchange was measured. The compactor copies all messages and appends the prompt a second time.
+        compacted = [_msg_user("again"), _msg_assistant_text("again"), _msg_user("again"), _msg_user("again")]
+        assert _measured_after_compaction(before, 2, compacted) == 2
+
+    @pytest.mark.parametrize("copy_history", [False, True], ids=["retained", "rebuilt"])
+    def test_rewritten_prompt_before_another_unmeasured_message(self, copy_history) -> None:
+        from timbal.core.agent import _measured_after_compaction
+
+        before = [_msg_user("Hello"), _msg_assistant_text("ok"), _msg_user("Long prompt"), _msg_user("More details")]
+        history = [_msg_user("Hello"), _msg_assistant_text("ok")] if copy_history else before[:2]
+        compacted = [*history, _msg_user("Shorter"), before[-1], _msg_user("Truncated")]
+        assert _measured_after_compaction(before, 2, compacted) == 2
+
+    @pytest.mark.parametrize("keep", ["none", "last", "summary-and-last"])
+    def test_rewritten_prompt_after_dropping_measured_history(self, keep) -> None:
+        from timbal.core.agent import _measured_after_compaction
+
+        before = [_msg_user("Hello"), _msg_assistant_text("ok"), _msg_user("Long prompt")]
+        history = {"none": [], "last": [before[1]], "summary-and-last": [_msg_user("Summary"), before[1]]}[keep]
+        compacted = [*history, _msg_user("Shorter"), _msg_user("Truncated")]
+        assert _measured_after_compaction(before, 2, compacted) == len(history)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "strategy", ["keep_last_n_messages", "keep_last_n_turns", "compact_tool_results", "copy_blocks"]
+    )
+    @pytest.mark.parametrize(
+        ("then", "reuse_id"),
+        [("", False), ("a_note", False), ("a_note", True)],
+        ids=["no-note", "note", "note-with-reused-id"],
+    )
+    async def test_a_copied_tool_result_ahead_of_the_prompt_stays_estimated(
+        self, strategy, then, reuse_id, monkeypatch, tmp_path
+    ) -> None:
+        """A turn ends after its tool batch, before a call measured it (the provider fails): the next turn's prompt
+        follows a tool result no measurement covers. The built-in strategies copy the tool results they keep, and
+        the prompt, kept as it was, is no longer the first message after the measured ones: the result is still
+        estimated, and the turn after compacts it (review of #388: the boundary went to the prompt). So with a
+        compactor after the strategy that adds a note after the prompt (Cursor Bugbot on #388: counting from the end
+        then took the copy for a measured message)."""
+        from timbal.core.agent import Agent
+        from timbal.core.memory_compaction import compact_tool_results, keep_last_n_messages, keep_last_n_turns
+        from timbal.core.tool import Tool
+        from timbal.state import set_run_context
+        from timbal.state.context import RunContext
+        from timbal.state.tracing.providers import SqliteTracingProvider
+
+        monkeypatch.setattr("timbal.core.agent.get_context_window", lambda _model: 10_000)
+        provider = SqliteTracingProvider.configured(_path=tmp_path / "traces.db")
+
+        def copy_blocks(memory):
+            return [
+                Message(role=m.role, content=[block.model_copy(deep=True) for block in m.content])
+                if m.role in {"tool", "assistant"}
+                else m
+                for m in memory
+            ]
+
+        inner = {
+            "keep_last_n_messages": keep_last_n_messages(10),
+            "keep_last_n_turns": keep_last_n_turns(5),
+            "compact_tool_results": compact_tool_results(keep_last_n=1, replacement="[gone]"),
+            "copy_blocks": copy_blocks,
+        }[strategy]
+        compactions = 0
+        noting = False
+
+        def compact(memory):
+            nonlocal compactions
+            compactions += 1
+            memory = inner(memory)
+            return [*memory, _msg_user("Compaction note")] if noting else memory
+
+        def fetch_call():
+            return Message(role="assistant", content=[ToolUseContent(id="f1", name="fetch", input={})])
+
+        # A previous successful turn can measure a different result with the same tool-call id.
+        prior_responses = [fetch_call(), "done"] if reuse_id else []
+        script = iter(
+            [*prior_responses, fetch_call(), RuntimeError("provider down"), RuntimeError("provider down"), "done"]
+        )
+        results = iter((["short"] if reuse_id else []) + ["x" * 40_000])  # the unmeasured result fills the window
+
+        def model(_messages):
+            response = next(script)
+            if isinstance(response, Exception):
+                raise response
+            return response
+
+        agent = Agent(
+            name="bot",
+            model=TestModel(handler=model),
+            tools=[Tool(name="fetch", handler=lambda: next(results))],
+            memory_compaction=compact,
+            memory_compaction_ratio=0.75,
+            tracing_provider=provider,
+        )
+        parent_id = None
+        if reuse_id:
+            prior = RunContext(tracing_provider=provider)
+            set_run_context(prior)
+            assert (await agent(prompt="Earlier turn").collect()).status.code == "success"
+            parent_id = prior.id
+        first = RunContext(parent_id=parent_id, tracing_provider=provider)
+        set_run_context(first)
+        assert (await agent(prompt="A").collect()).status.code == "error"
+        second = RunContext(parent_id=first.id, tracing_provider=provider)
+        set_run_context(second)
+        noting = bool(then)
+        assert (await agent(prompt="B").collect()).status.code == "error"
+        noting = False
+        span = second._trace.get_path(agent._path)[0]
+        earlier = ["user", "assistant", "tool", "assistant"] if reuse_id else []
+        assert [message.role for message in span.memory] == [*earlier, "user", "assistant", "tool", "user"] + (
+            ["user"] if then else []
+        )
+        assert span.metadata["context_measurement"]["messages"] == len(earlier) + 2
+        compacted = compactions
+        set_run_context(RunContext(parent_id=second.id, tracing_provider=provider))
+        assert (await agent(prompt="C").collect()).status.code == "success"
+        assert compactions > compacted
+
+    @pytest.mark.asyncio
+    async def test_a_copied_tool_result_after_a_call_without_usage_stays_estimated_mid_turn(self, monkeypatch) -> None:
+        """Between steps, after a call that reported no usage: the measurement does not cover the tool result before
+        the batch compaction protects, so the compactor sees it. A strategy copies it and a note follows it: the
+        copy is still estimated (counted from the end, it was taken for a measured message)."""
+        from timbal.core.agent import Agent
+        from timbal.core.memory_compaction import keep_last_n_messages
+        from timbal.core.tool import Tool
+        from timbal.state import set_run_context
+        from timbal.state.context import RunContext
+        from timbal.state.tracing.providers import InMemoryTracingProvider
+
+        monkeypatch.setattr("timbal.core.agent.get_context_window", lambda _model: 10_000)
+        plan = {"n": 0}
+        armed = False
+        inner = keep_last_n_messages(10)
+
+        def compact(memory):
+            return [*inner(memory), _msg_user("Compaction note")] if armed else memory
+
+        def model(_messages):
+            nonlocal armed
+            plan["n"] += 1
+            if plan["n"] == 1:
+                return Message(role="assistant", content=[ToolUseContent(id="f1", name="fetch", input={})])
+            if plan["n"] == 2:
+                armed = True  # the boundary after this call's batch compacts
+                return Message(role="assistant", content=[ToolUseContent(id="p1", name="ping", input={})])
+            return "done"
+
+        real_update_usage = RunContext.update_usage
+
+        def update_usage(self, key, value):
+            if plan["n"] < 2:  # only the first call reports usage
+                real_update_usage(self, key, value)
+
+        monkeypatch.setattr(RunContext, "update_usage", update_usage)
+        agent = Agent(
+            name="bot",
+            model=TestModel(handler=model),
+            tools=[Tool(name="fetch", handler=lambda: "x" * 40_000), Tool(name="ping", handler=lambda: "pong")],
+            memory_compaction=compact,
+            memory_compaction_ratio=0.75,
+        )
+        context = RunContext(tracing_provider=InMemoryTracingProvider)
+        set_run_context(context)
+        assert (await agent(prompt="Go").collect()).status.code == "success"
+        span = context._trace.get_path(agent._path)[0]
+        boundary = span.metadata["context_measurement"]["messages"]
+        assert [message.role for message in span.memory[:5]] == ["user", "assistant", "tool", "user", "assistant"]
+        assert span.memory[boundary].role == "tool"  # the copied result of fetch, not the note after it
+        assert span.memory[boundary].content[0].id == "f1"
+
+    @pytest.mark.asyncio
+    async def test_a_tool_call_id_used_again_moves_no_boundary(self, monkeypatch) -> None:
+        """The turn before called a tool with the id this turn's call uses too (ids reused across turns: a script, a
+        history that reuses them). Its result, measured and copied by the strategy, is not taken for the unmeasured
+        one: the boundary stays where the batch compaction protects starts (review of #388)."""
+        from timbal.core.agent import Agent
+        from timbal.core.memory_compaction import compact_tool_results
+        from timbal.core.tool import Tool
+        from timbal.state import set_run_context
+        from timbal.state.context import RunContext
+        from timbal.state.tracing.providers import InMemoryTracingProvider
+
+        monkeypatch.setattr("timbal.core.agent.get_context_window", lambda _model: 10_000)
+        state = {"turn": 1, "n": 0}
+        armed = False
+        inner = compact_tool_results(replacement="[gone]")
+
+        def compact(memory):
+            return inner(memory) if armed else memory
+
+        def model(_messages):
+            nonlocal armed
+            state["n"] += 1
+            if state["n"] == 1:
+                armed = state["turn"] == 2  # the boundary after this turn's batch compacts
+                return Message(role="assistant", content=[ToolUseContent(id="call_1", name="fetch", input={})])
+            return "done"
+
+        real_update_usage = RunContext.update_usage
+
+        def update_usage(self, key, value):
+            if state["turn"] == 1 or state["n"] < 2:  # the boundary set by compaction stays to the end
+                real_update_usage(self, key, value)
+
+        monkeypatch.setattr(RunContext, "update_usage", update_usage)
+        agent = Agent(
+            name="bot",
+            model=TestModel(handler=model),
+            tools=[Tool(name="fetch", handler=lambda: "r" * 400)],
+            memory_compaction=compact,
+            memory_compaction_ratio=0,
+        )
+        first = RunContext(tracing_provider=InMemoryTracingProvider)
+        set_run_context(first)
+        assert (await agent(prompt="A").collect()).status.code == "success"
+        state.update(turn=2, n=0)
+        second = RunContext(parent_id=first.id, tracing_provider=InMemoryTracingProvider)
+        set_run_context(second)
+        assert (await agent(prompt="y" * 24_000).collect()).status.code == "success"
+        span = second._trace.get_path(agent._path)[0]
+        roles = ["user", "assistant", "tool", "assistant"] * 2  # each turn: prompt, call_1, its result, done
+        assert [message.role for message in span.memory] == roles
+        assert span.metadata["context_measurement"]["messages"] == 6  # this turn's result, not the turn before's
 
     @pytest.mark.asyncio
     async def test_call_without_usage_keeps_the_boundary_of_the_last_measurement(self, monkeypatch) -> None:

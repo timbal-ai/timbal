@@ -34,11 +34,34 @@ class KeywordGuard(Guardrail):
         self._compiled = [re.compile(term, flags) for term in self.banned]
 
     def detect(self, text: str) -> list[GuardrailMatch]:
-        matches: list[GuardrailMatch] = []
-        for pattern in self._compiled:
-            for m in pattern.finditer(text):
-                matches.append(GuardrailMatch(kind="keyword", start=m.start(), end=m.end(), text=m.group()))
-        return matches
+        return [match for group in self._find(text) for match in group]
+
+    def _find(self, text: str, start: int = 0, skips: list[int] | None = None) -> list[list[GuardrailMatch]]:
+        # Patterns have independent non-overlapping searches, even when their matches overlap each other.
+        return [
+            [
+                GuardrailMatch(kind="keyword", start=m.start(), end=m.end(), text=m.group())
+                for m in pattern.finditer(text, start + (skips[i] if skips else 0))
+            ]
+            for i, pattern in enumerate(self._compiled)
+        ]
+
+    def _scrub_window(
+        self, text: str, start: int, limit: int, boundaries: list[int], offsets: list[int], /
+    ) -> tuple[str, int, int]:
+        if type(self).detect is not KeywordGuard.detect:
+            return super()._scrub_window(text, start, limit, boundaries, offsets)
+        if not offsets:
+            offsets.extend([0] * len(self._compiled))
+        groups = self._find(text, start, offsets)
+        matches = [match for group in groups for match in group]
+        safe, end = self._scrub_segment(text, matches, start, limit, boundaries)
+        # A match suppressed by another pattern can straddle the cut. Each regex must resume
+        # after its own match, with its original left context for anchors and lookbehind.
+        for i, group in enumerate(groups):
+            skip = max(0, start + offsets[i] - end)
+            offsets[i] = next((m.end - end for m in group if m.start < end < m.end), skip)
+        return safe, end, max(0, end - self.scrub_window)
 
     def redact_match(self, match: GuardrailMatch) -> str:  # noqa: ARG002
         return "[REDACTED]"

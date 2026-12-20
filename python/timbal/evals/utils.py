@@ -100,6 +100,12 @@ def resolve_target(trace: Trace, target: str, path_key: str = "") -> tuple[Span 
     if not target:
         return None, None
 
+    # A parallel check runs against one candidate. Its declaration index does not select a call.
+    if isinstance(trace, Trace) and len(trace) == 1:
+        only = next(iter(trace.data.values()))
+        if target.startswith(only.path + "."):
+            return _resolve_property(only, target[len(only.path) + 1 :].split("."))
+
     # Parse path_key to get occurrence indices for each span
     path_indices = _parse_path_key_indices(path_key, target) if path_key else {}
 
@@ -130,6 +136,10 @@ def resolve_target(trace: Trace, target: str, path_key: str = "") -> tuple[Span 
     if span is None:
         return None, None
 
+    return _resolve_property(span, prop_parts)
+
+
+def _resolve_property(span: Span, prop_parts: list[str]) -> tuple[Span, Any]:
     if not prop_parts:
         return span, None
 

@@ -1,5 +1,7 @@
 import asyncio
 import json
+import sqlite3
+import sys
 
 import pytest
 from timbal.state.context import RunContext
@@ -7,6 +9,9 @@ from timbal.state.tracing.providers.base import Exporter, TracingProvider
 from timbal.state.tracing.providers.sqlite import SqliteTracingProvider
 from timbal.state.tracing.span import Span
 from timbal.state.tracing.trace import Trace
+
+# Windows refuses to delete a file a connection has open: a database cannot disappear under one there.
+unix_only_deletion = pytest.mark.skipif(sys.platform == "win32", reason="an open file cannot be deleted on Windows")
 
 
 def _make_run_context(provider, run_id: str, parent_id: str | None = None) -> RunContext:
@@ -543,3 +548,445 @@ class TestSqliteMemoryIntegration:
 
         expected = await dump([Message.validate(m) for m in stored_memory])
         assert stored_memory == expected, "_memory_dump stored in SQLite does not match full re-dump"
+
+
+# -- Per-span storage ----------------------------------------------------------------
+
+
+def _tool_loop_agent(provider, calls, probe=None):
+    from timbal import Agent, Tool
+    from timbal.core.test_model import TestModel
+    from timbal.types.content import ToolUseContent
+    from timbal.types.message import Message
+
+    def handler(messages):
+        done = sum(1 for m in messages if m.role == "tool")
+        if done >= calls:
+            return "done"
+        return Message(
+            role="assistant", content=[ToolUseContent(id=f"c{done}", name="step", input={})], stop_reason="tool_use"
+        )
+
+    async def step() -> str:
+        if probe is not None:
+            await probe()
+        return "ok"
+
+    return Agent(
+        name="agent", model=TestModel(handler=handler), tools=[Tool(name="step", handler=step)],
+        tracing_provider=provider, max_iter=calls + 5,
+    )
+
+
+class TestPerSpanStorage:
+    async def test_running_turn_is_readable_mid_run(self, tmp_path):
+        from timbal.state import get_run_context, set_run_context
+
+        provider = SqliteTracingProvider.configured(_path=tmp_path / "t.db")
+        seen = []
+
+        async def probe():
+            run_id = get_run_context().id
+            reader = RunContext(parent_id=run_id, tracing_provider=provider)
+            trace = await provider.get(reader)
+            seen.append(sorted(s.path for s in trace.as_records()) if trace else None)
+
+        set_run_context(None)
+        out = await _tool_loop_agent(provider, 3, probe)(prompt="go").collect()
+        assert out.status.code == "success"
+        # The first call already sees the finished LLM span that asked for it.
+        assert seen[0] is not None and "agent.llm" in seen[0]
+        assert seen[-1].count("agent.step") == 2  # the earlier calls, finished
+        conn = sqlite3.connect(str(tmp_path / "t.db"))
+        (blob,) = conn.execute("SELECT spans FROM runs WHERE run_id = ?", (out.run_id,)).fetchone()
+        assert len(json.loads(blob)) == len(conn.execute("SELECT 1 FROM spans WHERE run_id = ?", (out.run_id,)).fetchall())
+
+    async def test_saves_stay_small_as_the_run_grows(self, tmp_path, monkeypatch):
+        import timbal.state.tracing.providers.sqlite as sqlite_module
+        from timbal.state import set_run_context
+
+        sizes = []
+        real = sqlite_module._Database.__init__
+
+        def spy_init(self, *a, **k):
+            real(self, *a, **k)
+            conn = self.conn
+
+            class Spy:
+                def __getattr__(self, name):
+                    return getattr(conn, name)
+
+                def __enter__(self):
+                    return conn.__enter__()
+
+                def __exit__(self, *exc):
+                    return conn.__exit__(*exc)
+
+                def executemany(self, sql, rows):
+                    rows = list(rows)
+                    sizes.append(len(rows))
+                    return conn.executemany(sql, rows)
+
+            self.conn = Spy()
+
+        monkeypatch.setattr(sqlite_module._Database, "__init__", spy_init)
+        set_run_context(None)
+        provider = SqliteTracingProvider.configured(_path=tmp_path / "grow.db")
+        out = await _tool_loop_agent(provider, 30)(prompt="go").collect()
+        assert out.status.code == "success"
+        during, final = sizes[:-1], sizes[-1]
+        assert max(during) <= 4  # the finished span, its parent, a new sibling — not the whole run
+        assert final >= 60  # the end writes every span once
+
+    def test_legacy_blob_rows_still_read(self, tmp_path):
+        path = tmp_path / "legacy.db"
+        conn = sqlite3.connect(str(path))
+        conn.execute("CREATE TABLE runs (run_id TEXT PRIMARY KEY, parent_id TEXT, spans TEXT NOT NULL, stored_at INTEGER NOT NULL)")
+        span = Span(path="agent", call_id="c1", parent_call_id=None, t0=1).model_dump()
+        conn.execute("INSERT INTO runs VALUES (?, ?, ?, ?)", ("old-run", None, json.dumps([span]), 1))
+        conn.commit()
+        conn.close()
+        provider = SqliteTracingProvider.configured(_path=path)
+        trace = asyncio.run(provider.get(RunContext(parent_id="old-run", tracing_provider=provider)))
+        assert [s.call_id for s in trace.as_records()] == ["c1"]
+
+    async def test_synchronous_setting(self, tmp_path):
+        from timbal.state import set_run_context
+
+        set_run_context(None)
+        full = SqliteTracingProvider.configured(_path=tmp_path / "full.db", synchronous="FULL")
+        out = await _tool_loop_agent(full, 2)(prompt="go").collect()
+        assert out.status.code == "success"
+        bad = SqliteTracingProvider.configured(_path=tmp_path / "bad.db", synchronous="OFF")
+        with pytest.raises(ValueError, match="synchronous"):
+            bad._db()
+
+    @unix_only_deletion
+    async def test_a_deleted_file_is_recreated(self, tmp_path):
+        from timbal.state import set_run_context
+
+        path = tmp_path / "gone.db"
+        provider = SqliteTracingProvider.configured(_path=path)
+        set_run_context(None)
+        await _tool_loop_agent(provider, 1)(prompt="go").collect()
+        for suffix in ("", "-wal", "-shm"):
+            (tmp_path / f"gone.db{suffix}").unlink(missing_ok=True)
+        set_run_context(None)
+        out = await _tool_loop_agent(provider, 1)(prompt="go").collect()
+        trace = await provider.get(RunContext(parent_id=out.run_id, tracing_provider=provider))
+        assert trace is not None and path.exists()
+
+    @unix_only_deletion
+    def test_a_file_replaced_under_a_connection_is_opened_again(self, tmp_path):
+        """A connection is to the file it opened, not to whatever is at that path now. Deleted and written
+        again (by another process, by a restore), the path exists and the old connection still writes to the
+        file that is gone."""
+        from timbal.state.tracing.providers import sqlite as sqlite_module
+
+        path = tmp_path / "replaced.db"
+        first = sqlite_module.database(path)
+        assert sqlite_module.database(path) is first
+        for suffix in ("", "-wal", "-shm"):
+            (tmp_path / f"replaced.db{suffix}").unlink(missing_ok=True)
+        sqlite3.connect(str(path)).close()  # someone else puts a new file there
+        assert path.exists() and not first.alive()
+        second = sqlite_module.database(path)
+        assert second is not first and second.alive()
+        with second.lock, second.conn:
+            second.conn.execute("INSERT INTO runs (run_id, spans, stored_at) VALUES ('r1', '[]', 0)")
+        fresh = sqlite3.connect(str(path))
+        try:
+            assert fresh.execute("SELECT count(*) FROM runs").fetchone() == (1,)  # in the file that is there
+        finally:
+            fresh.close()
+
+    @unix_only_deletion
+    def test_a_connection_that_went_stale_while_another_thread_opened_is_not_handed_back(self, tmp_path, monkeypatch):
+        """Two threads open the same file. The second one's connection is stored first; the file is then
+        deleted under it; the first thread's open then finishes (and puts a new file there). The first thread
+        must keep the connection it just opened: the stored one is to the file that is gone."""
+        import threading
+
+        from timbal.state.tracing.providers import sqlite as sqlite_module
+
+        path = tmp_path / "raced.db"
+        entered, go = threading.Event(), threading.Event()
+        real, calls = sqlite3.connect, []
+
+        def connect(target, *args, **kwargs):
+            calls.append(target)
+            if len(calls) == 1:  # the first thread's open: held until the test lets it go on
+                entered.set()
+                go.wait(30)
+            return real(target, *args, **kwargs)
+
+        monkeypatch.setattr(sqlite_module.sqlite3, "connect", connect)
+        got = []
+        slow = threading.Thread(target=lambda: got.append(sqlite_module.database(path)), daemon=True)
+        slow.start()
+        assert entered.wait(30)
+        stored = sqlite_module.database(path)  # the other thread: opened and stored meanwhile
+        for suffix in ("", "-wal", "-shm"):
+            (tmp_path / f"raced.db{suffix}").unlink(missing_ok=True)  # ...and its file is deleted under it
+        go.set()
+        slow.join(30)
+        (mine,) = got
+        assert mine is not stored and mine.alive() and not stored.alive()
+        assert sqlite_module.database(path) is mine  # and it is the one everybody gets from now on
+
+    def test_two_threads_opening_one_file_look_at_it_outside_the_registrys_lock(self, tmp_path, monkeypatch):
+        """Every file's callers take the registry's lock, the event loop's too. The thread that finds another
+        one's connection stored meanwhile checks it (a stat) and closes its own without holding that lock: a
+        slow file system holds up only that file's callers."""
+        import threading
+
+        from timbal.state.tracing.providers import sqlite as sqlite_module
+
+        class Lock:
+            """The registry's lock, saying which thread holds it."""
+
+            def __init__(self):
+                self.lock, self.owner = threading.Lock(), None
+
+            def __enter__(self):
+                self.lock.acquire()
+                self.owner = threading.get_ident()
+
+            def __exit__(self, *exc):
+                self.owner = None
+                self.lock.release()
+
+        registry = Lock()
+        monkeypatch.setattr(sqlite_module, "_DATABASES_LOCK", registry)
+        real_file_at, under_lock = sqlite_module._file_at, []
+
+        def file_at(path):
+            under_lock.append(registry.owner == threading.get_ident())
+            return real_file_at(path)
+
+        monkeypatch.setattr(sqlite_module, "_file_at", file_at)
+        path = tmp_path / "opened-twice.db"
+        entered, go = threading.Event(), threading.Event()
+        real, calls = sqlite3.connect, []
+
+        def connect(target, *args, **kwargs):
+            calls.append(target)
+            if len(calls) == 1:  # the first thread's open: held until the other one stored its connection
+                entered.set()
+                go.wait(30)
+            return real(target, *args, **kwargs)
+
+        monkeypatch.setattr(sqlite_module.sqlite3, "connect", connect)
+        got = []
+        slow = threading.Thread(target=lambda: got.append(sqlite_module.database(path)), daemon=True)
+        slow.start()
+        assert entered.wait(30)
+        stored = sqlite_module.database(path)
+        go.set()
+        slow.join(30)
+        assert got == [stored]  # one connection per file: the one stored first
+        assert under_lock and not any(under_lock)
+
+    def test_a_path_is_resolved_once_while_it_names_the_same_file(self, tmp_path, monkeypatch):
+        """Every store and trace call asks for its database. Resolving the path reads the file system each time
+        (on Windows it opens the file, ~250 us): it is resolved once per spelling, and every call still checks
+        that the spelling names the connection's file."""
+        from pathlib import Path
+
+        from timbal.state.tracing.providers import sqlite as sqlite_module
+
+        real, resolves = Path.resolve, []
+
+        def resolve(self, *args, **kwargs):
+            resolves.append(str(self))
+            return real(self, *args, **kwargs)
+
+        monkeypatch.setattr(Path, "resolve", resolve)
+        path = tmp_path / "once.db"
+        first = sqlite_module.database(path)
+        for _ in range(20):
+            assert sqlite_module.database(path) is first
+            assert sqlite_module.database(str(path)) is first  # the same spelling as a str
+        assert resolves == [str(path)]
+
+    def test_a_relative_path_follows_the_working_directory(self, tmp_path, monkeypatch):
+        """A relative path names another file once the working directory changes: the connection and the session
+        store's thread are that file's from the next call on, as when the path was resolved on every call."""
+        from pathlib import Path
+
+        from timbal.state import chat_store
+        from timbal.state.tracing.providers import sqlite as sqlite_module
+
+        here, there = tmp_path / "here", tmp_path / "there"
+        here.mkdir()
+        there.mkdir()
+        monkeypatch.chdir(here)
+        mine = sqlite_module.database("follows-the-cwd.db")
+        assert mine.names(here / "follows-the-cwd.db")
+        assert chat_store._store_thread(Path("follows-the-cwd.db")) is chat_store._store_thread(
+            here / "follows-the-cwd.db"
+        )
+        monkeypatch.chdir(there)
+        # The thread first, before any database() call: it is chosen when a store call is made, by the path's key.
+        assert chat_store._store_thread(Path("follows-the-cwd.db")) is chat_store._store_thread(
+            there / "follows-the-cwd.db"
+        )
+        theirs = sqlite_module.database("follows-the-cwd.db")
+        assert theirs is not mine and theirs.names(there / "follows-the-cwd.db")
+        assert sqlite_module.database(here / "follows-the-cwd.db") is mine  # still the other file's
+
+    def test_a_path_with_a_trailing_slash_keeps_its_connection(self, tmp_path):
+        """SQLite opens ``Path(path)``, which drops a trailing slash; a stat of the path as given fails on it.
+        The file is checked by the name it was opened by, so the one connection is kept."""
+        from timbal.state.tracing.providers import sqlite as sqlite_module
+
+        path = tmp_path / "slash.db"
+        first = sqlite_module.database(f"{path}/")
+        assert sqlite_module.database(f"{path}/") is first
+        assert sqlite_module.database(path) is first
+
+    @pytest.mark.parametrize(
+        "name",
+        [":memory:", "file::memory:", "file::memory:?cache=shared", "file:sessions?mode=memory&cache=shared"],
+        ids=["memory", "uri-memory", "uri-memory-shared", "uri-mode-memory"],
+    )
+    def test_a_database_in_memory_is_refused(self, tmp_path, monkeypatch, name):
+        """One connection per file, checked against the file on every call: a database in memory has no file, so
+        every call would open a new, empty one and lose what was written. Refused where it is configured (a store,
+        a provider) and where it would be opened, before anything reaches SQLite or the disk."""
+        from timbal.state.chat_store import SqliteChatSessionStore
+        from timbal.state.tracing.providers import sqlite as sqlite_module
+
+        monkeypatch.chdir(tmp_path)
+        opened = []
+        monkeypatch.setattr(sqlite_module.sqlite3, "connect", lambda *args, **_: opened.append(args))
+        with pytest.raises(ValueError, match="InMemoryChatSessionStore"):
+            SqliteChatSessionStore(name)
+        with pytest.raises(ValueError, match="InMemoryTracingProvider"):
+            SqliteTracingProvider.configured(_path=name)
+        with pytest.raises(ValueError, match="in memory"):
+            sqlite_module.database(name)
+        assert opened == [] and list(tmp_path.iterdir()) == []
+
+    def test_a_file_uri_reaches_sqlite_as_given(self, monkeypatch):
+        """SQLite reads a ``file:`` name as a URI on a build that reads URIs. Resolved, it would be an ordinary
+        file of that name in the working directory, so it is opened exactly as given, as it always was."""
+        from timbal.state.tracing.providers import sqlite as sqlite_module
+
+        opened = []
+
+        def connect(target, *_args, **_kwargs):
+            opened.append(target)
+            raise sqlite3.OperationalError("not opened in this test")
+
+        monkeypatch.setattr(sqlite_module.sqlite3, "connect", connect)
+        with pytest.raises(sqlite3.OperationalError, match="not opened in this test"):
+            sqlite_module.database("file:reaches-sqlite-as-given.db?mode=rwc")
+        assert opened == ["file:reaches-sqlite-as-given.db?mode=rwc"]
+
+    def test_a_path_through_a_moved_link_reaches_the_file_it_names_now(self, tmp_path):
+        import os
+
+        from timbal.state import chat_store
+        from timbal.state.tracing.providers import sqlite as sqlite_module
+
+        first_dir, second_dir, link = tmp_path / "first", tmp_path / "second", tmp_path / "link"
+        first_dir.mkdir()
+        second_dir.mkdir()
+        try:
+            os.symlink(first_dir, link, target_is_directory=True)
+        except (OSError, NotImplementedError):
+            pytest.skip("no symbolic links here (Windows without the privilege)")
+        first = sqlite_module.database(link / "t.db")
+        assert sqlite_module.database(first_dir / "t.db") is first  # one connection, whatever the spelling
+        link.unlink()
+        os.symlink(second_dir, link, target_is_directory=True)
+        second = sqlite_module.database(link / "t.db")
+        assert second is not first and second.names(second_dir / "t.db")
+        assert sqlite_module.database(second_dir / "t.db") is second
+        assert sqlite_module.database(first_dir / "t.db") is first
+        assert chat_store._store_thread(link / "t.db") is chat_store._store_thread(second_dir / "t.db")
+
+    async def test_a_failed_save_leaves_its_spans_to_the_next_and_the_connection_clean(self, tmp_path):
+        from timbal.state import get_run_context, set_run_context
+
+        provider = SqliteTracingProvider.configured(_path=tmp_path / "fail.db")
+        db = provider._db()
+        real = db.conn
+        failures = {"left": 0}
+
+        class Flaky:
+            def __getattr__(self, name):
+                return getattr(real, name)
+
+            def __enter__(self):
+                return real.__enter__()
+
+            def __exit__(self, *exc):
+                return real.__exit__(*exc)
+
+            def executemany(self, sql, rows):
+                if failures["left"]:
+                    failures["left"] -= 1
+                    raise sqlite3.OperationalError("disk I/O error")
+                return real.executemany(sql, rows)
+
+        db.conn = Flaky()
+        seen = {}
+
+        async def probe():
+            run_context = get_run_context()
+            calls = sum(1 for s in run_context._trace.as_records() if s.path == "agent.step")
+            if calls == 1:
+                failures["left"] = 1  # the save as this step ends fails: its finished span never lands
+            if calls == 2:
+                assert failures["left"] == 0  # it did fail
+                assert not real.in_transaction  # rolled back, not left open on the shared connection
+            if calls == 3:
+                await provider._store(run_context)
+                finished = {s.call_id for s in run_context._trace.as_records() if s.t1 is not None}
+                trace = await provider.get(RunContext(parent_id=run_context.id, tracing_provider=provider))
+                seen["missing"] = finished - {s.call_id for s in trace.as_records()}
+
+        set_run_context(None)
+        out = await _tool_loop_agent(provider, 3, probe)(prompt="go").collect()
+        assert out.status.code == "success"
+        assert seen["missing"] == set()
+
+    @unix_only_deletion
+    async def test_a_file_deleted_mid_run_gets_every_finished_span_again(self, tmp_path):
+        from timbal.state import get_run_context, set_run_context
+
+        path = tmp_path / "mid.db"
+        provider = SqliteTracingProvider.configured(_path=path)
+        seen = {}
+
+        async def probe():
+            run_context = get_run_context()
+            calls = sum(1 for s in run_context._trace.as_records() if s.path == "agent.step")
+            if calls == 2:
+                for suffix in ("", "-wal", "-shm"):
+                    (tmp_path / f"mid.db{suffix}").unlink(missing_ok=True)
+            if calls == 3:
+                await provider._store(run_context)
+                finished = {s.call_id for s in run_context._trace.as_records() if s.t1 is not None}
+                trace = await provider.get(RunContext(parent_id=run_context.id, tracing_provider=provider))
+                seen["missing"] = finished - {s.call_id for s in trace.as_records()}
+
+        set_run_context(None)
+        out = await _tool_loop_agent(provider, 3, probe)(prompt="go").collect()
+        assert out.status.code == "success"
+        assert seen["missing"] == set()  # the new file holds the spans the old one had, not just the newest
+
+    async def test_a_span_changed_after_the_root_ended_is_rewritten(self, tmp_path):
+        from timbal.state import set_run_context
+
+        provider = SqliteTracingProvider.configured(_path=tmp_path / "late.db")
+        ctx = RunContext(tracing_provider=provider)
+        set_run_context(ctx)
+        await _tool_loop_agent(provider, 1)(prompt="go").collect()
+        step = next(s for s in ctx._trace.as_records() if s.path == "agent.step")
+        step._output_dump = "real output, arrived late"
+        await provider._store(ctx)
+        trace = await provider.get(RunContext(parent_id=ctx.id, tracing_provider=provider))
+        assert next(s for s in trace.as_records() if s.path == "agent.step").output == "real output, arrived late"

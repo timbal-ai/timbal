@@ -120,6 +120,18 @@ def _prepare_text_for_namo(text: str) -> tuple[str, float | None]:
     return stripped, None
 
 
+def _load_tokenizer(repo_id: str) -> object:
+    """The repo's tokenizer, from the local cache before the Hub, as the graph is (``_hf_download_cached_first``).
+
+    ``from_pretrained`` asks the Hub on every load otherwise: each process's first score waits on it, seconds when
+    the Hub is slow or rate-limits anonymous requests, and fails when it cannot be reached.
+    """
+    try:
+        return AutoTokenizer.from_pretrained(repo_id, local_files_only=True)
+    except OSError:  # not cached yet
+        return AutoTokenizer.from_pretrained(repo_id)
+
+
 @lru_cache(maxsize=4)
 def _load_bundle(repo_id: str, filename: str, cpu_count: int, max_length: int) -> tuple[ort.InferenceSession, object]:
     """One (ort session, tokenizer) per repo — shared process-wide."""
@@ -131,7 +143,7 @@ def _load_bundle(repo_id: str, filename: str, cpu_count: int, max_length: int) -
     so.intra_op_num_threads = cpu_count
     so.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
     session = ort.InferenceSession(path, sess_options=so)
-    tokenizer = AutoTokenizer.from_pretrained(repo_id)
+    tokenizer = _load_tokenizer(repo_id)
     # Warm the graph + tokenizer so the first live score isn't the cold path.
     inputs = tokenizer(
         "warmup",
@@ -210,7 +222,7 @@ class NamoTextEouPredictor(TextEouPredictor):
             so = ort.SessionOptions()
             so.intra_op_num_threads = self.cpu_count
             session = ort.InferenceSession(self.model_path, sess_options=so)
-            tokenizer = AutoTokenizer.from_pretrained(self.repo_id)
+            tokenizer = _load_tokenizer(self.repo_id)
             return session, tokenizer
         return _load_bundle(self.repo_id, DEFAULT_FILENAME, self.cpu_count, self.max_length)
 

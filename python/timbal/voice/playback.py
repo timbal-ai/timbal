@@ -22,13 +22,39 @@ calls this interface; how the position is known is the transport's business:
 
 All positions are in **bytes on the played axis**: audio that was discarded on
 interruption (emitted but never played) is not counted.
+
+A barge-in does not stop the voice dead: the transports play the next
+:data:`INTERRUPT_FADE_SECS` of the cut reply faded to silence
+(:func:`fade_out`), the way a person trails off when someone talks over them.
+That tail is not on the played axis either.
 """
 
 from __future__ import annotations
 
+import math
 import time
 from abc import ABC, abstractmethod
+from array import array
 from collections.abc import Callable, Sequence
+
+INTERRUPT_FADE_SECS = 0.1
+"""How long a cut reply takes to fall silent. A hard stop mid-word clicks and
+sounds like a dropped line; ``0`` brings it back."""
+
+
+def fade_out(pcm: bytes | bytearray, sample_rate: int, secs: float = INTERRUPT_FADE_SECS) -> bytes:
+    """The first ``secs`` of ``pcm`` (PCM16 mono) going from full volume to silence.
+
+    A raised-cosine ramp: no step at either end. Shorter audio fades over what
+    there is.
+    """
+    n = min(len(pcm) // 2, int(sample_rate * secs))
+    if n <= 0:
+        return b""
+    samples = array("h", bytes(pcm[: n * 2]))
+    for i in range(n):
+        samples[i] = int(samples[i] * 0.5 * (1.0 + math.cos(math.pi * (i + 1) / n)))
+    return samples.tobytes()
 
 
 class PlaybackTracker(ABC):
@@ -79,15 +105,18 @@ class BufferedPlaybackTracker(PlaybackTracker):
     def __init__(
         self,
         bytes_per_second: int,
-        clock: Callable[[], float] = time.monotonic,
+        clock: Callable[[], float] = time.perf_counter,
     ) -> None:
         if bytes_per_second <= 0:
             raise ValueError("bytes_per_second must be positive")
         self._bps = bytes_per_second
+        # perf_counter, not monotonic: before Python 3.13, Windows' monotonic ticks every 15.6 ms, longer than a
+        # short reply's audio. Read in one tick with its emission, that audio was still playing and none of it
+        # heard, so an utterance right after it cut the reply from memory as unheard.
         self._clock = clock
         # Bytes on the played axis that will play unless interrupted.
         self._scheduled_bytes = 0
-        # When the gapless queue drains (monotonic).
+        # When the gapless queue drains (on ``clock``).
         self._playing_until = 0.0
         # Last client ack: (bytes, at_time). None until the first ack.
         self._last_ack: tuple[int, float] | None = None

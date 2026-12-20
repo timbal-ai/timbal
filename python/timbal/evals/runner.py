@@ -129,18 +129,19 @@ async def run_eval(eval: Eval, capture: bool = True, ace: Any | None = None) -> 
         set_run_context(run_context)
 
         # TODO We should handle the cases where output_event.error is not None
-        agent_output = await eval.runnable(**input_kwargs, **eval.params).collect() # type: ignore
+        agent_output = await eval.runnable(**input_kwargs, **eval.params).collect()  # type: ignore
 
         trace = run_context._trace
         validation_context = ValidationContext(trace=trace)
 
         # Run validators and collect results
-        for validator in eval._validators:
+        for validator, grouped in eval.iter_validators():
             if isinstance(validator, BaseValidator):
+                selected = validation_context.matched.get(id(validator)) if grouped else trace
                 # Capture actual_value for LLM validators before validation
                 actual_value = None
-                if isinstance(validator, LLMValidator):
-                    _, resolved_value = resolve_target(trace, validator.target, validator.path_key)
+                if selected is not None and isinstance(validator, LLMValidator):
+                    _, resolved_value = resolve_target(selected, validator.target, validator.path_key)
                     if isinstance(resolved_value, Message):
                         resolved_value = resolved_value.collect_text()
                     if isinstance(resolved_value, str):
@@ -148,14 +149,17 @@ async def run_eval(eval: Eval, capture: bool = True, ace: Any | None = None) -> 
                     actual_value = resolved_value
 
                 try:
-                    await validator(validation_context)
+                    if not grouped:
+                        await validator(validation_context)
                     validator_results.append(
                         ValidatorResult(
                             target=validator.target,
                             name=validator.name,
                             value=validator.value,
                             path_key=validator.path_key,
-                            passed=True,
+                            # The group reports the mismatch if it couldn't assign this check.
+                            passed=selected is not None,
+                            evaluated=selected is not None,
                             actual_value=actual_value,
                         )
                     )

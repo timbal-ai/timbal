@@ -28,7 +28,7 @@ from timbal.state import get_run_context
 from timbal.state.config import PlatformAuth, PlatformAuthType, PlatformConfig, PlatformSubject
 from timbal.state.tracing.providers.in_memory import InMemoryTracingProvider
 from timbal.state.tracing.providers.jsonl import JsonlTracingProvider
-from timbal.state.tracing.providers.platform import PlatformTracingProvider
+from timbal.state.tracing.providers.sqlite import SqliteTracingProvider
 from timbal.tools import StartVoiceCall, WaitForVoiceCall
 from timbal.types.content import ToolUseContent
 from timbal.types.events import InteractionEvent, OutputEvent
@@ -174,6 +174,13 @@ class TestStart:
             outcome_schema_for({"type": "string"})
         with pytest.raises(ValueError, match="reference itself"):
             outcome_schema_for({"type": "object", "properties": {"a": {"$ref": "https://x/y.json"}}})
+
+    def test_schema_is_rechecked_when_edited(self):
+        schema = {"type": "object", "properties": {"answer": {"type": "string"}}}
+        assert outcome_schema_for(schema) == schema
+        schema["properties"]["answer"] = {"$ref": "https://example.invalid/answer"}
+        with pytest.raises(ValueError, match="reference itself"):
+            outcome_schema_for(schema)
 
     @pytest.mark.asyncio
     @pytest.mark.usefixtures("platform")
@@ -444,35 +451,67 @@ class TestWaitAndResume:
         assert effects == ["confirmed"]
         assert platform.dials == 1
 
-    @pytest.mark.asyncio
-    async def test_duplicate_completion_runs_downstream_once(self, platform, jsonl):
+    @pytest.mark.parametrize("store", ["sqlite", "memory", "jsonl"])
+    @pytest.mark.parametrize("invalid", ["early", "wrong_call", "wrong_type", "pending", "none"])
+    async def test_only_one_valid_result_can_claim_the_wait(self, platform, jsonl, tmp_path, store, invalid):
+        provider = {
+            "sqlite": SqliteTracingProvider.configured(path=tmp_path / "trace.db"),
+            "memory": InMemoryTracingProvider,
+            "jsonl": jsonl,
+        }[store]
         effects: list[str] = []
+        wf = _reminder_workflow(provider, effects)
+        paused, cards = await _run(wf)
+        key = cards[0].interaction_id
+        early = platform.view("call_1").copy()
+        final = platform.finish("call_1", outcome={"outcome": "confirmed"})
+        if invalid != "none":
+            bad = {
+                "early": early,
+                "wrong_call": {**final, "id": "another"},
+                "pending": {**final, "outcome_status": "pending"},
+                "wrong_type": {**final, "outcome": {"outcome": "invalid"}},
+            }[invalid]
+            rejected, _ = await _run(wf, parent_id=paused.run_id, resume={key: bad})
+            assert rejected.status.code == "error"
+            assert effects == []
+        done, _ = await _run(wf, parent_id=paused.run_id, resume={key: final})
+        duplicate, _ = await _run(wf, parent_id=paused.run_id, resume={key: final})
+        assert done.status.code == "success", done.error
+        assert duplicate.status.reason == "interaction_already_claimed"
+        assert effects == ["confirmed"]
+        assert platform.dials == 1
+
+    async def test_reopening_a_paused_workflow_keeps_the_call_and_its_original_claim(self, platform, jsonl):
+        effects = []
+        wf = _reminder_workflow(jsonl, effects, key=None)
+        first, cards = await _run(wf)
+        final = platform.finish("call_1", outcome={"outcome": "confirmed"})
+        second, repeated = await _run(wf, parent_id=first.run_id)
+        assert second.status.reason == "input_required"
+        assert repeated[0].interaction_id == cards[0].interaction_id
+        answer = {cards[0].interaction_id: final}
+        done, _ = await _run(wf, parent_id=second.run_id, resume=answer)
+        duplicate, _ = await _run(wf, parent_id=first.run_id, resume=answer)
+        assert done.status.code == "success"
+        assert duplicate.status.reason == "interaction_already_claimed"
+        assert len(platform.posts) == platform.dials == 1
+        assert effects == ["confirmed"]
+
+    async def test_cancelled_wait_rejects_late_completion(self, platform, jsonl):
+        from timbal.types.approval import Cancel
+
+        effects = []
         wf = _reminder_workflow(jsonl, effects)
-        out1, interactions = await _run(wf)
+        paused, cards = await _run(wf)
+        key = cards[0].interaction_id
+        stopped, _ = await _run(wf, parent_id=paused.run_id, resume={key: Cancel(reason="stop")})
+        assert stopped.status.reason == "cancelled"
         view = platform.finish("call_1", outcome={"outcome": "confirmed"})
-        resume = {interactions[0].interaction_id: view}
-        first, _ = await _run(wf, parent_id=out1.run_id, resume=resume)
-        duplicate, _ = await _run(wf, parent_id=out1.run_id, resume=resume)
-        assert first.status.code == "success", first.error
-        assert duplicate.status.code == "cancelled"
-        assert effects == ["confirmed"]
-
-    @pytest.mark.asyncio
-    async def test_duplicate_completion_with_platform_and_in_memory_tracing(self, platform):
-        effects: list[str] = []
-        wf = _reminder_workflow(InMemoryTracingProvider, effects, key="appt:mem:1")
-        out1, interactions = await _run(wf)
-        view = platform.finish("call_1", outcome={"outcome": "confirmed"})
-        resume = {interactions[0].interaction_id: view}
-        first, _ = await _run(wf, parent_id=out1.run_id, resume=resume)
-        duplicate, _ = await _run(wf, parent_id=out1.run_id, resume=resume)
-        assert first.status.code == "success", first.error
-        assert duplicate.status.code == "cancelled"
-        assert effects == ["confirmed"]
-
-        assert await PlatformTracingProvider.claim_approval("parent-p1", "susp-1", "run-a") is True
-        assert await PlatformTracingProvider.claim_approval("parent-p1", "susp-1", "run-a") is True
-        assert await PlatformTracingProvider.claim_approval("parent-p1", "susp-1", "run-b") is False
+        late, _ = await _run(wf, parent_id=paused.run_id, resume={key: view})
+        assert late.status.reason == "interaction_already_claimed"
+        assert effects == []
+        assert platform.dials == 1
 
     @pytest.mark.asyncio
     async def test_result_for_another_call_is_rejected(self, platform, jsonl):
@@ -498,22 +537,6 @@ class TestWaitAndResume:
         assert "before its result was final" in str(out2.error)
 
     @pytest.mark.asyncio
-    async def test_early_or_wrong_resume_does_not_claim_wait(self, platform, jsonl):
-        effects: list[str] = []
-        wf = _reminder_workflow(jsonl, effects)
-        out1, interactions = await _run(wf)
-
-        early, _ = await _run(
-            wf, parent_id=out1.run_id, resume={interactions[0].interaction_id: platform.view("call_1")}
-        )
-        assert early.status.code == "error"
-
-        view = platform.finish("call_1", outcome={"outcome": "confirmed"})
-        final, _ = await _run(wf, parent_id=out1.run_id, resume={interactions[0].interaction_id: view})
-        assert final.status.code == "success", final.error
-        assert effects == ["confirmed"]
-
-    @pytest.mark.asyncio
     async def test_invalid_typed_outcome_is_a_bug_not_unavailable(self, platform, jsonl):
         effects: list[str] = []
         wf = _reminder_workflow(jsonl, effects)
@@ -536,7 +559,8 @@ class TestWaitAndResume:
         assert effects == []
 
     @pytest.mark.asyncio
-    async def test_parallel_waits_correlate_and_resuspend_when_superseded(self, platform, jsonl):
+    @pytest.mark.parametrize("both_finished", [True, False])
+    async def test_parallel_waits_correlate_and_resuspend_when_superseded(self, platform, jsonl, both_finished):
         async def call_a() -> str:
             result = await wait_for_voice_call(
                 await start_voice_call("receptionist", "+34600000001", idempotency_key="a")
@@ -559,11 +583,17 @@ class TestWaitAndResume:
         assert set(by_call) == {"call_1", "call_2"}
 
         view_a = platform.finish("call_1")
+        # A concurrent completion may already be visible through GET. Only the delivered wait can advance.
+        if both_finished:
+            platform.finish("call_2", status="busy", end_reason="user_rejected")
         out2, i2 = await _run(wf, parent_id=out1.run_id, resume={by_call["call_1"].interaction_id: view_a})
         assert out2.status.reason == "input_required"
         assert [i.payload for i in i2] == [{"call_id": "call_2"}]
 
-        view_b = platform.finish("call_2", status="busy", end_reason="user_rejected")
+        assert len(platform.gets) == 2
+        if not both_finished:
+            platform.finish("call_2", status="busy", end_reason="user_rejected")
+        view_b = platform.view("call_2")
         out3, _ = await _run(wf, parent_id=out2.run_id, resume={i2[0].interaction_id: view_b})
         assert out3.status.code == "success", out3.error
         assert platform.dials == 2
@@ -639,7 +669,7 @@ class TestWaitAndResume:
 
 class TestToolsAndAgents:
     @pytest.mark.asyncio
-    async def test_workflow_steps_with_the_tools(self, platform, jsonl):
+    async def test_workflow_steps_with_the_tools(self, platform, jsonl, monkeypatch):
         wf = (
             Workflow(name="steps", tracing_provider=jsonl)
             .step(
@@ -660,6 +690,13 @@ class TestToolsAndAgents:
             "callback_requested",
         ]
         view = platform.finish("call_1", outcome={"outcome": "confirmed"})
+
+        # Workflow progress restores the start step. The answer resolves the wait directly.
+        async def unexpected(*_args, **_kwargs):
+            pytest.fail("A completed start must not be replayed or fetched again.")
+
+        monkeypatch.setattr("timbal.platform.voice_calls.start_voice_call", unexpected)
+        monkeypatch.setattr("timbal.platform.voice_calls._request", unexpected)
         out2, _ = await _run(wf, parent_id=out1.run_id, resume={interactions[0].interaction_id: view})
         assert out2.status.code == "success", out2.error
         assert out2.output["outcome"]["outcome"] == "confirmed"

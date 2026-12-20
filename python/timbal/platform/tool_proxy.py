@@ -60,10 +60,11 @@ def _tool_proxy_path(org_id: str, tool_name: str) -> str:
     return f"orgs/{org_id}{_PROXY_PREFIX}/{tool_name}"
 
 
-async def execute_tool_proxy(tool_name: str, params: dict[str, Any]) -> Any:
+async def execute_tool_proxy(tool_name: str, params: dict[str, Any], *, integration_id: str | None = None) -> Any:
     """Execute a tool via the platform proxy (no credentials in the client runtime).
 
     POST ``/orgs/{org_id}/proxies/v1/tools/{tool_name}`` with handler params as JSON body.
+    When supplied, the integration ID travels in a separate header, outside the handler parameters.
     Returns the platform's response JSON unchanged: the handler's result sits under
     ``output``, next to ``tool``, ``provider`` and ``version``.
     """
@@ -86,6 +87,8 @@ async def execute_tool_proxy(tool_name: str, params: dict[str, Any]) -> Any:
     org_id = platform_config.subject.org_id
     path = _tool_proxy_path(org_id, tool_name)
     headers = build_tool_proxy_headers()
+    if integration_id is not None:
+        headers["x-timbal-integration-id"] = integration_id
 
     logger.debug("tool_proxy_execute", tool=tool_name, path=path)
 
@@ -94,5 +97,7 @@ async def execute_tool_proxy(tool_name: str, params: dict[str, Any]) -> Any:
         path,
         headers=headers,
         json=params,
+        # A lost approval receipt has an uncertain outcome. Reconcile explicitly with the original event ID.
+        **({"max_retries": 0} if tool_name == "sap_odata_status_update" else {}),
     )
     return response.json()
