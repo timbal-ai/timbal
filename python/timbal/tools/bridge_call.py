@@ -41,7 +41,7 @@ import structlog
 from pydantic import BaseModel, ConfigDict, Field
 
 from ..core.tool import Tool
-from ..state import get_run_context
+from ..core.voice_context import CALL_TOKEN_HEADER, CallControl, get_call_control
 
 logger = structlog.get_logger("timbal.tools.bridge_call")
 
@@ -60,9 +60,6 @@ SETTLE_SECS = 20
 #: The longest a bridge can keep the agent's turn waiting.
 MAX_BRIDGE_SECS = MAX_RINGING_SECS + SETTLE_SECS
 
-#: Header carrying the call-scoped token, as for the other call controls.
-CALL_TOKEN_HEADER = "X-Timbal-Sip-Call-Token"
-
 #: What each outcome means, as the model is told.
 OUTCOMES: dict[str, str] = {
     "bridged": "The caller is now talking to {who}. You are no longer in the call: say nothing more.",
@@ -77,33 +74,6 @@ OUTCOMES: dict[str, str] = {
         "Passing the caller to a person is not available on this call. The caller is still with you: help another way."
     ),
 }
-
-
-class CallControl(BaseModel):
-    """The call-scoped handle the platform gives a phone call's turns: where to ask, and the token to ask with."""
-
-    model_config = ConfigDict(frozen=True)
-
-    url: str
-    token: str = Field(repr=False)
-
-
-def get_call_control(run_context: Any = None) -> CallControl | None:
-    """The current phone call's control handle, from the run context's ``call_control``. None off a phone call.
-
-    The platform puts ``{"url": ..., "token": ...}`` there for each turn of a call whose audio it runs.
-    """
-    ctx = run_context if run_context is not None else get_run_context()
-    raw = getattr(ctx, "call_control", None) if ctx is not None else None
-    if isinstance(raw, CallControl):
-        return raw
-    if isinstance(raw, Mapping):
-        url, token = raw.get("url"), raw.get("token")
-    else:
-        url, token = getattr(raw, "url", None), getattr(raw, "token", None)
-    if isinstance(url, str) and url.strip() and isinstance(token, str) and token.strip():
-        return CallControl(url=url.strip(), token=token.strip())
-    return None
 
 
 def handover_status(output: Any) -> str | None:

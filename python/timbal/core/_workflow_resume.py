@@ -225,8 +225,7 @@ async def restore_completed(context: RunContext, steps: dict, *, reasking: bool 
     root = context.current_span()
     # The session read already looked up the parent. Only retry a missing or
     # failed read: rerunning even an ungated predecessor could repeat an effect.
-    known = context.__dict__.get("_question_origins")
-    if known is None or known[0] != context.parent_id:
+    if not context._parent_state_known():
         provider = context._tracing_provider
         trace = await provider.get_strict(context) if provider is not None else None
         # A parent-only call can re-ask a card. Starting from scratch could repeat an effect.

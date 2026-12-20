@@ -380,6 +380,13 @@ def _call_context_from_start(info: dict[str, Any], custom: dict[str, Any]) -> di
         val = info.get(key)
         if key not in ctx and isinstance(val, str) and val:
             ctx[key] = val
+    if custom.get("direction") in ("inbound", "outbound"):
+        ctx["direction"] = custom["direction"]
+    user, agent = ("to", "from") if ctx.get("direction") == "outbound" else ("from", "to")
+    if user in ctx:
+        ctx.setdefault("user_number", ctx[user])
+    if agent in ctx:
+        ctx.setdefault("agent_number", ctx[agent])
     return ctx
 
 

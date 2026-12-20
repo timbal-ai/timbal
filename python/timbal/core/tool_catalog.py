@@ -24,7 +24,7 @@ from .tool import Tool
 from .tool_calls import StepProviders
 from .tool_result_offload import ToolResultLimit
 from .tool_set import ToolSet
-from .voice_context import CURRENT_VOICE_SESSION
+from .voice_context import CURRENT_VOICE_SESSION, raw_outcome_schema
 
 if TYPE_CHECKING:
     from .agent import Agent, _AgentTurn
@@ -200,8 +200,21 @@ async def resolve_catalog(
             bg_tool._builtin = name
             _register_tool(bg_tool, tools, names, commands)
 
+    session = CURRENT_VOICE_SESSION.get()
+    run_context = get_run_context()
+    # Bridge-only calls need no reporting tool. Resolve before policy just like other built-ins.
+    call = run_context.call_control if run_context is not None else None
+    if (call is not None and raw_outcome_schema(call)) or (
+        session is not None and getattr(session, "call_control", None) is not None
+    ):
+        from ..voice.call import REPORT_CALL_OUTCOME, current_call_control
+
+        if REPORT_CALL_OUTCOME not in names and (control := current_call_control(agent)) is not None:
+            if (report := control.report_tool()) is not None:
+                report.nest(agent._path)
+                _register_tool(report, tools, names, commands)
+
     if tool_policy is _UNSET_POLICY:
-        run_context = get_run_context()
         tool_policy = run_context._tool_policy if run_context is not None else None
     if tool_policy is not None:
         catalog_size = len(tools)
@@ -214,7 +227,6 @@ async def resolve_catalog(
         agent._record_allowed_tools(tools, tool_policy)
 
     # Voice sees policy-filtered tools even when denials withhold them from the model.
-    session = CURRENT_VOICE_SESSION.get()
     if session is not None and getattr(session, "agent", None) is agent:
         session._tool_interruption_modes = {
             tool.name: mode for tool in tools if (mode := getattr(tool, "interruption_mode", "allow")) != "allow"

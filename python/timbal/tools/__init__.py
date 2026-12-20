@@ -972,6 +972,7 @@ if TYPE_CHECKING:
         WriteOffInvoice,
     )
     from .tavily import TavilyCrawl, TavilyExtract, TavilyMap, TavilySearch
+    from .voice_calls import StartVoiceCall, WaitForVoiceCall
     from .web_search import WebSearch
     from .write import Write
     from .xai import XSearch
@@ -1686,6 +1687,8 @@ __all__ = [
     "ParallelSearch",
     "ParallelExtract",
     "ParallelTaskRun",
+    "StartVoiceCall",
+    "WaitForVoiceCall",
     "WebSearch",
     "GenerateImage",
     "Write",
@@ -3016,6 +3019,8 @@ _LAZY_IMPORTS = {
     "ParallelSearch": ".parallel",
     "ParallelExtract": ".parallel",
     "ParallelTaskRun": ".parallel",
+    "StartVoiceCall": ".voice_calls",
+    "WaitForVoiceCall": ".voice_calls",
     "WebSearch": ".web_search",
     "GenerateImage": ".generate_image",
     "Write": ".write",

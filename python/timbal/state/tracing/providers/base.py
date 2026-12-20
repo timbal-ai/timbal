@@ -96,6 +96,13 @@ def _redacted_trace(trace: Trace, redact: Callable[[Any], Any]) -> Trace:
         fields["output"] = redact(getattr(span, "_output_dump", span.output))
         fields["error"] = redact(span.error)
         fields["metadata"] = redact(span.metadata)
+        if paused and "voice_pause" in span.metadata:
+            from ....utils.serialization import _same_dump
+
+            # Never mistake removed or rewritten replay data for a new call.
+            keys = ("voice_pause", "voice_call_root_id")
+            if any(not _same_dump(span.metadata.get(k), fields["metadata"].get(k)) for k in keys):
+                fields["metadata"] = {**fields["metadata"], "voice_pause": None}
         copied = Span(**fields, runnable=span.runnable, **(span._extra or {}))
         copied._input_dump, copied._output_dump = copied.input, copied.output
         for field, attr in _SPAN_DUMPS:

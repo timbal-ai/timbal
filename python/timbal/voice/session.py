@@ -55,7 +55,7 @@ from ..core.llm.prompt_cache import (
     system_prompt_text,
 )
 from ..core.session_scheduler import Followup, OnBusy, SessionScheduler, apply_message_options, is_parked
-from ..core.voice_context import CURRENT_VOICE_SESSION
+from ..core.voice_context import CURRENT_VOICE_SESSION, CallControl
 from ..guardrails.types import GuardrailContext, GuardrailStage
 from ..state import get_run_context, set_run_context
 from ..state.background import (
@@ -1845,7 +1845,7 @@ class VoiceSession:
         pronunciations: dict[str, str] | dict[str, dict[str, str]] | None = None,
         greeting: GreetingConfig | dict[str, Any] | str | None = None,
         user_idle: UserIdleConfig | dict[str, Any] | None = None,
-        call_context: dict[str, str] | None = None,
+        call_context: dict[str, Any] | None = None,
         prompt_call_context_keys: Collection[str] | None = None,
         parent_run_id: str | None = None,
         announce_background_results: bool = False,
@@ -2281,7 +2281,8 @@ class VoiceSession:
         # leftover custom params that must survive turn-2 context forks via
         # the session bag. Do not pass these as agent(prompt=..., rep_id=...);
         # leftover kwargs leak into ``_llm._stream(**kwargs)``.
-        self.call_context: dict[str, str] = dict(call_context or {})
+        self.call_context: dict[str, Any] = dict(call_context or {})
+        self.call_control: CallControl | None = None
         # The call_context fields each turn's system prompt shows. None: no
         # field (the whole bag stays in session data for a callable prompt).
         # It can hold tokens and caller-supplied text, so the server opts in.

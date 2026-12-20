@@ -24,7 +24,7 @@ import json
 import os
 import re
 import threading
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from contextvars import ContextVar
 from typing import Any
 
@@ -323,27 +323,45 @@ def suspend(
         RunCancelled: if another run claimed this pending question or if resumed with a ``Cancel`` value.
         RuntimeError: if called outside a run context.
     """
-    from ..errors import RunCancelled, Suspend
-    from ..types.approval import Cancel
+    from ..errors import Suspend
 
     run_context = get_run_context()
     if run_context is None:
         raise RuntimeError("suspend() called outside of a run context.")
+    suspension_id, answer = _resume_answer(run_context, payload)
+    if answer is _UNANSWERED:
+        raise Suspend(suspension_id, payload, kind, response_schema)
+    return answer
+
+
+_UNANSWERED = object()
+
+
+def _resume_answer(
+    run_context: RunContext, payload: dict[str, Any], validate: Callable[[Any], Any] | None = None
+) -> tuple[str, Any]:
+    """Resolve the same bound question for human and machine answers. Only claim a valid answer or cancellation."""
+    from ..errors import RunCancelled
+    from ..types.approval import Cancel
+
     span = run_context.current_span()
     tool_call_id = (span.metadata or {}).get("tool_call_id")
     bound = _call_bindings(span, run_context._trace)
     suspension_id = _suspension_id_for(span.path, payload, tool_call_id, bound)
     resume_values = run_context._resume_values
     if suspension_id in resume_values:
+        value = resume_values[suspension_id]
+        cancelled = isinstance(value, Cancel)
+        if validate is not None and not cancelled:
+            value = validate(value)
         run_context._used_resume_ids.add(suspension_id)
         run_context._claim_question(suspension_id)
-        value = resume_values[suspension_id]
-        if isinstance(value, Cancel):
+        if cancelled:
             raise RunCancelled(value.reason or "Run cancelled by user.")
-        return value
+        return suspension_id, value
     if bound and resume_values:
         _answered_unbound(resume_values, _suspension_id_for(span.path, payload, tool_call_id), suspension_id, span.path)
-    raise Suspend(suspension_id, payload, kind, response_schema)
+    return suspension_id, _UNANSWERED
 
 
 def _normalize_tool_request_kind(kind: str) -> str:
