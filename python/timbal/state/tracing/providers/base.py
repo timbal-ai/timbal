@@ -341,9 +341,8 @@ class TracingProvider(ABC):
 
     What this does not cover: a ``put`` whose caller is cancelled returns at once, and the next save starts.
     A provider whose write goes on without its caller (a worker thread, a shielded request) has to drop it
-    itself once a later save has landed, as ``SqliteTracingProvider`` does. And the queue is one event loop's:
-    a save of the run from another loop goes straight to :meth:`put`, ordered only by a provider that orders
-    its own writes, as ``SqliteTracingProvider`` does."""
+    itself once a later save has landed, as ``SqliteTracingProvider`` does. Each event loop orders its own
+    saves. Only the provider can order writes across loops."""
 
     flush_interval_s: float | None = None
     """Buffered mode: the least time between the starts of two background saves of one run. ``None`` reads

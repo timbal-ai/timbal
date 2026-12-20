@@ -999,20 +999,26 @@ class TestAcrossEventLoopsCopiesAndConnections:
         await asyncio.wait_for(asyncio.gather(first, second), DEADLINE)
         assert sink["t1"] == 5
 
-    async def test_a_buffered_barrier_on_another_event_loop_is_stored(self):
-        """Buffered uploads of a run are under way on this loop (an upload in flight holds the run's lock) when a
-        barrier of the run comes from another event loop: it is stored, not left waiting on a lock of this loop."""
-        provider = Remote.fresh(durability="buffered", flush_interval_s=0.0)
+    async def test_busy_uploader_still_allows_the_provider_to_batch_saves_on_another_loop(self):
+        """A provider that orders its own saves can take both barriers while the first loop is still uploading."""
+        provider = Remote.fresh(durability="buffered", flush_interval_s=0.0, overlapping_saves=True)
         context = RunContext(tracing_provider=provider)
         context._trace["r"] = {"call_id": "r", "path": "a", "t0": 0, "parent_call_id": None}
         lands = provider.hold(1)
+
+        async def barriers():
+            release = provider.hold(2)
+            first = asyncio.create_task(uploads.write_through(context, provider.put))
+            await asyncio.wait_for(until(lambda: ("sent", 2) in provider.log), DEADLINE)
+            assert await asyncio.wait_for(uploads.write_through(context, provider.put), DEADLINE)
+            release.set()
+            assert await asyncio.wait_for(first, DEADLINE)
+
         try:
             assert uploads.schedule(context)
             await asyncio.wait_for(until(lambda: provider.log), DEADLINE)  # the upload is in flight
-            done = await asyncio.wait_for(
-                asyncio.to_thread(lambda: asyncio.run(uploads.write_through(context, provider.put))), DEADLINE
-            )
-            assert done is True
+            await asyncio.wait_for(asyncio.to_thread(lambda: asyncio.run(barriers())), DEADLINE)
+            assert ("stored", 3) in provider.log
             assert ("stored", 2) in provider.log
         finally:
             lands.set()
@@ -1448,24 +1454,49 @@ class TestRedactionTakeoversAndRetiredQueues:
         _, root = stored_root(path, context.id)
         assert root["input"] == {"prompt": "[IN]"} and root["output"] == "[OUT]"
 
-    async def test_buffered_barriers_on_another_loop_queue_there_once_the_first_is_idle(self):
-        """The run's buffered uploads started on this loop and are done (nothing pending). On another loop, two
-        barriers of the run overlap: they go one after the other there, and the newer state is stored last."""
-        provider = Remote.fresh(durability="buffered", flush_interval_s=0.0)
+    @pytest.mark.parametrize("owner", ["idle", "busy", "takeover", "retired"])
+    @pytest.mark.parametrize("export", [False, True])
+    async def test_buffered_barriers_queue_on_their_own_loop(self, owner, export):
+        """Two barriers on a second loop stay in order even if the first loop finishes between them."""
+        exported = []
+
+        class Sink:
+            async def export(self, ctx):
+                exported.append(ctx._trace["r"].t1)
+
+        provider = Remote.fresh(
+            durability="buffered",
+            flush_interval_s=0.0,
+            overlapping_saves=export,
+            _trace_redactor=(lambda value: value) if export else None,
+            _exporters=[Sink()] if export else [],
+        )
         context = self.context(provider)
+        loop = asyncio.get_running_loop()
+        release = provider.hold(1)
+        finished = threading.Event()
         try:
             assert uploads.schedule(context)
-            await asyncio.wait_for(
-                until(lambda: ("stored", 1) in provider.log and not uploads.pending_runs()), DEADLINE
-            )
+            uploads._RUNS[uploads._key(context)].task.add_done_callback(lambda _: finished.set())
+            await asyncio.wait_for(until(lambda: ("sent", 1) in provider.log), DEADLINE)
+            if owner == "idle":
+                release.set()
+                await asyncio.wait_for(until(finished.is_set), DEADLINE)
 
             async def on_another_loop():
                 lands = provider.hold(2)
-                first = asyncio.create_task(uploads.write_through(context, provider.put))
+                saves = Saves(context)
+                first = saves.ask(provider.put)
                 await asyncio.wait_for(until(lambda: ("sent", 2) in provider.log), DEADLINE)
+                if owner in ("takeover", "retired"):
+                    if owner == "retired":
+                        context._trace["r"].t1 = 4
+                    loop.call_soon_threadsafe(release.set)
+                    assert await asyncio.to_thread(finished.wait, DEADLINE)
+                    assert uploads.tracked(context) == (owner == "takeover")
                 context._trace["r"].t1 = 5
-                second = asyncio.create_task(uploads.write_through(context, provider.put))
-                await give_way()
+                second = saves.ask(provider.put)
+                await saves.all_asked(2)
                 lands.set()
                 return await asyncio.wait_for(asyncio.gather(first, second), DEADLINE)
 
@@ -1473,7 +1504,10 @@ class TestRedactionTakeoversAndRetiredQueues:
             assert results == [True, True]
             assert provider.log.index(("stored", 2)) < provider.log.index(("sent", 3))
             assert remote_t1(provider, context.id) == 5
+            if export:
+                assert exported[-2:] == [None, 5]
         finally:
+            release.set()
             for run in list(uploads._RUNS.values()):
                 if run.task is not None and not run.task.done():
                     run.task.cancel()
