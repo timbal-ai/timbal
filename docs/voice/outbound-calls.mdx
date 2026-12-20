@@ -157,7 +157,7 @@ class Outcome(BaseModel):
 
 dispatcher = Agent(
     name="dispatcher",
-    model="openai/gpt-5-mini",
+    model="openai/gpt-5.4-mini",
     system_prompt="When asked to confirm an appointment, call the customer and report what they decided.",
     tools=[
         StartVoiceCall(workforce="receptionist", outcome=Outcome),
@@ -185,7 +185,7 @@ def system_prompt() -> str:
     )
 
 
-agent = Agent(name="receptionist", model="openai/gpt-5-mini", system_prompt=system_prompt)
+agent = Agent(name="receptionist", model="openai/gpt-5.4-mini", system_prompt=system_prompt)
 ```
 
 The context arrives before the first turn. Besides your keys it carries `call_id`, `direction`, `from` and `to` as dialled, and the direction-independent `user_number` (the person on the line) and `agent_number` (your line). `from` and `to` follow the call's direction; use `user_number` and `agent_number` for roles.
