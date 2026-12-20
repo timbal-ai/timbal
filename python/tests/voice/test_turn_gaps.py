@@ -170,11 +170,16 @@ def test_truncation_marks_only_a_finished_reply_resumable() -> None:
 
 def test_unheard_suffix_keeps_only_the_rest() -> None:
     full = "One autumn morning, a bright red train rolled out."
-    segments = [(full, 1000)]
-    tail = UnheardTail.from_playback(segments, "One autumn morning, a bright red", finished=True)
+    segments = [("", 900), (full, len(full) * 100)]
+    heard, tail = UnheardTail.split(segments, 900 + len("One autumn morning, a bright red ") * 100, finished=True)
+    assert heard == "One autumn morning, a bright red"
     assert tail.text == "train rolled out."
-    assert UnheardTail.from_playback(segments, "", finished=True).text == full
-    assert UnheardTail.from_playback(segments, full, finished=True).text == ""
+    # Cutting during the greeting leaves the whole reply, without the rest of the greeting's duration.
+    heard, tail = UnheardTail.split(segments, 400, finished=True)
+    assert heard == "" and tail.text == full
+    assert tail.estimated_bytes == len(full) * 100
+    heard, tail = UnheardTail.split(segments, 900 + len(full) * 100, finished=True)
+    assert heard == full and tail.text == ""
 
 
 def test_a_pure_ack_is_not_a_new_request() -> None:

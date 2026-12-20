@@ -10335,8 +10335,8 @@ class VoiceSession:
         heard_bytes = self._turn_heard_bytes
         if heard_bytes is None:
             heard_bytes = max(0, self.playback.played_bytes - self._turn_played_baseline)
-        segments = self._heard_segments()
-        heard_text = map_played_bytes_to_text(segments, heard_bytes)
+        heard_text, tail = UnheardTail.split(self._heard_segments(), heard_bytes, finished=self._turn_finalized_ok)
+        self._unheard_tail = tail if tail.text else None
         # "" means "nothing was heard"; None (never set) means "unknown".
         self._last_interruption_heard_text = heard_text
         # INFO on purpose: this rewrite decides what the transcript/memory keep
@@ -10350,10 +10350,6 @@ class VoiceSession:
             replace_last=replace_last,
             **_trace_debug_fields(),
         )
-        tail = UnheardTail.from_playback(
-            segments, heard_text, finished=self._turn_finalized_ok, remaining_bytes=self._turn_audio_bytes - heard_bytes
-        )
-        self._unheard_tail = tail if tail.text else None
 
         if replace_last and self._transcript and self._transcript[-1].role == "assistant":
             self._transcript.pop()

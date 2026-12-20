@@ -119,9 +119,52 @@ async def test_multistep_memory_keeps_only_heard_text_per_iteration(heard_post):
     assert post.collect_text() == "Order has shipped tomorrow.", "LLM span must retain its original output"
 
 
+@pytest.mark.parametrize(("source", "pending"), [("greeting", 3000), ("backchannel", 1600)])
+@pytest.mark.parametrize("stop", ["interrupt", "fail"])
+async def test_unfinished_replay_excludes_audio_queued_before_the_reply(monkeypatch, source, pending, stop):
+    ready = asyncio.Event()
+    release = asyncio.Event()
+
+    class ReplayTTS(MockTTS):
+        async def synthesize(self, text):
+            # 100 bytes per character. Only the first word of the replay reaches the caller.
+            if text == "Your order has shipped.":
+                yield b"\x00\x01" * 250
+                if stop == "fail":
+                    raise RuntimeError("replay failed")
+                ready.set()
+                await release.wait()
+                return
+            yield b"\x00\x01" * (50 * len(text))
+
+    tracker = FakePlaybackTracker()
+    model = TestModel(responses=["Checking. Your order has shipped."])
+    agent = Agent(name="desk", model=model, tracing_provider=InMemoryTracingProvider)
+    session = VoiceSession(agent, MockSTT(), ReplayTTS(), playback_tracker=tracker, turn_detector="heuristic")
+    monkeypatch.setattr(session, f"_{source}_pending_bytes", lambda: pending)
+    await session._run_turn("Where is it?")
+    tracker.playing, tracker.played = True, pending + 1000  # Through "Checking. "
+    await session.interrupt()
+    tracker.playing = False
+    await session._begin_user_turn("Yeah.", replace_user_entry=False)
+    if stop == "interrupt":
+        try:
+            await asyncio.wait_for(ready.wait(), timeout=3)
+            tracker.played += 500
+            await session.interrupt()
+        finally:
+            release.set()
+    else:
+        await session._speech.tail
+
+    root = session._last_run_context.root_span()
+    assert [entry.text for entry in session.transcript if entry.role == "assistant"] == ["Checking.", "Your"]
+    assert root.memory[-1].collect_text() == root.output.collect_text() == "Checking. Your"
+
+
 def test_filler_alone_cannot_predict_the_duration_of_silent_speech():
     segments = [("", 900), ("Your order has shipped.", 0)]
-    tail = UnheardTail.from_playback(segments, "", finished=True, remaining_bytes=900)
+    _, tail = UnheardTail.split(segments, 0, finished=True)
     assert tail.replayed_prefix(500, emitted=500, complete=False) == ""
     assert tail.replayed_prefix(500, emitted=2300, complete=True) == "Your"
 
