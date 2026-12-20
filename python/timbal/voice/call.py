@@ -23,9 +23,10 @@ import json
 from typing import Any
 
 import structlog
+from pydantic import BaseModel
 
 from ..core.voice_context import CALL_TOKEN_HEADER, CURRENT_VOICE_SESSION, CallControl, get_call_control
-from ..state import get_run_context
+from ..state import get_parent_call_id, get_run_context
 
 logger = structlog.get_logger("timbal.voice.call")
 
@@ -59,17 +60,33 @@ def call_context() -> dict[str, Any]:
     return {}
 
 
-def current_call_control(agent: Any = None) -> CallControl | None:
-    """The running call's control handle: from the ``/stream`` turn, or from the voice session.
+def _owns_outcome(agent: Any, session: Any) -> bool:
+    """Select one reporter from the endpoint definition, independent of branch execution order."""
+    if session is not None:
+        return getattr(session, "agent", None) is agent
+    ctx = get_run_context()
+    root = ctx.root_span() if ctx is not None else None
+    if root is None:  # Tool resolution before the first turn.
+        return "." not in agent._path
+    if root.runnable is agent:
+        return True
 
-    When ``agent`` is given, sub-agents (``"." in agent._path``) and internal
-    session helpers (``voice_greeting``, ``voice_filler``, ``voice_user_idle``)
-    are excluded so only the root call agent gets ``report_call_outcome``.
-    """
-    if agent is not None and "." in getattr(agent, "_path", ""):
-        return None
+    from ..core import Agent, Workflow
+
+    workflow = root.runnable
+    if not isinstance(workflow, Workflow) or get_parent_call_id() != root.call_id:
+        return False
+    if workflow.call_outcome_agent is not None:
+        return workflow._steps.get(workflow.call_outcome_agent) is agent
+    return workflow._steps.get(agent.name) is agent and not any(
+        isinstance(step, Agent) and step is not agent for step in workflow._steps.values()
+    )
+
+
+def current_call_control(agent: Any = None) -> CallControl | None:
+    """Return the call handle, optionally restricted to its reporting agent."""
     session = CURRENT_VOICE_SESSION.get()
-    if agent is not None and session is not None and getattr(session, "agent", agent) is not agent:
+    if agent is not None and not _owns_outcome(agent, session):
         return None
     return get_call_control() or getattr(session, "call_control", None)
 
@@ -129,10 +146,12 @@ def _error_detail(response: Any) -> str:
     return json.dumps(body)[:500]
 
 
+class ReportCallOutcomeParams(BaseModel, extra="allow"):
+    """All calls accept keyword arguments. The platform validates each call against its own schema."""
+
+
 def report_call_outcome_tool(control: CallControl) -> Any:
     """A tool whose parameters are the call's outcome schema; it posts the report to the platform."""
-    from pydantic import ConfigDict, create_model
-
     from ..core.tool import Tool
 
     async def report_call_outcome(**outcome: Any) -> str:
@@ -143,8 +162,7 @@ def report_call_outcome_tool(control: CallControl) -> Any:
         description=REPORT_CALL_OUTCOME_DESCRIPTION,
         handler=report_call_outcome,
     )
-    # The schema comes from the call, not from the handler's signature.
-    tool.__dict__["params_model"] = create_model("ReportCallOutcomeParams", __config__=ConfigDict(extra="allow"))
+    tool.__dict__["params_model"] = ReportCallOutcomeParams
     schema = dict(control.outcome_schema or {})
     schema.setdefault("properties", {})
     tool.__dict__["params_model_schema"] = schema

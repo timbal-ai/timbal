@@ -190,7 +190,15 @@ agent = Agent(name="receptionist", model="openai/gpt-5.4-mini", system_prompt=sy
 
 The context arrives before the first turn. Besides your keys it carries `call_id`, `direction`, `from` and `to` as dialled, and the direction-independent `user_number` (the person on the line) and `agent_number` (your line). `from` and `to` follow the call's direction; use `user_number` and `agent_number` for roles.
 
-When the call was started with an outcome schema, the voice agent gets one more tool, `report_call_outcome`, whose parameters are that schema. Only the root `Agent` of the voice workforce gets this tool; sub-agents don't. The agent should call it as soon as the answer is clear and before saying goodbye or transferring. A rejected report returns the invalid fields so the model can correct them; a later report replaces an earlier one until the call is final. If no valid report arrives, the result is `outcome_status="unavailable"`.
+When the call starts with an outcome schema, the voice agent gets a `report_call_outcome` tool with that schema.
+A root `Agent` reports its own outcome. If a `Workflow` handles the call through `/stream`, its sole direct
+agent step gets the tool automatically. With several direct agents, name the reporting step on the workflow,
+for example `Workflow(name="reception", call_outcome_agent="receptionist")`.
+If the choice is ambiguous, missing or skipped, no other agent takes over. Sub-agents never get the built-in tool.
+
+Report as soon as the answer is clear, before saying goodbye or transferring. A rejected report returns the
+invalid fields so the model can correct them. A later report replaces an earlier one until the call is final.
+If no valid report arrives, the result is `outcome_status="unavailable"`.
 
 On calls where the platform runs the audio, the agent can also use [BridgeCall](/voice/tools) to hand
 the caller to a person. Both tools use the same per-call handle. The SDK excludes the credential from

@@ -809,6 +809,52 @@ class RunContext(BaseModel):
             and (reason != "approval_required" or "resolution" not in gate)
         )
 
+    def _parent_state_known(self) -> bool:
+        """A fresh turn can follow a local success even when the previous run had tracing disabled."""
+        state = self.__dict__
+        known = state.get("_question_origins")
+        if known is not None and known[0] == self.parent_id:
+            return True
+        return not self._resume_values and state.get("_inherited_parent") == (self.parent_id, "success")
+
+    def _pause_for_root(self) -> tuple[str | None, dict | None]:
+        """A session can be preloaded before the runnable is known. Bind its pause at use time."""
+        saved = self.__dict__.get("_parent_pause")
+        if saved:
+            parent_id, path, origin, calls = saved
+            if parent_id == self.parent_id and path == self.root_span().path:
+                return origin, calls
+        return None, None
+
+    def _publish_pause(self, root: Span) -> None:
+        """Carry the waiting batch and unfinished calls on the root that the next session read will load."""
+        state = self.__dict__
+        batch = state.pop("_pending_batch", None)
+        if batch is not None and batch.parent_id == self.parent_id:
+            batch.publish(root, self._question_origins[1])
+
+        # Keep replay data out of the public output event and off completed turns.
+        origin, previous = self._pause_for_root()
+        if origin and previous is None:
+            # A damaged pause must remain unreadable even if this turn paused before reaching the call.
+            root.metadata = {**root.metadata, "voice_call_root_id": origin, "voice_pause": None}
+            return
+        calls = state.pop("_voice_pause", None)
+        if previous:
+            calls = {**previous, **(calls or {})}
+        if calls and (progress := root.metadata.get("workflow_progress")):
+            completed = progress["completed"]
+            calls = {key: entry for key, entry in calls.items() if any(owner not in completed for owner in entry[0])}
+        if not calls:
+            if origin:
+                root.metadata = {**root.metadata, "pause_origin": origin}
+            return
+        root.metadata = {
+            **root.metadata,
+            "voice_call_root_id": origin or self.id,
+            "voice_pause": {"call_id": root.call_id, "calls": calls},
+        }
+
     def _remember_pauses(self, trace: Trace, root_span: Span) -> None:
         # Re-asking a question on a partial resume must keep its original claim key.
         # A nested call can pause even when its caller handles the pause and returns successfully.
@@ -818,11 +864,16 @@ class RunContext(BaseModel):
         if code == "cancelled" or code is None:
             reason = status.get("reason") if isinstance(status, dict) else getattr(status, "reason", None)
             metadata = root_span.metadata
-            # Re-asking a pending question continues the same run even without a supplied answer.
             if reason in ("input_required", "approval_required"):
-                root = self.root_span()
-                if root is not None and root.path == root_span.path:
-                    root.metadata["resumed"] = True
+                origin = metadata.get("voice_call_root_id")
+                calls = {}
+                if "voice_call_root_id" in metadata or "voice_pause" in metadata:
+                    voice = metadata.get("voice_pause")
+                    valid = origin and isinstance(voice, dict) and voice.get("call_id") == root_span.call_id
+                    records = voice.get("calls") if valid and not metadata.get("trace_truncated") else None
+                    calls = records if isinstance(records, dict) and records else None
+                origin = origin or metadata.get("pause_origin", parent_id)
+                self.__dict__["_parent_pause"] = (parent_id, root_span.path, origin, calls)
             if (
                 code == "cancelled"
                 and reason not in _STOP_REASONS
@@ -835,7 +886,7 @@ class RunContext(BaseModel):
                     code is None and metadata.get("type") == "Tool" and not self._resume_values
                 ):
                     self.__dict__["_uncheckpointed_pause"] = (parent_id, root_span.path, root_span.call_id)
-                elif code is None or self._resume_values or self.__dict__.get("_inherited_parent") != parent_id:
+                elif code is None or self._resume_values or self.__dict__.get("_inherited_parent") != (parent_id, code):
                     # An unfinished root can hide completed work. A denial ends only the original run.
                     stop = reason if reason in _STOP_REASONS else "workflow_resume_unavailable"
                     self.__dict__["_stopped_parent"] = (parent_id, root_span.path, stop)

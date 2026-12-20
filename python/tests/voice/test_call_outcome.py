@@ -7,7 +7,7 @@ from types import SimpleNamespace
 
 import httpx
 import pytest
-from timbal import Agent
+from timbal import Agent, Workflow
 from timbal.core.test_model import TestModel
 from timbal.server.livekit_call_control import LivekitCallControl
 from timbal.state import RunContext, set_run_context
@@ -109,9 +109,11 @@ class TestWireContext:
             return {"status": "bridged"}
 
         monkeypatch.setattr(bridge_call, "_ask_platform", bridge)
+        agent = Agent(name="caller", model=TestModel(responses=["ok"]))
+        tools, _ = await agent._resolve_tools(0)
+        assert [tool.name for tool in tools] == (["report_call_outcome"] if with_schema else [])
         if with_schema:
-            report = current_call_control().report_tool()
-            assert await report.handler(outcome="confirmed") == "Outcome recorded."
+            assert await tools[0].handler(outcome="confirmed") == "Outcome recorded."
         result = await BridgeCall(destinations={"desk": {"to": "9800"}}).handler(destination="desk")
         assert result["status"] == "bridged"
         assert requests == [(f"https://api.timbal.ai/call-control/{call_id}", token, "9800")]
@@ -179,8 +181,8 @@ class TestReportCallOutcome:
         assert "Do not report again" in await control.report_tool().handler(outcome="confirmed")
         assert platform.requests == []
 
-    @pytest.mark.asyncio
-    async def test_agent_reports_corrects_and_never_traces_the_token(self, platform):
+    @pytest.mark.parametrize("as_step", [False, True])
+    async def test_agent_reports_corrects_and_never_traces_the_token(self, platform, as_step):
         call_id, token = platform.seed(SCHEMA)
         seen_prompts: list[str] = []
 
@@ -203,12 +205,14 @@ class TestReportCallOutcome:
         )
         ctx = RunContext.model_validate(_wire(call_id, token))
         set_run_context(ctx)
-        events = [e async for e in agent(prompt="Sí, puedo ir")]
+        endpoint = Workflow(name="reception").step(agent) if as_step else agent
+        events = [e async for e in endpoint(prompt="Sí, puedo ir")]
         final = events[-1]
         assert final.status.code == "success", final.error
 
         assert seen_prompts and seen_prompts[0] == "You call Ada at +34600000001 about 2026-11-02T10:00."
         reports = [e for e in events if isinstance(e, OutputEvent) and e.path.endswith("report_call_outcome")]
+        assert len(reports) == 2
         assert "rejected" in reports[0].output and "/outcome" in reports[0].output
         assert reports[1].output == "Outcome recorded."
         assert platform.calls[call_id]["outcome"] == {"outcome": "confirmed", "note": "Viene el lunes"}
@@ -216,6 +220,52 @@ class TestReportCallOutcome:
         dumped = json.dumps(ctx._trace.model_dump(), default=str)
         assert token not in dumped
         assert "report_call_outcome" in dumped
+
+    @pytest.mark.parametrize(
+        "owner, expected", [(None, None), ("helper", "declined"), ("caller", "confirmed"), ("missing", None)]
+    )
+    async def test_only_the_named_agent_can_report_in_a_multi_agent_workflow(self, platform, owner, expected):
+        call_id, token = platform.seed(SCHEMA)
+        set_run_context(RunContext.model_validate(_wire(call_id, token)))
+        workflow = Workflow(name="reception", call_outcome_agent=owner)
+        for name, result in (("helper", "declined"), ("caller", "confirmed")):
+            model = TestModel(responses=[_report(name, outcome=result), "ok"])
+            workflow.step(Agent(name=name, model=model), prompt="yes")
+
+        final = await workflow().collect()
+        assert final.status.code == "success", final.error
+        assert platform.requests == ([("POST", f"/call-control/{call_id}/result")] if expected else [])
+        assert platform.calls[call_id]["outcome"] == ({"outcome": expected} if expected else None)
+
+    async def test_workflow_reporter_obeys_read_only_policy(self, platform):
+        call_id, token = platform.seed(SCHEMA)
+        ctx = RunContext.model_validate(_wire(call_id, token))
+        ctx._tool_policy = "read_only"
+        set_run_context(ctx)
+        caller = Agent(name="caller", model=TestModel(responses=[_report("t1", outcome="confirmed"), "ok"]))
+        final = await Workflow(name="reception").step(caller, prompt="yes")().collect()
+        assert final.status.code == "success", final.error
+        assert platform.requests == []
+
+    async def test_workflow_caller_cannot_delegate_reporting_to_a_subagent(self, platform):
+        call_id, token = platform.seed(SCHEMA)
+        set_run_context(RunContext.model_validate(_wire(call_id, token)))
+        helper = Agent(name="helper", model=TestModel(responses=[_report("wrong", outcome="declined"), "ok"]))
+        delegate = Message(
+            role="assistant",
+            content=[ToolUseContent(id="ask", name="helper", input={"prompt": "check availability"})],
+            stop_reason="tool_use",
+        )
+        caller = Agent(
+            name="caller",
+            tools=[helper],
+            model=TestModel(responses=[delegate, _report("right", outcome="confirmed"), "ok"]),
+        )
+        final = await Workflow(name="reception").step(caller, prompt="yes")().collect()
+        assert final.status.code == "success", final.error
+        assert helper.model.call_count > 0
+        assert platform.requests == [("POST", f"/call-control/{call_id}/result")]
+        assert platform.calls[call_id]["outcome"] == {"outcome": "confirmed"}
 
     def test_no_tool_without_an_outcome_schema(self):
         set_run_context(RunContext.model_validate(_wire("call_1", "t", schema=None)))
@@ -243,6 +293,8 @@ class TestReportCallOutcome:
         control = CallControl(url="https://x/calls/1", token="t", outcome_schema=SCHEMA)
         tool = control.report_tool()
         assert tool is not control.report_tool(), "fresh Tool instance per call so nest() never mutates shared state"
+        other = CallControl(url="https://x/calls/2", token="u", outcome_schema={"type": "object"}).report_tool()
+        assert other.anthropic_schema["input_schema"]["properties"] == {}
         assert tool.anthropic_schema["input_schema"]["properties"]["outcome"]["enum"] == [
             "confirmed",
             "declined",

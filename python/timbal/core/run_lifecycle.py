@@ -62,7 +62,7 @@ def _fork(runnable: Runnable, source: RunContext, parent_id: str | None, caller:
     )
     if finished and not parent_id:
         # Continuing a session without an explicit parent is distinct from retrying a stopped workflow.
-        ctx.__dict__["_inherited_parent"] = source.id
+        ctx.__dict__["_inherited_parent"] = (source.id, getattr(root.status, "code", None))
     if caller is None:
         return ctx
     # A background tool can outlive its run. Its policy still applies, but a consumer
@@ -277,12 +277,11 @@ class Invocation:
         if control is not None and not detached:
             control.unregister(span.call_id)
         now = int(time.time() * 1000)
+        metadata = span.metadata
         if not detached:
             span.t1 = now
             if self.parent_id is None and getattr(span.status, "reason", None) in PAUSE_REASONS:
-                batch = ctx.__dict__.pop("_pending_batch", None)
-                if batch is not None and batch.parent_id == ctx.parent_id:
-                    batch.publish(span, ctx._question_origins[1])
+                ctx._publish_pause(span)
         event = OutputEvent(
             run_id=ctx.id,
             parent_run_id=ctx.parent_id,
@@ -296,7 +295,7 @@ class Invocation:
             t0=span.t0,
             t1=now,
             usage=span.usage,
-            metadata={**span.metadata, "background_handoff": True} if detached else span.metadata,
+            metadata={**metadata, "background_handoff": True} if detached else metadata,
         )
         event._input_dump = span._input_dump
         interrupted = False

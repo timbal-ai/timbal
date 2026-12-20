@@ -31,12 +31,10 @@ platform. This module only speaks the platform contract:
 
 from __future__ import annotations
 
-import asyncio
 import hashlib
 import json
 import os
 import re
-from collections.abc import AsyncIterator
 from copy import deepcopy
 from datetime import datetime
 from functools import lru_cache
@@ -62,9 +60,6 @@ MAX_CONTEXT_KEYS = 64
 MAX_JSON_BYTES = 16 * 1024
 
 _CONTEXT_KEY = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
-_SPAN_METADATA_KEY = "voice_calls"
-_SPAN_RESULTS_METADATA_KEY = "voice_call_results"
-_ROOT_METADATA_KEY = "voice_call_root_id"
 
 
 class VoiceCallError(PlatformError):
@@ -221,83 +216,37 @@ def _check_schema(encoded: bytes) -> None:
         raise ValueError(f"outcome schema is not a valid JSON Schema: {exc.message}") from exc
 
 
-def _is_replay(ctx: Any) -> bool:
+def _replay(ctx: Any, span: Any, key: str) -> dict[str, Any] | None:
+    """Only the previous pause can supply a replay. New calls still use platform idempotency."""
     if not ctx.parent_id:
-        return False
-    root = ctx.root_span()
-    return bool(ctx._resume_values or (root and root.metadata.get("resumed")))
-
-
-def _unknown_root(run_id: str, why: str) -> VoiceCallError:
-    return VoiceCallError(
-        f"Cannot derive the voice call's idempotency key: {why} (run {run_id} of this resume chain). "
-        "Nothing was dialled. Retry the resume once the trace is readable, or pass idempotency_key=."
-    )
-
-
-async def _resume_chain(ctx: Any) -> AsyncIterator[tuple[str, Any]]:
-    """Only for handlers that run again. Separate workflow steps already restore their completed outputs.
-
-    Parallel starts and waits share one lazy read per ancestor. Stop at a new conversation turn.
-    """
-    if not _is_replay(ctx):
-        return
-    if "_voice_call_chain" not in ctx.__dict__:
-        ctx.__dict__["_voice_call_chain"] = asyncio.Lock(), {}
-    lock, traces = ctx.__dict__["_voice_call_chain"]
-    run_id = str(ctx.parent_id)
-    for _ in range(1000):
-        if run_id not in traces:
-            async with lock:
-                if run_id not in traces:
-                    traces[run_id] = await ctx._get_parent_trace(run_id)
-        trace = traces[run_id]
-        if trace is None or trace._root_call_id is None or trace.get(trace._root_call_id) is None:
-            raise _unknown_root(run_id, "its trace could not be loaded")
-        yield run_id, trace
-        if not trace[trace._root_call_id].metadata.get("resumed"):
-            return
-        if not trace.parent_id:
-            raise _unknown_root(run_id, "its trace does not record its parent")
-        run_id = str(trace.parent_id)
-    raise _unknown_root(run_id, "the chain is longer than 1000 runs")
-
-
-async def _root_run_id() -> str:
-    """Keep the original dial identity even across an intermediate pause that never reaches the call."""
-    ctx = get_or_create_run_context()
-    root = ctx.root_span()
-    if root is None:
-        return ctx.id
-    if cached := root.metadata.get(_ROOT_METADATA_KEY):
-        return str(cached)
-    root_id = ctx.id
-    async for run_id, trace in _resume_chain(ctx):
-        root_id = run_id
-        if stamp := trace[trace._root_call_id].metadata.get(_ROOT_METADATA_KEY):
-            root_id = str(stamp)
-            break
-    root.metadata[_ROOT_METADATA_KEY] = root_id
-    return root_id
-
-
-async def _from_resume_chain(metadata_key: str, record_key: str) -> dict[str, Any] | None:
-    """The nearest record under ``metadata_key[record_key]`` on any span of an earlier run in this chain.
-
-    A link that cannot be read ends the search: the start then goes to the
-    platform, which dedupes by idempotency key.
-    """
-    ctx = get_or_create_run_context()
-    try:
-        async for _, trace in _resume_chain(ctx):
-            for span in trace.values():
-                records = (getattr(span, "metadata", None) or {}).get(metadata_key)
-                record = records.get(record_key) if isinstance(records, dict) else None
-                if isinstance(record, dict):
-                    return record
-    except VoiceCallError:
         return None
-    return None
+    origin, previous = ctx._pause_for_root()
+    if not origin:
+        if ctx._resume_values or not ctx._parent_state_known():
+            raise VoiceCallError("Cannot verify the parent pause. Nothing was dialled. Retry with a readable parent.")
+        return None
+    if previous is None:
+        raise VoiceCallError("The stored voice pause has changed. Nothing was dialled.")
+    if key not in previous:
+        return None
+    owners, record = previous[key]
+    if span.parent_call_id is not None:
+        _remember_call(ctx, span, key, record, owners)
+    return record
+
+
+def _remember_call(ctx: Any, span: Any, key: str, record: dict, previous_owners: list[str] | None = None) -> None:
+    # Siblings can share one business key. Step names survive a resume.
+    while span.parent_call_id is not None and span.parent_call_id != ctx._trace._root_call_id:
+        span = ctx.parent_of(span)
+    owner = span.runnable.name
+    if previous_owners and owner in previous_owners:
+        return
+    calls = ctx.__dict__.setdefault("_voice_pause", {})
+    owners = calls[key][0] if key in calls else previous_owners or []
+    if owner not in owners:
+        owners = [*owners, owner]
+    calls[key] = [owners, record]
 
 
 def _current_span() -> Any:
@@ -325,8 +274,8 @@ async def default_idempotency_key(attempt: int = 0) -> str:
     site = f"{path}\0{tool_call_id or ''}"
     occurrence = counters.get(site, 0)
     counters[site] = occurrence + 1
-    root_id = await _root_run_id()
-    raw = "\0".join([root_id, path, tool_call_id or "", str(occurrence), str(attempt)])
+    origin = ctx._pause_for_root()[0] if span is not None else None
+    raw = "\0".join([origin or ctx.id, path, tool_call_id or "", str(occurrence), str(attempt)])
     return hashlib.sha256(raw.encode()).hexdigest()
 
 
@@ -376,40 +325,8 @@ def _dial_fingerprint(
 
 
 def _scoped(org: str, project: str, key: str) -> str:
-    """Span-metadata key for a call record: calls in another org or project never match."""
+    """Calls in another org or project never match."""
     return f"{org}/{project}/{key}"
-
-
-async def _replayed_from_parent(org: str, project: str, key: str, fingerprint: list[Any]) -> dict[str, Any] | None:
-    """The call an earlier run in this resume chain already started with ``key`` in this org and project."""
-    record = await _from_resume_chain(_SPAN_METADATA_KEY, _scoped(org, project, key))
-    if not (record and record.get("id") and record.get("org_id") == org and record.get("project_id") == project):
-        return None
-    stored_fp = record.get("fingerprint")
-    if isinstance(stored_fp, list) and stored_fp != fingerprint:
-        raise IdempotencyKeyReused(
-            "Starting the voice call failed: the idempotency key was already used for a different dial "
-            "(workforce, rev, to, from, trunk or greeting). Use a new key or bump attempt=.",
-            status_code=422,
-        )
-    return {k: v for k, v in record.items() if k != "fingerprint"}
-
-
-def _record_on_span(call: VoiceCall, fingerprint: list[Any]) -> None:
-    span = _current_span()
-    if span is None:
-        return
-    records = span.metadata.setdefault(_SPAN_METADATA_KEY, {})
-    records[_scoped(call.org_id, call.project_id, call.idempotency_key)] = {
-        "id": call.id,
-        "status": call.status,
-        "workforce": call.workforce,
-        "org_id": call.org_id,
-        "project_id": call.project_id,
-        "rev": call.rev,
-        "idempotency_key": call.idempotency_key,
-        "fingerprint": fingerprint,
-    }
 
 
 def _platform_error(exc: PlatformError, action: str, *, starting: bool = False) -> VoiceCallError:
@@ -466,11 +383,19 @@ async def start_voice_call(
     key = idempotency_key or await default_idempotency_key(attempt)
     fingerprint = _dial_fingerprint(workforce, rev, to, from_number, trunk, greeting)
 
-    prior = await _replayed_from_parent(org, project, key, fingerprint)
-    if prior is not None:
-        call = VoiceCall(**{**prior, "replayed": True})
+    ctx = get_or_create_run_context()
+    span = _current_span()
+    record_key = "start:" + _scoped(org, project, key)
+    if span is not None and (prior := _replay(ctx, span, record_key)) is not None:
+        if prior["fingerprint"] != fingerprint:
+            raise IdempotencyKeyReused(
+                "Starting the voice call failed: the idempotency key was already used for a different dial "
+                "(workforce, rev, to, from, trunk or greeting). Use a new key or bump attempt=.",
+                status_code=422,
+            )
+        call = VoiceCall.model_validate(prior["call"])
+        call.replayed = True
         call._outcome_model = outcome_model
-        _record_on_span(call, fingerprint)
         return call
 
     # Only a new start needs a request body. A replay already has the accepted call and its schema.
@@ -487,7 +412,6 @@ async def start_voice_call(
         body["context"] = body_context
     if schema is not None:
         body["outcome_schema"] = schema
-    ctx = get_or_create_run_context()
     subject = _subject()
     app_id = (subject.app_id if subject else None) or os.environ.get("TIMBAL_APP_ID")
     origin = {"run_id": ctx.id, **({"app_id": app_id} if app_id else {})}
@@ -524,7 +448,9 @@ async def start_voice_call(
         replayed=replayed,
     )
     call._outcome_model = outcome_model
-    _record_on_span(call, fingerprint)
+    if span is not None:
+        record = {"call": call.model_dump(exclude={"replayed"}), "fingerprint": fingerprint}
+        _remember_call(ctx, span, record_key, record)
     logger.info("voice_call_started", call_id=call.id, workforce=workforce, replayed=replayed)
     return call
 
@@ -594,12 +520,6 @@ async def cancel_voice_call(call: VoiceCall | dict[str, Any]) -> VoiceCallResult
     return _result(body, handle, handle._outcome_model)
 
 
-async def _replayed_result_from_parent(call: VoiceCall) -> dict[str, Any] | None:
-    """The final result an earlier run in this resume chain already received for ``call``."""
-    view = await _from_resume_chain(_SPAN_RESULTS_METADATA_KEY, _scoped(call.org_id, call.project_id, call.id))
-    return view if view and view.get("finalized_at") is not None else None
-
-
 async def wait_for_voice_call(
     call: VoiceCall | dict[str, Any],
     *,
@@ -632,20 +552,23 @@ async def wait_for_voice_call(
             raise VoiceCallError(f"Resumed with call {handle.id} before its result was final.")
         return view, result
 
+    record_key = "result:" + _scoped(handle.org_id, handle.project_id, handle.id)
+    prior = _replay(ctx, span, record_key)
     interaction_id, answer = _resume_answer(ctx, payload, validate)
     if answer is _UNANSWERED:
         # A partial resume may have answered a sibling. Keep the original question pending,
         # even if a status read would now find the call final and skip the claim.
         if ctx.parent_id and ctx._question_origin(interaction_id) is not None:
             raise Suspend(interaction_id, payload, VOICE_CALL_KIND)
-        prior = await _replayed_result_from_parent(handle)
-        answer = validate(prior) if prior else validate(await _read_view(handle), require_final=False)
+        if prior is not None:
+            # A caller may mutate the result. Never share the stored view with another resume.
+            return validate(to_jsonable_python(prior))[1]
+        answer = validate(await _read_view(handle), require_final=False)
     view, result = answer
     if not result.is_final:
         if ctx._tracing_provider is None:
             logger.warning("voice_call_wait_untraced", call_id=handle.id)
         raise Suspend(interaction_id, payload, VOICE_CALL_KIND)
     # Snapshot the wire input. A typed outcome's serializer or aliases can produce a different shape.
-    results = span.metadata.setdefault(_SPAN_RESULTS_METADATA_KEY, {})
-    results[_scoped(handle.org_id, handle.project_id, handle.id)] = to_jsonable_python(view)
+    _remember_call(ctx, span, record_key, to_jsonable_python(view))
     return result

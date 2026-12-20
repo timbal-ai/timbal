@@ -24,7 +24,7 @@ from .tool import Tool
 from .tool_calls import StepProviders
 from .tool_result_offload import ToolResultLimit
 from .tool_set import ToolSet
-from .voice_context import CURRENT_VOICE_SESSION
+from .voice_context import CURRENT_VOICE_SESSION, raw_outcome_schema
 
 if TYPE_CHECKING:
     from .agent import Agent, _AgentTurn
@@ -202,8 +202,9 @@ async def resolve_catalog(
 
     session = CURRENT_VOICE_SESSION.get()
     run_context = get_run_context()
-    # Resolve before policy, and leave the voice package unloaded for ordinary agents.
-    if (run_context is not None and run_context.call_control is not None) or (
+    # Bridge-only calls need no reporting tool. Resolve before policy just like other built-ins.
+    call = run_context.call_control if run_context is not None else None
+    if (call is not None and raw_outcome_schema(call)) or (
         session is not None and getattr(session, "call_control", None) is not None
     ):
         from ..voice.call import REPORT_CALL_OUTCOME, current_call_control

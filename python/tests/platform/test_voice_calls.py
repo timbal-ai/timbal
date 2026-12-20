@@ -24,7 +24,7 @@ from timbal.platform.voice_calls import (
     start_voice_call,
     wait_for_voice_call,
 )
-from timbal.state import get_run_context
+from timbal.state import RunContext, get_run_context, set_run_context
 from timbal.state.config import PlatformAuth, PlatformAuthType, PlatformConfig, PlatformSubject
 from timbal.state.tracing.providers.in_memory import InMemoryTracingProvider
 from timbal.state.tracing.providers.jsonl import JsonlTracingProvider
@@ -135,6 +135,7 @@ class TestStart:
         assert platform.dials == 1
         assert first.id == second.id
         assert second.replayed is True
+        assert len(platform.posts) == 2, "independent triggers rely on platform idempotency"
 
     @pytest.mark.asyncio
     async def test_ambiguous_start_retries_with_the_same_key_and_gets_the_original(self, platform):
@@ -298,26 +299,22 @@ class TestWaitAndResume:
         assert platform.gets == ["call_1", "call_2"]
         assert len(platform.posts) == platform.dials == 2
 
-    @staticmethod
-    def _two_calls_tool(name: str, prov) -> Tool:
+    @pytest.mark.parametrize("key", [None, "appt:9"])
+    async def test_unreadable_parent_trace_fails_before_dialing(self, platform, jsonl, tmp_path, key):
         async def two_calls() -> list[str]:
-            first = await start_voice_call("receptionist", "+34600000001")
+            first = await start_voice_call("receptionist", "+34600000001", idempotency_key=key)
             a = await wait_for_voice_call(first)
             second = await start_voice_call("receptionist", "+34600000002")
             b = await wait_for_voice_call(second)
             return [a.status, b.status]
 
-        return Tool(name=name, handler=two_calls, tracing_provider=prov)
-
-    @pytest.mark.asyncio
-    async def test_unreadable_parent_trace_fails_before_dialing(self, platform, jsonl, tmp_path):
-        tool = self._two_calls_tool("two_calls_lost_parent", jsonl)
+        tool = Tool(name="two_calls_lost_parent", handler=two_calls, tracing_provider=jsonl)
         out1, i1 = await _run(tool)
         out2, i2 = await _run(tool, parent_id=out1.run_id, resume={i1[0].interaction_id: platform.finish("call_1")})
         assert i2[0].payload == {"call_id": "call_2"}
         posts = len(platform.posts)
 
-        # The immediate parent's trace is gone: the chain root cannot be established.
+        # Without the current pause the handler cannot safely start either call.
         path = tmp_path / "traces.jsonl"
         kept = [line for line in path.read_text().splitlines() if json.loads(line)["run_id"] != out2.run_id]
         path.write_text("\n".join(kept) + "\n")
@@ -327,12 +324,16 @@ class TestWaitAndResume:
         assert out3.status.code == "error"
         assert "Nothing was dialled" in str(out3.error)
         assert not i3
-        assert len(platform.posts) == posts, "no start request when the root run is unknown"
+        assert len(platform.posts) == posts
         assert platform.dials == 2
 
-    @pytest.mark.asyncio
-    async def test_parent_trace_read_failure_fails_before_dialing(self, platform, jsonl, monkeypatch):
-        tool = self._two_calls_tool("two_calls_flaky_provider", jsonl)
+    @pytest.mark.parametrize("key", [None, "appt:9"])
+    async def test_reuses_strict_parent_read_after_transient_failure(self, platform, jsonl, monkeypatch, key):
+        async def start_and_wait() -> str:
+            call = await start_voice_call("receptionist", "+34600000001", idempotency_key=key)
+            return (await wait_for_voice_call(call)).status
+
+        tool = Tool(name="flaky_provider", handler=start_and_wait, tracing_provider=jsonl)
         out1, i1 = await _run(tool)
         posts = len(platform.posts)
 
@@ -341,38 +342,14 @@ class TestWaitAndResume:
 
         monkeypatch.setattr(jsonl, "get", classmethod(unavailable))
         out2, _ = await _run(tool, parent_id=out1.run_id, resume={i1[0].interaction_id: platform.finish("call_1")})
-        assert out2.status.code == "error"
-        assert "Nothing was dialled" in str(out2.error)
+        # The common resume path recovered the pause through get_strict. No second lookup is needed.
+        assert out2.status.code == "success", out2.error
+        assert out2.output == "completed"
         assert len(platform.posts) == posts
         assert platform.dials == 1
 
     @pytest.mark.asyncio
-    async def test_root_is_found_through_a_resume_that_never_reached_the_call(self, platform, jsonl):
-        from timbal.state import suspend
-
-        runs = iter(range(10))
-
-        async def flaky() -> str:
-            # The second run asks something first and never reaches the call (an LLM may branch like this).
-            if next(runs) == 1:
-                suspend({"question": "still want the call?"}, kind="ask")
-            call = await start_voice_call("receptionist", "+34600000001")
-            return (await wait_for_voice_call(call)).status
-
-        tool = Tool(name="flaky_chain", handler=flaky, tracing_provider=jsonl)
-        out1, i1 = await _run(tool)
-        assert i1[0].payload == {"call_id": "call_1"}
-        out2, i2 = await _run(tool, parent_id=out1.run_id, resume={i1[0].interaction_id: platform.finish("call_1")})
-        assert out2.status.reason == "input_required"
-        assert i2[0].payload == {"question": "still want the call?"}
-        out3, _ = await _run(tool, parent_id=out2.run_id, resume={i2[0].interaction_id: True})
-        assert out3.status.code == "success", out3.error
-        assert out3.output == "completed"
-        assert platform.dials == 1, "the third run derives the first run's key and gets the same call back"
-        assert len(platform.posts) == 1, "the call is replayed from the first run's trace, not started again"
-
-    @pytest.mark.asyncio
-    async def test_parallel_starts_on_resume_walk_the_chain_once(self, platform, jsonl, monkeypatch):
+    async def test_parallel_starts_need_only_the_current_pause(self, platform, jsonl, monkeypatch):
         import asyncio
 
         from timbal.state import suspend
@@ -397,20 +374,19 @@ class TestWaitAndResume:
         loads: list[str] = []
         original = jsonl.get
 
-        async def slow_get(_cls, run_context):
+        async def count_get(_cls, run_context):
             loads.append(str(run_context.parent_id))
-            await asyncio.sleep(0.01)  # both starts wait on the same link
             return await original(run_context)
 
-        monkeypatch.setattr(jsonl, "get", classmethod(slow_get))
+        monkeypatch.setattr(jsonl, "get", classmethod(count_get))
         out3, _ = await _run(tool, parent_id=out2.run_id, resume={i2[0].interaction_id: True})
         assert out3.status.code == "success", out3.error
         assert sorted(out3.output) == ["call_1", "call_2"]
-        assert loads.count(out1.run_id) == 1, "the grandparent is loaded once, not once per parallel start"
+        assert loads == [out2.run_id]
         assert len({p["key"] for p in platform.posts}) == 2
 
-    @pytest.mark.asyncio
-    async def test_replay_finds_the_call_on_an_ancestor_after_a_revision_change(self, platform, jsonl, monkeypatch):
+    @pytest.mark.parametrize("key", [None, "appt:9"])
+    async def test_second_pause_keeps_call_without_its_ancestor(self, platform, trace_store, monkeypatch, key):
         from timbal.state import suspend
 
         monkeypatch.setenv("TIMBAL_PROJECT_REV", "rev-a")
@@ -419,16 +395,23 @@ class TestWaitAndResume:
         async def flaky() -> str:
             if next(runs) == 1:
                 suspend({"question": "still want the call?"}, kind="ask")
-            call = await start_voice_call("receptionist", "+34600000001", idempotency_key="appt:9")
+            call = await start_voice_call("receptionist", "+34600000001", idempotency_key=key)
             return (await wait_for_voice_call(call)).status
 
-        tool = Tool(name="flaky_chain_rev", handler=flaky, tracing_provider=jsonl)
+        tool = Tool(name="flaky_chain_rev", handler=flaky, tracing_provider=trace_store)
         out1, i1 = await _run(tool)
         out2, i2 = await _run(tool, parent_id=out1.run_id, resume={i1[0].interaction_id: platform.finish("call_1")})
         assert i2[0].payload == {"question": "still want the call?"}
 
-        # A new ambient revision would make the platform reject the key (its fingerprint pins rev),
-        # so the call must come from the first run's trace, two runs up.
+        # The first trace has expired. The second pause must stand on its own, even across a deploy.
+        original = trace_store.get
+
+        async def latest_only(_cls, ctx):
+            if ctx.parent_id != out2.run_id:
+                pytest.fail("Replay reached past the current pause")
+            return await original(ctx)
+
+        monkeypatch.setattr(trace_store, "get", classmethod(latest_only))
         monkeypatch.setenv("TIMBAL_PROJECT_REV", "rev-b")
         out3, _ = await _run(tool, parent_id=out2.run_id, resume={i2[0].interaction_id: True})
         assert out3.status.code == "success", out3.error
@@ -452,20 +435,111 @@ class TestWaitAndResume:
         assert out2.status.code == "error"
         assert "already used for a different dial" in str(out2.error)
 
-    @pytest.mark.asyncio
-    async def test_ambient_revision_change_across_resume_does_not_reject_replay(self, platform, jsonl, monkeypatch):
+    @pytest.mark.parametrize("key", [None, "appt:1"])
+    async def test_combined_handler_replays_from_projected_root(self, platform, monkeypatch, key):
+        from timbal.state.tracing.providers.base import TracingProvider
+        from timbal.state.tracing.trace import Trace
+
+        reads, stored = [], {}
+
+        class Projected(TracingProvider):
+            # As on the platform, external coordination handles claims. select=resume omits tool spans.
+            @classmethod
+            async def get(cls, ctx):
+                reads.append(ctx.parent_id)
+                return Trace([stored[ctx.parent_id]])
+
+            @classmethod
+            async def _store(cls, ctx):
+                stored[ctx.id] = ctx.root_span().model_dump()
+
         monkeypatch.setenv("TIMBAL_PROJECT_REV", "rev-a")
         effects: list[str] = []
-        wf = _reminder_workflow(jsonl, effects)
+        wf = _reminder_workflow(Projected, effects, key=key)
         out1, interactions = await _run(wf)
         assert out1.status.reason == "input_required"
+        assert "voice_pause" not in out1.metadata
 
         monkeypatch.setenv("TIMBAL_PROJECT_REV", "rev-b")
         view = platform.finish("call_1", outcome={"outcome": "confirmed"})
         out2, _ = await _run(wf, parent_id=out1.run_id, resume={interactions[0].interaction_id: view})
         assert out2.status.code == "success", out2.error
         assert effects == ["confirmed"]
+        assert len(platform.posts) == platform.dials == 1
+        assert platform.gets == ["call_1"]
+        assert reads == [out1.run_id]
+        assert "voice_pause" not in stored[out2.run_id]["metadata"]
+
+    @pytest.mark.parametrize("trace_next", [False, True])
+    @pytest.mark.parametrize("workflow", [False, True])
+    async def test_independent_start_after_untraced_success(self, platform, jsonl, trace_next, workflow):
+        async def place(key: str) -> str:
+            return (await start_voice_call("receptionist", "+34600000001", idempotency_key=key)).id
+
+        first, _ = await _run(Tool(name="place", handler=place, tracing_provider=None), key="first")
+        store = jsonl if trace_next else None
+        tool = Tool(name="place", handler=place, tracing_provider=store)
+        endpoint = Workflow(name="outbound", tracing_provider=store).step(tool) if workflow else tool
+        second, _ = await _run(endpoint, key="second")
+        assert second.status.code == "success", second.error
+        assert (first.output, second.output) == ("call_1", "call_2")
+        assert len(platform.posts) == platform.dials == 2
+
+    async def test_untraced_pause_is_not_an_independent_start(self, platform):
+        async def place() -> str:
+            call = await start_voice_call("receptionist", "+34600000001")
+            return (await wait_for_voice_call(call)).status
+
+        tool = Tool(name="place", handler=place, tracing_provider=None)
+        first, _ = await _run(tool)
+        assert first.status.reason == "input_required"
+        second, _ = await _run(tool)
+        assert "Nothing was dialled" in str(second.error)
+        assert len(platform.posts) == platform.dials == 1
+
+    async def test_independent_trigger_after_a_resume_still_reaches_the_platform(self, platform, jsonl):
+        async def start():
+            return await start_voice_call("receptionist", "+34600000001", idempotency_key="appt:1")
+
+        async def start_and_wait() -> str:
+            return (await wait_for_voice_call(await start())).status
+
+        tool = Tool(name="reminder", handler=start_and_wait, tracing_provider=jsonl)
+        first, cards = await _run(tool)
+        done, _ = await _run(tool, parent_id=first.run_id, resume={cards[0].interaction_id: platform.finish("call_1")})
+        assert done.status.code == "success", done.error
+        assert len(platform.posts) == 1
+        assert (await start()).id == "call_1"
+        assert len(platform.posts) == 2
         assert platform.dials == 1
+
+    @pytest.mark.parametrize("damage", ["redacted", "truncated", "missing", "missing_origin", "empty"])
+    async def test_damaged_pause_cannot_restart_a_call(self, platform, damage):
+        def redact(value):
+            if isinstance(value, dict):
+                value.pop("voice_pause", None)
+            return value
+
+        provider = InMemoryTracingProvider.configured(_trace_redactor=redact if damage == "redacted" else None)
+        effects = []
+        wf = _reminder_workflow(provider, effects, key=None)
+        first, cards = await _run(wf)
+        saved = provider._storage[first.run_id]
+        metadata = saved[saved._root_call_id].metadata
+        if damage == "truncated":
+            metadata["trace_truncated"] = True
+        elif damage == "missing":
+            del metadata["voice_pause"]
+        elif damage == "missing_origin":
+            del metadata["voice_call_root_id"]
+        elif damage == "empty":
+            metadata["voice_pause"]["calls"].clear()
+        final = platform.finish("call_1", outcome={"outcome": "confirmed"})
+        done, _ = await _run(wf, parent_id=first.run_id, resume={cards[0].interaction_id: final})
+        assert done.status.code == "error"
+        assert "Nothing was dialled" in str(done.error)
+        assert not effects
+        assert len(platform.posts) == platform.dials == 1
 
     @pytest.mark.parametrize("invalid", ["early", "wrong_call", "wrong_type", "pending", "none"])
     async def test_only_one_valid_result_can_claim_the_wait(self, platform, trace_store, invalid):
@@ -492,21 +566,80 @@ class TestWaitAndResume:
         assert effects == ["confirmed"]
         assert platform.dials == 1
 
-    async def test_reopening_a_paused_workflow_keeps_the_call_and_its_original_claim(self, platform, jsonl):
+    @pytest.mark.parametrize("preload", [None, "reopen", "answer"])
+    async def test_reopening_a_paused_workflow_keeps_the_call_and_its_original_claim(
+        self, platform, trace_store, preload
+    ):
+        async def load_session(parent_id):
+            ctx = RunContext(parent_id=parent_id, tracing_provider=trace_store)
+            set_run_context(ctx)
+            await ctx.get_session()
+            assert ctx.root_span() is None
+
         effects = []
-        wf = _reminder_workflow(jsonl, effects, key=None)
+        wf = _reminder_workflow(trace_store, effects, key=None)
         first, cards = await _run(wf)
         final = platform.finish("call_1", outcome={"outcome": "confirmed"})
+        if preload == "reopen":
+            await load_session(first.run_id)
         second, repeated = await _run(wf, parent_id=first.run_id)
         assert second.status.reason == "input_required"
+        assert repeated[0].payload == {"call_id": "call_1"}
         assert repeated[0].interaction_id == cards[0].interaction_id
         answer = {cards[0].interaction_id: final}
+        if preload == "answer":
+            await load_session(second.run_id)
         done, _ = await _run(wf, parent_id=second.run_id, resume=answer)
         duplicate, _ = await _run(wf, parent_id=first.run_id, resume=answer)
         assert done.status.code == "success"
         assert duplicate.status.reason == "interaction_already_claimed"
         assert len(platform.posts) == platform.dials == 1
         assert effects == ["confirmed"]
+
+    @pytest.mark.parametrize("parallel", [False, True])
+    async def test_pause_keeps_only_unfinished_workflow_calls(self, platform, trace_store, parallel):
+        async def customer(number: str) -> str:
+            call = await start_voice_call("receptionist", number)
+            return (await wait_for_voice_call(call)).status
+
+        wf = Workflow(name="reminders", tracing_provider=trace_store)
+        for i in range(3):
+            after = [f"customer_{i - 1}"] if i and not parallel else None
+            wf.step(Tool(name=f"customer_{i}", handler=customer), number=f"+3460000000{i}", depends_on=after)
+
+        paused, cards = await _run(wf)
+        completed = []
+        for _ in range(3):
+            assert paused.status.reason == "input_required", paused.error
+            saved = json.dumps(get_run_context().root_span().metadata["voice_pause"])
+            assert all(call_id not in saved for call_id in completed)
+            assert all(card.payload["call_id"] in saved for card in cards)
+            card = cards[0]
+            completed.append(card.payload["call_id"])
+            answer = {card.interaction_id: platform.finish(completed[-1])}
+            paused, cards = await _run(wf, parent_id=paused.run_id, resume=answer)
+        assert paused.status.code == "success", paused.error
+        assert len(platform.posts) == platform.dials == 3
+
+    @pytest.mark.parametrize("first", [0, 1])
+    async def test_checkpoint_keeps_a_shared_call_until_both_steps_finish(self, platform, jsonl, monkeypatch, first):
+        async def customer() -> str:
+            call = await start_voice_call("receptionist", "+34600000001", idempotency_key="shared")
+            return (await wait_for_voice_call(call)).status
+
+        wf = Workflow(name="shared", tracing_provider=jsonl)
+        wf.step(Tool(name="a", handler=customer)).step(Tool(name="b", handler=customer))
+        monkeypatch.setenv("TIMBAL_PROJECT_REV", "rev-a")
+        paused, cards = await _run(wf)
+        assert len(cards) == 2 and platform.dials == 1
+        posts = len(platform.posts)
+        view = platform.finish("call_1")
+        paused, pending = await _run(wf, parent_id=paused.run_id, resume={cards[first].interaction_id: view})
+        assert len(pending) == 1
+        monkeypatch.setenv("TIMBAL_PROJECT_REV", "rev-b")
+        done, _ = await _run(wf, parent_id=paused.run_id, resume={pending[0].interaction_id: view})
+        assert done.status.code == "success", done.error
+        assert len(platform.posts) == posts and platform.dials == 1
 
     async def test_cancelled_wait_rejects_late_completion(self, platform, jsonl):
         from timbal.types.approval import Cancel
@@ -694,6 +827,7 @@ class TestToolsAndAgents:
         )
         out1, interactions = await _run(wf)
         assert out1.status.reason == "input_required"
+        assert "voice_pause" not in get_run_context().root_span().metadata, "the start step is already checkpointed"
         assert platform.posts[0]["body"]["outcome_schema"]["properties"]["outcome"]["enum"] == [
             "confirmed",
             "declined",

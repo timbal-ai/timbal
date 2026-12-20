@@ -91,6 +91,9 @@ logger = structlog.get_logger("timbal.core.workflow")
 class Workflow(Runnable):
     """Orchestrates execution of multiple steps in a DAG with automatic dependency linking."""
 
+    call_outcome_agent: str | None = None
+    """Direct agent step that can report a phone call's outcome. Defaults to the sole direct agent, if any."""
+
     def model_post_init(self, __context: Any) -> None:
         super().model_post_init(__context)
         # Plain instance attributes (not PrivateAttr) — hot reads on every run.

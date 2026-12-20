@@ -38,6 +38,11 @@ class CallControl(BaseModel):
         return report_call_outcome_tool(self)
 
 
+def raw_outcome_schema(control: Any) -> Any:
+    """Check for reporting on a wire or session handle before loading voice tools."""
+    return control.get("outcome_schema") if isinstance(control, Mapping) else getattr(control, "outcome_schema", None)
+
+
 def get_call_control(run_context: Any = None) -> CallControl | None:
     """The current phone call's control handle, from the run context's ``call_control``. None off a phone call.
 
@@ -50,11 +55,11 @@ def get_call_control(run_context: Any = None) -> CallControl | None:
     if raw is None:
         return None
     if isinstance(raw, Mapping):
-        url, token, schema = raw.get("url"), raw.get("token"), raw.get("outcome_schema")
+        url, token = raw.get("url"), raw.get("token")
     else:
         url, token = getattr(raw, "url", None), getattr(raw, "token", None)
-        schema = getattr(raw, "outcome_schema", None)
     if isinstance(url, str) and url.strip() and isinstance(token, str) and token.strip():
+        schema = raw_outcome_schema(raw)
         if isinstance(schema, str):
             try:
                 schema = json.loads(schema)
