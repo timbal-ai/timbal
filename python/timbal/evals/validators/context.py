@@ -1,4 +1,4 @@
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field
 
 from ...state.tracing.trace import Trace
 
@@ -15,3 +15,5 @@ class ValidationContext(BaseModel):
 
     trace: Trace
     cursor: int = 0
+    # The single-call trace on which each selected parallel check already passed.
+    matched: dict[int, Trace] = Field(default_factory=dict, exclude=True)

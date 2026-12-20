@@ -6,7 +6,8 @@ from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, SkipValidation, 
 
 from ..core.runnable import Runnable
 from ..state.tracing.span import Span
-from .validators import parse_validator
+from .validators import BaseValidator, parse_validator
+from .validators.parallel import FlowValidator
 
 logger = structlog.get_logger("timbal.evals.models")
 
@@ -42,161 +43,77 @@ class Eval(BaseModel):
         if not isinstance(self.model_extra, dict):
             return self
 
-        def dfs(
-            target: str,
-            path_key: str,
-            spec: dict[str, Any],
-            step_counters: dict[str, int] | None = None,
-            invalid_validators: list[dict[str, Any]] | None = None,
-        ):
-            """
-            Parse validators from a spec dict.
+        self._invalid_validators = []
 
-            Args:
-                target: The current target path (e.g., "agent.get_datetime")
-                path_key: The unique path key with indices (e.g., "agent.seq#0.get_datetime#0")
-                spec: The spec dict containing validators and nested structures
-                step_counters: Counter dict for tracking step occurrences at current level
-                invalid_validators: List to append invalid validators to
-            """
-            if step_counters is None:
-                step_counters = {}
-            if invalid_validators is None:
-                invalid_validators = []
+        def parse_steps(flow: FlowValidator) -> list[BaseValidator]:
+            counters: dict[str, int] = {}
 
+            def checks_for(step):
+                name = step if isinstance(step, str) else next(iter(step))
+                index = counters.get(name, 0)
+                counters[name] = index + 1
+                props = step.get(name) if isinstance(step, dict) else None
+                if isinstance(props, dict):
+                    return dfs(f"{flow.target}.{name}", f"{flow.path_key}.{name}#{index}", props)
+                return []
+
+            nested = []
+            steps = [{"parallel!": flow.value}] if flow.name == "parallel!" else flow.value
+            if not isinstance(steps, list):
+                raise ValueError("expected a list of steps")
+            has_parallel = flow.name == "seq!" and any(isinstance(s, dict) and "parallel!" in s for s in steps)
+            for index, step in enumerate(steps):
+                if isinstance(step, dict) and "parallel!" in step:
+                    value = step["parallel!"]
+                    group = flow.group(index, value)
+                    members = value["spans"] if isinstance(value, dict) else value
+                    for pos, member in enumerate(members):
+                        if checks := checks_for(member):
+                            group.checks[pos] = checks
+                elif isinstance(step, str) or (isinstance(step, dict) and len(step) == 1 and "any!" not in step):
+                    checks = checks_for(step)
+                    # A wildcard or a parallel group can consume earlier calls of this same tool.
+                    if has_parallel and checks and not any(isinstance(c, FlowValidator) for c in checks):
+                        flow.group(index, [step]).checks[0] = checks
+                    else:
+                        nested.extend(checks)
+            return nested
+
+        def dfs(target: str, path_key: str, spec: dict[str, Any]) -> list[BaseValidator]:
             validators = []
-            for k, v in spec.items():
-                if k in FLOW_VALIDATORS:
-                    if not isinstance(v, list):
-                        logger.warning(
-                            "Invalid flow validator step. Value should be a list of steps", target=target, step=v
-                        )
-                        continue
-
-                    # Create flow validator with current path_key
-                    steps_for_flow = []
-                    nested_validators = []
-
-                    # Track step occurrences within this flow
-                    flow_step_counters: dict[str, int] = {}
-
-                    for step in v:
-                        if isinstance(step, str):
-                            # Plain step name (no validators)
-                            steps_for_flow.append(step)
-                            # Track occurrence
-                            step_count = flow_step_counters.get(step, 0)
-                            flow_step_counters[step] = step_count + 1
-                        elif isinstance(step, dict):
-                            if len(step) != 1:
-                                logger.warning("Invalid flow validator step", target=target, step=step)
-                                continue
-                            step_key, step_spec = next(iter(step.items()))
-                            if step_key in FLOW_VALIDATORS:
-                                # Nested flow validator (e.g., parallel! inside seq!)
-                                steps_for_flow.append(step)
-                                # Process nested flow recursively
-                                if isinstance(step_spec, list):
-                                    nested_flow_step_counters: dict[str, int] = {}
-                                    for nested_step in step_spec:
-                                        if isinstance(nested_step, str):
-                                            # Plain step name inside nested flow
-                                            ns_count = nested_flow_step_counters.get(nested_step, 0)
-                                            nested_flow_step_counters[nested_step] = ns_count + 1
-                                        elif isinstance(nested_step, dict) and len(nested_step) == 1:
-                                            nested_step_name, nested_step_spec = next(iter(nested_step.items()))
-                                            if nested_step_name in FLOW_VALIDATORS:
-                                                # Skip nested flow validators for now
-                                                continue
-                                            # Get occurrence for this nested step
-                                            ns_count = nested_flow_step_counters.get(nested_step_name, 0)
-                                            nested_flow_step_counters[nested_step_name] = ns_count + 1
-                                            if isinstance(nested_step_spec, dict):
-                                                nested_target = f"{target}.{nested_step_name}"
-                                                nested_path_key = f"{path_key}.{nested_step_name}#{ns_count}"
-                                                nested = dfs(
-                                                    nested_target,
-                                                    nested_path_key,
-                                                    nested_step_spec,
-                                                    {},
-                                                    invalid_validators,
-                                                )
-                                                nested_validators.extend(nested)
-                            else:
-                                # Span name with nested validators
-                                steps_for_flow.append(step)
-                                step_count = flow_step_counters.get(step_key, 0)
-                                flow_step_counters[step_key] = step_count + 1
-                                step_target = f"{target}.{step_key}"
-                                step_path_key = f"{path_key}.{step_key}#{step_count}"
-                                if isinstance(step_spec, dict):
-                                    nested = dfs(step_target, step_path_key, step_spec, {}, invalid_validators)
-                                    nested_validators.extend(nested)
-                        else:
-                            logger.warning("Invalid flow validator step", target=target, step=step)
-
-                    # Add the flow validator
+            for key, value in spec.items():
+                if key.endswith("!"):
+                    data = {"target": target, "name": key, "value": value, "path_key": path_key}
                     try:
-                        flow_validator = parse_validator(
-                            {
-                                "name": k,
-                                "target": target,
-                                "value": steps_for_flow,
-                                "path_key": path_key,
-                            }
-                        )
-                        validators.append(flow_validator)
-                    except Exception:
-                        logger.warning("Unknown flow validator", target=target, name=k)
-                        invalid_validators.append({
-                            "target": target,
-                            "name": k,
-                            "value": steps_for_flow,
-                            "path_key": path_key,
-                        })
+                        validator = parse_validator(data)
+                        nested = parse_steps(validator) if isinstance(validator, FlowValidator) else []
+                    except (ValueError, KeyError, TypeError):
+                        logger.warning("Invalid validator", target=target, name=key)
+                        self._invalid_validators.append(data)
                         continue
-                    validators.extend(nested_validators)
-                elif k.endswith("!"):
-                    # Value validator
-                    try:
-                        validator = parse_validator(
-                            {
-                                "name": k,
-                                "target": target,
-                                "value": v,
-                                "path_key": path_key,
-                            }
-                        )
-                        validators.append(validator)
-                    except Exception:
-                        logger.warning("Unknown validator", target=target, name=k)
-                        invalid_validators.append({
-                            "target": target,
-                            "name": k,
-                            "value": v,
-                            "path_key": path_key,
-                        })
-                elif isinstance(v, dict):
-                    # Nested property path (e.g., input.timezone)
-                    nested_target = f"{target}.{k}"
-                    nested_path_key = f"{path_key}.{k}"
-                    nested = dfs(nested_target, nested_path_key, v, step_counters, invalid_validators)
+                    validators.append(validator)
                     validators.extend(nested)
-                elif isinstance(v, list):
-                    nested_target = f"{target}.{k}"
-                    nested_path_key = f"{path_key}.{k}"
-                    for item in v:
+                elif isinstance(value, (dict, list)):
+                    for item in value if isinstance(value, list) else [value]:
                         if isinstance(item, dict):
-                            nested = dfs(nested_target, nested_path_key, item, step_counters)
-                            validators.extend(nested)
+                            validators.extend(dfs(f"{target}.{key}", f"{path_key}.{key}", item))
                 else:
-                    logger.warning("Invalid eval property", target=target, key=k, value=v)
+                    logger.warning("Invalid eval property", target=target, key=key, value=value)
             return validators
 
         root_path = self.runnable._path
-        self._invalid_validators = []
-        self._validators = dfs(root_path, root_path, self.model_extra, {}, self._invalid_validators)
+        self._validators = dfs(root_path, root_path, self.model_extra)
         return self
+
+    def iter_validators(self):
+        """Include individual checks in reports even when their group evaluated them during matching."""
+        for validator in self._validators:
+            yield validator, False
+            if isinstance(validator, FlowValidator):
+                for group in validator.groups.values():
+                    for checks in group.checks.values():
+                        for check in checks:
+                            yield check, True
 
 
 class EvalError(BaseModel):

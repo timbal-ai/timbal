@@ -223,6 +223,27 @@ parallel!:
 
 This validates that all three spans had overlapping execution times.
 
+### Repeated calls to one tool
+
+Each entry needs a distinct call. In this example, two weather calls must overlap and one must
+return a Paris forecast. The Paris call can appear first or second in the trace.
+
+```yaml
+parallel!:
+  - weather
+  - weather:
+      input:
+        city:
+          eq!: Paris
+      output:
+        contains!: Paris
+```
+
+All checks under one entry apply to the same call. A standalone group can use any overlapping
+set of matching calls. Inside `seq!`, the group consumes consecutive calls at its position.
+If several calls could match an entry, the evaluator may try its checks on more than one call.
+Put inexpensive checks such as `eq!` before a model judge to avoid unnecessary judge requests.
+
 ### With Tolerance
 
 Network latency and scheduling can cause slight timing variations. Use tolerance to account for this:

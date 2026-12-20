@@ -1,108 +1,178 @@
-from typing import Literal
+from collections import Counter
+from collections.abc import Iterator
+from dataclasses import dataclass, field
+from typing import Any, Literal
+
+from pydantic import Field
 
 from ...state.tracing.span import Span
+from ...state.tracing.trace import Trace
 from ._spans import get_span_name, validate_parallel_spans
 from .base import BaseValidator
 from .context import ValidationContext
 
 
-class ParallelValidator(BaseValidator):
-    """Parallel validator - checks if spans ran in parallel (overlapping time).
+@dataclass
+class ParallelPattern:
+    """One unordered group. Checks on the same step must all pass on the same call."""
 
-    Unlike seq! which requires spans in a specific order, parallel! verifies
-    that all specified spans exist AND that they ran with overlapping time ranges,
-    indicating actual parallel execution.
+    span_names: list[str]
+    required: Counter[str]
+    occurrences: list[int]
+    tolerance_ms: int = 0
+    checks: dict[int, list[BaseValidator]] = field(default_factory=dict)
 
-    The value should be a list of span names that must all run in parallel.
+    @classmethod
+    def parse(cls, value: Any) -> "ParallelPattern":
+        tolerance = value.get("tolerance", 0) if isinstance(value, dict) else 0
+        steps = value.get("spans") if isinstance(value, dict) else value
+        if not isinstance(steps, list):
+            raise ValueError(f"expected a list of parallel spans, got {steps!r}")
+        names = []
+        for step in steps:
+            if isinstance(step, str):
+                names.append(step)
+            elif isinstance(step, dict) and len(step) == 1:
+                names.append(next(iter(step)))
+            else:
+                raise ValueError(f"invalid item in parallel!: {step}")
+        required = Counter()
+        occurrences = []
+        for name in names:
+            occurrences.append(required[name])
+            required[name] += 1
+        return cls(names, required, occurrences, tolerance)
 
-    Example YAML:
-    ```yaml
-    parallel!:
-      - fetch_user
-      - fetch_orders
-      - fetch_recommendations
-    ```
+    async def match(
+        self, source: Trace, spans: list[Span], *, nested: bool = False, cache: dict | None = None
+    ) -> dict[int, Trace]:
+        """Match a fixed sequence slice, or any overlapping subset for a standalone group."""
+        required = self.required
+        candidates: dict[str, list[Span]] = {name: [] for name in required}
+        for span in spans:
+            name = get_span_name(span.path)
+            if name in candidates:
+                candidates[name].append(span)
+        extra = False
+        for name, count in required.items():
+            found = len(candidates[name])
+            if found < count:
+                raise AssertionError(f"missing spans: expected {count} calls to '{name}', got {found}")
+            if found > count:
+                extra = True
 
-    With tolerance (in milliseconds):
-    ```yaml
-    parallel!:
-      tolerance: 100  # Allow 100ms gap between spans
-      spans:
-        - fetch_user
-        - fetch_orders
-    ```
+        # If every call is needed, timing is independent of the assignment.
+        if not extra:
+            selected = (
+                spans if len(spans) == len(self.span_names) else [s for group in candidates.values() for s in group]
+            )
+            ok, error = validate_parallel_spans(selected, self.tolerance_ms, label=" in parallel!" if nested else "")
+            if not ok:
+                raise AssertionError(error)
+            if not self.checks:
+                return {}
+            return await self._assign(candidates, cache if cache is not None else {}, source)
 
-    This validates that all three spans exist and their execution times overlap
-    (within tolerance), meaning they ran concurrently.
-    """
+        # Every overlapping set contains the latest start time of its members. Try those
+        # windows instead of enumerating combinations of extra calls.
+        cache = {}
+        failure = None
+        for start in sorted({s.t0 for group in candidates.values() for s in group}):
+            window = {
+                name: [s for s in group if s.t0 <= start and (s.t1 is None or start <= s.t1 + self.tolerance_ms)]
+                for name, group in candidates.items()
+            }
+            if all(len(window[name]) >= count for name, count in required.items()):
+                try:
+                    return await self._assign(window, cache, source) if self.checks else {}
+                except AssertionError as exc:
+                    failure = str(exc)
+        raise AssertionError(failure or f"spans {self.span_names} did not run in parallel")
+
+    async def _check(self, step: int, span: Span, source: Trace) -> Trace | str:
+        """Check the whole expectation on one call. Only assertion failures rule out a candidate."""
+        trace = Trace()
+        trace[span.call_id] = span
+        checks = self.checks[step]
+        if any(isinstance(c, FlowValidator) for c in checks):
+            for child in source.values():
+                if child.parent_call_id in trace:
+                    trace[child.call_id] = child
+        ctx = ValidationContext(trace=trace)
+        for check in checks:
+            try:
+                await check(ctx)
+            except AssertionError as exc:
+                return f"{check.target} {check.name} {exc}"
+        return trace
+
+    async def _assign(self, candidates: dict[str, list[Span]], cache: dict, source: Trace) -> dict[int, Trace]:
+        # Counts already reserve enough calls for bare names. Only checked steps need assignments.
+        owners: dict[str, int] = {}
+
+        def choices(pos: int) -> Iterator[Span]:
+            # Keep a valid occurrence match, especially for paid judges. Only try to move
+            # a previous match when no free call works.
+            options = candidates[self.span_names[pos]]
+            preferred = options[self.occurrences[pos]]
+            if preferred.call_id not in owners:
+                yield preferred
+            for other in options:
+                if other is not preferred and other.call_id not in owners:
+                    yield other
+            for other in options:
+                if other.call_id in owners:
+                    yield other
+
+        async def place(step: int) -> None:
+            # Search for a free call. A previous owner may move to another matching call.
+            queue = [step]
+            previous = {}
+            detail = "no unused matching call"
+            for pos in queue:
+                for span in choices(pos):
+                    call = span.call_id
+                    owner = owners.get(call)
+                    if owner is not None and (owner == pos or owner in previous):
+                        continue
+                    key = (pos, call)
+                    if key not in cache:
+                        cache[key] = await self._check(pos, span, source)
+                    if isinstance(cache[key], str):
+                        detail = cache[key]
+                    elif owner is not None:
+                        previous[owner] = (pos, call)
+                        queue.append(owner)
+                    else:
+                        # Shift the chain of matches back to the original step.
+                        while pos != step:
+                            owners[call] = pos
+                            pos, call = previous[pos]
+                        owners[call] = step
+                        return
+            raise AssertionError(f"No distinct match for {self.span_names[step]} at step {step + 1}: {detail}")
+
+        for step in self.checks:
+            await place(step)
+        return {id(check): cache[pos, call] for call, pos in owners.items() for check in self.checks[pos]}
+
+
+class FlowValidator(BaseValidator):
+    """Groups use the sequence step index, or zero for a standalone parallel!."""
+
+    groups: dict[int, ParallelPattern] = Field(default_factory=dict, exclude=True, repr=False)
+
+    def group(self, index: int, value: Any) -> ParallelPattern:
+        if index not in self.groups:
+            self.groups[index] = ParallelPattern.parse(value)
+        return self.groups[index]
+
+
+class ParallelValidator(FlowValidator):
+    """Check that distinct calls satisfy the expectations and overlap in time."""
 
     name: Literal["parallel!"] = "parallel!"  # type: ignore
 
-    # Default tolerance in milliseconds for parallel overlap check
-    DEFAULT_TOLERANCE_MS: int = 0
-
-    def _parse_value(self) -> tuple[list[str], int]:
-        """Parse the value to extract span names and tolerance.
-
-        Returns:
-            Tuple of (span_names, tolerance_ms)
-        """
-        tolerance_ms = self.DEFAULT_TOLERANCE_MS
-
-        # Handle dict format with tolerance
-        if isinstance(self.value, dict):
-            tolerance_ms = self.value.get("tolerance", self.DEFAULT_TOLERANCE_MS)
-            spans_value = self.value.get("spans", [])
-        elif isinstance(self.value, list):
-            spans_value = self.value
-        else:
-            raise ValueError(f"expected list or dict, got {type(self.value).__name__}")
-
-        expected_spans = []
-        for item in spans_value:
-            if isinstance(item, str):
-                expected_spans.append(item)
-            elif isinstance(item, dict):
-                # Dict with span name as key (for nested validators)
-                # Just extract the span name
-                if len(item) != 1:
-                    raise ValueError(f"expected single span name in dict, got {item}")
-                span_name = next(iter(item.keys()))
-                expected_spans.append(span_name)
-            else:
-                raise ValueError(f"invalid item in parallel!: {item}")
-
-        return expected_spans, tolerance_ms
-
     async def __call__(self, ctx: ValidationContext) -> None:
-        """Check if all expected spans exist and ran in parallel.
-
-        Raises:
-            AssertionError: If any expected span is missing or spans didn't run in parallel.
-        """
-        # Parse expected spans and tolerance from value
-        expected_spans, tolerance_ms = self._parse_value()
-
-        target_path = self.target
-
-        # Get all spans that are direct children of the target
-        all_spans = ctx.trace.get_level(target_path)
-
-        # Build a map of span name to span
-        span_map: dict[str, Span] = {}
-        for span in all_spans:
-            name = get_span_name(span.path)
-            span_map[name] = span
-
-        # Check that all expected spans exist
-        missing = [name for name in expected_spans if name not in span_map]
-        if missing:
-            raise AssertionError(f"missing spans: {missing}. Expected {expected_spans}, got {sorted(span_map.keys())}")
-
-        # Get the spans we care about
-        matched_spans = [span_map[name] for name in expected_spans]
-
-        # Check that all matched spans ran in parallel
-        all_parallel, error_msg = validate_parallel_spans(matched_spans, tolerance_ms)
-        if not all_parallel:
-            raise AssertionError(error_msg)
+        group = self.group(0, self.value)
+        ctx.matched.update(await group.match(ctx.trace, ctx.trace.get_level(self.target)))
