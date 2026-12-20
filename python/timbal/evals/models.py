@@ -107,13 +107,12 @@ class Eval(BaseModel):
 
     def iter_validators(self):
         """Include individual checks in reports even when their group evaluated them during matching."""
+
         for validator in self._validators:
             yield validator, False
             if isinstance(validator, FlowValidator):
-                for group in validator.groups.values():
-                    for checks in group.checks.values():
-                        for check in checks:
-                            yield check, True
+                for check in validator.iter_checks():
+                    yield check, True
 
 
 class EvalError(BaseModel):

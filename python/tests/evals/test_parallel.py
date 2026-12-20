@@ -3,6 +3,7 @@ import asyncio
 import pytest
 from timbal import Agent, Tool
 from timbal.core.test_model import TestModel
+from timbal.evals import display
 from timbal.evals.models import Eval
 from timbal.evals.runner import run_eval
 from timbal.evals.validators.context import ValidationContext
@@ -160,7 +161,34 @@ class TestParallel:
         with pytest.raises(AssertionError, match="Paris"):
             await validate(case, trace("Oslo", "London", "Paris", "Rome"))
 
-    async def test_runner_reports_selected_output_and_does_not_repeat_the_judge(self, monkeypatch):
+    async def test_child_check_stays_with_its_parent_call(self, group):
+        spans = trace("Paris", "London")
+        for parent, result in [("0", "rain"), ("1", "sun")]:
+            spans[result] = dict(
+                call_id=result, parent_call_id=parent, path="agent.weather.lookup", t0=15, t1=20, output=result
+            )
+        step = weather("Paris")
+        step["weather"]["lookup"] = {"output": {"eq!": "rain"}}
+        await validate(group(["weather", step]), spans)
+        step["weather"]["lookup"] = {"output": {"eq!": "sun"}}
+        with pytest.raises(AssertionError):
+            await validate(group(["weather", step]), spans)
+
+    async def test_missing_child_value_cannot_pass_a_negated_check(self, group):
+        spans = trace("Paris")
+        spans["x"] = dict(call_id="x", parent_call_id="0", path="agent.weather.lookup", t0=15, t1=20, output="rain")
+        check = {"output": {"eq!": {"value": "rain", "negate": True}}}
+        with pytest.raises(AssertionError, match="rain"):
+            await validate(group([{"weather": {"lookup": check}}]), spans)
+
+    async def test_nested_flow_can_read_grandchildren_stored_before_their_parent(self, group):
+        spans = trace("Paris")
+        spans["x"] = dict(call_id="x", parent_call_id="p", path="agent.weather.lookup.fetch", t0=17, t1=18)
+        spans["p"] = dict(call_id="p", parent_call_id="0", path="agent.weather.lookup", t0=15, t1=20)
+        await validate(group([{"weather": {"lookup": {"parallel!": ["fetch"]}}}]), spans)
+
+    @pytest.mark.parametrize("nested", [False, True])
+    async def test_runner_reports_selected_output_and_does_not_repeat_the_judge(self, monkeypatch, nested):
         judged = []
 
         async def judge(_self, value):
@@ -179,16 +207,28 @@ class TestParallel:
         agent = Agent(name="agent", model=model, tools=[Tool(name="weather", handler=forecast)], tracing_provider=store)
         step = weather("Paris")
         step["weather"]["output"] = {"prompt!": "Contains a forecast"}
+        flow = {"seq!": ["llm", {"parallel!": ["weather", step]}, "llm"]}
+        if nested:
+            call = ToolUseContent(id="delegate", name="agent", input={"prompt": "go"})
+            model = TestModel(responses=[Message(role="assistant", content=[call], stop_reason="tool_use"), "done"])
+            agent = Agent(name="team", model=model, tools=[agent], tracing_provider=store)
+            flow = {"parallel!": [{"agent": flow}]}
         case = Eval(
             name="cities",
             path="test.yaml",
             runnable=agent,
             params={"prompt": "go"},
-            **{"seq!": ["llm", {"parallel!": ["weather", step]}, "llm"]},
+            **flow,
         )
         result = await run_eval(case)
         assert result.passed, (result.error, result.validator_results)
         assert judged == ["Paris forecast"]
-        assert [r.name for r in result.validator_results] == ["seq!", "eq!", "prompt!"]
+        expected = ["seq!", "eq!", "prompt!"]
+        assert [r.name for r in result.validator_results] == (["parallel!", *expected] if nested else expected)
+        assert all(r.evaluated and r.passed for r in result.validator_results)
         assert result.validator_results[-1].actual_value == "Paris forecast"
-        assert len(next(iter(store._storage.values())).get_path("agent.weather")) == 2
+        with display.console.capture() as output:
+            display.print_eval_result(result)
+        assert output.get().count("prompt!") == 1
+        path = "team.agent.weather" if nested else "agent.weather"
+        assert len(next(iter(store._storage.values())).get_path(path)) == 2

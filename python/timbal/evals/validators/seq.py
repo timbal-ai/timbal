@@ -156,7 +156,7 @@ class SeqValidator(FlowValidator):
                     if names != pattern.span_names and Counter(names) != pattern.required:
                         continue
                     try:
-                        checks = await pattern.match(ctx.trace, spans[start:end], nested=True, cache=cache)
+                        checks = await pattern.match(ctx, spans[start:end], nested=True, cache=cache)
                     except AssertionError as exc:
                         error = str(exc)
                         continue

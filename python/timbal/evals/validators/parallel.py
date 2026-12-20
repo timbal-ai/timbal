@@ -44,7 +44,7 @@ class ParallelPattern:
         return cls(names, required, occurrences, tolerance)
 
     async def match(
-        self, source: Trace, spans: list[Span], *, nested: bool = False, cache: dict | None = None
+        self, source: ValidationContext, spans: list[Span], *, nested: bool = False, cache: dict | None = None
     ) -> dict[int, Trace]:
         """Match a fixed sequence slice, or any overlapping subset for a standalone group."""
         required = self.required
@@ -89,24 +89,20 @@ class ParallelPattern:
                     failure = str(exc)
         raise AssertionError(failure or f"spans {self.span_names} did not run in parallel")
 
-    async def _check(self, step: int, span: Span, source: Trace) -> Trace | str:
+    async def _check(self, step: int, span: Span, source: ValidationContext) -> dict[int, Trace] | str:
         """Check the whole expectation on one call. Only assertion failures rule out a candidate."""
-        trace = Trace()
-        trace[span.call_id] = span
-        checks = self.checks[step]
-        if any(isinstance(c, FlowValidator) for c in checks):
-            for child in source.values():
-                if child.parent_call_id in trace:
-                    trace[child.call_id] = child
-        ctx = ValidationContext(trace=trace)
-        for check in checks:
+        ctx = ValidationContext(trace=source.subtree(span))
+        for check in self.checks[step]:
             try:
                 await check(ctx)
             except AssertionError as exc:
                 return f"{check.target} {check.name} {exc}"
-        return trace
+            ctx.matched[id(check)] = ctx.trace
+        return ctx.matched
 
-    async def _assign(self, candidates: dict[str, list[Span]], cache: dict, source: Trace) -> dict[int, Trace]:
+    async def _assign(
+        self, candidates: dict[str, list[Span]], cache: dict, source: ValidationContext
+    ) -> dict[int, Trace]:
         # Counts already reserve enough calls for bare names. Only checked steps need assignments.
         owners: dict[str, int] = {}
 
@@ -154,7 +150,11 @@ class ParallelPattern:
 
         for step in self.checks:
             await place(step)
-        return {id(check): cache[pos, call] for call, pos in owners.items() for check in self.checks[pos]}
+        # Publish only the winning calls, including any checks their nested flows selected.
+        matched = {}
+        for call, pos in owners.items():
+            matched.update(cache[pos, call])
+        return matched
 
 
 class FlowValidator(BaseValidator):
@@ -167,6 +167,14 @@ class FlowValidator(BaseValidator):
             self.groups[index] = ParallelPattern.parse(value)
         return self.groups[index]
 
+    def iter_checks(self) -> Iterator[BaseValidator]:
+        for group in self.groups.values():
+            for checks in group.checks.values():
+                for check in checks:
+                    yield check
+                    if isinstance(check, FlowValidator):
+                        yield from check.iter_checks()
+
 
 class ParallelValidator(FlowValidator):
     """Check that distinct calls satisfy the expectations and overlap in time."""
@@ -175,4 +183,4 @@ class ParallelValidator(FlowValidator):
 
     async def __call__(self, ctx: ValidationContext) -> None:
         group = self.group(0, self.value)
-        ctx.matched.update(await group.match(ctx.trace, ctx.trace.get_level(self.target)))
+        ctx.matched.update(await group.match(ctx, ctx.trace.get_level(self.target)))
