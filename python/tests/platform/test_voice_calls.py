@@ -10,7 +10,7 @@ import textwrap
 from typing import Literal
 
 import pytest
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from timbal import Agent, Tool, Workflow
 from timbal.core.test_model import TestModel
 from timbal.platform.voice_calls import (
@@ -62,6 +62,13 @@ def platform(monkeypatch):
 @pytest.fixture
 def jsonl(tmp_path):
     return JsonlTracingProvider.configured(_path=tmp_path / "traces.jsonl")
+
+
+@pytest.fixture(params=["sqlite", "memory", "jsonl"])
+def trace_store(request, tmp_path, jsonl):
+    if request.param == "sqlite":
+        return SqliteTracingProvider.configured(path=tmp_path / "trace.db")
+    return InMemoryTracingProvider if request.param == "memory" else jsonl
 
 
 def _final(events) -> OutputEvent:
@@ -260,27 +267,36 @@ class TestWaitAndResume:
         first_key = platform.posts[0]["key"]
         assert [p["key"] for p in platform.posts].count(first_key) == 1, "exactly one POST for the first call"
 
-    @pytest.mark.asyncio
-    async def test_multi_suspend_chain_replays_first_result_without_network(self, platform, jsonl):
+    @pytest.mark.parametrize("already_final", [False, True])
+    async def test_replay_validates_original_outcome_without_network(self, platform, trace_store, already_final):
+        class Outcome(BaseModel):
+            answer: str = Field(validation_alias="answerCode", serialization_alias="answerText")
+
         async def two_calls() -> list[str]:
-            first = await start_voice_call("receptionist", "+34600000001")
+            first = await start_voice_call("receptionist", "+34600000001", outcome=Outcome)
+            if already_final and not first.replayed:
+                platform.finish(first.id, outcome={"answerCode": "yes"})
             a = await wait_for_voice_call(first)
             second = await start_voice_call("receptionist", "+34600000002")
             b = await wait_for_voice_call(second)
-            return [a.status, b.status]
+            return [a.outcome.answer, b.status]
 
-        tool = Tool(name="two_calls_offline", handler=two_calls, tracing_provider=jsonl)
-        out1, i1 = await _run(tool)
-        view1 = platform.finish("call_1")
-        out2, i2 = await _run(tool, parent_id=out1.run_id, resume={i1[0].interaction_id: view1})
-        assert out2.status.reason == "input_required"
+        tool = Tool(name="two_calls_offline", handler=two_calls, tracing_provider=trace_store)
+        paused, questions = await _run(tool)
+        if not already_final:
+            view = platform.finish("call_1", outcome={"answerCode": "yes"})
+            paused, questions = await _run(tool, parent_id=paused.run_id, resume={questions[0].interaction_id: view})
+        assert paused.status.reason == "input_required", paused.error
+        assert questions[0].payload == {"call_id": "call_2"}
 
-        view2 = platform.finish("call_2", status="completed")
-        # Remove call_1 from the platform so any HTTP GET for it would 404.
         del platform.calls["call_1"]
-        out3, _ = await _run(tool, parent_id=out2.run_id, resume={i2[0].interaction_id: view2})
-        assert out3.status.code == "success", out3.error
-        assert out3.output == ["completed", "completed"]
+        done, _ = await _run(
+            tool, parent_id=paused.run_id, resume={questions[0].interaction_id: platform.finish("call_2")}
+        )
+        assert done.status.code == "success", done.error
+        assert done.output == ["yes", "completed"]
+        assert platform.gets == ["call_1", "call_2"]
+        assert len(platform.posts) == platform.dials == 2
 
     @staticmethod
     def _two_calls_tool(name: str, prov) -> Tool:
@@ -451,16 +467,10 @@ class TestWaitAndResume:
         assert effects == ["confirmed"]
         assert platform.dials == 1
 
-    @pytest.mark.parametrize("store", ["sqlite", "memory", "jsonl"])
     @pytest.mark.parametrize("invalid", ["early", "wrong_call", "wrong_type", "pending", "none"])
-    async def test_only_one_valid_result_can_claim_the_wait(self, platform, jsonl, tmp_path, store, invalid):
-        provider = {
-            "sqlite": SqliteTracingProvider.configured(path=tmp_path / "trace.db"),
-            "memory": InMemoryTracingProvider,
-            "jsonl": jsonl,
-        }[store]
+    async def test_only_one_valid_result_can_claim_the_wait(self, platform, trace_store, invalid):
         effects: list[str] = []
-        wf = _reminder_workflow(provider, effects)
+        wf = _reminder_workflow(trace_store, effects)
         paused, cards = await _run(wf)
         key = cards[0].interaction_id
         early = platform.view("call_1").copy()

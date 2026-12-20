@@ -30,6 +30,7 @@ from ..state import get_run_context
 logger = structlog.get_logger("timbal.voice.call")
 
 REPORT_CALL_OUTCOME = "report_call_outcome"
+_REPORT_UNAVAILABLE = "Reporting is not available for this call. Do not report again; continue the conversation."
 
 REPORT_CALL_OUTCOME_DESCRIPTION = (
     "Report the outcome of this phone call in the required structure. "
@@ -82,13 +83,19 @@ def _outcome_client() -> Any:
 async def _post_outcome(control: CallControl, outcome: dict[str, Any]) -> str:
     import httpx
 
+    url = f"{control.url.rstrip('/')}/result"
+    headers = {CALL_TOKEN_HEADER: control.token}
+    if not url.lower().startswith(("https://", "http://")):
+        from ..platform.utils import _resolve_url_and_headers
+
+        try:
+            url, headers = _resolve_url_and_headers(None, url.lstrip("/"), headers)
+        except ValueError:
+            logger.warning("voice_call_outcome_missing_platform_config")
+            return _REPORT_UNAVAILABLE
     try:
         async with _outcome_client() as client:
-            response = await client.post(
-                f"{control.url.rstrip('/')}/result",
-                headers={CALL_TOKEN_HEADER: control.token},
-                json={"outcome": outcome},
-            )
+            response = await client.post(url, headers=headers, json={"outcome": outcome})
     except httpx.HTTPError as exc:
         logger.warning("voice_call_outcome_unreachable", error=type(exc).__name__)
         return "The outcome could not be sent right now. Try report_call_outcome once more."
@@ -102,7 +109,7 @@ async def _post_outcome(control: CallControl, outcome: dict[str, Any]) -> str:
         return "The call result is already final. Do not report again."
     if status in (401, 403):
         logger.warning("voice_call_outcome_forbidden", status=status)
-        return "Reporting is not available for this call. Do not report again; continue the conversation."
+        return _REPORT_UNAVAILABLE
     logger.warning("voice_call_outcome_failed", status=status)
     return f"The outcome could not be recorded ({status}). Try report_call_outcome once more."
 

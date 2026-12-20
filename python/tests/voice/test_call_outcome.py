@@ -5,10 +5,13 @@ from __future__ import annotations
 import json
 from types import SimpleNamespace
 
+import httpx
 import pytest
 from timbal import Agent
 from timbal.core.test_model import TestModel
+from timbal.server.livekit_call_control import LivekitCallControl
 from timbal.state import RunContext, set_run_context
+from timbal.state.config import PlatformAuth, PlatformAuthType, PlatformConfig
 from timbal.tools import BridgeCall, bridge_call
 from timbal.types.content import ToolUseContent
 from timbal.types.events import OutputEvent
@@ -138,6 +141,44 @@ class TestWireContext:
 
 
 class TestReportCallOutcome:
+    @pytest.mark.parametrize("base", ["call-control", "https://calls.test/call-control"])
+    async def test_livekit_report_resolves_only_relative_urls(self, platform, monkeypatch, base):
+        cfg = PlatformConfig(host="platform.test", auth=PlatformAuth(type=PlatformAuthType.BEARER, token="platform"))
+        set_run_context(RunContext(platform_config=cfg, tracing_provider=None))
+        call_id, token = platform.seed(SCHEMA)
+        ctrl = LivekitCallControl(
+            room=SimpleNamespace(),
+            room_name="room-1",
+            caller_identity="sip-1",
+            call_id=call_id,
+            is_sip=True,
+            call_control_url=f"{base}/{{call_id}}/",
+            call_control_token=token,
+        )
+
+        def send(request):
+            relative = base == "call-control"
+            host = "platform.test" if relative else "calls.test"
+            assert str(request.url) == f"https://{host}/call-control/{call_id}/result"
+            assert request.headers.get("Authorization") == ("Bearer platform" if relative else None)
+            return platform.handle(request)
+
+        monkeypatch.setattr(
+            "timbal.voice.call._outcome_client", lambda: httpx.AsyncClient(transport=httpx.MockTransport(send))
+        )
+        report = ctrl.outcome_control(SCHEMA).report_tool()
+        assert "/outcome" in await report.handler(outcome="maybe")
+        assert await report.handler(outcome="confirmed") == "Outcome recorded."
+        assert platform.calls[call_id]["outcome"] == {"outcome": "confirmed"}
+
+    async def test_relative_url_without_platform_config_does_not_retry(self, platform):
+        ctx = RunContext()
+        ctx.platform_config = None
+        set_run_context(ctx)
+        control = CallControl(url="call-control/call_1", token="t", outcome_schema=SCHEMA)
+        assert "Do not report again" in await control.report_tool().handler(outcome="confirmed")
+        assert platform.requests == []
+
     @pytest.mark.asyncio
     async def test_agent_reports_corrects_and_never_traces_the_token(self, platform):
         call_id, token = platform.seed(SCHEMA)

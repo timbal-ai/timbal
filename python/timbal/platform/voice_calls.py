@@ -37,12 +37,14 @@ import json
 import os
 import re
 from collections.abc import AsyncIterator
+from copy import deepcopy
 from datetime import datetime
 from functools import lru_cache
 from typing import Any, Literal
 
 import structlog
 from pydantic import BaseModel, ConfigDict, PrivateAttr, ValidationError
+from pydantic_core import to_jsonable_python
 
 from ..errors import PlatformError, Suspend
 from ..state import _UNANSWERED, _resume_answer, get_or_create_run_context, get_run_context
@@ -543,7 +545,8 @@ def _result(view: Any, call: VoiceCall, outcome_model: type[BaseModel] | None) -
     result = VoiceCallResult.model_validate(view)
     if outcome_model is not None and result.outcome_status == "reported":
         try:
-            result.outcome = outcome_model.model_validate(result.outcome)
+            # User validators may edit the input in place. Keep the platform response intact for replay.
+            result.outcome = outcome_model.model_validate(deepcopy(result.outcome))
         except ValidationError as exc:
             raise VoiceCallError(
                 f"Call {call.id} reported an outcome that does not match {outcome_model.__name__}: {exc}"
@@ -551,13 +554,7 @@ def _result(view: Any, call: VoiceCall, outcome_model: type[BaseModel] | None) -
     return result
 
 
-async def get_voice_call(
-    call: VoiceCall | dict[str, Any],
-    *,
-    outcome: type[BaseModel] | None = None,
-) -> VoiceCallResult:
-    """Read where a call stands now. Does not wait."""
-    handle = _handle(call)
+async def _read_view(handle: VoiceCall) -> dict[str, Any]:
     params = {"rev": handle.rev} if handle.rev else None
     try:
         res = await _request(
@@ -567,7 +564,17 @@ async def get_voice_call(
         )
     except PlatformError as exc:
         raise _platform_error(exc, f"Reading voice call {handle.id} failed") from exc
-    return _result(res.json(), handle, outcome or handle._outcome_model)
+    return res.json()
+
+
+async def get_voice_call(
+    call: VoiceCall | dict[str, Any],
+    *,
+    outcome: type[BaseModel] | None = None,
+) -> VoiceCallResult:
+    """Read where a call stands now. Does not wait."""
+    handle = _handle(call)
+    return _result(await _read_view(handle), handle, outcome or handle._outcome_model)
 
 
 async def cancel_voice_call(call: VoiceCall | dict[str, Any]) -> VoiceCallResult:
@@ -593,14 +600,6 @@ async def _replayed_result_from_parent(call: VoiceCall) -> dict[str, Any] | None
     return view if view and view.get("finalized_at") is not None else None
 
 
-def _record_result_on_span(call: VoiceCall, result: VoiceCallResult) -> None:
-    span = _current_span()
-    if span is None:
-        return
-    results = span.metadata.setdefault(_SPAN_RESULTS_METADATA_KEY, {})
-    results[_scoped(call.org_id, call.project_id, call.id)] = result.model_dump(mode="json")
-
-
 async def wait_for_voice_call(
     call: VoiceCall | dict[str, Any],
     *,
@@ -620,31 +619,33 @@ async def wait_for_voice_call(
     model = outcome or handle._outcome_model
     payload = {"call_id": handle.id}
     ctx = get_run_context()
-    if ctx is None or _current_span() is None:
+    span = _current_span()
+    if ctx is None or span is None:
         result = await get_voice_call(handle, outcome=model)
         if not result.is_final:
             raise RuntimeError("Waiting for an unfinished voice call requires a running handler.")
         return result
 
-    interaction_id, result = _resume_answer(ctx, payload, lambda view: _final(view, handle, model))
-    if result is _UNANSWERED:
+    def validate(view: Any, *, require_final: bool = True) -> tuple[dict[str, Any], VoiceCallResult]:
+        result = _result(view, handle, model)
+        if require_final and not result.is_final:
+            raise VoiceCallError(f"Resumed with call {handle.id} before its result was final.")
+        return view, result
+
+    interaction_id, answer = _resume_answer(ctx, payload, validate)
+    if answer is _UNANSWERED:
         # A partial resume may have answered a sibling. Keep the original question pending,
         # even if a status read would now find the call final and skip the claim.
         if ctx.parent_id and ctx._question_origin(interaction_id) is not None:
             raise Suspend(interaction_id, payload, VOICE_CALL_KIND)
         prior = await _replayed_result_from_parent(handle)
-        result = _final(prior, handle, model) if prior else await get_voice_call(handle, outcome=model)
-        if not result.is_final:
-            if ctx._tracing_provider is None:
-                logger.warning("voice_call_wait_untraced", call_id=handle.id)
-            raise Suspend(interaction_id, payload, VOICE_CALL_KIND)
-    _record_result_on_span(handle, result)
-    return result
-
-
-def _final(view: Any, call: VoiceCall, outcome_model: type[BaseModel] | None) -> VoiceCallResult:
-    """Validate that a resume value is the final view for ``call`` before claiming the wait."""
-    result = _result(view, call, outcome_model)
+        answer = validate(prior) if prior else validate(await _read_view(handle), require_final=False)
+    view, result = answer
     if not result.is_final:
-        raise VoiceCallError(f"Resumed with call {call.id} before its result was final.")
+        if ctx._tracing_provider is None:
+            logger.warning("voice_call_wait_untraced", call_id=handle.id)
+        raise Suspend(interaction_id, payload, VOICE_CALL_KIND)
+    # Snapshot the wire input. A typed outcome's serializer or aliases can produce a different shape.
+    results = span.metadata.setdefault(_SPAN_RESULTS_METADATA_KEY, {})
+    results[_scoped(handle.org_id, handle.project_id, handle.id)] = to_jsonable_python(view)
     return result
