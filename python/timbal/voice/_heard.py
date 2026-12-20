@@ -10,6 +10,7 @@ import structlog
 from ..types.content import TextContent
 from ..types.message import Message
 from ._speech import _strip_markdown
+from .playback import map_played_bytes_to_text
 
 if TYPE_CHECKING:
     from ..state.context import RunContext
@@ -39,15 +40,41 @@ class UnheardTail:
     text: str
     resumable: bool
     heard_before: str = ""
+    estimated_bytes: int = 0
     saved: _SavedReply | None = None
 
     @classmethod
-    def from_playback(cls, segments: list[tuple[str, int]], heard: str, *, finished: bool) -> UnheardTail:
+    def from_playback(
+        cls, segments: list[tuple[str, int]], heard: str, *, finished: bool, remaining_bytes: int = 0
+    ) -> UnheardTail:
         """Split the same cleaned words the playhead measured. Keep the space at the cut for a second cut."""
-        # A silent segment contributes no heard words, but its cleaned text still belongs in the replay.
-        spoken = "".join(text for text, _ in segments).strip()
+        parts = []
+        silent = False
+        for text, size in segments:
+            parts.append(text)
+            if not size and text:
+                silent = True
+        spoken = "".join(parts).strip()
         suffix = spoken[len(heard) :].lstrip() if spoken.startswith(heard) else ""
-        return cls(suffix, resumable=finished and bool(suffix), heard_before=spoken.removesuffix(suffix))
+        resumable = finished and bool(suffix)
+        if silent and resumable:
+            # A silent result still takes time to say on replay. Use the rate of the original speech, excluding fillers.
+            voiced_bytes = voiced_chars = 0
+            for text, size in segments:
+                if text and size:
+                    voiced_bytes += size
+                    voiced_chars += len(text)
+            remaining_bytes = voiced_bytes * len(suffix) // voiced_chars if voiced_chars else 0
+        return cls(suffix, resumable, heard_before=spoken.removesuffix(suffix), estimated_bytes=remaining_bytes)
+
+    def replayed_prefix(self, played: int, *, emitted: int, complete: bool) -> str:
+        """Use the measured duration once replay finishes. Until then a drained buffer can still be mid-sentence."""
+        total = emitted
+        if not complete:
+            if self.estimated_bytes <= 0:
+                return ""
+            total = max(self.estimated_bytes, emitted + 1)
+        return map_played_bytes_to_text([(self.text, total)], played)
 
     def cut_memory(
         self,

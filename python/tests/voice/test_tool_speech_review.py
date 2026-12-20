@@ -11,6 +11,7 @@ from timbal.state.tracing.providers import InMemoryTracingProvider
 from timbal.types.content import TextContent, ToolUseContent
 from timbal.types.message import Message
 from timbal.voice import VoiceSession
+from timbal.voice._heard import UnheardTail
 from timbal.voice.playback import map_played_bytes_to_text
 
 from .test_session import FakePlaybackTracker, MockSTT, MockTTS, MockTTSStream, StreamingMockTTS
@@ -118,20 +119,38 @@ async def test_multistep_memory_keeps_only_heard_text_per_iteration(heard_post):
     assert post.collect_text() == "Order has shipped tomorrow.", "LLM span must retain its original output"
 
 
-@pytest.mark.parametrize("played", [0, 400], ids=["before_preamble", "after_preamble"])
-async def test_replay_retries_a_silent_tool_result_before_restoring_it(played):
+def test_filler_alone_cannot_predict_the_duration_of_silent_speech():
+    segments = [("", 900), ("Your order has shipped.", 0)]
+    tail = UnheardTail.from_playback(segments, "", finished=True, remaining_bytes=900)
+    assert tail.replayed_prefix(500, emitted=500, complete=False) == ""
+    assert tail.replayed_prefix(500, emitted=2300, complete=True) == "Your"
+
+
+@pytest.mark.parametrize("played", [0, 900], ids=["before_preamble", "after_preamble"])
+@pytest.mark.parametrize("outcome", ["complete", "interrupt", "fail"])
+async def test_replay_retries_a_silent_tool_result_before_restoring_it(played, outcome):
     result = "Your order has shipped."
+    ready = asyncio.Event()
+    release = asyncio.Event()
 
     async def lookup() -> str:
         return "shipped"
 
     class SilentResult(MockTTS):
         async def synthesize(self, text):
-            if text.strip() == result and len(self.synthesized_texts) == 1:
-                self.synthesized_texts.append(text)
+            self.synthesized_texts.append(text)
+            if len(self.synthesized_texts) == 2 and text.strip() == result:
                 return
-            async for chunk in super().synthesize(text):
-                yield chunk
+            # 100 bytes per character. Stop the replay just after "Checking. " or "Your ".
+            audio = b"\x00\x01" * (50 * len(text))
+            if len(self.synthesized_texts) == 3 and outcome != "complete":
+                yield audio[: 500 if played else 1000]
+                if outcome == "fail":
+                    raise RuntimeError("replay failed")
+                ready.set()
+                await release.wait()
+                return
+            yield audio
 
     preamble = Message(
         role="assistant",
@@ -141,10 +160,10 @@ async def test_replay_retries_a_silent_tool_result_before_restoring_it(played):
     model = TestModel(responses=[preamble, result])
     agent = Agent(name="desk", model=model, tools=[lookup], tracing_provider=InMemoryTracingProvider)
     tracker = FakePlaybackTracker()
-    tts = SilentResult(chunk=b"\x00\x01" * 50, num_chunks=4)
+    tts = SilentResult()
     session = VoiceSession(agent, MockSTT(), tts, playback_tracker=tracker, turn_detector="heuristic", tool_beat_secs=0)
     await session._run_turn("Where is it?")
-    assert tracker.emitted_bytes == 400
+    assert tracker.emitted_bytes == 900
     tracker.playing, tracker.played = True, played
     await session.interrupt()
     tracker.playing = False
@@ -153,11 +172,25 @@ async def test_replay_retries_a_silent_tool_result_before_restoring_it(played):
 
     await session._begin_user_turn("Yeah.", replace_user_entry=False)
     assert session._speech.tail is not None
-    await session._speech.tail
-    assert tts.synthesized_texts[2:] == [result if played else f"Checking. {result}"]
-    assert tracker.emitted_bytes == 800
-    assert root.output.collect_text() == result
-    assert root.memory[-1].collect_text() == result
+    if outcome == "interrupt":
+        try:
+            await asyncio.wait_for(ready.wait(), timeout=3)
+            tracker.played += 400 if played else 900
+            tracker.playing = True
+            await session.interrupt()
+        finally:
+            release.set()
+    else:
+        await session._speech.tail
+    replay = result if played else f"Checking. {result}"
+    assert tts.synthesized_texts[2:] == [replay]
+    if outcome == "complete":
+        assert tracker.emitted_bytes == 900 + 100 * len(replay)
+    expected = result if outcome == "complete" else ("Your" if played else "")
+    heard = f"Checking. {expected}".rstrip()
+    assert " ".join(e.text for e in session.transcript if e.role == "assistant") == heard
+    assert " ".join(m.collect_text() for m in root.memory if m.role == "assistant") == heard
+    assert root.output.collect_text() == expected
     assert model.call_count == 2
 
 

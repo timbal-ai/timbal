@@ -399,7 +399,6 @@ class _ResumedTail:
     tail: UnheardTail
     baseline: int
     entry: TranscriptEntry
-    estimated_bytes: int
     complete: bool = False
     record: list | None = None
     heard: str | None = None
@@ -3716,7 +3715,6 @@ class VoiceSession:
             tail=tail,
             baseline=self.playback.played_bytes,
             entry=TranscriptEntry(role="assistant", text=text),
-            estimated_bytes=self._turn_audio_bytes - (self._turn_heard_bytes or 0),
         )
         self._resumed_tail = resumed
         self._is_speaking = True
@@ -3770,11 +3768,7 @@ class VoiceSession:
 
     def _trim_resumed_tail(self, resumed: _ResumedTail, played: int) -> RunContext | None:
         """Align the transcript and memory after a cut or incomplete synthesis."""
-        total = resumed.emitted
-        if not resumed.complete:
-            # Until synthesis ends, estimate from the first playback. Even a drained buffer is still mid-sentence.
-            total = max(resumed.estimated_bytes, total + 1)
-        heard = map_played_bytes_to_text([(resumed.tail.text, total)], played)
+        heard = resumed.tail.replayed_prefix(played, emitted=resumed.emitted, complete=resumed.complete)
         resumed.heard = heard
         logger.info("unheard_tail_truncation", heard_chars=len(heard), tail_chars=len(resumed.tail.text))
         index = next((i for i, e in enumerate(self._transcript) if e is resumed.entry), None)
@@ -10356,7 +10350,9 @@ class VoiceSession:
             replace_last=replace_last,
             **_trace_debug_fields(),
         )
-        tail = UnheardTail.from_playback(segments, heard_text, finished=self._turn_finalized_ok)
+        tail = UnheardTail.from_playback(
+            segments, heard_text, finished=self._turn_finalized_ok, remaining_bytes=self._turn_audio_bytes - heard_bytes
+        )
         self._unheard_tail = tail if tail.text else None
 
         if replace_last and self._transcript and self._transcript[-1].role == "assistant":
