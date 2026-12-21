@@ -68,11 +68,12 @@ async def close_idle_clients(idle_seconds: float) -> None:
         # identity and remove before awaiting so a new caller gets a fresh pool.
         if _CLIENT_CACHE.get(key) is not client or client.loop not in (None, loop):
             continue
-        if client.users or client.idle_since > cutoff:
-            continue
-        del _CLIENT_CACHE[key]
-        client.retired = True
         try:
+            if client.users or client.idle_since > cutoff:
+                await client.close_idle_pools(cutoff)
+                continue
+            del _CLIENT_CACHE[key]
+            client.retired = True
             await client.close()
         except Exception as exc:
             logger.warning("llm_pool_close_failed", error_type=type(exc).__name__)

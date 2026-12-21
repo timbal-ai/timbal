@@ -127,15 +127,27 @@ class StreamingEndpoint:
             raise failure(str(exc)) from exc
 
 
+# Keep one pool for light traffic. Split the 1,000-connection ceiling evenly
+# and keep enough idle sockets to reuse a full 128-stream burst.
+_MAX_POOLS = 8
+_GROW_AT = 4
+
+
+class _Pool:
+    def __init__(self, http: httpx.AsyncClient):
+        self.http = http
+        self.users = 0
+        self.idle_since = time.monotonic()
+        self.start_gate = asyncio.Lock()
+
+
 class ProviderClient:
-    """One reusable connection pool per provider, key and base URL."""
+    """Reusable HTTP/1.1 pools scoped to one provider, credential and base URL."""
 
     models_path = "models"
 
     def __init__(self, api_key: str, base_url: str, headers: dict[str, str]):
         self.api_key = api_key
-        self.users = 0
-        self.idle_since = time.monotonic()
         self.loop = None
         self.retired = False
         self._new_http = partial(
@@ -143,11 +155,25 @@ class ProviderClient:
             base_url=base_url,
             headers=headers,
             timeout=httpx.Timeout(600, connect=5),
-            limits=httpx.Limits(max_connections=1000, max_keepalive_connections=100),
+            # Load the default trust store once, even when a burst needs more pools.
+            verify=httpx.create_ssl_context(),
+            limits=httpx.Limits(max_connections=1000 // _MAX_POOLS, max_keepalive_connections=128 // _MAX_POOLS),
         )
-        self.http = self._new_http()
+        self._pools = [_Pool(self._new_http())]
         self.base_url = self.http.base_url
         self.models = SimpleNamespace(list=self._list_models)
+
+    @property
+    def http(self) -> httpx.AsyncClient:
+        return self._pools[0].http
+
+    @property
+    def users(self) -> int:
+        return sum(pool.users for pool in self._pools)
+
+    @property
+    def idle_since(self) -> float:
+        return max(pool.idle_since for pool in self._pools)
 
     @asynccontextmanager
     async def borrow(self) -> AsyncIterator[httpx.AsyncClient]:
@@ -160,24 +186,39 @@ class ProviderClient:
         loop = asyncio.get_running_loop()
         if self.loop is not loop:
             self.loop = loop
-            self._start_slot = asyncio.Semaphore(1)
-        self.users += 1
+            for pool in self._pools:
+                pool.start_gate = asyncio.Lock()
+
+        # Include queued borrowers in the load. At low concurrency the first
+        # idle pool wins ties, so a warmup and the next request share a socket.
+        pool = min(self._pools, key=lambda p: p.users)
+        if pool.users >= _GROW_AT and len(self._pools) < _MAX_POOLS:
+            pool = _Pool(self._new_http())
+            self._pools.append(pool)
+        pool.users += 1
         try:
-            # Under bursts httpcore can assign the same idle HTTP/1.1 socket to
-            # many tasks before the first task claims it, then rescan the pool
-            # for each loser. Space starts by one loop turn per pool. Release
-            # independently of network I/O so active streams still overlap.
-            await self._start_slot.acquire()
-            loop.call_soon(self._start_slot.release)
-            yield self.http
+            # httpcore yields between assigning an idle HTTP/1.1 socket and
+            # claiming it. Give it two loop turns to avoid competing claims.
+            # Other pools can start immediately. Release independently of I/O.
+            await pool.start_gate.acquire()
+            loop.call_soon(loop.call_soon, pool.start_gate.release)
+            yield pool.http
         finally:
-            self.users -= 1
-            if not self.users:
-                self.idle_since = time.monotonic()
+            pool.users -= 1
+            if not pool.users:
+                pool.idle_since = time.monotonic()
 
     async def _list_models(self):
         async with self.borrow() as http:
             return (await http.get(self.models_path)).raise_for_status().json()
 
+    async def close_idle_pools(self, cutoff: float) -> None:
+        """Reclaim burst capacity while the provider still has traffic."""
+        expired = [pool for pool in self._pools if not pool.users and pool.idle_since <= cutoff]
+        if expired and len(expired) < len(self._pools):
+            # Detach before yielding so concurrent borrowers cannot take a closing client.
+            self._pools = [pool for pool in self._pools if pool not in expired]
+            await asyncio.gather(*(pool.http.aclose() for pool in expired))
+
     async def close(self):
-        await self.http.aclose()
+        await asyncio.gather(*(pool.http.aclose() for pool in self._pools))

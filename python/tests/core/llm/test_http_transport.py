@@ -236,3 +236,69 @@ async def test_burst_starts_overlap_and_cancel_while_queued():
     assert client.users == 0
     await clients.close_idle_clients(0)
     assert client.http.is_closed
+
+
+@pytest.mark.usefixtures("wire")
+async def test_provider_pools_grow_on_demand_and_shrink_during_traffic():
+    from collections import Counter
+    from contextlib import AsyncExitStack
+
+    from timbal.core.llm import clients
+
+    client, _ = _resolve_client("openai", _PROVIDERS["openai"], "test", None, proxy_context())
+    async with client.borrow() as first:
+        assert first is client.http
+    async with client.borrow() as active:
+        assert active is first
+        async with AsyncExitStack() as stack:
+            others = [await stack.enter_async_context(client.borrow()) for _ in range(127)]
+            counts = Counter([first, *others])
+            assert len(counts) == 8 and set(counts.values()) == {16}
+            assert client.users == 128
+            assert all(http.headers["authorization"] == "Bearer test" for http in counts)
+            assert all(http.base_url == first.base_url for http in counts)
+            await clients.close_idle_clients(0)
+            assert all(not http.is_closed for http in counts)
+        # Keep the first pool busy while the other pools drain and get reused.
+        async with client.borrow() as reused:
+            assert reused is not first and reused in counts
+        await clients.close_idle_clients(60)
+        assert all(not http.is_closed for http in counts)
+        await clients.close_idle_clients(0)
+        assert client.users == 1 and not active.is_closed
+        assert all(http.is_closed for http in counts if http is not first)
+    async with client.borrow() as next_http:
+        assert next_http is first
+    await clients.close_idle_clients(0)
+    assert first.is_closed and not clients._CLIENT_CACHE
+
+
+@pytest.mark.usefixtures("wire")
+async def test_pool_growth_starts_independently_and_cancellation_releases_all_pools():
+    import asyncio
+
+    from timbal.core.llm import clients
+
+    client, _ = _resolve_client("anthropic", _PROVIDERS["anthropic"], "test", None, proxy_context())
+    started = set()
+
+    async def hold():
+        async with client.borrow() as http:
+            started.add(http)
+            await asyncio.Event().wait()
+
+    tasks = [asyncio.create_task(hold()) for _ in range(8)]
+    try:
+        await asyncio.sleep(0)
+        assert len(started) == 2 and client.users == 8
+        await clients.close_idle_clients(0)
+        assert all(not http.is_closed for http in started)
+    finally:
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+    assert client.users == 0
+    await clients.close_idle_clients(0)
+    assert all(http.is_closed for http in started)
+    assert not clients._CLIENT_CACHE
