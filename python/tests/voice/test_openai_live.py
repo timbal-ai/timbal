@@ -469,12 +469,21 @@ class TestAudioAndTranscripts:
 
 
 class TestDelegation:
-    @pytest.mark.parametrize(("last_start", "delay_notice"), [(3450, False), (6000, False), (6000, True)])
-    async def test_each_queued_delegation_keeps_its_own_request(self, last_start, delay_notice):
+    @pytest.mark.parametrize(
+        ("initial_text", "queued"),
+        [
+            ("order bravo", [user("order charlie", 3450, 3900), delegation("c", 3900)]),
+            ("order bravo", [user("order charlie", 6000, 6400), delegation("c", 6400)]),
+            ("order", [user(" bravo", 3500, 3900), user("order charlie", 6000, 6400), delegation("c", 6400)]),
+            ("order", [delegation("c", 6400), user(" bravo", 3500, 3900), user("order charlie", 6000, 6400)]),
+        ],
+        ids=["same-row", "separate-rows", "late-tail", "both-transcripts-late"],
+    )
+    async def test_each_queued_delegation_keeps_its_own_request(self, initial_text, queued):
         class QueueTransport(FakeLiveTransport):
             async def send(self, event):
                 # The first queue notice can be slower than the second one.
-                if delay_notice and event["delegation_id"] == "b" and event["type"] == "session.thinking.append":
+                if event["delegation_id"] == "b" and event["type"] == "session.thinking.append":
                     await asyncio.wait_for(self._append.wait(), 2)
                 await super().send(event)
 
@@ -489,10 +498,9 @@ class TestDelegation:
                 user("order alpha", 100, 400),
                 delegation("a", 400),
                 "<hold>",
-                user("order bravo", 3000, 3400),
+                user(initial_text, 3000, 3400),
                 delegation("b", 3400),
-                user("order charlie", last_start, last_start + 400),
-                delegation("c", last_start + 400),
+                *queued,
                 "<wait:commentary>",
                 CLOSED,
             ]
@@ -1930,9 +1938,15 @@ class TestCallIntegration:
         assert s.close_reason == "close_requested"  # the script's own close, not the hangup
 
     @pytest.mark.parametrize(
-        "response, expected", [("Wait, don't transfer me!", "cancelled"), ("Okay, thanks", "transferred")]
+        "response, start, expected",
+        [
+            ("Wait, don't transfer me!", 3100, "cancelled"),
+            ("Okay, thanks", 3100, "transferred"),
+            ("in the billing department", 500, "transferred"),
+            ("Stop!", 1000, "cancelled"),
+        ],
     )
-    async def test_caller_can_object_without_another_delegation(self, monkeypatch, response, expected):
+    async def test_caller_can_object_without_another_delegation(self, monkeypatch, response, start, expected):
         dialled = []
 
         async def transferer(to):
@@ -1950,7 +1964,7 @@ class TestCallIntegration:
                 delegation("d", 500),
                 "<wait:commentary>",
                 agent_tx("Putting you through.", 700, 1600),
-                user(response, 3100, 3900),
+                user(response, start, start + 800),
             ],
             end_after=False,
         )

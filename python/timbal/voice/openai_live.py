@@ -1230,10 +1230,12 @@ class LiveSession:
         logger.info("call_transfer_requested", pipeline="live")
         request = self._running_request()
         self._leave_after = request["seq"] if request else len(self._delegations) - 1
-        # A slow tool may ask to dial after the caller has already objected.
-        cut = self._new_speech_start(request) if request else len(self._fragments)
+        # Keep the request, not a decision about where its last word is.
+        # More of it may be transcribed during the transfer announcement.
+        if request is None:
+            request = {"generation": self._generation, "created_frag_idx": len(self._fragments)}
         self._end_call_task = asyncio.create_task(
-            self._leave_when_heard(0.0, transfer=self._transfer_outcome, transfer_cut=cut),
+            self._leave_when_heard(0.0, transfer=self._transfer_outcome, transfer_request=request),
             name="live-transfer-call",
         )
         return self._transfer_outcome
@@ -1244,7 +1246,11 @@ class LiveSession:
         return next((r for r in reversed(self._delegations.values()) if r["status"] == "running"), None)
 
     async def _leave_when_heard(
-        self, grace: float, *, transfer: asyncio.Future[str] | None = None, transfer_cut: int = 0
+        self,
+        grace: float,
+        *,
+        transfer: asyncio.Future[str] | None = None,
+        transfer_request: dict[str, Any] | None = None,
     ) -> None:
         """Wait out the goodbye, then transfer (``transfer`` set) and close."""
 
@@ -1287,7 +1293,8 @@ class LiveSession:
             if transfer is not None:
                 # The caller can object without the model delegating again. A
                 # transfer is a side effect, independent of the stale reply policy.
-                if self._substantive_speech(transfer_cut):
+                assert transfer_request is not None
+                if self._substantive_speech(self._new_speech_start(transfer_request, transferring=True)):
                     logger.info("call_transfer_cancelled", reason="caller_spoke", pipeline="live")
                     settle("cancelled")
                     return
@@ -1730,6 +1737,10 @@ class LiveSession:
             "status": "pending",
         }
         if prompt is None:
+            if self._last_voice_request is not None:
+                previous = self._delegations[self._last_voice_request]
+                if previous["status"] == "pending":
+                    previous["next_voice_id"] = delegation_id
             self._last_voice_request = delegation_id
             self._user_fragment_seen.set()  # an earlier request can stop settling
         task = asyncio.create_task(self._run_delegation(delegation_id, prompt), name=f"live-delegation-{delegation_id}")
@@ -1767,15 +1778,9 @@ class LiveSession:
                 await self._finish_empty_before_leave()
             if prompt is None:
                 await self._settle_request(delegation_id)
-                # A newer voice request may already be queued behind this one.
-                # Only the newest can take late fragments through the end of the
-                # transcript. Bound the synchronous prompt builder's view, including
-                # custom builders using transcript_since_last_delegation().
-                end = (
-                    self._new_speech_start(rec)
-                    if delegation_id == self._last_voice_request
-                    else rec["created_frag_idx"]
-                )
+                # Include delayed words up to the next caller utterance, even
+                # when several requests queued before the backend became free.
+                end = self._prompt_boundary(rec)
                 self._prompt_end = end
                 try:
                     prompt = self.delegation_prompt(self, delegation_id)
@@ -1870,7 +1875,30 @@ class LiveSession:
         text = re.sub(r"\s+", " ", speech).strip()
         return text if text and not _BACKCHANNEL.fullmatch(text.lower()) else None
 
-    def _new_speech_start(self, rec: dict[str, Any]) -> int:
+    def _prompt_boundary(self, rec: dict[str, Any]) -> int:
+        end = self._new_speech_start(rec)
+        if "next_voice_id" not in rec:
+            return end
+        following = self._delegations[rec["next_voice_id"]]
+        if end < following["created_frag_idx"] or following["generation"] != rec["generation"]:
+            return end
+        # A following delegation can arrive before either transcript. Prefer a
+        # real row break on the audio timeline over either event's arrival index.
+        offset = following["offset_ms"]
+        if isinstance(offset, int):
+            if end < len(self._fragments) and self._fragments[end].start_ms <= offset:
+                return end
+            # The next request may still be entirely untranscribed.
+            if not any(
+                f.role == "user" and f.end_ms >= offset - self.row_gap_ms
+                for f in self._fragments[rec["created_frag_idx"] : end]
+            ):
+                return end
+        # Both requests share a row. Split at the first pause past the
+        # delegation, keeping a contiguous tail with its original request.
+        return self._new_speech_start(rec, gap_ms=0)
+
+    def _new_speech_start(self, rec: dict[str, Any], *, gap_ms: int | None = None, transferring: bool = False) -> int:
         """Index of the first new caller utterance, or the end of the available transcript.
 
         Transcripts run 1–1.5 s behind the session clock and GPT-Live delegates
@@ -1892,11 +1920,22 @@ class LiveSession:
         if isinstance(rec.get("offset_ms"), int):
             marks.append(rec["offset_ms"])
         request_end = max(marks, default=None)
+        gap = self.row_gap_ms if gap_ms is None else gap_ms
+        # An objection can interrupt the announcement without a full pause.
+        # Use the session clock, since the caller's words may arrive out of order.
+        announcement = None
+        if transferring:
+            announcement = next(
+                (f.start_ms for f in self._fragments[cut:] if f.role == "assistant" and f.generation == generation),
+                None,
+            )
         for i in range(cut, len(self._fragments)):
             f = self._fragments[i]
             if f.role != "user" or not f.delta.strip():
                 continue
-            if f.generation != generation or request_end is None or f.start_ms - request_end > self.row_gap_ms:
+            if f.generation != generation or request_end is None or f.start_ms - request_end > gap:
+                return i
+            if announcement is not None and f.start_ms >= announcement and f.start_ms > request_end:
                 return i
             request_end = max(request_end, f.end_ms)  # still the same sentence
         return len(self._fragments)
