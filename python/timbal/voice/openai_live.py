@@ -131,11 +131,22 @@ _TRANSFER_OBJECTION = re.compile(
     r"(?:never\s*mind|(?:cancel|stop)(?: it| that)?|wait|hold on|espera)(?: please)?(?=\s*(?:$|[,!.?…]))|"
     r"no(?:,? (?:thanks?|thank you|gracias|gràcies|please|por favor|si us plau))?(?=\s*(?:$|[!.?…]))|"
     r"(?:hold on|wait|espera) (?:a |one |just a |un )?(?:sec(?:ond)?|minute|moment|momento|segundo?|minuto?)\b|"
-    r"(?:don['’]t|do not) (?:transfer|connect|put me through|send me|do (?:that|it))\b|"
+    r"(?:no )?(?:i |we )?(?:don['’]?t|do not)(?=$|[,!.?…]| (?:want (?:that|this|it|a transfer)|"
+    r"transfer|connect|put me through|send me|do (?:that|it))\b)|"
     r"(?:cancel|stop) (?:the |that |this )?transfer\b|"
     r"no (?:me |em |m['’])?(?:lo |la |el |l['’])?"
     r"(?:pases|pase|passis|passeu|transfieras|transfiera|transfereixis|connectis|conectes)\b"
     r")",
+    re.IGNORECASE,
+)
+# A standalone "no" before a comma is a refusal unless the caller
+# immediately asks to proceed ("No, please transfer me"). Keep checking
+# the rest of the sentence for a later change of mind.
+_NO_CLAUSE = re.compile(r"(?:^|[,!.?…])\s*[¡¿]?no\s*,", re.IGNORECASE)
+_REQUEST_TRANSFER = re.compile(
+    r"\s*(?:(?:please|por favor|si us plau),? )?"
+    r"(?:transfer me|connect me|put me through|pass me (?:on|through)|"
+    r"p[áa]s[ae]me|transfi[ée]reme|comun[íi]came|passa['’]m|transfereix-me)\b",
     re.IGNORECASE,
 )
 
@@ -1908,7 +1919,10 @@ class LiveSession:
             for f in self._fragments[cut:boundary]
             if f.role == "user" and (not isinstance(offset, int) or f.start_ms >= offset)
         )
-        if _TRANSFER_OBJECTION.search(" ".join(tail.split())):
+        tail = " ".join(tail.split())
+        if _TRANSFER_OBJECTION.search(tail):
+            return True
+        if any(not _REQUEST_TRANSFER.match(tail, refusal.end()) for refusal in _NO_CLAUSE.finditer(tail)):
             return True
         return any(
             _is_interrupt_command(clause) or _LEADING_INTERRUPT.match(clause)
