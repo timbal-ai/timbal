@@ -1,5 +1,8 @@
 # Timbal HTTP server with live providers
 
+See [required MCP dependencies and HTTP startup](MCP.md) for wheel sizes,
+live platform checks and concurrent MCP session timings.
+
 See [optional Zstandard decoding](TRACE_COMPRESSION.md) for verified platform
 trace reads, wheel footprints, cold start and worker memory.
 

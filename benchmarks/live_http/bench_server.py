@@ -97,9 +97,10 @@ async def request(client, endpoint, live, tool, *, model_override=None):
         raise RuntimeError("Wrong final run ID")
     if tool and event["usage"].get("lookup_ticket:requests") != 1:
         raise RuntimeError("Expected one lookup_ticket request")
-    if endpoint == "stream" and live:
-        if "".join(parts).strip() != expected or tool_calls != int(tool):
-            raise RuntimeError("Streamed text or tool calls did not match the expected response")
+    if endpoint == "stream" and tool_calls != int(tool):
+        raise RuntimeError("Unexpected number of tool outputs")
+    if endpoint == "stream" and live and "".join(parts).strip() != expected:
+        raise RuntimeError("Streamed text did not match the expected response")
     if live:
         row["usage"] = event["usage"]
     return row
@@ -196,6 +197,8 @@ async def benchmark(model, args, home, *, target=None, expected_version=None):
         env["BENCH_PRELOAD"] = args.preload
     if args.tool:
         env["BENCH_TOOL"] = "1"
+    if getattr(args, "mcp_url", None):
+        env["BENCH_MCP_URL"] = args.mcp_url
     if target:
         # -S and a single target directory keep the driver's dev dependencies out of the worker.
         env["PYTHONPATH"] = str(target.resolve())

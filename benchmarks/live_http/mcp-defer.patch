@@ -1,0 +1,571 @@
+--- a/python/timbal/core/mcp.py
++++ b/python/timbal/core/mcp.py
+@@ -1,3 +1,5 @@
++from __future__ import annotations
++
+ import asyncio
+ import contextlib
+ import contextvars
+@@ -18,7 +20,7 @@
+ from contextlib import asynccontextmanager
+ from dataclasses import dataclass
+ from functools import cached_property, partial
+-from typing import Any, Literal, Self, TypeVar
++from typing import TYPE_CHECKING, Any, Literal, Self, TypeVar
+ from urllib.parse import urlsplit
+
+ # `override` was introduced in Python 3.12; use `typing_extensions` for compatibility with older versions
+@@ -30,9 +32,6 @@
+ import anyio
+ import httpx
+ import structlog
+-from mcp import ClientSession
+-from mcp import types as mcp_types
+-from mcp.shared.exceptions import McpError
+ from pydantic import BaseModel, Field, PrivateAttr, computed_field, model_validator
+
+ from ..errors import RunCancelled
+@@ -61,6 +60,11 @@
+ from .runnable import InterruptionMode, Runnable
+ from .tool import Tool
+
++if TYPE_CHECKING:
++    from mcp import ClientSession
++    from mcp import types as mcp_types
++    from mcp.shared.exceptions import McpError
++
+ logger = structlog.get_logger("timbal.core.mcp")
+
+
+@@ -221,6 +225,8 @@
+     wrapped in Timbal Files inside a Message so the agent forwards them as
+     FileContent tool results.
+     """
++    from mcp import types as mcp_types
++
+     texts: list[str] = []
+     files: list[File] = []
+     for block in result.content:
+@@ -266,6 +272,8 @@
+
+
+ def _is_session_terminated(error: BaseException) -> bool:
++    from mcp.shared.exceptions import McpError
++
+     return (
+         isinstance(error, McpError)
+         and error.error is not None
+@@ -361,6 +369,8 @@
+
+     Returns ``(result, error)``; exactly one is set.
+     """
++    from mcp import types as mcp_types
++
+     if value is None or value is False:
+         return mcp_types.ElicitResult(action="decline"), None
+     if value is True:
+@@ -548,9 +558,9 @@
+
+     Each reference is read once (review: read twice, a release between the two reads raised ``TypeError``)."""
+
+-    ref: "weakref.ref[MCPServer]"
+-    owner_ref: "Callable[[], asyncio.AbstractEventLoop | None] | None" = None
+-    locks_ref: "Callable[[], asyncio.AbstractEventLoop | None] | None" = None
++    ref: weakref.ref[MCPServer]
++    owner_ref: Callable[[], asyncio.AbstractEventLoop | None] | None = None
++    locks_ref: Callable[[], asyncio.AbstractEventLoop | None] | None = None
+     preparing: int = 0
+     using: int = 0
+     uses_started: int = 0  # Detect a new use even if it ended between a foreign close's reads.
+@@ -574,7 +584,7 @@
+         self.locks_ref = _loop_ref(loop)
+
+
+-def _loop_ref(loop: asyncio.AbstractEventLoop | None) -> "Callable[[], asyncio.AbstractEventLoop | None] | None":
++def _loop_ref(loop: asyncio.AbstractEventLoop | None) -> Callable[[], asyncio.AbstractEventLoop | None] | None:
+     """A weak reference to ``loop`` (``_Claim``), or a strong one for a loop that takes none."""
+     if loop is None:
+         return None
+@@ -584,10 +594,10 @@
+         return lambda: loop
+
+
+-_CLAIMS: "dict[int, _Claim]" = {}
+-
+-
+-def _register_claim(server: "MCPServer") -> _Claim:
++_CLAIMS: dict[int, _Claim] = {}
++
++
++def _register_claim(server: MCPServer) -> _Claim:
+     key = id(server)
+     claim = _Claim(weakref.ref(server, partial(_unclaimed, key)))
+     _CLAIMS[key] = claim
+@@ -607,7 +617,7 @@
+             server._forget_claim()
+
+
+-def _unclaimed(key: int, _ref: "weakref.ref[MCPServer]") -> None:
++def _unclaimed(key: int, _ref: weakref.ref[MCPServer]) -> None:
+     _CLAIMS.pop(key, None)  # (the server is collected before its id can be another's)
+
+
+@@ -704,8 +714,8 @@
+     tool_annotations: dict[str, Any] | None = None
+     """Server-declared ``ToolAnnotations`` (readOnlyHint, destructiveHint, ...) as a plain dict."""
+
+-    _project_service: "MCPServer | None" = PrivateAttr(default=None)
+-    _on_select: Callable[["MCPTool"], None] | None = PrivateAttr(default=None)
++    _project_service: MCPServer | None = PrivateAttr(default=None)
++    _on_select: Callable[[MCPTool], None] | None = PrivateAttr(default=None)
+
+     @override
+     async def _resolve_input_params(self, input: dict[str, Any] | None = None) -> dict[str, Any]:
+@@ -1249,7 +1259,7 @@
+         return self.name or self.url or self.command or self.transport
+
+     @model_validator(mode="after")
+-    def _validate_transport_fields(self) -> "MCPServer":
++    def _validate_transport_fields(self) -> MCPServer:
+         if self.service is not None:
+             if self.transport != "http" or self.url is not None or self.headers or self.auth is not None:
+                 raise ValueError("service='api' requires HTTP transport without url, headers or auth")
+@@ -1284,7 +1294,7 @@
+         binding = hashlib.sha256(json.dumps([url, "principal", principal]).encode()).hexdigest()
+         return url, headers, binding
+
+-    def _new_project_server(self, url: str, headers: dict[str, str]) -> "MCPServer":
++    def _new_project_server(self, url: str, headers: dict[str, str]) -> MCPServer:
+         server = MCPServer(
+             name=self.name,
+             transport="http",
+@@ -1341,6 +1351,8 @@
+     # ------------------------------------------------------------------ session
+
+     def _client_session(self, read: Any, write: Any) -> ClientSession:
++        from mcp import ClientSession
++
+         return ClientSession(
+             read,
+             write,
+@@ -1365,7 +1377,7 @@
+         who asked. The server's ``elicit()`` / ``create_message()`` then waits forever."""
+         return self.transport == "http" and self._get_session_id is not None and self._get_session_id() is None
+
+-    def _calls_on(self, session: Any) -> list["_InflightCall"]:
++    def _calls_on(self, session: Any) -> list[_InflightCall]:
+         """The calls a server request arriving on ``session`` can be about: those whose request went out there and
+         that have not ended (``_InflightCall.session``; one whose answer came back counts until ``_end_call``, as on
+         ``main``). Not a call still waiting to send, which may have outlived a ``close()``
+@@ -1374,7 +1386,7 @@
+         as its request went out on this session."""
+         return [call for call in list(self._inflight.values()) if call.session is session]
+
+-    def _abort_inflight_for_stateless(self, calls: list["_InflightCall"], kind: str) -> None:
++    def _abort_inflight_for_stateless(self, calls: list[_InflightCall], kind: str) -> None:
+         """Fail every in-flight call fast: the server is blocked on an answer it can never get. Each call's ``abort``
+         future is completed on the call's own loop: this runs on the session's receive loop, a call sent on the
+         session may be on another one, and a future is not thread-safe (completed from here, asyncio's debug check
+@@ -1505,6 +1517,7 @@
+
+     async def _open_session(self) -> ClientSession:
+         """Open the transport in its own owner task. Caller must hold ``_get_lock()`` and check ``_session`` first."""
++        await mcp_transport.load_sdk()
+         loop = asyncio.get_running_loop()
+         ready: asyncio.Future = loop.create_future()
+         closed = asyncio.Event()
+@@ -1641,6 +1654,8 @@
+         ``_PING_TIMEOUT_S`` (or the request's shorter ``timeout``) gives ``None``. Kept when dead,
+         every later request failed with its status until ``close()``; reset when alive, every call in flight on it
+         failed with it."""
++        from mcp.shared.exceptions import McpError
++
+         if owner is None or self._session_task is not owner or owner.done():
+             return True
+         bound = _PING_TIMEOUT_S if timeout is None else min(timeout, _PING_TIMEOUT_S)
+@@ -1669,6 +1684,8 @@
+         """Return the finished tool's result immediately. Check this session before dispatching another request: reset
+         it for a writer gone or "Session terminated"; ping it first for an error status (not one to try later) or a
+         lookup that got no answer in time (#371). Any other failure of the lookup says nothing of the session."""
++        from mcp.shared.exceptions import McpError
++
+         if owner is None or self._session_task is not owner:
+             return
+         if isinstance(error, TimeoutError) and self.transport != "http":
+@@ -1718,7 +1735,7 @@
+         *,
+         what: str,
+         idempotent: bool = False,
+-        call: "_InflightCall | None" = None,
++        call: _InflightCall | None = None,
+         timeout: float | None = _USE_SERVER_TIMEOUT,
+     ) -> T:
+         """Run one request against the live session, with the failure modes the SDK leaves to us.
+@@ -1767,6 +1784,8 @@
+         asked_again = reset = False
+         while True:
+             session = await self._connect(what)
++            from mcp.shared.exceptions import McpError
++
+             owner = self._session_task
+             if (check := self._pending_session_check) is not None:
+                 await self._check_before_reuse(check, session, owner, timeout)
+@@ -1866,6 +1885,9 @@
+             return result
+
+     def _request_error(self, what: str, error: mcp_types.ErrorData) -> McpError:
++        from mcp import types as mcp_types
++        from mcp.shared.exceptions import McpError
++
+         return McpError(
+             mcp_types.ErrorData(code=error.code, message=f"MCP server '{self._label}': {what} failed: {error.message}")
+         )
+@@ -1876,6 +1898,8 @@
+         self,
+         message: Any,
+     ) -> None:
++        from mcp import types as mcp_types
++
+         if isinstance(message, Exception):
+             if isinstance(message, RuntimeError) and (
+                 _STREAM_ENDED in str(message) or f"'{_HTTP_STATUS_KEY}': " in str(message)
+@@ -1909,6 +1933,8 @@
+         The payload doubles as the suspension-id input, so it must be plain JSON and
+         contain only what the server sent plus stable identifiers.
+         """
++        from mcp import types as mcp_types
++
+         dumped = params.model_dump(mode="json", by_alias=True, exclude_none=True)
+         payload: dict[str, Any] = {
+             "server": self.name,
+@@ -1935,6 +1961,8 @@
+         it records the request on the in-flight call and returns ``cancel`` so the
+         server unwinds; the handler then raises ``Suspend`` once ``call_tool`` returns.
+         """
++        from mcp import types as mcp_types
++
+         calls = self._calls_on(context.session)
+         if self._stateless_http():
+             # Whatever we answer cannot reach the handler that asked; don't let it hang.
+@@ -2001,6 +2029,8 @@
+         When exactly one tool call is in flight the LLM call runs inside that
+         call's contextvars, so its span and usage land under the MCP tool in the trace.
+         """
++        from mcp import types as mcp_types
++
+         if not self.sampling_model:
+             return mcp_types.ErrorData(code=mcp_types.INVALID_REQUEST, message="Sampling not supported")
+         calls = self._calls_on(context.session)
+@@ -2028,6 +2058,8 @@
+         )
+
+     async def _sample(self, params: mcp_types.CreateMessageRequestParams) -> str:
++        from mcp import types as mcp_types
++
+         from .llm import _llm_router
+
+         messages: list[Message] = []
+@@ -2417,10 +2449,10 @@
+     def _owed(
+         self,
+         loop: asyncio.AbstractEventLoop,
+-        taken: "dict[int, _RunConnection]",
++        taken: dict[int, _RunConnection],
+         session: asyncio.Task | None,
+         ledger: set[asyncio.Task],
+-    ) -> "_Left":
++    ) -> _Left:
+         """What is still owed once close() has done what it could, from the state it ends in: each connection,
+         close or session once, whichever step left it. ``taken``: the connections this close() set out to close;
+         ``session``: the server's own session when it began (not one a call opened since). Only this loop's."""
+--- a/python/timbal/core/mcp_requests.py
++++ b/python/timbal/core/mcp_requests.py
+@@ -3,6 +3,8 @@
+ Each attempt owns its response stream. Keep transport-specific SDK hooks here so a lost response,
+ a caller that stops waiting and a completed tool waiting on its output schema remain distinct.
+ """
++
++from __future__ import annotations
+
+ import asyncio
+ import contextlib
+@@ -13,15 +15,16 @@
+ import weakref
+ from collections.abc import Awaitable, Callable
+ from dataclasses import dataclass
+-from typing import Any
++from typing import TYPE_CHECKING, Any
+
+ import anyio
+ import httpx
+ import structlog
+-from mcp import ClientSession
+-from mcp import types as mcp_types
+-from mcp.shared.exceptions import McpError
+-from mcp.shared.message import SessionMessage
++
++if TYPE_CHECKING:
++    from mcp import ClientSession
++    from mcp import types as mcp_types
++    from mcp.shared.exceptions import McpError
+
+ logger = structlog.get_logger("timbal.core.mcp")
+
+@@ -41,6 +44,9 @@
+
+ def _stream_ended(error: BaseException) -> bool:
+     """The error ``_fail_unanswered`` sends for a request whose response ended unanswered."""
++    from mcp import types as mcp_types
++    from mcp.shared.exceptions import McpError
++
+     return (
+         isinstance(error, McpError)
+         and error.error is not None
+@@ -57,6 +63,8 @@
+     """The error ``_fail_unanswered`` sends a request whose POST got an error status, or whose stream carried a server's
+     request our answer to which got one (``about`` says so): the status is its code, as the SDK's own ``408`` for a
+     request that timed out."""
++    from mcp import types as mcp_types
++
+     status = response.status_code
+     message = f"{about}HTTP {status} {response.reason_phrase}".rstrip()
+     data: dict[str, Any] = {_HTTP_STATUS_KEY: status}
+@@ -67,6 +75,8 @@
+
+ def _http_status(error: BaseException) -> int | None:
+     """The status of the error ``_fail_unanswered`` sent for a request whose POST got one (``_status_error``)."""
++    from mcp.shared.exceptions import McpError
++
+     if not isinstance(error, McpError) or error.error is None:
+         return None
+     data = error.error.data
+@@ -126,7 +136,7 @@
+     was read for it at all (``read``: a JSON answer, an event stream or a body of another type was handled, or failed
+     while being read), and which HTTP request received successful response headers for this POST."""
+
+-    def __init__(self, writer: Any, request_id: Any, requests: "_Requests | None" = None) -> None:
++    def __init__(self, writer: Any, request_id: Any, requests: _Requests | None = None) -> None:
+         self._writer = writer
+         self._request_id = _normalized_id(request_id)
+         self._requests = requests  # notes the server's requests that come on this request's stream (``asked``)
+@@ -153,6 +163,8 @@
+             return False
+
+     async def send(self, item: Any) -> None:
++        from mcp import types as mcp_types
++
+         root = getattr(getattr(item, "message", None), "root", None)
+         if isinstance(root, mcp_types.JSONRPCResponse | mcp_types.JSONRPCError) and self.answers(root.id):
+             self.answered = True
+@@ -268,7 +280,7 @@
+ they always did, with their cause, so the next request reconnects instead of going out on a session the new server
+ does not know."""
+
+-_POSTING: contextvars.ContextVar["_Answered | None"] = contextvars.ContextVar("timbal_mcp_posting", default=None)
++_POSTING: contextvars.ContextVar[_Answered | None] = contextvars.ContextVar("timbal_mcp_posting", default=None)
+ """The request the SDK is POSTing in this task (its ``_Answered``), for the session's httpx client and hooks: the SDK
+ handles each request in a task of its own, and httpx builds the request and runs its hooks in the task that sends."""
+
+@@ -300,7 +312,7 @@
+     client.build_request = build_request  # type: ignore[method-assign]
+
+
+-def _posted(request: httpx.Request) -> "_Answered | None":
++def _posted(request: httpx.Request) -> _Answered | None:
+     """The ``_Answered`` of the POST this task handles, when ``request`` is the request the session's client built for
+     it (``_note_posts``): known by its body's stream, which httpx sends again after a 307/308 redirect (``content`` is
+     not read again), as an auth flow's retry sends the request object itself. Not a request an auth flow makes of its
+@@ -401,6 +413,9 @@
+     response) stays as the SDK has it: the transport ends, and the next request reconnects. Needs the session's httpx
+     client to note its POSTs (``_note_posts``) and carry the hooks ``_note_request_sent`` / ``_note_response_headers``.
+     An SDK without these pieces is left as it is (``None``)."""
++    from mcp import types as mcp_types
++    from mcp.shared.message import SessionMessage
++
+     transport = getattr(get_session_id, "__self__", None)
+     post = getattr(transport, "_handle_post_request", None)
+     read_json = getattr(transport, "_handle_json_response", None)
+--- a/python/timbal/core/mcp_transport.py
++++ b/python/timbal/core/mcp_transport.py
+@@ -4,8 +4,12 @@
+ to send DELETE. Both transports enter and exit the ClientSession in the same task.
+ """
+
++from __future__ import annotations
++
+ import asyncio
+ import contextvars
++import importlib
++import weakref
+ from collections.abc import AsyncIterator, Callable
+ from contextlib import asynccontextmanager
+ from dataclasses import dataclass
+@@ -14,9 +18,6 @@
+ import anyio
+ import httpx
+ import structlog
+-from mcp import ClientSession, StdioServerParameters
+-from mcp.client.stdio import stdio_client
+-from mcp.client.streamable_http import streamable_http_client
+
+ from .mcp_requests import (
+     _end_with_callers,
+@@ -29,9 +30,26 @@
+ from .mcp_schemas import _keep_tool_results
+
+ if TYPE_CHECKING:
++    from mcp import ClientSession
++
+     from .mcp import MCPServer
+
+ logger = structlog.get_logger("timbal.core.mcp")
++
++
++# Importing the client also builds FastMCP's models and imports its HTTP server.
++# Share a single worker per event loop across simultaneous first connections.
++_sdk_ready = False
++_sdk_locks: weakref.WeakValueDictionary[asyncio.AbstractEventLoop, asyncio.Lock] = weakref.WeakValueDictionary()
++
++
++async def load_sdk() -> None:
++    global _sdk_ready
++    if not _sdk_ready:
++        async with _sdk_locks.setdefault(asyncio.get_running_loop(), asyncio.Lock()):
++            if not _sdk_ready:
++                await asyncio.to_thread(importlib.import_module, "mcp.client.streamable_http")
++                _sdk_ready = True
+
+
+ @dataclass(eq=False)
+@@ -120,7 +138,7 @@
+
+ @asynccontextmanager
+ async def _initialized_session(
+-    server: "MCPServer", read: Any, write: Any, requests: _Requests | None = None
++    server: MCPServer, read: Any, write: Any, requests: _Requests | None = None
+ ) -> AsyncIterator[ClientSession]:
+     """One session owns response tracking and schema lookup from handshake through teardown."""
+     async with server._client_session(read, write) as session:
+@@ -135,7 +153,10 @@
+
+
+ @asynccontextmanager
+-async def connect_stdio(server: "MCPServer") -> AsyncIterator[ClientSession]:
++async def connect_stdio(server: MCPServer) -> AsyncIterator[ClientSession]:
++    from mcp import StdioServerParameters
++    from mcp.client.stdio import stdio_client
++
+     assert server.command is not None
+     params = StdioServerParameters(command=server.command, args=server.args, env=server.env or None)
+     async with stdio_client(params) as (read, write):
+@@ -146,7 +167,7 @@
+             yield session
+
+
+-def _http_timeout(server: "MCPServer") -> httpx.Timeout:
++def _http_timeout(server: MCPServer) -> httpx.Timeout:
+     """httpx timeouts for the streamable HTTP transport.
+
+     A bare ``httpx.AsyncClient()`` applies its 5-second default to *reads*, and a
+@@ -176,7 +197,9 @@
+
+
+ @asynccontextmanager
+-async def connect_http(server: "MCPServer") -> AsyncIterator[ClientSession]:
++async def connect_http(server: MCPServer) -> AsyncIterator[ClientSession]:
++    from mcp.client.streamable_http import streamable_http_client
++
+     assert server.url is not None
+     async with httpx.AsyncClient(
+         headers=server.headers if server.headers else None,
+--- a/python/timbal/core/mcp_schemas.py
++++ b/python/timbal/core/mcp_schemas.py
+@@ -4,6 +4,8 @@
+ so concurrent calls agree on the last occurrence of a tool name. On reconnect, one lookup per session
+ can fill missing schemas. Its failure must never send a completed tool back through request retries.
+ """
++
++from __future__ import annotations
+
+ import asyncio
+ import contextlib
+@@ -14,14 +16,16 @@
+ import time
+ from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
+ from dataclasses import dataclass
+-from typing import Any, Literal
++from typing import TYPE_CHECKING, Any, Literal
+
+ import structlog
+-from mcp import ClientSession
+-from mcp import types as mcp_types
+
+ from ..state import get_run_context
+ from .mcp_requests import _REQUEST_STATE, _describe_error
++
++if TYPE_CHECKING:
++    from mcp import ClientSession
++    from mcp import types as mcp_types
+
+ logger = structlog.get_logger("timbal.core.mcp")
+
+@@ -182,6 +186,8 @@
+
+
+ def _list_tool_page(session: ClientSession, cursor: str | None) -> Awaitable[mcp_types.ListToolsResult]:
++    from mcp import types as mcp_types
++
+     if cursor is None:
+         return session.list_tools()
+     return session.list_tools(params=mcp_types.PaginatedRequestParams(cursor=cursor))
+@@ -272,9 +278,6 @@
+         logger.debug("MCP tools/list lookup failed", error=_describe_error(error))
+
+
+-_SDK_VALIDATE = getattr(ClientSession, "_validate_tool_result", None)
+-
+-
+ class _SessionSchemas(_ToolSchemas):
+     """Own a single session's listings and the shared lookup that survives an individual caller's deadline.
+
+@@ -284,6 +287,8 @@
+     """
+
+     def __init__(self, session: ClientSession, validate: Callable[..., Awaitable[None]]) -> None:
++        from mcp import ClientSession
++
+         super().__init__(
+             {
+                 name: _PublishedToolSchema(0, schema, "confirmed", (schema,))
+@@ -292,7 +297,8 @@
+         )
+         self.session = session
+         self.validate = validate
+-        self.standard = _SDK_VALIDATE is not None and getattr(validate, "__func__", None) is _SDK_VALIDATE
++        sdk_validate = getattr(ClientSession, "_validate_tool_result", None)
++        self.standard = sdk_validate is not None and getattr(validate, "__func__", None) is sdk_validate
+         self.checked: dict[str, str] = {}
+         self.lookup: asyncio.Task | None = None
+         self.lookup_id = 0
+--- a/python/timbal/tools/sap/_mcp.py
++++ b/python/timbal/tools/sap/_mcp.py
+@@ -1,13 +1,17 @@
+ """SAP integration MCP transports restricted to a deployment-owned tool manifest."""
+
+-from typing import Literal
++from __future__ import annotations
+
+-from mcp import types
++from typing import TYPE_CHECKING, Literal
++
+ from pydantic import BaseModel, Field, model_validator
+
+ from ...core.mcp import MCPServer, MCPTool
+ from ._access import Ref, Route, SAPAccess, _audit_span
+ from ._http import https_endpoint
++
++if TYPE_CHECKING:
++    from mcp import types
+
+ _ROUTES: dict[str, Route] = {
+     "hana-ai": "hana_toolkit",

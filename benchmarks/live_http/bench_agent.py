@@ -60,10 +60,27 @@ def warm_openai_decoder(name):
             list(stream)
 
 
+tools = [lookup_ticket] if os.getenv("BENCH_TOOL") else []
 if model == "offline":
     from timbal.core.test_model import TestModel
 
     model = TestModel(responses=["TIMBAL OK"])
+    if url := os.getenv("BENCH_MCP_URL"):
+        from timbal.core import MCPServer
+        from timbal.types.content import ToolUseContent
+        from timbal.types.message import Message
+
+        tools = [MCPServer(transport="http", url=url)]
+        model = TestModel(
+            responses=[
+                Message(
+                    role="assistant",
+                    content=[ToolUseContent(id="call_1", name="lookup_ticket", input={"text": "PINE 842"})],
+                    stop_reason="tool_use",
+                ),
+                "PINE 842",
+            ]
+        )
 elif os.environ.get("BENCH_PRELOAD"):
     from timbal.core.llm import _PROVIDERS, _resolve_client
 
@@ -84,6 +101,6 @@ agent = Agent(
     max_tokens=96,
     max_iter=2,
     on_max_iter="error",
-    tools=[lookup_ticket] if os.getenv("BENCH_TOOL") else [],
+    tools=tools,
 )
 Path("loaded").write_text(",".join(name for name in ("openai", "anthropic") if name in sys.modules))
