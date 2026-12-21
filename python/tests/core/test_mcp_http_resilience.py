@@ -26,7 +26,7 @@ import anyio
 import httpx
 import pytest
 import structlog
-from timbal.core import mcp_schemas
+from timbal.core import mcp_schemas, mcp_transport
 from timbal.core.mcp import MCPServer
 from timbal.core.mcp_requests import _note_posts
 from timbal.core.test_model import TestModel
@@ -163,6 +163,74 @@ async def _ping(client: MCPServer):
 
 
 class TestHttpResilience:
+    async def test_only_overlapping_trust_loads_share_work(self, monkeypatch):
+        create_context = httpx.create_ssl_context
+        release = threading.Event()
+        calls = []
+
+        def load():
+            calls.append(threading.get_ident())
+            assert release.wait(5)
+            return create_context()
+
+        monkeypatch.setattr(httpx, "create_ssl_context", load)
+        first = asyncio.create_task(mcp_transport._load_trust())
+        second = asyncio.create_task(mcp_transport._load_trust())
+        try:
+            await asyncio.sleep(0)  # both openers have joined the pending load
+            first.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await first
+        finally:
+            release.set()
+        shared = await second
+        assert len(calls) == 1
+        assert shared.verify_mode and shared.check_hostname
+        assert await mcp_transport._load_trust() is not shared
+        assert len(calls) == 2
+
+    async def test_cancel_during_trust_store_load_then_connect(self, monkeypatch, http_server):
+        loop = asyncio.get_running_loop()
+        started = asyncio.Event()
+        release = threading.Event()
+        create_context = httpx.create_ssl_context
+        owner = threading.get_ident()
+
+        def slow_context():
+            assert threading.get_ident() != owner
+            loop.call_soon_threadsafe(started.set)
+            assert release.wait(5)
+            return create_context()
+
+        client = MCPServer(transport="http", url=http_server.url)
+        try:
+            with monkeypatch.context() as patch:
+                patch.setattr(httpx, "create_ssl_context", slow_context)
+                opening = asyncio.create_task(client.resolve())
+                try:
+                    await asyncio.wait_for(started.wait(), 2)
+                    opening.cancel()
+                    with pytest.raises(asyncio.CancelledError):
+                        await asyncio.wait_for(opening, 2)
+                    assert client._owner_task is None and client._session is None
+                finally:
+                    release.set()
+                    await asyncio.gather(opening, return_exceptions=True)
+            assert (await _ping(client)).output == "pong"
+        finally:
+            await client.close()
+
+    async def test_http_client_respects_trust_store_override(self, monkeypatch, http_server, tmp_path):
+        client = MCPServer(transport="http", url=http_server.url)
+        try:
+            with monkeypatch.context() as patch:
+                patch.setenv("SSL_CERT_FILE", str(tmp_path / "missing-ca.pem"))
+                with pytest.raises(ConnectionError, match="FileNotFoundError"):
+                    await client.resolve()
+            assert (await _ping(client)).output == "pong"
+        finally:
+            await client.close()
+
     async def test_dead_server_mid_call_fails_fast_then_reconnects(self, http_server):
         client = MCPServer(transport="http", url=http_server.url)
         try:

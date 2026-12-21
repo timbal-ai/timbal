@@ -1537,6 +1537,10 @@ class MCPServer(_RunScopedToolSet):
             session = await ready
         except BaseException as raised:
             closed.set()
+            # Until the HTTP transport is up (including while loading CA certificates)
+            # no initialize request has gone out and there is no session ID to recover.
+            if self.transport == "http" and connecting.stage == "starting" and not task.done():
+                task.cancel()
             if connecting.teardown is not None and not task.done():
                 # The caller left while the transport was already closing a refused handshake.
                 mcp_transport.bound_teardown(connecting.teardown)
