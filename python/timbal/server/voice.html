@@ -910,8 +910,8 @@
             <label class="field">
               <span class="field-label">Voice</span>
               <select id="live-voice-select" aria-label="GPT-Live voice" data-vc="live_voice"
-                      title="audio.output.voice — fixed for the session (change = next Start). Regional influence is a speaking style, not an accent guarantee; the language is set by the prompt, not the voice.">
-                <option value="">Server default (marin)</option>
+                      title="audio.output.voice — fixed for the session (change = next Start). A voice carries an accent: pick one that matches the language (Spanish from Spain: Senda / Lino). The language itself is set by the prompt, not the voice.">
+                <option value="">Server default</option>
                 <optgroup label="General">
                   <option value="marin">Marin</option>
                   <option value="cedar">Cedar</option>
@@ -942,16 +942,47 @@
                   <option value="bossa">Bossa · feminine</option>
                   <option value="tempo">Tempo · masculine</option>
                 </optgroup>
+                <optgroup label="Spanish · Spain">
+                  <option value="senda">Senda · feminine</option>
+                  <option value="lino">Lino · masculine</option>
+                </optgroup>
+                <optgroup label="Spanish · Mexican">
+                  <option value="luciernaga">Luciérnaga</option>
+                  <option value="destello">Destello</option>
+                </optgroup>
+                <optgroup label="Spanish · Argentine">
+                  <option value="calandria">Calandria</option>
+                  <option value="compas">Compás</option>
+                  <option value="hornero">Hornero</option>
+                </optgroup>
+                <optgroup label="More · gpt-live-1.2">
+                  <option value="tanyang">Tanyang</option>
+                  <option value="bailin">Bailin</option>
+                  <option value="yaz">Yaz</option>
+                  <option value="orkun">Orkun</option>
+                  <option value="sandeul">Sandeul</option>
+                  <option value="aabha">Aabha</option>
+                  <option value="yomna">Yomna</option>
+                  <option value="nader">Nader</option>
+                </optgroup>
                 <option value="custom">Custom voice…</option>
               </select>
             </label>
             <label class="field">
               <span class="field-label">Language</span>
               <select id="live-language-select" aria-label="GPT-Live language"
-                      title="Becomes a prompt rule ('Speak Spanish unless the user asks to switch') and the opener is spoken in it — gpt-live-1 has no language parameter. Auto = the model follows the caller.">
+                      title="Becomes a prompt rule ('Speak Spanish unless the user asks to switch', plus the variety for a regional pick) and the opener is spoken in it — GPT-Live has no language parameter. Auto = the model follows the caller.">
                 <option value="">Auto (follow the caller)</option>
                 <option value="en">English</option>
+                <option value="en-US">English · United States</option>
+                <option value="en-GB">English · United Kingdom</option>
                 <option value="es">Spanish</option>
+                <option value="es-ES">Spanish · Spain</option>
+                <option value="es-MX">Spanish · Mexico</option>
+                <option value="es-AR">Spanish · Argentina</option>
+                <option value="es-419">Spanish · Latin America</option>
+                <option value="pt-BR">Portuguese · Brazil</option>
+                <option value="pt-PT">Portuguese · Portugal</option>
                 <option value="ca">Catalan</option>
                 <option value="pt">Portuguese</option>
                 <option value="fr">French</option>
@@ -982,6 +1013,16 @@
                 <option value="zh">Chinese</option>
               </select>
             </label>
+            <label class="field">
+              <span class="field-label">Reply timing</span>
+              <select id="live-eagerness-select" aria-label="GPT-Live speech eagerness" data-vc="live_speech_eagerness"
+                      title="session.speech_eagerness — how readily the model starts a reply in a pause. Low gives the caller more time to finish a thought; High answers sooner and may cut in on a pause. Fixed for the session.">
+                <option value="">Server default (medium)</option>
+                <option value="low">Low · patient</option>
+                <option value="medium">Medium</option>
+                <option value="high">High · quick</option>
+              </select>
+            </label>
             <label class="field field-wide" id="live-voice-custom-field" hidden>
               <span class="field-label">Custom voice name</span>
               <input type="text" id="live-voice-custom-input" aria-label="Custom GPT-Live voice" placeholder="approved custom voice name"
@@ -994,7 +1035,7 @@
                         title="session.instructions for the voice model (≤16k tokens): personality, pace, backchannels, when to delegate. Keep procedures in the Agent's own system prompt — this is the mouth, the Agent is the brain. Write it in the language you want spoken. Replaces the server default; the Language rule is appended either way."></textarea>
             </label>
           </div>
-          <p class="panel-note" id="live-hint">gpt-live-1 has no speed, temperature or language parameter — pace and language are prompt rules. Voice and instructions are fixed at session start; the opener is sent as an instruction append.</p>
+          <p class="panel-note" id="live-hint">GPT-Live has no speed, temperature or language parameter — pace and language are prompt rules, and the accent comes from the voice. Voice, reply timing and instructions are fixed at session start; the opener goes with it. On the WebSocket transport a GPT-Live session captures and plays at 24 kHz (its native rate) with the browser's noise suppression.</p>
         </section>
         <section class="panel-section" aria-label="Turn taking">
           <h3 class="panel-section-title">Turn taking</h3>
@@ -1266,6 +1307,13 @@
 <script type="application/json" id="timbal-voice-runnable-meta">__TIMBAL_VOICE_RUNNABLE_META_JSON__</script>
 <script>
 const SAMPLE_RATE = 16000;
+// GPT-Live's native rate. The WebSocket transport sends what the context
+// captures and plays at the same rate, so a live session at 16 kHz sounds dull.
+const LIVE_SAMPLE_RATE = 24000;
+/** Capture rate for the next session: 24 kHz when GPT-Live is picked, else 16 kHz. */
+function captureRate() {
+  return document.getElementById('pipeline-select').value === 'live' ? LIVE_SAMPLE_RATE : SAMPLE_RATE;
+}
 // Flux wants ~80ms frames; Nova/Scribe are fine at the same cadence.
 const CHUNK_MS = 80;
 
@@ -1677,7 +1725,7 @@ function syncCascadedFieldsForPipeline() {
   // "Server default" pipeline is cascaded unless the agent's voice_config
   // says otherwise — only an explicit cascaded pick greys GPT-Live out.
   const cascaded = pipelineSelect.value === 'cascaded';
-  for (const id of ['live-voice-select', 'live-voice-custom-input', 'live-language-select', 'live-instructions-input']) {
+  for (const id of ['live-voice-select', 'live-voice-custom-input', 'live-language-select', 'live-eagerness-select', 'live-instructions-input']) {
     const el = document.getElementById(id);
     el.disabled = cascaded;
     const field = el.closest('.field');
@@ -1691,12 +1739,14 @@ const liveVoiceCustomInput = document.getElementById('live-voice-custom-input');
 const liveVoiceCustomField = document.getElementById('live-voice-custom-field');
 const liveLanguageSelect = document.getElementById('live-language-select');
 const liveInstructionsInput = document.getElementById('live-instructions-input');
+const liveEagernessSelect = document.getElementById('live-eagerness-select');
 function syncLiveVoiceCustom() {
   liveVoiceCustomField.hidden = liveVoiceSelect.value !== 'custom';
 }
 persist(liveVoiceSelect, 'timbal-voice-live-voice', syncLiveVoiceCustom);
 persist(liveVoiceCustomInput, 'timbal-voice-live-voice-custom');
 persist(liveLanguageSelect, 'timbal-voice-live-language');
+persist(liveEagernessSelect, 'timbal-voice-live-eagerness');
 persist(liveInstructionsInput, 'timbal-voice-live-instructions');
 syncLiveVoiceCustom();
 /** The voice name that goes on the wire, or '' for the server default. */
@@ -2434,7 +2484,10 @@ async function startMic(deviceId) {
 
   // WebRTC ships the raw getUserMedia track; RNNoise lives in the worklet
   // and would be silently bypassed — force the browser suppressor instead.
-  const nsMode = isRtcLikeTransport() ? 'browser' : nsSelect.value;
+  // GPT-Live over WebSocket too: the RNNoise graph only produces 16 kHz, and
+  // a live session runs at 24 kHz.
+  const liveCapture = captureRate() === LIVE_SAMPLE_RATE;
+  const nsMode = isRtcLikeTransport() || (liveCapture && nsSelect.value === 'rnnoise') ? 'browser' : nsSelect.value;
   let useRnnoise = nsMode === 'rnnoise';
   if (useRnnoise && rnnoiseAssets === null) {
     try {
@@ -2456,7 +2509,7 @@ async function startMic(deviceId) {
       // mode or as the fallback when RNNoise assets failed to load.
       noiseSuppression: nsMode === 'browser' || (nsMode === 'rnnoise' && !useRnnoise),
       autoGainControl: true,
-      sampleRate: useRnnoise ? RNNOISE_RATE : SAMPLE_RATE,
+      sampleRate: useRnnoise ? RNNOISE_RATE : captureRate(),
       ...(deviceId ? { deviceId: { exact: deviceId } } : {}),
     }
   };
@@ -2468,14 +2521,14 @@ async function startMic(deviceId) {
   }
 
   if (!audioCtx) {
-    audioCtx = new AudioContext({ sampleRate: useRnnoise ? RNNOISE_RATE : SAMPLE_RATE });
+    audioCtx = new AudioContext({ sampleRate: useRnnoise ? RNNOISE_RATE : captureRate() });
     if (useRnnoise && Math.round(audioCtx.sampleRate) !== RNNOISE_RATE) {
       // Decimating a non-48k context by 3 would yield a wire rate the STT
       // provider rejects (e.g. 44100/3 = 14700). Rebuild the plain graph and
       // restore the browser suppressor for this session.
       console.warn(`RNNoise needs a 48 kHz AudioContext; got ${audioCtx.sampleRate} — falling back to browser noise suppression.`);
       await audioCtx.close();
-      audioCtx = new AudioContext({ sampleRate: SAMPLE_RATE });
+      audioCtx = new AudioContext({ sampleRate: captureRate() });
       useRnnoise = false;
       try { await micStream.getAudioTracks()[0].applyConstraints({ noiseSuppression: true }); } catch (_) {}
     }
@@ -2705,6 +2758,7 @@ function sessionConfigPayload() {
     // language picker wins over the STT/TTS code when set.
     if (liveLanguageSelect.value) cfg.language = liveLanguageSelect.value;
     if (liveVoiceValue()) cfg.live_voice = liveVoiceValue();
+    if (liveEagernessSelect.value) cfg.live_speech_eagerness = liveEagernessSelect.value;
     if (liveInstructionsInput.value.trim()) cfg.live_instructions = liveInstructionsInput.value.trim();
   }
   const sttExtra = jsonObjectOrNull(sttExtraInput);

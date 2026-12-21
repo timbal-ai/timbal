@@ -23,6 +23,7 @@ function setPartial() {}
 function setStatus() {}
 function stopThinkingSound() {}
 function stopAssistantAudio() {}
+function isLivePipeline() { return false; }  // the cascaded pipeline: these are its handlers
 """
     checks = r"""
 for (const tag of ['relieved', 'laughs', 'curious', 'sighs']) {
