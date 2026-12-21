@@ -129,7 +129,7 @@ Install the extras used by your application:
 - `timbal[voice]`: WebRTC, audio resampling, and local voice turn detection. Combine with `server` for the [voice playground](/voice/quickstart).
 - `timbal[voice-livekit]`: LiveKit media transport; combine with `server,voice` for live calls with local detection.
 - `timbal[documents]`: PDF, Word, and Excel parsing.
-- `timbal[evals]`: Rich CLI output for evaluations.
+- `timbal[evals]` provides Rich CLI output and the `email!` validator.
 - `timbal[codegen]`: Code generation and formatting tools.
 - `timbal[all]`: All of the above.
 
@@ -137,6 +137,8 @@ Install the extras used by your application:
 pip install "timbal[server,voice]"
 uv add "timbal[documents,evals]"
 ```
+
+If your own schemas use Pydantic’s `EmailStr`, declare `pydantic[email]` in your application or install `timbal[evals]`. The base and server installs no longer include the email validation package.
 
 CSV and plain text do not require document parser extras. External integration examples may need their own SDKs in addition to Timbal.
 
