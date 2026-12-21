@@ -124,31 +124,22 @@ _BACKCHANNEL = re.compile(
     r"hello|hi|hey|vale|sí|si|claro|bueno|bien|gracias|d'accord|oui|ja|okey)"
     r"[.,!?…]*\s*){1,4}"
 )
-# A delayed qualifier ("a person, no robot") isn't a withdrawal. Inside the
-# same utterance, require a standalone command or an explicit transfer veto.
+# Same-turn objections must be complete clauses. In particular, "don't want
+# that" can be a refusal, while "don't want that robot" qualifies the request.
 _TRANSFER_OBJECTION = re.compile(
-    r"(?:^|[,!.?…])\s*[¡¿]?(?:(?:please|por favor|si us plau)\s+)?(?:"
-    r"(?:never\s*mind|(?:cancel|stop)(?: it| that)?|wait|hold on|espera)(?: please)?(?=\s*(?:$|[,!.?…]))|"
-    r"no(?:,? (?:thanks?|thank you|gracias|gràcies|please|por favor|si us plau))?(?=\s*(?:$|[!.?…]))|"
-    r"(?:hold on|wait|espera) (?:a |one |just a |un )?(?:sec(?:ond)?|minute|moment|momento|segundo?|minuto?)\b|"
-    r"(?:no )?(?:i |we )?(?:don['’]?t|do not)(?=$|[,!.?…]| (?:want (?:that|this|it|a transfer)|"
-    r"transfer|connect|put me through|send me|do (?:that|it))\b)|"
-    r"(?:cancel|stop) (?:the |that |this )?transfer\b|"
-    r"no (?:me |em |m['’])?(?:lo |la |el |l['’])?"
-    r"(?:pases|pase|passis|passeu|transfieras|transfiera|transfereixis|connectis|conectes)\b"
-    r")",
-    re.IGNORECASE,
+    r"(?:(?:please|por favor|si us plau) )?(?:"
+    r"never ?mind|(?:cancel|stop)(?: it| that| (?:the |that |this )?transfer\b.*)?|"
+    r"(?:hold on|wait|espera)(?: (?:a |one |just a |un )?(?:sec(?:ond)?|minute|momento?|segundo?|minuto?))?|"
+    r"(?:no )?(?:i |we )?(?:don'?t|do not)(?: "
+    r"(?:want (?:that|this|it|(?:(?:a|the|this|that) transfer|to be transferred)\b.*)|"
+    r"(?:transfer|connect)(?: me\b.*)?|put me through\b.*|send me|do (?:that|it)))?|"
+    r"(?:mejor|millor) no|no (?:ho vull|lo quiero)|"
+    r"no (?:(?:quiero|vull) que )?(?:me |em |m')?(?:lo |la |el |l')?"
+    r"(?:pases|pase|passis|passeu|transfieras|transfiera|transfereixis|connectis|conectes)"
+    r"\b.*"
+    r")(?: please| por favor| si us plau)?"
 )
-# A standalone "no" before a comma is a refusal unless the caller
-# immediately asks to proceed ("No, please transfer me"). Keep checking
-# the rest of the sentence for a later change of mind.
-_NO_CLAUSE = re.compile(r"(?:^|[,!.?…])\s*[¡¿]?no\s*,", re.IGNORECASE)
-_REQUEST_TRANSFER = re.compile(
-    r"\s*(?:(?:please|por favor|si us plau),? )?"
-    r"(?:transfer me|connect me|put me through|pass me (?:on|through)|"
-    r"p[áa]s[ae]me|transfi[ée]reme|comun[íi]came|passa['’]m|transfereix-me)\b",
-    re.IGNORECASE,
-)
+_TRANSFER_DECLINE = re.compile(r"no(?:,? (?:thanks?|thank you|gracias|gràcies|please|por favor|si us plau))?")
 
 
 # A caller's transcript that stays this quiet is a finished sentence (see ``_settle_request``).
@@ -1919,15 +1910,20 @@ class LiveSession:
             for f in self._fragments[cut:boundary]
             if f.role == "user" and (not isinstance(offset, int) or f.start_ms >= offset)
         )
-        tail = " ".join(tail.split())
-        if _TRANSFER_OBJECTION.search(tail):
-            return True
-        if any(not _REQUEST_TRANSFER.match(tail, refusal.end()) for refusal in _NO_CLAUSE.finditer(tail)):
-            return True
-        return any(
-            _is_interrupt_command(clause) or _LEADING_INTERRUPT.match(clause)
-            for clause in _SENTENCE_END.split(tail.strip())
-        )
+        tail = " ".join(tail.casefold().replace("’", "'").split())
+        for sentence in re.split(r"[.!?…]+", tail):
+            sentence = sentence.strip(" ,¡¿")
+            if not sentence:
+                continue
+            # A leading "no," can introduce a correction. Read what follows
+            # before deciding whether the caller actually declined the transfer.
+            if _TRANSFER_DECLINE.fullmatch(sentence) or _is_interrupt_command(sentence):
+                return True
+            if _LEADING_INTERRUPT.match(sentence):
+                return True
+            if any(_TRANSFER_OBJECTION.fullmatch(part.strip()) for part in sentence.split(",")):
+                return True
+        return False
 
     def delegation_context(self, delegation_id: str) -> str:
         """Adjacent caller speech for a prompt builder when two requests share a row."""
