@@ -628,6 +628,9 @@ def merge_client_voice_overrides(server_defaults: VoiceConfig, client: dict[str,
         picker, language_field = "cascaded_language", "language"
     if language_field in CLIENT_SETTABLE_VOICE_FIELDS and client.get(picker) is not None:
         updates[language_field] = client[picker]
+    if "live_instructions" in updates and not isinstance(updates["live_instructions"], str):
+        logger.info("voice_client_live_instructions_invalid")
+        del updates["live_instructions"]
     if "tool_beat_secs" in updates:
         # model_copy below deliberately skips validation. Telephony parameters
         # arrive as strings; accept numeric strings but retain the operator's
@@ -1811,7 +1814,7 @@ def _build_live_session(
     instruction. The playback-ack protocol is accepted and ignored (nothing to
     truncate: what was voiced is the transcript).
     """
-    from ..voice.openai_live import LiveSession, OpenAILiveClient
+    from ..voice.openai_live import LiveSession, OpenAILiveClient, resolve_live_audio_format
     from ..voice.providers import AudioInputConfig, AudioOutputConfig
 
     raw_model = merged.model
@@ -1844,7 +1847,9 @@ def _build_live_session(
     # drop_silence is a WS bandwidth trick; a paced track needs the 1x stream
     # including zeros or the source underruns into digital silence and the
     # browser plays nothing.
-    rate = 24_000 if paced else int(merged.sample_rate)
+    # Paced transports exchange PCM16 here, even when the carrier uses G.711.
+    # Only a raw WebSocket can pass G.711 frames directly to the live model.
+    rate, encoding = resolve_live_audio_format(merged.sample_rate, merged.encoding, paced=paced)
     live_instructions = live_instructions_for(runnable, merged)
     eagerness = merged.live_speech_eagerness
     if eagerness is not None and eagerness not in ("low", "medium", "high"):
@@ -1856,7 +1861,7 @@ def _build_live_session(
         instructions=live_instructions,
         voice=merged.live_voice,
         sample_rate=rate,
-        encoding=merged.encoding,
+        encoding=encoding,
         speech_eagerness=eagerness,
     )
     client.session_config()  # validate the audio format now, not on the first frame
@@ -1885,8 +1890,8 @@ def _build_live_session(
     session = LiveSession(
         client,
         runnable,
-        audio_input=AudioInputConfig(sample_rate=rate, encoding=merged.encoding),
-        audio_output=AudioOutputConfig(sample_rate=rate, encoding=merged.encoding),
+        audio_input=AudioInputConfig(sample_rate=rate, encoding=encoding),
+        audio_output=AudioOutputConfig(sample_rate=rate, encoding=encoding),
         model=model_override,
         parent_run_id=parent_run_id,
         drop_silence=not paced,

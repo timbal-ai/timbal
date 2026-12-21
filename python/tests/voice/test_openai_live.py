@@ -7,6 +7,8 @@ against ``wss://api.openai.com/v1/live/sessions`` (2026-09-14). No network.
 import asyncio
 import base64
 import re
+import time
+from types import SimpleNamespace
 
 import pytest
 from timbal import Agent
@@ -28,6 +30,7 @@ from timbal.voice import (
     TranscriptEntry,
     TranscriptPartial,
     TurnMetricsEvent,
+    VoiceSession,
     openai_live,
 )
 from timbal.voice.openai_live import OpenAILiveClient, default_delegation_prompt, split_for_append
@@ -466,6 +469,43 @@ class TestAudioAndTranscripts:
 
 
 class TestDelegation:
+    @pytest.mark.parametrize(("last_start", "delay_notice"), [(3450, False), (6000, False), (6000, True)])
+    async def test_each_queued_delegation_keeps_its_own_request(self, last_start, delay_notice):
+        class QueueTransport(FakeLiveTransport):
+            async def send(self, event):
+                # The first queue notice can be slower than the second one.
+                if delay_notice and event["delegation_id"] == "b" and event["type"] == "session.thinking.append":
+                    await asyncio.wait_for(self._append.wait(), 2)
+                await super().send(event)
+
+        async def handler(_session, did, prompt):
+            if did == "a":
+                t.release()
+                await asyncio.wait_for(t._append.wait(), 2)  # a queued notice
+            return prompt.splitlines()[-1]
+
+        t = QueueTransport(
+            [
+                user("order alpha", 100, 400),
+                delegation("a", 400),
+                "<hold>",
+                user("order bravo", 3000, 3400),
+                delegation("b", 3400),
+                user("order charlie", last_start, last_start + 400),
+                delegation("c", last_start + 400),
+                "<wait:commentary>",
+                CLOSED,
+            ]
+        )
+        s = LiveSession(t, on_delegation=handler, stale_policy="drop", delegation_settle_ms=0)
+        await _collect(s)
+        assert [s.delegations[did]["prompt"].split("\n\n")[-1] for did in "abc"] == [
+            "user: order alpha",
+            "user: order bravo",
+            "user: order charlie",
+        ]
+        assert [c["content"] for c in t.commands("session.commentary.append")] == ["user: order charlie"]
+
     async def test_agent_answers_delegation_via_commentary(self):
         script = [
             user(" Hi", 1600, 1800),
@@ -732,6 +772,28 @@ class TestDelegation:
 
 
 class TestStaleResults:
+    @pytest.mark.parametrize("failure", [TimeoutError(), RuntimeError("unavailable")])
+    @pytest.mark.parametrize("policy", ["thinking", "drop"])
+    async def test_superseded_failure_is_not_spoken(self, failure, policy):
+        async def handler(_session, did, _prompt):
+            if did == "old":
+                t.release()
+                await asyncio.wait_for(t._append.wait(), 2)  # the new request is queued
+                raise failure
+            return "Current answer"
+
+        t = FakeLiveTransport([delegation("old", 100), "<hold>", delegation("new", 2200)], end_after=False)
+        s = LiveSession(t, on_delegation=handler, stale_policy=policy)
+        async with asyncio.timeout(5):
+            async for event in s.run(_mic()):
+                if isinstance(event, DelegationResult) and event.delegation_id == "new":
+                    await s.close()
+        old = s.delegations["old"]
+        assert old["status"] == "error" and old["stale"] and not old["spoken"]
+        assert [c["content"] for c in t.commands("session.commentary.append")] == ["Current answer"]
+        quiet = [c for c in t.commands("session.thinking.append") if c["delegation_id"] == "old"]
+        assert bool(quiet) == (policy == "thinking")
+
     async def test_substantive_caller_speech_routes_result_to_thinking(self):
         gate = asyncio.Event()
 
@@ -896,6 +958,55 @@ class _ReleasingTransport(FakeLiveTransport):
 
 
 class TestReconnect:
+    @pytest.mark.parametrize("attempts", [0, 1])
+    async def test_terminal_drop_banks_once_before_retry(self, monkeypatch, attempts):
+        now = 100.0
+        monkeypatch.setattr(openai_live, "time", SimpleNamespace(monotonic=lambda: now, time=time.time))
+
+        class Dropped(FakeLiveTransport):
+            async def reconnect(self, **kwargs):
+                nonlocal now
+                now += 10  # time with no session
+                return await super().reconnect(**kwargs)
+
+            async def close(self, timeout=15):  # noqa: ARG002
+                return None
+
+        t = Dropped(["<hold>"])
+        s = LiveSession(t, reconnect_attempts=attempts, reconnect_backoff_secs=(0.0,))
+        async with asyncio.timeout(5):
+            async for event in s.run(_mic()):
+                if isinstance(event, SessionStarted):
+                    now += 8
+                    t.release()
+        assert s.usage_confirmed is False and s.usage_seconds == 8
+
+    async def test_final_zero_usage_overrides_snapshot_and_cleanup(self):
+        t = FakeLiveTransport(
+            [
+                {"type": "session.usage.updated", "usage": {"seconds": 2}},
+                {**CLOSED, "usage": {"seconds": 0.0}},
+            ]
+        )
+        s = LiveSession(t)
+        await _collect(s)
+        assert s.usage_confirmed is True and s.usage_seconds == 0.0
+
+    async def test_retry_downtime_does_not_count_as_voice_usage(self, monkeypatch):
+        now = 100.0
+        monkeypatch.setattr(openai_live, "time", SimpleNamespace(monotonic=lambda: now, time=time.time))
+
+        class SlowReconnect(FakeLiveTransport):
+            async def reconnect(self, **kwargs):
+                nonlocal now
+                now += 30
+                return await super().reconnect(**kwargs)
+
+        t = SlowReconnect([{"type": "session.usage.updated", "usage": {"seconds": 12}}], more_scripts=[[CLOSED]])
+        s = LiveSession(t, reconnect_backoff_secs=(0.0,))
+        await _collect(s)
+        assert s.usage_seconds == 32 and s.usage_confirmed is False
+
     async def test_drop_reconnects_with_transcript_seed_and_continues(self):
         first = [
             user(" Hi", 1000, 1200),
@@ -1817,6 +1928,102 @@ class TestCallIntegration:
         events = await _collect(s)
         assert [e.text for e in events if isinstance(e, DelegationResult)] == ["answer 1", "answer 2"]
         assert s.close_reason == "close_requested"  # the script's own close, not the hangup
+
+    @pytest.mark.parametrize(
+        "response, expected", [("Wait, don't transfer me!", "cancelled"), ("Okay, thanks", "transferred")]
+    )
+    async def test_caller_can_object_without_another_delegation(self, monkeypatch, response, expected):
+        dialled = []
+
+        async def transferer(to):
+            dialled.append(to)
+
+        async def backend(session, _did, _prompt):
+            nonlocal outcome
+            outcome = session.transfer_call("operator")
+            return "Putting you through."
+
+        outcome = None
+        t = FakeLiveTransport(
+            [
+                user("A person please", 100, 500),
+                delegation("d", 500),
+                "<wait:commentary>",
+                agent_tx("Putting you through.", 700, 1600),
+                user(response, 3100, 3900),
+            ],
+            end_after=False,
+        )
+        s = LiveSession(t, on_delegation=backend, delegation_settle_ms=0, stale_policy="speak")
+        s.call_transferer = transferer
+        async with asyncio.timeout(5):
+            async for event in s.run(_mic()):
+                if isinstance(event, TranscriptPartial) and response in event.text:
+                    # The objection arrives during the announcement, before the dial.
+                    monkeypatch.setattr(openai_live, "_GOODBYE_START_SECS", 0)
+                    assert await outcome == expected
+                    assert s.closed == (expected == "transferred")
+                    await s.close()
+        assert outcome.result() == expected
+        assert dialled == (["operator"] if expected == "transferred" else [])
+
+    async def test_objection_while_tool_is_pending_blocks_transfer(self, monkeypatch):
+        monkeypatch.setattr(openai_live, "_GOODBYE_START_SECS", 0)
+        objection = asyncio.Event()
+        dialled = []
+
+        async def transferer(to):
+            dialled.append(to)
+
+        async def backend(session, _did, _prompt):
+            nonlocal outcome
+            t.release()
+            await asyncio.wait_for(objection.wait(), 2)
+            outcome = session.transfer_call("operator")
+            return "Putting you through."
+
+        t = FakeLiveTransport(
+            [user("A person", 100, 400), delegation("d", 400), "<hold>", user("Stop!", 3100, 3300)], end_after=False
+        )
+        s = LiveSession(t, on_delegation=backend, delegation_settle_ms=0)
+        s.call_transferer = transferer
+        outcome = None
+        async with asyncio.timeout(5):
+            async for event in s.run(_mic()):
+                if isinstance(event, TranscriptPartial) and "Stop!" in event.text:
+                    objection.set()
+                if isinstance(event, DelegationResult):
+                    assert await outcome == "cancelled"
+                    await s.close()
+        assert outcome.result() == "cancelled" and not dialled
+
+    @pytest.mark.parametrize("carrier_responds", [True, False])
+    async def test_media_close_waits_for_in_flight_transfer(self, monkeypatch, carrier_responds):
+        monkeypatch.setattr(openai_live, "_GOODBYE_START_SECS", 0)
+        if not carrier_responds:
+            monkeypatch.setattr(VoiceSession, "TRANSFER_CLOSE_GRACE_SECS", 0)
+        t = FakeLiveTransport([], end_after=False)
+        s = LiveSession(t)
+        carrier_reply = asyncio.Event()
+
+        async def transferer(_to):
+            await s.close()  # the carrier closes media before answering the API request
+            await carrier_reply.wait()
+
+        original_cleanup = s._cleanup
+
+        async def cleanup():
+            if carrier_responds:
+                asyncio.get_running_loop().call_soon(carrier_reply.set)
+            await original_cleanup()
+
+        monkeypatch.setattr(s, "_cleanup", cleanup)
+        s.call_transferer = transferer
+        async with asyncio.timeout(5):
+            async for event in s.run(_mic()):
+                if isinstance(event, SessionStarted):
+                    outcome = s.transfer_call("operator")
+            assert await outcome == ("transferred" if carrier_responds else "closed")
 
     async def test_transfer_call_hands_the_call_on_then_closes(self, monkeypatch):
         monkeypatch.setattr(openai_live, "_GOODBYE_QUIET_SECS", 0.05)

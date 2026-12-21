@@ -122,6 +122,27 @@ class TestBuild:
         assert session.recording_meta["transport"] == "livekit"
         assert callable(session.prepare)
 
+    def test_bad_live_instructions_keep_server_default_and_other_overrides(self, monkeypatch):
+        monkeypatch.setenv("OPENAI_API_KEY", "k")
+        defaults = VoiceConfig(pipeline="live", live_instructions="Ask for a booking reference.")
+        session, _ = build_voice_session(_agent(), defaults, {"live_instructions": 123, "live_voice": "vesper"})
+        cfg = session.transport.session_config()
+        assert cfg["instructions"].startswith("Ask for a booking reference.")
+        assert cfg["audio"]["output"]["voice"] == "vesper"
+
+    @pytest.mark.parametrize("encoding", ["pcmu", "pcma"])
+    def test_live_audio_format_matches_the_transport(self, monkeypatch, encoding):
+        monkeypatch.setenv("OPENAI_API_KEY", "k")
+        defaults = VoiceConfig(pipeline="live")
+        hello = {"encoding": encoding}
+        paced, _ = build_voice_session(_agent(), defaults, hello, paced=True)
+        assert paced.transport.session_config()["audio"]["format"] == {"type": "audio/pcm", "rate": 24000}
+        for config in (paced.audio_input, paced.audio_output):
+            assert (config.sample_rate, config.encoding) == (24000, "pcm_s16le")
+        ws, _ = build_voice_session(_agent(), defaults, hello)
+        assert ws.transport.session_config()["audio"]["format"] == {"type": f"audio/{encoding}", "rate": 8000}
+        assert ws.audio_input.sample_rate == ws.audio_output.sample_rate == 8000
+
     def test_paced_transport_pins_24k_and_keeps_silence(self, monkeypatch):
         monkeypatch.setenv("OPENAI_API_KEY", "k")
         session, meta = build_voice_session(
