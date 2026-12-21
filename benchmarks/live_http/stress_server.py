@@ -120,6 +120,8 @@ async def worker(args, home, upstream):
         env["STRESS_LOOP"] = args.loop
         if args.trace_pauses:
             env["STRESS_PAUSES"] = "1"
+        if args.trace_allocations:
+            env["STRESS_ALLOCATIONS"] = "1"
         if args.trace_sockets:
             env["STRESS_SOCKETS"] = "1"
         env["STRESS_KEEPALIVE"] = str(args.server_ttl)
@@ -534,7 +536,14 @@ async def main():
         action="store_true",
         help="Correlate health requests with GC and job expiry in the diagnostic worker",
     )
+    parser.add_argument(
+        "--trace-allocations",
+        action="store_true",
+        help="Sample GC-tracked objects with --trace-pauses. Run separately because sampling distorts latency.",
+    )
     args = parser.parse_args()
+    if args.trace_allocations and not args.trace_pauses:
+        parser.error("--trace-allocations requires --trace-pauses")
     if args.cancel_together and (not args.cancel_only or args.route != "local"):
         parser.error("--cancel-together needs --cancel-only on loopback")
     if args.trace_pauses and not args.diagnose:

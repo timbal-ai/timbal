@@ -1,5 +1,8 @@
 # Timbal HTTP server with live providers
 
+See [allocation pressure](ALLOCATIONS.md) for the full GC investigation,
+replay memory and repeated 128-stream checks.
+
 See [worker pause measurements](WORKER_PAUSES.md) for the follow-up on
 job expiry, full garbage collections and 128 simultaneous model streams.
 

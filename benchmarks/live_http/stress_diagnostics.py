@@ -73,6 +73,30 @@ def track_peer():
         yield
 
 
+def _tracked_types(generation=None):
+    """Count types only. Keeping sample objects would change the next collection."""
+    import gc
+
+    objects = gc.get_objects() if generation is None else gc.get_objects(generation)
+    counts = Counter(map(type, objects))
+    totals = Counter()
+    for cls, n in counts.items():
+        totals[f"{cls.__module__}.{cls.__qualname__}"] += n
+    return totals
+
+
+def _heap_sample():
+    counts = _tracked_types()
+    return {
+        "tracked": sum(counts.values()),
+        "tasks": counts["_asyncio.Task"],
+        "contexts": counts["timbal.state.context.RunContext"],
+        "spans": counts["timbal.state.tracing.span.Span"],
+        "events": sum(n for name, n in counts.items() if name.startswith("timbal.types.events.")),
+        "responses": counts["httpx.Response"],
+    }
+
+
 def track_pauses():
     """Instrument the isolated worker only. Leave GC policy and scheduling untouched."""
     import gc
@@ -81,14 +105,31 @@ def track_pauses():
 
     collections, sweeps = [], []
     began = 0
+    census = bool(os.environ.get("STRESS_ALLOCATIONS"))
+    samples = []
+    minor = 0
 
     def track_gc(phase, info):
-        nonlocal began
+        nonlocal began, minor
         now = time.monotonic_ns()
         if phase == "start":
             began = now
+            if census:
+                # The frame is where collection started, not the source of all
+                # allocations. Never retain the frame or request contents.
+                gen = info["generation"]
+                if gen == 2:
+                    frame = sys._getframe(1)
+                    site = f"{Path(frame.f_code.co_filename).name}:{frame.f_lineno}:{frame.f_code.co_name}"
+                    samples.append((began, {"site": site, "counts": gc.get_count(), "before": _heap_sample()}))
+                elif gen == 0:
+                    minor += 1
+                    if minor % 8 == 0:
+                        samples.append((began, {"young": _tracked_types(0).most_common(20)}))
         else:
-            collections.append((began, (now - began) / 1e6, info["generation"]))
+            collections.append((began, (now - began) / 1e6, info["generation"], info["collected"]))
+            if census and info["generation"] == 2:
+                samples[-1][1]["after"] = _heap_sample()
 
     reap = JobStore.reap
 
@@ -103,7 +144,7 @@ def track_pauses():
     def finish():
         gc.callbacks.remove(track_gc)
         JobStore.reap = reap
-        return {"gc": collections, "reap": sweeps}
+        return {"gc": collections, "reap": sweeps, "samples": samples, "thresholds": gc.get_threshold()}
 
     return finish
 
@@ -374,6 +415,11 @@ def pause_summary(pauses, windows, rows):
 
     slow = [row for row in rows if row[1] >= 60]
     result = {"checks_ge_60ms": len(slow), "total_slow_ms": round(sum(row[1] for row in slow), 3)}
+    result["thresholds"] = pauses["thresholds"]
+    result["generations"] = {}
+    for gen in range(3):
+        reclaimed = [n for s, _, g, n in pauses["gc"] if g == gen and any(a <= s < b for a, b in windows)]
+        result["generations"][gen] = {"collections": len(reclaimed), "collected": sum(reclaimed)}
     full = [event for event in pauses["gc"] if event[2] == 2]
     for key, events in (("gc", pauses["gc"]), ("full_gc", full), ("reap", pauses["reap"])):
         durations = [round(ms, 4) for s, ms, *_ in events if any(a <= s < b for a, b in windows)]
@@ -407,6 +453,17 @@ def analyze(report, home, trace, windows, timings):
     slow = [r for r in rows if r[1] >= 100]
     if pauses := report["server"].pop("pauses"):
         report["pauses"] = pause_summary(pauses, windows, rows)
+        if pauses["samples"]:
+            samples = [data for t, data in pauses["samples"] if active(t)]
+            young = Counter()
+            for data in samples:
+                if "young" in data:
+                    young.update(dict(data["young"]))
+            report["allocations"] = {
+                "young_samples": sum("young" in data for data in samples),
+                "young_top_types": young.most_common(15),
+                "full": [data for data in samples if "before" in data],
+            }
     closed = report["server"].pop("closed")
     report["timing"] = {
         "socket_errors": list(match_closes(trace.socket_errors, closed)),

@@ -1,0 +1,20 @@
+--- a/python/timbal/core/llm/http_transport.py
++++ b/python/timbal/core/llm/http_transport.py
+@@ -70,6 +70,7 @@
+         return self._stream(payload, dict(extra_headers or {}), extra_query, timeout)
+
+     async def _stream(self, payload, headers, query, timeout) -> AsyncIterator[ProviderEvent]:
++        response = None
+         emitted = finished = False
+         options = {"timeout": timeout} if timeout is not None else {}
+         try:
+@@ -125,6 +126,9 @@
+                 raise RuntimeError("Provider stream interrupted after output") from exc
+             failure = APITimeoutError if isinstance(exc, httpx.TimeoutException) else APIConnectionError
+             raise failure(str(exc)) from exc
++        finally:
++            if response is not None and response.is_closed and response.is_success:
++                response.stream = httpx.ByteStream(b"")
+
+
+ class ProviderClient:

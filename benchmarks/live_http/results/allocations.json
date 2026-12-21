@@ -1,0 +1,4422 @@
+{
+  "checkpoint": "d88ea5bf",
+  "candidate": "84cd2609",
+  "python": "CPython 3.12.8 arm64 macOS",
+  "concurrency": 128,
+  "interval_s": 0.3,
+  "health_and_gc_windows": "active load only",
+  "provider_counts_include_four_probes": true,
+  "checkpoint_runs": {
+    "cancel": {
+      "waves": 80,
+      "modes": {
+        "cancel": 10240
+      },
+      "hold_for_all": false,
+      "downstream_pools": 32,
+      "provider": {
+        "started": 10244,
+        "active": 0,
+        "peak": 22,
+        "interrupted": 10240,
+        "chunks": 32,
+        "connections": 10242
+      },
+      "upstream_peak": 22,
+      "server_cancel_204": 10240,
+      "retention": 10.0,
+      "cooldown": 16.0,
+      "peak_mib": 110.31,
+      "idle": {
+        "rss": 91.78,
+        "blocks": 461034,
+        "jobs": 0,
+        "events": 0,
+        "finished_ids": 0,
+        "tasks": 4,
+        "clients": 0,
+        "inflight": 0,
+        "upstream": 0,
+        "close_wait": 0
+      },
+      "health_samples": 1542,
+      "health_ms": {
+        "total": {
+          "p50": 4.768,
+          "p95": 39.201,
+          "p100": 157.635
+        },
+        "before_asgi": {
+          "p50": 4.546,
+          "p95": 39.042,
+          "p100": 157.354
+        },
+        "asgi": {
+          "p50": 0.053,
+          "p95": 0.119,
+          "p100": 3.175
+        },
+        "return": {
+          "p50": 0.164,
+          "p95": 0.25,
+          "p100": 27.435
+        },
+        "scheduler_late": {
+          "p50": 2.339,
+          "p95": 5.023,
+          "p100": 33.257
+        }
+      },
+      "lag_ms": {
+        "p50": 2.709,
+        "p95": 12.749,
+        "p100": 152.895
+      },
+      "slow_ge100": 2,
+      "cancel_ms": {
+        "p50": 4.97,
+        "p95": 7.088,
+        "p100": 96.549
+      },
+      "first_text_ms": {
+        "p50": 239.532,
+        "p95": 355.275,
+        "p100": 489.777
+      },
+      "median_first_p95_ms": 324.3,
+      "median_wave_ms": 372.43,
+      "pauses": {
+        "checks_ge_60ms": 32,
+        "total_slow_ms": 2426.566,
+        "gc": {
+          "count": 4612,
+          "duration_ms": {
+            "p50": 0.0522,
+            "p95": 1.0826,
+            "p100": 64.7134
+          },
+          "overlap_count": 30,
+          "overlap_ms": 1223.688,
+          "active_ms": 2487.004
+        },
+        "full_gc": {
+          "count": 35,
+          "duration_ms": {
+            "p50": 44.577,
+            "p95": 58.1121,
+            "p100": 64.7134
+          },
+          "overlap_count": 25,
+          "overlap_ms": 1139.346,
+          "active_ms": 1499.012
+        },
+        "reap": {
+          "count": 10245,
+          "duration_ms": {
+            "p50": 0.0006,
+            "p95": 0.0054,
+            "p100": 1.5747
+          },
+          "overlap_count": 24,
+          "overlap_ms": 2.777,
+          "active_ms": 39.953
+        }
+      },
+      "initial": {
+        "rss": 96.52,
+        "blocks": 325028,
+        "jobs": 0,
+        "events": 0,
+        "finished_ids": 0,
+        "tasks": 4,
+        "clients": 0,
+        "inflight": 0,
+        "upstream": 0,
+        "close_wait": 0
+      },
+      "drained": {
+        "1": {
+          "rss": 108.78,
+          "blocks": 404607,
+          "jobs": 128,
+          "events": 576,
+          "finished_ids": 130,
+          "tasks": 4,
+          "clients": 2,
+          "inflight": 0,
+          "upstream": 0,
+          "close_wait": 0
+        },
+        "40": {
+          "rss": 89.61,
+          "blocks": 558976,
+          "jobs": 2151,
+          "events": 9680,
+          "finished_ids": 2151,
+          "tasks": 4,
+          "clients": 2,
+          "inflight": 0,
+          "upstream": 0,
+          "close_wait": 0
+        },
+        "80": {
+          "rss": 91.67,
+          "blocks": 584055,
+          "jobs": 2062,
+          "events": 9279,
+          "finished_ids": 2062,
+          "tasks": 4,
+          "clients": 2,
+          "inflight": 0,
+          "upstream": 0,
+          "close_wait": 0
+        }
+      }
+    },
+    "cancel_repeat": {
+      "waves": 80,
+      "modes": {
+        "cancel": 10240
+      },
+      "hold_for_all": false,
+      "downstream_pools": 32,
+      "provider": {
+        "started": 10244,
+        "active": 0,
+        "peak": 22,
+        "interrupted": 10240,
+        "chunks": 32,
+        "connections": 10242
+      },
+      "upstream_peak": 22,
+      "server_cancel_204": 10240,
+      "retention": 10.0,
+      "cooldown": 16.0,
+      "peak_mib": 121.72,
+      "idle": {
+        "rss": 110.94,
+        "blocks": 469608,
+        "jobs": 0,
+        "events": 0,
+        "finished_ids": 0,
+        "tasks": 4,
+        "clients": 0,
+        "inflight": 0,
+        "upstream": 0,
+        "close_wait": 0
+      },
+      "health_samples": 1482,
+      "health_ms": {
+        "total": {
+          "p50": 4.847,
+          "p95": 33.444,
+          "p100": 74.829
+        },
+        "before_asgi": {
+          "p50": 4.622,
+          "p95": 33.073,
+          "p100": 74.576
+        },
+        "asgi": {
+          "p50": 0.054,
+          "p95": 0.12,
+          "p100": 41.934
+        },
+        "return": {
+          "p50": 0.161,
+          "p95": 0.245,
+          "p100": 1.835
+        },
+        "scheduler_late": {
+          "p50": 1.865,
+          "p95": 4.955,
+          "p100": 8.486
+        }
+      },
+      "lag_ms": {
+        "p50": 2.735,
+        "p95": 11.906,
+        "p100": 71.755
+      },
+      "slow_ge100": 0,
+      "cancel_ms": {
+        "p50": 4.899,
+        "p95": 6.411,
+        "p100": 50.205
+      },
+      "first_text_ms": {
+        "p50": 231.08,
+        "p95": 337.444,
+        "p100": 423.204
+      },
+      "median_first_p95_ms": 308.55,
+      "median_wave_ms": 359.42,
+      "pauses": {
+        "checks_ge_60ms": 21,
+        "total_slow_ms": 1400.535,
+        "thresholds": [
+          700,
+          10,
+          10
+        ],
+        "generations": {
+          "0": {
+            "collections": 4207,
+            "collected": 689591
+          },
+          "1": {
+            "collections": 382,
+            "collected": 55265
+          },
+          "2": {
+            "collections": 35,
+            "collected": 313425
+          }
+        },
+        "gc": {
+          "count": 4624,
+          "duration_ms": {
+            "p50": 0.0501,
+            "p95": 1.0056,
+            "p100": 53.983
+          },
+          "overlap_count": 21,
+          "overlap_ms": 974.042,
+          "active_ms": 2374.486
+        },
+        "full_gc": {
+          "count": 35,
+          "duration_ms": {
+            "p50": 42.489,
+            "p95": 53.9412,
+            "p100": 53.983
+          },
+          "overlap_count": 21,
+          "overlap_ms": 929.095,
+          "active_ms": 1457.064
+        },
+        "reap": {
+          "count": 10250,
+          "duration_ms": {
+            "p50": 0.0006,
+            "p95": 0.0029,
+            "p100": 39.2462
+          },
+          "overlap_count": 19,
+          "overlap_ms": 2.006,
+          "active_ms": 80.839
+        }
+      },
+      "initial": {
+        "rss": 96.81,
+        "blocks": 325105,
+        "jobs": 0,
+        "events": 0,
+        "finished_ids": 0,
+        "tasks": 4,
+        "clients": 0,
+        "inflight": 0,
+        "upstream": 0,
+        "close_wait": 0
+      },
+      "drained": {
+        "1": {
+          "rss": 110.3,
+          "blocks": 403878,
+          "jobs": 128,
+          "events": 576,
+          "finished_ids": 130,
+          "tasks": 4,
+          "clients": 2,
+          "inflight": 0,
+          "upstream": 0,
+          "close_wait": 0
+        },
+        "40": {
+          "rss": 109.44,
+          "blocks": 558896,
+          "jobs": 2156,
+          "events": 9702,
+          "finished_ids": 2156,
+          "tasks": 4,
+          "clients": 2,
+          "inflight": 0,
+          "upstream": 0,
+          "close_wait": 0
+        },
+        "80": {
+          "rss": 110.84,
+          "blocks": 594683,
+          "jobs": 2150,
+          "events": 9675,
+          "finished_ids": 2150,
+          "tasks": 4,
+          "clients": 2,
+          "inflight": 0,
+          "upstream": 0,
+          "close_wait": 0
+        }
+      }
+    },
+    "default_retention": {
+      "waves": 36,
+      "modes": {
+        "cancel": 4608
+      },
+      "hold_for_all": false,
+      "downstream_pools": 32,
+      "provider": {
+        "started": 4612,
+        "active": 0,
+        "peak": 18,
+        "interrupted": 4608,
+        "chunks": 32,
+        "connections": 4610
+      },
+      "upstream_peak": 18,
+      "server_cancel_204": 4608,
+      "retention": 300.0,
+      "cooldown": 12.0,
+      "peak_mib": 120.47,
+      "idle": {
+        "rss": 115.66,
+        "blocks": 674545,
+        "jobs": 4608,
+        "events": 20736,
+        "finished_ids": 4610,
+        "tasks": 4,
+        "clients": 0,
+        "inflight": 0,
+        "upstream": 0,
+        "close_wait": 0
+      },
+      "health_samples": 665,
+      "health_ms": {
+        "total": {
+          "p50": 4.75,
+          "p95": 30.869,
+          "p100": 80.668
+        },
+        "before_asgi": {
+          "p50": 4.521,
+          "p95": 30.716,
+          "p100": 80.447
+        },
+        "asgi": {
+          "p50": 0.052,
+          "p95": 0.115,
+          "p100": 4.756
+        },
+        "return": {
+          "p50": 0.162,
+          "p95": 0.233,
+          "p100": 3.327
+        },
+        "scheduler_late": {
+          "p50": 2.908,
+          "p95": 4.642,
+          "p100": 6.712
+        }
+      },
+      "lag_ms": {
+        "p50": 2.634,
+        "p95": 11.853,
+        "p100": 72.308
+      },
+      "slow_ge100": 0,
+      "cancel_ms": {
+        "p50": 4.895,
+        "p95": 6.878,
+        "p100": 52.26
+      },
+      "first_text_ms": {
+        "p50": 230.019,
+        "p95": 331.427,
+        "p100": 372.221
+      },
+      "median_first_p95_ms": 314.97,
+      "median_wave_ms": 357.94,
+      "pauses": {
+        "checks_ge_60ms": 9,
+        "total_slow_ms": 624.124,
+        "thresholds": [
+          700,
+          10,
+          10
+        ],
+        "generations": {
+          "0": {
+            "collections": 1947,
+            "collected": 290575
+          },
+          "1": {
+            "collections": 177,
+            "collected": 42060
+          },
+          "2": {
+            "collections": 16,
+            "collected": 131878
+          }
+        },
+        "gc": {
+          "count": 2140,
+          "duration_ms": {
+            "p50": 0.048,
+            "p95": 0.8781,
+            "p100": 68.2033
+          },
+          "overlap_count": 9,
+          "overlap_ms": 451.438,
+          "active_ms": 1041.873
+        },
+        "full_gc": {
+          "count": 16,
+          "duration_ms": {
+            "p50": 37.3595,
+            "p95": 68.2033,
+            "p100": 68.2033
+          },
+          "overlap_count": 9,
+          "overlap_ms": 432.585,
+          "active_ms": 642.299
+        },
+        "reap": {
+          "count": 4612,
+          "duration_ms": {
+            "p50": 0.0006,
+            "p95": 0.0015,
+            "p100": 1.351
+          },
+          "overlap_count": 9,
+          "overlap_ms": 0.363,
+          "active_ms": 4.948
+        }
+      },
+      "initial": {
+        "rss": 98.0,
+        "blocks": 325097,
+        "jobs": 0,
+        "events": 0,
+        "finished_ids": 0,
+        "tasks": 4,
+        "clients": 0,
+        "inflight": 0,
+        "upstream": 0,
+        "close_wait": 0
+      },
+      "drained": {
+        "1": {
+          "rss": 111.33,
+          "blocks": 403940,
+          "jobs": 128,
+          "events": 576,
+          "finished_ids": 130,
+          "tasks": 4,
+          "clients": 2,
+          "inflight": 0,
+          "upstream": 0,
+          "close_wait": 0
+        },
+        "18": {
+          "rss": 116.36,
+          "blocks": 559977,
+          "jobs": 2304,
+          "events": 10368,
+          "finished_ids": 2306,
+          "tasks": 4,
+          "clients": 2,
+          "inflight": 0,
+          "upstream": 0,
+          "close_wait": 0
+        },
+        "36": {
+          "rss": 115.55,
+          "blocks": 707288,
+          "jobs": 4608,
+          "events": 20736,
+          "finished_ids": 4610,
+          "tasks": 4,
+          "clients": 2,
+          "inflight": 0,
+          "upstream": 0,
+          "close_wait": 0
+        }
+      }
+    },
+    "all_first_text": {
+      "waves": 8,
+      "modes": {
+        "cancel": 1024
+      },
+      "hold_for_all": true,
+      "downstream_pools": 32,
+      "provider": {
+        "started": 1028,
+        "active": 0,
+        "peak": 128,
+        "interrupted": 1024,
+        "chunks": 32,
+        "connections": 1026
+      },
+      "upstream_peak": 128,
+      "server_cancel_204": 1024,
+      "retention": 10.0,
+      "cooldown": 6.0,
+      "peak_mib": 120.52,
+      "idle": {
+        "rss": 120.5,
+        "blocks": 456225,
+        "jobs": 1024,
+        "events": 5242,
+        "finished_ids": 1026,
+        "tasks": 4,
+        "clients": 2,
+        "inflight": 0,
+        "upstream": 0,
+        "close_wait": 0
+      },
+      "health_samples": 152,
+      "health_ms": {
+        "total": {
+          "p50": 3.437,
+          "p95": 40.729,
+          "p100": 63.467
+        },
+        "before_asgi": {
+          "p50": 3.102,
+          "p95": 40.368,
+          "p100": 63.23
+        },
+        "asgi": {
+          "p50": 0.083,
+          "p95": 0.133,
+          "p100": 1.262
+        },
+        "return": {
+          "p50": 0.162,
+          "p95": 0.239,
+          "p100": 2.194
+        },
+        "scheduler_late": {
+          "p50": 2.306,
+          "p95": 4.803,
+          "p100": 5.994
+        }
+      },
+      "lag_ms": {
+        "p50": 1.635,
+        "p95": 19.666,
+        "p100": 60.139
+      },
+      "slow_ge100": 0,
+      "cancel_ms": {
+        "p50": 49.434,
+        "p95": 68.217,
+        "p100": 89.344
+      },
+      "first_text_ms": {
+        "p50": 183.485,
+        "p95": 243.049,
+        "p100": 258.264
+      },
+      "median_first_p95_ms": 238.87,
+      "median_wave_ms": 384.73,
+      "pauses": null,
+      "initial": {
+        "rss": 96.8,
+        "blocks": 324999,
+        "jobs": 0,
+        "events": 0,
+        "finished_ids": 0,
+        "tasks": 4,
+        "clients": 0,
+        "inflight": 0,
+        "upstream": 0,
+        "close_wait": 0
+      },
+      "drained": {
+        "1": {
+          "rss": 114.52,
+          "blocks": 417616,
+          "jobs": 128,
+          "events": 638,
+          "finished_ids": 130,
+          "tasks": 4,
+          "clients": 2,
+          "inflight": 0,
+          "upstream": 0,
+          "close_wait": 0
+        },
+        "4": {
+          "rss": 118.14,
+          "blocks": 446232,
+          "jobs": 512,
+          "events": 2619,
+          "finished_ids": 514,
+          "tasks": 4,
+          "clients": 2,
+          "inflight": 0,
+          "upstream": 0,
+          "close_wait": 0
+        },
+        "8": {
+          "rss": 120.5,
+          "blocks": 478793,
+          "jobs": 1024,
+          "events": 5242,
+          "finished_ids": 1026,
+          "tasks": 4,
+          "clients": 2,
+          "inflight": 0,
+          "upstream": 0,
+          "close_wait": 0
+        }
+      },
+      "cancel_phases_ms": {
+        "total": {
+          "p50": 49.434,
+          "p95": 68.217,
+          "p100": 89.344
+        },
+        "pool_connect": {
+          "p50": 24.94,
+          "p95": 40.731,
+          "p100": 48.937
+        },
+        "before_asgi": {
+          "p50": 17.565,
+          "p95": 27.717,
+          "p100": 41.016
+        },
+        "asgi": {
+          "p50": 0.042,
+          "p95": 0.087,
+          "p100": 0.263
+        },
+        "return": {
+          "p50": 6.118,
+          "p95": 12.902,
+          "p100": 21.389
+        }
+      },
+      "burst_first_p95_ms": [
+        243.339,
+        253.791,
+        202.802,
+        240.408,
+        231.289,
+        257.032,
+        210.447,
+        237.334
+      ],
+      "burst_cancel_p95_ms": [
+        60.945,
+        77.207,
+        70.706,
+        62.413,
+        64.749,
+        70.727,
+        58.466,
+        59.857
+      ]
+    },
+    "mixed": {
+      "waves": 10,
+      "modes": {
+        "run": 320,
+        "stream": 480,
+        "cancel": 320,
+        "drop": 160
+      },
+      "hold_for_all": false,
+      "downstream_pools": 0,
+      "provider": {
+        "started": 1284,
+        "active": 0,
+        "peak": 74,
+        "interrupted": 320,
+        "chunks": 32,
+        "connections": 381
+      },
+      "upstream_peak": 74,
+      "server_cancel_204": 320,
+      "retention": 10.0,
+      "cooldown": 6.0,
+      "peak_mib": 116.95,
+      "idle": {
+        "rss": 98.67,
+        "blocks": 456581,
+        "jobs": 288,
+        "events": 7808,
+        "finished_ids": 384,
+        "tasks": 4,
+        "clients": 0,
+        "inflight": 0,
+        "upstream": 0,
+        "close_wait": 0
+      },
+      "health_samples": 545,
+      "health_ms": {
+        "total": {
+          "p50": 9.101,
+          "p95": 30.172,
+          "p100": 91.458
+        },
+        "before_asgi": {
+          "p50": 8.862,
+          "p95": 29.439,
+          "p100": 91.129
+        },
+        "asgi": {
+          "p50": 0.074,
+          "p95": 0.114,
+          "p100": 2.065
+        },
+        "return": {
+          "p50": 0.17,
+          "p95": 0.241,
+          "p100": 2.111
+        },
+        "scheduler_late": {
+          "p50": 2.079,
+          "p95": 4.819,
+          "p100": 15.816
+        }
+      },
+      "lag_ms": {
+        "p50": 4.022,
+        "p95": 12.262,
+        "p100": 92.153
+      },
+      "slow_ge100": 0,
+      "cancel_ms": {
+        "p50": 23.731,
+        "p95": 38.109,
+        "p100": 71.34
+      },
+      "first_text_ms": {
+        "p50": 397.853,
+        "p95": 790.288,
+        "p100": 962.065
+      },
+      "median_first_p95_ms": 736.36,
+      "median_wave_ms": 1076.48,
+      "pauses": null,
+      "initial": {
+        "rss": 96.12,
+        "blocks": 325004,
+        "jobs": 0,
+        "events": 0,
+        "finished_ids": 0,
+        "tasks": 4,
+        "clients": 0,
+        "inflight": 0,
+        "upstream": 0,
+        "close_wait": 0
+      },
+      "drained": {
+        "1": {
+          "rss": 110.53,
+          "blocks": 401511,
+          "jobs": 96,
+          "events": 2624,
+          "finished_ids": 130,
+          "tasks": 4,
+          "clients": 2,
+          "inflight": 0,
+          "upstream": 80,
+          "close_wait": 0
+        },
+        "5": {
+          "rss": 116.94,
+          "blocks": 491499,
+          "jobs": 480,
+          "events": 13058,
+          "finished_ids": 642,
+          "tasks": 4,
+          "clients": 2,
+          "inflight": 0,
+          "upstream": 62,
+          "close_wait": 0
+        },
+        "10": {
+          "rss": 98.62,
+          "blocks": 552395,
+          "jobs": 782,
+          "events": 21401,
+          "finished_ids": 1046,
+          "tasks": 4,
+          "clients": 2,
+          "inflight": 0,
+          "upstream": 59,
+          "close_wait": 0
+        }
+      }
+    },
+    "all_first_text_repeat": {
+      "waves": 24,
+      "modes": {
+        "cancel": 3072
+      },
+      "hold_for_all": true,
+      "downstream_pools": 32,
+      "provider": {
+        "started": 3076,
+        "active": 0,
+        "peak": 128,
+        "interrupted": 3072,
+        "chunks": 32,
+        "connections": 3074
+      },
+      "upstream_peak": 128,
+      "server_cancel_204": 3072,
+      "retention": 10.0,
+      "cooldown": 6.0,
+      "peak_mib": 126.94,
+      "idle": {
+        "rss": 113.44,
+        "blocks": 478637,
+        "jobs": 1305,
+        "events": 6789,
+        "finished_ids": 1305,
+        "tasks": 4,
+        "clients": 2,
+        "inflight": 0,
+        "upstream": 0,
+        "close_wait": 0
+      },
+      "health_samples": 476,
+      "health_ms": {
+        "total": {
+          "p50": 3.845,
+          "p95": 38.895,
+          "p100": 70.189
+        },
+        "before_asgi": {
+          "p50": 3.573,
+          "p95": 38.595,
+          "p100": 69.949
+        },
+        "asgi": {
+          "p50": 0.08,
+          "p95": 0.118,
+          "p100": 1.428
+        },
+        "return": {
+          "p50": 0.163,
+          "p95": 0.23,
+          "p100": 1.605
+        },
+        "scheduler_late": {
+          "p50": 2.131,
+          "p95": 5.012,
+          "p100": 5.107
+        }
+      },
+      "lag_ms": {
+        "p50": 1.627,
+        "p95": 19.362,
+        "p100": 58.618
+      },
+      "slow_ge100": 0,
+      "cancel_ms": {
+        "p50": 50.576,
+        "p95": 70.912,
+        "p100": 114.974
+      },
+      "first_text_ms": {
+        "p50": 191.563,
+        "p95": 255.098,
+        "p100": 293.879
+      },
+      "median_first_p95_ms": 241.17,
+      "median_wave_ms": 393.61,
+      "pauses": null,
+      "initial": {
+        "rss": 97.73,
+        "blocks": 325029,
+        "jobs": 0,
+        "events": 0,
+        "finished_ids": 0,
+        "tasks": 4,
+        "clients": 0,
+        "inflight": 0,
+        "upstream": 0,
+        "close_wait": 0
+      },
+      "drained": {
+        "1": {
+          "rss": 115.78,
+          "blocks": 417447,
+          "jobs": 128,
+          "events": 636,
+          "finished_ids": 130,
+          "tasks": 4,
+          "clients": 2,
+          "inflight": 0,
+          "upstream": 0,
+          "close_wait": 0
+        },
+        "12": {
+          "rss": 123.22,
+          "blocks": 504549,
+          "jobs": 1536,
+          "events": 7867,
+          "finished_ids": 1538,
+          "tasks": 4,
+          "clients": 2,
+          "inflight": 0,
+          "upstream": 0,
+          "close_wait": 0
+        },
+        "24": {
+          "rss": 126.94,
+          "blocks": 547192,
+          "jobs": 2048,
+          "events": 10634,
+          "finished_ids": 2048,
+          "tasks": 4,
+          "clients": 2,
+          "inflight": 0,
+          "upstream": 0,
+          "close_wait": 0
+        }
+      },
+      "cancel_phases_ms": {
+        "total": {
+          "p50": 50.576,
+          "p95": 70.912,
+          "p100": 114.974
+        },
+        "pool_connect": {
+          "p50": 26.466,
+          "p95": 40.393,
+          "p100": 86.182
+        },
+        "before_asgi": {
+          "p50": 17.965,
+          "p95": 28.493,
+          "p100": 45.59
+        },
+        "asgi": {
+          "p50": 0.043,
+          "p95": 0.088,
+          "p100": 0.883
+        },
+        "return": {
+          "p50": 5.894,
+          "p95": 12.136,
+          "p100": 22.794
+        }
+      },
+      "burst_first_p95_ms": [
+        239.063,
+        226.214,
+        235.769,
+        238.816,
+        232.339,
+        249.229,
+        213.379,
+        243.276,
+        261.64,
+        208.532,
+        233.861,
+        257.098,
+        200.213,
+        259.565,
+        252.912,
+        271.228,
+        212.361,
+        258.569,
+        267.921,
+        211.755,
+        272.802,
+        264.576,
+        217.902,
+        253.995
+      ],
+      "burst_cancel_p95_ms": [
+        50.583,
+        78.577,
+        72.843,
+        66.367,
+        53.025,
+        62.694,
+        67.6,
+        57.359,
+        68.106,
+        66.832,
+        57.741,
+        58.122,
+        71.763,
+        88.609,
+        53.513,
+        70.429,
+        58.511,
+        65.406,
+        68.348,
+        60.831,
+        62.391,
+        55.054,
+        61.575,
+        80.027
+      ]
+    },
+    "all_first_text_traced": {
+      "waves": 40,
+      "modes": {
+        "cancel": 5120
+      },
+      "hold_for_all": true,
+      "downstream_pools": 32,
+      "provider": {
+        "started": 5124,
+        "active": 0,
+        "peak": 128,
+        "interrupted": 5120,
+        "chunks": 32,
+        "connections": 5122
+      },
+      "upstream_peak": 128,
+      "server_cancel_204": 5120,
+      "retention": 10.0,
+      "cooldown": 6.0,
+      "peak_mib": 122.0,
+      "idle": {
+        "rss": 104.64,
+        "blocks": 523424,
+        "jobs": 1536,
+        "events": 8016,
+        "finished_ids": 1536,
+        "tasks": 4,
+        "clients": 2,
+        "inflight": 0,
+        "upstream": 0,
+        "close_wait": 0
+      },
+      "health_samples": 827,
+      "health_ms": {
+        "total": {
+          "p50": 4.092,
+          "p95": 41.947,
+          "p100": 97.371
+        },
+        "before_asgi": {
+          "p50": 3.822,
+          "p95": 41.708,
+          "p100": 96.997
+        },
+        "asgi": {
+          "p50": 0.082,
+          "p95": 0.141,
+          "p100": 1.941
+        },
+        "return": {
+          "p50": 0.166,
+          "p95": 0.26,
+          "p100": 4.3
+        },
+        "scheduler_late": {
+          "p50": 3.348,
+          "p95": 5.149,
+          "p100": 15.023
+        }
+      },
+      "lag_ms": {
+        "p50": 1.709,
+        "p95": 18.472,
+        "p100": 82.477
+      },
+      "slow_ge100": 0,
+      "cancel_ms": {
+        "p50": 50.07,
+        "p95": 72.947,
+        "p100": 107.251
+      },
+      "first_text_ms": {
+        "p50": 201.462,
+        "p95": 273.779,
+        "p100": 318.145
+      },
+      "median_first_p95_ms": 257.13,
+      "median_wave_ms": 417.15,
+      "pauses": {
+        "checks_ge_60ms": 14,
+        "total_slow_ms": 966.965,
+        "thresholds": [
+          700,
+          10,
+          10
+        ],
+        "generations": {
+          "0": {
+            "collections": 3368,
+            "collected": 532
+          },
+          "1": {
+            "collections": 306,
+            "collected": 32487
+          },
+          "2": {
+            "collections": 28,
+            "collected": 368835
+          }
+        },
+        "gc": {
+          "count": 3702,
+          "duration_ms": {
+            "p50": 0.1026,
+            "p95": 1.0787,
+            "p100": 71.1652
+          },
+          "overlap_count": 14,
+          "overlap_ms": 746.561,
+          "active_ms": 2048.545
+        },
+        "full_gc": {
+          "count": 28,
+          "duration_ms": {
+            "p50": 50.437,
+            "p95": 61.8723,
+            "p100": 71.1652
+          },
+          "overlap_count": 14,
+          "overlap_ms": 725.768,
+          "active_ms": 1344.62
+        },
+        "reap": {
+          "count": 5122,
+          "duration_ms": {
+            "p50": 0.0006,
+            "p95": 0.0043,
+            "p100": 0.591
+          },
+          "overlap_count": 12,
+          "overlap_ms": 2.072,
+          "active_ms": 16.86
+        }
+      },
+      "initial": {
+        "rss": 96.58,
+        "blocks": 325097,
+        "jobs": 0,
+        "events": 0,
+        "finished_ids": 0,
+        "tasks": 4,
+        "clients": 0,
+        "inflight": 0,
+        "upstream": 0,
+        "close_wait": 0
+      },
+      "drained": {
+        "1": {
+          "rss": 114.41,
+          "blocks": 418354,
+          "jobs": 128,
+          "events": 628,
+          "finished_ids": 130,
+          "tasks": 4,
+          "clients": 2,
+          "inflight": 0,
+          "upstream": 0,
+          "close_wait": 0
+        },
+        "20": {
+          "rss": 104.02,
+          "blocks": 583722,
+          "jobs": 2048,
+          "events": 10536,
+          "finished_ids": 2048,
+          "tasks": 4,
+          "clients": 2,
+          "inflight": 0,
+          "upstream": 0,
+          "close_wait": 0
+        },
+        "40": {
+          "rss": 104.45,
+          "blocks": 573906,
+          "jobs": 1984,
+          "events": 10367,
+          "finished_ids": 1984,
+          "tasks": 4,
+          "clients": 2,
+          "inflight": 0,
+          "upstream": 0,
+          "close_wait": 0
+        }
+      },
+      "cancel_phases_ms": {
+        "total": {
+          "p50": 50.07,
+          "p95": 72.947,
+          "p100": 107.251
+        },
+        "pool_connect": {
+          "p50": 26.123,
+          "p95": 41.567,
+          "p100": 63.979
+        },
+        "before_asgi": {
+          "p50": 18.428,
+          "p95": 28.404,
+          "p100": 49.691
+        },
+        "asgi": {
+          "p50": 0.043,
+          "p95": 0.09,
+          "p100": 1.377
+        },
+        "return": {
+          "p50": 5.889,
+          "p95": 12.3,
+          "p100": 33.036
+        }
+      },
+      "burst_first_p95_ms": [
+        227.404,
+        271.473,
+        229.042,
+        222.502,
+        255.258,
+        247.872,
+        211.221,
+        263.24,
+        258.295,
+        204.619,
+        250.978,
+        294.228,
+        255.973,
+        220.44,
+        253.771,
+        270.437,
+        295.071,
+        246.803,
+        261.616,
+        219.733,
+        251.116,
+        263.018,
+        294.379,
+        285.945,
+        273.262,
+        273.528,
+        219.953,
+        298.321,
+        278.166,
+        222.852,
+        280.179,
+        280.352,
+        209.204,
+        260.98,
+        277.828,
+        229.116,
+        263.351,
+        263.535,
+        219.961,
+        252.248
+      ],
+      "burst_cancel_p95_ms": [
+        67.065,
+        78.496,
+        96.868,
+        66.688,
+        74.885,
+        58.268,
+        67.134,
+        65.338,
+        64.88,
+        61.327,
+        67.558,
+        73.373,
+        59.319,
+        68.148,
+        66.521,
+        60.969,
+        53.401,
+        64.119,
+        57.317,
+        52.432,
+        57.885,
+        62.444,
+        59.869,
+        77.037,
+        78.603,
+        81.484,
+        57.421,
+        74.834,
+        71.587,
+        66.425,
+        100.82,
+        56.208,
+        54.352,
+        63.878,
+        67.796,
+        63.456,
+        56.998,
+        61.078,
+        69.014,
+        79.778
+      ]
+    },
+    "heap_census": {
+      "young_samples": 110,
+      "young_top_types": [
+        [
+          "builtins.tuple",
+          20956
+        ],
+        [
+          "builtins.cell",
+          12756
+        ],
+        [
+          "builtins.coroutine",
+          9203
+        ],
+        [
+          "builtins.list",
+          8243
+        ],
+        [
+          "builtins.dict",
+          5917
+        ],
+        [
+          "builtins.method",
+          4988
+        ],
+        [
+          "weakref.ReferenceType",
+          4693
+        ],
+        [
+          "builtins.function",
+          4204
+        ],
+        [
+          "collections.deque",
+          3345
+        ],
+        [
+          "builtins.async_generator_asend",
+          3242
+        ],
+        [
+          "builtins.async_generator",
+          3202
+        ],
+        [
+          "builtins.set",
+          3076
+        ],
+        [
+          "_contextvars.Context",
+          2423
+        ],
+        [
+          "builtins.hamt_bitmap_node",
+          1469
+        ],
+        [
+          "contextlib.AsyncExitStack",
+          1224
+        ]
+      ],
+      "full": [
+        {
+          "site": "jobs.py:322:create_job",
+          "counts": [
+            707,
+            0,
+            11
+          ],
+          "before": {
+            "tracked": 110272,
+            "tasks": 219,
+            "contexts": 54,
+            "spans": 100,
+            "events": 96,
+            "responses": 2
+          },
+          "after": {
+            "tracked": 110026,
+            "tasks": 219,
+            "contexts": 54,
+            "spans": 100,
+            "events": 96,
+            "responses": 0
+          }
+        },
+        {
+          "site": "jobs.py:361:reap",
+          "counts": [
+            702,
+            0,
+            11
+          ],
+          "before": {
+            "tracked": 133711,
+            "tasks": 586,
+            "contexts": 354,
+            "spans": 668,
+            "events": 1688,
+            "responses": 14
+          },
+          "after": {
+            "tracked": 127383,
+            "tasks": 424,
+            "contexts": 192,
+            "spans": 344,
+            "events": 1688,
+            "responses": 0
+          }
+        },
+        {
+          "site": "_util.py:127:bytesify",
+          "counts": [
+            705,
+            0,
+            11
+          ],
+          "before": {
+            "tracked": 151863,
+            "tasks": 746,
+            "contexts": 480,
+            "spans": 924,
+            "events": 3298,
+            "responses": 2
+          },
+          "after": {
+            "tracked": 139982,
+            "tasks": 394,
+            "contexts": 128,
+            "spans": 220,
+            "events": 3298,
+            "responses": 2
+          }
+        },
+        {
+          "site": "_base.py:51:__init__",
+          "counts": [
+            705,
+            0,
+            11
+          ],
+          "before": {
+            "tracked": 133149,
+            "tasks": 475,
+            "contexts": 411,
+            "spans": 806,
+            "events": 5414,
+            "responses": 2
+          },
+          "after": {
+            "tracked": 123390,
+            "tasks": 187,
+            "contexts": 123,
+            "spans": 230,
+            "events": 5414,
+            "responses": 0
+          }
+        },
+        {
+          "site": "router.py:175:_llm_router",
+          "counts": [
+            704,
+            0,
+            11
+          ],
+          "before": {
+            "tracked": 145826,
+            "tasks": 548,
+            "contexts": 414,
+            "spans": 782,
+            "events": 6990,
+            "responses": 0
+          },
+          "after": {
+            "tracked": 137268,
+            "tasks": 292,
+            "contexts": 158,
+            "spans": 270,
+            "events": 6990,
+            "responses": 0
+          }
+        },
+        {
+          "site": "routing.py:106:app",
+          "counts": [
+            702,
+            0,
+            11
+          ],
+          "before": {
+            "tracked": 161317,
+            "tasks": 633,
+            "contexts": 440,
+            "spans": 850,
+            "events": 8594,
+            "responses": 0
+          },
+          "after": {
+            "tracked": 152687,
+            "tasks": 377,
+            "contexts": 184,
+            "spans": 338,
+            "events": 8594,
+            "responses": 0
+          }
+        },
+        {
+          "site": "_exception_handler.py:42:wrapped_app",
+          "counts": [
+            704,
+            0,
+            11
+          ],
+          "before": {
+            "tracked": 176916,
+            "tasks": 734,
+            "contexts": 473,
+            "spans": 896,
+            "events": 10210,
+            "responses": 14
+          },
+          "after": {
+            "tracked": 164842,
+            "tasks": 382,
+            "contexts": 121,
+            "spans": 192,
+            "events": 10210,
+            "responses": 10
+          }
+        }
+      ],
+      "generations": {
+        "0": {
+          "collections": 877,
+          "collected": 112807
+        },
+        "1": {
+          "collections": 79,
+          "collected": 29739
+        },
+        "2": {
+          "collections": 7,
+          "collected": 54480
+        }
+      },
+      "thresholds": [
+        700,
+        10,
+        10
+      ],
+      "net_drop_during_full": {
+        "tracked": 57476,
+        "tasks": 1666,
+        "contexts": 1666,
+        "spans": 3332,
+        "events": 0,
+        "responses": 22
+      },
+      "cancelled": 2048
+    }
+  },
+  "candidate_runs": {
+    "cancel": {
+      "waves": 80,
+      "modes": {
+        "cancel": 10240
+      },
+      "hold_for_all": false,
+      "downstream_pools": 32,
+      "provider": {
+        "started": 10244,
+        "active": 0,
+        "peak": 20,
+        "interrupted": 10240,
+        "chunks": 32,
+        "connections": 10242
+      },
+      "upstream_peak": 20,
+      "server_cancel_204": 10240,
+      "retention": 10.0,
+      "cooldown": 16.0,
+      "peak_mib": 113.48,
+      "idle": {
+        "rss": 87.91,
+        "blocks": 441224,
+        "jobs": 0,
+        "events": 0,
+        "finished_ids": 0,
+        "tasks": 4,
+        "clients": 0,
+        "inflight": 0,
+        "upstream": 0,
+        "close_wait": 0
+      },
+      "health_samples": 1481,
+      "health_ms": {
+        "total": {
+          "p50": 4.754,
+          "p95": 31.786,
+          "p100": 82.251
+        },
+        "before_asgi": {
+          "p50": 4.529,
+          "p95": 31.561,
+          "p100": 82.023
+        },
+        "asgi": {
+          "p50": 0.056,
+          "p95": 0.119,
+          "p100": 6.088
+        },
+        "return": {
+          "p50": 0.163,
+          "p95": 0.257,
+          "p100": 8.578
+        },
+        "scheduler_late": {
+          "p50": 2.328,
+          "p95": 4.999,
+          "p100": 17.644
+        }
+      },
+      "lag_ms": {
+        "p50": 2.618,
+        "p95": 12.829,
+        "p100": 65.535
+      },
+      "slow_ge100": 0,
+      "cancel_ms": {
+        "p50": 4.896,
+        "p95": 6.979,
+        "p100": 100.204
+      },
+      "first_text_ms": {
+        "p50": 227.696,
+        "p95": 333.957,
+        "p100": 507.077
+      },
+      "median_first_p95_ms": 310.93,
+      "median_wave_ms": 356.29,
+      "pauses": {
+        "checks_ge_60ms": 7,
+        "total_slow_ms": 494.648,
+        "thresholds": [
+          700,
+          10,
+          10
+        ],
+        "generations": {
+          "0": {
+            "collections": 4256,
+            "collected": 690545
+          },
+          "1": {
+            "collections": 386,
+            "collected": 46331
+          },
+          "2": {
+            "collections": 35,
+            "collected": 18293
+          }
+        },
+        "gc": {
+          "count": 4677,
+          "duration_ms": {
+            "p50": 0.0496,
+            "p95": 0.935,
+            "p100": 37.4896
+          },
+          "overlap_count": 4,
+          "overlap_ms": 103.162,
+          "active_ms": 1828.148
+        },
+        "full_gc": {
+          "count": 35,
+          "duration_ms": {
+            "p50": 25.3381,
+            "p95": 37.0899,
+            "p100": 37.4896
+          },
+          "overlap_count": 2,
+          "overlap_ms": 74.579,
+          "active_ms": 924.538
+        },
+        "reap": {
+          "count": 10248,
+          "duration_ms": {
+            "p50": 0.0006,
+            "p95": 0.0022,
+            "p100": 1.0581
+          },
+          "overlap_count": 3,
+          "overlap_ms": 0.174,
+          "active_ms": 25.524
+        }
+      },
+      "initial": {
+        "rss": 96.14,
+        "blocks": 325107,
+        "jobs": 0,
+        "events": 0,
+        "finished_ids": 0,
+        "tasks": 4,
+        "clients": 0,
+        "inflight": 0,
+        "upstream": 0,
+        "close_wait": 0
+      },
+      "drained": {
+        "1": {
+          "rss": 109.88,
+          "blocks": 399983,
+          "jobs": 128,
+          "events": 576,
+          "finished_ids": 130,
+          "tasks": 4,
+          "clients": 2,
+          "inflight": 0,
+          "upstream": 0,
+          "close_wait": 0
+        },
+        "40": {
+          "rss": 107.2,
+          "blocks": 473866,
+          "jobs": 2048,
+          "events": 9216,
+          "finished_ids": 2048,
+          "tasks": 4,
+          "clients": 2,
+          "inflight": 0,
+          "upstream": 0,
+          "close_wait": 0
+        },
+        "80": {
+          "rss": 87.83,
+          "blocks": 507998,
+          "jobs": 2176,
+          "events": 9792,
+          "finished_ids": 2176,
+          "tasks": 4,
+          "clients": 2,
+          "inflight": 0,
+          "upstream": 0,
+          "close_wait": 0
+        }
+      }
+    },
+    "cancel_repeat": {
+      "waves": 80,
+      "modes": {
+        "cancel": 10240
+      },
+      "hold_for_all": false,
+      "downstream_pools": 32,
+      "provider": {
+        "started": 10244,
+        "active": 0,
+        "peak": 16,
+        "interrupted": 10240,
+        "chunks": 32,
+        "connections": 10242
+      },
+      "upstream_peak": 16,
+      "server_cancel_204": 10240,
+      "retention": 10.0,
+      "cooldown": 16.0,
+      "peak_mib": 118.81,
+      "idle": {
+        "rss": 106.69,
+        "blocks": 439814,
+        "jobs": 0,
+        "events": 0,
+        "finished_ids": 0,
+        "tasks": 4,
+        "clients": 0,
+        "inflight": 0,
+        "upstream": 0,
+        "close_wait": 0
+      },
+      "health_samples": 1432,
+      "health_ms": {
+        "total": {
+          "p50": 4.581,
+          "p95": 26.994,
+          "p100": 59.008
+        },
+        "before_asgi": {
+          "p50": 4.364,
+          "p95": 26.767,
+          "p100": 58.766
+        },
+        "asgi": {
+          "p50": 0.052,
+          "p95": 0.114,
+          "p100": 3.593
+        },
+        "return": {
+          "p50": 0.159,
+          "p95": 0.236,
+          "p100": 3.234
+        },
+        "scheduler_late": {
+          "p50": 3.284,
+          "p95": 4.823,
+          "p100": 15.275
+        }
+      },
+      "lag_ms": {
+        "p50": 2.562,
+        "p95": 11.329,
+        "p100": 56.391
+      },
+      "slow_ge100": 0,
+      "cancel_ms": {
+        "p50": 4.792,
+        "p95": 6.583,
+        "p100": 45.015
+      },
+      "first_text_ms": {
+        "p50": 218.78,
+        "p95": 311.887,
+        "p100": 354.626
+      },
+      "median_first_p95_ms": 305.9,
+      "median_wave_ms": 354.85,
+      "pauses": {
+        "checks_ge_60ms": 0,
+        "total_slow_ms": 0,
+        "thresholds": [
+          700,
+          10,
+          10
+        ],
+        "generations": {
+          "0": {
+            "collections": 4252,
+            "collected": 647683
+          },
+          "1": {
+            "collections": 386,
+            "collected": 103495
+          },
+          "2": {
+            "collections": 35,
+            "collected": 8520
+          }
+        },
+        "gc": {
+          "count": 4673,
+          "duration_ms": {
+            "p50": 0.0483,
+            "p95": 0.8846,
+            "p100": 33.8427
+          },
+          "overlap_count": 0,
+          "overlap_ms": 0,
+          "active_ms": 1699.374
+        },
+        "full_gc": {
+          "count": 35,
+          "duration_ms": {
+            "p50": 23.9572,
+            "p95": 30.9022,
+            "p100": 33.8427
+          },
+          "overlap_count": 0,
+          "overlap_ms": 0,
+          "active_ms": 858.466
+        },
+        "reap": {
+          "count": 10246,
+          "duration_ms": {
+            "p50": 0.0006,
+            "p95": 0.0016,
+            "p100": 0.7929
+          },
+          "overlap_count": 0,
+          "overlap_ms": 0,
+          "active_ms": 22.212
+        }
+      },
+      "initial": {
+        "rss": 97.28,
+        "blocks": 325123,
+        "jobs": 0,
+        "events": 0,
+        "finished_ids": 0,
+        "tasks": 4,
+        "clients": 0,
+        "inflight": 0,
+        "upstream": 0,
+        "close_wait": 0
+      },
+      "drained": {
+        "1": {
+          "rss": 110.86,
+          "blocks": 399237,
+          "jobs": 128,
+          "events": 576,
+          "finished_ids": 130,
+          "tasks": 4,
+          "clients": 2,
+          "inflight": 0,
+          "upstream": 0,
+          "close_wait": 0
+        },
+        "40": {
+          "rss": 105.28,
+          "blocks": 476546,
+          "jobs": 2176,
+          "events": 9792,
+          "finished_ids": 2176,
+          "tasks": 4,
+          "clients": 2,
+          "inflight": 0,
+          "upstream": 0,
+          "close_wait": 0
+        },
+        "80": {
+          "rss": 106.58,
+          "blocks": 506664,
+          "jobs": 2170,
+          "events": 9765,
+          "finished_ids": 2170,
+          "tasks": 4,
+          "clients": 2,
+          "inflight": 0,
+          "upstream": 0,
+          "close_wait": 0
+        }
+      }
+    },
+    "default_retention": {
+      "waves": 36,
+      "modes": {
+        "cancel": 4608
+      },
+      "hold_for_all": false,
+      "downstream_pools": 32,
+      "provider": {
+        "started": 4612,
+        "active": 0,
+        "peak": 16,
+        "interrupted": 4608,
+        "chunks": 32,
+        "connections": 4610
+      },
+      "upstream_peak": 16,
+      "server_cancel_204": 4608,
+      "retention": 300.0,
+      "cooldown": 12.0,
+      "peak_mib": 115.89,
+      "idle": {
+        "rss": 113.33,
+        "blocks": 487209,
+        "jobs": 4608,
+        "events": 20736,
+        "finished_ids": 4610,
+        "tasks": 4,
+        "clients": 0,
+        "inflight": 0,
+        "upstream": 0,
+        "close_wait": 0
+      },
+      "health_samples": 640,
+      "health_ms": {
+        "total": {
+          "p50": 4.605,
+          "p95": 26.752,
+          "p100": 59.735
+        },
+        "before_asgi": {
+          "p50": 4.394,
+          "p95": 26.29,
+          "p100": 59.5
+        },
+        "asgi": {
+          "p50": 0.055,
+          "p95": 0.122,
+          "p100": 25.41
+        },
+        "return": {
+          "p50": 0.161,
+          "p95": 0.238,
+          "p100": 1.283
+        },
+        "scheduler_late": {
+          "p50": 2.482,
+          "p95": 4.876,
+          "p100": 12.298
+        }
+      },
+      "lag_ms": {
+        "p50": 2.544,
+        "p95": 11.176,
+        "p100": 41.399
+      },
+      "slow_ge100": 0,
+      "cancel_ms": {
+        "p50": 4.786,
+        "p95": 6.622,
+        "p100": 60.744
+      },
+      "first_text_ms": {
+        "p50": 218.209,
+        "p95": 312.052,
+        "p100": 366.28
+      },
+      "median_first_p95_ms": 302.5,
+      "median_wave_ms": 351.81,
+      "pauses": {
+        "checks_ge_60ms": 0,
+        "total_slow_ms": 0,
+        "thresholds": [
+          700,
+          10,
+          10
+        ],
+        "generations": {
+          "0": {
+            "collections": 1945,
+            "collected": 265113
+          },
+          "1": {
+            "collections": 176,
+            "collected": 71293
+          },
+          "2": {
+            "collections": 16,
+            "collected": 3080
+          }
+        },
+        "gc": {
+          "count": 2137,
+          "duration_ms": {
+            "p50": 0.0498,
+            "p95": 0.8295,
+            "p100": 30.5267
+          },
+          "overlap_count": 0,
+          "overlap_ms": 0,
+          "active_ms": 748.047
+        },
+        "full_gc": {
+          "count": 16,
+          "duration_ms": {
+            "p50": 23.561,
+            "p95": 30.5267,
+            "p100": 30.5267
+          },
+          "overlap_count": 0,
+          "overlap_ms": 0,
+          "active_ms": 377.511
+        },
+        "reap": {
+          "count": 4611,
+          "duration_ms": {
+            "p50": 0.0006,
+            "p95": 0.0017,
+            "p100": 0.0663
+          },
+          "overlap_count": 0,
+          "overlap_ms": 0,
+          "active_ms": 3.482
+        }
+      },
+      "initial": {
+        "rss": 95.84,
+        "blocks": 325114,
+        "jobs": 0,
+        "events": 0,
+        "finished_ids": 0,
+        "tasks": 4,
+        "clients": 0,
+        "inflight": 0,
+        "upstream": 0,
+        "close_wait": 0
+      },
+      "drained": {
+        "1": {
+          "rss": 109.42,
+          "blocks": 399952,
+          "jobs": 128,
+          "events": 576,
+          "finished_ids": 130,
+          "tasks": 4,
+          "clients": 2,
+          "inflight": 0,
+          "upstream": 0,
+          "close_wait": 0
+        },
+        "18": {
+          "rss": 109.7,
+          "blocks": 462461,
+          "jobs": 2304,
+          "events": 10368,
+          "finished_ids": 2306,
+          "tasks": 4,
+          "clients": 2,
+          "inflight": 0,
+          "upstream": 0,
+          "close_wait": 0
+        },
+        "36": {
+          "rss": 115.8,
+          "blocks": 528252,
+          "jobs": 4608,
+          "events": 20736,
+          "finished_ids": 4610,
+          "tasks": 4,
+          "clients": 2,
+          "inflight": 0,
+          "upstream": 0,
+          "close_wait": 0
+        }
+      }
+    },
+    "all_first_text": {
+      "waves": 8,
+      "modes": {
+        "cancel": 1024
+      },
+      "hold_for_all": true,
+      "downstream_pools": 32,
+      "provider": {
+        "started": 1028,
+        "active": 0,
+        "peak": 128,
+        "interrupted": 1024,
+        "chunks": 32,
+        "connections": 1026
+      },
+      "upstream_peak": 128,
+      "server_cancel_204": 1024,
+      "retention": 10.0,
+      "cooldown": 6.0,
+      "peak_mib": 116.97,
+      "idle": {
+        "rss": 87.53,
+        "blocks": 402962,
+        "jobs": 1024,
+        "events": 5272,
+        "finished_ids": 1026,
+        "tasks": 4,
+        "clients": 2,
+        "inflight": 0,
+        "upstream": 0,
+        "close_wait": 0
+      },
+      "health_samples": 156,
+      "health_ms": {
+        "total": {
+          "p50": 3.411,
+          "p95": 33.244,
+          "p100": 49.931
+        },
+        "before_asgi": {
+          "p50": 3.115,
+          "p95": 33.036,
+          "p100": 49.695
+        },
+        "asgi": {
+          "p50": 0.08,
+          "p95": 0.15,
+          "p100": 1.264
+        },
+        "return": {
+          "p50": 0.168,
+          "p95": 0.255,
+          "p100": 1.638
+        },
+        "scheduler_late": {
+          "p50": 3.111,
+          "p95": 4.826,
+          "p100": 5.016
+        }
+      },
+      "lag_ms": {
+        "p50": 1.5,
+        "p95": 17.39,
+        "p100": 50.745
+      },
+      "slow_ge100": 0,
+      "cancel_ms": {
+        "p50": 52.432,
+        "p95": 73.857,
+        "p100": 97.093
+      },
+      "first_text_ms": {
+        "p50": 178.291,
+        "p95": 246.969,
+        "p100": 267.066
+      },
+      "median_first_p95_ms": 238.16,
+      "median_wave_ms": 382.95,
+      "pauses": null,
+      "initial": {
+        "rss": 96.08,
+        "blocks": 325034,
+        "jobs": 0,
+        "events": 0,
+        "finished_ids": 0,
+        "tasks": 4,
+        "clients": 0,
+        "inflight": 0,
+        "upstream": 0,
+        "close_wait": 0
+      },
+      "drained": {
+        "1": {
+          "rss": 114.03,
+          "blocks": 415382,
+          "jobs": 128,
+          "events": 638,
+          "finished_ids": 130,
+          "tasks": 4,
+          "clients": 2,
+          "inflight": 0,
+          "upstream": 0,
+          "close_wait": 0
+        },
+        "4": {
+          "rss": 116.86,
+          "blocks": 423387,
+          "jobs": 512,
+          "events": 2623,
+          "finished_ids": 514,
+          "tasks": 4,
+          "clients": 2,
+          "inflight": 0,
+          "upstream": 0,
+          "close_wait": 0
+        },
+        "8": {
+          "rss": 100.25,
+          "blocks": 436176,
+          "jobs": 1024,
+          "events": 5272,
+          "finished_ids": 1026,
+          "tasks": 4,
+          "clients": 2,
+          "inflight": 0,
+          "upstream": 0,
+          "close_wait": 0
+        }
+      },
+      "cancel_phases_ms": {
+        "total": {
+          "p50": 52.432,
+          "p95": 73.857,
+          "p100": 97.093
+        },
+        "pool_connect": {
+          "p50": 25.84,
+          "p95": 48.389,
+          "p100": 68.284
+        },
+        "before_asgi": {
+          "p50": 17.162,
+          "p95": 31.233,
+          "p100": 37.98
+        },
+        "asgi": {
+          "p50": 0.043,
+          "p95": 0.088,
+          "p100": 0.268
+        },
+        "return": {
+          "p50": 7.22,
+          "p95": 16.694,
+          "p100": 22.291
+        }
+      },
+      "burst_first_p95_ms": [
+        240.139,
+        261.158,
+        237.557,
+        212.109,
+        238.762,
+        262.902,
+        201.033,
+        229.644
+      ],
+      "burst_cancel_p95_ms": [
+        69.441,
+        74.483,
+        73.459,
+        66.043,
+        59.467,
+        76.853,
+        61.775,
+        77.188
+      ]
+    },
+    "mixed": {
+      "waves": 10,
+      "modes": {
+        "run": 320,
+        "stream": 480,
+        "cancel": 320,
+        "drop": 160
+      },
+      "hold_for_all": false,
+      "downstream_pools": 0,
+      "provider": {
+        "started": 1284,
+        "active": 0,
+        "peak": 76,
+        "interrupted": 320,
+        "chunks": 32,
+        "connections": 375
+      },
+      "upstream_peak": 76,
+      "server_cancel_204": 320,
+      "retention": 10.0,
+      "cooldown": 6.0,
+      "peak_mib": 122.19,
+      "idle": {
+        "rss": 109.42,
+        "blocks": 454435,
+        "jobs": 659,
+        "events": 18181,
+        "finished_ids": 883,
+        "tasks": 4,
+        "clients": 2,
+        "inflight": 0,
+        "upstream": 53,
+        "close_wait": 53
+      },
+      "health_samples": 518,
+      "health_ms": {
+        "total": {
+          "p50": 8.332,
+          "p95": 21.361,
+          "p100": 63.996
+        },
+        "before_asgi": {
+          "p50": 8.132,
+          "p95": 21.108,
+          "p100": 63.776
+        },
+        "asgi": {
+          "p50": 0.067,
+          "p95": 0.107,
+          "p100": 0.544
+        },
+        "return": {
+          "p50": 0.165,
+          "p95": 0.235,
+          "p100": 1.792
+        },
+        "scheduler_late": {
+          "p50": 1.765,
+          "p95": 4.923,
+          "p100": 7.819
+        }
+      },
+      "lag_ms": {
+        "p50": 3.294,
+        "p95": 12.287,
+        "p100": 64.55
+      },
+      "slow_ge100": 0,
+      "cancel_ms": {
+        "p50": 22.62,
+        "p95": 36.109,
+        "p100": 60.011
+      },
+      "first_text_ms": {
+        "p50": 370.093,
+        "p95": 724.888,
+        "p100": 827.808
+      },
+      "median_first_p95_ms": 698.71,
+      "median_wave_ms": 1038.83,
+      "pauses": null,
+      "initial": {
+        "rss": 96.7,
+        "blocks": 325034,
+        "jobs": 0,
+        "events": 0,
+        "finished_ids": 0,
+        "tasks": 4,
+        "clients": 0,
+        "inflight": 0,
+        "upstream": 0,
+        "close_wait": 0
+      },
+      "drained": {
+        "1": {
+          "rss": 111.77,
+          "blocks": 394013,
+          "jobs": 96,
+          "events": 2624,
+          "finished_ids": 130,
+          "tasks": 4,
+          "clients": 2,
+          "inflight": 0,
+          "upstream": 81,
+          "close_wait": 0
+        },
+        "5": {
+          "rss": 117.91,
+          "blocks": 437554,
+          "jobs": 480,
+          "events": 13056,
+          "finished_ids": 642,
+          "tasks": 4,
+          "clients": 2,
+          "inflight": 0,
+          "upstream": 70,
+          "close_wait": 0
+        },
+        "10": {
+          "rss": 110.5,
+          "blocks": 467461,
+          "jobs": 836,
+          "events": 22889,
+          "finished_ids": 1120,
+          "tasks": 4,
+          "clients": 2,
+          "inflight": 0,
+          "upstream": 53,
+          "close_wait": 0
+        }
+      }
+    },
+    "all_first_text_repeat": {
+      "waves": 24,
+      "modes": {
+        "cancel": 3072
+      },
+      "hold_for_all": true,
+      "downstream_pools": 32,
+      "provider": {
+        "started": 3076,
+        "active": 0,
+        "peak": 128,
+        "interrupted": 3072,
+        "chunks": 32,
+        "connections": 3074
+      },
+      "upstream_peak": 128,
+      "server_cancel_204": 3072,
+      "retention": 10.0,
+      "cooldown": 6.0,
+      "peak_mib": 118.17,
+      "idle": {
+        "rss": 91.97,
+        "blocks": 417093,
+        "jobs": 1408,
+        "events": 7342,
+        "finished_ids": 1408,
+        "tasks": 4,
+        "clients": 2,
+        "inflight": 0,
+        "upstream": 0,
+        "close_wait": 0
+      },
+      "health_samples": 506,
+      "health_ms": {
+        "total": {
+          "p50": 4.293,
+          "p95": 38.247,
+          "p100": 166.928
+        },
+        "before_asgi": {
+          "p50": 3.984,
+          "p95": 37.949,
+          "p100": 166.637
+        },
+        "asgi": {
+          "p50": 0.082,
+          "p95": 0.158,
+          "p100": 1.647
+        },
+        "return": {
+          "p50": 0.167,
+          "p95": 0.351,
+          "p100": 6.808
+        },
+        "scheduler_late": {
+          "p50": 3.132,
+          "p95": 5.048,
+          "p100": 33.011
+        }
+      },
+      "lag_ms": {
+        "p50": 1.633,
+        "p95": 19.54,
+        "p100": 164.202
+      },
+      "slow_ge100": 9,
+      "cancel_ms": {
+        "p50": 51.556,
+        "p95": 85.113,
+        "p100": 173.24
+      },
+      "first_text_ms": {
+        "p50": 181.237,
+        "p95": 257.09,
+        "p100": 815.576
+      },
+      "median_first_p95_ms": 229.68,
+      "median_wave_ms": 383.59,
+      "pauses": null,
+      "initial": {
+        "rss": 97.27,
+        "blocks": 325028,
+        "jobs": 0,
+        "events": 0,
+        "finished_ids": 0,
+        "tasks": 4,
+        "clients": 0,
+        "inflight": 0,
+        "upstream": 0,
+        "close_wait": 0
+      },
+      "drained": {
+        "1": {
+          "rss": 115.61,
+          "blocks": 415720,
+          "jobs": 128,
+          "events": 640,
+          "finished_ids": 130,
+          "tasks": 4,
+          "clients": 2,
+          "inflight": 0,
+          "upstream": 0,
+          "close_wait": 0
+        },
+        "12": {
+          "rss": 110.09,
+          "blocks": 452730,
+          "jobs": 1536,
+          "events": 8534,
+          "finished_ids": 1538,
+          "tasks": 4,
+          "clients": 2,
+          "inflight": 0,
+          "upstream": 0,
+          "close_wait": 0
+        },
+        "24": {
+          "rss": 91.34,
+          "blocks": 466029,
+          "jobs": 2048,
+          "events": 10646,
+          "finished_ids": 2048,
+          "tasks": 4,
+          "clients": 2,
+          "inflight": 0,
+          "upstream": 0,
+          "close_wait": 0
+        }
+      },
+      "cancel_phases_ms": {
+        "total": {
+          "p50": 51.556,
+          "p95": 85.113,
+          "p100": 173.24
+        },
+        "pool_connect": {
+          "p50": 27.501,
+          "p95": 55.119,
+          "p100": 134.08
+        },
+        "before_asgi": {
+          "p50": 18.163,
+          "p95": 31.141,
+          "p100": 40.13
+        },
+        "asgi": {
+          "p50": 0.043,
+          "p95": 0.089,
+          "p100": 2.037
+        },
+        "return": {
+          "p50": 6.065,
+          "p95": 12.504,
+          "p100": 25.217
+        }
+      },
+      "burst_first_p95_ms": [
+        228.381,
+        230.981,
+        219.706,
+        223.327,
+        233.819,
+        751.436,
+        225.538,
+        237.188,
+        239.685,
+        211.0,
+        224.83,
+        231.586,
+        247.88,
+        198.05,
+        241.312,
+        430.572,
+        216.654,
+        237.06,
+        240.626,
+        212.183,
+        228.242,
+        240.209,
+        194.028,
+        224.139
+      ],
+      "burst_cancel_p95_ms": [
+        52.514,
+        73.262,
+        63.035,
+        64.785,
+        63.506,
+        162.947,
+        72.442,
+        74.476,
+        80.269,
+        74.237,
+        72.433,
+        57.728,
+        68.406,
+        59.809,
+        71.843,
+        64.799,
+        61.258,
+        63.368,
+        68.632,
+        73.483,
+        80.797,
+        60.932,
+        65.375,
+        75.743
+      ]
+    },
+    "all_first_text_traced": {
+      "waves": 40,
+      "modes": {
+        "cancel": 5120
+      },
+      "hold_for_all": true,
+      "downstream_pools": 32,
+      "provider": {
+        "started": 5124,
+        "active": 0,
+        "peak": 128,
+        "interrupted": 5120,
+        "chunks": 32,
+        "connections": 5122
+      },
+      "upstream_peak": 128,
+      "server_cancel_204": 5120,
+      "retention": 10.0,
+      "cooldown": 6.0,
+      "peak_mib": 119.75,
+      "idle": {
+        "rss": 114.3,
+        "blocks": 445802,
+        "jobs": 1408,
+        "events": 7313,
+        "finished_ids": 1408,
+        "tasks": 4,
+        "clients": 2,
+        "inflight": 0,
+        "upstream": 0,
+        "close_wait": 0
+      },
+      "health_samples": 796,
+      "health_ms": {
+        "total": {
+          "p50": 3.505,
+          "p95": 31.14,
+          "p100": 63.204
+        },
+        "before_asgi": {
+          "p50": 3.215,
+          "p95": 30.83,
+          "p100": 62.916
+        },
+        "asgi": {
+          "p50": 0.082,
+          "p95": 0.142,
+          "p100": 1.968
+        },
+        "return": {
+          "p50": 0.166,
+          "p95": 0.245,
+          "p100": 5.261
+        },
+        "scheduler_late": {
+          "p50": 4.072,
+          "p95": 8.352,
+          "p100": 12.135
+        }
+      },
+      "lag_ms": {
+        "p50": 1.735,
+        "p95": 18.982,
+        "p100": 56.221
+      },
+      "slow_ge100": 0,
+      "cancel_ms": {
+        "p50": 50.75,
+        "p95": 71.867,
+        "p100": 133.392
+      },
+      "first_text_ms": {
+        "p50": 184.383,
+        "p95": 249.262,
+        "p100": 297.961
+      },
+      "median_first_p95_ms": 239.16,
+      "median_wave_ms": 393.95,
+      "pauses": {
+        "checks_ge_60ms": 1,
+        "total_slow_ms": 63.204,
+        "thresholds": [
+          700,
+          10,
+          10
+        ],
+        "generations": {
+          "0": {
+            "collections": 3359,
+            "collected": 966
+          },
+          "1": {
+            "collections": 305,
+            "collected": 34604
+          },
+          "2": {
+            "collections": 28,
+            "collected": 218357
+          }
+        },
+        "gc": {
+          "count": 3692,
+          "duration_ms": {
+            "p50": 0.1005,
+            "p95": 1.0098,
+            "p100": 47.4108
+          },
+          "overlap_count": 1,
+          "overlap_ms": 45.316,
+          "active_ms": 1585.143
+        },
+        "full_gc": {
+          "count": 28,
+          "duration_ms": {
+            "p50": 31.6173,
+            "p95": 43.528,
+            "p100": 47.4108
+          },
+          "overlap_count": 1,
+          "overlap_ms": 43.528,
+          "active_ms": 915.455
+        },
+        "reap": {
+          "count": 5123,
+          "duration_ms": {
+            "p50": 0.0006,
+            "p95": 0.0019,
+            "p100": 1.0084
+          },
+          "overlap_count": 1,
+          "overlap_ms": 0.043,
+          "active_ms": 10.965
+        }
+      },
+      "initial": {
+        "rss": 97.17,
+        "blocks": 325096,
+        "jobs": 0,
+        "events": 0,
+        "finished_ids": 0,
+        "tasks": 4,
+        "clients": 0,
+        "inflight": 0,
+        "upstream": 0,
+        "close_wait": 0
+      },
+      "drained": {
+        "1": {
+          "rss": 115.27,
+          "blocks": 416431,
+          "jobs": 128,
+          "events": 630,
+          "finished_ids": 130,
+          "tasks": 4,
+          "clients": 2,
+          "inflight": 0,
+          "upstream": 0,
+          "close_wait": 0
+        },
+        "20": {
+          "rss": 112.7,
+          "blocks": 493664,
+          "jobs": 2048,
+          "events": 10661,
+          "finished_ids": 2048,
+          "tasks": 4,
+          "clients": 2,
+          "inflight": 0,
+          "upstream": 0,
+          "close_wait": 0
+        },
+        "40": {
+          "rss": 114.12,
+          "blocks": 494447,
+          "jobs": 2048,
+          "events": 10570,
+          "finished_ids": 2048,
+          "tasks": 4,
+          "clients": 2,
+          "inflight": 0,
+          "upstream": 0,
+          "close_wait": 0
+        }
+      },
+      "cancel_phases_ms": {
+        "total": {
+          "p50": 50.75,
+          "p95": 71.867,
+          "p100": 133.392
+        },
+        "pool_connect": {
+          "p50": 26.971,
+          "p95": 42.005,
+          "p100": 93.32
+        },
+        "before_asgi": {
+          "p50": 17.818,
+          "p95": 29.884,
+          "p100": 42.434
+        },
+        "asgi": {
+          "p50": 0.043,
+          "p95": 0.088,
+          "p100": 2.387
+        },
+        "return": {
+          "p50": 6.309,
+          "p95": 13.045,
+          "p100": 24.078
+        }
+      },
+      "burst_first_p95_ms": [
+        228.11,
+        234.044,
+        213.312,
+        226.722,
+        230.417,
+        238.213,
+        210.099,
+        249.242,
+        253.177,
+        215.527,
+        242.636,
+        246.51,
+        207.599,
+        227.889,
+        239.116,
+        256.937,
+        231.151,
+        249.317,
+        264.339,
+        205.202,
+        255.347,
+        265.705,
+        207.779,
+        248.826,
+        253.26,
+        210.505,
+        239.583,
+        237.19,
+        206.19,
+        242.527,
+        271.429,
+        260.345,
+        222.132,
+        240.417,
+        249.267,
+        214.262,
+        239.203,
+        286.832,
+        229.719,
+        242.555
+      ],
+      "burst_cancel_p95_ms": [
+        65.551,
+        67.249,
+        76.393,
+        60.735,
+        72.909,
+        75.299,
+        69.26,
+        71.965,
+        62.145,
+        79.766,
+        64.264,
+        52.953,
+        76.479,
+        67.671,
+        63.744,
+        77.286,
+        66.864,
+        62.052,
+        74.035,
+        60.951,
+        59.157,
+        85.881,
+        66.681,
+        58.685,
+        79.227,
+        69.145,
+        59.612,
+        61.697,
+        62.945,
+        58.354,
+        70.452,
+        61.065,
+        59.404,
+        65.429,
+        60.427,
+        71.753,
+        63.421,
+        61.715,
+        66.589,
+        73.649
+      ]
+    },
+    "heap_census": {
+      "young_samples": 108,
+      "young_top_types": [
+        [
+          "builtins.tuple",
+          17026
+        ],
+        [
+          "builtins.cell",
+          12531
+        ],
+        [
+          "builtins.coroutine",
+          8820
+        ],
+        [
+          "builtins.list",
+          7384
+        ],
+        [
+          "builtins.dict",
+          5108
+        ],
+        [
+          "weakref.ReferenceType",
+          4996
+        ],
+        [
+          "builtins.method",
+          4614
+        ],
+        [
+          "builtins.function",
+          3821
+        ],
+        [
+          "builtins.async_generator_asend",
+          3470
+        ],
+        [
+          "builtins.async_generator",
+          3359
+        ],
+        [
+          "builtins.set",
+          2475
+        ],
+        [
+          "collections.deque",
+          2376
+        ],
+        [
+          "_contextvars.Context",
+          2216
+        ],
+        [
+          "builtins.builtin_function_or_method",
+          1181
+        ],
+        [
+          "asyncio.events.Handle",
+          1012
+        ]
+      ],
+      "full": [
+        {
+          "site": "base_events.py:784:call_soon",
+          "counts": [
+            705,
+            0,
+            11
+          ],
+          "before": {
+            "tracked": 110085,
+            "tasks": 295,
+            "contexts": 94,
+            "spans": 90,
+            "events": 44,
+            "responses": 0
+          },
+          "after": {
+            "tracked": 109853,
+            "tasks": 295,
+            "contexts": 94,
+            "spans": 90,
+            "events": 44,
+            "responses": 0
+          }
+        },
+        {
+          "site": "base_events.py:551:_asyncgen_firstiter_hook",
+          "counts": [
+            712,
+            0,
+            11
+          ],
+          "before": {
+            "tracked": 121064,
+            "tasks": 330,
+            "contexts": 96,
+            "spans": 174,
+            "events": 87,
+            "responses": 9
+          },
+          "after": {
+            "tracked": 120366,
+            "tasks": 330,
+            "contexts": 96,
+            "spans": 174,
+            "events": 87,
+            "responses": 0
+          }
+        },
+        {
+          "site": "__init__.py:196:set_parent_call_id",
+          "counts": [
+            702,
+            0,
+            11
+          ],
+          "before": {
+            "tracked": 132087,
+            "tasks": 399,
+            "contexts": 128,
+            "spans": 227,
+            "events": 130,
+            "responses": 8
+          },
+          "after": {
+            "tracked": 131827,
+            "tasks": 399,
+            "contexts": 128,
+            "spans": 227,
+            "events": 130,
+            "responses": 8
+          }
+        },
+        {
+          "site": "events.py:88:_run",
+          "counts": [
+            704,
+            0,
+            11
+          ],
+          "before": {
+            "tracked": 110195,
+            "tasks": 103,
+            "contexts": 128,
+            "spans": 256,
+            "events": 32,
+            "responses": 16
+          },
+          "after": {
+            "tracked": 109232,
+            "tasks": 103,
+            "contexts": 128,
+            "spans": 256,
+            "events": 32,
+            "responses": 0
+          }
+        },
+        {
+          "site": "__init__.py:298:__init__",
+          "counts": [
+            706,
+            0,
+            11
+          ],
+          "before": {
+            "tracked": 119460,
+            "tasks": 201,
+            "contexts": 160,
+            "spans": 304,
+            "events": 57,
+            "responses": 4
+          },
+          "after": {
+            "tracked": 119068,
+            "tasks": 201,
+            "contexts": 160,
+            "spans": 304,
+            "events": 57,
+            "responses": 0
+          }
+        },
+        {
+          "site": "span.py:20:__init__",
+          "counts": [
+            703,
+            0,
+            11
+          ],
+          "before": {
+            "tracked": 128467,
+            "tasks": 394,
+            "contexts": 128,
+            "spans": 145,
+            "events": 73,
+            "responses": 2
+          },
+          "after": {
+            "tracked": 128139,
+            "tasks": 394,
+            "contexts": 128,
+            "spans": 145,
+            "events": 73,
+            "responses": 0
+          }
+        },
+        {
+          "site": "convertors.py:23:convert",
+          "counts": [
+            701,
+            0,
+            11
+          ],
+          "before": {
+            "tracked": 142978,
+            "tasks": 396,
+            "contexts": 224,
+            "spans": 448,
+            "events": 142,
+            "responses": 7
+          },
+          "after": {
+            "tracked": 142593,
+            "tasks": 396,
+            "contexts": 224,
+            "spans": 448,
+            "events": 142,
+            "responses": 7
+          }
+        }
+      ],
+      "generations": {
+        "0": {
+          "collections": 866,
+          "collected": 112947
+        },
+        "1": {
+          "collections": 78,
+          "collected": 30310
+        },
+        "2": {
+          "collections": 7,
+          "collected": 1705
+        }
+      },
+      "thresholds": [
+        700,
+        10,
+        10
+      ],
+      "net_drop_during_full": {
+        "tracked": 3258,
+        "tasks": 0,
+        "contexts": 0,
+        "spans": 0,
+        "events": 0,
+        "responses": 31
+      },
+      "cancelled": 2048
+    },
+    "heap_census_all_first_text": {
+      "young_samples": 173,
+      "young_top_types": [
+        [
+          "builtins.tuple",
+          28915
+        ],
+        [
+          "builtins.coroutine",
+          17651
+        ],
+        [
+          "builtins.method",
+          15625
+        ],
+        [
+          "builtins.cell",
+          15145
+        ],
+        [
+          "builtins.list",
+          13052
+        ],
+        [
+          "builtins.async_generator_asend",
+          11764
+        ],
+        [
+          "builtins.dict",
+          9279
+        ],
+        [
+          "weakref.ReferenceType",
+          8895
+        ],
+        [
+          "_contextvars.Context",
+          6883
+        ],
+        [
+          "builtins.async_generator",
+          6657
+        ],
+        [
+          "builtins.set",
+          6426
+        ],
+        [
+          "collections.deque",
+          4468
+        ],
+        [
+          "builtins.function",
+          4260
+        ],
+        [
+          "builtins.generator",
+          3954
+        ],
+        [
+          "asyncio.events.TimerHandle",
+          3230
+        ]
+      ],
+      "full": [
+        {
+          "site": "__init__.py:196:set_parent_call_id",
+          "counts": [
+            702,
+            0,
+            11
+          ],
+          "before": {
+            "tracked": 110001,
+            "tasks": 332,
+            "contexts": 100,
+            "spans": 69,
+            "events": 35,
+            "responses": 2
+          },
+          "after": {
+            "tracked": 109734,
+            "tasks": 332,
+            "contexts": 100,
+            "spans": 69,
+            "events": 35,
+            "responses": 0
+          }
+        },
+        {
+          "site": "encoder.py:249:iterencode",
+          "counts": [
+            705,
+            0,
+            11
+          ],
+          "before": {
+            "tracked": 141986,
+            "tasks": 394,
+            "contexts": 160,
+            "spans": 287,
+            "events": 128,
+            "responses": 136
+          },
+          "after": {
+            "tracked": 134570,
+            "tasks": 394,
+            "contexts": 160,
+            "spans": 287,
+            "events": 128,
+            "responses": 8
+          }
+        },
+        {
+          "site": "contextlib.py:704:__aenter__",
+          "counts": [
+            702,
+            0,
+            11
+          ],
+          "before": {
+            "tracked": 113187,
+            "tasks": 22,
+            "contexts": 128,
+            "spans": 256,
+            "events": 0,
+            "responses": 193
+          },
+          "after": {
+            "tracked": 102399,
+            "tasks": 22,
+            "contexts": 128,
+            "spans": 256,
+            "events": 0,
+            "responses": 0
+          }
+        },
+        {
+          "site": "stress_diagnostics.py:180:stamp",
+          "counts": [
+            704,
+            0,
+            11
+          ],
+          "before": {
+            "tracked": 130822,
+            "tasks": 262,
+            "contexts": 128,
+            "spans": 248,
+            "events": 94,
+            "responses": 130
+          },
+          "after": {
+            "tracked": 123956,
+            "tasks": 262,
+            "contexts": 128,
+            "spans": 248,
+            "events": 94,
+            "responses": 10
+          }
+        },
+        {
+          "site": "_client.py:1717:_send_single_request",
+          "counts": [
+            702,
+            0,
+            11
+          ],
+          "before": {
+            "tracked": 152444,
+            "tasks": 393,
+            "contexts": 128,
+            "spans": 256,
+            "events": 260,
+            "responses": 153
+          },
+          "after": {
+            "tracked": 147262,
+            "tasks": 393,
+            "contexts": 128,
+            "spans": 256,
+            "events": 260,
+            "responses": 66
+          }
+        },
+        {
+          "site": "runnable.py:1387:_execute_handler",
+          "counts": [
+            704,
+            0,
+            11
+          ],
+          "before": {
+            "tracked": 133429,
+            "tasks": 179,
+            "contexts": 181,
+            "spans": 352,
+            "events": 48,
+            "responses": 227
+          },
+          "after": {
+            "tracked": 120664,
+            "tasks": 179,
+            "contexts": 181,
+            "spans": 352,
+            "events": 48,
+            "responses": 0
+          }
+        },
+        {
+          "site": "_state.py:319:_fire_state_triggered_transitions",
+          "counts": [
+            702,
+            0,
+            11
+          ],
+          "before": {
+            "tracked": 149581,
+            "tasks": 393,
+            "contexts": 160,
+            "spans": 320,
+            "events": 162,
+            "responses": 146
+          },
+          "after": {
+            "tracked": 142060,
+            "tasks": 393,
+            "contexts": 160,
+            "spans": 320,
+            "events": 162,
+            "responses": 18
+          }
+        },
+        {
+          "site": "run_lifecycle.py:147:__init__",
+          "counts": [
+            702,
+            0,
+            11
+          ],
+          "before": {
+            "tracked": 124086,
+            "tasks": 105,
+            "contexts": 160,
+            "spans": 286,
+            "events": 15,
+            "responses": 202
+          },
+          "after": {
+            "tracked": 112752,
+            "tasks": 105,
+            "contexts": 160,
+            "spans": 286,
+            "events": 15,
+            "responses": 0
+          }
+        },
+        {
+          "site": "contextlib.py:704:__aenter__",
+          "counts": [
+            702,
+            0,
+            11
+          ],
+          "before": {
+            "tracked": 140820,
+            "tasks": 373,
+            "contexts": 127,
+            "spans": 204,
+            "events": 102,
+            "responses": 112
+          },
+          "after": {
+            "tracked": 134489,
+            "tasks": 373,
+            "contexts": 127,
+            "spans": 204,
+            "events": 102,
+            "responses": 3
+          }
+        },
+        {
+          "site": "__init__.py:291:_compile",
+          "counts": [
+            700,
+            0,
+            11
+          ],
+          "before": {
+            "tracked": 161937,
+            "tasks": 394,
+            "contexts": 128,
+            "spans": 256,
+            "events": 320,
+            "responses": 182
+          },
+          "after": {
+            "tracked": 156818,
+            "tasks": 394,
+            "contexts": 128,
+            "spans": 256,
+            "events": 320,
+            "responses": 96
+          }
+        },
+        {
+          "site": "__init__.py:298:__init__",
+          "counts": [
+            706,
+            0,
+            11
+          ],
+          "before": {
+            "tracked": 144496,
+            "tasks": 281,
+            "contexts": 216,
+            "spans": 396,
+            "events": 73,
+            "responses": 210
+          },
+          "after": {
+            "tracked": 132722,
+            "tasks": 281,
+            "contexts": 216,
+            "spans": 396,
+            "events": 73,
+            "responses": 1
+          }
+        },
+        {
+          "site": "decoder.py:339:decode",
+          "counts": [
+            702,
+            0,
+            11
+          ],
+          "before": {
+            "tracked": 157563,
+            "tasks": 393,
+            "contexts": 128,
+            "spans": 256,
+            "events": 250,
+            "responses": 147
+          },
+          "after": {
+            "tracked": 152496,
+            "tasks": 393,
+            "contexts": 128,
+            "spans": 256,
+            "events": 250,
+            "responses": 62
+          }
+        }
+      ],
+      "generations": {
+        "0": {
+          "collections": 1381,
+          "collected": 224
+        },
+        "1": {
+          "collections": 125,
+          "collected": 11151
+        },
+        "2": {
+          "collections": 12,
+          "collected": 87458
+        }
+      },
+      "thresholds": [
+        700,
+        10,
+        10
+      ],
+      "net_drop_during_full": {
+        "tracked": 90430,
+        "tasks": 0,
+        "contexts": 0,
+        "spans": 0,
+        "events": 0,
+        "responses": 1576
+      },
+      "cancelled": 2048
+    }
+  },
+  "pilots": {
+    "drop_closed_stream_all_first_text": {
+      "waves": 40,
+      "modes": {
+        "cancel": 5120
+      },
+      "hold_for_all": true,
+      "downstream_pools": 32,
+      "provider": {
+        "started": 5124,
+        "active": 0,
+        "peak": 128,
+        "interrupted": 5120,
+        "chunks": 32,
+        "connections": 5122
+      },
+      "upstream_peak": 128,
+      "server_cancel_204": 5120,
+      "retention": 10.0,
+      "cooldown": 6.0,
+      "peak_mib": 121.97,
+      "idle": {
+        "rss": 91.08,
+        "blocks": 422209,
+        "jobs": 1408,
+        "events": 7197,
+        "finished_ids": 1408,
+        "tasks": 4,
+        "clients": 2,
+        "inflight": 0,
+        "upstream": 0,
+        "close_wait": 0
+      },
+      "health_samples": 768,
+      "health_ms": {
+        "total": {
+          "p50": 3.456,
+          "p95": 30.406,
+          "p100": 51.905
+        },
+        "before_asgi": {
+          "p50": 3.235,
+          "p95": 30.162,
+          "p100": 51.569
+        },
+        "asgi": {
+          "p50": 0.08,
+          "p95": 0.13,
+          "p100": 1.211
+        },
+        "return": {
+          "p50": 0.162,
+          "p95": 0.237,
+          "p100": 1.108
+        },
+        "scheduler_late": {
+          "p50": 2.539,
+          "p95": 4.963,
+          "p100": 5.14
+        }
+      },
+      "lag_ms": {
+        "p50": 1.572,
+        "p95": 19.877,
+        "p100": 45.909
+      },
+      "slow_ge100": 0,
+      "cancel_ms": {
+        "p50": 48.712,
+        "p95": 70.905,
+        "p100": 108.638
+      },
+      "first_text_ms": {
+        "p50": 176.848,
+        "p95": 233.152,
+        "p100": 258.42
+      },
+      "median_first_p95_ms": 225.36,
+      "median_wave_ms": 385.94,
+      "pauses": {
+        "checks_ge_60ms": 0,
+        "total_slow_ms": 0,
+        "thresholds": [
+          700,
+          10,
+          10
+        ],
+        "generations": {
+          "0": {
+            "collections": 3355,
+            "collected": 0
+          },
+          "1": {
+            "collections": 304,
+            "collected": 0
+          },
+          "2": {
+            "collections": 28,
+            "collected": 0
+          }
+        },
+        "gc": {
+          "count": 3687,
+          "duration_ms": {
+            "p50": 0.0993,
+            "p95": 0.8897,
+            "p100": 37.4607
+          },
+          "overlap_count": 0,
+          "overlap_ms": 0,
+          "active_ms": 1348.295
+        },
+        "full_gc": {
+          "count": 28,
+          "duration_ms": {
+            "p50": 26.2629,
+            "p95": 31.5785,
+            "p100": 37.4607
+          },
+          "overlap_count": 0,
+          "overlap_ms": 0,
+          "active_ms": 741.611
+        },
+        "reap": {
+          "count": 5123,
+          "duration_ms": {
+            "p50": 0.0006,
+            "p95": 0.0025,
+            "p100": 0.6683
+          },
+          "overlap_count": 0,
+          "overlap_ms": 0,
+          "active_ms": 11.112
+        }
+      },
+      "initial": {
+        "rss": 96.16,
+        "blocks": 325164,
+        "jobs": 0,
+        "events": 0,
+        "finished_ids": 0,
+        "tasks": 4,
+        "clients": 0,
+        "inflight": 0,
+        "upstream": 0,
+        "close_wait": 0
+      },
+      "drained": {
+        "1": {
+          "rss": 114.0,
+          "blocks": 392891,
+          "jobs": 128,
+          "events": 634,
+          "finished_ids": 130,
+          "tasks": 5,
+          "clients": 2,
+          "inflight": 0,
+          "upstream": 0,
+          "close_wait": 0
+        },
+        "20": {
+          "rss": 121.45,
+          "blocks": 453409,
+          "jobs": 2048,
+          "events": 10502,
+          "finished_ids": 2048,
+          "tasks": 4,
+          "clients": 2,
+          "inflight": 0,
+          "upstream": 0,
+          "close_wait": 0
+        },
+        "40": {
+          "rss": 91.05,
+          "blocks": 471352,
+          "jobs": 2048,
+          "events": 10475,
+          "finished_ids": 2048,
+          "tasks": 4,
+          "clients": 2,
+          "inflight": 0,
+          "upstream": 0,
+          "close_wait": 0
+        }
+      },
+      "cancel_phases_ms": {
+        "total": {
+          "p50": 48.712,
+          "p95": 70.905,
+          "p100": 108.638
+        },
+        "pool_connect": {
+          "p50": 25.496,
+          "p95": 39.694,
+          "p100": 83.457
+        },
+        "before_asgi": {
+          "p50": 18.106,
+          "p95": 29.673,
+          "p100": 49.664
+        },
+        "asgi": {
+          "p50": 0.043,
+          "p95": 0.085,
+          "p100": 1.085
+        },
+        "return": {
+          "p50": 5.608,
+          "p95": 11.575,
+          "p100": 25.11
+        }
+      },
+      "burst_first_p95_ms": [
+        220.407,
+        222.739,
+        210.562,
+        224.576,
+        222.478,
+        235.692,
+        211.425,
+        231.14,
+        239.892,
+        209.128,
+        221.337,
+        233.455,
+        207.624,
+        226.827,
+        232.34,
+        199.908,
+        218.832,
+        250.036,
+        238.611,
+        200.342,
+        238.516,
+        243.038,
+        208.875,
+        236.353,
+        240.735,
+        217.651,
+        231.488,
+        234.045,
+        215.058,
+        238.849,
+        243.012,
+        217.357,
+        221.35,
+        226.144,
+        216.314,
+        221.453,
+        228.154,
+        256.812,
+        209.593,
+        238.578
+      ],
+      "burst_cancel_p95_ms": [
+        57.669,
+        75.13,
+        73.822,
+        60.026,
+        62.23,
+        62.164,
+        63.849,
+        66.711,
+        63.681,
+        80.715,
+        78.075,
+        57.524,
+        73.915,
+        58.567,
+        57.56,
+        58.833,
+        65.516,
+        90.577,
+        60.106,
+        67.185,
+        59.774,
+        64.863,
+        61.067,
+        88.819,
+        64.705,
+        57.621,
+        74.822,
+        57.261,
+        62.627,
+        69.504,
+        82.328,
+        57.746,
+        61.492,
+        60.848,
+        58.188,
+        65.469,
+        70.024,
+        73.465,
+        67.522,
+        57.247
+      ]
+    },
+    "checkpoint": {
+      "waves": 36,
+      "modes": {
+        "cancel": 4608
+      },
+      "first_text_ms": {
+        "p50": 233.954,
+        "p95": 341.748,
+        "p100": 403.143
+      },
+      "health_ms": {
+        "total": {
+          "p50": 4.845,
+          "p95": 34.468,
+          "p100": 72.799
+        },
+        "before_asgi": {
+          "p50": 4.619,
+          "p95": 34.27,
+          "p100": 72.415
+        },
+        "asgi": {
+          "p50": 0.054,
+          "p95": 0.121,
+          "p100": 0.356
+        },
+        "return": {
+          "p50": 0.166,
+          "p95": 0.272,
+          "p100": 3.281
+        },
+        "scheduler_late": {
+          "p50": 1.898,
+          "p95": 4.894,
+          "p100": 7.775
+        }
+      },
+      "cancel_ms": {
+        "p50": 4.925,
+        "p95": 7.097,
+        "p100": 56.026
+      },
+      "median_wave_ms": 366.19,
+      "pauses": {
+        "checks_ge_60ms": 6,
+        "total_slow_ms": 409.657,
+        "gc": {
+          "count": 2090,
+          "duration_ms": {
+            "p50": 0.051,
+            "p95": 1.0316,
+            "p100": 49.6362
+          },
+          "overlap_count": 6,
+          "overlap_ms": 262.353,
+          "active_ms": 1043.864
+        },
+        "full_gc": {
+          "count": 16,
+          "duration_ms": {
+            "p50": 42.0059,
+            "p95": 49.6362,
+            "p100": 49.6362
+          },
+          "overlap_count": 6,
+          "overlap_ms": 246.711,
+          "active_ms": 613.101
+        },
+        "reap": {
+          "count": 4610,
+          "duration_ms": {
+            "p50": 0.0006,
+            "p95": 0.0043,
+            "p100": 43.5498
+          },
+          "overlap_count": 6,
+          "overlap_ms": 0.591,
+          "active_ms": 56.116
+        }
+      }
+    },
+    "weakref_only": {
+      "waves": 36,
+      "modes": {
+        "cancel": 4608
+      },
+      "first_text_ms": {
+        "p50": 232.361,
+        "p95": 339.977,
+        "p100": 448.049
+      },
+      "health_ms": {
+        "total": {
+          "p50": 4.76,
+          "p95": 39.039,
+          "p100": 113.361
+        },
+        "before_asgi": {
+          "p50": 4.527,
+          "p95": 38.139,
+          "p100": 112.195
+        },
+        "asgi": {
+          "p50": 0.052,
+          "p95": 0.126,
+          "p100": 37.269
+        },
+        "return": {
+          "p50": 0.161,
+          "p95": 0.269,
+          "p100": 7.31
+        },
+        "scheduler_late": {
+          "p50": 2.821,
+          "p95": 4.886,
+          "p100": 9.67
+        }
+      },
+      "cancel_ms": {
+        "p50": 4.947,
+        "p95": 6.985,
+        "p100": 81.228
+      },
+      "median_wave_ms": 368.88,
+      "pauses": {
+        "checks_ge_60ms": 8,
+        "total_slow_ms": 610.4,
+        "gc": {
+          "count": 2115,
+          "duration_ms": {
+            "p50": 0.0503,
+            "p95": 0.9215,
+            "p100": 44.1548
+          },
+          "overlap_count": 8,
+          "overlap_ms": 235.975,
+          "active_ms": 922.518
+        },
+        "full_gc": {
+          "count": 16,
+          "duration_ms": {
+            "p50": 32.1261,
+            "p95": 44.1548,
+            "p100": 44.1548
+          },
+          "overlap_count": 5,
+          "overlap_ms": 192.113,
+          "active_ms": 506.911
+        },
+        "reap": {
+          "count": 4610,
+          "duration_ms": {
+            "p50": 0.0006,
+            "p95": 0.0019,
+            "p100": 3.3072
+          },
+          "overlap_count": 8,
+          "overlap_ms": 10.71,
+          "active_ms": 15.096
+        }
+      }
+    },
+    "weakref_and_snapshot": {
+      "waves": 36,
+      "modes": {
+        "cancel": 4608
+      },
+      "first_text_ms": {
+        "p50": 224.064,
+        "p95": 318.411,
+        "p100": 363.468
+      },
+      "health_ms": {
+        "total": {
+          "p50": 4.692,
+          "p95": 25.569,
+          "p100": 50.723
+        },
+        "before_asgi": {
+          "p50": 4.468,
+          "p95": 25.226,
+          "p100": 50.42
+        },
+        "asgi": {
+          "p50": 0.053,
+          "p95": 0.124,
+          "p100": 3.526
+        },
+        "return": {
+          "p50": 0.162,
+          "p95": 0.24,
+          "p100": 4.153
+        },
+        "scheduler_late": {
+          "p50": 2.267,
+          "p95": 4.795,
+          "p100": 6.246
+        }
+      },
+      "cancel_ms": {
+        "p50": 4.895,
+        "p95": 7.278,
+        "p100": 47.521
+      },
+      "median_wave_ms": 362.02,
+      "pauses": {
+        "checks_ge_60ms": 0,
+        "total_slow_ms": 0,
+        "gc": {
+          "count": 2119,
+          "duration_ms": {
+            "p50": 0.0494,
+            "p95": 0.9328,
+            "p100": 27.8107
+          },
+          "overlap_count": 0,
+          "overlap_ms": 0,
+          "active_ms": 761.997
+        },
+        "full_gc": {
+          "count": 16,
+          "duration_ms": {
+            "p50": 23.7046,
+            "p95": 27.8107,
+            "p100": 27.8107
+          },
+          "overlap_count": 0,
+          "overlap_ms": 0,
+          "active_ms": 380.134
+        },
+        "reap": {
+          "count": 4612,
+          "duration_ms": {
+            "p50": 0.0006,
+            "p95": 0.0017,
+            "p100": 0.6203
+          },
+          "overlap_count": 0,
+          "overlap_ms": 0,
+          "active_ms": 8.685
+        }
+      }
+    },
+    "drop_closed_stream": {
+      "waves": 36,
+      "modes": {
+        "cancel": 4608
+      },
+      "first_text_ms": {
+        "p50": 225.598,
+        "p95": 326.571,
+        "p100": 408.642
+      },
+      "health_ms": {
+        "total": {
+          "p50": 4.767,
+          "p95": 24.808,
+          "p100": 55.777
+        },
+        "before_asgi": {
+          "p50": 4.552,
+          "p95": 24.575,
+          "p100": 55.513
+        },
+        "asgi": {
+          "p50": 0.054,
+          "p95": 0.121,
+          "p100": 0.876
+        },
+        "return": {
+          "p50": 0.16,
+          "p95": 0.255,
+          "p100": 5.75
+        },
+        "scheduler_late": {
+          "p50": 2.684,
+          "p95": 4.787,
+          "p100": 8.839
+        }
+      },
+      "cancel_ms": {
+        "p50": 4.958,
+        "p95": 7.512,
+        "p100": 52.063
+      },
+      "median_wave_ms": 356.54,
+      "pauses": {
+        "checks_ge_60ms": 0,
+        "total_slow_ms": 0,
+        "thresholds": [
+          700,
+          10,
+          10
+        ],
+        "generations": {
+          "0": {
+            "collections": 1909,
+            "collected": 0
+          },
+          "1": {
+            "collections": 173,
+            "collected": 0
+          },
+          "2": {
+            "collections": 16,
+            "collected": 0
+          }
+        },
+        "gc": {
+          "count": 2098,
+          "duration_ms": {
+            "p50": 0.0508,
+            "p95": 0.7598,
+            "p100": 32.6975
+          },
+          "overlap_count": 0,
+          "overlap_ms": 0,
+          "active_ms": 665.174
+        },
+        "full_gc": {
+          "count": 16,
+          "duration_ms": {
+            "p50": 23.0746,
+            "p95": 32.6975,
+            "p100": 32.6975
+          },
+          "overlap_count": 0,
+          "overlap_ms": 0,
+          "active_ms": 383.104
+        },
+        "reap": {
+          "count": 4612,
+          "duration_ms": {
+            "p50": 0.0006,
+            "p95": 0.0018,
+            "p100": 0.9933
+          },
+          "overlap_count": 0,
+          "overlap_ms": 0,
+          "active_ms": 8.98
+        }
+      }
+    }
+  },
+  "alive_direct": {
+    "waves": [
+      {
+        "wave": "warm",
+        "modes": {
+          "run": 2
+        },
+        "errors": {},
+        "wall_ms": 2155.336,
+        "total_ms": {
+          "p50": 583.924,
+          "p95": 2140.531,
+          "p100": 2140.531
+        },
+        "first_ms": {},
+        "cancel_ms": {}
+      },
+      {
+        "wave": 1,
+        "modes": {
+          "run": 4,
+          "stream": 6,
+          "cancel": 4,
+          "drop": 2
+        },
+        "errors": {},
+        "wall_ms": 1958.879,
+        "total_ms": {
+          "p50": 511.717,
+          "p95": 1928.003,
+          "p100": 1928.003
+        },
+        "first_ms": {
+          "p50": 450.364,
+          "p95": 645.137,
+          "p100": 645.137
+        },
+        "cancel_ms": {
+          "p50": 3.427,
+          "p95": 4.908,
+          "p100": 4.908
+        }
+      },
+      {
+        "wave": "probe",
+        "modes": {
+          "run": 2
+        },
+        "errors": {},
+        "wall_ms": 1110.735,
+        "total_ms": {
+          "p50": 474.104,
+          "p95": 1090.114,
+          "p100": 1090.114
+        },
+        "first_ms": {},
+        "cancel_ms": {}
+      }
+    ],
+    "route": "direct",
+    "idle": {
+      "jobs": 12,
+      "inflight": 0,
+      "running": 0,
+      "clients": 0,
+      "upstream": 0,
+      "close_wait": 0
+    }
+  },
+  "alive_platform": {
+    "waves": [
+      {
+        "wave": "warm",
+        "modes": {
+          "run": 2
+        },
+        "errors": {},
+        "wall_ms": 1030.042,
+        "total_ms": {
+          "p50": 761.198,
+          "p95": 1015.891,
+          "p100": 1015.891
+        },
+        "first_ms": {},
+        "cancel_ms": {}
+      },
+      {
+        "wave": 1,
+        "modes": {
+          "run": 4,
+          "stream": 6,
+          "cancel": 4,
+          "drop": 2
+        },
+        "errors": {},
+        "wall_ms": 825.076,
+        "total_ms": {
+          "p50": 636.645,
+          "p95": 807.604,
+          "p100": 807.604
+        },
+        "first_ms": {
+          "p50": 590.822,
+          "p95": 724.308,
+          "p100": 724.308
+        },
+        "cancel_ms": {
+          "p50": 2.049,
+          "p95": 2.078,
+          "p100": 2.078
+        }
+      },
+      {
+        "wave": "probe",
+        "modes": {
+          "run": 2
+        },
+        "errors": {},
+        "wall_ms": 1659.802,
+        "total_ms": {
+          "p50": 1622.583,
+          "p95": 1631.43,
+          "p100": 1631.43
+        },
+        "first_ms": {},
+        "cancel_ms": {}
+      }
+    ],
+    "route": "platform",
+    "idle": {
+      "jobs": 12,
+      "inflight": 0,
+      "running": 0,
+      "clients": 0,
+      "upstream": 0,
+      "close_wait": 0
+    }
+  }
+}
