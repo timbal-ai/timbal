@@ -47,6 +47,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import bisect
 import contextlib
 import json
 import os
@@ -559,11 +560,13 @@ def _tidy_row_text(text: str) -> str:
 
 
 class _Row:
-    __slots__ = ("end_ms", "entry", "fragments", "metrics_done", "start_ms", "text")
+    __slots__ = ("began", "end_ms", "entry", "fragments", "metrics_done", "start_ms", "text")
 
     def __init__(self, frag: TranscriptFragment):
         self.text = frag.delta.lstrip(_LEADING_PUNCT) if frag.delta.strip(_LEADING_PUNCT) else frag.delta
         self.start_ms = frag.start_ms
+        # Orders rows across the call: a replacement session's clock restarts at 0.
+        self.began = (frag.generation, frag.start_ms)
         self.end_ms = frag.end_ms
         self.fragments = [frag]
         # Set once the row has been emitted as committed/done; a late fragment
@@ -602,13 +605,27 @@ def default_delegation_prompt(session: LiveSession, delegation_id: str) -> str: 
             for o in rows[:i]
         )
         lines.append(f"{row.role}{' (speaking over the other)' if over else ''}: {row.delta}")
-    return (
-        "You are the backend for a live voice assistant. Below is the conversation since you last helped "
-        "(`assistant` lines were spoken by the voice layer, not by you). Transcripts may contain ASR errors and "
-        "self-corrections; prefer the latest statement. Handle the caller's most recent request. Reply with the "
-        "facts to relay — short, plain sentences, no markdown, no greetings. If a required detail is missing, "
-        "state exactly what to ask for.\n\n" + "\n".join(lines)
-    )
+    return _DELEGATION_PREAMBLE + "\n\n" + "\n".join(lines)
+
+
+# What a run is told before the transcript. Everything from "The voice layer repeats" on is
+# there because the reply is said to a person as fact: asked only for "the facts to relay", a
+# backend with no tool for a request made them up (an order "noted", its total, a returns
+# policy) after collecting an address for an order it had no way to place. Naming the kinds of
+# guess matters: told only not to guess, it stopped inventing results and started inventing
+# ways round ("you can order on our website", "ask the courier").
+_DELEGATION_PREAMBLE = (
+    "You are the backend for a live voice assistant. Below is the conversation since you last helped "
+    "(`assistant` lines were spoken by the voice layer, not by you). Transcripts may contain ASR errors and "
+    "self-corrections; prefer the latest statement. Handle the caller's most recent request. Reply with the "
+    "facts to relay — short, plain sentences, no markdown, no greetings. If a required detail is missing, "
+    "state exactly what to ask for. The voice layer repeats your reply to the caller as fact, and the caller "
+    "acts on it: state only what a tool returned or your instructions say, and say that something was done "
+    "only when a tool call did it. If nothing you have can do or answer the request, say only that: it cannot "
+    "be done, or you do not have that information, on this call. A price, a policy, a website, someone else "
+    "to contact or any other way to get it done that you were not given is a guess: leave it out, and do not "
+    "ask for details toward something you cannot do."
+)
 
 
 class LiveSession:
@@ -766,6 +783,9 @@ class LiveSession:
         self._row_timers: dict[str, asyncio.TimerHandle | None] = {"user": None, "assistant": None}
         self._fragments: list[TranscriptFragment] = []
         self._transcript: list[TranscriptEntry] = []
+        # When each entry's row began, ``(generation, start_ms)``: an entry is made as its row
+        # closes, and of two rows that overlap the one that began later may close first.
+        self._transcript_starts: list[tuple[int, int]] = []
         self._metrics: list[TurnMetrics] = []
         self._turn_index = 0
         self._last_user_end_ms: int | None = None
@@ -890,8 +910,31 @@ class LiveSession:
         no more than ``row_gap_ms`` apart). Rows come in the order they began, not
         the order their fragments arrived: while the speakers overlap the two
         streams interleave, and each row is still one sentence here.
+
+        The snapshot falls wherever the assistant's fragments happened to be (it
+        is usually saying it will check: "Un moment" / "ito, que lo compruebo"),
+        so an assistant row that goes on past it is given whole, from its start.
+        The caller's rows are not given again: what the previous snapshot held
+        of them was that delegation's request.
         """
-        return self._timeline_rows(self._fragments[self._last_delegation_fragment_idx :])
+        cut = self._last_delegation_fragment_idx
+        return self._timeline_rows(self._assistant_row_before(cut) + self._fragments[cut:])
+
+    def _assistant_row_before(self, cut: int) -> list[TranscriptFragment]:
+        """The fragments before ``cut`` of the assistant row that goes on after it (``[]``: none does)."""
+        nxt = next((f for f in self._fragments[cut:] if f.role == "assistant" and f.delta), None)
+        if nxt is None:
+            return []
+        head: list[TranscriptFragment] = []
+        for f in reversed(self._fragments[:cut]):
+            if f.role != "assistant" or not f.delta:
+                continue
+            if f.generation != nxt.generation or f.start_ms > nxt.start_ms or nxt.start_ms - f.end_ms > self.row_gap_ms:
+                break
+            head.append(f)
+            nxt = f
+        head.reverse()
+        return head
 
     def _timeline_rows(self, frags: list[TranscriptFragment]) -> list[TranscriptFragment]:
         rows: list[TranscriptFragment] = []
@@ -1336,6 +1379,7 @@ class LiveSession:
         Bounded from the tail: the service caps startup history (8,192 tokens).
         """
         entries = list(self._transcript)
+        starts = list(self._transcript_starts)
         for role in ("user", "assistant"):
             row = self._rows[role]
             if row is not None and row.text.strip():
@@ -1344,7 +1388,11 @@ class LiveSession:
                     idx = next(i for i, e in enumerate(entries) if e is row.entry)
                     entries[idx] = TranscriptEntry(role=role, text=_tidy_row_text(row.text))  # type: ignore[arg-type]
                 else:
-                    entries.append(TranscriptEntry(role=role, text=_tidy_row_text(row.text)))  # type: ignore[arg-type]
+                    # Where it began, like a closed row: an open row the other speaker talked
+                    # over began before the reply that has closed already.
+                    idx = bisect.bisect_right(starts, row.began)
+                    starts.insert(idx, row.began)
+                    entries.insert(idx, TranscriptEntry(role=role, text=_tidy_row_text(row.text)))  # type: ignore[arg-type]
         items: list[dict[str, Any]] = []
         budget = max_chars
         for e in reversed(entries[-max_items:]):
@@ -1517,7 +1565,11 @@ class LiveSession:
                 else time.time()
             )
             row.entry = TranscriptEntry(role=role, text=text, timestamp=ts)  # type: ignore[arg-type]
-            self._transcript.append(row.entry)
+            # In the order the rows began, not the order they closed: a reply spoken over a
+            # long sentence closes first, and was stored before the sentence it answers.
+            idx = bisect.bisect_right(self._transcript_starts, row.began)
+            self._transcript_starts.insert(idx, row.began)
+            self._transcript.insert(idx, row.entry)
         if role == "user":
             self._last_user_end_ms = row.end_ms
             self._last_user_text = text

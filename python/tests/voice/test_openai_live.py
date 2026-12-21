@@ -1140,6 +1140,99 @@ class TestOverlappingSpeech:
         # Never the arrival order, which cut both sentences in pieces.
         assert "un moment\n" not in prompt and "user: Y\n" not in prompt
 
+    async def test_an_assistant_row_the_previous_prompt_cut_is_whole_in_the_next(self):
+        """Seen on gpt-live-1.2: one prompt ended "assistant: Un moment", the next began "assistant: ito, que"."""
+        prompts: list[str] = []
+
+        async def backend(_s, _d, prompt):
+            prompts.append(prompt)
+            return "ok"
+
+        script = [
+            user(" ¿Cómo va el pedido mil dos?", 1000, 2600),
+            agent_tx(" Un moment", 2800, 3200),  # all of its sentence that had arrived when d1 was cut
+            delegation("d1", 2700),
+            "<wait:commentary>",
+            agent_tx("ito, que lo compruebo.", 3200, 4200),
+            user(" ¿Y el mil tres?", 6000, 7000),
+            delegation("d2", 7100),
+            "<wait:commentary>",
+            CLOSED,
+        ]
+        await _collect(LiveSession(FakeLiveTransport(script), on_delegation=backend, delegation_settle_ms=0))
+        assert prompts[0].endswith("user: ¿Cómo va el pedido mil dos?\nassistant: Un moment")
+        # Whole, and the caller's earlier request is not given again.
+        assert prompts[1].endswith("\n\nassistant: Un momentito, que lo compruebo.\nuser: ¿Y el mil tres?")
+
+    async def test_an_assistant_row_that_ended_before_the_cut_is_not_given_again(self):
+        t = FakeLiveTransport(
+            [
+                agent_tx(" Hola, ¿en qué te ayudo?", 500, 1500),
+                user(" ¿Cómo va el pedido mil dos?", 2000, 3600),
+                agent_tx(" Ahora lo miro.", 4700, 5500),  # more than a row gap after the greeting
+                "<hold>",
+                CLOSED,
+            ]
+        )
+        s = LiveSession(t, on_delegation=None)
+        s._last_delegation_fragment_idx = 2
+
+        async def drive():
+            async for ev in s.run(_mic()):
+                if isinstance(ev, AgentTextDelta) and ev.text.endswith("miro."):
+                    rows = s.transcript_since_last_delegation()
+                    t.release()
+                    return rows
+
+        rows = await asyncio.wait_for(drive(), 5)
+        assert [(r.role, r.delta) for r in rows] == [("assistant", "Ahora lo miro.")]
+
+    async def test_transcript_is_kept_in_the_order_the_rows_began(self):
+        """A reply spoken over a long sentence closes first: it was stored before the sentence it answers."""
+        script = [
+            user(" Calle Lozoya,", 40000, 40800),
+            agent_tx(" Calle Lozoya.", 40300, 40700),
+            user(" número diecisiete", 40800, 41600),  # starts after the reply ended: the reply's row closes
+            "<hold>",
+            CLOSED,
+        ]
+        t = FakeLiveTransport(script)
+        s = LiveSession(t, on_delegation=None)
+        seed: list[dict] = []
+
+        async def drive():
+            async for ev in s.run(_mic()):
+                if isinstance(ev, AgentTextDone):
+                    # The reply is stored, the sentence it was spoken over is still open.
+                    seed.extend(s.history_items())
+                    t.release()
+
+        await asyncio.wait_for(drive(), 5)
+        assert [(e.role, e.text) for e in s.transcript] == [
+            ("user", "Calle Lozoya, número diecisiete"),
+            ("assistant", "Calle Lozoya."),
+        ]
+        assert [e.timestamp for e in s.transcript] == sorted(e.timestamp for e in s.transcript)
+        # A reconnect seeded right then lists the open sentence where it began, too.
+        assert [i["role"] for i in seed] == ["user", "assistant"]
+
+    def test_default_prompt_tells_the_backend_to_state_only_what_it_has(self):
+        """The reply is spoken to a person as fact. Measured with the demo's backend model: without
+        these sentences it "noted" an order it had no tool to place and quoted a total for it."""
+        s = LiveSession(FakeLiveTransport([CLOSED]), on_delegation=None)
+        s._fragments.append(
+            openai_live.TranscriptFragment(role="user", delta=" Quiero hacer un pedido", start_ms=1000, end_ms=2000)
+        )
+        prompt = default_delegation_prompt(s, "d1")
+        rule, _, transcript = prompt.partition("\n\n")
+        assert transcript == "user: Quiero hacer un pedido"
+        assert "state only what a tool returned or your instructions say" in rule
+        assert "say that something was done only when a tool call did it" in rule
+        assert "you were not given is a guess: leave it out" in rule
+        assert "do not ask for details toward something you cannot do" in rule
+        # Asking for what a request it can serve is missing stays: the rule is not a refusal of every gap.
+        assert "If a required detail is missing, state exactly what to ask for." in rule
+
     async def test_a_mark_that_heads_the_next_fragment_gets_its_space_back(self):
         """Seen on gpt-live-1.2: "Hola" / " ," / "quería" read "Hola ,quería" in the transcript."""
         t = FakeLiveTransport(
