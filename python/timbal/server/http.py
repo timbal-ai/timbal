@@ -39,6 +39,11 @@ logger = structlog.get_logger("timbal.server.http")
 MAX_WAIT_MS = 30_000
 
 
+def _stream_payload(event: Any) -> str:
+    # ASCII JSON keeps the wire format and makes len(payload) its byte count.
+    return json.dumps(event.model_dump(mode="json"))
+
+
 def _expired_events(run_id: str, after: int) -> JSONResponse:
     """Terminal but possibly incomplete — the log is not here to replay."""
     return JSONResponse(
@@ -303,7 +308,12 @@ def create_app() -> FastAPI:
         """
         try:
             return app.state.job_store.create_job(
-                app.state.runnable, req_data, job_id=run_id, replayable=replayable, require_new=require_new
+                app.state.runnable,
+                req_data,
+                job_id=run_id,
+                replayable=replayable,
+                require_new=require_new,
+                encode_event=_stream_payload if replayable else None,
             )
         except RunIdInUse as e:
             state = "a finished run (context.require_new)" if e.finished else "a running run"
@@ -415,7 +425,7 @@ def create_app() -> FastAPI:
             last_seen = 0
             async for seq, event in job.follow():
                 last_seen = seq
-                yield f"id: {seq}\ndata: {json.dumps(event.model_dump(mode='json'))}\n\n"
+                yield f"id: {seq}\ndata: {event}\n\n"
 
             if last_seen < job.last_seq:
                 # A reader the log outran (backpressure on a long run) has been
@@ -479,7 +489,7 @@ def create_app() -> FastAPI:
             status_code=200,
             content={
                 "run_id": run_id,
-                "events": [{"seq": seq, "data": event.model_dump(mode="json")} for seq, event in events],
+                "events": [{"seq": seq, "data": json.loads(event)} for seq, event in events],
                 "next_cursor": next_cursor,
                 "done": done,
                 "expired": False,

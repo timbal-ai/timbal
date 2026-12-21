@@ -1,3 +1,4 @@
+import json
 import os
 import subprocess
 import sys
@@ -316,6 +317,42 @@ class TestRunEventsEndpoint:
         )
         assert body["next_cursor"] == body["events"][-1]["seq"]
 
+    def test_sse_and_replay_share_one_snapshot_per_yield(self, tool_app, client):
+        # A producer may reuse a mutable object, even across yields in the
+        # same loop turn. Each sequence number must keep its own payload.
+        calls = []
+
+        class Event:
+            def model_dump(self, mode):
+                calls.append(mode)
+                return {"text": self.text}
+
+        async def stream(**_kwargs):
+            event = Event()
+            for text in ("héllo", "🌍"):
+                event.text = text
+                yield event
+            event.text = "changed"
+
+        tool_app.state.runnable = stream
+        response = client.post("/stream", json={"context": {"id": "snapshot"}})
+        expected = [{"text": "héllo"}, {"text": "🌍"}]
+        assert response.text == "".join(
+            f"id: {seq}\ndata: {json.dumps(data)}\n\n" for seq, data in enumerate(expected, 1)
+        )
+        events = client.get("/runs/snapshot/events").json()["events"]
+        assert events == [{"seq": seq, "data": data} for seq, data in enumerate(expected, 1)]
+        assert calls == ["json", "json"]
+
+    def test_replay_byte_limit_counts_the_sse_payload(self, tool_app, client):
+        payload_size = len(json.dumps({"n": 0}).encode())
+        tool_app.state.runnable = _burst
+        tool_app.state.job_store = JobStore(max_bytes=2 * payload_size)
+        client.post("/stream", json={"context": {"id": "byte-limit"}})
+        assert client.get("/runs/byte-limit/events?after=2").json()["expired"]
+        events = client.get("/runs/byte-limit/events?after=3").json()["events"]
+        assert events == [{"seq": 4, "data": {"n": 3}}, {"seq": 5, "data": {"n": 4}}]
+
     def test_a_cursor_returns_only_what_came_after_it(self, client):
         run_id = "resume-me"
         client.post("/stream", json={"x": "test input", "context": {"id": run_id}})
@@ -425,7 +462,7 @@ class _Tick(BaseModel):
     n: int
 
 
-async def _burst(**kwargs):
+async def _burst(**_kwargs):
     """Emits its whole run before a reader is ever scheduled.
 
     No awaits between yields, so the producer task drains to completion in one

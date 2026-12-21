@@ -1,7 +1,7 @@
 import asyncio
 import time
 from collections import OrderedDict
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, Callable
 from typing import Any
 
 from uuid_extensions import uuid7
@@ -92,10 +92,8 @@ class Job:
         return self.next_seq - 1
 
     def append(self, event: Any) -> None:
-        # Sizing an event means serializing it, and `/stream` serializes it
-        # again to frame it — so the byte cap costs every event a second dump.
-        # Worth it to bound memory by the thing that actually fills it, but not
-        # worth paying when the cap is off.
+        # HTTP replay passes the already encoded payload, so the byte limit
+        # and the live stream can share a single serialization.
         nbytes = _event_nbytes(event) if self._max_bytes > 0 else 0
         self.events.append((self.next_seq, event))
         self._sizes.append(nbytes)
@@ -287,6 +285,8 @@ class JobStore:
         job_id: str | None = None,
         replayable: bool = True,
         require_new: bool = False,
+        *,
+        encode_event: Callable[[Any], str] | None = None,
     ) -> tuple[str, Job]:
         """Start ``runnable`` on its own task, tracked under ``job_id``.
 
@@ -295,6 +295,8 @@ class JobStore:
         retention window: a caller retrying after a lost response must not start
         the run twice). Pass ``replayable=False`` for a consumer that reads the
         run to completion in one pass and needs no reconnection (see `Job`).
+        With ``encode_event``, readers get the encoded snapshot instead of
+        the original object, so the log need not retain its object graph.
         """
         _job_id: str = job_id if job_id is not None else uuid7(as_type="hex")  # type: ignore
         # `get_job` expires lazily, one id at a time; sweep here as well so the
@@ -311,7 +313,7 @@ class JobStore:
             max_events=self._max_events,
             max_bytes=self._max_bytes,
         )
-        task = asyncio.create_task(self._run(runnable, params, job, _job_id))
+        task = asyncio.create_task(self._run(runnable, params, job, _job_id, encode_event))
         job.task = task
         self._finished_ids.pop(_job_id, None)
         self._jobs[_job_id] = job
@@ -381,13 +383,13 @@ class JobStore:
         if not job.replayable:
             del self._jobs[job_id]
 
-    async def _run(self, runnable, params, job: Job, job_id: str):
+    async def _run(self, runnable, params, job: Job, job_id: str, encode_event):
         from ..platform._http_session import platform_http_session
 
         try:
             async with platform_http_session():
                 async for event in runnable(**params):
-                    job.append(event)
+                    job.append(encode_event(event) if encode_event is not None else event)
         finally:
             job.finish()
             self._index_finished(job_id, job)
