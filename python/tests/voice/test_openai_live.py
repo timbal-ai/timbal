@@ -2042,6 +2042,10 @@ class TestCallIntegration:
             ("Cancel my order", 550, "transferred"),
             ("Cancel that booking", 550, "transferred"),
             ("No automated line", 550, "transferred"),
+            ("No please transfer me", 600, "transferred"),
+            ("No, please transfer me", 600, "transferred"),
+            ("No por favor pásame con una persona", 600, "transferred"),
+            ("No si us plau passa'm amb algú", 600, "transferred"),
             ("Stop!", 1000, "cancelled"),
             ("¡Espera!", 1000, "cancelled"),
             ("Espera, no em passis la trucada.", 1000, "cancelled"),
@@ -2084,6 +2088,21 @@ class TestCallIntegration:
                     await s.close()
         assert outcome.result() == expected
         assert dialled == (["operator"] if expected == "transferred" else [])
+
+    @pytest.mark.parametrize("text", ["Cancel it", "Stop that", "Please cancel it", "No thanks"])
+    async def test_transfer_distinguishes_delayed_request_from_withdrawal(self, text):
+        # Same text and arrival order. Only the time of speech changes.
+        for start, expected in [(100, False), (1300, True)]:
+            s = LiveSession(FakeLiveTransport([]))
+            request = {"created_frag_idx": 0, "generation": 0, "offset_ms": 1200}
+            async with asyncio.timeout(2):
+                try:
+                    await s._dispatch(agent_tx("One moment", 1250, 1700))
+                    await s._dispatch(user(text, start, start + 500))
+                    assert s._transfer_interrupted(request) is expected
+                finally:
+                    await s._close_row("assistant")
+                    await s._close_row("user")
 
     async def test_objection_while_tool_is_pending_blocks_transfer(self, monkeypatch):
         monkeypatch.setattr(openai_live, "_GOODBYE_START_SECS", 0)

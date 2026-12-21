@@ -128,8 +128,8 @@ _BACKCHANNEL = re.compile(
 # same utterance, require a standalone command or an explicit transfer veto.
 _TRANSFER_OBJECTION = re.compile(
     r"(?:^|[,!.?…])\s*[¡¿]?(?:(?:please|por favor|si us plau)\s+)?(?:"
-    r"(?:no|never\s*mind|(?:cancel|stop)(?: it| that)?|wait|hold on|espera)(?: please)?(?=\s*(?:$|[,!.?…]))|"
-    r"no (?:thanks?|thank you|gracias|gràcies|please|por favor|si us plau)\b|"
+    r"(?:never\s*mind|(?:cancel|stop)(?: it| that)?|wait|hold on|espera)(?: please)?(?=\s*(?:$|[,!.?…]))|"
+    r"no(?:,? (?:thanks?|thank you|gracias|gràcies|please|por favor|si us plau))?(?=\s*(?:$|[!.?…]))|"
     r"(?:hold on|wait|espera) (?:a |one |just a |un )?(?:sec(?:ond)?|minute|moment|momento|segundo?|minuto?)\b|"
     r"(?:don['’]t|do not) (?:transfer|connect|put me through|send me|do (?:that|it))\b|"
     r"(?:cancel|stop) (?:the |that |this )?transfer\b|"
@@ -1900,7 +1900,14 @@ class LiveSession:
         # A short interruption ("Stop!", "Espera, ...") needn't wait for a
         # full pause. Match complete clauses, not individual ASR fragments.
         cut = request.get("prompt_frag_idx", request["created_frag_idx"])
-        tail = "".join(f.delta for f in self._fragments[cut:boundary] if f.role == "user")
+        # A request like "cancel it" may be transcribed after the backend
+        # starts. Only commands spoken since delegation can withdraw it.
+        offset = request.get("offset_ms")
+        tail = "".join(
+            f.delta
+            for f in self._fragments[cut:boundary]
+            if f.role == "user" and (not isinstance(offset, int) or f.start_ms >= offset)
+        )
         if _TRANSFER_OBJECTION.search(" ".join(tail.split())):
             return True
         return any(
