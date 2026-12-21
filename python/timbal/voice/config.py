@@ -1137,14 +1137,12 @@ class VoiceConfig(BaseModel):
     live_model: str = "gpt-live-1.2"
     """GPT-Live model: ``gpt-live-1.2`` (default) or ``gpt-live-1.1``."""
     live_voice: str = "marin"
-    """GPT-Live ``audio.output.voice``, fixed for the session. Launch set:
-    ``marin`` (default), ``cedar``, ``gleam``/``meridian`` (US), ``vesper``
-    (UK), ``quartz``/``ripple`` (AU), ``willow``/``stone`` (IE), ``delta``/
-    ``cinder`` (Southern US), ``beacon`` (PH), ``bossa``/``tempo`` (pt-BR).
-    Spanish: ``senda``/``lino`` (Spain), ``luciernaga``/``destello`` (Mexico),
-    ``calandria``/``compas``/``hornero`` (Argentina). Added with gpt-live-1.2:
-    ``tanyang``, ``bailin``, ``yaz``, ``orkun``, ``sandeul``, ``aabha``,
-    ``yomna``, ``nader``. A voice saved in the OpenAI organization (made from a
+    """GPT-Live ``audio.output.voice``, fixed for the session (default: ``marin``).
+    The playground groups the built-in voices by accent. For example, Spanish
+    has ``senda``/``lino`` (Spain), ``luciernaga``/``destello`` (Mexico) and
+    ``calandria``/``compas``/``hornero`` (Argentina). See OpenAI's
+    `voice options <https://developers.openai.com/api/docs/guides/live-conversations#voice-options>`_.
+    A voice saved in the OpenAI organization (made from a
     description with ``POST /v1/audio/voices``, or from a recording) goes by
     its id, ``voice_…``; OpenAI recommends repeating its description in
     ``live_instructions``. A voice carries an accent, so pick one that matches

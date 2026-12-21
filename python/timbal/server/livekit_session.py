@@ -91,7 +91,6 @@ from .capacity import acquire_session_slot, max_concurrent_sessions, release_ses
 from .voice import (
     build_voice_session,
     event_to_payloads,
-    merge_client_voice_overrides,
     voice_media_owned_by_platform,
 )
 
@@ -1087,12 +1086,7 @@ async def _run_livekit_session(
                     config = {**config, "direction": sip_ctx["direction"]}
                 sip_meta.update(sip_recording_meta(attrs))
                 outcome_schema = platform_outcome_schema(attrs)
-        merged = merge_client_voice_overrides(defaults, config)
-        # GPT-Live's native PCM rate. Browser hello is often 16 kHz (RNNoise);
-        # LiveKit resamples the published track to this.
-        sample_rate = 24_000 if merged.pipeline == "live" else int(merged.sample_rate)
 
-        downlink = LkPacedSource(sample_rate=sample_rate)
         session_runnable = runnable
         if caller_is_sip and isinstance(runnable, Agent):
             session_runnable = with_call_tools(
@@ -1103,12 +1097,17 @@ async def _run_livekit_session(
             session_runnable,
             defaults,
             config,
-            playback_tracker=downlink.tracker,
+            paced=True,
             call_context=sip_ctx or None,
             # From the dial only — server-minted. The data-channel hello is the
             # browser's, and a browser must not pick the thread it joins.
             parent_run_id=dial.parent_id or None,
         )
+        # GPT-Live can reject the format and fall back to cascaded at a different rate.
+        live = meta.get("pipeline") == "live"
+        downlink = LkPacedSource(sample_rate=session.audio_output.sample_rate)
+        if not live:
+            session.playback = downlink.tracker
         session_holder["s"] = session
         if call_control_holder["c"] is not None:
             session.call_control = call_control_holder["c"].outcome_control(outcome_schema)
@@ -1164,8 +1163,8 @@ async def _run_livekit_session(
             # we pick it up here instead of ending the session's audio_in.
             while True:
                 remote = await mic_tracks.get()
-                stream_kwargs: dict[str, Any] = {"sample_rate": sample_rate, "num_channels": 1}
-                if merged.pipeline == "live":
+                stream_kwargs: dict[str, Any] = {"sample_rate": session.audio_input.sample_rate, "num_channels": 1}
+                if live:
                     # GPT-Live's own frames are 100 ms; 10 ms LiveKit ticks
                     # never produced an input transcript in the playground.
                     stream_kwargs["frame_size_ms"] = 100
@@ -1216,6 +1215,11 @@ async def _run_livekit_session(
         # The media steps are also bounded: this task ending is what frees the
         # slot. ``guard.finish`` is not — a single-session box drains its
         # recording uploads there before it exits.
+        # A SIP session may already have a paid socket when publishing the
+        # agent track fails, before run() can take ownership of its cleanup.
+        if caller_is_sip and (session := session_holder.get("s")) is not None:
+            with contextlib.suppress(BaseException):
+                await _bounded_teardown_step("session", session.close())
         if downlink is not None:
             with contextlib.suppress(BaseException):
                 await _bounded_teardown_step("downlink", downlink.aclose())

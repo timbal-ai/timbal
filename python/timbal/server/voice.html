@@ -141,7 +141,8 @@
     min-width: 0;
     word-break: break-word;
   }
-  .panel select {
+  .panel select,
+  .live-voice-slot select {
     width: 100%;
     min-width: 0;
     font: inherit;
@@ -154,7 +155,8 @@
     outline: none;
     cursor: pointer;
   }
-  .panel select:focus {
+  .panel select:focus,
+  .live-voice-slot select:focus {
     border-color: var(--primary);
     box-shadow: 0 0 0 3px rgba(0,0,0,.07);
   }
@@ -170,6 +172,7 @@
     accent-color: var(--primary);
     cursor: pointer;
   }
+  .live-voice-slot input,
   .panel input[type="text"],
   .panel input[type="password"],
   .panel input[type="number"],
@@ -186,6 +189,7 @@
     outline: none;
   }
   .panel textarea { resize: vertical; min-height: 4.5rem; line-height: 1.35; }
+  .live-voice-slot input:focus,
   .panel input[type="text"]:focus,
   .panel input[type="password"]:focus,
   .panel input[type="number"]:focus,
@@ -257,7 +261,7 @@
     .shell { max-height: none; height: auto; }
     .layout { flex-direction: column; overflow: visible; }
     .panel { flex: none; width: auto; overflow: visible; }
-    .card { order: -1; min-height: 60dvh; }
+    .layout .card { order: -1; min-height: 60dvh; }
     .panel-note { margin-top: 0; }
   }
   /* The session panel's natural height overflows a laptop screen, and a
@@ -575,6 +579,23 @@
     justify-content: space-between;
     gap: 0.65rem;
   }
+  .live-voice-slot:empty { display: none; }
+  .live-voice-slot {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    gap: 0.5rem;
+    flex: 1 1 10rem;
+    min-width: 0;
+  }
+  .live-voice-slot select { height: 2.5rem; }
+  .foot-row--top:has(#live-voice-select) {
+    flex-wrap: wrap;
+    align-items: flex-end;
+  }
+  .foot-row--top:has(#live-voice-select) .foot-status {
+    flex-basis: 100%;
+    overflow-wrap: anywhere;
+  }
   .foot-status {
     display: flex;
     align-items: flex-start;
@@ -782,7 +803,7 @@
 
     <main id="card" class="card">
       <div class="transcript-wrap">
-        <div id="voice-empty">
+        <div id="voice-empty" hidden>
           <p class="empty-title">Listening</p>
           <p class="empty-sub">Speak normally. Transcripts, tool calls, and replies show up here.</p>
         </div>
@@ -797,6 +818,7 @@
               <span id="foot-status-detail" class="foot-status-detail">Connecting…</span>
             </div>
           </div>
+          <div class="live-voice-slot"></div>
           <div class="foot-actions">
             <button type="button" id="btn-reconnect" class="primary">Reload page</button>
             <button type="button" id="btn-session" class="btn-session" data-mode="start" aria-label="Start session" title="Start a new voice session">
@@ -813,7 +835,7 @@
       <div class="mic-row">
         <label class="field">
           <span class="field-label">Microphone</span>
-          <select id="mic-select" aria-label="Microphone"><option value="">Loading devices…</option></select>
+          <select id="mic-select" aria-label="Microphone"><option value="">Default microphone</option></select>
         </label>
         <div id="mic-viz" class="mic-viz" aria-hidden="true">
           <div class="mic-bar"></div><div class="mic-bar"></div><div class="mic-bar"></div><div class="mic-bar"></div><div class="mic-bar"></div>
@@ -907,14 +929,25 @@
         <section class="panel-section" id="live-section" aria-label="GPT-Live">
           <h3 class="panel-section-title">GPT-Live</h3>
           <div class="panel-grid">
-            <label class="field">
-              <span class="field-label">Voice</span>
-              <select id="live-voice-select" aria-label="GPT-Live voice" data-vc="live_voice"
+            <label class="field field-wide">
+              <span class="field-label" id="live-voice-label">GPT-Live voice</span>
+              <!-- API names: https://developers.openai.com/api/reference/resources/live/methods/create/
+                   Accents: https://developers.openai.com/api/docs/guides/live-conversations#voice-options -->
+              <select id="live-voice-select" aria-label="GPT-Live voice"
                       title="audio.output.voice — fixed for the session (change = next Start). A voice carries an accent: pick one that matches the language (Spanish from Spain: Senda / Lino). The language itself is set by the prompt, not the voice.">
                 <option value="">Server default</option>
-                <optgroup label="General">
-                  <option value="marin">Marin</option>
-                  <option value="cedar">Cedar</option>
+                <optgroup label="Spanish · Spain">
+                  <option value="senda">Senda · feminine</option>
+                  <option value="lino">Lino · masculine</option>
+                </optgroup>
+                <optgroup label="Spanish · Mexico">
+                  <option value="luciernaga">Luciérnaga · feminine</option>
+                  <option value="destello">Destello · masculine</option>
+                </optgroup>
+                <optgroup label="Spanish · Argentina">
+                  <option value="calandria">Calandria · feminine</option>
+                  <option value="compas">Compás · masculine</option>
+                  <option value="hornero">Hornero · masculine</option>
                 </optgroup>
                 <optgroup label="English · North American">
                   <option value="gleam">Gleam · feminine</option>
@@ -925,6 +958,7 @@
                   <option value="cinder">Cinder · masculine</option>
                 </optgroup>
                 <optgroup label="English · British">
+                  <option value="halo">Halo · feminine</option>
                   <option value="vesper">Vesper · masculine</option>
                 </optgroup>
                 <optgroup label="English · Irish">
@@ -932,38 +966,63 @@
                   <option value="stone">Stone · masculine</option>
                 </optgroup>
                 <optgroup label="English · Australian">
+                  <option value="pearl">Pearl · feminine</option>
                   <option value="quartz">Quartz · feminine</option>
                   <option value="ripple">Ripple · masculine</option>
                 </optgroup>
                 <optgroup label="English · Filipino">
                   <option value="beacon">Beacon · masculine</option>
                 </optgroup>
+                <optgroup label="English · Indian">
+                  <option value="aabha">Aabha · feminine</option>
+                </optgroup>
+                <optgroup label="Arabic · Egyptian">
+                  <option value="yomna">Yomna · feminine</option>
+                  <option value="nader">Nader · masculine</option>
+                </optgroup>
+                <optgroup label="French">
+                  <option value="brise">Brise · feminine</option>
+                  <option value="sillage">Sillage · masculine</option>
+                </optgroup>
+                <optgroup label="German">
+                  <option value="nuri">Nuri · feminine</option>
+                  <option value="juni">Juni · feminine</option>
+                  <option value="flitz">Flitz · masculine</option>
+                </optgroup>
+                <optgroup label="Hindi">
+                  <option value="nira">Nira · feminine</option>
+                </optgroup>
+                <optgroup label="Japanese">
+                  <option value="harema">Harema · feminine</option>
+                  <option value="shida">Shida · masculine</option>
+                </optgroup>
+                <optgroup label="Korean">
+                  <option value="noeul">Noeul · feminine</option>
+                  <option value="sandeul">Sandeul · masculine</option>
+                </optgroup>
+                <optgroup label="Mandarin Chinese">
+                  <option value="bailin">Bailin · feminine</option>
+                  <option value="tanyang">Tanyang · masculine</option>
+                </optgroup>
                 <optgroup label="Portuguese · Brazilian">
                   <option value="bossa">Bossa · feminine</option>
                   <option value="tempo">Tempo · masculine</option>
                 </optgroup>
-                <optgroup label="Spanish · Spain">
-                  <option value="senda">Senda · feminine</option>
-                  <option value="lino">Lino · masculine</option>
+                <optgroup label="Turkish">
+                  <option value="yaz">Yaz · feminine</option>
+                  <option value="orkun">Orkun · masculine</option>
                 </optgroup>
-                <optgroup label="Spanish · Mexican">
-                  <option value="luciernaga">Luciérnaga</option>
-                  <option value="destello">Destello</option>
-                </optgroup>
-                <optgroup label="Spanish · Argentine">
-                  <option value="calandria">Calandria</option>
-                  <option value="compas">Compás</option>
-                  <option value="hornero">Hornero</option>
-                </optgroup>
-                <optgroup label="More · gpt-live-1.2">
-                  <option value="tanyang">Tanyang</option>
-                  <option value="bailin">Bailin</option>
-                  <option value="yaz">Yaz</option>
-                  <option value="orkun">Orkun</option>
-                  <option value="sandeul">Sandeul</option>
-                  <option value="aabha">Aabha</option>
-                  <option value="yomna">Yomna</option>
-                  <option value="nader">Nader</option>
+                <optgroup label="General">
+                  <option value="marin">Marin</option>
+                  <option value="cedar">Cedar</option>
+                  <option value="alloy">Alloy</option>
+                  <option value="ash">Ash</option>
+                  <option value="ballad">Ballad</option>
+                  <option value="coral">Coral</option>
+                  <option value="echo">Echo</option>
+                  <option value="sage">Sage</option>
+                  <option value="shimmer">Shimmer</option>
+                  <option value="verse">Verse</option>
                 </optgroup>
                 <option value="custom">Custom voice…</option>
               </select>
@@ -972,7 +1031,8 @@
               <span class="field-label">Language</span>
               <select id="live-language-select" aria-label="GPT-Live language"
                       title="Becomes a prompt rule ('Speak Spanish unless the user asks to switch', plus the variety for a regional pick) and the opener is spoken in it — GPT-Live has no language parameter. Auto = the model follows the caller.">
-                <option value="">Auto (follow the caller)</option>
+                <option value="">Server default</option>
+                <option value="follow">Auto (follow the caller)</option>
                 <option value="en">English</option>
                 <option value="en-US">English · United States</option>
                 <option value="en-GB">English · United Kingdom</option>
@@ -1312,7 +1372,7 @@ const SAMPLE_RATE = 16000;
 const LIVE_SAMPLE_RATE = 24000;
 /** Capture rate for the next session: 24 kHz when GPT-Live is picked, else 16 kHz. */
 function captureRate() {
-  return document.getElementById('pipeline-select').value === 'live' ? LIVE_SAMPLE_RATE : SAMPLE_RATE;
+  return nextCallIsLive() ? LIVE_SAMPLE_RATE : SAMPLE_RATE;
 }
 // Flux wants ~80ms frames; Nova/Scribe are fine at the same cadence.
 const CHUNK_MS = 80;
@@ -1354,11 +1414,10 @@ tdSelect.onchange = () => {
 };
 
 // --- Voice-config overrides -------------------------------------------------
-// Every control below maps onto a VoiceConfig key the server lets a client
-// set (CLIENT_SETTABLE_VOICE_FIELDS). They are sent in the session hello and
-// applied on the next Start; '' / empty always means "defer to the server's
-// voice_config", never "clear it" — the one exception is the explicit 'off'
-// option on nested blocks, which sends '' so the server drops its default.
+// These controls map onto VoiceConfig keys the server lets a client set.
+// They are sent in the session hello and applied on the next Start.
+// Empty means "defer to the server's voice_config", never "clear it" — except
+// for the explicit 'off' option on nested blocks, which sends '' to clear it.
 
 /** Restore an input/select from localStorage under `key` and save it on every change (`onChange` runs after each save). */
 function persist(el, key, onChange) {
@@ -1588,6 +1647,7 @@ function declaredLabel(v) {
 }
 function applyDeclaredVoiceConfig(vc) {
   declaredVoiceConfig = vc && typeof vc === 'object' ? { ...vc } : null;
+  syncPipelineFields();
   // A bare string is the agent's shorthand for {text: …}; '' declares silence.
   for (const k of ['greeting', 'outbound_greeting']) {
     if (declaredVoiceConfig && typeof declaredVoiceConfig[k] === 'string') {
@@ -1702,23 +1762,36 @@ syncNsForTransport();
 const pipelineSelect = document.getElementById('pipeline-select');
 const PIPELINE_STORAGE_KEY = 'timbal-voice-pipeline';
 pipelineSelect.value = localStorage.getItem(PIPELINE_STORAGE_KEY) || '';
+function nextCallIsLive() {
+  return (pipelineSelect.value || declaredVoiceConfig?.pipeline) === 'live';
+}
 // What the *server* said it built (session_started.pipeline). The dropdown is
 // only a request: "Server default" resolves to whatever the agent's
 // voice_config says, and live falls back to cascaded on an unsupported audio
 // format. Transcript/caption behaviour must follow the answer, not the ask.
 let sessionPipeline = null;
 function isLivePipeline() {
-  return (sessionPipeline ?? pipelineSelect.value) === 'live';
+  return sessionPipeline === null ? nextCallIsLive() : sessionPipeline === 'live';
 }
 /** GPT-Live owns STT, TTS and turn-taking: grey out the cascaded-only knobs,
  *  and the GPT-Live knobs when the cascaded pipeline is selected. */
-function syncCascadedFieldsForPipeline() {
-  const live = pipelineSelect.value === 'live';
+function syncPipelineFields() {
+  const live = nextCallIsLive();
+  // Keep one picker (including its saved selection and custom ID) across pipeline and target changes.
+  const host = document.querySelector(live ? '.live-voice-slot' : '#live-section .panel-grid');
+  const voiceField = liveVoiceSelect.closest('.field');
+  if (voiceField.parentElement !== host) host.prepend(voiceField, liveVoiceCustomField);
+  const voice = declaredVoiceConfig?.live_voice;
+  const label = typeof voice === 'string' && voice.startsWith('voice_') ? 'saved voice' : voice;
+  liveVoiceSelect.options[0].textContent = label ? `Server default · ${label}` : 'Server default';
+  const language = declaredVoiceConfig?.reply_language || declaredVoiceConfig?.language;
+  liveLanguageSelect.options[0].textContent = language ? `Server default · ${language}` : 'Server default';
   for (const id of ['stt-select', 'stt-model-input', 'td-select', 'tts-select', 'tts-model-select', 'vad-select', 'voice-input',
                     'language-input', 'stt-extra-input', 'tts-extra-input', 'turn-timeout', 'turn-fallback-select', 'turn-fallback-text']) {
     const el = document.getElementById(id);
     if (!el) continue;
-    el.disabled = live;
+    el.disabled = live || (id === 'tts-model-select' && el.options.length === 1)
+      || (id === 'turn-fallback-text' && turnFallbackSelect.value !== 'custom');
     const field = el.closest('.field');
     if (field) field.style.opacity = live ? '0.45' : '';
   }
@@ -1756,9 +1829,8 @@ function liveVoiceValue() {
 }
 pipelineSelect.onchange = () => {
   localStorage.setItem(PIPELINE_STORAGE_KEY, pipelineSelect.value);
-  syncCascadedFieldsForPipeline();
+  syncPipelineFields();
 };
-syncCascadedFieldsForPipeline();
 
 const sttSelect = document.getElementById('stt-select');
 const STT_STORAGE_KEY = 'timbal-voice-stt-provider';
@@ -2104,6 +2176,7 @@ async function startThinkingSound() {
 
 function setSessionButton(mode) {
   const start = mode === 'start';
+  document.getElementById('live-voice-label').textContent = start ? 'GPT-Live voice' : 'GPT-Live voice · next call';
   btnSession.dataset.mode = start ? 'start' : 'stop';
   btnSession.disabled = false;
   btnSession.setAttribute('aria-label', start ? 'Start session' : 'End session');
@@ -2748,15 +2821,18 @@ function sessionConfigPayload() {
   if (ttsSelect.value) cfg.tts_provider = ttsSelect.value;
   if (ttsModelSelect.value) cfg.tts_model = ttsModelSelect.value;
   if (sttModelInput.value.trim()) cfg.stt_model = sttModelInput.value.trim();
-  // On GPT-Live the STT/TTS language box is greyed out and ignored — the
-  // section's own picker decides (Auto = no rule at all).
-  if (pipelineSelect.value !== 'live' && languageInput.value.trim()) cfg.language = languageInput.value.trim();
+  const language = languageInput.value.trim();
+  if (language && !nextCallIsLive()) {
+    // Without target metadata the server may still choose live. Don't let a
+    // saved STT hint pin its replies when the live picker says "Server default".
+    if (pipelineSelect.value || declaredVoiceConfig?.pipeline) cfg.language = language;
+    else cfg.cascaded_language = language;
+  }
   if (voiceInput.value.trim()) cfg.voice = voiceInput.value.trim();
   if (pipelineSelect.value !== 'cascaded') {
-    // "Server default" may resolve to live on the agent side, so these travel
-    // unless cascaded is explicit (cascaded ignores live_*). The GPT-Live
-    // language picker wins over the STT/TTS code when set.
-    if (liveLanguageSelect.value) cfg.language = liveLanguageSelect.value;
+    // Even an explicit live request may fall back to cascaded. Only the live
+    // pipeline should see this reply policy (a language tag or "follow").
+    if (liveLanguageSelect.value) cfg.live_language = liveLanguageSelect.value;
     if (liveVoiceValue()) cfg.live_voice = liveVoiceValue();
     if (liveEagernessSelect.value) cfg.live_speech_eagerness = liveEagernessSelect.value;
     if (liveInstructionsInput.value.trim()) cfg.live_instructions = liveInstructionsInput.value.trim();
@@ -3735,7 +3811,10 @@ async function initStandalone() {
 applyMeta(EMBEDDED ? META : null);
 setSessionButton('start');
 cardEl.classList.add('card--inactive');
-if (EMBEDDED) {
+if (EMBEDDED && nextCallIsLive()) {
+  // GPT-Live fixes the voice at startup. Let the caller choose before opening the microphone.
+  setConn('ended', 'Ready', 'Choose a voice, then press Start.');
+} else if (EMBEDDED) {
   setConn('connecting', 'Getting ready', 'Microphone and server connection…');
   // Auto-start on load — no idle play click. Start remains after Stop for a new session.
   void startSession();

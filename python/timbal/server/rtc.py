@@ -55,7 +55,6 @@ from .voice import (
     client_call_context,
     client_parent_run_id,
     event_to_payloads,
-    merge_client_voice_overrides,
 )
 
 logger = structlog.get_logger("timbal.server.rtc")
@@ -312,18 +311,18 @@ async def voice_rtc(request: Request) -> JSONResponse:
     pc: Any = None
     try:
         defaults = getattr(request.app.state, "voice_config", None) or VoiceConfig()
-        merged = merge_client_voice_overrides(defaults, config)
-        sample_rate = 24_000 if merged.pipeline == "live" else int(merged.sample_rate)
-
-        downlink = PcmQueueTrack(sample_rate=sample_rate)
         session, meta = build_voice_session(
             runnable,
             defaults,
             config,
-            playback_tracker=PacedPlaybackTracker(downlink),
+            paced=True,
             call_context=client_call_context(config),
             parent_run_id=client_parent_run_id(config),
         )
+        # Only a successful live build selects 24 kHz; a fallback keeps the configured rate.
+        downlink = PcmQueueTrack(sample_rate=session.audio_output.sample_rate)
+        if meta.get("pipeline") != "live":
+            session.playback = PacedPlaybackTracker(downlink)
         meta = {"playback_acks": "native", "transport": "webrtc", **meta}
         session.recording_meta = meta
 
@@ -448,7 +447,7 @@ async def voice_rtc(request: Request) -> JSONResponse:
                     await pc.close()
                 _pcs.discard(pc)
                 return
-            mic_pcm = track_to_pcm(mic_track, sample_rate=sample_rate)
+            mic_pcm = track_to_pcm(mic_track, sample_rate=session.audio_input.sample_rate)
             try:
                 async with aclosing(session.run(mic_pcm)) as events:
                     async for event in events:

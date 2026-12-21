@@ -366,9 +366,10 @@ CLIENT_SETTABLE_VOICE_FIELDS = frozenset(
     }
 )
 
-#: Hello keys the transport reads directly — not ``VoiceConfig`` fields, so
-#: they must not be logged as "ignored" by the override merge.
-_HELLO_TRANSPORT_KEYS = frozenset({"turn_detector", "call_context", "parent_id", "direction"})
+#: Transport keys and pipeline-specific aliases, not ``VoiceConfig`` fields.
+_HELLO_ONLY_KEYS = frozenset(
+    {"turn_detector", "call_context", "parent_id", "direction", "live_language", "cascaded_language"}
+)
 
 
 def client_call_direction(config: dict[str, Any]) -> str | None:
@@ -618,6 +619,15 @@ def merge_client_voice_overrides(server_defaults: VoiceConfig, client: dict[str,
     updates = omit_empty_voice_blocks(
         {k: v for k, v in client.items() if k in CLIENT_SETTABLE_VOICE_FIELDS and v is not None}
     )
+    # Resolve the playground's pickers before the usual language validation.
+    # A fallback re-merges the original hello as cascaded, without the live
+    # reply pin (or "follow"). Direct clients can still use the unscoped keys.
+    if updates.get("pipeline", server_defaults.pipeline) == "live":
+        picker, language_field = "live_language", "reply_language"
+    else:
+        picker, language_field = "cascaded_language", "language"
+    if language_field in CLIENT_SETTABLE_VOICE_FIELDS and client.get(picker) is not None:
+        updates[language_field] = client[picker]
     if "tool_beat_secs" in updates:
         # model_copy below deliberately skips validation. Telephony parameters
         # arrive as strings; accept numeric strings but retain the operator's
@@ -667,13 +677,10 @@ def merge_client_voice_overrides(server_defaults: VoiceConfig, client: dict[str,
             # Studio's unselected picker may send "". A blank/malformed
             # override must not erase a working Agent/operator voice.
             updates.pop("voice")
-    # ``turn_detector``, ``call_context``, ``parent_id`` and ``direction`` are
-    # read straight off the hello by the transport, not through VoiceConfig —
-    # reporting them as ignored would be a lie in both directions.
     ignored = sorted(
         k
         for k, v in client.items()
-        if v is not None and k not in CLIENT_SETTABLE_VOICE_FIELDS and k not in _HELLO_TRANSPORT_KEYS
+        if v is not None and k not in CLIENT_SETTABLE_VOICE_FIELDS and k not in _HELLO_ONLY_KEYS
     )
     if ignored:
         logger.info("voice_client_config_ignored", keys=ignored)
@@ -1199,6 +1206,7 @@ def build_voice_session(
     client_config: dict[str, Any],
     *,
     playback_tracker: Any = None,
+    paced: bool = False,
     call_context: dict[str, Any] | None = None,
     parent_run_id: str | None = None,
 ) -> tuple[Any, dict[str, Any]]:
@@ -1207,7 +1215,9 @@ def build_voice_session(
     Transport-agnostic: the WebSocket handler and the WebRTC route both call
     this with their own client config dict. ``playback_tracker`` lets a paced
     transport substitute its own position source for the default
-    client-acked estimate. ``call_context`` is per-call identity (``rep_id``,
+    client-acked estimate. Use ``paced=True`` when the tracker needs the
+    resolved session rate and will be attached before playback starts.
+    ``call_context`` is per-call identity (``rep_id``,
     ``from``, …) that a callable ``system_prompt`` reads off the session bag —
     deliberately separate from ``client_config``, which is voice knobs only.
     ``parent_run_id`` is the run this call continues (text → voice): session
@@ -1237,7 +1247,7 @@ def build_voice_session(
                 client_config,
                 call_context=call_context,
                 parent_run_id=parent_run_id,
-                playback_tracker=playback_tracker,
+                paced=paced or playback_tracker is not None,
             )
         except ValueError as e:
             # Unsupported audio format for GPT-Live (PCM is 16/24 kHz only): fall
@@ -1791,7 +1801,7 @@ def _build_live_session(
     *,
     call_context: dict[str, Any] | None,
     parent_run_id: str | None,
-    playback_tracker: Any = None,
+    paced: bool,
 ) -> tuple[Any, dict[str, Any]]:
     """``pipeline="live"``: GPT-Live full duplex, the Agent answers delegations.
 
@@ -1834,7 +1844,6 @@ def _build_live_session(
     # drop_silence is a WS bandwidth trick; a paced track needs the 1x stream
     # including zeros or the source underruns into digital silence and the
     # browser plays nothing.
-    paced = playback_tracker is not None
     rate = 24_000 if paced else int(merged.sample_rate)
     live_instructions = live_instructions_for(runnable, merged)
     eagerness = merged.live_speech_eagerness
