@@ -388,8 +388,10 @@ class _AgentTurn:
             return prompt
         if getattr(self.run_context, "modality", None) != "voice":
             return prompt
-        context = getattr(self.run_context, "call_context", None)
-        if not isinstance(context, dict) or not context.get("reply_language"):
+        # A caller's call_context can contain a business field named reply_language.
+        # Only the media host's separate, per-turn setting controls the reply.
+        raw_policy = getattr(self.run_context, "voice_reply_language", None)
+        if raw_policy is None:
             return prompt
 
         # The host speaks a root agent's replies or a workflow's agent steps.
@@ -409,7 +411,7 @@ class _AgentTurn:
         from ..voice.language import parse_reply_language, with_reply_language
 
         try:
-            policy = parse_reply_language(context["reply_language"])
+            policy = parse_reply_language(raw_policy)
         except (TypeError, ValueError):
             return prompt
         if policy is None:
