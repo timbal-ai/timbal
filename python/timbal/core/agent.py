@@ -383,15 +383,28 @@ class _AgentTurn:
     def model_system_prompt(self) -> str | SystemPrompt | None:
         """Apply the media host's reply policy to this request, after any prompt refresh."""
         prompt = self.system_prompt
-        # A local VoiceSession already composed the prompt. A remote media
-        # host runs only the speaking agent's root turn over HTTP.
-        if self.span.parent_call_id is not None or CURRENT_VOICE_SESSION.get() is not None:
+        # A local VoiceSession already composed the prompt.
+        if CURRENT_VOICE_SESSION.get() is not None:
             return prompt
         if getattr(self.run_context, "modality", None) != "voice":
             return prompt
         context = getattr(self.run_context, "call_context", None)
         if not isinstance(context, dict) or not context.get("reply_language"):
             return prompt
+
+        # The host speaks a root agent's replies or a workflow's agent steps.
+        # A workflow called as a tool also has steps, so check the whole path.
+        if self.span.parent_call_id is not None:
+            from .workflow import Workflow
+
+            span = self.span
+            while span.parent_call_id is not None:
+                parent = self.run_context.parent_of(span)
+                if parent is None or not isinstance(parent.runnable, Workflow):
+                    return prompt
+                if parent.runnable._steps.get(span.runnable.name) is not span.runnable:
+                    return prompt
+                span = parent
 
         from ..voice.language import parse_reply_language, with_reply_language
 
