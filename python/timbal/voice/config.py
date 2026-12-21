@@ -1134,22 +1134,35 @@ class VoiceConfig(BaseModel):
     ``"live"``: OpenAI GPT-Live full-duplex voice with the Agent as the
     delegation backend (:class:`~timbal.voice.openai_live.LiveSession`) — STT,
     TTS and turn-detection settings are ignored; requires ``OPENAI_API_KEY``."""
-    live_model: str = "gpt-live-1"
+    live_model: str = "gpt-live-1.2"
+    """GPT-Live model: ``gpt-live-1.2`` (default) or ``gpt-live-1.1``."""
     live_voice: str = "marin"
     """GPT-Live ``audio.output.voice``, fixed for the session. Launch set:
     ``marin`` (default), ``cedar``, ``gleam``/``meridian`` (US), ``vesper``
     (UK), ``quartz``/``ripple`` (AU), ``willow``/``stone`` (IE), ``delta``/
-    ``cinder`` (Southern US), ``beacon`` (PH), ``bossa``/``tempo`` (pt-BR);
-    custom voices by name. A voice is a speaking style — the *language* is a
-    prompt rule (``language`` below). Separate from ``voice`` (TTS voice id)."""
+    ``cinder`` (Southern US), ``beacon`` (PH), ``bossa``/``tempo`` (pt-BR).
+    Spanish: ``senda``/``lino`` (Spain), ``luciernaga``/``destello`` (Mexico),
+    ``calandria``/``compas``/``hornero`` (Argentina). Added with gpt-live-1.2:
+    ``tanyang``, ``bailin``, ``yaz``, ``orkun``, ``sandeul``, ``aabha``,
+    ``yomna``, ``nader``. Custom voices by name. A voice carries an accent, so
+    pick one that matches ``language``: the *language* itself is a prompt rule
+    (``language`` below). Separate from ``voice`` (TTS voice id)."""
+    live_speech_eagerness: Literal["low", "medium", "high"] | None = None
+    """GPT-Live ``speech_eagerness``, fixed for the session: how readily the
+    model starts a reply in a pause. ``low`` gives the caller more time to
+    finish a thought, ``high`` answers sooner and may cut in on a pause. None
+    leaves the service default (``medium``)."""
     live_instructions: str | None = None
     """``session.instructions`` for the *voice* model (≤16k tokens): role,
     pace, backchannel / interruption policy, when to delegate. None → the
     recommended skeleton with a delegation policy built from the Agent's
     tools (:func:`timbal.server.voice.default_live_instructions`). ``language``
-    appends "Speak <Language> unless the user asks to switch" either way. The
-    Agent keeps its own full system prompt — gpt-live-1 has no speed,
-    temperature or language parameter."""
+    (or ``reply_language``) appends "Speak <Language> unless the user asks to
+    switch" either way, and a regional tag names the variety too (``es-ES`` →
+    the accent and vocabulary of Spain): GPT-Live takes its accent from the
+    voice and from how the instructions read, and has no language, speed or
+    temperature parameter. Write the instructions in the language the model
+    should speak. The Agent keeps its own full system prompt."""
     stt_provider: str = "deepgram"
     """Deepgram Flux (``DEEPGRAM_API_KEY``), which owns end-of-turn detection.
     Without that key a session falls back to ElevenLabs Scribe. Also supports

@@ -28,8 +28,9 @@ from timbal.voice import (
     TranscriptEntry,
     TranscriptPartial,
     TurnMetricsEvent,
+    openai_live,
 )
-from timbal.voice.openai_live import OpenAILiveClient, split_for_append
+from timbal.voice.openai_live import OpenAILiveClient, default_delegation_prompt, split_for_append
 
 SILENCE = b"\x00" * 4800
 SPEECH = b"\x01\x02" * 2400
@@ -560,6 +561,7 @@ class TestStaleResults:
         script = [
             user(" weather in Barcelona", 1000, 1600),
             delegation("d1", 1600),
+            0.05,  # the prompt is cut here: what follows was not in it
             # Caller changes their mind while the backend works.
             user(" actually forget that, book me a table for two tonight", 3000, 5000),
             0.05,
@@ -568,7 +570,8 @@ class TestStaleResults:
             CLOSED,
         ]
         t = _ReleasingTransport(script, gate)
-        events = await _collect(LiveSession(t, on_delegation=slow))
+        # No settle wait: the script delivers in one burst what a call spreads over seconds.
+        events = await _collect(LiveSession(t, on_delegation=slow, delegation_settle_ms=0))
         assert not t.commands("session.commentary.append")
         th = t.commands("session.thinking.append")
         assert len(th) == 1 and th[0]["delegation_id"] == "d1"
@@ -609,6 +612,7 @@ class TestStaleResults:
 
         script = [
             delegation("d1", 1000),
+            0.05,
             user(" never mind, different question entirely", 2000, 3500),
             0.05,
             "<release>",
@@ -616,7 +620,7 @@ class TestStaleResults:
             CLOSED,
         ]
         t = _ReleasingTransport(script, gate)
-        events = await _collect(LiveSession(t, on_delegation=slow, stale_policy="drop"))
+        events = await _collect(LiveSession(t, on_delegation=slow, stale_policy="drop", delegation_settle_ms=0))
         assert not t.commands("session.commentary.append") and not t.commands("session.thinking.append")
         res = [e for e in events if isinstance(e, DelegationResult)][0]
         assert res.stale is True and res.spoken is False
@@ -982,7 +986,7 @@ class TestRecordingAndSessionRun:
         trace = InMemoryTracingProvider._storage[s.session_run_id]
         root = trace.get(trace._root_call_id)
         assert root.path == "voice_live_session"
-        assert root.usage["openai/gpt-live-1:seconds"] == 20
+        assert root.usage["openai/gpt-live-1.2:seconds"] == 20
         summary = root.metadata["voice_live_session"]
         assert summary["session_id"] == s.session_id and summary["live_session_id"] == "live_test"
         assert summary["usage_seconds"] == 20.0 and summary["recording"]["file"] == rec.audio_path.name
@@ -1027,7 +1031,7 @@ class TestClientConfig:
         c = OpenAILiveClient(api_key="k", instructions="Be terse.")
         cfg = c.session_config()
         assert cfg == {
-            "model": "gpt-live-1",
+            "model": "gpt-live-1.2",
             "audio": {"format": {"type": "audio/pcm", "rate": 24000}, "output": {"voice": "marin"}},
             "instructions": "Be terse.",
             "delegation": {"type": "client"},
@@ -1078,3 +1082,493 @@ class TestClientConfig:
         chunks = split_for_append("A. " * 800, max_chars=100)
         assert all(len(c) <= 100 for c in chunks) and "".join(c.replace(" ", "") for c in chunks) == "A." * 800
         assert split_for_append("x" * 250, max_chars=100) == ["x" * 100, "x" * 100, "x" * 50]
+
+
+class _SeedingTransport(FakeLiveTransport):
+    """A transport that can carry startup history, like :class:`OpenAILiveClient`."""
+
+    def __init__(self, script, **kw):
+        super().__init__(script, **kw)
+        self.startup_input: list[dict] = []
+
+    def add_startup_input(self, items):
+        assert not self.connected
+        self.startup_input = [*items, *self.startup_input]
+        return True
+
+
+class TestOverlappingSpeech:
+    """Both speakers talk at once: fragments arrive interleaved, the session clock says who said what."""
+
+    # The caller adds to their request while the assistant says it is checking.
+    OVERLAP = [
+        user(" Dime el estado", 1000, 1600),
+        user(" de mi pedido mil dos", 1600, 2600),
+        delegation("d1", 2700),
+        agent_tx(" A ver, un moment", 2900, 3500),
+        user(" Y", 3300, 3400),
+        agent_tx("ito,", 3500, 3700),
+        user(" ya que estás,", 3400, 3900),
+        agent_tx(" ahora lo miro.", 3700, 4300),
+        user(" dime el horario", 3900, 4600),
+    ]
+
+    async def test_prompt_has_one_line_per_speaker_row_not_per_arrival(self):
+        t = FakeLiveTransport([*self.OVERLAP, "<hold>", CLOSED])
+        s = LiveSession(t, on_delegation=None, delegation_settle_ms=0)
+        s._last_delegation_fragment_idx = 2  # what the first delegation's prompt already held
+
+        async def drive():
+            async for ev in s.run(_mic()):
+                if isinstance(ev, TranscriptPartial) and ev.text.endswith("horario"):
+                    rows = s.transcript_since_last_delegation()
+                    prompt = default_delegation_prompt(s, "d2")
+                    t.release()
+                    return rows, prompt
+
+        rows, prompt = await asyncio.wait_for(drive(), 5)
+        assert [(r.role, r.delta) for r in rows] == [
+            ("assistant", "A ver, un momentito, ahora lo miro."),
+            ("user", "Y ya que estás, dime el horario"),
+        ]
+        assert (
+            "assistant: A ver, un momentito, ahora lo miro.\nuser (speaking over the other): Y ya que estás," in prompt
+        )
+        # Never the arrival order, which cut both sentences in pieces.
+        assert "un moment\n" not in prompt and "user: Y\n" not in prompt
+
+    async def test_a_mark_that_heads_the_next_fragment_gets_its_space_back(self):
+        """Seen on gpt-live-1.2: "Hola" / " ," / "quería" read "Hola ,quería" in the transcript."""
+        t = FakeLiveTransport(
+            [user(" Hola", 1000, 1200), user(" ,", 1200, 1400), user("quería el pedido", 1400, 2200), "<hold>", CLOSED]
+        )
+        s = LiveSession(t, on_delegation=None)
+
+        async def drive():
+            async for ev in s.run(_mic()):
+                if isinstance(ev, TranscriptPartial) and ev.text.endswith("pedido"):
+                    t.release()
+                    return ev.text, default_delegation_prompt(s, "d1")
+
+        partial, prompt = await asyncio.wait_for(drive(), 5)
+        assert partial == "Hola, quería el pedido"
+        assert "user: Hola, quería el pedido" in prompt
+        assert openai_live._tidy_row_text("Vale ,¿y mañana ?") == "Vale, ¿y mañana?"
+        assert openai_live._tidy_row_text("sube un 1 .5 por ciento") == "sube un 1.5 por ciento"
+
+    async def test_rows_of_different_generations_never_merge(self):
+        s = LiveSession(FakeLiveTransport([CLOSED]), on_delegation=None)
+        frag = openai_live.TranscriptFragment
+        rows = s._timeline_rows(
+            [
+                frag(role="user", delta=" before the drop", start_ms=9000, end_ms=9800, generation=0),
+                frag(role="user", delta=" after it", start_ms=100, end_ms=700, generation=1),
+            ]
+        )
+        assert [r.delta for r in rows] == ["before the drop", "after it"]
+
+    async def test_end_of_the_request_arriving_late_does_not_make_its_answer_stale(self):
+        gate = asyncio.Event()
+
+        async def slow(_s, _d, _p):
+            await gate.wait()
+            return "Order 1002 ships tomorrow."
+
+        script = [
+            user(" Where is my order", 1000, 1900),
+            delegation("d1", 2000),  # GPT-Live delegates mid-sentence; transcripts trail the audio
+            0.05,
+            user(" one thousand and two?", 1900, 2800),
+            0.05,
+            "<release>",
+            "<wait:commentary>",
+            CLOSED,
+        ]
+        t = _ReleasingTransport(script, gate)
+        events = await _collect(LiveSession(t, on_delegation=slow, delegation_settle_ms=0))
+        assert [c["content"] for c in t.commands("session.commentary.append")] == ["Order 1002 ships tomorrow."]
+        res = [e for e in events if isinstance(e, DelegationResult)][0]
+        assert res.stale is False and res.spoken is True
+
+    async def test_request_spoken_before_the_delegation_but_transcribed_after_is_not_stale(self):
+        gate = asyncio.Event()
+
+        async def slow(_s, _d, _p):
+            await gate.wait()
+            return "Open until eight."
+
+        # Nothing of the caller had arrived when the delegation did: its offset is the mark.
+        script = [
+            delegation("d1", 2000),
+            0.05,
+            user(" What time do you close?", 1000, 1900),
+            0.05,
+            "<release>",
+            "<wait:commentary>",
+            CLOSED,
+        ]
+        t = _ReleasingTransport(script, gate)
+        events = await _collect(LiveSession(t, on_delegation=slow, delegation_settle_ms=0))
+        res = [e for e in events if isinstance(e, DelegationResult)][0]
+        assert res.stale is False and res.spoken is True
+
+    async def test_new_request_after_a_pause_still_makes_it_stale(self):
+        gate = asyncio.Event()
+
+        async def slow(_s, _d, _p):
+            await gate.wait()
+            return "Order 1002 ships tomorrow."
+
+        script = [
+            user(" Where is my order", 1000, 1900),
+            delegation("d1", 2000),
+            0.05,
+            user(" one thousand and two?", 1900, 2800),
+            user(" Actually cancel it, I want a refund", 4200, 6000),
+            0.05,
+            "<release>",
+            "<wait:append>",
+            CLOSED,
+        ]
+        t = _ReleasingTransport(script, gate)
+        events = await _collect(LiveSession(t, on_delegation=slow, delegation_settle_ms=0))
+        res = [e for e in events if isinstance(e, DelegationResult)][0]
+        assert res.stale is True and res.spoken is False
+        note = t.commands("session.thinking.append")[0]["content"]
+        # Only what is new: the rest of the request itself is not "since".
+        assert "Actually cancel it" in note and "one thousand and two" not in note
+
+
+class TestSettle:
+    async def test_prompt_waits_for_the_sentence_being_transcribed(self):
+        prompts: list[str] = []
+
+        async def backend(_s, _d, prompt):
+            prompts.append(prompt)
+            return "ok"
+
+        script = [
+            user(" Where is my order", 1000, 1900),
+            delegation("d1", 2000),
+            0.1,
+            user(" one thousand and two?", 1900, 2800),
+            "<wait:commentary>",
+            CLOSED,
+        ]
+        t = FakeLiveTransport(script)
+        s = LiveSession(t, on_delegation=backend, delegation_settle_ms=600)
+        await _collect(s)
+        assert "user: Where is my order one thousand and two?" in prompts[0]
+        assert 250 <= s.delegations["d1"]["settled_ms"] <= 600
+
+    async def test_no_wait_when_the_caller_has_been_quiet(self):
+        script = [user(" Where is my order?", 1000, 1900), 0.2, delegation("d1", 4000), "<wait:commentary>", CLOSED]
+        t = FakeLiveTransport(script)
+        s = LiveSession(t, on_delegation=lambda *_: _answer("ok"), delegation_settle_ms=150)
+        await _collect(s)
+        assert "settled_ms" not in s.delegations["d1"]
+
+    async def test_wait_is_bounded_while_the_caller_keeps_talking(self):
+        script = [
+            user(" and", 1000, 1200),
+            delegation("d1", 1200),
+            *[x for i in range(12) for x in (0.05, user(" and", 1200 + i * 200, 1400 + i * 200))],
+            "<wait:commentary>",
+            CLOSED,
+        ]
+        t = FakeLiveTransport(script)
+        s = LiveSession(t, on_delegation=lambda *_: _answer("ok"), delegation_settle_ms=200)
+        await _collect(s)
+        assert 200 <= s.delegations["d1"]["settled_ms"] < 400
+
+
+async def _answer(text: str) -> str:
+    return text
+
+
+class TestToolStatus:
+    async def test_one_status_per_tool_call(self):
+        from timbal.types.content import ToolUseContent
+        from timbal.types.message import Message
+
+        def lookup(city: str) -> str:
+            """Look up weather."""
+            return f"sunny in {city}"
+
+        def call(call_id: str, city: str) -> Message:
+            return Message(
+                role="assistant",
+                content=[ToolUseContent(id=call_id, name="lookup", input={"city": city})],
+                stop_reason="tool_use",
+            )
+
+        model = TestModel(responses=[call("c1", "BCN"), call("c2", "MAD"), "Sunny in both."])
+        agent = Agent(name="backend", model=model, tools=[lookup])
+        script = [user(" weather", 1000, 1400), 0.3, delegation("d1", 1400), "<wait:commentary>", CLOSED]
+        t = FakeLiveTransport(script)
+        events = await _collect(LiveSession(t, agent, delegation_settle_ms=0))
+        statuses = [e.text for e in events if isinstance(e, AgentStatus)]
+        # Two calls of the same tool, each shown once (a call used to show twice:
+        # its ToolUse delta and the tool's own start).
+        assert statuses == ["Calling lookup…", "Calling lookup…"]
+
+
+class TestGreeting:
+    async def test_opener_rides_session_start_when_the_transport_takes_history(self):
+        t = _SeedingTransport(["<hold>", CLOSED])
+        s = LiveSession(t, on_delegation=None, greeting="Speak Spanish. Greet the caller.")
+
+        async def drive():
+            async for ev in s.run(_mic()):
+                if isinstance(ev, SessionStarted):
+                    await asyncio.sleep(0.05)
+                    t.release()
+
+        await asyncio.wait_for(drive(), 5)
+        assert t.startup_input == [
+            {
+                "type": "message",
+                "role": "developer",
+                "content": [
+                    {"type": "input_text", "text": "Speak Spanish. Greet the caller. Begin now, then pause and listen."}
+                ],
+            }
+        ]
+        # Not said a second time after the start.
+        assert not t.commands("session.instructions.append") and not t.commands("session.commentary.append")
+
+    async def test_silent_model_is_nudged_once(self, monkeypatch):
+        monkeypatch.setattr(openai_live, "_GREETING_NUDGE_SECS", 0.05)
+        t = _SeedingTransport(["<wait:commentary>", CLOSED])
+        await _collect(LiveSession(t, on_delegation=None, greeting="Greet the caller."))
+        assert [e["content"] for e in t.commands("session.instructions.append")] == ["Greet the caller."]
+        assert len(t.commands("session.commentary.append")) == 1
+
+    async def test_no_nudge_once_the_model_speaks(self, monkeypatch):
+        monkeypatch.setattr(openai_live, "_GREETING_NUDGE_SECS", 0.05)
+        t = _SeedingTransport([audio(SPEECH), agent_tx(" Hola, buenas.", 100, 900), 0.2, CLOSED])
+        await _collect(LiveSession(t, on_delegation=None, greeting="Greet the caller."))
+        assert not t.commands("session.instructions.append")
+
+    async def test_transport_without_startup_history_greets_after_the_start(self):
+        t = FakeLiveTransport(["<wait:commentary>", CLOSED])
+        await _collect(LiveSession(t, on_delegation=None, greeting="Greet the caller."))
+        assert [e["type"] for e in t.sent[:2]] == ["session.instructions.append", "session.commentary.append"]
+
+
+class TestCallIntegration:
+    """What main's voice stack gives every call: the ambient session, the per-turn prompt, hangup, transfer."""
+
+    async def test_session_is_ambient_for_the_backend_run(self):
+        from timbal.types.content import ToolUseContent
+        from timbal.types.message import Message
+        from timbal.voice import current_voice_session
+        from timbal.voice.call import call_context
+
+        seen: dict = {}
+
+        def whoami() -> str:
+            """Who is calling."""
+            seen["session"] = current_voice_session()
+            seen["call"] = call_context()
+            return "ok"
+
+        model = TestModel(
+            responses=[
+                Message(
+                    role="assistant", content=[ToolUseContent(id="c1", name="whoami", input={})], stop_reason="tool_use"
+                ),
+                "Done.",
+            ]
+        )
+        agent = Agent(name="backend", model=model, tools=[whoami])
+        t = FakeLiveTransport([user(" who am I", 1000, 1400), 0.3, delegation("d1", 1400), "<wait:commentary>", CLOSED])
+        s = LiveSession(t, agent, call_context={"user_number": "+34600111222"}, delegation_settle_ms=0)
+        await _collect(s)
+        assert seen["session"] is s
+        assert seen["call"]["user_number"] == "+34600111222"
+        assert current_voice_session() is None
+
+    async def test_prompt_for_turn_adds_call_facts_and_reply_language(self):
+        s = LiveSession(
+            FakeLiveTransport([CLOSED]),
+            on_delegation=None,
+            call_context={"user_number": "+34600111222", "token": "secret"},
+            prompt_call_context_keys=["user_number"],
+            reply_language="es-ES",
+        )
+        prompt = s.prompt_for_turn("You are the Café Norte backend.")
+        assert prompt.static == "You are the Café Norte backend."
+        assert "user_number: +34600111222" in prompt.dynamic and "secret" not in prompt.dynamic
+        assert "Reply in Spanish (es-ES)." in prompt.dynamic
+        assert "relays what you answer" in prompt.dynamic
+
+    async def test_tapped_answer_runs_the_backend_outside_any_delegation(self):
+        agent = Agent(name="backend", model=TestModel(handler=lambda m: f"Got: {m[-1].collect_text()}"), tools=[])
+        t = FakeLiveTransport(["<wait:commentary>", CLOSED])
+        s = LiveSession(t, agent)
+        accepted: list[bool] = []
+
+        async def drive():
+            async for ev in s.run(_mic()):
+                if isinstance(ev, SessionStarted):
+                    accepted.append(await s.submit_user_text("  Option B ", interaction_id="i1"))
+                    accepted.append(await s.submit_user_text("   "))
+
+        await asyncio.wait_for(drive(), 5)
+        assert accepted == [True, False]
+        comm = t.commands("session.commentary.append")
+        # GPT-Live never created this delegation: nothing on the wire is keyed by one.
+        assert [(c["content"], c["delegation_id"]) for c in comm] == [("Got: Option B", None)]
+        assert t.commands("session.thinking.append")[0]["content"] == "The caller answered in the app: Option B"
+
+    async def test_end_call_hangs_up_after_the_goodbye(self, monkeypatch):
+        monkeypatch.setattr(openai_live, "_GOODBYE_QUIET_SECS", 0.05)
+        from timbal.voice import current_voice_session
+
+        async def backend(session, _d, _p):
+            session.end_call()
+            return "Say goodbye."
+
+        script = [
+            user(" that's all, bye", 1000, 1800),
+            0.3,
+            delegation("d1", 1800),
+            "<wait:commentary>",
+            audio(SPEECH),
+            agent_tx(" Goodbye!", 3000, 3600),
+            "<hold>",
+        ]
+        t = FakeLiveTransport(script, end_after=False)
+        s = LiveSession(t, on_delegation=backend, delegation_settle_ms=0)
+        events = await _collect(s)
+        assert isinstance(events[-1], SessionEnded)
+        # The goodbye was heard before the line dropped.
+        assert [e.text for e in events if isinstance(e, AgentTextDone)] == ["Goodbye!"]
+        assert current_voice_session() is None
+
+    async def test_end_call_is_dropped_when_the_caller_asks_for_more(self, monkeypatch):
+        monkeypatch.setattr(openai_live, "_GOODBYE_QUIET_SECS", 0.05)
+        monkeypatch.setattr(openai_live, "_GOODBYE_START_SECS", 0.3)
+        calls = 0
+
+        async def backend(session, _d, _p):
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                session.end_call()
+            return f"answer {calls}"
+
+        script = [
+            user(" bye", 1000, 1400),
+            0.3,
+            delegation("d1", 1400),
+            "<wait:commentary>",
+            user(" wait, one more thing", 3000, 3800),
+            delegation("d2", 3800),
+            0.6,
+            CLOSED,
+        ]
+        t = FakeLiveTransport(script)
+        s = LiveSession(t, on_delegation=backend, delegation_settle_ms=0)
+        events = await _collect(s)
+        assert [e.text for e in events if isinstance(e, DelegationResult)] == ["answer 1", "answer 2"]
+        assert s.close_reason == "close_requested"  # the script's own close, not the hangup
+
+    async def test_transfer_call_hands_the_call_on_then_closes(self, monkeypatch):
+        monkeypatch.setattr(openai_live, "_GOODBYE_QUIET_SECS", 0.05)
+        dialled: list[str] = []
+        outcomes: list = []
+
+        async def transferer(to: str) -> None:
+            dialled.append(to)
+
+        async def backend(session, _d, _p):
+            outcomes.append(session.transfer_call(" +34931234567 "))
+            return "Tell them you are putting them through."
+
+        script = [
+            user(" a person please", 1000, 1800),
+            0.3,
+            delegation("d1", 1800),
+            "<wait:commentary>",
+            audio(SPEECH),
+            "<hold>",
+        ]
+        t = FakeLiveTransport(script, end_after=False)
+        s = LiveSession(t, on_delegation=backend, delegation_settle_ms=0)
+        assert s.can_transfer is False
+        s.call_transferer = transferer
+        assert s.can_transfer is True
+        events = await _collect(s)
+        assert dialled == ["+34931234567"] and await outcomes[0] == "transferred"
+        assert isinstance(events[-1], SessionEnded)
+
+    async def test_failed_transfer_keeps_the_call(self, monkeypatch):
+        monkeypatch.setattr(openai_live, "_GOODBYE_QUIET_SECS", 0.05)
+        monkeypatch.setattr(openai_live, "_GOODBYE_START_SECS", 0.1)
+        outcomes: list = []
+
+        async def transferer(_to: str) -> None:
+            raise RuntimeError("carrier said no")
+
+        async def backend(session, _d, _p):
+            outcomes.append(session.transfer_call("+34931234567"))
+            return "Putting you through."
+
+        script = [user(" a person", 1000, 1800), 0.3, delegation("d1", 1800), "<wait:commentary>", 0.5, CLOSED]
+        t = FakeLiveTransport(script)
+        s = LiveSession(t, on_delegation=backend, delegation_settle_ms=0)
+        s.call_transferer = transferer
+        await _collect(s)
+        assert await outcomes[0] == "failed"
+        assert any("did not go through" in c["content"] for c in t.commands("session.thinking.append"))
+
+    async def test_transfer_needs_a_transferer_and_a_number(self):
+        s = LiveSession(FakeLiveTransport([CLOSED]), on_delegation=None)
+        with pytest.raises(RuntimeError, match="cannot be transferred"):
+            s.transfer_call("+34931234567")
+        with pytest.raises(ValueError):
+            s.transfer_call("  ")
+
+    async def test_notify_is_refused_by_name(self):
+        s = LiveSession(FakeLiveTransport([CLOSED]), on_delegation=None)
+        assert s.client_events is False
+        with pytest.raises(NotImplementedError):
+            await s.notify("Background task finished")
+
+
+class _DeadSocket:
+    def __init__(self):
+        self.sent: list[str] = []
+        self.closed = False
+
+    async def send(self, raw: str) -> None:
+        self.sent.append(raw)
+
+    async def close(self) -> None:
+        self.closed = True
+
+
+class TestClientStartup:
+    def test_speech_eagerness_goes_in_the_session(self, monkeypatch):
+        monkeypatch.setenv("OPENAI_API_KEY", "sk-test")
+        assert "speech_eagerness" not in OpenAILiveClient().session_config()
+        assert OpenAILiveClient(speech_eagerness="low").session_config()["speech_eagerness"] == "low"
+        with pytest.raises(ValueError, match="speech_eagerness"):
+            OpenAILiveClient(speech_eagerness="eager")
+
+    def test_startup_input_goes_ahead_of_history(self):
+        c = OpenAILiveClient(input=[{"type": "message", "role": "user"}])
+        assert c.add_startup_input([{"type": "message", "role": "developer"}]) is True
+        assert [i["role"] for i in c.session_config()["input"]] == ["developer", "user"]
+        c._ws = _DeadSocket()
+        assert c.add_startup_input([{"type": "message", "role": "developer"}]) is False
+
+    async def test_close_of_a_session_that_never_started_does_not_wait(self):
+        c = OpenAILiveClient(api_key="sk-test")
+        ws = c._ws = _DeadSocket()
+        c._closed_event = asyncio.get_running_loop().create_future()
+        usage = await asyncio.wait_for(c.close(timeout=30), 1)
+        # No ``session.close`` to a session that does not exist, and no 30 s for its answer.
+        assert usage is None and ws.sent == [] and ws.closed is True

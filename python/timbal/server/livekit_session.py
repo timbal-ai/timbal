@@ -586,6 +586,9 @@ async def deliver_notify(
         event = await session.notify(text, key=key, source=source, announce=announce)
     except PermissionError:
         return notify_ack(key, reason="blocked")
+    except NotImplementedError:
+        # pipeline="live": the voice model has no event turns (yet).
+        return notify_ack(key, reason="not_supported")
     except RuntimeError:
         return notify_ack(key, reason="closed")
     except (TypeError, ValueError):

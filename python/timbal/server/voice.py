@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import contextlib
 import json
 import os
 import time
@@ -325,6 +326,7 @@ CLIENT_SETTABLE_VOICE_FIELDS = frozenset(
     {
         "pipeline",
         "live_voice",
+        "live_speech_eagerness",
         # The voice model's conversational prompt (≤16k tokens server-side).
         # Same trust level as ``model``: the playground edits it live.
         "live_instructions",
@@ -989,8 +991,16 @@ async def warmup_voice_stack(voice_config: VoiceConfig, *, livekit: bool | None 
     def _import_stack() -> bool:
         import importlib
 
-        importlib.import_module("timbal.voice.elevenlabs")
-        importlib.import_module("timbal.voice.deepgram")
+        live = voice_config.pipeline == "live"
+        if live:
+            # GPT-Live owns ears, mouth and turn-taking: the session needs the
+            # transport and its socket library, not the STT / TTS adapters.
+            importlib.import_module("timbal.voice.openai_live")
+            with contextlib.suppress(ImportError):
+                importlib.import_module("websockets.asyncio.client")
+        else:
+            importlib.import_module("timbal.voice.elevenlabs")
+            importlib.import_module("timbal.voice.deepgram")
         if livekit:
             try:
                 importlib.import_module("livekit.rtc")
@@ -1003,7 +1013,7 @@ async def warmup_voice_stack(voice_config: VoiceConfig, *, livekit: bool | None 
         # The detector-choice probe can itself import onnxruntime/transformers
         # (default turn_detector resolution) — must stay in this executor, off
         # the event loop and under the caller's except.
-        if not voice_onnx_warmup_intended(voice_config):
+        if live or not voice_onnx_warmup_intended(voice_config):
             return False
         try:
             importlib.import_module("timbal.voice.smart_turn")
@@ -1020,7 +1030,9 @@ async def warmup_voice_stack(voice_config: VoiceConfig, *, livekit: bool | None 
         return
 
     if not load_onnx:
-        logger.info("voice_warmup_skip_onnx", reason="provider_eou")
+        logger.info(
+            "voice_warmup_skip_onnx", reason="live_pipeline" if voice_config.pipeline == "live" else "provider_eou"
+        )
         return
 
     try:
@@ -1798,7 +1810,8 @@ def _build_live_session(
     direction = client_call_direction(client_config)
     greeting_cfg = greeting_for_direction(merged, outbound=direction == "outbound")
     greeting: str | None = None
-    lang = live_language_name(merged.language)
+    language_tag = live_language_tag(merged)
+    lang = live_language_name(language_tag)
     if greeting_cfg is not None:
         text = (greeting_cfg.text or "").strip()
         instructions = (getattr(greeting_cfg, "instructions", None) or "").strip()
@@ -1810,9 +1823,11 @@ def _build_live_session(
         else:
             greeting = "Greet the caller briefly and ask how you can help."
         if lang:
-            # Docs: the opener append should carry the language rule — the
-            # model must not infer it from a name or number before anyone spoke.
-            greeting = f"Speak {lang}. {greeting}"
+            # Docs: the opener should carry the language rule — the model must not
+            # infer it from a name or number before anyone spoke.
+            variant = live_language_variant(language_tag)
+            accent = f" Use the accent and vocabulary of {variant}." if variant else ""
+            greeting = f"Speak {lang}.{accent} {greeting}"
 
     # WS hello is often 16 kHz (RNNoise). LiveKit/WebRTC resample, so pin 24 kHz
     # — GPT-Live's native rate, the one the probe actually spoke and heard.
@@ -1822,12 +1837,18 @@ def _build_live_session(
     paced = playback_tracker is not None
     rate = 24_000 if paced else int(merged.sample_rate)
     live_instructions = live_instructions_for(runnable, merged)
+    eagerness = merged.live_speech_eagerness
+    if eagerness is not None and eagerness not in ("low", "medium", "high"):
+        # A hello is not re-validated (model_copy): one bad knob must not end the call.
+        logger.info("voice_client_live_speech_eagerness_invalid")
+        eagerness = defaults.live_speech_eagerness
     client = OpenAILiveClient(
         model=merged.live_model,
         instructions=live_instructions,
         voice=merged.live_voice,
         sample_rate=rate,
         encoding=merged.encoding,
+        speech_eagerness=eagerness,
     )
     client.session_config()  # validate the audio format now, not on the first frame
 
@@ -1837,6 +1858,8 @@ def _build_live_session(
         live_model=merged.live_model,
         live_voice=merged.live_voice,
         language=lang,
+        language_tag=language_tag,
+        speech_eagerness=eagerness,
         live_instructions_chars=len(live_instructions),
         live_instructions_custom=bool((merged.live_instructions or "").strip()),
         sample_rate=rate,
@@ -1860,6 +1883,13 @@ def _build_live_session(
         drop_silence=not paced,
         greeting=greeting,
         call_context=call_context,
+        # Server config only, as on the cascaded pipeline: which call fields reach
+        # the model is the operator's call, not the caller's.
+        prompt_call_context_keys=list(defaults.prompt_call_context_keys or []),
+        # The backend answers in the language the voice model speaks: its text is
+        # relayed, and a reply in another language gets translated on the fly.
+        reply_language=language_tag,
+        hangup_grace_secs=merged.hangup_grace_secs,
         **live_kwargs,
     )
     meta: dict[str, Any] = {
@@ -1869,6 +1899,7 @@ def _build_live_session(
         "live_model": merged.live_model,
         "live_voice": merged.live_voice,
         "language": lang,
+        "language_tag": language_tag,
         "stt_provider": None,
         "stt_model": None,
         "tts_provider": None,
