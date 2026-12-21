@@ -26,7 +26,11 @@ def serve():
         if seconds := os.environ.get("STRESS_RETENTION"):
             store._retention_secs = float(seconds)
         jobs = store._jobs.values()
-        pools = [client.http._transport._pool for client in clients._CLIENT_CACHE.values()]
+        pools = [
+            group.http._transport._pool
+            for client in clients._CLIENT_CACHE.values()
+            for group in getattr(client, "_pools", [client])
+        ]
         connections = [conn for pool in pools for conn in pool.connections]
         return {
             "retention_s": store._retention_secs,
@@ -36,7 +40,8 @@ def serve():
             "finished_ids": len(store._finished_ids),
             "tasks": len(asyncio.all_tasks()),
             "blocks": sys.getallocatedblocks(),
-            "clients": len(pools),
+            "clients": len(clients._CLIENT_CACHE),
+            "pools": len(pools),
             "proxy_clients": sum(key[-1] for key in clients._CLIENT_CACHE),
             "inflight": sum(len(pool._requests) for pool in pools),
             "busy": sum(not conn.is_idle() for conn in connections),

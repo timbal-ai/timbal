@@ -176,6 +176,108 @@ def _stream_objects():
     return {"tracked_with_trace": sum(types.values()), "types": dict(types.most_common(40)), "sites": top}
 
 
+def track_pool():
+    """Instrument the isolated loopback worker only. No hooks in the production transport."""
+    from unittest.mock import patch
+
+    import httpx
+    from httpcore._async.connection_pool import AsyncConnectionPool, AsyncPoolRequest
+    from timbal.core.llm.http_transport import ProviderClient
+    from timbal.state import get_run_context
+
+    records = {}
+    counts = Counter()
+    borrow = ProviderClient.borrow
+    send = httpx.AsyncClient.send
+    assign = AsyncConnectionPool._assign_requests_to_connections
+    clear = AsyncPoolRequest.clear_connection
+
+    @contextlib.asynccontextmanager
+    async def timed_borrow(client):
+        row = records[get_run_context().id] = {"queued": time.monotonic_ns()}
+        async with borrow(client) as http:
+            row["admitted"] = time.monotonic_ns()
+            yield http
+
+    async def timed_send(client, request, **kwargs):
+        row = records.get(request.headers.get("x-timbal-run-id"))
+        if row is None:
+            return await send(client, request, **kwargs)
+
+        async def trace(event, _info):
+            if event == "connection.connect_tcp.started":
+                row["fresh"] = True
+            if event == "http11.send_request_headers.started":
+                row["sending"] = time.monotonic_ns()
+
+        request.extensions["trace"] = trace
+        request.extensions["pool_probe"] = row
+        try:
+            response = await send(client, request, **kwargs)
+        except Exception as exc:
+            reuse = "fresh" if row.get("fresh") else "reused"
+            counts[f"send_error/{reuse}/{type(exc).__name__}"] += 1
+            if row.get("closing"):
+                counts["errors_after_close"] += 1
+            raise
+        row["headers"] = time.monotonic_ns()
+        return response
+
+    def timed_assign(pool):
+        start = time.monotonic_ns()
+        result = assign(pool)
+        counts["scan_ns"] += time.monotonic_ns() - start
+        counts["scans"] += 1
+        if result:
+            for req in pool._requests:
+                if req.connection in result:
+                    counts["closing_assigned"] += 1
+                    if row := req.request.extensions.get("pool_probe"):
+                        row["closing"] = True
+        return result
+
+    def lost_claim(request):
+        counts["lost_claims"] += 1
+        return clear(request)
+
+    hooks = contextlib.ExitStack()
+    hooks.enter_context(patch.object(ProviderClient, "borrow", timed_borrow))
+    hooks.enter_context(patch.object(httpx.AsyncClient, "send", timed_send))
+    hooks.enter_context(patch.object(AsyncConnectionPool, "_assign_requests_to_connections", timed_assign))
+    hooks.enter_context(patch.object(AsyncPoolRequest, "clear_connection", lost_claim))
+
+    def finish():
+        hooks.close()
+        return {"records": records, **counts}
+
+    return finish
+
+
+def pool_summary(worker, driver, first_wave_end):
+    # All three processes share the host monotonic clock. Omit warm and final /run probes.
+    records = worker.pop("records")
+    rows = []
+    sends = Counter()
+    for run_id, (start, asgi, first) in driver.items():
+        row = records[run_id]
+        stamps = [start, asgi, row["queued"], row["admitted"], row["sending"], row["headers"], first]
+        assert stamps == sorted(stamps)
+        rows.append([start, *((b - a) / 1e6 for a, b in zip(stamps[:-1], stamps[1:], strict=True))])
+        phase = "initial" if start < first_wave_end else "repeat"
+        sends[f"{phase}/{'fresh' if row.get('fresh') else 'reused'}"] += 1
+    fields = ["to_asgi", "to_borrow", "admission", "to_send", "to_headers", "to_text"]
+    return {
+        "scans_including_probes": worker["scans"],
+        "scan_ms_including_probes": round(worker["scan_ns"] / 1e6, 3),
+        "lost_claims_including_probes": worker.get("lost_claims", 0),
+        "closing_assigned_including_probes": worker.get("closing_assigned", 0),
+        "send_errors_after_close": worker.get("errors_after_close", 0),
+        "upstream_sends": dict(sends),
+        "send_errors": {key: n for key, n in worker.items() if key.startswith("send_error/")},
+        "phases_ms": summary(rows, fields),
+    }
+
+
 def observe_worker(app, closed):
     """Expose the instant ASGI dispatched a request, excluding time queued before ASGI."""
     counts = Counter()
@@ -185,6 +287,7 @@ def observe_worker(app, closed):
 
         profile = cProfile.Profile()
         profile.enable()
+    finish_pool = track_pool() if os.environ.get("STRESS_POOL") else None
     finish_pauses = track_pauses() if os.environ.get("STRESS_PAUSES") else None
     stalls = []
     timer = None
@@ -233,6 +336,8 @@ def observe_worker(app, closed):
             profile.dump_stats(path)
         pauses = finish_pauses() if finish_pauses else None
         result = {**counts, "stalls": stalls, "closed": closed, "pauses": pauses}
+        if finish_pool:
+            result["pool"] = finish_pool()
         if trace_objects:
             result["stream_objects"] = stream_objects
         return result

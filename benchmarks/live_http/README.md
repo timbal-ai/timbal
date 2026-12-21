@@ -1,5 +1,8 @@
 # Timbal HTTP server with live providers
 
+See [HTTPX connection pooling](HTTP_POOL.md) for first-text latency,
+connection reuse and health checks under 128 concurrent streams.
+
 See [streaming allocations](STREAM_ALLOCATIONS.md) for the comparison of
 full GC frequency, first text and 128 simultaneous model streams.
 

@@ -21,7 +21,7 @@ from bench_server import check_output, credentials, elapsed, ready
 from httpx_sse import aconnect_sse
 from starlette.requests import Request
 from starlette.responses import StreamingResponse
-from stress_diagnostics import Trace, analyze, os_error, separate_process, summarize, track_peer
+from stress_diagnostics import Trace, analyze, os_error, pool_summary, separate_process, summarize, track_peer
 
 WORKER = Path(__file__).with_name("stress_worker.py").resolve()
 MODELS = ("openai/gpt-4.1-mini", "anthropic/claude-haiku-4-5")
@@ -118,6 +118,8 @@ async def worker(args, home, upstream):
             env["PYTHONPATH"] += os.pathsep + str(args.worker_extra.resolve())
         env["STRESS_HTTP"] = args.http
         env["STRESS_LOOP"] = args.loop
+        if args.trace_pool:
+            env["STRESS_POOL"] = "1"
         if args.trace_pauses:
             env["STRESS_PAUSES"] = "1"
         if args.trace_allocations:
@@ -180,6 +182,8 @@ async def request(client, model, mode, args, pool, barrier):
     if pool is not None:
         # Distinct dummy credentials exercise independent cache entries on loopback.
         body["api_key"] = f"synthetic-{pool}"
+    if args.trace_pool:
+        start_ns = time.monotonic_ns()
     start = time.perf_counter()
     parts = []
     first = cancel_ms = None
@@ -205,6 +209,12 @@ async def request(client, model, mode, args, pool, barrier):
                 parts.append(text)
                 if first is None:
                     first = elapsed(start)
+                    if args.trace_pool:
+                        args.stream_times[run_id] = (
+                            start_ns,
+                            int(source.response.headers["x-bench-start"]),
+                            time.monotonic_ns(),
+                        )
                     if mode == "cancel":
                         if barrier is not None:
                             # Record first text before the rendezvous. No stream
@@ -250,6 +260,7 @@ async def exercise(args, process, port, control):
     samples, waves = [], []
     start = time.perf_counter()
     phase = "start"
+    models = MODELS if args.provider == "both" else (MODELS[int(args.provider == "anthropic")],)
 
     async def sample():
         then = time.perf_counter()
@@ -320,7 +331,7 @@ async def exercise(args, process, port, control):
             clients = shared or [await stack.enter_async_context(load_client(len(modes)))]
             results = await asyncio.gather(
                 *(
-                    one(clients[i % len(clients)], MODELS[i % 2], mode, pool, i * step, barrier)
+                    one(clients[i % len(clients)], models[i % len(models)], mode, pool, i * step, barrier)
                     for i, mode in enumerate(modes)
                 )
             )
@@ -390,6 +401,7 @@ async def exercise(args, process, port, control):
             await task
     report = {
         "route": args.route,
+        "models": models,
         "spread_ms": args.spread_ms,
         "cancel_together": args.cancel_together,
         "stream_only": args.stream_only,
@@ -412,6 +424,8 @@ async def exercise(args, process, port, control):
         report["loop"] = args.loop
         report["http"] = args.http
         report["server"] = (await control.get("/__counts")).json()
+        if args.trace_pool:
+            report["pool_trace"] = pool_summary(report["server"].pop("pool"), args.stream_times, windows[0][1])
     return report, trace, windows, timings
 
 
@@ -440,7 +454,9 @@ def finish(args, report):
         )
     final = samples[-1]
     assert not any(w["errors"] for w in waves)
-    assert final["clients"] == 2 and final["proxy_clients"] == (2 if args.route == "platform" else 0)
+    assert final["clients"] == len(report["models"]) and final["proxy_clients"] == (
+        2 if args.route == "platform" else 0
+    )
     assert final["busy"] == final["running"] == final["inflight"] == final["close_wait"] == 0
     assert final["upstream"] <= 2
     idle = next(row for row in reversed(samples) if row["phase"] == "idle")
@@ -554,7 +570,15 @@ async def main():
         action="store_true",
         help="Profile live GC-tracked allocation sites once all clients see text. Run separately from timings.",
     )
+    parser.add_argument("--trace-pool", action="store_true", help="Trace provider pool waits, contention and reuse")
+    parser.add_argument("--provider", choices=("both", "openai", "anthropic"), default="both", help="Loopback workload")
     args = parser.parse_args()
+    if args.provider != "both" and args.route != "local":
+        parser.error("--provider is loopback-only")
+    if args.trace_pool:
+        if not (args.diagnose and args.stream_only):
+            parser.error("--trace-pool requires --diagnose --stream-only")
+        args.stream_times = {}
     if args.trace_stream_objects and not (args.diagnose and args.cancel_together and args.waves == 1):
         parser.error("--trace-stream-objects requires --diagnose --cancel-together --waves 1")
     if args.trace_allocations and not args.trace_pauses:
