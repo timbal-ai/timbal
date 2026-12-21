@@ -257,6 +257,7 @@ async def exercise(args, process, port, control):
     trace = Trace()
     timings, windows = [], []
     first_text = []
+    recovered_text = []
     samples, waves = [], []
     start = time.perf_counter()
     phase = "start"
@@ -344,6 +345,8 @@ async def exercise(args, process, port, control):
         valid = [r for r in results if isinstance(r, tuple)]
         if isinstance(n, int):
             first_text.extend(r[1] for r in valid if r[1] is not None)
+            if args.recovery and modes[0] == "stream":
+                recovered_text.extend(r[1] for r in valid if r[1] is not None)
         row = dict(
             wave=n,
             modes=Counter(modes),
@@ -379,7 +382,9 @@ async def exercise(args, process, port, control):
                 for _ in range(args.pools):
                     shared.append(await stack.enter_async_context(load_client(count, 2 * count)))
             for n in range(args.waves):
-                if args.cancel_only or args.stream_only:
+                if args.recovery:
+                    modes = ["stream" if n % 2 else "cancel"] * args.concurrency
+                elif args.cancel_only or args.stream_only:
                     modes = ["cancel" if args.cancel_only else "stream"] * args.concurrency
                 else:
                     modes = [MODES[(i + n) % len(MODES)] for i in range(args.concurrency)]
@@ -405,6 +410,7 @@ async def exercise(args, process, port, control):
         "spread_ms": args.spread_ms,
         "cancel_together": args.cancel_together,
         "stream_only": args.stream_only,
+        "recovery": args.recovery,
         "first_text_ms": summarize(first_text),
         "reuse": args.reuse,
         "client_ttl": args.client_ttl,
@@ -416,6 +422,8 @@ async def exercise(args, process, port, control):
         "cooldown_s": args.cooldown,
         "interval_s": args.interval,
     }
+    if args.recovery:
+        report["recovered_first_text_ms"] = summarize(recovered_text)
     if args.diagnose:
         report["inline_provider"] = args.inline_provider
         report["fixed_rate"] = args.fixed_rate
@@ -518,6 +526,7 @@ async def main():
     parser.add_argument("--retention", type=float)
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument("--cancel-only", action="store_true")
+    modes.add_argument("--recovery", action="store_true", help="Alternate immediate cancel and complete bursts")
     modes.add_argument("--stream-only", action="store_true", help="Read every stream through its final output")
     parser.add_argument("--pools", type=int, default=1, help="Number of persistent load-generator clients")
     parser.add_argument("--reuse", action="store_true", help="Reuse client TCP connections across load waves")
@@ -573,6 +582,8 @@ async def main():
     parser.add_argument("--trace-pool", action="store_true", help="Trace provider pool waits, contention and reuse")
     parser.add_argument("--provider", choices=("both", "openai", "anthropic"), default="both", help="Loopback workload")
     args = parser.parse_args()
+    if args.recovery and (args.route != "local" or args.waves % 2):
+        parser.error("--recovery requires pairs of cancel and complete bursts on loopback")
     if args.provider != "both" and args.route != "local":
         parser.error("--provider is loopback-only")
     if args.trace_pool:

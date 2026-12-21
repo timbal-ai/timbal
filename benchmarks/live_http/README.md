@@ -1,5 +1,9 @@
 # Timbal HTTP server with live providers
 
+See [cancellations and allocation pressure](STREAM_PRESSURE.md) for
+immediate and synchronized cancellation, recovery, idle timers, replay
+memory and installation size after the SDK removal.
+
 See [HTTPX connection pooling](HTTP_POOL.md) for first-text latency,
 connection reuse and health checks under 128 concurrent streams.
 
