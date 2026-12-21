@@ -7,14 +7,20 @@ import time
 from pathlib import Path
 
 
-def serve(port):
+def serve(port, parties=0):
+    import asyncio
+
     from mcp.server.fastmcp import FastMCP
 
     server = FastMCP("probe", host="127.0.0.1", port=port or 8000, log_level="ERROR")
 
+    barrier = asyncio.Barrier(parties) if parties else None
+
     @server.tool()
     async def lookup_ticket(text: str) -> str:
         """Echo the argument over the selected MCP transport."""
+        if barrier is not None:
+            await asyncio.wait_for(barrier.wait(), 20)
         return text
 
     server.run(transport="streamable-http" if port else "stdio")
@@ -103,7 +109,7 @@ def client(port):
     print(json.dumps(stats))  # noqa: T201
 
 
-async def burst(port, count, waves):
+async def burst(port, count, waves, *, observe=None):
     """Simultaneously open independent MCP sessions, then reuse and close them all."""
     import asyncio
     import resource
@@ -127,6 +133,8 @@ async def burst(port, count, waves):
         assert await tool.handler(text=str(index)) == str(index)
         return (time.perf_counter() - start) * 1000
 
+    if observe:
+        observe("before")
     monitor = asyncio.create_task(watch())
     await asyncio.sleep(0)
     try:
@@ -136,17 +144,23 @@ async def burst(port, count, waves):
         worst = max(gaps)
         sessions = [client._session for client in clients]
         assert len(set(map(id, sessions))) == count
+        if observe:
+            observe("cold")
         reuse = []
         for _ in range(waves):
             start = time.perf_counter()
             warm = await asyncio.gather(*(call(i, client) for i, client in enumerate(clients)))
             assert all(client._session is session for client, session in zip(clients, sessions, strict=True))
             reuse.append(max(warm))
+            if observe:
+                observe("warm")
     finally:
         monitor.cancel()
         await asyncio.gather(monitor, return_exceptions=True)
         await asyncio.gather(*(client.close() for client in clients))
     assert all(client._session is None and client._owner_task is None for client in clients)
+    if observe:
+        observe("closed")
     return dict(
         first_ms=min(cold),
         median_ms=median(cold),
@@ -273,7 +287,7 @@ def benchmark():
 
 if __name__ == "__main__":
     if sys.argv[1:2] == ["serve"]:
-        serve(int(sys.argv[2]))
+        serve(*map(int, sys.argv[2:]))
     elif sys.argv[1:2] == ["burst"]:
         import asyncio
 

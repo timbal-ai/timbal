@@ -1,5 +1,8 @@
 # Timbal HTTP server with live providers
 
+See [warm MCP calls](MCP_WARM.md) for the randomized regression check,
+HTTP/1.1 socket reuse, 128-way overlap and memory after close.
+
 See [required MCP dependencies and HTTP startup](MCP.md) for wheel sizes,
 live platform checks and concurrent MCP session timings.
 

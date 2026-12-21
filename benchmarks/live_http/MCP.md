@@ -136,7 +136,7 @@ cold wave. Each cell is the median of six processes.
 | 128 | Baseline | 1892.3 | 2548.8 | 1774.2 | 186.0 | 192.9 |
 | 128 | Shared load | 133.1 | 762.5 | 39.3 | 86.5 | 223.6 |
 
-**P2 — Warm throughput at 128 sessions needs follow-up.** The first reuse
+**P2 — Warm throughput at 128 sessions prompted a [follow-up](MCP_WARM.md).** The first reuse
 wave was 30.7 ms slower. A second six-process comparison ran 12 consecutive
 reuse waves on the same 128 sessions, checking the response and session
 identity on every call. The median sum of all 12 warm waves increased
