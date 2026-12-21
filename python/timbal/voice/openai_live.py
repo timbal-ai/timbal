@@ -127,11 +127,14 @@ _BACKCHANNEL = re.compile(
 # A delayed qualifier ("a person, no robot") isn't a withdrawal. Inside the
 # same utterance, require a standalone command or an explicit transfer veto.
 _TRANSFER_OBJECTION = re.compile(
-    r"(?:^|[,!.?…])\s*[¡¿]?(?:"
-    r"(?:no|never\s*mind|cancel|hold on)(?=\s*(?:$|[,!.?…]))|"
-    r"(?:don't|don’t|do not)\s+(?:transfer|connect|put me through|send me)\b|"
+    r"(?:^|[,!.?…])\s*[¡¿]?(?:(?:please|por favor|si us plau)\s+)?(?:"
+    r"(?:no|never\s*mind|(?:cancel|stop)(?: it| that)?|wait|hold on|espera)(?: please)?(?=\s*(?:$|[,!.?…]))|"
+    r"no (?:thanks?|thank you|gracias|gràcies|please|por favor|si us plau)\b|"
+    r"(?:hold on|wait|espera) (?:a |one |just a |un )?(?:sec(?:ond)?|minute|moment|momento|segundo?|minuto?)\b|"
+    r"(?:don['’]t|do not) (?:transfer|connect|put me through|send me|do (?:that|it))\b|"
     r"(?:cancel|stop) (?:the |that |this )?transfer\b|"
-    r"no (?:me |em |m['’])?(?:pases|pase|passis|passeu|transfieras|transfiera|transfereixis|connectis|conectes)\b"
+    r"no (?:me |em |m['’])?(?:lo |la |el |l['’])?"
+    r"(?:pases|pase|passis|passeu|transfieras|transfiera|transfereixis|connectis|conectes)\b"
     r")",
     re.IGNORECASE,
 )
@@ -1898,7 +1901,7 @@ class LiveSession:
         # full pause. Match complete clauses, not individual ASR fragments.
         cut = request.get("prompt_frag_idx", request["created_frag_idx"])
         tail = "".join(f.delta for f in self._fragments[cut:boundary] if f.role == "user")
-        if _TRANSFER_OBJECTION.search(tail):
+        if _TRANSFER_OBJECTION.search(" ".join(tail.split())):
             return True
         return any(
             _is_interrupt_command(clause) or _LEADING_INTERRUPT.match(clause)
@@ -1936,11 +1939,21 @@ class LiveSession:
         right = following["offset_ms"]
         if end < len(self._fragments) and isinstance(right, int) and self._fragments[end].start_ms <= right:
             return end
-        # No reliable boundary within a row. Keep each event's snapshot intact
-        # and share the adjacent snapshot as context only. A third request
-        # cannot change either range while these two wait for the backend.
-        cut = rec["created_frag_idx"]
-        rec["later_speech"] = (cut, following["created_frag_idx"])
+        # If the row ended well before the next delegation, the later
+        # request has no transcript yet. Keep the entire delayed tail here.
+        if isinstance(right, int) and not any(
+            f.role == "user" and f.generation == rec["generation"] and f.end_ms >= right - self.row_gap_ms
+            for f in self._fragments[self._last_delegation_fragment_idx : end]
+        ):
+            return end
+        # Within a shared row, freeze the primary snapshot but include words
+        # that arrived after both events as context. Never rewind the cursor
+        # if a previous request already consumed its own late transcript.
+        cut = max(self._last_delegation_fragment_idx, rec["created_frag_idx"])
+        stop = end
+        if "next_voice_id" in following:
+            stop = min(stop, self._delegations[following["next_voice_id"]]["created_frag_idx"])
+        rec["later_speech"] = (cut, stop)
         following["earlier_speech"] = (self._last_delegation_fragment_idx, cut)
         return cut
 

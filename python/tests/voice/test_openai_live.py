@@ -559,6 +559,42 @@ class TestDelegation:
         assert all("Never repeat" in prompt for prompt in (first, second))
         assert [c["content"] for c in t.commands("session.commentary.append")] == ["answer c"]
 
+    @pytest.mark.parametrize("before_tail", [True, False])
+    @pytest.mark.parametrize("offset", [6400, 4000])
+    async def test_queued_tail_before_the_next_transcript(self, before_tail, offset):
+        requests = []
+
+        async def handler(_session, did, prompt):
+            requests.append((did, prompt))
+            if did == "a":
+                t.release()
+                await asyncio.wait_for(t._append.wait(), 2)
+            return f"answer {did}"
+
+        pair = [delegation("c", offset), user(" bravo", 3500, 3900)]
+        t = FakeLiveTransport(
+            [
+                user("hello", 100, 400),
+                delegation("a", 400),
+                "<hold>",
+                user("order", 3000, 3400),
+                delegation("b", 3400),
+                *(pair if before_tail else reversed(pair)),
+                "<wait:commentary>",
+                CLOSED,
+            ]
+        )
+        s = LiveSession(t, on_delegation=handler, stale_policy="drop", delegation_settle_ms=0)
+        await _collect(s)
+        assert [did for did, _ in requests] == ["a", "b", "c"]
+        first, second = requests[1][1], requests[2][1]
+        if offset == 6400:  # no caller speech near the later request
+            assert first.endswith("user: order bravo")
+            assert "no transcript" in second and "bravo" not in second
+        else:  # both requests fall in one speech row
+            assert "Later speech (context only): bravo" in first
+            assert "Earlier speech (context only): order" in second
+
     async def test_agent_answers_delegation_via_commentary(self):
         script = [
             user(" Hi", 1600, 1800),
@@ -1997,6 +2033,15 @@ class TestCallIntegration:
             (" to cancel my booking", 550, "transferred"),
             ("No.", 550, "cancelled"),
             ("Cancel the transfer.", 650, "cancelled"),
+            ("Hold on a second", 700, "cancelled"),
+            ("Cancel it", 800, "cancelled"),
+            ("Don't do that", 650, "cancelled"),
+            ("No thanks", 550, "cancelled"),
+            ("No me lo pases", 760, "cancelled"),
+            ("No, gràcies", 650, "cancelled"),
+            ("Cancel my order", 550, "transferred"),
+            ("Cancel that booking", 550, "transferred"),
+            ("No automated line", 550, "transferred"),
             ("Stop!", 1000, "cancelled"),
             ("¡Espera!", 1000, "cancelled"),
             ("Espera, no em passis la trucada.", 1000, "cancelled"),
