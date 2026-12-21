@@ -79,9 +79,12 @@ CLOSED = {"type": "session.closed", "event_id": "e", "reason": "close_requested"
 class FakeLiveTransport(LiveTransport):
     """Replays a script. Markers: ``"<wait:commentary>"`` blocks until a commentary
     append arrived, ``"<wait:append>"`` until any commentary/thinking append,
-    ``"<hold>"`` until :meth:`release`, a float sleeps. Ending a script without
-    ``CLOSED`` simulates a socket drop; ``reconnect()`` moves on to the next
-    script in ``more_scripts``."""
+    ``"<hold>"`` until :meth:`release`, a float sleeps. A wait marker is for an
+    append sent since the marker before it: a second ``"<wait:commentary>"``
+    waits for the second result, not for the first one again (it did, and a
+    script then closed the session under a delegation that was still running).
+    Ending a script without ``CLOSED`` simulates a socket drop; ``reconnect()``
+    moves on to the next script in ``more_scripts``."""
 
     def __init__(self, script: list, *, end_after: bool = True, more_scripts: list[list] | None = None):
         self.scripts = [script, *(more_scripts or [])]
@@ -130,11 +133,11 @@ class FakeLiveTransport(LiveTransport):
 
     async def events(self):
         for ev in self.scripts[self.gen]:
-            if ev == "<wait:commentary>":
-                await asyncio.wait_for(self._commentary.wait(), 5)
-                continue
-            if ev == "<wait:append>":
-                await asyncio.wait_for(self._append.wait(), 5)
+            if ev in ("<wait:commentary>", "<wait:append>"):
+                flag = self._commentary if ev == "<wait:commentary>" else self._append
+                await asyncio.wait_for(flag.wait(), 5)
+                self._commentary.clear()
+                self._append.clear()
                 continue
             if ev == "<hold>":
                 await self._release.wait()
@@ -676,11 +679,11 @@ class _ReleasingTransport(FakeLiveTransport):
                 self._gate.set()
                 await asyncio.sleep(0)
                 continue
-            if ev == "<wait:commentary>":
-                await asyncio.wait_for(self._commentary.wait(), 5)
-                continue
-            if ev == "<wait:append>":
-                await asyncio.wait_for(self._append.wait(), 5)
+            if ev in ("<wait:commentary>", "<wait:append>"):
+                flag = self._commentary if ev == "<wait:commentary>" else self._append
+                await asyncio.wait_for(flag.wait(), 5)
+                self._commentary.clear()
+                self._append.clear()
                 continue
             if isinstance(ev, float):
                 await asyncio.sleep(ev)
