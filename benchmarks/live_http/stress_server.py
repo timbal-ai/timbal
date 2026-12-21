@@ -51,8 +51,9 @@ def frames(anthropic, model, pieces):
 
 
 class Upstream:
-    def __init__(self, chunks):
+    def __init__(self, chunks, *, delay=0.008):
         self.chunks = chunks
+        self.delay = delay
         self._peers = set()
         self.started = self.active = self.peak = self.interrupted = 0
 
@@ -86,7 +87,7 @@ class Upstream:
                 for event in frames(anthropic, data["model"], pieces):
                     yield f"event: {event['type']}\ndata: {json.dumps(event)}\n\n"
                     if event["type"] in ("content_block_delta", "response.output_text.delta"):
-                        await asyncio.sleep(0.1 if slow else 0.008)
+                        await asyncio.sleep(0.1 if slow else self.delay)
                 finished = True
             finally:
                 self.active -= 1

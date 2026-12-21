@@ -34,6 +34,9 @@ def serve():
         connections = [conn for pool in pools for conn in pool.connections]
         return {
             "retention_s": store._retention_secs,
+            "max_events": store._max_events,
+            "max_bytes": store._max_bytes,
+            "replay_bytes": sum(job._nbytes for job in jobs),
             "jobs": len(jobs),
             "running": sum(not job.done for job in jobs),
             "events": sum(job.last_seq - job.forgotten_through for job in jobs),
