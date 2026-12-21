@@ -124,9 +124,16 @@ _BACKCHANNEL = re.compile(
     r"hello|hi|hey|vale|sí|si|claro|bueno|bien|gracias|d'accord|oui|ja|okey)"
     r"[.,!?…]*\s*){1,4}"
 )
-# A caller can withdraw consent mid-sentence before a new row has formed.
+# A delayed qualifier ("a person, no robot") isn't a withdrawal. Inside the
+# same utterance, require a standalone command or an explicit transfer veto.
 _TRANSFER_OBJECTION = re.compile(
-    r"(?:^|[,!.?…])\s*[¡¿]?(?:no|do\s+not|don['’]t|never\s*mind|cancel|hold on)\b", re.IGNORECASE
+    r"(?:^|[,!.?…])\s*[¡¿]?(?:"
+    r"(?:no|never\s*mind|cancel|hold on)(?=\s*(?:$|[,!.?…]))|"
+    r"(?:don't|don’t|do not)\s+(?:transfer|connect|put me through|send me)\b|"
+    r"(?:cancel|stop) (?:the |that |this )?transfer\b|"
+    r"no (?:me |em |m['’])?(?:pases|pase|passis|passeu|transfieras|transfiera|transfereixis|connectis|conectes)\b"
+    r")",
+    re.IGNORECASE,
 )
 
 
@@ -623,7 +630,7 @@ DelegationPromptBuilder = Callable[["LiveSession", str], str]
 """``(session, delegation_id) -> prompt text`` for the backend agent."""
 
 
-def default_delegation_prompt(session: LiveSession, delegation_id: str) -> str:  # noqa: ARG001
+def default_delegation_prompt(session: LiveSession, delegation_id: str) -> str:
     """Transcript since the previous delegation, both speakers, plus the open rows.
 
     The wire event carries no task text (by design: the model may delegate on a
@@ -634,9 +641,10 @@ def default_delegation_prompt(session: LiveSession, delegation_id: str) -> str: 
     order cut both sentences into pieces ("assistant: un moment / user: y /
     assistant: ito"). A line the other speaker talked over says so.
     """
+    context = session.delegation_context(delegation_id)
     rows = [r for r in session.transcript_since_last_delegation() if r.delta]
     if not rows:
-        return "The caller asked for help but no transcript is available yet. Ask what they need."
+        return context + "The caller asked for help but no transcript is available yet. Ask what they need."
     lines = []
     for i, row in enumerate(rows):
         over = any(
@@ -644,7 +652,7 @@ def default_delegation_prompt(session: LiveSession, delegation_id: str) -> str: 
             for o in rows[:i]
         )
         lines.append(f"{row.role}{' (speaking over the other)' if over else ''}: {row.delta}")
-    return _DELEGATION_PREAMBLE + "\n\n" + "\n".join(lines)
+    return _DELEGATION_PREAMBLE + "\n\n" + context + "\n".join(lines)
 
 
 # What a run is told before the transcript. Everything from "The voice layer repeats" on is
@@ -1897,6 +1905,25 @@ class LiveSession:
             for clause in _SENTENCE_END.split(tail.strip())
         )
 
+    def delegation_context(self, delegation_id: str) -> str:
+        """Adjacent caller speech for a prompt builder when two requests share a row."""
+        rec = self._delegations.get(delegation_id, {})
+        notes = []
+        for key, label in (("earlier_speech", "Earlier"), ("later_speech", "Later")):
+            if key in rec:
+                start, stop = rec[key]
+                text = "".join(f.delta for f in self._fragments[start:stop] if f.role == "user").strip()
+                if text:
+                    notes.append(f"{label} speech (context only): {text}")
+        if not notes:
+            return ""
+        return (
+            "The same utterance prompted multiple requests. The transcript below may start or end "
+            "mid-request. Use adjacent speech only to understand this request. Never repeat an earlier "
+            "action or carry out a later request. If the intended action is unclear, ask for clarification "
+            "before using a tool.\n" + "\n".join(notes) + "\n\n"
+        )
+
     def _prompt_boundary(self, rec: dict[str, Any]) -> int:
         end = self._new_speech_start(rec)
         if "next_voice_id" not in rec:
@@ -1906,20 +1933,16 @@ class LiveSession:
             return end
         # Either event can precede its transcript. Prefer a real row break
         # on the audio timeline, regardless of when the events arrived.
-        left, right = rec["offset_ms"], following["offset_ms"]
-        if not isinstance(left, int) or not isinstance(right, int) or right <= left:
-            return min(end, following["created_frag_idx"])
-        if end < len(self._fragments) and self._fragments[end].start_ms <= right:
+        right = following["offset_ms"]
+        if end < len(self._fragments) and isinstance(right, int) and self._fragments[end].start_ms <= right:
             return end
-        # Both requests share a row. The wire has no word-to-request IDs.
-        # Assign trailing words by the nearer delegation time, so a normal
-        # pause between two words doesn't move the rest to the next prompt.
-        midpoint = (left + right) / 2
-        for i in range(rec["created_frag_idx"], end):
-            f = self._fragments[i]
-            if f.role == "user" and f.start_ms >= left and f.end_ms > midpoint:
-                return i
-        return end
+        # No reliable boundary within a row. Keep each event's snapshot intact
+        # and share the adjacent snapshot as context only. A third request
+        # cannot change either range while these two wait for the backend.
+        cut = rec["created_frag_idx"]
+        rec["later_speech"] = (cut, following["created_frag_idx"])
+        following["earlier_speech"] = (self._last_delegation_fragment_idx, cut)
+        return cut
 
     def _new_speech_start(self, rec: dict[str, Any]) -> int:
         """Index of the first new caller utterance, or the end of the available transcript.

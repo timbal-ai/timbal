@@ -472,13 +472,11 @@ class TestDelegation:
     @pytest.mark.parametrize(
         ("initial_text", "queued"),
         [
-            ("order bravo", [user("order charlie", 3450, 3900), delegation("c", 3900)]),
             ("order bravo", [user("order charlie", 6000, 6400), delegation("c", 6400)]),
             ("order", [user(" bravo", 3500, 3900), user("order charlie", 6000, 6400), delegation("c", 6400)]),
             ("order", [delegation("c", 6400), user(" bravo", 3500, 3900), user("order charlie", 6000, 6400)]),
-            ("order", [user(" bravo", 3450, 3650), user("order charlie", 3800, 4300), delegation("c", 4300)]),
         ],
-        ids=["same-row", "separate-rows", "late-tail", "both-transcripts-late", "short-gaps"],
+        ids=["separate-rows", "late-tail", "both-transcripts-late"],
     )
     async def test_each_queued_delegation_keeps_its_own_request(self, initial_text, queued):
         class QueueTransport(FakeLiveTransport):
@@ -514,6 +512,52 @@ class TestDelegation:
             "user: order charlie",
         ]
         assert [c["content"] for c in t.commands("session.commentary.append")] == ["user: order charlie"]
+
+    @pytest.mark.parametrize(
+        ("initial_text", "fragments", "continuation"),
+        [
+            ("order bravo", [user("order charlie", 3450, 3900)], "order charlie"),
+            ("order", [user(" bravo", 3450, 3650), user(" order charlie", 3800, 4300)], "bravo order charlie"),
+            (
+                "order bravo",
+                [user(" Now check", 3500, 3900), user(" order Charlie", 3920, 4600)],
+                "Now check order Charlie",
+            ),
+            ("book", [user(" Tuesday", 3410, 4200), user(" at noon", 4240, 4600)], "Tuesday at noon"),
+        ],
+    )
+    async def test_one_run_per_request_with_unsplit_context(self, initial_text, fragments, continuation):
+        calls = []
+
+        async def handler(_session, did, prompt):
+            calls.append((did, prompt))
+            if did == "a":
+                t.release()
+                await asyncio.wait_for(t._append.wait(), 2)
+            return f"answer {did}"
+
+        t = FakeLiveTransport(
+            [
+                user("hello", 100, 400),
+                delegation("a", 400),
+                "<hold>",
+                user(initial_text, 3000, 3400),
+                delegation("b", 3400),
+                *fragments,
+                delegation("c", fragments[-1]["end_ms"]),
+                "<wait:commentary>",
+                CLOSED,
+            ]
+        )
+        s = LiveSession(t, on_delegation=handler, stale_policy="drop", delegation_settle_ms=0)
+        await _collect(s)
+        assert [did for did, _ in calls] == ["a", "b", "c"]
+        first, second = calls[1][1], calls[2][1]
+        assert first.endswith(f"user: {initial_text}") and second.endswith(f"user: {continuation}")
+        assert f"Later speech (context only): {continuation}" in first
+        assert f"Earlier speech (context only): {initial_text}" in second
+        assert all("Never repeat" in prompt for prompt in (first, second))
+        assert [c["content"] for c in t.commands("session.commentary.append")] == ["answer c"]
 
     async def test_agent_answers_delegation_via_commentary(self):
         script = [
@@ -1947,6 +1991,12 @@ class TestCallIntegration:
             ("from billing", 850, "transferred"),
             ("del departamento de ventas", 900, "transferred"),
             ("del departament de vendes", 900, "transferred"),
+            (", no robot", 550, "transferred"),
+            (", no un robot", 550, "transferred"),
+            (", don't use the automated line", 550, "transferred"),
+            (" to cancel my booking", 550, "transferred"),
+            ("No.", 550, "cancelled"),
+            ("Cancel the transfer.", 650, "cancelled"),
             ("Stop!", 1000, "cancelled"),
             ("¡Espera!", 1000, "cancelled"),
             ("Espera, no em passis la trucada.", 1000, "cancelled"),
