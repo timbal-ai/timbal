@@ -93,6 +93,7 @@ from .metrics import TurnMetrics, TurnMetricsEvent
 from .prompt import compose_voice_system_prompt
 from .providers import AudioInputConfig, AudioOutputConfig
 from .session import VoiceSession
+from .turn_detection import _LEADING_INTERRUPT, _is_interrupt_command
 
 if TYPE_CHECKING:
     from ..core.agent import Agent
@@ -122,6 +123,10 @@ _BACKCHANNEL = re.compile(
     r"go ahead|got it|i see|mm+-?hm+|mhm+|uh-?huh|hm+|mm+|oh|ah|aha|wow|nice|perfect|exactly|"
     r"hello|hi|hey|vale|sí|si|claro|bueno|bien|gracias|d'accord|oui|ja|okey)"
     r"[.,!?…]*\s*){1,4}"
+)
+# A caller can withdraw consent mid-sentence before a new row has formed.
+_TRANSFER_OBJECTION = re.compile(
+    r"(?:^|[,!.?…])\s*[¡¿]?(?:no|do\s+not|don['’]t|never\s*mind|cancel|hold on)\b", re.IGNORECASE
 )
 
 
@@ -1294,7 +1299,7 @@ class LiveSession:
                 # The caller can object without the model delegating again. A
                 # transfer is a side effect, independent of the stale reply policy.
                 assert transfer_request is not None
-                if self._substantive_speech(self._new_speech_start(transfer_request, transferring=True)):
+                if self._transfer_interrupted(transfer_request):
                     logger.info("call_transfer_cancelled", reason="caller_spoke", pipeline="live")
                     settle("cancelled")
                     return
@@ -1875,6 +1880,23 @@ class LiveSession:
         text = re.sub(r"\s+", " ", speech).strip()
         return text if text and not _BACKCHANNEL.fullmatch(text.lower()) else None
 
+    def _transfer_interrupted(self, request: dict[str, Any]) -> bool:
+        # A holding phrase or announcement can overlap the caller's original
+        # sentence. Only the caller's own timeline establishes a new utterance.
+        boundary = self._new_speech_start(request)
+        if self._substantive_speech(boundary):
+            return True
+        # A short interruption ("Stop!", "Espera, ...") needn't wait for a
+        # full pause. Match complete clauses, not individual ASR fragments.
+        cut = request.get("prompt_frag_idx", request["created_frag_idx"])
+        tail = "".join(f.delta for f in self._fragments[cut:boundary] if f.role == "user")
+        if _TRANSFER_OBJECTION.search(tail):
+            return True
+        return any(
+            _is_interrupt_command(clause) or _LEADING_INTERRUPT.match(clause)
+            for clause in _SENTENCE_END.split(tail.strip())
+        )
+
     def _prompt_boundary(self, rec: dict[str, Any]) -> int:
         end = self._new_speech_start(rec)
         if "next_voice_id" not in rec:
@@ -1882,23 +1904,24 @@ class LiveSession:
         following = self._delegations[rec["next_voice_id"]]
         if end < following["created_frag_idx"] or following["generation"] != rec["generation"]:
             return end
-        # A following delegation can arrive before either transcript. Prefer a
-        # real row break on the audio timeline over either event's arrival index.
-        offset = following["offset_ms"]
-        if isinstance(offset, int):
-            if end < len(self._fragments) and self._fragments[end].start_ms <= offset:
-                return end
-            # The next request may still be entirely untranscribed.
-            if not any(
-                f.role == "user" and f.end_ms >= offset - self.row_gap_ms
-                for f in self._fragments[rec["created_frag_idx"] : end]
-            ):
-                return end
-        # Both requests share a row. Split at the first pause past the
-        # delegation, keeping a contiguous tail with its original request.
-        return self._new_speech_start(rec, gap_ms=0)
+        # Either event can precede its transcript. Prefer a real row break
+        # on the audio timeline, regardless of when the events arrived.
+        left, right = rec["offset_ms"], following["offset_ms"]
+        if not isinstance(left, int) or not isinstance(right, int) or right <= left:
+            return min(end, following["created_frag_idx"])
+        if end < len(self._fragments) and self._fragments[end].start_ms <= right:
+            return end
+        # Both requests share a row. The wire has no word-to-request IDs.
+        # Assign trailing words by the nearer delegation time, so a normal
+        # pause between two words doesn't move the rest to the next prompt.
+        midpoint = (left + right) / 2
+        for i in range(rec["created_frag_idx"], end):
+            f = self._fragments[i]
+            if f.role == "user" and f.start_ms >= left and f.end_ms > midpoint:
+                return i
+        return end
 
-    def _new_speech_start(self, rec: dict[str, Any], *, gap_ms: int | None = None, transferring: bool = False) -> int:
+    def _new_speech_start(self, rec: dict[str, Any]) -> int:
         """Index of the first new caller utterance, or the end of the available transcript.
 
         Transcripts run 1–1.5 s behind the session clock and GPT-Live delegates
@@ -1920,22 +1943,11 @@ class LiveSession:
         if isinstance(rec.get("offset_ms"), int):
             marks.append(rec["offset_ms"])
         request_end = max(marks, default=None)
-        gap = self.row_gap_ms if gap_ms is None else gap_ms
-        # An objection can interrupt the announcement without a full pause.
-        # Use the session clock, since the caller's words may arrive out of order.
-        announcement = None
-        if transferring:
-            announcement = next(
-                (f.start_ms for f in self._fragments[cut:] if f.role == "assistant" and f.generation == generation),
-                None,
-            )
         for i in range(cut, len(self._fragments)):
             f = self._fragments[i]
             if f.role != "user" or not f.delta.strip():
                 continue
-            if f.generation != generation or request_end is None or f.start_ms - request_end > gap:
-                return i
-            if announcement is not None and f.start_ms >= announcement and f.start_ms > request_end:
+            if f.generation != generation or request_end is None or f.start_ms - request_end > self.row_gap_ms:
                 return i
             request_end = max(request_end, f.end_ms)  # still the same sentence
         return len(self._fragments)

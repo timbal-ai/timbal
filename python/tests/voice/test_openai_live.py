@@ -476,8 +476,9 @@ class TestDelegation:
             ("order bravo", [user("order charlie", 6000, 6400), delegation("c", 6400)]),
             ("order", [user(" bravo", 3500, 3900), user("order charlie", 6000, 6400), delegation("c", 6400)]),
             ("order", [delegation("c", 6400), user(" bravo", 3500, 3900), user("order charlie", 6000, 6400)]),
+            ("order", [user(" bravo", 3450, 3650), user("order charlie", 3800, 4300), delegation("c", 4300)]),
         ],
-        ids=["same-row", "separate-rows", "late-tail", "both-transcripts-late"],
+        ids=["same-row", "separate-rows", "late-tail", "both-transcripts-late", "short-gaps"],
     )
     async def test_each_queued_delegation_keeps_its_own_request(self, initial_text, queued):
         class QueueTransport(FakeLiveTransport):
@@ -1943,7 +1944,15 @@ class TestCallIntegration:
             ("Wait, don't transfer me!", 3100, "cancelled"),
             ("Okay, thanks", 3100, "transferred"),
             ("in the billing department", 500, "transferred"),
+            ("from billing", 850, "transferred"),
+            ("del departamento de ventas", 900, "transferred"),
+            ("del departament de vendes", 900, "transferred"),
             ("Stop!", 1000, "cancelled"),
+            ("¡Espera!", 1000, "cancelled"),
+            ("Espera, no em passis la trucada.", 1000, "cancelled"),
+            ("Don't transfer me!", 1000, "cancelled"),
+            ("No me pases con nadie.", 1000, "cancelled"),
+            ("No em passis la trucada.", 1000, "cancelled"),
         ],
     )
     async def test_caller_can_object_without_another_delegation(self, monkeypatch, response, start, expected):
