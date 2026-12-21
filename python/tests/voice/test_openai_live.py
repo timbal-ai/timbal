@@ -95,6 +95,7 @@ class FakeLiveTransport(LiveTransport):
         self.connected = False
         self.connect_count = 0
         self.closed = False
+        self.close_count = 0
         self.reconnect_inputs: list[list[dict]] = []
         self.fail_reconnects = 0
         self._finalized = False
@@ -156,6 +157,7 @@ class FakeLiveTransport(LiveTransport):
         self._release.set()
 
     async def close(self, timeout: float = 15.0):  # noqa: ARG002
+        self.close_count += 1
         self.closed = True
         self.close_reason = "close_requested"
         return {"seconds": 20.0}
@@ -223,6 +225,63 @@ class TestAudioAndTranscripts:
         await s.close()
         assert s.closed is True
 
+    async def test_prepared_call_abandoned_before_run_is_finalized_once(self):
+        t = FakeLiveTransport([CLOSED])
+        recorder = FakeRecorder()
+        s = LiveSession(t, recorder=recorder)
+        await s.prepare()
+        await s.close()
+        assert t.closed and s.usage_seconds == 20.0 and s.close_reason == "close_requested"
+        await s.close()
+        await s.prepare()
+        assert _types(await _collect(s)) == ["session_ended"]
+        assert (t.connect_count, t.close_count, len(recorder.saved)) == (1, 1, 1)
+        assert not t.audio
+
+    async def test_closed_call_cannot_open_a_socket(self):
+        t = FakeLiveTransport([CLOSED])
+        s = LiveSession(t)
+        await s.close()
+        await s.prepare()
+        assert _types(await _collect(s)) == ["session_ended"]
+        assert t.connect_count == 0
+
+    @pytest.mark.parametrize("cancel_waiter", [False, True])
+    async def test_close_while_preparing_still_releases_the_socket(self, cancel_waiter):
+        connecting = asyncio.Event()
+        finish = asyncio.Event()
+
+        class Slow(FakeLiveTransport):
+            async def connect(self):
+                connecting.set()
+                await finish.wait()
+                return await super().connect()
+
+        t = Slow([CLOSED])
+        s = LiveSession(t)
+        preparing = asyncio.create_task(s.prepare())
+        await connecting.wait()
+        closing = asyncio.create_task(s.close())
+        await asyncio.sleep(0)
+        assert s.closed
+        if cancel_waiter:
+            # LiveKit cancels the abandon timer as it leaves the room.
+            closing.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await closing
+            closing = asyncio.create_task(s.close())
+        finish.set()
+        await asyncio.wait_for(asyncio.gather(preparing, closing), 2)
+        assert (t.connect_count, t.close_count) == (1, 1)
+
+    async def test_abandoned_event_stream_closes_transport(self):
+        t = FakeLiveTransport(["<hold>"])
+        s = LiveSession(t)
+        stream = s.run(_mic())
+        assert isinstance(await anext(stream), SessionStarted)
+        await stream.aclose()
+        assert s.closed and t.close_count == 1
+
     async def test_client_close_takes_reason_from_transport(self):
         # Client-initiated close: the dispatcher never sees session.closed.
         t = FakeLiveTransport(["<hold>"], end_after=False)
@@ -251,6 +310,19 @@ class TestAudioAndTranscripts:
         s = LiveSession(FakeLiveTransport(script), row_gap_ms=1000)
         events = await _collect(s)
         assert [e.text for e in events if isinstance(e, TranscriptCommitted)] == ["One", "two"]
+
+    @pytest.mark.parametrize("second_start", [1200, 5000])
+    async def test_already_fired_timer_cannot_commit_a_rearmed_row(self, second_start):
+        s = LiveSession(FakeLiveTransport([]))
+        await s._dispatch(user(" One", 1000, 1200))
+        # Fire the old callback, but don't give its scheduled task a turn
+        # until the next fragment has extended or replaced the row.
+        s._row_timers["user"]._run()
+        await s._dispatch(user(" two", second_start, second_start + 200))
+        await asyncio.sleep(0)
+        assert [e.text for e in s.transcript] == ([] if second_start == 1200 else ["One"])
+        await s._close_row("user")
+        assert [e.text for e in s.transcript] == (["One two"] if second_start == 1200 else ["One", "two"])
 
     async def test_wallclock_gap_closes_row_before_session_end(self):
         # Fragment, then wall-clock silence longer than row_gap_ms: the timer
@@ -429,7 +501,8 @@ class TestDelegation:
         # The agent's text is NOT an AgentTextDone — only voiced transcript is.
         assert [e.text for e in events if isinstance(e, AgentTextDone)] == ["Checking.", "Barcelona is sunny."]
 
-    async def test_tool_calls_surface_as_status_and_quiet_thinking(self):
+    @pytest.mark.parametrize("origin", ["live", "reconnected", "tap"])
+    async def test_tool_calls_surface_as_status_and_quiet_thinking(self, origin):
         from timbal.types.content import ToolUseContent
         from timbal.types.message import Message
 
@@ -444,16 +517,36 @@ class TestDelegation:
         )
         model = TestModel(responses=[tool_turn, "It's sunny in Barcelona."])
         agent = Agent(name="backend", model=model, tools=[lookup])
-        script = [user(" weather", 1000, 1400), delegation("item_2", 1400), "<wait:commentary>", CLOSED]
-        t = FakeLiveTransport(script)
-        events = await _collect(LiveSession(t, agent, row_gap_ms=1000))
+        start = [user(" weather", 1000, 1400), delegation("item_2", 1400)]
+        end = ["<wait:commentary>", CLOSED]
+        if origin == "reconnected":
+            # No yield between dispatching item_2 and replacing its socket.
+            t = FakeLiveTransport(start, more_scripts=[end])
+        else:
+            t = FakeLiveTransport(end if origin == "tap" else start + end)
+        s = LiveSession(t, agent, reconnect_backoff_secs=(0.0,), delegation_settle_ms=0)
+
+        async def drive():
+            events = []
+            async for ev in s.run(_mic()):
+                events.append(ev)
+                if origin == "tap" and isinstance(ev, SessionStarted):
+                    assert await s.submit_user_text("weather")
+            return events
+
+        events = await asyncio.wait_for(drive(), 5)
 
         statuses = [e.text for e in events if isinstance(e, AgentStatus)]
         assert any("lookup" in s for s in statuses)
         thinking = t.commands("session.thinking.append")
-        assert any("lookup" in th["content"] and th["delegation_id"] == "item_2" for th in thinking)
+        wire_id = "item_2" if origin == "live" else None
+        assert [th["delegation_id"] for th in thinking if "lookup" in th["content"]] == [wire_id]
         comm = t.commands("session.commentary.append")
         assert comm and comm[-1]["content"] == "It's sunny in Barcelona."
+        assert comm[-1]["delegation_id"] == wire_id
+        assert [e.delegation_id for e in events if isinstance(e, DelegationResult)] == [
+            "app_answer_1" if origin == "tap" else "item_2"
+        ]
         assert model.call_count == 2
 
     async def test_memory_chains_across_delegations(self):
@@ -514,6 +607,49 @@ class TestDelegation:
         assert t.commands("session.commentary.append") == []
         result = next(e for e in events if isinstance(e, DelegationResult))
         assert (result.text, result.error, result.spoken) == ("", None, False)
+
+    async def test_failed_transfer_releases_the_empty_answer(self, monkeypatch):
+        monkeypatch.setattr(openai_live, "_GOODBYE_START_SECS", 0)
+
+        async def fail(_to):
+            raise RuntimeError("carrier said no")
+
+        def handler(_messages):
+            s.transfer_call("+34931234567")
+            return ""
+
+        agent = Agent(name="backend", model=TestModel(handler=handler))
+        t = FakeLiveTransport([delegation("d1", 1400), "<wait:commentary>", CLOSED])
+        s = LiveSession(t, agent)
+        s.call_transferer = fail
+        events = await _collect(s)
+        assert [(c["delegation_id"], c["content"]) for c in t.commands("session.commentary.append")] == [
+            ("d1", openai_live._NO_ANSWER)
+        ]
+        assert [(e.error, e.spoken) for e in events if isinstance(e, DelegationResult)] == [("empty", True)]
+
+    async def test_new_request_cancels_hangup_and_both_empty_runs_are_answered(self):
+        def handler(_messages):
+            if not t._release.is_set():
+                s.end_call()
+                t.release()
+            return ""
+
+        agent = Agent(name="backend", model=TestModel(handler=handler))
+        t = FakeLiveTransport([delegation("d1", 1400), "<hold>", delegation("d2", 3600), "<wait:commentary>", CLOSED])
+        s = LiveSession(t, agent)
+        events = await _collect(s)
+        assert [(c["delegation_id"], c["content"]) for c in t.commands("session.commentary.append")] == [
+            ("d2", openai_live._NO_ANSWER)
+        ]
+        assert any(
+            c["delegation_id"] == "d1" and openai_live._NO_ANSWER in c["content"]
+            for c in t.commands("session.thinking.append")
+        )
+        assert sorted((e.delegation_id, e.spoken) for e in events if isinstance(e, DelegationResult)) == [
+            ("d1", False),
+            ("d2", True),
+        ]
 
     async def test_a_handler_that_returns_nothing_is_left_to_answer_on_its_own(self):
         async def handler(session, _did, _prompt):
@@ -625,6 +761,29 @@ class TestStaleResults:
         res = [e for e in events if isinstance(e, DelegationResult)][0]
         assert res.stale is True and res.spoken is False and res.text == "Barcelona: 24C and sunny."
 
+    @pytest.mark.parametrize("correction", ["No.", "Nope!", "Wait", "One moment", "Hold on"])
+    async def test_short_correction_prevents_spoken_result(self, correction):
+        gate = asyncio.Event()
+
+        async def slow(_s, _d, _p):
+            await gate.wait()
+            return "Sunny."
+
+        script = [
+            user(" weather", 1000, 1400),
+            delegation("d1", 1400),
+            0.0,
+            user(correction, 3000, 3200),
+            "<release>",
+            "<wait:append>",
+            CLOSED,
+        ]
+        t = _ReleasingTransport(script, gate)
+        events = await _collect(LiveSession(t, on_delegation=slow, delegation_settle_ms=0))
+        assert not t.commands("session.commentary.append")
+        assert correction in t.commands("session.thinking.append")[0]["content"]
+        assert next(e for e in events if isinstance(e, DelegationResult)).stale
+
     async def test_backchannel_does_not_make_result_stale(self):
         gate = asyncio.Event()
 
@@ -635,6 +794,7 @@ class TestStaleResults:
         script = [
             user(" weather", 1000, 1400),
             delegation("d1", 1400),
+            0.0,
             user(" okay,", 3000, 3200),
             user(" thanks", 3200, 3400),
             0.05,
@@ -643,7 +803,7 @@ class TestStaleResults:
             CLOSED,
         ]
         t = _ReleasingTransport(script, gate)
-        events = await _collect(LiveSession(t, on_delegation=slow))
+        events = await _collect(LiveSession(t, on_delegation=slow, delegation_settle_ms=0))
         assert [c["content"] for c in t.commands("session.commentary.append")] == ["Sunny."]
         res = [e for e in events if isinstance(e, DelegationResult)][0]
         assert res.stale is False and res.spoken is True
@@ -831,7 +991,9 @@ class TestReconnect:
         events = await _collect(s)
         assert s.reconnects == 1
         assert [c["content"] for c in t.commands("session.commentary.append")] == ["late but valid"]
-        assert [e for e in events if isinstance(e, DelegationResult)][0].spoken is True
+        assert t.commands("session.commentary.append")[0]["delegation_id"] is None
+        result = next(e for e in events if isinstance(e, DelegationResult))
+        assert result.spoken and result.delegation_id == "d1"
 
     @staticmethod
     def _dropping_transport(gate: asyncio.Event, *, lag: float, reconnect_delay: float = 0.2):
@@ -884,6 +1046,7 @@ class TestReconnect:
         events = await _collect(s)
         assert s.reconnects == 1
         assert [c["content"] for c in t.commands("session.commentary.append")] == ["late but valid"]
+        assert t.commands("session.commentary.append")[0]["delegation_id"] is None
         assert [e for e in events if isinstance(e, DelegationResult)][0].spoken is True
 
     async def test_result_retry_gives_up_promptly_when_reconnect_fails(self):
@@ -945,6 +1108,20 @@ class TestReconnect:
         assert len(items) == 10 and items[-1]["content"][0]["text"] == "line 99"
         items = s.history_items(max_items=10, max_chars=10)
         assert [i["content"][0]["text"] for i in items] == ["line 99"]
+        assert s.history_items(max_chars=0) == s.history_items(max_items=0) == []
+
+    async def test_oversize_newest_row_keeps_its_tail_even_while_reopened(self):
+        t = FakeLiveTransport([])
+        s = LiveSession(t)
+        await s._dispatch(user(" earlier", 0, 500))
+        await s._dispatch(agent_tx(" an especially long answer", 900, 2200))
+        await s._close_row("assistant")
+        assert s.history_items(max_chars=6)[0]["content"][0]["text"] == "answer"
+        await s._dispatch(agent_tx(" ending", 2200, 2400))
+        assert s.history_items(max_chars=6) == [
+            {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "ending"}]}
+        ]
+        await s._close_row("assistant")
 
     def test_default_row_gap(self):
         assert LiveSession(FakeLiveTransport([]), reconnect_attempts=0).row_gap_ms == 800
@@ -1570,6 +1747,24 @@ class TestCallIntegration:
         assert [(c["content"], c["delegation_id"]) for c in comm] == [("Got: Option B", None)]
         assert t.commands("session.thinking.append")[0]["content"] == "The caller answered in the app: Option B"
 
+    async def test_tap_does_not_consume_unseen_speech(self):
+        async def backend(_session, _did, _prompt):
+            return "Got it."
+
+        t = FakeLiveTransport(
+            [user(" ship tomorrow", 100, 800), "<wait:commentary>", delegation("d1", 900), "<wait:commentary>", CLOSED]
+        )
+        s = LiveSession(t, on_delegation=backend, delegation_settle_ms=0)
+
+        async def drive():
+            async for ev in s.run(_mic()):
+                if isinstance(ev, TranscriptPartial):
+                    assert await s.submit_user_text("Option B")
+
+        await asyncio.wait_for(drive(), 5)
+        assert s.delegations["app_answer_1"]["prompt"] == "Option B"
+        assert "user: ship tomorrow" in s.delegations["d1"]["prompt"]
+
     async def test_end_call_hangs_up_after_the_goodbye(self, monkeypatch):
         monkeypatch.setattr(openai_live, "_GOODBYE_QUIET_SECS", 0.05)
         from timbal.voice import current_voice_session
@@ -1720,3 +1915,43 @@ class TestClientStartup:
         usage = await asyncio.wait_for(c.close(timeout=30), 1)
         # No ``session.close`` to a session that does not exist, and no 30 s for its answer.
         assert usage is None and ws.sent == [] and ws.closed is True
+
+    async def test_failed_start_write_aborts_the_prepared_socket(self, monkeypatch):
+        client = pytest.importorskip("websockets.asyncio.client")
+
+        class Broken(_DeadSocket):
+            async def send(self, _raw):
+                raise ConnectionError("socket lost")
+
+        ws = Broken()
+
+        async def connect(*_args, **_kwargs):
+            return ws
+
+        monkeypatch.setattr(client, "connect", connect)
+        s = LiveSession(OpenAILiveClient(api_key="sk-test"))
+        with pytest.raises(ConnectionError, match="socket lost"):
+            await s.prepare()
+        assert ws.closed
+
+    async def test_rejected_reconnect_does_not_end_the_next_stream(self, monkeypatch):
+        import json
+
+        client = pytest.importorskip("websockets.asyncio.client")
+        starts = iter([{"type": "error", "error": {"message": "retry later"}}, STARTED])
+
+        class Socket(_DeadSocket):
+            async def __aiter__(self):
+                yield json.dumps(next(starts))
+                yield json.dumps(CLOSED)
+
+        async def connect(*_args, **_kwargs):
+            return Socket()
+
+        monkeypatch.setattr(client, "connect", connect)
+        transport = OpenAILiveClient(api_key="sk-test")
+        with pytest.raises(ConnectionError, match="retry later"):
+            await transport.reconnect()
+        await transport.reconnect()
+        assert [e async for e in transport.events()] == [STARTED, CLOSED]
+        await transport.close()

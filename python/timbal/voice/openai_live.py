@@ -114,12 +114,12 @@ _PCMA = frozenset({"pcma", "alaw", "g711_alaw", "g711a"})
 # Appends are capped at 500 tokens by the API. ~4 chars/token, with headroom.
 _APPEND_MAX_CHARS = 1400
 _SENTENCE_END = re.compile(r"(?<=[.!?…])\s+")
-# Caller speech that does not make a pending result stale: acknowledgments and
-# fillers, one to four of them ("okay", "yeah sure", "mm-hm thanks", ...).
+# Only acknowledgments and fillers. A rejection or a request to wait changes
+# what the caller wants, even if it is just one word.
 _BACKCHANNEL = re.compile(
     r"(?:(?:ok(?:ay)?|k|yes|yeah|yep|yup|sure|right|alright|fine|great|good|cool|thanks?|thank you|please|"
-    r"go ahead|got it|i see|mm+-?hm+|mhm+|uh-?huh|hm+|mm+|oh|ah|aha|wow|nice|perfect|exactly|no|nope|wait|"
-    r"one (?:sec|second|moment)|hold on|hello|hi|hey|vale|sí|si|claro|bueno|bien|gracias|d'accord|oui|ja|okey)"
+    r"go ahead|got it|i see|mm+-?hm+|mhm+|uh-?huh|hm+|mm+|oh|ah|aha|wow|nice|perfect|exactly|"
+    r"hello|hi|hey|vale|sí|si|claro|bueno|bien|gracias|d'accord|oui|ja|okey)"
     r"[.,!?…]*\s*){1,4}"
 )
 
@@ -388,8 +388,8 @@ class OpenAILiveClient(LiveTransport):
                 ) from e
             raise ConnectionError(f"GPT-Live WebSocket handshake failed (HTTP {status})") from e
         self._reader = asyncio.create_task(self._read_loop(), name="openai-live-reader")
-        await self.send({"type": "session.start", "event_id": "session_start", "session": self.session_config()})
         try:
+            await self.send({"type": "session.start", "event_id": "session_start", "session": self.session_config()})
             started = await asyncio.wait_for(asyncio.shield(self._started), self.connect_timeout)
         except TimeoutError:
             await self._abort()
@@ -419,6 +419,10 @@ class OpenAILiveClient(LiveTransport):
 
     async def reconnect(self, *, input: list[dict[str, Any]] | None = None) -> dict[str, Any]:
         await self._abort()
+        # A refused reconnect can leave an error and the reader's end marker
+        # behind. Neither belongs to the next socket.
+        self._queue = asyncio.Queue()
+        self.session = None
         if input is not None:
             self.input = input
         self.close_reason = None
@@ -825,6 +829,8 @@ class LiveSession:
         self._user_fragment_seen = asyncio.Event()
         self._speech_at: float | None = None  # monotonic, last voiced (non-silent) output frame
         self._end_call_task: asyncio.Task | None = None
+        self._leave_after: int | None = None
+        self._empty_before_leave: str | None = None
         self._transfer_to: str | None = None
         self._transfer_outcome: asyncio.Future[str] | None = None
         self._taps = 0
@@ -857,6 +863,9 @@ class LiveSession:
         recording). Delegations are runs of their own; this is the one that
         exists when the model never delegated."""
         self.session_run_id: str | None = None
+        self._prepare_lock = asyncio.Lock()
+        self._run_started = False
+        self._prepared_cleanup: asyncio.Task[None] | None = None
         self._prepared = False
         self._greeting_seeded = False
 
@@ -982,9 +991,9 @@ class LiveSession:
     async def prepare(self) -> None:
         """Open the GPT-Live socket. SIP answers after this returns so the 200
         OK is not dead air. ``run()`` skips ``connect()`` when already prepared."""
-        if self._closed:
-            return
-        await self._ensure_connected()
+        async with self._prepare_lock:
+            if not self._closed:
+                await self._ensure_connected()
 
     async def _ensure_connected(self) -> None:
         if self._prepared:
@@ -1011,56 +1020,67 @@ class LiveSession:
         self._connected.set()
 
     async def run(self, audio_in: AsyncIterable[bytes]) -> AsyncIterator[VoiceSessionEvent]:
+        if self._closed:
+            yield SessionEnded()
+            return
+        if self._run_started:
+            raise RuntimeError("LiveSession.run() is already running")
+        self._run_started = True
+        tasks: list[asyncio.Task] = []
         try:
-            await self._ensure_connected()
-            await self._seed_call_context()
-            await self._emit(SessionStarted())
-            # Uplink + event drain before the opener: GPT-Live times speech
-            # against the input clock, and greeting audio would otherwise sit
-            # on the transport queue until we start listening.
-            audio_task = asyncio.create_task(self._forward_audio(audio_in), name="openai-live-uplink")
-            events_task = asyncio.create_task(self._process_events(), name="openai-live-events")
-            nudge_task: asyncio.Task | None = None
-            if self.greeting and self._greeting_seeded:
-                nudge_task = asyncio.create_task(self._greet_if_silent(), name="openai-live-greeting")
-            elif self.greeting:
-                await self.greet(self.greeting)
+            await self.prepare()
+            if not self._closed:
+                await self._seed_call_context()
+            if not self._closed:
+                await self._emit(SessionStarted())
+                # Uplink + event drain before the opener: GPT-Live times speech
+                # against the input clock, and greeting audio would otherwise sit
+                # on the transport queue until we start listening.
+                tasks.append(asyncio.create_task(self._forward_audio(audio_in), name="openai-live-uplink"))
+                tasks.append(asyncio.create_task(self._process_events(), name="openai-live-events"))
+                if self.greeting and self._greeting_seeded:
+                    tasks.append(asyncio.create_task(self._greet_if_silent(), name="openai-live-greeting"))
+                elif self.greeting:
+                    await self.greet(self.greeting)
 
-            try:
-                while True:
-                    ev = await self._event_queue.get()
-                    if ev is None:
-                        break
-                    yield ev
-            finally:
-                for t in (audio_task, events_task, nudge_task):
-                    if t is None:
-                        continue
-                    if not t.done():
-                        t.cancel()
-                await asyncio.gather(
-                    *(t for t in (audio_task, events_task, nudge_task) if t is not None), return_exceptions=True
-                )
+            while (ev := await self._event_queue.get()) is not None:
+                yield ev
         except Exception as e:
             logger.error("openai_live_session_error", error=str(e), exc_info=True)
             yield SessionError(message=str(e))
         finally:
+            await self.close()
+            for task in tasks:
+                task.cancel()
+            if tasks:
+                await asyncio.gather(*tasks, return_exceptions=True)
             await self._cleanup()
-            # Drain events queued by the close (row flushes, metrics).
-            while not self._event_queue.empty():
-                ev = self._event_queue.get_nowait()
-                if ev is not None:
-                    yield ev
-            yield SessionEnded()
+        # Drain events queued by the close (row flushes, metrics). Never yield
+        # from finally: the consumer may have closed the iterator itself.
+        while not self._event_queue.empty():
+            ev = self._event_queue.get_nowait()
+            if ev is not None:
+                yield ev
+        yield SessionEnded()
 
     async def close(self) -> None:
-        if self._closed:
-            return
-        self._closed = True
-        # Wake anything parked on a reconnect that will now never happen.
-        self._connected.set()
-        self._generation_event.set()
-        await self._emit(None)
+        if not self._closed:
+            self._closed = True
+            # Wake anything parked on a reconnect that will now never happen.
+            self._connected.set()
+            self._generation_event.set()
+            self._event_queue.put_nowait(None)
+            if not self._run_started:
+                # A SIP abandon timer can be cancelled while prepare() is
+                # connecting. No run() will own cleanup in that case.
+                self._prepared_cleanup = asyncio.create_task(self._close_prepared(), name="openai-live-close")
+        if self._prepared_cleanup is not None and self._prepared_cleanup is not asyncio.current_task():
+            await asyncio.shield(self._prepared_cleanup)
+
+    async def _close_prepared(self) -> None:
+        async with self._prepare_lock:
+            if self._prepared or self._recorder is not None:
+                await self._cleanup()
 
     async def say(self, text: str) -> None:
         """Have the voice model say (paraphrase) ``text`` now — outside any delegation."""
@@ -1127,14 +1147,9 @@ class LiveSession:
         if callable(answer) and interaction_id:
             answer(interaction_id=interaction_id, value=text, run_id=run_id)
         self._taps += 1
+        self._start_delegation(f"app_answer_{self._taps}", None, prompt=text)
         with contextlib.suppress(Exception):
             await self.context(f"The caller answered in the app: {text}")
-        task = asyncio.create_task(
-            self._run_delegation(f"app_answer_{self._taps}", None, created_frag_idx=len(self._fragments), prompt=text),
-            name=f"live-app-answer-{self._taps}",
-        )
-        self._delegation_tasks.add(task)
-        task.add_done_callback(self._delegation_tasks.discard)
         return True
 
     def end_call(self, *, grace_secs: float | None = None) -> None:
@@ -1154,6 +1169,7 @@ class LiveSession:
             return
         grace = self.hangup_grace_secs if grace_secs is None else normalize_hangup_grace_secs(grace_secs)
         logger.info("end_call_requested", grace_secs=grace, pipeline="live")
+        self._leave_after = self._request_seq()
         self._end_call_task = asyncio.create_task(self._leave_when_heard(grace), name="live-end-call")
 
     @property
@@ -1192,10 +1208,19 @@ class LiveSession:
             self._end_call_task.cancel()  # a hangup that was waiting: the transfer replaces it
         self._transfer_to, self._transfer_outcome = target, loop.create_future()
         logger.info("call_transfer_requested", pipeline="live")
+        self._leave_after = self._request_seq()
         self._end_call_task = asyncio.create_task(
             self._leave_when_heard(0.0, transfer=self._transfer_outcome), name="live-transfer-call"
         )
         return self._transfer_outcome
+
+    def _request_seq(self) -> int:
+        # A tool can ask to leave after another request has already queued
+        # behind its run. That request still supersedes the goodbye.
+        for rec in reversed(self._delegations.values()):
+            if rec["status"] == "running":
+                return rec["seq"]
+        return len(self._delegations) - 1
 
     async def _leave_when_heard(self, grace: float, *, transfer: asyncio.Future[str] | None = None) -> None:
         """Wait out the goodbye, then transfer (``transfer`` set) and close."""
@@ -1205,10 +1230,14 @@ class LiveSession:
                 transfer.set_result(outcome)
 
         try:
-            asked = len(self._delegations)
-            me = asyncio.current_task()
+            assert self._leave_after is not None
+            asked = self._leave_after + 1
             # 1. The run that asked is still going: its answer is the goodbye.
-            while not self._closed and any(t is not me and not t.done() for t in self._delegation_tasks):
+            while (
+                not self._closed
+                and len(self._delegations) == asked
+                and any(not t.done() for t in self._delegation_tasks)
+            ):
                 await asyncio.sleep(0.05)
             if len(self._delegations) > asked:
                 # GPT-Live delegated again meanwhile: the caller wanted something else.
@@ -1218,16 +1247,16 @@ class LiveSession:
             # 2. The voice model says it (or never starts), then falls quiet.
             handed_at = time.monotonic()
             while not self._closed:
+                if len(self._delegations) > asked:
+                    logger.info("end_call_cancelled", reason="new_request", pipeline="live")
+                    settle("cancelled")
+                    return
                 now = time.monotonic()
                 spoke = self._speech_at is not None and self._speech_at >= handed_at
                 if spoke and now - self._speech_at >= _GOODBYE_QUIET_SECS + grace:  # type: ignore[operator]
                     break
                 if (not spoke and now - handed_at >= _GOODBYE_START_SECS) or now - handed_at >= _GOODBYE_MAX_SECS:
                     break
-                if len(self._delegations) > asked:
-                    logger.info("end_call_cancelled", reason="new_request", pipeline="live")
-                    settle("cancelled")
-                    return
                 await asyncio.sleep(0.05)
             if self._closed:
                 settle("closed")
@@ -1252,6 +1281,19 @@ class LiveSession:
         finally:
             if transfer is not None and self._transfer_outcome is transfer:
                 self._transfer_to = None
+            # A transfer may have replaced this hangup. Only the last task
+            # knows whether the caller actually left.
+            if self._end_call_task is asyncio.current_task():
+                self._leave_after = None
+                await self._finish_empty_before_leave()
+
+    async def _finish_empty_before_leave(self) -> None:
+        did, self._empty_before_leave = self._empty_before_leave, None
+        if did is not None:
+            if self._closed:
+                await self._finish_delegation(did, "", None)
+            else:
+                await self._finish_delegation(did, _NO_ANSWER, "empty")
 
     # -- Internal: uplink ------------------------------------------------------
 
@@ -1401,6 +1443,8 @@ class LiveSession:
 
         Bounded from the tail: the service caps startup history (8,192 tokens).
         """
+        if max_items <= 0 or max_chars <= 0:
+            return []
         entries = list(self._transcript)
         starts = list(self._transcript_starts)
         for role in ("user", "assistant"):
@@ -1419,11 +1463,14 @@ class LiveSession:
         items: list[dict[str, Any]] = []
         budget = max_chars
         for e in reversed(entries[-max_items:]):
-            if budget - len(e.text) < 0:
+            # Prefer complete rows, but don't lose the entire reconnect seed
+            # when even the latest utterance exceeds the budget.
+            if not budget or (items and len(e.text) > budget):
                 break
-            budget -= len(e.text)
+            text = e.text[-budget:]
+            budget -= len(text)
             kind = "input_text" if e.role == "user" else "output_text"
-            items.append({"type": "message", "role": e.role, "content": [{"type": kind, "text": e.text}]})
+            items.append({"type": "message", "role": e.role, "content": [{"type": kind, "text": text}]})
         items.reverse()
         return items
 
@@ -1466,14 +1513,7 @@ class LiveSession:
                 # beyond surfacing it. Nested ``response.event`` envelopes follow.
                 await self._emit(DelegationCreated(delegation_id=did, prompt=""))
                 return
-            # Cursor captured *here*: the task body runs a tick later, by which time
-            # fragments that arrived after the delegation may already be dispatched.
-            task = asyncio.create_task(
-                self._run_delegation(did, ev.get("offset_ms"), created_frag_idx=len(self._fragments)),
-                name=f"live-delegation-{did}",
-            )
-            self._delegation_tasks.add(task)
-            task.add_done_callback(self._delegation_tasks.discard)
+            self._start_delegation(did, ev.get("offset_ms"))
         elif typ == "response.event":
             inner = (ev.get("event") or {}).get("type", "")
             if inner == "response.output_text.delta":
@@ -1553,10 +1593,17 @@ class LiveSession:
         h = self._row_timers[role]
         if h is not None:
             h.cancel()
-        loop = asyncio.get_running_loop()
-        self._row_timers[role] = loop.call_later(
-            (self.row_gap_ms + self.row_close_slack_ms) / 1000, lambda: asyncio.ensure_future(self._close_row(role))
+
+        async def expire() -> None:
+            # The callback may already have scheduled this task when a new
+            # fragment rearms the timer, even for the very same row.
+            if self._row_timers[role] is timer:
+                await self._close_row(role)
+
+        timer = asyncio.get_running_loop().call_later(
+            (self.row_gap_ms + self.row_close_slack_ms) / 1000, lambda: asyncio.create_task(expire())
         )
+        self._row_timers[role] = timer
 
     async def _close_row(self, role: str) -> None:
         row = self._rows[role]
@@ -1630,50 +1677,57 @@ class LiveSession:
 
     # -- Internal: delegation ----------------------------------------------------
 
-    async def _run_delegation(
-        self,
-        delegation_id: str,
-        offset_ms: int | None,
-        *,
-        created_frag_idx: int,
-        prompt: str | None = None,
-    ) -> None:
-        """One backend run. ``prompt`` set: the caller's own words from the app (a tapped
-        answer), which GPT-Live never delegated, so nothing is keyed by ``delegation_id``
-        on the wire and the result is handed over outside any delegation."""
-        wire_id = delegation_id if prompt is None else None
-        rec: dict[str, Any] = {
+    def _start_delegation(self, delegation_id: str, offset_ms: int | None, *, prompt: str | None = None) -> None:
+        # Capture both the cursor and the socket here. By the time the task
+        # starts, more fragments or even a replacement socket may have arrived.
+        self._delegations[delegation_id] = {
             "offset_ms": offset_ms,
             "generation": self._generation,
+            "from_app": prompt is not None,
             "created_at": time.time(),
             "seq": len(self._delegations),
-            # Fragment cursor at *creation* (not at run start): anything the caller
-            # says from here on happened while this work was pending.
-            "created_frag_idx": created_frag_idx,
+            "created_frag_idx": len(self._fragments),
             "status": "pending",
         }
-        self._delegations[delegation_id] = rec
+        task = asyncio.create_task(self._run_delegation(delegation_id, prompt), name=f"live-delegation-{delegation_id}")
+        self._delegation_tasks.add(task)
+        task.add_done_callback(self._delegation_tasks.discard)
+
+    def _wire_id(self, delegation_id: str) -> str | None:
+        """Only the socket that issued a delegation knows its id. A tap is local only."""
+        rec = self._delegations[delegation_id]
+        return None if rec["from_app"] or rec["generation"] != self._generation else delegation_id
+
+    async def _progress(self, delegation_id: str, content: str) -> None:
+        # Progress is best effort: don't stall the backend on a dead socket.
+        if self._closed or not self._connected.is_set():
+            return
+        with contextlib.suppress(Exception):
+            await self.transport.send(
+                {"type": "session.thinking.append", "delegation_id": self._wire_id(delegation_id), "content": content}
+            )
+
+    async def _run_delegation(self, delegation_id: str, prompt: str | None) -> None:
+        rec = self._delegations[delegation_id]
         if self._delegation_lock.locked():
-            with contextlib.suppress(Exception):
-                await self.transport.send(
-                    {
-                        "type": "session.thinking.append",
-                        "delegation_id": wire_id,
-                        "content": "Still finishing the previous request; this one is queued.",
-                    }
-                )
+            await self._progress(delegation_id, "Still finishing the previous request; this one is queued.")
         async with self._delegation_lock:
+            # The caller stayed. Settle the superseded request before this
+            # one answers, even if the goodbye timer has not woken up yet.
+            if self._empty_before_leave is not None:
+                await self._finish_empty_before_leave()
             if prompt is None:
                 await self._settle_request(rec)
                 prompt = self.delegation_prompt(self, delegation_id)
-            self._last_delegation_fragment_idx = len(self._fragments)
+                # A tap's prompt contains no speech; the next voice request still needs it.
+                self._last_delegation_fragment_idx = len(self._fragments)
             # From here on the request is what the prompt holds: words that arrive
             # later were not in it, whichever sentence they finish.
             rec.update(prompt=prompt, status="running", prompt_frag_idx=len(self._fragments))
             logger.info(
                 "openai_live_delegation",
                 delegation_id=delegation_id,
-                offset_ms=offset_ms,
+                offset_ms=rec["offset_ms"],
                 settled_ms=rec.get("settled_ms"),
                 queued_ms=round((time.time() - rec["created_at"]) * 1000),
             )
@@ -1687,12 +1741,8 @@ class LiveSession:
                     text = (await self.on_delegation(self, delegation_id, prompt)) or ""
                 elif self.agent is not None:
                     text, run_id = await self._run_agent(delegation_id, prompt)
-                    # Not with a hangup or a transfer waiting on this run: the call is leaving, and
-                    # the caller would be told there is no answer and then lose the line. Not for
-                    # ``on_delegation`` either: a handler may return nothing because it answered
-                    # on its own.
-                    leaving = self._end_call_task is not None and not self._end_call_task.done()
-                    if not text and not leaving:
+                    # An on_delegation handler may have answered on its own.
+                    if not text:
                         error, text = "empty", _NO_ANSWER
                 else:
                     text = "No backend is connected to handle this request."
@@ -1703,28 +1753,37 @@ class LiveSession:
                 logger.error("openai_live_delegation_failed", delegation_id=delegation_id, error=str(e), exc_info=True)
                 error = str(e)
                 text = "Something went wrong while handling that. Apologize briefly and offer to try again."
-            stale_reason = None if error else self._stale_reason(rec)
-            spoken = await self._deliver_result(delegation_id, text, stale_reason, wire_id=wire_id)
-            rec.update(
-                status="error" if error else "done",
-                result=text,
-                run_id=run_id,
+            rec.update(run_id=run_id, backend_ms=round((time.monotonic() - t0) * 1000, 1))
+            if error == "empty" and self._leave_after == rec["seq"]:
+                # The hangup itself waits for this task. Leave it the result
+                # to finish once it knows whether the caller stayed.
+                rec["status"] = "leaving"
+                self._empty_before_leave = delegation_id
+                return
+            await self._finish_delegation(delegation_id, text, error)
+
+    async def _finish_delegation(self, delegation_id: str, text: str, error: str | None) -> None:
+        rec = self._delegations[delegation_id]
+        stale_reason = self._stale_reason(rec) if error in (None, "empty") else None
+        spoken = await self._deliver_result(delegation_id, text, stale_reason)
+        rec.update(
+            status="error" if error else "done",
+            result=text,
+            error=error,
+            stale=stale_reason is not None,
+            stale_reason=stale_reason,
+            spoken=spoken,
+        )
+        await self._emit(
+            DelegationResult(
+                delegation_id=delegation_id,
+                text=text,
+                run_id=rec["run_id"],
                 error=error,
                 stale=stale_reason is not None,
-                stale_reason=stale_reason,
                 spoken=spoken,
-                backend_ms=round((time.monotonic() - t0) * 1000, 1),
             )
-            await self._emit(
-                DelegationResult(
-                    delegation_id=delegation_id,
-                    text=text,
-                    run_id=run_id,
-                    error=error,
-                    stale=stale_reason is not None,
-                    spoken=spoken,
-                )
-            )
+        )
 
     def _stale_reason(self, rec: dict[str, Any]) -> str | None:
         """Why this result may no longer be wanted, or None.
@@ -1797,9 +1856,7 @@ class LiveSession:
                 await asyncio.wait_for(self._user_fragment_seen.wait(), remaining)
         rec["settled_ms"] = round((time.monotonic() - start) * 1000)
 
-    async def _deliver_result(
-        self, delegation_id: str, text: str, stale_reason: str | None, *, wire_id: str | None = None
-    ) -> bool:
+    async def _deliver_result(self, delegation_id: str, text: str, stale_reason: str | None) -> bool:
         """Append the backend text to the live session. Returns True when sent as commentary."""
         if not text.strip():
             return False
@@ -1831,11 +1888,13 @@ class LiveSession:
             gen_event = self._generation_event  # captured *before* the send
             try:
                 for i, chunk in enumerate(chunks):
+                    if gen_event.is_set() or not self._connected.is_set():
+                        raise ConnectionError("GPT-Live session changed during result delivery")
                     await self.transport.send(
                         {
                             "type": typ,
                             "event_id": f"{delegation_id}_result_{attempt}_{i}",
-                            "delegation_id": wire_id,
+                            "delegation_id": self._wire_id(delegation_id),
                             "content": chunk,
                         }
                     )
@@ -1924,14 +1983,7 @@ class LiveSession:
                     await self._emit(AgentStatus(text=f"Calling {tool_name}…"))
                     if tool_name not in announced:
                         announced.add(tool_name)
-                        with contextlib.suppress(Exception):
-                            await self.transport.send(
-                                {
-                                    "type": "session.thinking.append",
-                                    "delegation_id": delegation_id,
-                                    "content": f"Working on it: running {tool_name}. No result yet.",
-                                }
-                            )
+                        await self._progress(delegation_id, f"Working on it: running {tool_name}. No result yet.")
                     continue
                 if isinstance(event, StartEvent):
                     continue
