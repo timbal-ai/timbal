@@ -1,0 +1,1501 @@
+{
+  "checkpoint": "521355db",
+  "candidate": "d236d061",
+  "httpx": "0.28.1",
+  "zstandard": "0.25.0",
+  "footprint": {
+    "macos_arm64": {
+      "checkpoint": {
+        "base": {
+          "files": 1426,
+          "bytes": 45213103,
+          "tar_gz_bytes": 13832611,
+          "distributions": 34,
+          "zstandard_bytes": 1826075
+        },
+        "server": {
+          "files": 1587,
+          "bytes": 47467555,
+          "tar_gz_bytes": 14460136,
+          "distributions": 39,
+          "zstandard_bytes": 1826075
+        }
+      },
+      "default": {
+        "base": {
+          "files": 1413,
+          "bytes": 43387229,
+          "tar_gz_bytes": 13191750,
+          "distributions": 33,
+          "zstandard_bytes": 0
+        },
+        "server": {
+          "files": 1574,
+          "bytes": 45641681,
+          "tar_gz_bytes": 13819298,
+          "distributions": 38,
+          "zstandard_bytes": 0
+        }
+      },
+      "extra": {
+        "base": {
+          "files": 1426,
+          "bytes": 45213304,
+          "tar_gz_bytes": 13832648,
+          "distributions": 34,
+          "zstandard_bytes": 1826075
+        },
+        "server": {
+          "files": 1587,
+          "bytes": 47467756,
+          "tar_gz_bytes": 14460176,
+          "distributions": 39,
+          "zstandard_bytes": 1826075
+        }
+      }
+    },
+    "linux_x86_64": {
+      "checkpoint": {
+        "base": {
+          "files": 1426,
+          "bytes": 62244032,
+          "tar_gz_bytes": 16903019,
+          "distributions": 34,
+          "zstandard_bytes": 23870746
+        },
+        "server": {
+          "files": 1587,
+          "bytes": 64129318,
+          "tar_gz_bytes": 17382882,
+          "distributions": 39,
+          "zstandard_bytes": 23870746
+        }
+      },
+      "default": {
+        "base": {
+          "files": 1413,
+          "bytes": 38373487,
+          "tar_gz_bytes": 11357193,
+          "distributions": 33,
+          "zstandard_bytes": 0
+        },
+        "server": {
+          "files": 1574,
+          "bytes": 40258773,
+          "tar_gz_bytes": 11834485,
+          "distributions": 38,
+          "zstandard_bytes": 0
+        }
+      },
+      "extra": {
+        "base": {
+          "files": 1426,
+          "bytes": 62244233,
+          "tar_gz_bytes": 16903042,
+          "distributions": 34,
+          "zstandard_bytes": 23870746
+        },
+        "server": {
+          "files": 1587,
+          "bytes": 64129519,
+          "tar_gz_bytes": 17382895,
+          "distributions": 39,
+          "zstandard_bytes": 23870746
+        }
+      }
+    },
+    "wheel_bytes": {
+      "checkpoint": 1912281,
+      "candidate": 1912325
+    }
+  },
+  "server": {
+    "python": "3.12.8",
+    "machine": "arm64",
+    "medians": {
+      "checkpoint": {
+        "ready_ms": 424.632,
+        "first_stream_ms": 7.679,
+        "rss_ready_mib": 71.188,
+        "rss_stream_mib": 71.398
+      },
+      "default": {
+        "ready_ms": 419.035,
+        "first_stream_ms": 8.812,
+        "rss_ready_mib": 70.93,
+        "rss_stream_mib": 71.164
+      },
+      "extra": {
+        "ready_ms": 425.954,
+        "first_stream_ms": 8.349,
+        "rss_ready_mib": 71.219,
+        "rss_stream_mib": 71.453
+      }
+    },
+    "samples": [
+      {
+        "install": "checkpoint",
+        "ready_ms": 490.258,
+        "first_stream_ms": 9.295,
+        "rss_ready_mib": 70.71875,
+        "rss_stream_mib": 70.9375
+      },
+      {
+        "install": "default",
+        "ready_ms": 1277.092,
+        "first_stream_ms": 11.603,
+        "rss_ready_mib": 71.09375,
+        "rss_stream_mib": 71.28125
+      },
+      {
+        "install": "extra",
+        "ready_ms": 1306.272,
+        "first_stream_ms": 11.453,
+        "rss_ready_mib": 70.9375,
+        "rss_stream_mib": 71.140625
+      },
+      {
+        "install": "checkpoint",
+        "ready_ms": 408.886,
+        "first_stream_ms": 9.581,
+        "rss_ready_mib": 71.109375,
+        "rss_stream_mib": 71.328125
+      },
+      {
+        "install": "extra",
+        "ready_ms": 433.839,
+        "first_stream_ms": 12.435,
+        "rss_ready_mib": 71.328125,
+        "rss_stream_mib": 71.5625
+      },
+      {
+        "install": "default",
+        "ready_ms": 484.019,
+        "first_stream_ms": 9.306,
+        "rss_ready_mib": 70.8125,
+        "rss_stream_mib": 71.046875
+      },
+      {
+        "install": "default",
+        "ready_ms": 411.105,
+        "first_stream_ms": 7.116,
+        "rss_ready_mib": 70.84375,
+        "rss_stream_mib": 71.078125
+      },
+      {
+        "install": "checkpoint",
+        "ready_ms": 396.87,
+        "first_stream_ms": 9.05,
+        "rss_ready_mib": 71.546875,
+        "rss_stream_mib": 71.75
+      },
+      {
+        "install": "extra",
+        "ready_ms": 412.4,
+        "first_stream_ms": 9.355,
+        "rss_ready_mib": 71.09375,
+        "rss_stream_mib": 71.28125
+      },
+      {
+        "install": "default",
+        "ready_ms": 461.306,
+        "first_stream_ms": 7.272,
+        "rss_ready_mib": 70.90625,
+        "rss_stream_mib": 71.171875
+      },
+      {
+        "install": "extra",
+        "ready_ms": 415.883,
+        "first_stream_ms": 9.385,
+        "rss_ready_mib": 71.265625,
+        "rss_stream_mib": 71.484375
+      },
+      {
+        "install": "checkpoint",
+        "ready_ms": 566.116,
+        "first_stream_ms": 8.822,
+        "rss_ready_mib": 71.359375,
+        "rss_stream_mib": 71.640625
+      },
+      {
+        "install": "extra",
+        "ready_ms": 428.033,
+        "first_stream_ms": 7.99,
+        "rss_ready_mib": 71.078125,
+        "rss_stream_mib": 71.265625
+      },
+      {
+        "install": "checkpoint",
+        "ready_ms": 437.079,
+        "first_stream_ms": 5.966,
+        "rss_ready_mib": 71.328125,
+        "rss_stream_mib": 71.5625
+      },
+      {
+        "install": "default",
+        "ready_ms": 424.19,
+        "first_stream_ms": 8.739,
+        "rss_ready_mib": 70.796875,
+        "rss_stream_mib": 71.03125
+      },
+      {
+        "install": "extra",
+        "ready_ms": 407.477,
+        "first_stream_ms": 9.805,
+        "rss_ready_mib": 71.4375,
+        "rss_stream_mib": 71.625
+      },
+      {
+        "install": "default",
+        "ready_ms": 409.66,
+        "first_stream_ms": 10.31,
+        "rss_ready_mib": 70.84375,
+        "rss_stream_mib": 71.078125
+      },
+      {
+        "install": "checkpoint",
+        "ready_ms": 412.593,
+        "first_stream_ms": 8.746,
+        "rss_ready_mib": 71.21875,
+        "rss_stream_mib": 71.421875
+      },
+      {
+        "install": "checkpoint",
+        "ready_ms": 426.324,
+        "first_stream_ms": 8.2,
+        "rss_ready_mib": 71.109375,
+        "rss_stream_mib": 71.3125
+      },
+      {
+        "install": "default",
+        "ready_ms": 412.038,
+        "first_stream_ms": 9.298,
+        "rss_ready_mib": 71.09375,
+        "rss_stream_mib": 71.3125
+      },
+      {
+        "install": "extra",
+        "ready_ms": 425.183,
+        "first_stream_ms": 7.705,
+        "rss_ready_mib": 71.203125,
+        "rss_stream_mib": 71.5
+      },
+      {
+        "install": "checkpoint",
+        "ready_ms": 411.61,
+        "first_stream_ms": 12.8,
+        "rss_ready_mib": 70.921875,
+        "rss_stream_mib": 71.21875
+      },
+      {
+        "install": "extra",
+        "ready_ms": 410.284,
+        "first_stream_ms": 8.085,
+        "rss_ready_mib": 70.796875,
+        "rss_stream_mib": 71.03125
+      },
+      {
+        "install": "default",
+        "ready_ms": 423.173,
+        "first_stream_ms": 8.953,
+        "rss_ready_mib": 70.625,
+        "rss_stream_mib": 70.859375
+      },
+      {
+        "install": "default",
+        "ready_ms": 409.845,
+        "first_stream_ms": 8.886,
+        "rss_ready_mib": 71.28125,
+        "rss_stream_mib": 71.484375
+      },
+      {
+        "install": "checkpoint",
+        "ready_ms": 393.793,
+        "first_stream_ms": 7.718,
+        "rss_ready_mib": 71.359375,
+        "rss_stream_mib": 71.59375
+      },
+      {
+        "install": "extra",
+        "ready_ms": 424.737,
+        "first_stream_ms": 15.241,
+        "rss_ready_mib": 71.328125,
+        "rss_stream_mib": 71.546875
+      },
+      {
+        "install": "default",
+        "ready_ms": 411.118,
+        "first_stream_ms": 9.358,
+        "rss_ready_mib": 71.15625,
+        "rss_stream_mib": 71.375
+      },
+      {
+        "install": "extra",
+        "ready_ms": 399.824,
+        "first_stream_ms": 10.022,
+        "rss_ready_mib": 70.96875,
+        "rss_stream_mib": 71.1875
+      },
+      {
+        "install": "checkpoint",
+        "ready_ms": 422.941,
+        "first_stream_ms": 7.336,
+        "rss_ready_mib": 71.515625,
+        "rss_stream_mib": 71.734375
+      },
+      {
+        "install": "extra",
+        "ready_ms": 605.487,
+        "first_stream_ms": 6.35,
+        "rss_ready_mib": 71.359375,
+        "rss_stream_mib": 69.984375
+      },
+      {
+        "install": "checkpoint",
+        "ready_ms": 426.434,
+        "first_stream_ms": 5.783,
+        "rss_ready_mib": 71.171875,
+        "rss_stream_mib": 71.390625
+      },
+      {
+        "install": "default",
+        "ready_ms": 425.825,
+        "first_stream_ms": 5.937,
+        "rss_ready_mib": 70.71875,
+        "rss_stream_mib": 70.953125
+      },
+      {
+        "install": "extra",
+        "ready_ms": 409.083,
+        "first_stream_ms": 6.45,
+        "rss_ready_mib": 71.453125,
+        "rss_stream_mib": 71.703125
+      },
+      {
+        "install": "default",
+        "ready_ms": 409.624,
+        "first_stream_ms": 9.214,
+        "rss_ready_mib": 70.53125,
+        "rss_stream_mib": 70.78125
+      },
+      {
+        "install": "checkpoint",
+        "ready_ms": 419.004,
+        "first_stream_ms": 6.344,
+        "rss_ready_mib": 71.25,
+        "rss_stream_mib": 71.484375
+      },
+      {
+        "install": "checkpoint",
+        "ready_ms": 676.948,
+        "first_stream_ms": 6.094,
+        "rss_ready_mib": 62.140625,
+        "rss_stream_mib": 62.953125
+      },
+      {
+        "install": "default",
+        "ready_ms": 431.608,
+        "first_stream_ms": 6.549,
+        "rss_ready_mib": 70.96875,
+        "rss_stream_mib": 71.171875
+      },
+      {
+        "install": "extra",
+        "ready_ms": 426.726,
+        "first_stream_ms": 7.08,
+        "rss_ready_mib": 71.515625,
+        "rss_stream_mib": 71.703125
+      },
+      {
+        "install": "checkpoint",
+        "ready_ms": 436.013,
+        "first_stream_ms": 7.641,
+        "rss_ready_mib": 71.203125,
+        "rss_stream_mib": 71.40625
+      },
+      {
+        "install": "extra",
+        "ready_ms": 436.267,
+        "first_stream_ms": 8.142,
+        "rss_ready_mib": 71.53125,
+        "rss_stream_mib": 71.796875
+      },
+      {
+        "install": "default",
+        "ready_ms": 422.688,
+        "first_stream_ms": 6.649,
+        "rss_ready_mib": 71.140625,
+        "rss_stream_mib": 71.34375
+      },
+      {
+        "install": "default",
+        "ready_ms": 415.383,
+        "first_stream_ms": 8.478,
+        "rss_ready_mib": 70.953125,
+        "rss_stream_mib": 71.15625
+      },
+      {
+        "install": "checkpoint",
+        "ready_ms": 452.457,
+        "first_stream_ms": 6.863,
+        "rss_ready_mib": 71.3125,
+        "rss_stream_mib": 71.515625
+      },
+      {
+        "install": "extra",
+        "ready_ms": 400.288,
+        "first_stream_ms": 6.194,
+        "rss_ready_mib": 70.84375,
+        "rss_stream_mib": 71.03125
+      },
+      {
+        "install": "default",
+        "ready_ms": 408.611,
+        "first_stream_ms": 6.88,
+        "rss_ready_mib": 71.046875,
+        "rss_stream_mib": 71.3125
+      },
+      {
+        "install": "extra",
+        "ready_ms": 439.092,
+        "first_stream_ms": 6.388,
+        "rss_ready_mib": 71.171875,
+        "rss_stream_mib": 71.4375
+      },
+      {
+        "install": "checkpoint",
+        "ready_ms": 485.843,
+        "first_stream_ms": 7.376,
+        "rss_ready_mib": 63.4375,
+        "rss_stream_mib": 64.140625
+      },
+      {
+        "install": "extra",
+        "ready_ms": 432.472,
+        "first_stream_ms": 8.556,
+        "rss_ready_mib": 71.140625,
+        "rss_stream_mib": 71.375
+      },
+      {
+        "install": "checkpoint",
+        "ready_ms": 413.511,
+        "first_stream_ms": 9.36,
+        "rss_ready_mib": 71.15625,
+        "rss_stream_mib": 71.390625
+      },
+      {
+        "install": "default",
+        "ready_ms": 423.56,
+        "first_stream_ms": 9.707,
+        "rss_ready_mib": 70.75,
+        "rss_stream_mib": 70.953125
+      },
+      {
+        "install": "extra",
+        "ready_ms": 427.882,
+        "first_stream_ms": 9.41,
+        "rss_ready_mib": 71.234375,
+        "rss_stream_mib": 71.46875
+      },
+      {
+        "install": "default",
+        "ready_ms": 413.404,
+        "first_stream_ms": 7.404,
+        "rss_ready_mib": 71.015625,
+        "rss_stream_mib": 71.25
+      },
+      {
+        "install": "checkpoint",
+        "ready_ms": 411.866,
+        "first_stream_ms": 5.709,
+        "rss_ready_mib": 71.0,
+        "rss_stream_mib": 71.21875
+      }
+    ]
+  },
+  "imports": {
+    "median_cumulative_us": {
+      "checkpoint": {
+        "zstandard": 1453.5,
+        "httpx._decoders": 1786.5
+      },
+      "default": {
+        "zstandard": 49.5,
+        "httpx._decoders": 383.5
+      },
+      "extra": {
+        "zstandard": 1413.0,
+        "httpx._decoders": 1726.0
+      }
+    },
+    "samples": [
+      {
+        "install": "checkpoint",
+        "zstandard": 1753,
+        "httpx._decoders": 2238
+      },
+      {
+        "install": "default",
+        "zstandard": 49,
+        "httpx._decoders": 477
+      },
+      {
+        "install": "extra",
+        "zstandard": 2742,
+        "httpx._decoders": 3221
+      },
+      {
+        "install": "checkpoint",
+        "zstandard": 1605,
+        "httpx._decoders": 1952
+      },
+      {
+        "install": "extra",
+        "zstandard": 1483,
+        "httpx._decoders": 1788
+      },
+      {
+        "install": "default",
+        "zstandard": 50,
+        "httpx._decoders": 364
+      },
+      {
+        "install": "default",
+        "zstandard": 49,
+        "httpx._decoders": 556
+      },
+      {
+        "install": "checkpoint",
+        "zstandard": 1461,
+        "httpx._decoders": 1789
+      },
+      {
+        "install": "extra",
+        "zstandard": 1363,
+        "httpx._decoders": 1660
+      },
+      {
+        "install": "default",
+        "zstandard": 48,
+        "httpx._decoders": 349
+      },
+      {
+        "install": "extra",
+        "zstandard": 1431,
+        "httpx._decoders": 1754
+      },
+      {
+        "install": "checkpoint",
+        "zstandard": 1344,
+        "httpx._decoders": 1661
+      },
+      {
+        "install": "extra",
+        "zstandard": 1417,
+        "httpx._decoders": 1737
+      },
+      {
+        "install": "checkpoint",
+        "zstandard": 1462,
+        "httpx._decoders": 1772
+      },
+      {
+        "install": "default",
+        "zstandard": 53,
+        "httpx._decoders": 447
+      },
+      {
+        "install": "extra",
+        "zstandard": 1281,
+        "httpx._decoders": 1569
+      },
+      {
+        "install": "default",
+        "zstandard": 57,
+        "httpx._decoders": 485
+      },
+      {
+        "install": "checkpoint",
+        "zstandard": 1440,
+        "httpx._decoders": 1805
+      },
+      {
+        "install": "checkpoint",
+        "zstandard": 1422,
+        "httpx._decoders": 1754
+      },
+      {
+        "install": "default",
+        "zstandard": 49,
+        "httpx._decoders": 362
+      },
+      {
+        "install": "extra",
+        "zstandard": 1407,
+        "httpx._decoders": 1708
+      },
+      {
+        "install": "checkpoint",
+        "zstandard": 1430,
+        "httpx._decoders": 1753
+      },
+      {
+        "install": "extra",
+        "zstandard": 1517,
+        "httpx._decoders": 1865
+      },
+      {
+        "install": "default",
+        "zstandard": 53,
+        "httpx._decoders": 519
+      },
+      {
+        "install": "default",
+        "zstandard": 57,
+        "httpx._decoders": 493
+      },
+      {
+        "install": "checkpoint",
+        "zstandard": 1449,
+        "httpx._decoders": 1798
+      },
+      {
+        "install": "extra",
+        "zstandard": 1494,
+        "httpx._decoders": 1869
+      },
+      {
+        "install": "default",
+        "zstandard": 48,
+        "httpx._decoders": 384
+      },
+      {
+        "install": "extra",
+        "zstandard": 1318,
+        "httpx._decoders": 1620
+      },
+      {
+        "install": "checkpoint",
+        "zstandard": 1458,
+        "httpx._decoders": 1784
+      },
+      {
+        "install": "extra",
+        "zstandard": 1402,
+        "httpx._decoders": 1715
+      },
+      {
+        "install": "checkpoint",
+        "zstandard": 1339,
+        "httpx._decoders": 1633
+      },
+      {
+        "install": "default",
+        "zstandard": 51,
+        "httpx._decoders": 383
+      },
+      {
+        "install": "extra",
+        "zstandard": 1371,
+        "httpx._decoders": 1682
+      },
+      {
+        "install": "default",
+        "zstandard": 49,
+        "httpx._decoders": 338
+      },
+      {
+        "install": "checkpoint",
+        "zstandard": 1504,
+        "httpx._decoders": 1807
+      },
+      {
+        "install": "checkpoint",
+        "zstandard": 1500,
+        "httpx._decoders": 1811
+      },
+      {
+        "install": "default",
+        "zstandard": 48,
+        "httpx._decoders": 359
+      },
+      {
+        "install": "extra",
+        "zstandard": 1409,
+        "httpx._decoders": 1710
+      },
+      {
+        "install": "checkpoint",
+        "zstandard": 1433,
+        "httpx._decoders": 1754
+      },
+      {
+        "install": "extra",
+        "zstandard": 1280,
+        "httpx._decoders": 1577
+      },
+      {
+        "install": "default",
+        "zstandard": 48,
+        "httpx._decoders": 342
+      },
+      {
+        "install": "default",
+        "zstandard": 52,
+        "httpx._decoders": 348
+      },
+      {
+        "install": "checkpoint",
+        "zstandard": 4883,
+        "httpx._decoders": 5335
+      },
+      {
+        "install": "extra",
+        "zstandard": 1603,
+        "httpx._decoders": 1964
+      },
+      {
+        "install": "default",
+        "zstandard": 70,
+        "httpx._decoders": 537
+      },
+      {
+        "install": "extra",
+        "zstandard": 1343,
+        "httpx._decoders": 1648
+      },
+      {
+        "install": "checkpoint",
+        "zstandard": 1471,
+        "httpx._decoders": 1793
+      },
+      {
+        "install": "extra",
+        "zstandard": 1422,
+        "httpx._decoders": 1757
+      },
+      {
+        "install": "checkpoint",
+        "zstandard": 1433,
+        "httpx._decoders": 1756
+      },
+      {
+        "install": "default",
+        "zstandard": 53,
+        "httpx._decoders": 385
+      },
+      {
+        "install": "extra",
+        "zstandard": 1825,
+        "httpx._decoders": 5109
+      },
+      {
+        "install": "default",
+        "zstandard": 48,
+        "httpx._decoders": 372
+      },
+      {
+        "install": "checkpoint",
+        "zstandard": 1362,
+        "httpx._decoders": 1672
+      }
+    ]
+  },
+  "live": {
+    "reads": 72,
+    "cache_disabled": true,
+    "matched": true,
+    "server": {
+      "checkpoint": {
+        "zstandard": true,
+        "reads": [
+          {
+            "fixture": 0,
+            "read": "full",
+            "accept": "gzip, deflate, zstd",
+            "encoding": "zstd",
+            "wire_bytes": 1352,
+            "decoded_bytes": 11236,
+            "spans": 8
+          },
+          {
+            "fixture": 0,
+            "read": "resume",
+            "accept": "gzip, deflate, zstd",
+            "encoding": "zstd",
+            "wire_bytes": 811,
+            "decoded_bytes": 2930,
+            "spans": 1
+          },
+          {
+            "fixture": 0,
+            "read": "strict",
+            "accept": "gzip, deflate, zstd",
+            "encoding": "zstd",
+            "wire_bytes": 1352,
+            "decoded_bytes": 11236,
+            "spans": 8
+          },
+          {
+            "fixture": 1,
+            "read": "full",
+            "accept": "gzip, deflate, zstd",
+            "encoding": "zstd",
+            "wire_bytes": 1354,
+            "decoded_bytes": 11239,
+            "spans": 8
+          },
+          {
+            "fixture": 1,
+            "read": "resume",
+            "accept": "gzip, deflate, zstd",
+            "encoding": "zstd",
+            "wire_bytes": 808,
+            "decoded_bytes": 2932,
+            "spans": 1
+          },
+          {
+            "fixture": 1,
+            "read": "strict",
+            "accept": "gzip, deflate, zstd",
+            "encoding": "zstd",
+            "wire_bytes": 1354,
+            "decoded_bytes": 11239,
+            "spans": 8
+          },
+          {
+            "fixture": 2,
+            "read": "full",
+            "accept": "gzip, deflate, zstd",
+            "encoding": "zstd",
+            "wire_bytes": 1364,
+            "decoded_bytes": 11239,
+            "spans": 8
+          },
+          {
+            "fixture": 2,
+            "read": "resume",
+            "accept": "gzip, deflate, zstd",
+            "encoding": "zstd",
+            "wire_bytes": 809,
+            "decoded_bytes": 2932,
+            "spans": 1
+          },
+          {
+            "fixture": 2,
+            "read": "strict",
+            "accept": "gzip, deflate, zstd",
+            "encoding": "zstd",
+            "wire_bytes": 1364,
+            "decoded_bytes": 11239,
+            "spans": 8
+          }
+        ]
+      },
+      "default": {
+        "zstandard": false,
+        "reads": [
+          {
+            "fixture": 0,
+            "read": "full",
+            "accept": "gzip, deflate",
+            "encoding": "gzip",
+            "wire_bytes": 1891,
+            "decoded_bytes": 11236,
+            "spans": 8
+          },
+          {
+            "fixture": 0,
+            "read": "resume",
+            "accept": "gzip, deflate",
+            "encoding": "gzip",
+            "wire_bytes": 1020,
+            "decoded_bytes": 2930,
+            "spans": 1
+          },
+          {
+            "fixture": 0,
+            "read": "strict",
+            "accept": "gzip, deflate",
+            "encoding": "gzip",
+            "wire_bytes": 1891,
+            "decoded_bytes": 11236,
+            "spans": 8
+          },
+          {
+            "fixture": 1,
+            "read": "full",
+            "accept": "gzip, deflate",
+            "encoding": "gzip",
+            "wire_bytes": 1892,
+            "decoded_bytes": 11239,
+            "spans": 8
+          },
+          {
+            "fixture": 1,
+            "read": "resume",
+            "accept": "gzip, deflate",
+            "encoding": "gzip",
+            "wire_bytes": 1023,
+            "decoded_bytes": 2932,
+            "spans": 1
+          },
+          {
+            "fixture": 1,
+            "read": "strict",
+            "accept": "gzip, deflate",
+            "encoding": "gzip",
+            "wire_bytes": 1892,
+            "decoded_bytes": 11239,
+            "spans": 8
+          },
+          {
+            "fixture": 2,
+            "read": "full",
+            "accept": "gzip, deflate",
+            "encoding": "gzip",
+            "wire_bytes": 1901,
+            "decoded_bytes": 11239,
+            "spans": 8
+          },
+          {
+            "fixture": 2,
+            "read": "resume",
+            "accept": "gzip, deflate",
+            "encoding": "gzip",
+            "wire_bytes": 1020,
+            "decoded_bytes": 2932,
+            "spans": 1
+          },
+          {
+            "fixture": 2,
+            "read": "strict",
+            "accept": "gzip, deflate",
+            "encoding": "gzip",
+            "wire_bytes": 1901,
+            "decoded_bytes": 11239,
+            "spans": 8
+          }
+        ]
+      },
+      "extra": {
+        "zstandard": true,
+        "reads": [
+          {
+            "fixture": 0,
+            "read": "full",
+            "accept": "gzip, deflate, zstd",
+            "encoding": "zstd",
+            "wire_bytes": 1352,
+            "decoded_bytes": 11236,
+            "spans": 8
+          },
+          {
+            "fixture": 0,
+            "read": "resume",
+            "accept": "gzip, deflate, zstd",
+            "encoding": "zstd",
+            "wire_bytes": 811,
+            "decoded_bytes": 2930,
+            "spans": 1
+          },
+          {
+            "fixture": 0,
+            "read": "strict",
+            "accept": "gzip, deflate, zstd",
+            "encoding": "zstd",
+            "wire_bytes": 1352,
+            "decoded_bytes": 11236,
+            "spans": 8
+          },
+          {
+            "fixture": 1,
+            "read": "full",
+            "accept": "gzip, deflate, zstd",
+            "encoding": "zstd",
+            "wire_bytes": 1354,
+            "decoded_bytes": 11239,
+            "spans": 8
+          },
+          {
+            "fixture": 1,
+            "read": "resume",
+            "accept": "gzip, deflate, zstd",
+            "encoding": "zstd",
+            "wire_bytes": 808,
+            "decoded_bytes": 2932,
+            "spans": 1
+          },
+          {
+            "fixture": 1,
+            "read": "strict",
+            "accept": "gzip, deflate, zstd",
+            "encoding": "zstd",
+            "wire_bytes": 1354,
+            "decoded_bytes": 11239,
+            "spans": 8
+          },
+          {
+            "fixture": 2,
+            "read": "full",
+            "accept": "gzip, deflate, zstd",
+            "encoding": "zstd",
+            "wire_bytes": 1364,
+            "decoded_bytes": 11239,
+            "spans": 8
+          },
+          {
+            "fixture": 2,
+            "read": "resume",
+            "accept": "gzip, deflate, zstd",
+            "encoding": "zstd",
+            "wire_bytes": 809,
+            "decoded_bytes": 2932,
+            "spans": 1
+          },
+          {
+            "fixture": 2,
+            "read": "strict",
+            "accept": "gzip, deflate, zstd",
+            "encoding": "zstd",
+            "wire_bytes": 1364,
+            "decoded_bytes": 11239,
+            "spans": 8
+          }
+        ]
+      },
+      "identity": {
+        "zstandard": false,
+        "reads": [
+          {
+            "fixture": 0,
+            "read": "full",
+            "accept": "identity",
+            "encoding": "identity",
+            "wire_bytes": 11236,
+            "decoded_bytes": 11236,
+            "spans": 8
+          },
+          {
+            "fixture": 0,
+            "read": "resume",
+            "accept": "identity",
+            "encoding": "identity",
+            "wire_bytes": 2930,
+            "decoded_bytes": 2930,
+            "spans": 1
+          },
+          {
+            "fixture": 0,
+            "read": "strict",
+            "accept": "identity",
+            "encoding": "identity",
+            "wire_bytes": 11236,
+            "decoded_bytes": 11236,
+            "spans": 8
+          },
+          {
+            "fixture": 1,
+            "read": "full",
+            "accept": "identity",
+            "encoding": "identity",
+            "wire_bytes": 11239,
+            "decoded_bytes": 11239,
+            "spans": 8
+          },
+          {
+            "fixture": 1,
+            "read": "resume",
+            "accept": "identity",
+            "encoding": "identity",
+            "wire_bytes": 2932,
+            "decoded_bytes": 2932,
+            "spans": 1
+          },
+          {
+            "fixture": 1,
+            "read": "strict",
+            "accept": "identity",
+            "encoding": "identity",
+            "wire_bytes": 11239,
+            "decoded_bytes": 11239,
+            "spans": 8
+          },
+          {
+            "fixture": 2,
+            "read": "full",
+            "accept": "identity",
+            "encoding": "identity",
+            "wire_bytes": 11239,
+            "decoded_bytes": 11239,
+            "spans": 8
+          },
+          {
+            "fixture": 2,
+            "read": "resume",
+            "accept": "identity",
+            "encoding": "identity",
+            "wire_bytes": 2932,
+            "decoded_bytes": 2932,
+            "spans": 1
+          },
+          {
+            "fixture": 2,
+            "read": "strict",
+            "accept": "identity",
+            "encoding": "identity",
+            "wire_bytes": 11239,
+            "decoded_bytes": 11239,
+            "spans": 8
+          }
+        ]
+      }
+    },
+    "base": {
+      "checkpoint": {
+        "zstandard": true,
+        "reads": [
+          {
+            "fixture": 0,
+            "read": "full",
+            "accept": "gzip, deflate, zstd",
+            "encoding": "zstd",
+            "wire_bytes": 1352,
+            "decoded_bytes": 11236,
+            "spans": 8
+          },
+          {
+            "fixture": 0,
+            "read": "resume",
+            "accept": "gzip, deflate, zstd",
+            "encoding": "zstd",
+            "wire_bytes": 811,
+            "decoded_bytes": 2930,
+            "spans": 1
+          },
+          {
+            "fixture": 0,
+            "read": "strict",
+            "accept": "gzip, deflate, zstd",
+            "encoding": "zstd",
+            "wire_bytes": 1352,
+            "decoded_bytes": 11236,
+            "spans": 8
+          },
+          {
+            "fixture": 1,
+            "read": "full",
+            "accept": "gzip, deflate, zstd",
+            "encoding": "zstd",
+            "wire_bytes": 1354,
+            "decoded_bytes": 11239,
+            "spans": 8
+          },
+          {
+            "fixture": 1,
+            "read": "resume",
+            "accept": "gzip, deflate, zstd",
+            "encoding": "zstd",
+            "wire_bytes": 808,
+            "decoded_bytes": 2932,
+            "spans": 1
+          },
+          {
+            "fixture": 1,
+            "read": "strict",
+            "accept": "gzip, deflate, zstd",
+            "encoding": "zstd",
+            "wire_bytes": 1354,
+            "decoded_bytes": 11239,
+            "spans": 8
+          },
+          {
+            "fixture": 2,
+            "read": "full",
+            "accept": "gzip, deflate, zstd",
+            "encoding": "zstd",
+            "wire_bytes": 1364,
+            "decoded_bytes": 11239,
+            "spans": 8
+          },
+          {
+            "fixture": 2,
+            "read": "resume",
+            "accept": "gzip, deflate, zstd",
+            "encoding": "zstd",
+            "wire_bytes": 809,
+            "decoded_bytes": 2932,
+            "spans": 1
+          },
+          {
+            "fixture": 2,
+            "read": "strict",
+            "accept": "gzip, deflate, zstd",
+            "encoding": "zstd",
+            "wire_bytes": 1364,
+            "decoded_bytes": 11239,
+            "spans": 8
+          }
+        ]
+      },
+      "default": {
+        "zstandard": false,
+        "reads": [
+          {
+            "fixture": 0,
+            "read": "full",
+            "accept": "gzip, deflate",
+            "encoding": "gzip",
+            "wire_bytes": 1891,
+            "decoded_bytes": 11236,
+            "spans": 8
+          },
+          {
+            "fixture": 0,
+            "read": "resume",
+            "accept": "gzip, deflate",
+            "encoding": "gzip",
+            "wire_bytes": 1020,
+            "decoded_bytes": 2930,
+            "spans": 1
+          },
+          {
+            "fixture": 0,
+            "read": "strict",
+            "accept": "gzip, deflate",
+            "encoding": "gzip",
+            "wire_bytes": 1891,
+            "decoded_bytes": 11236,
+            "spans": 8
+          },
+          {
+            "fixture": 1,
+            "read": "full",
+            "accept": "gzip, deflate",
+            "encoding": "gzip",
+            "wire_bytes": 1892,
+            "decoded_bytes": 11239,
+            "spans": 8
+          },
+          {
+            "fixture": 1,
+            "read": "resume",
+            "accept": "gzip, deflate",
+            "encoding": "gzip",
+            "wire_bytes": 1023,
+            "decoded_bytes": 2932,
+            "spans": 1
+          },
+          {
+            "fixture": 1,
+            "read": "strict",
+            "accept": "gzip, deflate",
+            "encoding": "gzip",
+            "wire_bytes": 1892,
+            "decoded_bytes": 11239,
+            "spans": 8
+          },
+          {
+            "fixture": 2,
+            "read": "full",
+            "accept": "gzip, deflate",
+            "encoding": "gzip",
+            "wire_bytes": 1901,
+            "decoded_bytes": 11239,
+            "spans": 8
+          },
+          {
+            "fixture": 2,
+            "read": "resume",
+            "accept": "gzip, deflate",
+            "encoding": "gzip",
+            "wire_bytes": 1020,
+            "decoded_bytes": 2932,
+            "spans": 1
+          },
+          {
+            "fixture": 2,
+            "read": "strict",
+            "accept": "gzip, deflate",
+            "encoding": "gzip",
+            "wire_bytes": 1901,
+            "decoded_bytes": 11239,
+            "spans": 8
+          }
+        ]
+      },
+      "extra": {
+        "zstandard": true,
+        "reads": [
+          {
+            "fixture": 0,
+            "read": "full",
+            "accept": "gzip, deflate, zstd",
+            "encoding": "zstd",
+            "wire_bytes": 1352,
+            "decoded_bytes": 11236,
+            "spans": 8
+          },
+          {
+            "fixture": 0,
+            "read": "resume",
+            "accept": "gzip, deflate, zstd",
+            "encoding": "zstd",
+            "wire_bytes": 811,
+            "decoded_bytes": 2930,
+            "spans": 1
+          },
+          {
+            "fixture": 0,
+            "read": "strict",
+            "accept": "gzip, deflate, zstd",
+            "encoding": "zstd",
+            "wire_bytes": 1352,
+            "decoded_bytes": 11236,
+            "spans": 8
+          },
+          {
+            "fixture": 1,
+            "read": "full",
+            "accept": "gzip, deflate, zstd",
+            "encoding": "zstd",
+            "wire_bytes": 1354,
+            "decoded_bytes": 11239,
+            "spans": 8
+          },
+          {
+            "fixture": 1,
+            "read": "resume",
+            "accept": "gzip, deflate, zstd",
+            "encoding": "zstd",
+            "wire_bytes": 808,
+            "decoded_bytes": 2932,
+            "spans": 1
+          },
+          {
+            "fixture": 1,
+            "read": "strict",
+            "accept": "gzip, deflate, zstd",
+            "encoding": "zstd",
+            "wire_bytes": 1354,
+            "decoded_bytes": 11239,
+            "spans": 8
+          },
+          {
+            "fixture": 2,
+            "read": "full",
+            "accept": "gzip, deflate, zstd",
+            "encoding": "zstd",
+            "wire_bytes": 1364,
+            "decoded_bytes": 11239,
+            "spans": 8
+          },
+          {
+            "fixture": 2,
+            "read": "resume",
+            "accept": "gzip, deflate, zstd",
+            "encoding": "zstd",
+            "wire_bytes": 809,
+            "decoded_bytes": 2932,
+            "spans": 1
+          },
+          {
+            "fixture": 2,
+            "read": "strict",
+            "accept": "gzip, deflate, zstd",
+            "encoding": "zstd",
+            "wire_bytes": 1364,
+            "decoded_bytes": 11239,
+            "spans": 8
+          }
+        ]
+      },
+      "identity": {
+        "zstandard": false,
+        "reads": [
+          {
+            "fixture": 0,
+            "read": "full",
+            "accept": "identity",
+            "encoding": "identity",
+            "wire_bytes": 11236,
+            "decoded_bytes": 11236,
+            "spans": 8
+          },
+          {
+            "fixture": 0,
+            "read": "resume",
+            "accept": "identity",
+            "encoding": "identity",
+            "wire_bytes": 2930,
+            "decoded_bytes": 2930,
+            "spans": 1
+          },
+          {
+            "fixture": 0,
+            "read": "strict",
+            "accept": "identity",
+            "encoding": "identity",
+            "wire_bytes": 11236,
+            "decoded_bytes": 11236,
+            "spans": 8
+          },
+          {
+            "fixture": 1,
+            "read": "full",
+            "accept": "identity",
+            "encoding": "identity",
+            "wire_bytes": 11239,
+            "decoded_bytes": 11239,
+            "spans": 8
+          },
+          {
+            "fixture": 1,
+            "read": "resume",
+            "accept": "identity",
+            "encoding": "identity",
+            "wire_bytes": 2932,
+            "decoded_bytes": 2932,
+            "spans": 1
+          },
+          {
+            "fixture": 1,
+            "read": "strict",
+            "accept": "identity",
+            "encoding": "identity",
+            "wire_bytes": 11239,
+            "decoded_bytes": 11239,
+            "spans": 8
+          },
+          {
+            "fixture": 2,
+            "read": "full",
+            "accept": "identity",
+            "encoding": "identity",
+            "wire_bytes": 11239,
+            "decoded_bytes": 11239,
+            "spans": 8
+          },
+          {
+            "fixture": 2,
+            "read": "resume",
+            "accept": "identity",
+            "encoding": "identity",
+            "wire_bytes": 2932,
+            "decoded_bytes": 2932,
+            "spans": 1
+          },
+          {
+            "fixture": 2,
+            "read": "strict",
+            "accept": "identity",
+            "encoding": "identity",
+            "wire_bytes": 11239,
+            "decoded_bytes": 11239,
+            "spans": 8
+          }
+        ]
+      }
+    }
+  }
+}

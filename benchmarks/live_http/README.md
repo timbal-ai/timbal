@@ -1,5 +1,8 @@
 # Timbal HTTP server with live providers
 
+See [optional Zstandard decoding](TRACE_COMPRESSION.md) for verified platform
+trace reads, wheel footprints, cold start and worker memory.
+
 See [cancellations and allocation pressure](STREAM_PRESSURE.md) for
 immediate and synchronized cancellation, recovery, idle timers, replay
 memory and installation size after the SDK removal.
@@ -197,8 +200,8 @@ These single samples include all first-request work and shared pages. They
 cannot establish the memory savings of replacing an SDK.
 
 The biggest Linux package was `zstandard` at 22.76 MiB (5.29 MiB compressed).
-It comes from `httpx[zstd]` for compressed platform trace reads. Test negotiated
-fallback before considering a packaging change. The MCP dependency tree also
+The [trace compression follow-up](TRACE_COMPRESSION.md) verifies gzip fallback
+and moves Zstandard into an extra. The MCP dependency tree also
 brings in `cryptography`, which is used by telephony and Snowflake. The
 `without_mcp` rows in the raw data only describe dependency reachability.
 
