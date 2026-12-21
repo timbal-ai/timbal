@@ -1,5 +1,6 @@
 import asyncio
 import time
+from collections import OrderedDict
 from collections.abc import AsyncGenerator
 from typing import Any
 
@@ -266,11 +267,15 @@ class JobStore:
         retention_secs: float = DEFAULT_RETENTION_SECS,
         max_events: int | None = DEFAULT_MAX_EVENTS,
         max_bytes: int | None = DEFAULT_MAX_BYTES,
+        *,
+        retain_tasks: bool = True,
     ) -> None:
         self._jobs: dict[str, Job] = {}
-        # Ids of finished jobs dropped before their window lapsed (non-replayable ones go as they end), and
-        # when: what ``require_new`` refuses besides the jobs still held.
-        self._finished_ids: dict[str, float] = {}
+        # All jobs have the same retention window. Track them in completion
+        # order so a new request only pays for ids that actually expired.
+        # Non-replayable jobs keep only this entry for the require_new check.
+        self._finished_ids: OrderedDict[str, float] = OrderedDict()
+        self._retain_tasks = retain_tasks
         self._retention_secs = retention_secs
         self._max_events = max_events
         self._max_bytes = max_bytes
@@ -306,12 +311,15 @@ class JobStore:
             max_events=self._max_events,
             max_bytes=self._max_bytes,
         )
-        job.task = asyncio.create_task(self._run(runnable, params, job))
-        # A job nobody can reconnect to has nothing to retain, so it goes as
-        # soon as it ends instead of waiting out the window.
-        if not replayable:
-            job.task.add_done_callback(lambda _: self._forget(_job_id, job))
+        task = asyncio.create_task(self._run(runnable, params, job, _job_id))
+        job.task = task
+        self._finished_ids.pop(_job_id, None)
         self._jobs[_job_id] = job
+        # An eager task can finish before the store registers it.
+        if job.done:
+            self._index_finished(_job_id, job)
+        # A task cancelled before its coroutine starts never runs _run's finally.
+        task.add_done_callback(lambda _: self._task_done(_job_id, job))
         return _job_id, job
 
     def get_job(self, job_id: str, now: float | None = None) -> Job | None:
@@ -329,7 +337,8 @@ class JobStore:
         if job is None:
             return None
         if job.expired(self._retention_secs, now):
-            self._forget(job_id, job)
+            del self._jobs[job_id]
+            self._finished_ids.pop(job_id, None)
             return None
         return job
 
@@ -348,21 +357,31 @@ class JobStore:
     def reap(self, now: float | None = None) -> None:
         """Forget every job whose retention window has passed."""
         now = time.monotonic() if now is None else now
-        for job_id in [
-            job_id for job_id, job in self._jobs.items() if job.expired(self._retention_secs, now)
-        ]:
-            del self._jobs[job_id]
-        for job_id in [job_id for job_id, at in self._finished_ids.items() if now - at >= self._retention_secs]:
-            del self._finished_ids[job_id]
+        while self._finished_ids:
+            oldest = next(iter(self._finished_ids))
+            if now - self._finished_ids[oldest] < self._retention_secs:
+                break
+            self._finished_ids.popitem(last=False)
+            self._jobs.pop(oldest, None)
 
-    def _forget(self, job_id: str, job: Job) -> None:
-        """Drop ``job_id``, but only while it still refers to ``job``."""
-        if self._jobs.get(job_id) is job:
-            del self._jobs[job_id]
-            # From when it ended, not now: a job dropped once its window lapsed must not refuse its id for another.
-            self._finished_ids[job_id] = job.finished_at if job.finished_at is not None else time.monotonic()
+    def _task_done(self, job_id: str, job: Job) -> None:
+        if not job.done:
+            job.finish()
+            self._index_finished(job_id, job)
+        if not self._retain_tasks:
+            # Keep replay events while releasing the task context and any
+            # cancellation traceback that still references the request.
+            job.task = None
 
-    async def _run(self, runnable, params, job: Job):
+    def _index_finished(self, job_id: str, job: Job) -> None:
+        if self._jobs.get(job_id) is not job:
+            return  # The id was already reused or expired.
+        assert job.finished_at is not None
+        self._finished_ids[job_id] = job.finished_at
+        if not job.replayable:
+            del self._jobs[job_id]
+
+    async def _run(self, runnable, params, job: Job, job_id: str):
         from ..platform._http_session import platform_http_session
 
         try:
@@ -371,3 +390,4 @@ class JobStore:
                     job.append(event)
         finally:
             job.finish()
+            self._index_finished(job_id, job)

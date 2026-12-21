@@ -1,0 +1,183 @@
+{
+  "timbal": "3.0.0b1",
+  "package_bytes": {
+    "annotated-doc": 9753,
+    "annotated-types": 37233,
+    "anthropic": 1487851,
+    "anyio": 457644,
+    "attrs": 233468,
+    "certifi": 280699,
+    "cffi": 731114,
+    "click": 428667,
+    "cryptography": 13280904,
+    "distro": 70096,
+    "dnspython": 1094643,
+    "docstring-parser": 175915,
+    "email-validator": 101693,
+    "fastapi": 753341,
+    "h11": 104105,
+    "httpcore": 288194,
+    "httpx": 295889,
+    "httpx-sse": 20376,
+    "idna": 354242,
+    "jiter": 843734,
+    "jsonschema": 476691,
+    "jsonschema-specifications": 47479,
+    "mcp": 863571,
+    "openai": 4027126,
+    "ormsgpack": 429014,
+    "pycparser": 203921,
+    "pydantic": 1851636,
+    "pydantic-core": 5097707,
+    "pydantic-settings": 221903,
+    "pyjwt": 102503,
+    "python-dotenv": 62501,
+    "python-multipart": 89457,
+    "pyyaml": 2903798,
+    "referencing": 115554,
+    "rpds-py": 1069785,
+    "sniffio": 23097,
+    "sse-starlette": 36812,
+    "starlette": 263917,
+    "structlog": 237041,
+    "timbal": 7726453,
+    "tqdm": 225949,
+    "typing-extensions": 178331,
+    "typing-inspection": 53810,
+    "uuid7": 16521,
+    "uvicorn": 224714,
+    "websockets": 670081,
+    "zstandard": 23870746
+  },
+  "base": {
+    "default": {
+      "files": 3302,
+      "bytes": 70277490,
+      "tar_gz_bytes": 18389372,
+      "removed": []
+    },
+    "without_openai": {
+      "files": 2198,
+      "bytes": 66024415,
+      "tar_gz_bytes": 17787570,
+      "removed": [
+        "openai",
+        "tqdm"
+      ]
+    },
+    "without_anthropic": {
+      "files": 2740,
+      "bytes": 68613724,
+      "tar_gz_bytes": 18137947,
+      "removed": [
+        "anthropic",
+        "docstring-parser"
+      ]
+    },
+    "without_openai_anthropic": {
+      "files": 1598,
+      "bytes": 63423722,
+      "tar_gz_bytes": 17152781,
+      "removed": [
+        "anthropic",
+        "distro",
+        "docstring-parser",
+        "jiter",
+        "openai",
+        "sniffio",
+        "tqdm"
+      ]
+    },
+    "without_mcp": {
+      "files": 2824,
+      "bytes": 53809631,
+      "tar_gz_bytes": 13214865,
+      "removed": [
+        "cffi",
+        "click",
+        "cryptography",
+        "httpx-sse",
+        "mcp",
+        "pycparser",
+        "pydantic-settings",
+        "pyjwt",
+        "python-multipart",
+        "sse-starlette",
+        "starlette",
+        "uvicorn"
+      ]
+    },
+    "without_zstd": {
+      "files": 3289,
+      "bytes": 46406744,
+      "tar_gz_bytes": 12844682,
+      "removed": [
+        "zstandard"
+      ]
+    }
+  },
+  "server": {
+    "default": {
+      "files": 3448,
+      "bytes": 72139679,
+      "tar_gz_bytes": 18864384,
+      "removed": []
+    },
+    "without_openai": {
+      "files": 2344,
+      "bytes": 67886604,
+      "tar_gz_bytes": 18256157,
+      "removed": [
+        "openai",
+        "tqdm"
+      ]
+    },
+    "without_anthropic": {
+      "files": 2886,
+      "bytes": 70475913,
+      "tar_gz_bytes": 18607898,
+      "removed": [
+        "anthropic",
+        "docstring-parser"
+      ]
+    },
+    "without_openai_anthropic": {
+      "files": 1744,
+      "bytes": 65285911,
+      "tar_gz_bytes": 17618356,
+      "removed": [
+        "anthropic",
+        "distro",
+        "docstring-parser",
+        "jiter",
+        "openai",
+        "sniffio",
+        "tqdm"
+      ]
+    },
+    "without_mcp": {
+      "files": 3084,
+      "bytes": 56589118,
+      "tar_gz_bytes": 13897849,
+      "removed": [
+        "cffi",
+        "cryptography",
+        "httpx-sse",
+        "mcp",
+        "pycparser",
+        "pydantic-settings",
+        "pyjwt",
+        "python-multipart",
+        "sse-starlette"
+      ]
+    },
+    "without_zstd": {
+      "files": 3435,
+      "bytes": 48268933,
+      "tar_gz_bytes": 13318198,
+      "removed": [
+        "zstandard"
+      ]
+    }
+  }
+}

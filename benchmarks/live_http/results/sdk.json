@@ -1,0 +1,6 @@
+[
+  {"model":"openai/gpt-4.1-mini","sdk_version":"2.24.0","numbers":2,"bytes":6280,"repeats":50,"median_ms":{"sdk":1.9125,"httpx_sse":0.202}},
+  {"model":"anthropic/claude-haiku-4-5","sdk_version":"0.84.0","numbers":2,"bytes":1237,"repeats":50,"median_ms":{"sdk":0.376,"httpx_sse":0.1285}},
+  {"model":"openai/gpt-4.1-mini","sdk_version":"2.24.0","numbers":50,"bytes":31798,"repeats":50,"median_ms":{"sdk":7.776,"httpx_sse":0.5589999999999999}},
+  {"model":"anthropic/claude-haiku-4-5","sdk_version":"0.84.0","numbers":50,"bytes":4302,"repeats":50,"median_ms":{"sdk":0.741,"httpx_sse":0.201}}
+]

@@ -1,0 +1,280 @@
+{
+  "runtime": {
+    "platform": "macOS arm64",
+    "python": "3.12.8",
+    "packages": {
+      "timbal": "3.0.0b1",
+      "httpx": "0.28.1",
+      "httpx-sse": "0.4.3",
+      "uvicorn": "0.41.0"
+    },
+    "server_package_count": 40,
+    "provider_sdks": []
+  },
+  "runs": [
+    {
+      "mode": "responses + messages",
+      "passed": 34,
+      "elapsed_seconds": 39.16,
+      "checks": [
+        {
+          "case": "nested_structured_output",
+          "route": "anthropic-direct",
+          "status": "passed"
+        },
+        {
+          "case": "nested_structured_output",
+          "route": "anthropic-platform",
+          "status": "passed"
+        },
+        {
+          "case": "nested_structured_output",
+          "route": "openai-direct",
+          "status": "passed"
+        },
+        {
+          "case": "nested_structured_output",
+          "route": "openai-platform",
+          "status": "passed"
+        },
+        {
+          "case": "multimodal_output",
+          "route": "anthropic-direct",
+          "status": "passed"
+        },
+        {
+          "case": "multimodal_output",
+          "route": "anthropic-platform",
+          "status": "passed"
+        },
+        {
+          "case": "multimodal_output",
+          "route": "openai-direct",
+          "status": "passed"
+        },
+        {
+          "case": "multimodal_output",
+          "route": "openai-platform",
+          "status": "passed"
+        },
+        {
+          "case": "streamed_tool_call",
+          "route": "anthropic-direct",
+          "status": "passed"
+        },
+        {
+          "case": "streamed_tool_call",
+          "route": "anthropic-platform",
+          "status": "passed"
+        },
+        {
+          "case": "streamed_tool_call",
+          "route": "openai-direct",
+          "status": "passed"
+        },
+        {
+          "case": "streamed_tool_call",
+          "route": "openai-platform",
+          "status": "passed"
+        },
+        {
+          "case": "retry_then_live",
+          "route": "anthropic-direct",
+          "status": "passed"
+        },
+        {
+          "case": "retry_then_live",
+          "route": "anthropic-platform",
+          "status": "passed"
+        },
+        {
+          "case": "retry_then_live",
+          "route": "openai-direct",
+          "status": "passed"
+        },
+        {
+          "case": "retry_then_live",
+          "route": "openai-platform",
+          "status": "passed"
+        },
+        {
+          "case": "cross_provider_failover",
+          "route": "anthropic-direct",
+          "status": "passed"
+        },
+        {
+          "case": "cross_provider_failover",
+          "route": "anthropic-platform",
+          "status": "passed"
+        },
+        {
+          "case": "cross_provider_failover",
+          "route": "openai-direct",
+          "status": "passed"
+        },
+        {
+          "case": "cross_provider_failover",
+          "route": "openai-platform",
+          "status": "passed"
+        },
+        {
+          "case": "bad_request_never_retried",
+          "route": "anthropic-direct",
+          "status": "passed"
+        },
+        {
+          "case": "bad_request_never_retried",
+          "route": "anthropic-platform",
+          "status": "passed"
+        },
+        {
+          "case": "bad_request_never_retried",
+          "route": "openai-direct",
+          "status": "passed"
+        },
+        {
+          "case": "bad_request_never_retried",
+          "route": "openai-platform",
+          "status": "passed"
+        },
+        {
+          "case": "interrupted_stream_never_replayed",
+          "route": "anthropic-direct",
+          "status": "passed"
+        },
+        {
+          "case": "interrupted_stream_never_replayed",
+          "route": "anthropic-platform",
+          "status": "passed"
+        },
+        {
+          "case": "interrupted_stream_never_replayed",
+          "route": "openai-direct",
+          "status": "passed"
+        },
+        {
+          "case": "interrupted_stream_never_replayed",
+          "route": "openai-platform",
+          "status": "passed"
+        },
+        {
+          "case": "cancel_releases_live_stream",
+          "route": "anthropic-direct",
+          "status": "passed"
+        },
+        {
+          "case": "cancel_releases_live_stream",
+          "route": "anthropic-platform",
+          "status": "passed"
+        },
+        {
+          "case": "cancel_releases_live_stream",
+          "route": "openai-direct",
+          "status": "passed"
+        },
+        {
+          "case": "cancel_releases_live_stream",
+          "route": "openai-platform",
+          "status": "passed"
+        },
+        {
+          "case": "platform_chat_routing",
+          "route": "timbal-platform",
+          "status": "passed"
+        },
+        {
+          "case": "platform_chat_routing",
+          "route": "google-platform",
+          "status": "passed"
+        }
+      ]
+    },
+    {
+      "mode": "chat_completions (-k openai)",
+      "passed": 16,
+      "elapsed_seconds": 26.95,
+      "checks": [
+        {
+          "case": "nested_structured_output",
+          "route": "openai-direct",
+          "status": "passed"
+        },
+        {
+          "case": "nested_structured_output",
+          "route": "openai-platform",
+          "status": "passed"
+        },
+        {
+          "case": "multimodal_output",
+          "route": "openai-direct",
+          "status": "passed"
+        },
+        {
+          "case": "multimodal_output",
+          "route": "openai-platform",
+          "status": "passed"
+        },
+        {
+          "case": "streamed_tool_call",
+          "route": "openai-direct",
+          "status": "passed"
+        },
+        {
+          "case": "streamed_tool_call",
+          "route": "openai-platform",
+          "status": "passed"
+        },
+        {
+          "case": "retry_then_live",
+          "route": "openai-direct",
+          "status": "passed"
+        },
+        {
+          "case": "retry_then_live",
+          "route": "openai-platform",
+          "status": "passed"
+        },
+        {
+          "case": "cross_provider_failover",
+          "route": "openai-direct",
+          "status": "passed"
+        },
+        {
+          "case": "cross_provider_failover",
+          "route": "openai-platform",
+          "status": "passed"
+        },
+        {
+          "case": "bad_request_never_retried",
+          "route": "openai-direct",
+          "status": "passed"
+        },
+        {
+          "case": "bad_request_never_retried",
+          "route": "openai-platform",
+          "status": "passed"
+        },
+        {
+          "case": "interrupted_stream_never_replayed",
+          "route": "openai-direct",
+          "status": "passed"
+        },
+        {
+          "case": "interrupted_stream_never_replayed",
+          "route": "openai-platform",
+          "status": "passed"
+        },
+        {
+          "case": "cancel_releases_live_stream",
+          "route": "openai-direct",
+          "status": "passed"
+        },
+        {
+          "case": "cancel_releases_live_stream",
+          "route": "openai-platform",
+          "status": "passed"
+        }
+      ]
+    }
+  ]
+}

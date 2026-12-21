@@ -1,12 +1,8 @@
-"""SDK client cache and resolution (API keys, platform proxy fallback).
-
-Provider SDKs (openai, anthropic) are imported lazily — at client resolution,
-never at module import. They account for ~460ms (a third) of
-``from timbal import Agent`` otherwise.
-"""
+"""Cached HTTPX clients, platform proxy fallback and warmup."""
 
 import asyncio
 import os
+import time
 from types import SimpleNamespace
 from typing import Any
 
@@ -17,14 +13,14 @@ from .registry import _PROVIDERS, _ProviderConfig
 
 logger = structlog.get_logger("timbal.core.llm")
 
-# Module-level client cache keyed by (client_class, api_key, base_url, provider).
+# Module-level client cache keyed by (client_class, api_key, base_url, provider, platform_proxy).
 # Reusing clients preserves the underlying httpx connection pool, avoiding a
 # fresh TCP+TLS handshake on every LLM call (~200-300ms saved per request).
 # Per-request tracing headers (run_id, call_id) are passed via extra_headers
 # on each individual .create() call instead.
 # Concurrency-safe: all coroutines run on one thread in asyncio; the GIL
 # ensures check-and-assign is atomic (no await between the if and the write).
-# Values are AsyncOpenAI | AsyncAnthropic instances (SDKs imported lazily).
+# Values are OpenAIClient | AnthropicClient instances (both imported lazily).
 _CLIENT_CACHE: dict[tuple, Any] = {}
 
 # Shared httpx client for async file loading. Reused across LLM calls to
@@ -51,14 +47,35 @@ def _get_file_client() -> Any:
     return _FILE_CLIENT
 
 
-def _get_client(cls: type, api_key: str, base_url: str | None, provider: str) -> Any:
-    cache_key = (cls, api_key, base_url, provider)
+def _get_client(cls: type, api_key: str, base_url: str | None, provider: str, *, platform_proxy: bool = False) -> Any:
+    cache_key = (cls, api_key, base_url, provider, platform_proxy)
     if cache_key not in _CLIENT_CACHE:
         kwargs: dict[str, Any] = {"api_key": api_key, "default_headers": {"x-provider": provider}}
+        if platform_proxy:
+            kwargs["platform_proxy"] = True
         if base_url:
             kwargs["base_url"] = base_url
         _CLIENT_CACHE[cache_key] = cls(**kwargs)
     return _CLIENT_CACHE[cache_key]
+
+
+async def close_idle_clients(idle_seconds: float) -> None:
+    """Retire unused pools, including those for credentials that no longer receive traffic."""
+    cutoff = time.monotonic() - idle_seconds
+    loop = asyncio.get_running_loop()
+    for key, client in list(_CLIENT_CACHE.items()):
+        # Another cleanup can run while a previous pool is closing. Check
+        # identity and remove before awaiting so a new caller gets a fresh pool.
+        if _CLIENT_CACHE.get(key) is not client or client.loop not in (None, loop):
+            continue
+        if client.users or client.idle_since > cutoff:
+            continue
+        del _CLIENT_CACHE[key]
+        client.retired = True
+        try:
+            await client.close()
+        except Exception as exc:
+            logger.warning("llm_pool_close_failed", error_type=type(exc).__name__)
 
 
 def _resolve_client(
@@ -68,11 +85,12 @@ def _resolve_client(
     base_url: str | None,
     run_context: Any,
 ) -> tuple[Any, str | None]:
-    """Resolve API key, base URL, and return the appropriate SDK client.
+    """Resolve API key, base URL, and return the appropriate client.
 
     Returns:
         (client, resolved_base_url) — base_url may have been updated for platform proxies.
     """
+    platform_proxy = False
     if not api_key and not config.platform_only:
         api_key = os.getenv(config.env_key)
     if not api_key:
@@ -81,6 +99,7 @@ def _resolve_client(
             and run_context.platform_config is not None
             and run_context.platform_config.subject is not None
         ):
+            platform_proxy = True
             api_key = run_context.platform_config.auth.header_value
             base_url = (
                 f"https://{run_context.platform_config.host}"
@@ -95,14 +114,16 @@ def _resolve_client(
             )
         raise APIKeyNotFoundError(f"{config.env_key} not found.")
 
-    # Lazy SDK import: after the first call this is a sys.modules lookup (~1µs).
+    # Lazy transport import: after the first call this is a sys.modules lookup (~1µs).
     if config.client_type == "anthropic":
-        from anthropic import AsyncAnthropic
+        from .anthropic_http import AnthropicClient
 
-        return _get_client(AsyncAnthropic, api_key, base_url, "anthropic"), base_url
-    from openai import AsyncOpenAI
+        return _get_client(AnthropicClient, api_key, base_url, "anthropic", platform_proxy=platform_proxy), base_url
+    from .openai_http import OpenAIClient
 
-    return _get_client(AsyncOpenAI, api_key, base_url or config.default_base_url, provider), base_url
+    return _get_client(
+        OpenAIClient, api_key, base_url or config.default_base_url, provider, platform_proxy=platform_proxy
+    ), base_url
 
 
 async def warmup_llm_connection(model: str) -> None:
@@ -111,7 +132,7 @@ async def warmup_llm_connection(model: str) -> None:
     The first LLM call of a process pays TCP+TLS(+HTTP/2) setup before any
     token arrives — measured ~1.3s extra TTFT cold vs warm against
     api.openai.com. This issues one lightweight authenticated GET
-    (``/models``) through the same cached SDK client the real calls will use,
+    (``/models``) through the same cached client the real calls will use,
     so the pool is hot by the time the first request fires.
 
     Best-effort and side-effect free: any failure (no API key, unsupported

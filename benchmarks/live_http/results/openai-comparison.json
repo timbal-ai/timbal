@@ -1,0 +1,834 @@
+{
+  "paired": [
+    {
+      "model": "openai/gpt-4.1-mini",
+      "ready_ms": 1461.236,
+      "loaded_at_start": "",
+      "rss_ready_mib": 71.4375,
+      "cold_stream": {
+        "first_event_ms": 703.138,
+        "first_text_ms": 1676.085,
+        "total_ms": 1676.899
+      },
+      "cold_health_max_ms": 697.041,
+      "rss_cold_mib": 117.8125,
+      "warm_stream": {
+        "first_event_ms": [7.222, 3.524],
+        "first_text_ms": [436.421, 1220.205],
+        "total_ms": [608.093, 1390.549]
+      },
+      "warm_run": {
+        "total_ms": [708.616, 413.597]
+      },
+      "rss_warm_mib": 118.015625,
+      "pair": 1,
+      "implementation": "sdk",
+      "python": "3.12.8",
+      "openai_version": "2.24.0",
+      "api": "responses",
+      "tool": false,
+      "usage_per_request": {
+        "openai/gpt-4.1-mini:input_text_tokens": 20,
+        "openai/gpt-4.1-mini:output_text_tokens": 4
+      }
+    },
+    {
+      "model": "openai/gpt-4.1-mini",
+      "ready_ms": 1349.958,
+      "loaded_at_start": "",
+      "rss_ready_mib": 71.15625,
+      "cold_stream": {
+        "first_event_ms": 47.641,
+        "first_text_ms": 306.925,
+        "total_ms": 472.777
+      },
+      "cold_health_max_ms": 37.972,
+      "rss_cold_mib": 79.09375,
+      "warm_stream": {
+        "first_event_ms": [3.559, 26.591],
+        "first_text_ms": [208.841, 254.147],
+        "total_ms": [693.073, 682.287]
+      },
+      "warm_run": {
+        "total_ms": [409.232, 629.495]
+      },
+      "rss_warm_mib": 79.125,
+      "pair": 1,
+      "implementation": "httpx",
+      "python": "3.12.8",
+      "openai_version": null,
+      "api": "responses",
+      "tool": false,
+      "usage_per_request": {
+        "openai/gpt-4.1-mini:input_text_tokens": 20,
+        "openai/gpt-4.1-mini:output_text_tokens": 4
+      }
+    },
+    {
+      "model": "openai/gpt-4.1-mini",
+      "ready_ms": 420.646,
+      "loaded_at_start": "",
+      "rss_ready_mib": 70.984375,
+      "cold_stream": {
+        "first_event_ms": 58.747,
+        "first_text_ms": 281.781,
+        "total_ms": 594.904
+      },
+      "cold_health_max_ms": 48.361,
+      "rss_cold_mib": 78.859375,
+      "warm_stream": {
+        "first_event_ms": [4.299, 2.398],
+        "first_text_ms": [857.561, 208.883],
+        "total_ms": [981.633, 508.66]
+      },
+      "warm_run": {
+        "total_ms": [2283.194, 517.885]
+      },
+      "rss_warm_mib": 78.96875,
+      "pair": 2,
+      "implementation": "httpx",
+      "python": "3.12.8",
+      "openai_version": null,
+      "api": "responses",
+      "tool": false,
+      "usage_per_request": {
+        "openai/gpt-4.1-mini:input_text_tokens": 20,
+        "openai/gpt-4.1-mini:output_text_tokens": 4
+      }
+    },
+    {
+      "model": "openai/gpt-4.1-mini",
+      "ready_ms": 548.132,
+      "loaded_at_start": "",
+      "rss_ready_mib": 71.390625,
+      "cold_stream": {
+        "first_event_ms": 394.973,
+        "first_text_ms": 956.373,
+        "total_ms": 975.523
+      },
+      "cold_health_max_ms": 389.527,
+      "rss_cold_mib": 117.71875,
+      "warm_stream": {
+        "first_event_ms": [3.412, 2.538],
+        "first_text_ms": [310.071, 197.707],
+        "total_ms": [517.79, 324.923]
+      },
+      "warm_run": {
+        "total_ms": [617.86, 564.008]
+      },
+      "rss_warm_mib": 117.90625,
+      "pair": 2,
+      "implementation": "sdk",
+      "python": "3.12.8",
+      "openai_version": "2.24.0",
+      "api": "responses",
+      "tool": false,
+      "usage_per_request": {
+        "openai/gpt-4.1-mini:input_text_tokens": 20,
+        "openai/gpt-4.1-mini:output_text_tokens": 4
+      }
+    },
+    {
+      "model": "openai/gpt-4.1-mini",
+      "ready_ms": 414.528,
+      "loaded_at_start": "",
+      "rss_ready_mib": 71.4375,
+      "cold_stream": {
+        "first_event_ms": 307.125,
+        "first_text_ms": 853.24,
+        "total_ms": 1036.286
+      },
+      "cold_health_max_ms": 301.539,
+      "rss_cold_mib": 117.796875,
+      "warm_stream": {
+        "first_event_ms": [3.452, 2.539],
+        "first_text_ms": [217.968, 273.997],
+        "total_ms": [471.325, 797.07]
+      },
+      "warm_run": {
+        "total_ms": [531.062, 666.445]
+      },
+      "rss_warm_mib": 118.09375,
+      "pair": 3,
+      "implementation": "sdk",
+      "python": "3.12.8",
+      "openai_version": "2.24.0",
+      "api": "responses",
+      "tool": false,
+      "usage_per_request": {
+        "openai/gpt-4.1-mini:input_text_tokens": 20,
+        "openai/gpt-4.1-mini:output_text_tokens": 4
+      }
+    },
+    {
+      "model": "openai/gpt-4.1-mini",
+      "ready_ms": 492.596,
+      "loaded_at_start": "",
+      "rss_ready_mib": 71.5,
+      "cold_stream": {
+        "first_event_ms": 63.503,
+        "first_text_ms": 355.46,
+        "total_ms": 651.078
+      },
+      "cold_health_max_ms": 53.204,
+      "rss_cold_mib": 79.453125,
+      "warm_stream": {
+        "first_event_ms": [6.033, 4.635],
+        "first_text_ms": [381.651, 233.087],
+        "total_ms": [563.935, 502.124]
+      },
+      "warm_run": {
+        "total_ms": [719.752, 374.027]
+      },
+      "rss_warm_mib": 79.53125,
+      "pair": 3,
+      "implementation": "httpx",
+      "python": "3.12.8",
+      "openai_version": null,
+      "api": "responses",
+      "tool": false,
+      "usage_per_request": {
+        "openai/gpt-4.1-mini:input_text_tokens": 20,
+        "openai/gpt-4.1-mini:output_text_tokens": 4
+      }
+    },
+    {
+      "model": "openai/gpt-4.1-mini",
+      "ready_ms": 443.802,
+      "loaded_at_start": "",
+      "rss_ready_mib": 71.71875,
+      "cold_stream": {
+        "first_event_ms": 55.75,
+        "first_text_ms": 334.292,
+        "total_ms": 701.352
+      },
+      "cold_health_max_ms": 45.368,
+      "rss_cold_mib": 79.515625,
+      "warm_stream": {
+        "first_event_ms": [7.153, 3.718],
+        "first_text_ms": [262.415, 254.087],
+        "total_ms": [535.88, 355.588]
+      },
+      "warm_run": {
+        "total_ms": [391.159, 2493.202]
+      },
+      "rss_warm_mib": 79.609375,
+      "pair": 4,
+      "implementation": "httpx",
+      "python": "3.12.8",
+      "openai_version": null,
+      "api": "responses",
+      "tool": false,
+      "usage_per_request": {
+        "openai/gpt-4.1-mini:input_text_tokens": 20,
+        "openai/gpt-4.1-mini:output_text_tokens": 4
+      }
+    },
+    {
+      "model": "openai/gpt-4.1-mini",
+      "ready_ms": 534.67,
+      "loaded_at_start": "",
+      "rss_ready_mib": 71.296875,
+      "cold_stream": {
+        "first_event_ms": 394.63,
+        "first_text_ms": 1147.088,
+        "total_ms": 1155.26
+      },
+      "cold_health_max_ms": 389.117,
+      "rss_cold_mib": 117.828125,
+      "warm_stream": {
+        "first_event_ms": [5.151, 5.263],
+        "first_text_ms": [277.819, 216.826],
+        "total_ms": [468.332, 391.002]
+      },
+      "warm_run": {
+        "total_ms": [490.056, 371.637]
+      },
+      "rss_warm_mib": 118.09375,
+      "pair": 4,
+      "implementation": "sdk",
+      "python": "3.12.8",
+      "openai_version": "2.24.0",
+      "api": "responses",
+      "tool": false,
+      "usage_per_request": {
+        "openai/gpt-4.1-mini:input_text_tokens": 20,
+        "openai/gpt-4.1-mini:output_text_tokens": 4
+      }
+    },
+    {
+      "model": "openai/gpt-4.1-mini",
+      "ready_ms": 414.311,
+      "loaded_at_start": "",
+      "rss_ready_mib": 71.46875,
+      "cold_stream": {
+        "first_event_ms": 307.399,
+        "first_text_ms": 826.25,
+        "total_ms": 846.379
+      },
+      "cold_health_max_ms": 298.471,
+      "rss_cold_mib": 117.75,
+      "warm_stream": {
+        "first_event_ms": [4.39, 6.097],
+        "first_text_ms": [328.902, 207.702],
+        "total_ms": [636.992, 478.784]
+      },
+      "warm_run": {
+        "total_ms": [596.693, 578.451]
+      },
+      "rss_warm_mib": 118.09375,
+      "pair": 5,
+      "implementation": "sdk",
+      "python": "3.12.8",
+      "openai_version": "2.24.0",
+      "api": "responses",
+      "tool": false,
+      "usage_per_request": {
+        "openai/gpt-4.1-mini:input_text_tokens": 20,
+        "openai/gpt-4.1-mini:output_text_tokens": 4
+      }
+    },
+    {
+      "model": "openai/gpt-4.1-mini",
+      "ready_ms": 510.076,
+      "loaded_at_start": "",
+      "rss_ready_mib": 71.71875,
+      "cold_stream": {
+        "first_event_ms": 47.496,
+        "first_text_ms": 311.105,
+        "total_ms": 429.603
+      },
+      "cold_health_max_ms": 36.889,
+      "rss_cold_mib": 79.609375,
+      "warm_stream": {
+        "first_event_ms": [3.34, 2.054],
+        "first_text_ms": [323.082, 514.454],
+        "total_ms": [595.995, 777.588]
+      },
+      "warm_run": {
+        "total_ms": [485.884, 358.608]
+      },
+      "rss_warm_mib": 79.609375,
+      "pair": 5,
+      "implementation": "httpx",
+      "python": "3.12.8",
+      "openai_version": null,
+      "api": "responses",
+      "tool": false,
+      "usage_per_request": {
+        "openai/gpt-4.1-mini:input_text_tokens": 20,
+        "openai/gpt-4.1-mini:output_text_tokens": 4
+      }
+    },
+    {
+      "model": "openai/gpt-4.1-mini",
+      "ready_ms": 421.56,
+      "loaded_at_start": "",
+      "rss_ready_mib": 71.453125,
+      "cold_stream": {
+        "first_event_ms": 42.387,
+        "first_text_ms": 272.922,
+        "total_ms": 426.442
+      },
+      "cold_health_max_ms": 32.889,
+      "rss_cold_mib": 79.484375,
+      "warm_stream": {
+        "first_event_ms": [3.19, 1.8],
+        "first_text_ms": [222.783, 200.777],
+        "total_ms": [505.011, 540.115]
+      },
+      "warm_run": {
+        "total_ms": [370.704, 590.811]
+      },
+      "rss_warm_mib": 79.5625,
+      "pair": 6,
+      "implementation": "httpx",
+      "python": "3.12.8",
+      "openai_version": null,
+      "api": "responses",
+      "tool": false,
+      "usage_per_request": {
+        "openai/gpt-4.1-mini:input_text_tokens": 20,
+        "openai/gpt-4.1-mini:output_text_tokens": 4
+      }
+    },
+    {
+      "model": "openai/gpt-4.1-mini",
+      "ready_ms": 479.34,
+      "loaded_at_start": "",
+      "rss_ready_mib": 71.40625,
+      "cold_stream": {
+        "first_event_ms": 368.742,
+        "first_text_ms": 785.523,
+        "total_ms": 905.814
+      },
+      "cold_health_max_ms": 360.054,
+      "rss_cold_mib": 117.765625,
+      "warm_stream": {
+        "first_event_ms": [6.161, 5.504],
+        "first_text_ms": [310.876, 282.225],
+        "total_ms": [436.629, 608.927]
+      },
+      "warm_run": {
+        "total_ms": [2416.476, 511.391]
+      },
+      "rss_warm_mib": 118.203125,
+      "pair": 6,
+      "implementation": "sdk",
+      "python": "3.12.8",
+      "openai_version": "2.24.0",
+      "api": "responses",
+      "tool": false,
+      "usage_per_request": {
+        "openai/gpt-4.1-mini:input_text_tokens": 20,
+        "openai/gpt-4.1-mini:output_text_tokens": 4
+      }
+    }
+  ],
+  "chat": [
+    {
+      "model": "openai/gpt-4.1-mini",
+      "ready_ms": 627.818,
+      "loaded_at_start": "",
+      "rss_ready_mib": 70.1875,
+      "cold_stream": {
+        "first_event_ms": 445.067,
+        "first_text_ms": 2363.99,
+        "total_ms": 2535.359
+      },
+      "cold_health_max_ms": 440.931,
+      "rss_cold_mib": 93.703125,
+      "warm_stream": {
+        "first_event_ms": [4.742],
+        "first_text_ms": [629.163],
+        "total_ms": [831.571]
+      },
+      "warm_run": {
+        "total_ms": [1013.628]
+      },
+      "rss_warm_mib": 89.78125,
+      "pair": 1,
+      "implementation": "sdk",
+      "python": "3.12.8",
+      "openai_version": "2.24.0",
+      "api": "chat_completions",
+      "tool": false,
+      "usage_per_request": {
+        "openai/gpt-4.1-mini:input_text_tokens": 20,
+        "openai/gpt-4.1-mini:output_text_tokens": 3
+      }
+    },
+    {
+      "model": "openai/gpt-4.1-mini",
+      "ready_ms": 561.888,
+      "loaded_at_start": "",
+      "rss_ready_mib": 71.9375,
+      "cold_stream": {
+        "first_event_ms": 53.475,
+        "first_text_ms": 590.828,
+        "total_ms": 805.646
+      },
+      "cold_health_max_ms": 43.631,
+      "rss_cold_mib": 79.8125,
+      "warm_stream": {
+        "first_event_ms": [3.092],
+        "first_text_ms": [584.737],
+        "total_ms": [735.241]
+      },
+      "warm_run": {
+        "total_ms": [766.63]
+      },
+      "rss_warm_mib": 79.8125,
+      "pair": 1,
+      "implementation": "httpx",
+      "python": "3.12.8",
+      "openai_version": null,
+      "api": "chat_completions",
+      "tool": false,
+      "usage_per_request": {
+        "openai/gpt-4.1-mini:input_text_tokens": 20,
+        "openai/gpt-4.1-mini:output_text_tokens": 3
+      }
+    }
+  ],
+  "tool": [
+    {
+      "model": "openai/gpt-4.1-mini",
+      "ready_ms": 552.751,
+      "loaded_at_start": "",
+      "rss_ready_mib": 71.421875,
+      "cold_stream": {
+        "first_event_ms": 398.18,
+        "first_text_ms": 1846.99,
+        "total_ms": 2028.999
+      },
+      "cold_health_max_ms": 397.868,
+      "rss_cold_mib": 118.84375,
+      "pair": 1,
+      "implementation": "sdk",
+      "python": "3.12.8",
+      "openai_version": "2.24.0",
+      "api": "responses",
+      "tool": true,
+      "usage_per_request": {
+        "openai/gpt-4.1-mini:input_text_tokens": 107,
+        "openai/gpt-4.1-mini:output_text_tokens": 17,
+        "lookup_ticket:requests": 1
+      }
+    },
+    {
+      "model": "openai/gpt-4.1-mini",
+      "ready_ms": 503.619,
+      "loaded_at_start": "",
+      "rss_ready_mib": 71.453125,
+      "cold_stream": {
+        "first_event_ms": 62.196,
+        "first_text_ms": 2374.47,
+        "total_ms": 2823.877
+      },
+      "cold_health_max_ms": 52.604,
+      "rss_cold_mib": 79.53125,
+      "pair": 1,
+      "implementation": "httpx",
+      "python": "3.12.8",
+      "openai_version": null,
+      "api": "responses",
+      "tool": true,
+      "usage_per_request": {
+        "openai/gpt-4.1-mini:input_text_tokens": 107,
+        "openai/gpt-4.1-mini:output_text_tokens": 17,
+        "lookup_ticket:requests": 1
+      }
+    }
+  ],
+  "burst": [
+    {
+      "model": "openai/gpt-4.1-mini",
+      "ready_ms": 497.534,
+      "loaded_at_start": "",
+      "rss_ready_mib": 71.46875,
+      "cold_stream": {
+        "first_event_ms": 440.525,
+        "first_text_ms": 1071.381,
+        "total_ms": 1072.605
+      },
+      "cold_health_max_ms": 434.652,
+      "rss_cold_mib": 114.515625,
+      "burst_stream": {
+        "first_event_ms": [4.264, 5.504, 7.377, 8.298],
+        "first_text_ms": [233.674, 315.14, 259.637, 299.493],
+        "total_ms": [470.157, 432.807, 573.496, 711.881]
+      },
+      "burst_ms": 713.01,
+      "burst_health_max_ms": 4.333,
+      "rss_warm_mib": 115.28125,
+      "pair": 1,
+      "implementation": "sdk",
+      "python": "3.12.8",
+      "openai_version": "2.24.0",
+      "api": "responses",
+      "tool": false,
+      "usage_per_request": {
+        "openai/gpt-4.1-mini:input_text_tokens": 20,
+        "openai/gpt-4.1-mini:output_text_tokens": 4
+      }
+    },
+    {
+      "model": "openai/gpt-4.1-mini",
+      "ready_ms": 569.859,
+      "loaded_at_start": "",
+      "rss_ready_mib": 71.6875,
+      "cold_stream": {
+        "first_event_ms": 53.617,
+        "first_text_ms": 370.275,
+        "total_ms": 428.192
+      },
+      "cold_health_max_ms": 43.231,
+      "rss_cold_mib": 79.671875,
+      "burst_stream": {
+        "first_event_ms": [3.548, 4.181, 5.572, 6.069],
+        "first_text_ms": [270.026, 322.738, 270.58, 270.117],
+        "total_ms": [421.004, 582.577, 405.572, 404.783]
+      },
+      "burst_ms": 583.302,
+      "burst_health_max_ms": 3.096,
+      "rss_warm_mib": 80.21875,
+      "pair": 1,
+      "implementation": "httpx",
+      "python": "3.12.8",
+      "openai_version": null,
+      "api": "responses",
+      "tool": false,
+      "usage_per_request": {
+        "openai/gpt-4.1-mini:input_text_tokens": 20,
+        "openai/gpt-4.1-mini:output_text_tokens": 4
+      }
+    }
+  ],
+  "replay": [
+    {
+      "model": "openai/gpt-4.1-mini",
+      "ready_ms": 534.955,
+      "loaded_at_start": "",
+      "rss_ready_mib": 71.15625,
+      "cold_stream": {
+        "first_event_ms": 410.827,
+        "first_text_ms": 644.312,
+        "total_ms": 644.686
+      },
+      "cold_health_max_ms": 406.856,
+      "rss_cold_mib": 116.265625,
+      "warm_stream": {
+        "first_event_ms": [10.425, 7.609, 5.82, 5.101, 4.553, 4.427, 4.108, 3.931, 3.945, 4.52, 3.922, 3.967, 3.953, 3.659, 3.893, 3.821, 3.495, 4.158, 4.065, 3.559, 3.567, 3.551, 3.557, 3.334, 3.58, 3.624, 3.631, 3.92, 3.765, 3.459],
+        "first_text_ms": [10.488, 7.661, 5.869, 5.175, 4.605, 4.47, 4.151, 3.974, 3.981, 4.557, 3.956, 4.004, 3.988, 3.693, 3.929, 3.851, 3.534, 4.196, 4.099, 3.593, 3.602, 3.584, 3.588, 3.364, 3.615, 3.656, 3.663, 3.956, 3.798, 3.492],
+        "total_ms": [11.36, 8.035, 6.255, 5.51, 4.918, 4.762, 4.467, 4.257, 4.469, 4.832, 4.215, 4.269, 4.25, 3.949, 4.275, 4.096, 3.816, 4.51, 4.374, 3.847, 3.866, 3.834, 3.821, 3.587, 3.945, 3.893, 3.852, 4.247, 4.055, 3.683]
+      },
+      "warm_run": {
+        "total_ms": [5.234, 4.598, 3.684, 3.997, 3.722, 4.402, 3.603, 3.502, 3.491, 3.533, 3.422, 3.98, 3.836, 3.601, 3.761, 3.52, 3.517, 3.499, 3.502, 3.797, 3.453, 3.585, 3.479, 3.436, 3.686, 3.412, 3.538, 3.463, 3.403, 3.548]
+      },
+      "rss_warm_mib": 117.109375,
+      "pair": 1,
+      "implementation": "sdk",
+      "python": "3.12.8",
+      "openai_version": "2.24.0",
+      "api": "responses",
+      "tool": false,
+      "replay_bytes": 6301,
+      "usage_per_request": {
+        "openai/gpt-4.1-mini:input_text_tokens": 20,
+        "openai/gpt-4.1-mini:output_text_tokens": 4
+      }
+    },
+    {
+      "model": "openai/gpt-4.1-mini",
+      "ready_ms": 518.148,
+      "loaded_at_start": "",
+      "rss_ready_mib": 71.53125,
+      "cold_stream": {
+        "first_event_ms": 63.402,
+        "first_text_ms": 63.445,
+        "total_ms": 63.782
+      },
+      "cold_health_max_ms": 54.078,
+      "rss_cold_mib": 78.0625,
+      "warm_stream": {
+        "first_event_ms": [7.173, 2.831, 3.541, 3.673, 2.805, 2.488, 2.604, 2.215, 2.101, 2.058, 1.983, 2.404, 2.485, 1.96, 1.974, 1.883, 1.754, 1.913, 1.987, 1.804, 1.9, 1.791, 1.808, 1.795, 1.695, 1.863, 1.717, 1.776, 1.719, 1.751],
+        "first_text_ms": [7.233, 2.874, 3.601, 3.723, 2.85, 2.532, 2.645, 2.255, 2.139, 2.098, 2.017, 2.449, 2.523, 1.997, 2.009, 1.913, 1.786, 1.95, 2.02, 1.836, 1.933, 1.824, 1.84, 1.83, 1.725, 1.895, 1.75, 1.808, 1.751, 1.782],
+        "total_ms": [7.573, 3.203, 4.126, 4.067, 3.169, 2.841, 2.943, 2.529, 2.416, 2.371, 2.277, 2.786, 2.809, 2.255, 2.26, 2.145, 2.04, 2.211, 2.28, 2.073, 2.174, 2.057, 2.068, 2.074, 1.972, 2.131, 1.986, 2.038, 1.98, 2.007]
+      },
+      "warm_run": {
+        "total_ms": [2.313, 1.888, 1.841, 1.784, 2.0, 1.801, 1.872, 1.798, 1.792, 1.761, 1.733, 1.737, 1.821, 2.087, 2.253, 1.892, 1.942, 1.848, 1.8, 1.826, 1.788, 1.958, 4.301, 4.291, 3.227, 3.175, 2.49, 2.148, 1.842, 2.039]
+      },
+      "rss_warm_mib": 78.296875,
+      "pair": 1,
+      "implementation": "httpx",
+      "python": "3.12.8",
+      "openai_version": null,
+      "api": "responses",
+      "tool": false,
+      "replay_bytes": 6301,
+      "usage_per_request": {
+        "openai/gpt-4.1-mini:input_text_tokens": 20,
+        "openai/gpt-4.1-mini:output_text_tokens": 4
+      }
+    },
+    {
+      "model": "openai/gpt-4.1-mini",
+      "ready_ms": 407.29,
+      "loaded_at_start": "",
+      "rss_ready_mib": 71.5625,
+      "cold_stream": {
+        "first_event_ms": 52.488,
+        "first_text_ms": 52.529,
+        "total_ms": 52.853
+      },
+      "cold_health_max_ms": 42.179,
+      "rss_cold_mib": 78.046875,
+      "warm_stream": {
+        "first_event_ms": [6.751, 4.409, 4.118, 3.114, 2.671, 2.422, 2.776, 2.416, 2.43, 2.206, 2.269, 2.555, 2.178, 2.057, 1.995, 2.02, 1.939, 2.007, 2.08, 1.884, 1.85, 1.801, 1.803, 1.837, 1.832, 1.888, 1.739, 1.762, 1.738, 1.734],
+        "first_text_ms": [7.025, 4.467, 4.177, 3.163, 2.72, 2.462, 2.824, 2.456, 2.475, 2.25, 2.314, 2.598, 2.218, 2.1, 2.032, 2.06, 1.976, 2.042, 2.116, 1.919, 1.883, 1.834, 1.836, 1.871, 1.862, 1.922, 1.773, 1.794, 1.771, 1.77],
+        "total_ms": [7.546, 4.921, 4.61, 3.517, 3.058, 2.777, 3.164, 2.763, 2.787, 2.547, 2.609, 2.898, 2.488, 2.377, 2.31, 2.338, 2.229, 2.321, 2.369, 2.175, 2.126, 2.071, 2.136, 2.134, 2.107, 2.164, 2.01, 2.03, 2.026, 2.045]
+      },
+      "warm_run": {
+        "total_ms": [2.62, 1.876, 1.894, 1.961, 2.554, 3.161, 2.517, 2.498, 2.029, 1.902, 1.864, 1.933, 1.947, 1.979, 1.828, 1.815, 1.837, 1.807, 1.923, 2.036, 1.91, 1.969, 1.862, 1.792, 1.789, 1.922, 1.817, 1.723, 1.724, 1.899]
+      },
+      "rss_warm_mib": 78.28125,
+      "pair": 2,
+      "implementation": "httpx",
+      "python": "3.12.8",
+      "openai_version": null,
+      "api": "responses",
+      "tool": false,
+      "replay_bytes": 6301,
+      "usage_per_request": {
+        "openai/gpt-4.1-mini:input_text_tokens": 20,
+        "openai/gpt-4.1-mini:output_text_tokens": 4
+      }
+    },
+    {
+      "model": "openai/gpt-4.1-mini",
+      "ready_ms": 410.46,
+      "loaded_at_start": "",
+      "rss_ready_mib": 71.40625,
+      "cold_stream": {
+        "first_event_ms": 318.377,
+        "first_text_ms": 538.169,
+        "total_ms": 538.559
+      },
+      "cold_health_max_ms": 312.53,
+      "rss_cold_mib": 116.71875,
+      "warm_stream": {
+        "first_event_ms": [8.069, 6.254, 5.709, 7.727, 6.02, 5.483, 4.688, 4.368, 4.424, 4.391, 4.648, 4.332, 3.644, 3.533, 3.962, 3.539, 3.506, 3.977, 3.765, 3.793, 3.87, 3.795, 3.716, 3.847, 3.95, 3.598, 3.687, 3.961, 3.677, 3.761],
+        "first_text_ms": [8.245, 6.308, 5.755, 7.777, 6.06, 5.524, 4.724, 4.414, 4.461, 4.428, 4.688, 4.363, 3.677, 3.569, 3.992, 3.574, 3.539, 4.008, 3.8, 3.824, 3.902, 3.829, 3.751, 3.88, 3.983, 3.631, 3.724, 3.995, 3.712, 3.796],
+        "total_ms": [8.638, 6.751, 6.141, 8.106, 6.6, 5.849, 5.002, 4.723, 4.709, 4.793, 4.966, 4.601, 3.911, 3.845, 4.227, 3.831, 3.777, 4.262, 4.046, 4.067, 4.162, 4.08, 3.997, 4.139, 4.23, 3.878, 4.008, 4.255, 3.969, 4.04]
+      },
+      "warm_run": {
+        "total_ms": [4.565, 3.999, 4.185, 3.963, 4.124, 4.853, 3.715, 3.639, 3.666, 3.836, 4.085, 3.57, 3.556, 3.936, 3.796, 3.757, 3.568, 4.446, 3.656, 3.705, 3.662, 3.734, 3.771, 4.228, 4.09, 3.954, 4.123, 4.255, 4.079, 4.02]
+      },
+      "rss_warm_mib": 117.484375,
+      "pair": 2,
+      "implementation": "sdk",
+      "python": "3.12.8",
+      "openai_version": "2.24.0",
+      "api": "responses",
+      "tool": false,
+      "replay_bytes": 6301,
+      "usage_per_request": {
+        "openai/gpt-4.1-mini:input_text_tokens": 20,
+        "openai/gpt-4.1-mini:output_text_tokens": 4
+      }
+    },
+    {
+      "model": "openai/gpt-4.1-mini",
+      "ready_ms": 432.851,
+      "loaded_at_start": "",
+      "rss_ready_mib": 71.265625,
+      "cold_stream": {
+        "first_event_ms": 330.208,
+        "first_text_ms": 567.688,
+        "total_ms": 568.107
+      },
+      "cold_health_max_ms": 323.64,
+      "rss_cold_mib": 116.359375,
+      "warm_stream": {
+        "first_event_ms": [8.156, 6.227, 5.132, 5.028, 4.552, 4.463, 4.117, 3.97, 3.814, 3.812, 3.714, 3.636, 3.941, 3.436, 3.521, 3.495, 3.563, 3.526, 3.499, 3.783, 3.467, 3.461, 3.567, 3.397, 3.416, 3.96, 4.261, 3.875, 3.739, 4.003],
+        "first_text_ms": [8.214, 6.277, 5.182, 5.075, 4.594, 4.496, 4.158, 4.007, 3.851, 3.849, 3.751, 3.673, 3.976, 3.467, 3.551, 3.528, 3.595, 3.56, 3.534, 3.817, 3.497, 3.494, 3.598, 3.431, 3.45, 4.029, 4.292, 3.907, 3.774, 4.035],
+        "total_ms": [8.75, 6.616, 5.527, 5.387, 4.94, 4.762, 4.443, 4.273, 4.111, 4.11, 4.004, 3.962, 4.238, 3.693, 3.773, 3.759, 3.845, 3.808, 3.797, 4.065, 3.724, 3.679, 3.826, 3.675, 3.691, 4.557, 4.558, 4.157, 4.014, 4.28]
+      },
+      "warm_run": {
+        "total_ms": [4.779, 3.661, 3.626, 3.491, 3.399, 3.976, 4.328, 3.449, 3.454, 3.606, 3.49, 3.365, 3.402, 4.032, 4.308, 3.633, 3.826, 3.908, 3.615, 3.586, 3.631, 3.548, 3.432, 3.632, 3.607, 3.472, 4.246, 5.434, 5.871, 4.343]
+      },
+      "rss_warm_mib": 117.09375,
+      "pair": 3,
+      "implementation": "sdk",
+      "python": "3.12.8",
+      "openai_version": "2.24.0",
+      "api": "responses",
+      "tool": false,
+      "replay_bytes": 6301,
+      "usage_per_request": {
+        "openai/gpt-4.1-mini:input_text_tokens": 20,
+        "openai/gpt-4.1-mini:output_text_tokens": 4
+      }
+    },
+    {
+      "model": "openai/gpt-4.1-mini",
+      "ready_ms": 408.383,
+      "loaded_at_start": "",
+      "rss_ready_mib": 71.59375,
+      "cold_stream": {
+        "first_event_ms": 52.405,
+        "first_text_ms": 52.552,
+        "total_ms": 52.784
+      },
+      "cold_health_max_ms": 42.063,
+      "rss_cold_mib": 78.09375,
+      "warm_stream": {
+        "first_event_ms": [5.746, 3.683, 3.783, 3.078, 2.484, 2.722, 2.827, 2.573, 2.877, 2.484, 2.258, 2.312, 2.443, 2.076, 2.14, 2.062, 1.981, 1.98, 2.233, 1.843, 1.844, 1.882, 1.859, 1.993, 2.154, 2.262, 1.919, 1.896, 1.899, 1.782],
+        "first_text_ms": [5.96, 3.827, 3.839, 3.133, 2.529, 2.764, 2.878, 2.619, 2.932, 2.528, 2.295, 2.371, 2.48, 2.111, 2.178, 2.105, 2.021, 2.077, 2.271, 1.876, 1.875, 1.918, 1.893, 2.024, 2.19, 2.295, 1.953, 1.927, 1.931, 1.812],
+        "total_ms": [6.423, 4.139, 4.224, 3.538, 2.842, 3.075, 3.23, 3.003, 3.319, 2.836, 2.556, 2.694, 2.753, 2.37, 2.451, 2.469, 2.283, 2.286, 2.534, 2.132, 2.118, 2.175, 2.135, 2.32, 2.504, 2.54, 2.192, 2.177, 2.163, 2.043]
+      },
+      "warm_run": {
+        "total_ms": [2.283, 1.817, 1.899, 2.092, 2.346, 2.051, 3.102, 2.299, 2.25, 2.048, 1.859, 1.854, 1.984, 1.974, 1.875, 2.111, 1.866, 1.987, 1.941, 1.828, 1.793, 1.875, 1.832, 1.802, 1.825, 2.008, 2.045, 1.796, 1.784, 1.888]
+      },
+      "rss_warm_mib": 78.34375,
+      "pair": 3,
+      "implementation": "httpx",
+      "python": "3.12.8",
+      "openai_version": null,
+      "api": "responses",
+      "tool": false,
+      "replay_bytes": 6301,
+      "usage_per_request": {
+        "openai/gpt-4.1-mini:input_text_tokens": 20,
+        "openai/gpt-4.1-mini:output_text_tokens": 4
+      }
+    },
+    {
+      "model": "openai/gpt-4.1-mini",
+      "ready_ms": 416.553,
+      "loaded_at_start": "",
+      "rss_ready_mib": 71.5,
+      "cold_stream": {
+        "first_event_ms": 57.871,
+        "first_text_ms": 57.912,
+        "total_ms": 58.238
+      },
+      "cold_health_max_ms": 45.706,
+      "rss_cold_mib": 78.171875,
+      "warm_stream": {
+        "first_event_ms": [6.596, 2.896, 3.058, 3.098, 2.938, 3.206, 2.792, 2.591, 2.557, 2.547, 2.249, 2.556, 2.375, 2.113, 1.953, 2.021, 2.079, 2.07, 2.093, 1.849, 2.033, 1.738, 1.711, 1.974, 1.93, 2.063, 1.849, 1.979, 1.817, 2.034],
+        "first_text_ms": [6.82, 2.944, 3.115, 3.147, 2.988, 3.255, 2.83, 2.639, 2.597, 2.591, 2.289, 2.608, 2.418, 2.153, 1.986, 2.053, 2.118, 2.108, 2.13, 1.886, 2.068, 1.767, 1.741, 2.007, 1.962, 2.098, 1.883, 2.012, 1.851, 2.071],
+        "total_ms": [7.307, 3.301, 3.536, 3.551, 3.36, 3.603, 3.116, 2.969, 2.897, 2.884, 2.61, 3.11, 2.721, 2.457, 2.243, 2.327, 2.396, 2.378, 2.421, 2.155, 2.319, 2.018, 1.966, 2.255, 2.209, 2.357, 2.128, 2.258, 2.091, 2.385]
+      },
+      "warm_run": {
+        "total_ms": [2.482, 1.877, 1.811, 1.779, 1.851, 1.973, 1.867, 1.785, 1.778, 1.781, 1.789, 1.751, 1.808, 1.913, 1.776, 1.741, 1.761, 2.604, 2.579, 2.579, 2.246, 2.027, 1.834, 1.825, 1.859, 1.83, 2.002, 1.872, 1.797, 1.911]
+      },
+      "rss_warm_mib": 78.390625,
+      "pair": 4,
+      "implementation": "httpx",
+      "python": "3.12.8",
+      "openai_version": null,
+      "api": "responses",
+      "tool": false,
+      "replay_bytes": 6301,
+      "usage_per_request": {
+        "openai/gpt-4.1-mini:input_text_tokens": 20,
+        "openai/gpt-4.1-mini:output_text_tokens": 4
+      }
+    },
+    {
+      "model": "openai/gpt-4.1-mini",
+      "ready_ms": 405.429,
+      "loaded_at_start": "",
+      "rss_ready_mib": 71.171875,
+      "cold_stream": {
+        "first_event_ms": 312.459,
+        "first_text_ms": 528.07,
+        "total_ms": 528.346
+      },
+      "cold_health_max_ms": 306.023,
+      "rss_cold_mib": 116.25,
+      "warm_stream": {
+        "first_event_ms": [9.352, 5.896, 5.432, 4.627, 4.518, 4.28, 4.1, 4.597, 5.328, 4.272, 4.328, 3.888, 3.63, 3.495, 3.646, 3.448, 3.838, 4.311, 6.184, 5.532, 4.072, 3.624, 3.867, 3.621, 3.477, 4.005, 3.921, 3.499, 3.447, 3.617],
+        "first_text_ms": [9.414, 5.942, 5.484, 4.673, 4.561, 4.323, 4.14, 4.67, 5.367, 4.309, 4.363, 3.92, 3.661, 3.529, 3.678, 3.482, 3.871, 4.343, 6.239, 5.566, 4.104, 3.658, 3.901, 3.655, 3.512, 4.037, 3.956, 3.532, 3.48, 3.647],
+        "total_ms": [9.884, 6.271, 5.816, 4.99, 4.851, 4.615, 4.425, 5.234, 5.676, 4.575, 4.635, 4.167, 3.913, 3.774, 3.925, 3.666, 4.131, 4.664, 6.538, 5.855, 4.345, 3.912, 4.172, 3.904, 3.761, 4.283, 4.212, 3.772, 3.726, 3.879]
+      },
+      "warm_run": {
+        "total_ms": [3.941, 3.432, 3.429, 3.804, 3.555, 4.416, 3.542, 3.786, 3.684, 3.573, 3.651, 3.486, 4.2, 3.757, 3.681, 3.655, 3.538, 3.575, 3.463, 3.43, 3.776, 3.823, 4.123, 4.483, 3.663, 3.514, 3.597, 3.604, 3.813, 3.612]
+      },
+      "rss_warm_mib": 117.0,
+      "pair": 4,
+      "implementation": "sdk",
+      "python": "3.12.8",
+      "openai_version": "2.24.0",
+      "api": "responses",
+      "tool": false,
+      "replay_bytes": 6301,
+      "usage_per_request": {
+        "openai/gpt-4.1-mini:input_text_tokens": 20,
+        "openai/gpt-4.1-mini:output_text_tokens": 4
+      }
+    }
+  ]
+}

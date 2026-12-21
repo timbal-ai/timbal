@@ -43,8 +43,10 @@ def _load_models() -> dict[str, dict[str, Any]]:
     models_path = Path(__file__).parent.parent / "models.yaml"
     if not models_path.exists():
         return {}
+    # This first lookup runs on the event loop. Prefer the safe LibYAML loader when PyYAML ships it.
+    loader = getattr(yaml, "CSafeLoader", yaml.SafeLoader)
     with open(models_path, encoding="utf-8") as f:
-        data = yaml.safe_load(f)
+        data = yaml.load(f, Loader=loader)
     return {m["id"]: m for m in data.get("models", [])}
 
 

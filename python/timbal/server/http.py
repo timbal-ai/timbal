@@ -53,6 +53,20 @@ def _expired_events(run_id: str, after: int) -> JSONResponse:
     )
 
 
+async def _reap_idle_resources(store: JobStore, stop: asyncio.Event) -> None:
+    """Release replay logs and provider sockets even when a worker stops receiving traffic."""
+    from ..core.llm.clients import close_idle_clients
+
+    # Match the provider pool's five-second HTTPX keep-alive window.
+    while not stop.is_set():
+        try:
+            await asyncio.wait_for(stop.wait(), timeout=5)
+        except TimeoutError:
+            store.reap()
+            await close_idle_clients(idle_seconds=5)
+    await close_idle_clients(idle_seconds=0)
+
+
 @asynccontextmanager
 async def lifespan(
     app: FastAPI,
@@ -61,7 +75,7 @@ async def lifespan(
     logger.info("loading_runnable", import_spec=import_spec)
     runnable = import_spec.load()
     app.state.runnable = runnable
-    app.state.job_store = JobStore()
+    app.state.job_store = JobStore(retain_tasks=False)
     app.state.voice_config = merge_voice_config(runnable)
     # Serverless voice boxes: serve one session, then exit (env read here at
     # server start — post-CRIU-restore — never at import time).
@@ -95,12 +109,16 @@ async def lifespan(
     # Durable chat sessions with work waiting (a queued message, a turn the last process died in) go on now.
     from .chat import restore_chat_sessions
 
+    stop_reaper = asyncio.Event()
+    reaper = asyncio.create_task(_reap_idle_resources(app.state.job_store, stop_reaper))
     try:
         # Inside the try: whatever fails here, what startup already began (the voice warmup, the LiveKit
         # driver) is stopped below, not left running in a server that never came up.
         await restore_chat_sessions(app)
         yield
     finally:
+        stop_reaper.set()
+        await reaper
         from .chat import close_chat_sessions
 
         await close_chat_sessions(app)

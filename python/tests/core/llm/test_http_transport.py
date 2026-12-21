@@ -1,0 +1,238 @@
+"""Regression cases for the platform's streaming HTTP response headers."""
+
+from types import SimpleNamespace
+
+import httpx
+import pytest
+from timbal.core.llm import _PROVIDERS, _resolve_client, _retry_on_error
+from timbal.state.config import PlatformConfig
+
+
+def proxy_context():
+    return SimpleNamespace(
+        platform_config=PlatformConfig(
+            host="api.example.invalid",
+            auth={"type": "bearer", "token": "test-token"},
+            subject={"org_id": "org_1"},
+        )
+    )
+
+
+@pytest.mark.parametrize(
+    "provider, path, body",
+    [
+        ("openai", "responses", b'data: {"type":"response.completed"}\n\n'),
+        ("anthropic", "messages", b'event: message_stop\ndata: {"type":"message_stop"}\n\n'),
+        ("timbal", "chat", b'data: {"choices":[{"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n'),
+    ],
+)
+async def test_platform_stream_without_content_type(provider, path, body, wire, monkeypatch):
+    cfg = _PROVIDERS[provider]
+    monkeypatch.delenv(cfg.env_key, raising=False)
+    calls, replies = wire
+    replies.append(httpx.Response(200, content=body))
+    client, _ = _resolve_client(provider, cfg, None, None, proxy_context())
+    endpoint = client.chat.completions if path == "chat" else getattr(client, path)
+    events = await endpoint.create(stream=True)
+    assert len([item async for item in events]) == 1
+    assert len(calls) == 1
+    assert calls[0].url.host == "api.example.invalid"
+    assert calls[0].url.path.startswith(f"/orgs/org_1/proxies/{cfg.proxy_name}/")
+    auth = "x-api-key" if provider == "anthropic" else "authorization"
+    assert calls[0].headers[auth] == "Bearer test-token"
+
+
+@pytest.mark.parametrize(
+    "proxy,headers", [(False, {}), (False, {"content-type": "text/html"}), (True, {"content-type": "application/json"})]
+)
+async def test_invalid_content_type_does_not_retry(proxy, headers, wire, monkeypatch):
+    calls, replies = wire
+    replies.append(httpx.Response(200, headers=headers, content=b"not a stream"))
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    client, _ = _resolve_client("openai", _PROVIDERS["openai"], None if proxy else "local", None, proxy_context())
+
+    async def create():
+        async for event in await client.responses.create(stream=True):
+            yield event
+
+    with pytest.raises(RuntimeError, match="Expected a provider event stream"):
+        _ = [e async for e in _retry_on_error(create, max_retries=2, retry_delay=0, context="test")]
+    assert len(calls) == 1
+
+
+@pytest.mark.parametrize(
+    "status,hint,expected",
+    [
+        (408, None, True),
+        (409, None, True),
+        (529, None, True),
+        (500, "false", False),
+        (429, "false", False),
+        (422, "true", True),
+        (400, None, False),
+        (401, None, False),
+    ],
+)
+async def test_http_retry_parity(status, hint, expected, wire):
+    from timbal.core.fallback_model import is_retryable_provider_error
+    from timbal.core.llm.http_transport import APIStatusError
+
+    calls, replies = wire
+    replies.extend(
+        [
+            httpx.Response(status, headers={"x-should-retry": hint} if hint else {}),
+            httpx.Response(
+                200, headers={"content-type": "text/event-stream"}, content=b'data: {"type":"response.completed"}\n\n'
+            ),
+        ]
+    )
+    client, _ = _resolve_client("openai", _PROVIDERS["openai"], "local", None, proxy_context())
+    errors = []
+
+    async def create():
+        try:
+            async for event in await client.responses.create(stream=True):
+                yield event
+        except APIStatusError as exc:
+            errors.append(exc)
+            raise
+
+    events = _retry_on_error(create, max_retries=1, retry_delay=0, context="test")
+    if expected:
+        assert [e.type async for e in events] == ["response.completed"]
+    else:
+        with pytest.raises(APIStatusError):
+            _ = [e async for e in events]
+    assert len(calls) == 1 + int(expected)
+    assert is_retryable_provider_error(errors[0]) is expected
+
+
+def test_retry_delay_ms_and_http_date(monkeypatch):
+    from timbal.core.llm.retry import _retry_after_seconds
+
+    exc = SimpleNamespace(response=httpx.Response(429, headers={"retry-after-ms": "1500", "Retry-After": "9"}))
+    assert _retry_after_seconds(exc) == 1.5
+    monkeypatch.setattr("time.time", lambda: 1609459200)
+    exc.response = httpx.Response(
+        429, headers={"retry-after-ms": "bad", "Retry-After": "Fri, 01 Jan 2021 00:00:03 GMT"}
+    )
+    assert _retry_after_seconds(exc) == 3
+
+
+async def test_late_timeout_never_restarts_stream():
+    from timbal.core.llm.http_transport import APITimeoutError
+
+    async def create():
+        yield "first"
+        raise APITimeoutError("late timeout")
+
+    events = _retry_on_error(create, max_retries=2, retry_delay=0, context="test")
+    assert await anext(events) == "first"
+    with pytest.raises(APITimeoutError):
+        await anext(events)
+
+
+def _sse_reply():
+    return httpx.Response(
+        200, headers={"content-type": "text/event-stream"}, content=b'data: {"type":"response.completed"}\n\n'
+    )
+
+
+async def test_idle_cleanup_respects_overlapping_streams(wire):
+    from timbal.core.llm import clients
+
+    _, replies = wire
+    replies.extend([_sse_reply(), _sse_reply()])
+    client, _ = _resolve_client("openai", _PROVIDERS["openai"], "test", None, proxy_context())
+    first = await client.responses.create(stream=True)
+    second = await client.responses.create(stream=True)
+    await anext(first)
+    await anext(second)
+    await first.aclose()
+    await clients.close_idle_clients(0)
+    assert not client.http.is_closed and client.users == 1
+    await second.aclose()
+    await clients.close_idle_clients(60)
+    assert not client.http.is_closed and client.users == 0
+    await clients.close_idle_clients(0)
+    assert client.http.is_closed and not clients._CLIENT_CACHE
+
+
+async def test_prepared_request_survives_pool_retirement(wire):
+    from timbal.core.llm import clients
+
+    calls, replies = wire
+    replies.append(_sse_reply())
+    client, _ = _resolve_client("openai", _PROVIDERS["openai"], "test", None, proxy_context())
+    prepared = await client.responses.create(stream=True)
+    await clients.close_idle_clients(0)
+    replacement, _ = _resolve_client("openai", _PROVIDERS["openai"], "test", None, proxy_context())
+    assert replacement is not client and client.http.is_closed
+    assert [event.type async for event in prepared] == ["response.completed"]
+    assert len(calls) == 1 and len(clients._CLIENT_CACHE) == 1
+    assert not replacement.http.is_closed
+
+
+@pytest.mark.usefixtures("wire")
+async def test_idle_cleanup_after_cancellation(monkeypatch):
+    import asyncio
+
+    from timbal.core.llm import clients
+
+    entered = asyncio.Event()
+
+    async def wait_for_response(_self, _request):
+        entered.set()
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", wait_for_response)
+    client, _ = _resolve_client("anthropic", _PROVIDERS["anthropic"], "test", None, proxy_context())
+    task = asyncio.create_task(client.models.list())
+    await asyncio.wait_for(entered.wait(), 2)
+    await clients.close_idle_clients(0)
+    assert not client.http.is_closed
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    await clients.close_idle_clients(0)
+    assert client.http.is_closed
+
+
+@pytest.mark.usefixtures("wire")
+async def test_burst_starts_overlap_and_cancel_while_queued():
+    import asyncio
+
+    from timbal.core.llm import clients
+
+    client, _ = _resolve_client("openai", _PROVIDERS["openai"], "test", None, proxy_context())
+    entered = []
+    overlapping = asyncio.Event()
+    release = asyncio.Event()
+
+    async def borrow(index):
+        async with client.borrow():
+            entered.append(index)
+            if len(entered) == 3:
+                overlapping.set()
+            await release.wait()
+
+    tasks = [asyncio.create_task(borrow(index)) for index in range(4)]
+    try:
+        # The first start gets a turn to claim a connection. Queued borrowers
+        # count as users even if they have not started network I/O yet.
+        await asyncio.sleep(0)
+        assert entered == [0] and client.users == 4
+        tasks[1].cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await tasks[1]
+        await asyncio.wait_for(overlapping.wait(), 2)
+        assert entered == [0, 2, 3] and client.users == 3
+        await clients.close_idle_clients(0)
+        assert not client.http.is_closed
+    finally:
+        release.set()
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+    assert client.users == 0
+    await clients.close_idle_clients(0)
+    assert client.http.is_closed

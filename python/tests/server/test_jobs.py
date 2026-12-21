@@ -1,5 +1,6 @@
 import asyncio
 import contextlib
+from types import SimpleNamespace
 
 import pytest
 from timbal.server.jobs import Job, JobStore, RunIdInUse
@@ -15,7 +16,7 @@ class MockRunnable:
         self.completed = False
         self.events_emitted = []
 
-    async def __call__(self, **kwargs):
+    async def __call__(self, **_kwargs):
         self.started = True
         for event in self.events:
             if self.delay:
@@ -222,7 +223,7 @@ class TestJobStore:
         """A crashed runnable still terminates the log instead of hanging readers."""
         store = JobStore()
 
-        async def failing_runnable(**kwargs):
+        async def failing_runnable(**_kwargs):
             yield "event1"
             raise ValueError("Something went wrong")
 
@@ -629,6 +630,86 @@ class TestRetention:
         store.create_job(MockRunnable(events=["b"]), {})
 
         assert store.get_job(old_id) is None
+
+    @pytest.mark.asyncio
+    async def test_creation_does_not_scan_unrelated_replay_logs(self, monkeypatch):
+        store = JobStore()
+        _, old = store.create_job(MockRunnable(["event"]), {})
+        await old.task
+
+        def unrelated(*_args):
+            pytest.fail("unrelated job checked on the new request path")
+
+        monkeypatch.setattr(old, "expired", unrelated)
+        _, new = store.create_job(MockRunnable([]), {})
+        await new.task
+
+    @pytest.mark.asyncio
+    async def test_expiry_tracks_completion_order_and_id_reuse(self, monkeypatch):
+        from timbal.server import jobs
+
+        now = 0.0
+        monkeypatch.setattr(jobs, "time", SimpleNamespace(monotonic=lambda: now))
+        store = JobStore(retention_secs=10)
+        release = asyncio.Event()
+
+        async def late():
+            await release.wait()
+            yield "late"
+
+        _, pending = store.create_job(late, {}, job_id="first")
+        _, early = store.create_job(MockRunnable(["old"]), {}, job_id="reused")
+        await early.task
+        now = 2.0
+        _, short = store.create_job(MockRunnable([]), {}, job_id="short", replayable=False)
+        await short.task
+        now = 4.0
+        release.set()
+        await pending.task
+        now = 6.0
+        _, replacement = store.create_job(MockRunnable(["new"]), {}, job_id="reused")
+        await replacement.task
+
+        now = 11.0
+        with pytest.raises(RunIdInUse):
+            store.create_job(MockRunnable([]), {}, job_id="short", require_new=True)
+        now = 12.0
+        _, accepted = store.create_job(MockRunnable([]), {}, job_id="short", require_new=True)
+        await accepted.task
+        now = 14.0
+        store.reap()
+        assert "first" not in store._jobs
+        assert store.get_job("reused") is replacement
+        assert store.get_job("short") is accepted
+        now = 22.0
+        store.reap()
+        assert not store._jobs and not store._finished_ids
+
+    @pytest.mark.asyncio
+    async def test_http_releases_task_but_preserves_replay(self):
+        store = JobStore(retain_tasks=False)
+        job_id, job = store.create_job(MockRunnable(["first", "second"]), {})
+        task = job.task
+        await task
+        assert job.task is None and job.done
+        assert store.get_job(job_id) is job
+        assert await drain(job, after=1) == ["second"]
+        assert not store.cancel_job(job_id)
+        with pytest.raises(RunIdInUse):
+            store.create_job(MockRunnable([]), {}, job_id=job_id, require_new=True)
+
+    @pytest.mark.asyncio
+    async def test_cancel_before_start_wakes_readers_and_expires(self):
+        store = JobStore(retain_tasks=False)
+        job_id, job = store.create_job(MockRunnable(["never"]), {})
+        task = job.task
+        assert store.cancel_job(job_id)
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert await asyncio.wait_for(drain(job), 1) == []
+        assert job.task is None and job.finished_at is not None
+        store.reap(now=job.finished_at + 301)
+        assert not store._jobs and not store._finished_ids
 
 
 class TestCancel:

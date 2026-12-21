@@ -1,0 +1,2136 @@
+{
+  "footprint": {
+    "mac": {
+      "sdk": {
+        "server": {
+          "files": 3448,
+          "bytes": 55374946,
+          "tar_gz_bytes": 15894936
+        },
+        "base": {
+          "files": 3302,
+          "bytes": 53143591,
+          "tar_gz_bytes": 15276216
+        },
+        "packages": 47,
+        "timbal_bytes": 7726623
+      },
+      "httpx": {
+        "server": {
+          "files": 1747,
+          "bytes": 48627155,
+          "tar_gz_bytes": 14705227
+        },
+        "base": {
+          "files": 1601,
+          "bytes": 46395800,
+          "tar_gz_bytes": 14081924
+        },
+        "packages": 40,
+        "timbal_bytes": 7729460
+      },
+      "removed": [
+        "anthropic",
+        "distro",
+        "docstring-parser",
+        "jiter",
+        "openai",
+        "sniffio",
+        "tqdm"
+      ]
+    },
+    "linux": {
+      "sdk": {
+        "server": {
+          "files": 3448,
+          "bytes": 72139679,
+          "tar_gz_bytes": 18864384
+        },
+        "base": {
+          "files": 3302,
+          "bytes": 70277490,
+          "tar_gz_bytes": 18389372
+        },
+        "packages": 47,
+        "timbal_bytes": 7726453
+      },
+      "httpx": {
+        "server": {
+          "files": 1747,
+          "bytes": 65288918,
+          "tar_gz_bytes": 17620915
+        },
+        "base": {
+          "files": 1601,
+          "bytes": 63426729,
+          "tar_gz_bytes": 17153524
+        },
+        "packages": 40,
+        "timbal_bytes": 7729460
+      },
+      "removed": [
+        "anthropic",
+        "distro",
+        "docstring-parser",
+        "jiter",
+        "openai",
+        "sniffio",
+        "tqdm"
+      ]
+    },
+    "sdk_wheel_bytes": 1905264,
+    "httpx_wheel_bytes": 1907970
+  },
+  "anthropic": {
+    "live": [
+      {
+        "model": "anthropic/claude-haiku-4-5",
+        "ready_ms": 558.146,
+        "loaded_at_start": "",
+        "rss_ready_mib": 71.5,
+        "cold_stream": {
+          "first_event_ms": 231.568,
+          "first_text_ms": 691.643,
+          "total_ms": 697.548
+        },
+        "cold_health_max_ms": 230.653,
+        "rss_cold_mib": 89.484375,
+        "warm_stream": {
+          "first_event_ms": [3.321, 2.227],
+          "first_text_ms": [485.595, 384.133],
+          "total_ms": [506.494, 402.526]
+        },
+        "warm_run": {
+          "total_ms": [420.49, 407.311]
+        },
+        "rss_warm_mib": 89.578125,
+        "pair": 1,
+        "implementation": "sdk",
+        "python": "3.12.8",
+        "openai_version": "2.24.0",
+        "anthropic_version": "0.84.0",
+        "api": "messages",
+        "tool": false,
+        "replay_bytes": 0,
+        "usage_per_request": {
+          "anthropic/claude-haiku-4-5:input_tokens": 21,
+          "anthropic/claude-haiku-4-5:output_tokens": 7
+        }
+      },
+      {
+        "model": "anthropic/claude-haiku-4-5",
+        "ready_ms": 848.3,
+        "loaded_at_start": "",
+        "rss_ready_mib": 71.5625,
+        "cold_stream": {
+          "first_event_ms": 48.31,
+          "first_text_ms": 488.992,
+          "total_ms": 508.034
+        },
+        "cold_health_max_ms": 37.934,
+        "rss_cold_mib": 79.46875,
+        "warm_stream": {
+          "first_event_ms": [2.78, 1.997],
+          "first_text_ms": [445.714, 392.905],
+          "total_ms": [446.54, 407.66]
+        },
+        "warm_run": {
+          "total_ms": [408.611, 663.413]
+        },
+        "rss_warm_mib": 79.46875,
+        "pair": 1,
+        "implementation": "httpx",
+        "python": "3.12.8",
+        "openai_version": null,
+        "anthropic_version": null,
+        "api": "messages",
+        "tool": false,
+        "replay_bytes": 0,
+        "usage_per_request": {
+          "anthropic/claude-haiku-4-5:input_tokens": 21,
+          "anthropic/claude-haiku-4-5:output_tokens": 7
+        }
+      },
+      {
+        "model": "anthropic/claude-haiku-4-5",
+        "ready_ms": 466.673,
+        "loaded_at_start": "",
+        "rss_ready_mib": 71.59375,
+        "cold_stream": {
+          "first_event_ms": 40.912,
+          "first_text_ms": 459.079,
+          "total_ms": 480.468
+        },
+        "cold_health_max_ms": 30.625,
+        "rss_cold_mib": 79.453125,
+        "warm_stream": {
+          "first_event_ms": [3.049, 1.738],
+          "first_text_ms": [441.297, 371.482],
+          "total_ms": [441.901, 393.24]
+        },
+        "warm_run": {
+          "total_ms": [402.243, 381.009]
+        },
+        "rss_warm_mib": 79.453125,
+        "pair": 2,
+        "implementation": "httpx",
+        "python": "3.12.8",
+        "openai_version": null,
+        "anthropic_version": null,
+        "api": "messages",
+        "tool": false,
+        "replay_bytes": 0,
+        "usage_per_request": {
+          "anthropic/claude-haiku-4-5:input_tokens": 21,
+          "anthropic/claude-haiku-4-5:output_tokens": 7
+        }
+      },
+      {
+        "model": "anthropic/claude-haiku-4-5",
+        "ready_ms": 490.927,
+        "loaded_at_start": "",
+        "rss_ready_mib": 71.421875,
+        "cold_stream": {
+          "first_event_ms": 214.274,
+          "first_text_ms": 858.897,
+          "total_ms": 860.278
+        },
+        "cold_health_max_ms": 205.862,
+        "rss_cold_mib": 89.5,
+        "warm_stream": {
+          "first_event_ms": [3.28, 2.587],
+          "first_text_ms": [359.734, 451.297],
+          "total_ms": [380.087, 451.885]
+        },
+        "warm_run": {
+          "total_ms": [414.661, 421.811]
+        },
+        "rss_warm_mib": 89.546875,
+        "pair": 2,
+        "implementation": "sdk",
+        "python": "3.12.8",
+        "openai_version": "2.24.0",
+        "anthropic_version": "0.84.0",
+        "api": "messages",
+        "tool": false,
+        "replay_bytes": 0,
+        "usage_per_request": {
+          "anthropic/claude-haiku-4-5:input_tokens": 21,
+          "anthropic/claude-haiku-4-5:output_tokens": 7
+        }
+      },
+      {
+        "model": "anthropic/claude-haiku-4-5",
+        "ready_ms": 420.872,
+        "loaded_at_start": "",
+        "rss_ready_mib": 71.109375,
+        "cold_stream": {
+          "first_event_ms": 187.764,
+          "first_text_ms": 592.244,
+          "total_ms": 604.197
+        },
+        "cold_health_max_ms": 181.492,
+        "rss_cold_mib": 89.28125,
+        "warm_stream": {
+          "first_event_ms": [6.444, 4.465],
+          "first_text_ms": [439.199, 394.907],
+          "total_ms": [441.324, 410.498]
+        },
+        "warm_run": {
+          "total_ms": [410.705, 396.757]
+        },
+        "rss_warm_mib": 89.4375,
+        "pair": 3,
+        "implementation": "sdk",
+        "python": "3.12.8",
+        "openai_version": "2.24.0",
+        "anthropic_version": "0.84.0",
+        "api": "messages",
+        "tool": false,
+        "replay_bytes": 0,
+        "usage_per_request": {
+          "anthropic/claude-haiku-4-5:input_tokens": 21,
+          "anthropic/claude-haiku-4-5:output_tokens": 7
+        }
+      },
+      {
+        "model": "anthropic/claude-haiku-4-5",
+        "ready_ms": 523.975,
+        "loaded_at_start": "",
+        "rss_ready_mib": 71.171875,
+        "cold_stream": {
+          "first_event_ms": 54.118,
+          "first_text_ms": 439.393,
+          "total_ms": 460.586
+        },
+        "cold_health_max_ms": 43.825,
+        "rss_cold_mib": 79.171875,
+        "warm_stream": {
+          "first_event_ms": [3.083, 4.5],
+          "first_text_ms": [394.145, 373.564],
+          "total_ms": [449.893, 389.192]
+        },
+        "warm_run": {
+          "total_ms": [398.599, 466.004]
+        },
+        "rss_warm_mib": 79.203125,
+        "pair": 3,
+        "implementation": "httpx",
+        "python": "3.12.8",
+        "openai_version": null,
+        "anthropic_version": null,
+        "api": "messages",
+        "tool": false,
+        "replay_bytes": 0,
+        "usage_per_request": {
+          "anthropic/claude-haiku-4-5:input_tokens": 21,
+          "anthropic/claude-haiku-4-5:output_tokens": 7
+        }
+      },
+      {
+        "model": "anthropic/claude-haiku-4-5",
+        "ready_ms": 492.671,
+        "loaded_at_start": "",
+        "rss_ready_mib": 71.578125,
+        "cold_stream": {
+          "first_event_ms": 52.888,
+          "first_text_ms": 499.488,
+          "total_ms": 502.279
+        },
+        "cold_health_max_ms": 42.625,
+        "rss_cold_mib": 79.3125,
+        "warm_stream": {
+          "first_event_ms": [3.382, 1.91],
+          "first_text_ms": [396.987, 415.633],
+          "total_ms": [411.357, 416.624]
+        },
+        "warm_run": {
+          "total_ms": [393.495, 402.461]
+        },
+        "rss_warm_mib": 79.328125,
+        "pair": 4,
+        "implementation": "httpx",
+        "python": "3.12.8",
+        "openai_version": null,
+        "anthropic_version": null,
+        "api": "messages",
+        "tool": false,
+        "replay_bytes": 0,
+        "usage_per_request": {
+          "anthropic/claude-haiku-4-5:input_tokens": 21,
+          "anthropic/claude-haiku-4-5:output_tokens": 7
+        }
+      },
+      {
+        "model": "anthropic/claude-haiku-4-5",
+        "ready_ms": 449.375,
+        "loaded_at_start": "",
+        "rss_ready_mib": 71.203125,
+        "cold_stream": {
+          "first_event_ms": 231.65,
+          "first_text_ms": 648.662,
+          "total_ms": 736.171
+        },
+        "cold_health_max_ms": 225.653,
+        "rss_cold_mib": 89.296875,
+        "warm_stream": {
+          "first_event_ms": [5.177, 4.856],
+          "first_text_ms": [374.44, 436.1],
+          "total_ms": [392.201, 436.871]
+        },
+        "warm_run": {
+          "total_ms": [406.582, 412.199]
+        },
+        "rss_warm_mib": 89.4375,
+        "pair": 4,
+        "implementation": "sdk",
+        "python": "3.12.8",
+        "openai_version": "2.24.0",
+        "anthropic_version": "0.84.0",
+        "api": "messages",
+        "tool": false,
+        "replay_bytes": 0,
+        "usage_per_request": {
+          "anthropic/claude-haiku-4-5:input_tokens": 21,
+          "anthropic/claude-haiku-4-5:output_tokens": 7
+        }
+      },
+      {
+        "model": "anthropic/claude-haiku-4-5",
+        "ready_ms": 419.575,
+        "loaded_at_start": "",
+        "rss_ready_mib": 71.546875,
+        "cold_stream": {
+          "first_event_ms": 192.241,
+          "first_text_ms": 607.414,
+          "total_ms": 621.013
+        },
+        "cold_health_max_ms": 192.694,
+        "rss_cold_mib": 89.78125,
+        "warm_stream": {
+          "first_event_ms": [6.317, 4.942],
+          "first_text_ms": [425.232, 380.928],
+          "total_ms": [427.331, 398.078]
+        },
+        "warm_run": {
+          "total_ms": [392.655, 378.928]
+        },
+        "rss_warm_mib": 89.90625,
+        "pair": 5,
+        "implementation": "sdk",
+        "python": "3.12.8",
+        "openai_version": "2.24.0",
+        "anthropic_version": "0.84.0",
+        "api": "messages",
+        "tool": false,
+        "replay_bytes": 0,
+        "usage_per_request": {
+          "anthropic/claude-haiku-4-5:input_tokens": 21,
+          "anthropic/claude-haiku-4-5:output_tokens": 7
+        }
+      },
+      {
+        "model": "anthropic/claude-haiku-4-5",
+        "ready_ms": 538.323,
+        "loaded_at_start": "",
+        "rss_ready_mib": 71.34375,
+        "cold_stream": {
+          "first_event_ms": 62.85,
+          "first_text_ms": 457.23,
+          "total_ms": 475.879
+        },
+        "cold_health_max_ms": 52.965,
+        "rss_cold_mib": 79.234375,
+        "warm_stream": {
+          "first_event_ms": [3.766, 2.128],
+          "first_text_ms": [627.386, 480.548],
+          "total_ms": [646.06, 481.703]
+        },
+        "warm_run": {
+          "total_ms": [390.014, 378.068]
+        },
+        "rss_warm_mib": 79.28125,
+        "pair": 5,
+        "implementation": "httpx",
+        "python": "3.12.8",
+        "openai_version": null,
+        "anthropic_version": null,
+        "api": "messages",
+        "tool": false,
+        "replay_bytes": 0,
+        "usage_per_request": {
+          "anthropic/claude-haiku-4-5:input_tokens": 21,
+          "anthropic/claude-haiku-4-5:output_tokens": 7
+        }
+      },
+      {
+        "model": "anthropic/claude-haiku-4-5",
+        "ready_ms": 433.764,
+        "loaded_at_start": "",
+        "rss_ready_mib": 71.640625,
+        "cold_stream": {
+          "first_event_ms": 56.661,
+          "first_text_ms": 744.193,
+          "total_ms": 757.017
+        },
+        "cold_health_max_ms": 46.373,
+        "rss_cold_mib": 79.34375,
+        "warm_stream": {
+          "first_event_ms": [5.355, 3.929],
+          "first_text_ms": [408.255, 365.596],
+          "total_ms": [409.801, 386.386]
+        },
+        "warm_run": {
+          "total_ms": [404.903, 398.962]
+        },
+        "rss_warm_mib": 79.421875,
+        "pair": 6,
+        "implementation": "httpx",
+        "python": "3.12.8",
+        "openai_version": null,
+        "anthropic_version": null,
+        "api": "messages",
+        "tool": false,
+        "replay_bytes": 0,
+        "usage_per_request": {
+          "anthropic/claude-haiku-4-5:input_tokens": 21,
+          "anthropic/claude-haiku-4-5:output_tokens": 7
+        }
+      },
+      {
+        "model": "anthropic/claude-haiku-4-5",
+        "ready_ms": 444.327,
+        "loaded_at_start": "",
+        "rss_ready_mib": 71.0625,
+        "cold_stream": {
+          "first_event_ms": 207.95,
+          "first_text_ms": 664.126,
+          "total_ms": 666.707
+        },
+        "cold_health_max_ms": 203.443,
+        "rss_cold_mib": 89.078125,
+        "warm_stream": {
+          "first_event_ms": [6.725, 5.623],
+          "first_text_ms": [415.85, 390.968],
+          "total_ms": [433.806, 422.233]
+        },
+        "warm_run": {
+          "total_ms": [413.826, 494.579]
+        },
+        "rss_warm_mib": 89.234375,
+        "pair": 6,
+        "implementation": "sdk",
+        "python": "3.12.8",
+        "openai_version": "2.24.0",
+        "anthropic_version": "0.84.0",
+        "api": "messages",
+        "tool": false,
+        "replay_bytes": 0,
+        "usage_per_request": {
+          "anthropic/claude-haiku-4-5:input_tokens": 21,
+          "anthropic/claude-haiku-4-5:output_tokens": 7
+        }
+      }
+    ],
+    "first": [
+      {
+        "model": "anthropic/claude-haiku-4-5",
+        "ready_ms": 424.591,
+        "loaded_at_start": "",
+        "rss_ready_mib": 71.5,
+        "cold_stream": {
+          "first_event_ms": 241.184,
+          "first_text_ms": 762.2,
+          "total_ms": 763.141
+        },
+        "cold_health_max_ms": 232.628,
+        "rss_cold_mib": 89.78125,
+        "second_model": "openai/gpt-4.1-mini",
+        "second_stream": {
+          "first_event_ms": 332.0,
+          "first_text_ms": 781.822,
+          "total_ms": 827.298,
+          "usage": {
+            "openai/gpt-4.1-mini:input_text_tokens": 20,
+            "openai/gpt-4.1-mini:output_text_tokens": 4
+          }
+        },
+        "rss_both_mib": 128.78125,
+        "pair": 1,
+        "implementation": "sdk",
+        "python": "3.12.8",
+        "openai_version": "2.24.0",
+        "anthropic_version": "0.84.0",
+        "api": "messages",
+        "tool": false,
+        "replay_bytes": 0,
+        "usage_per_request": {
+          "anthropic/claude-haiku-4-5:input_tokens": 21,
+          "anthropic/claude-haiku-4-5:output_tokens": 7
+        }
+      },
+      {
+        "model": "anthropic/claude-haiku-4-5",
+        "ready_ms": 537.177,
+        "loaded_at_start": "",
+        "rss_ready_mib": 71.625,
+        "cold_stream": {
+          "first_event_ms": 48.98,
+          "first_text_ms": 459.336,
+          "total_ms": 510.336
+        },
+        "cold_health_max_ms": 38.648,
+        "rss_cold_mib": 79.53125,
+        "second_model": "openai/gpt-4.1-mini",
+        "second_stream": {
+          "first_event_ms": 30.359,
+          "first_text_ms": 349.099,
+          "total_ms": 570.772,
+          "usage": {
+            "openai/gpt-4.1-mini:input_text_tokens": 20,
+            "openai/gpt-4.1-mini:output_text_tokens": 4
+          }
+        },
+        "rss_both_mib": 80.390625,
+        "pair": 1,
+        "implementation": "httpx",
+        "python": "3.12.8",
+        "openai_version": null,
+        "anthropic_version": null,
+        "api": "messages",
+        "tool": false,
+        "replay_bytes": 0,
+        "usage_per_request": {
+          "anthropic/claude-haiku-4-5:input_tokens": 21,
+          "anthropic/claude-haiku-4-5:output_tokens": 7
+        }
+      },
+      {
+        "model": "anthropic/claude-haiku-4-5",
+        "ready_ms": 409.232,
+        "loaded_at_start": "",
+        "rss_ready_mib": 71.390625,
+        "cold_stream": {
+          "first_event_ms": 56.061,
+          "first_text_ms": 441.827,
+          "total_ms": 464.432
+        },
+        "cold_health_max_ms": 46.731,
+        "rss_cold_mib": 79.25,
+        "second_model": "openai/gpt-4.1-mini",
+        "second_stream": {
+          "first_event_ms": 42.412,
+          "first_text_ms": 280.789,
+          "total_ms": 559.018,
+          "usage": {
+            "openai/gpt-4.1-mini:input_text_tokens": 20,
+            "openai/gpt-4.1-mini:output_text_tokens": 4
+          }
+        },
+        "rss_both_mib": 80.15625,
+        "pair": 2,
+        "implementation": "httpx",
+        "python": "3.12.8",
+        "openai_version": null,
+        "anthropic_version": null,
+        "api": "messages",
+        "tool": false,
+        "replay_bytes": 0,
+        "usage_per_request": {
+          "anthropic/claude-haiku-4-5:input_tokens": 21,
+          "anthropic/claude-haiku-4-5:output_tokens": 7
+        }
+      },
+      {
+        "model": "anthropic/claude-haiku-4-5",
+        "ready_ms": 421.144,
+        "loaded_at_start": "",
+        "rss_ready_mib": 71.328125,
+        "cold_stream": {
+          "first_event_ms": 282.719,
+          "first_text_ms": 727.013,
+          "total_ms": 731.316
+        },
+        "cold_health_max_ms": 278.94,
+        "rss_cold_mib": 89.34375,
+        "second_model": "openai/gpt-4.1-mini",
+        "second_stream": {
+          "first_event_ms": 341.842,
+          "first_text_ms": 915.386,
+          "total_ms": 923.365,
+          "usage": {
+            "openai/gpt-4.1-mini:input_text_tokens": 20,
+            "openai/gpt-4.1-mini:output_text_tokens": 4
+          }
+        },
+        "rss_both_mib": 128.390625,
+        "pair": 2,
+        "implementation": "sdk",
+        "python": "3.12.8",
+        "openai_version": "2.24.0",
+        "anthropic_version": "0.84.0",
+        "api": "messages",
+        "tool": false,
+        "replay_bytes": 0,
+        "usage_per_request": {
+          "anthropic/claude-haiku-4-5:input_tokens": 21,
+          "anthropic/claude-haiku-4-5:output_tokens": 7
+        }
+      },
+      {
+        "model": "anthropic/claude-haiku-4-5",
+        "ready_ms": 424.127,
+        "loaded_at_start": "",
+        "rss_ready_mib": 71.28125,
+        "cold_stream": {
+          "first_event_ms": 189.863,
+          "first_text_ms": 611.069,
+          "total_ms": 715.042
+        },
+        "cold_health_max_ms": 188.319,
+        "rss_cold_mib": 89.21875,
+        "second_model": "openai/gpt-4.1-mini",
+        "second_stream": {
+          "first_event_ms": 271.989,
+          "first_text_ms": 887.085,
+          "total_ms": 888.14,
+          "usage": {
+            "openai/gpt-4.1-mini:input_text_tokens": 20,
+            "openai/gpt-4.1-mini:output_text_tokens": 4
+          }
+        },
+        "rss_both_mib": 128.21875,
+        "pair": 3,
+        "implementation": "sdk",
+        "python": "3.12.8",
+        "openai_version": "2.24.0",
+        "anthropic_version": "0.84.0",
+        "api": "messages",
+        "tool": false,
+        "replay_bytes": 0,
+        "usage_per_request": {
+          "anthropic/claude-haiku-4-5:input_tokens": 21,
+          "anthropic/claude-haiku-4-5:output_tokens": 7
+        }
+      },
+      {
+        "model": "anthropic/claude-haiku-4-5",
+        "ready_ms": 412.274,
+        "loaded_at_start": "",
+        "rss_ready_mib": 71.4375,
+        "cold_stream": {
+          "first_event_ms": 39.91,
+          "first_text_ms": 484.455,
+          "total_ms": 486.669
+        },
+        "cold_health_max_ms": 29.482,
+        "rss_cold_mib": 79.296875,
+        "second_model": "openai/gpt-4.1-mini",
+        "second_stream": {
+          "first_event_ms": 22.682,
+          "first_text_ms": 304.366,
+          "total_ms": 530.815,
+          "usage": {
+            "openai/gpt-4.1-mini:input_text_tokens": 20,
+            "openai/gpt-4.1-mini:output_text_tokens": 4
+          }
+        },
+        "rss_both_mib": 80.234375,
+        "pair": 3,
+        "implementation": "httpx",
+        "python": "3.12.8",
+        "openai_version": null,
+        "anthropic_version": null,
+        "api": "messages",
+        "tool": false,
+        "replay_bytes": 0,
+        "usage_per_request": {
+          "anthropic/claude-haiku-4-5:input_tokens": 21,
+          "anthropic/claude-haiku-4-5:output_tokens": 7
+        }
+      }
+    ],
+    "tool": [
+      {
+        "model": "anthropic/claude-haiku-4-5",
+        "ready_ms": 687.792,
+        "loaded_at_start": "",
+        "rss_ready_mib": 72.03125,
+        "cold_stream": {
+          "first_event_ms": 245.991,
+          "first_text_ms": 1281.933,
+          "total_ms": 1283.518
+        },
+        "cold_health_max_ms": 243.161,
+        "rss_cold_mib": 90.234375,
+        "pair": 1,
+        "implementation": "sdk",
+        "python": "3.12.8",
+        "openai_version": "2.24.0",
+        "anthropic_version": "0.84.0",
+        "api": "messages",
+        "tool": true,
+        "replay_bytes": 0,
+        "usage_per_request": {
+          "anthropic/claude-haiku-4-5:input_tokens": 1185,
+          "anthropic/claude-haiku-4-5:output_tokens": 44,
+          "lookup_ticket:requests": 1
+        }
+      },
+      {
+        "model": "anthropic/claude-haiku-4-5",
+        "ready_ms": 521.582,
+        "loaded_at_start": "",
+        "rss_ready_mib": 71.1875,
+        "cold_stream": {
+          "first_event_ms": 64.161,
+          "first_text_ms": 1052.499,
+          "total_ms": 1072.642
+        },
+        "cold_health_max_ms": 53.963,
+        "rss_cold_mib": 79.484375,
+        "pair": 1,
+        "implementation": "httpx",
+        "python": "3.12.8",
+        "openai_version": null,
+        "anthropic_version": null,
+        "api": "messages",
+        "tool": true,
+        "replay_bytes": 0,
+        "usage_per_request": {
+          "anthropic/claude-haiku-4-5:input_tokens": 1185,
+          "anthropic/claude-haiku-4-5:output_tokens": 44,
+          "lookup_ticket:requests": 1
+        }
+      }
+    ],
+    "burst": [
+      {
+        "model": "anthropic/claude-haiku-4-5",
+        "ready_ms": 427.348,
+        "loaded_at_start": "",
+        "rss_ready_mib": 71.484375,
+        "cold_stream": {
+          "first_event_ms": 210.907,
+          "first_text_ms": 703.209,
+          "total_ms": 705.617
+        },
+        "cold_health_max_ms": 203.902,
+        "rss_cold_mib": 89.671875,
+        "burst_stream": {
+          "first_event_ms": [5.897, 6.823, 9.219, 9.76],
+          "first_text_ms": [399.706, 432.74, 426.158, 412.728],
+          "total_ms": [418.937, 451.202, 442.313, 433.138]
+        },
+        "burst_ms": 452.812,
+        "burst_health_max_ms": 2.994,
+        "rss_warm_mib": 90.34375,
+        "pair": 1,
+        "implementation": "sdk",
+        "python": "3.12.8",
+        "openai_version": "2.24.0",
+        "anthropic_version": "0.84.0",
+        "api": "messages",
+        "tool": false,
+        "replay_bytes": 0,
+        "usage_per_request": {
+          "anthropic/claude-haiku-4-5:input_tokens": 21,
+          "anthropic/claude-haiku-4-5:output_tokens": 7
+        }
+      },
+      {
+        "model": "anthropic/claude-haiku-4-5",
+        "ready_ms": 418.819,
+        "loaded_at_start": "",
+        "rss_ready_mib": 71.625,
+        "cold_stream": {
+          "first_event_ms": 50.87,
+          "first_text_ms": 521.791,
+          "total_ms": 522.5
+        },
+        "cold_health_max_ms": 41.123,
+        "rss_cold_mib": 79.34375,
+        "burst_stream": {
+          "first_event_ms": [4.212, 4.897, 6.641, 7.183],
+          "first_text_ms": [374.777, 433.025, 416.866, 415.145],
+          "total_ms": [395.327, 452.475, 435.05, 437.22]
+        },
+        "burst_ms": 453.389,
+        "burst_health_max_ms": 12.735,
+        "rss_warm_mib": 79.96875,
+        "pair": 1,
+        "implementation": "httpx",
+        "python": "3.12.8",
+        "openai_version": null,
+        "anthropic_version": null,
+        "api": "messages",
+        "tool": false,
+        "replay_bytes": 0,
+        "usage_per_request": {
+          "anthropic/claude-haiku-4-5:input_tokens": 21,
+          "anthropic/claude-haiku-4-5:output_tokens": 7
+        }
+      }
+    ],
+    "replay": [
+      {
+        "model": "anthropic/claude-haiku-4-5",
+        "ready_ms": 486.534,
+        "loaded_at_start": "",
+        "rss_ready_mib": 71.609375,
+        "cold_stream": {
+          "first_event_ms": 209.106,
+          "first_text_ms": 229.863,
+          "total_ms": 230.335
+        },
+        "cold_health_max_ms": 199.855,
+        "rss_cold_mib": 88.3125,
+        "warm_stream": {
+          "first_event_ms": [5.595, 2.982, 3.334, 2.76, 2.751, 3.093, 2.69, 2.503, 2.843, 3.021, 2.473, 2.395, 2.908, 2.905, 2.768, 3.128, 2.88, 2.932, 3.188, 3.307, 4.882, 4.56, 3.318, 3.093, 3.156, 3.307, 3.343, 2.744, 2.787, 2.985],
+          "first_text_ms": [5.772, 3.068, 3.401, 2.901, 2.812, 3.161, 2.815, 2.557, 2.905, 3.075, 2.525, 2.452, 2.966, 2.956, 2.825, 3.181, 2.957, 2.984, 3.314, 3.368, 4.943, 4.616, 3.377, 3.144, 3.208, 3.455, 3.399, 2.796, 2.836, 3.039],
+          "total_ms": [6.028, 3.469, 3.677, 3.102, 3.09, 3.474, 3.018, 2.798, 3.263, 3.331, 2.755, 2.722, 3.243, 3.248, 3.136, 3.453, 3.276, 3.389, 3.725, 3.784, 6.276, 4.981, 3.735, 3.473, 3.435, 3.749, 3.847, 3.021, 3.031, 3.331]
+        },
+        "warm_run": {
+          "total_ms": [3.418, 2.847, 2.959, 2.776, 2.929, 2.74, 2.578, 2.786, 2.706, 2.87, 2.56, 2.631, 3.243, 2.561, 2.598, 3.118, 3.202, 3.065, 3.487, 3.225, 2.857, 3.469, 3.519, 3.535, 3.172, 3.03, 3.36, 4.084, 6.209, 7.151]
+        },
+        "rss_warm_mib": 88.8125,
+        "pair": 1,
+        "implementation": "sdk",
+        "python": "3.12.8",
+        "openai_version": "2.24.0",
+        "anthropic_version": "0.84.0",
+        "api": "messages",
+        "tool": false,
+        "replay_bytes": 1247,
+        "usage_per_request": {
+          "anthropic/claude-haiku-4-5:input_tokens": 21,
+          "anthropic/claude-haiku-4-5:output_tokens": 7
+        }
+      },
+      {
+        "model": "anthropic/claude-haiku-4-5",
+        "ready_ms": 435.49,
+        "loaded_at_start": "",
+        "rss_ready_mib": 71.640625,
+        "cold_stream": {
+          "first_event_ms": 56.33,
+          "first_text_ms": 56.391,
+          "total_ms": 56.779
+        },
+        "cold_health_max_ms": 46.175,
+        "rss_cold_mib": 78.03125,
+        "warm_stream": {
+          "first_event_ms": [6.791, 3.968, 3.564, 3.494, 3.241, 2.88, 3.152, 2.766, 2.683, 2.589, 2.417, 2.451, 2.88, 2.234, 2.28, 1.945, 2.255, 1.929, 1.952, 3.421, 2.621, 2.398, 2.656, 2.388, 2.363, 2.168, 2.075, 2.083, 2.162, 2.463],
+          "first_text_ms": [7.199, 4.239, 3.647, 3.575, 3.311, 2.953, 3.218, 2.824, 2.747, 2.652, 2.558, 2.51, 2.946, 2.291, 2.33, 1.998, 2.306, 1.982, 2.001, 3.481, 2.675, 2.448, 2.708, 2.439, 2.428, 2.216, 2.126, 2.13, 2.219, 2.511],
+          "total_ms": [7.695, 4.699, 4.006, 3.951, 3.628, 3.365, 3.528, 3.092, 3.059, 2.933, 2.775, 3.189, 3.243, 2.62, 2.578, 2.242, 2.582, 2.218, 2.241, 3.819, 3.085, 2.819, 3.008, 2.702, 2.724, 2.584, 2.38, 2.365, 2.549, 2.814]
+        },
+        "warm_run": {
+          "total_ms": [2.642, 2.575, 2.267, 2.488, 2.239, 2.041, 2.434, 2.61, 2.142, 2.014, 2.085, 2.146, 2.152, 2.431, 2.062, 2.032, 2.316, 2.156, 2.241, 2.427, 2.333, 2.119, 2.106, 2.091, 2.455, 2.327, 2.205, 2.128, 2.087, 2.301]
+        },
+        "rss_warm_mib": 78.234375,
+        "pair": 1,
+        "implementation": "httpx",
+        "python": "3.12.8",
+        "openai_version": null,
+        "anthropic_version": null,
+        "api": "messages",
+        "tool": false,
+        "replay_bytes": 1247,
+        "usage_per_request": {
+          "anthropic/claude-haiku-4-5:input_tokens": 21,
+          "anthropic/claude-haiku-4-5:output_tokens": 7
+        }
+      },
+      {
+        "model": "anthropic/claude-haiku-4-5",
+        "ready_ms": 463.158,
+        "loaded_at_start": "",
+        "rss_ready_mib": 71.53125,
+        "cold_stream": {
+          "first_event_ms": 40.49,
+          "first_text_ms": 40.547,
+          "total_ms": 40.877
+        },
+        "cold_health_max_ms": 30.177,
+        "rss_cold_mib": 78.03125,
+        "warm_stream": {
+          "first_event_ms": [5.27, 3.385, 3.257, 3.298, 2.831, 2.66, 2.488, 2.23, 2.501, 1.961, 2.08, 2.021, 2.446, 2.539, 2.637, 2.639, 2.576, 2.27, 2.035, 2.285, 2.194, 2.144, 2.716, 2.243, 2.436, 3.312, 3.629, 2.712, 2.236, 2.498],
+          "first_text_ms": [5.61, 3.463, 3.336, 3.367, 2.903, 2.842, 2.618, 2.369, 2.565, 2.012, 2.138, 2.145, 2.503, 2.592, 2.689, 2.712, 2.746, 2.319, 2.167, 2.342, 2.309, 2.197, 2.776, 2.287, 2.486, 3.394, 3.685, 2.861, 2.287, 2.545],
+          "total_ms": [5.974, 3.777, 3.883, 3.691, 3.243, 3.134, 2.827, 2.605, 2.839, 2.241, 2.394, 2.333, 2.787, 3.619, 3.033, 3.085, 3.047, 2.6, 2.407, 2.712, 2.661, 2.499, 3.156, 2.481, 2.84, 3.67, 4.038, 3.101, 2.582, 2.813]
+        },
+        "warm_run": {
+          "total_ms": [2.791, 2.348, 2.108, 2.019, 2.164, 2.329, 2.476, 2.523, 2.193, 2.208, 2.204, 1.982, 2.125, 2.2, 2.242, 2.209, 2.111, 1.917, 2.255, 2.23, 2.116, 2.005, 2.034, 2.24, 2.051, 2.135, 1.894, 1.882, 1.917, 1.703]
+        },
+        "rss_warm_mib": 78.25,
+        "pair": 2,
+        "implementation": "httpx",
+        "python": "3.12.8",
+        "openai_version": null,
+        "anthropic_version": null,
+        "api": "messages",
+        "tool": false,
+        "replay_bytes": 1247,
+        "usage_per_request": {
+          "anthropic/claude-haiku-4-5:input_tokens": 21,
+          "anthropic/claude-haiku-4-5:output_tokens": 7
+        }
+      },
+      {
+        "model": "anthropic/claude-haiku-4-5",
+        "ready_ms": 409.437,
+        "loaded_at_start": "",
+        "rss_ready_mib": 71.5,
+        "cold_stream": {
+          "first_event_ms": 194.155,
+          "first_text_ms": 213.741,
+          "total_ms": 214.088
+        },
+        "cold_health_max_ms": 186.155,
+        "rss_cold_mib": 88.203125,
+        "warm_stream": {
+          "first_event_ms": [6.891, 3.702, 3.573, 3.099, 2.947, 2.95, 2.678, 3.283, 3.122, 2.988, 2.793, 2.515, 2.73, 2.688, 2.326, 2.662, 2.445, 2.194, 2.129, 2.456, 2.318, 2.224, 2.044, 2.168, 2.192, 3.916, 3.192, 2.516, 2.437, 2.183],
+          "first_text_ms": [7.083, 3.785, 3.641, 3.163, 3.01, 3.004, 2.743, 3.351, 3.178, 3.102, 2.844, 2.568, 2.784, 2.741, 2.373, 2.715, 2.49, 2.242, 2.173, 2.506, 2.38, 2.269, 2.09, 2.213, 2.245, 3.971, 3.243, 2.563, 2.48, 2.229],
+          "total_ms": [7.371, 4.143, 3.934, 3.467, 3.279, 3.182, 3.018, 3.765, 3.451, 3.283, 3.092, 2.802, 3.044, 2.975, 2.593, 2.997, 2.71, 2.515, 2.388, 2.719, 2.608, 2.486, 3.035, 2.367, 2.6, 4.31, 3.483, 2.789, 2.709, 2.446]
+        },
+        "warm_run": {
+          "total_ms": [2.545, 2.117, 2.069, 2.069, 2.195, 2.115, 2.207, 2.157, 2.101, 2.11, 2.236, 2.513, 2.25, 2.028, 2.061, 2.174, 2.108, 2.177, 2.157, 2.028, 2.029, 2.043, 2.043, 2.607, 2.3, 2.399, 2.629, 2.515, 2.823, 2.701]
+        },
+        "rss_warm_mib": 88.703125,
+        "pair": 2,
+        "implementation": "sdk",
+        "python": "3.12.8",
+        "openai_version": "2.24.0",
+        "anthropic_version": "0.84.0",
+        "api": "messages",
+        "tool": false,
+        "replay_bytes": 1247,
+        "usage_per_request": {
+          "anthropic/claude-haiku-4-5:input_tokens": 21,
+          "anthropic/claude-haiku-4-5:output_tokens": 7
+        }
+      },
+      {
+        "model": "anthropic/claude-haiku-4-5",
+        "ready_ms": 434.672,
+        "loaded_at_start": "",
+        "rss_ready_mib": 71.109375,
+        "cold_stream": {
+          "first_event_ms": 176.292,
+          "first_text_ms": 200.818,
+          "total_ms": 201.033
+        },
+        "cold_health_max_ms": 170.225,
+        "rss_cold_mib": 87.796875,
+        "warm_stream": {
+          "first_event_ms": [8.669, 4.209, 3.329, 2.972, 3.959, 4.889, 3.092, 2.69, 2.508, 2.336, 2.549, 2.358, 2.62, 2.416, 2.325, 2.194, 2.257, 2.148, 2.063, 2.031, 2.018, 2.167, 2.119, 2.298, 2.174, 2.222, 2.087, 1.963, 2.386, 2.206],
+          "first_text_ms": [9.01, 4.283, 3.408, 3.032, 4.04, 4.956, 3.155, 2.745, 2.565, 2.386, 2.603, 2.409, 2.674, 2.47, 2.376, 2.241, 2.304, 2.191, 2.106, 2.08, 2.063, 2.213, 2.162, 2.34, 2.223, 2.266, 2.133, 2.004, 2.438, 2.249],
+          "total_ms": [9.413, 4.627, 3.728, 3.317, 4.826, 5.293, 3.444, 3.002, 2.834, 2.611, 2.876, 2.641, 2.918, 2.901, 2.604, 2.496, 2.54, 2.4, 2.304, 2.338, 2.264, 2.43, 2.377, 2.485, 2.406, 2.511, 2.346, 2.203, 2.687, 2.46]
+        },
+        "warm_run": {
+          "total_ms": [2.478, 2.137, 2.067, 2.054, 2.229, 2.063, 2.299, 2.077, 2.21, 2.08, 2.571, 2.142, 2.233, 2.057, 2.054, 2.142, 2.183, 2.191, 2.262, 2.04, 2.035, 2.121, 2.551, 2.317, 2.106, 2.094, 2.202, 2.06, 2.417, 2.531]
+        },
+        "rss_warm_mib": 88.296875,
+        "pair": 3,
+        "implementation": "sdk",
+        "python": "3.12.8",
+        "openai_version": "2.24.0",
+        "anthropic_version": "0.84.0",
+        "api": "messages",
+        "tool": false,
+        "replay_bytes": 1247,
+        "usage_per_request": {
+          "anthropic/claude-haiku-4-5:input_tokens": 21,
+          "anthropic/claude-haiku-4-5:output_tokens": 7
+        }
+      },
+      {
+        "model": "anthropic/claude-haiku-4-5",
+        "ready_ms": 421.952,
+        "loaded_at_start": "",
+        "rss_ready_mib": 71.609375,
+        "cold_stream": {
+          "first_event_ms": 54.877,
+          "first_text_ms": 54.933,
+          "total_ms": 55.25
+        },
+        "cold_health_max_ms": 44.942,
+        "rss_cold_mib": 78.046875,
+        "warm_stream": {
+          "first_event_ms": [7.416, 4.026, 3.042, 3.13, 2.974, 2.369, 2.93, 2.372, 2.314, 2.418, 2.523, 2.164, 1.991, 2.218, 2.019, 2.095, 2.128, 2.315, 2.192, 1.816, 1.759, 2.054, 2.339, 1.846, 1.767, 1.791, 1.971, 2.058, 1.702, 1.933],
+          "first_text_ms": [7.521, 4.11, 3.113, 3.193, 3.133, 2.495, 2.992, 2.435, 2.373, 2.475, 2.574, 2.22, 2.055, 2.262, 2.073, 2.146, 2.178, 2.418, 2.25, 1.866, 1.811, 2.1, 2.388, 1.889, 1.815, 1.84, 2.021, 2.102, 1.805, 1.98],
+          "total_ms": [8.592, 4.535, 3.446, 3.543, 3.375, 2.713, 3.308, 2.715, 2.649, 2.878, 2.876, 2.475, 2.333, 2.507, 2.315, 2.404, 2.425, 2.768, 2.484, 2.098, 2.078, 2.47, 2.606, 2.097, 2.035, 2.089, 2.268, 2.344, 1.97, 2.225]
+        },
+        "warm_run": {
+          "total_ms": [2.567, 1.918, 1.934, 1.929, 2.001, 2.082, 2.134, 1.823, 1.774, 2.149, 2.21, 2.009, 2.081, 2.238, 2.252, 5.023, 2.804, 2.247, 2.762, 2.031, 2.042, 1.949, 2.009, 1.855, 1.792, 1.789, 1.772, 2.336, 2.189, 1.896]
+        },
+        "rss_warm_mib": 78.265625,
+        "pair": 3,
+        "implementation": "httpx",
+        "python": "3.12.8",
+        "openai_version": null,
+        "anthropic_version": null,
+        "api": "messages",
+        "tool": false,
+        "replay_bytes": 1247,
+        "usage_per_request": {
+          "anthropic/claude-haiku-4-5:input_tokens": 21,
+          "anthropic/claude-haiku-4-5:output_tokens": 7
+        }
+      },
+      {
+        "model": "anthropic/claude-haiku-4-5",
+        "ready_ms": 421.927,
+        "loaded_at_start": "",
+        "rss_ready_mib": 71.453125,
+        "cold_stream": {
+          "first_event_ms": 53.297,
+          "first_text_ms": 53.358,
+          "total_ms": 53.661
+        },
+        "cold_health_max_ms": 42.982,
+        "rss_cold_mib": 77.90625,
+        "warm_stream": {
+          "first_event_ms": [5.994, 3.439, 3.111, 3.023, 2.472, 2.944, 2.491, 2.289, 2.402, 2.301, 2.301, 2.159, 1.966, 2.158, 2.024, 2.282, 2.856, 8.493, 2.384, 1.803, 1.722, 1.836, 2.397, 1.961, 1.756, 1.76, 1.671, 1.824, 1.761, 2.078],
+          "first_text_ms": [6.251, 3.511, 3.318, 3.167, 2.528, 3.118, 2.547, 2.34, 2.46, 2.364, 2.413, 2.214, 2.019, 2.216, 2.086, 2.334, 2.929, 8.545, 2.433, 1.853, 1.77, 1.886, 2.499, 2.005, 1.803, 1.805, 1.716, 1.87, 1.805, 2.124],
+          "total_ms": [6.577, 3.954, 3.626, 3.432, 2.883, 3.383, 2.858, 2.67, 2.802, 2.675, 2.601, 2.447, 2.454, 2.465, 2.352, 2.581, 3.519, 8.998, 2.675, 2.095, 1.998, 2.114, 2.675, 2.216, 2.012, 2.009, 1.93, 2.09, 2.018, 2.347]
+        },
+        "warm_run": {
+          "total_ms": [2.134, 1.823, 1.902, 1.747, 1.696, 1.736, 1.913, 1.792, 1.742, 1.686, 1.642, 1.698, 1.731, 2.119, 2.011, 1.733, 1.83, 1.727, 1.769, 1.772, 1.8, 1.731, 1.675, 1.68, 1.751, 1.648, 1.689, 1.683, 1.659, 1.677]
+        },
+        "rss_warm_mib": 78.109375,
+        "pair": 4,
+        "implementation": "httpx",
+        "python": "3.12.8",
+        "openai_version": null,
+        "anthropic_version": null,
+        "api": "messages",
+        "tool": false,
+        "replay_bytes": 1247,
+        "usage_per_request": {
+          "anthropic/claude-haiku-4-5:input_tokens": 21,
+          "anthropic/claude-haiku-4-5:output_tokens": 7
+        }
+      },
+      {
+        "model": "anthropic/claude-haiku-4-5",
+        "ready_ms": 407.243,
+        "loaded_at_start": "",
+        "rss_ready_mib": 71.109375,
+        "cold_stream": {
+          "first_event_ms": 193.826,
+          "first_text_ms": 212.623,
+          "total_ms": 212.933
+        },
+        "cold_health_max_ms": 185.302,
+        "rss_cold_mib": 87.765625,
+        "warm_stream": {
+          "first_event_ms": [7.041, 4.024, 3.386, 3.621, 2.858, 2.934, 2.95, 2.591, 2.671, 2.547, 2.516, 2.602, 2.382, 2.277, 2.065, 2.186, 2.28, 2.102, 1.995, 1.968, 2.042, 2.709, 3.473, 3.43, 3.416, 2.895, 2.243, 2.143, 2.175, 2.114],
+          "first_text_ms": [7.139, 4.115, 3.467, 3.69, 2.918, 2.993, 3.02, 2.648, 2.732, 2.606, 2.571, 2.653, 2.439, 2.323, 2.118, 2.232, 2.325, 2.143, 2.038, 2.012, 2.086, 2.853, 3.555, 3.485, 3.466, 2.939, 2.29, 2.195, 2.218, 2.161],
+          "total_ms": [7.576, 4.494, 3.835, 4.037, 3.189, 3.255, 3.314, 2.907, 3.049, 2.859, 2.841, 2.906, 2.702, 2.535, 2.375, 2.47, 2.586, 2.347, 2.241, 2.23, 2.284, 3.346, 3.924, 3.759, 3.737, 3.157, 2.513, 2.405, 2.431, 2.374]
+        },
+        "warm_run": {
+          "total_ms": [2.645, 2.16, 2.075, 2.1, 2.235, 2.213, 2.64, 2.13, 2.117, 2.711, 2.628, 2.275, 2.491, 2.139, 2.312, 2.187, 2.094, 2.19, 2.32, 2.12, 2.115, 2.076, 2.064, 2.224, 2.383, 2.178, 2.203, 2.152, 2.152, 2.147]
+        },
+        "rss_warm_mib": 88.3125,
+        "pair": 4,
+        "implementation": "sdk",
+        "python": "3.12.8",
+        "openai_version": "2.24.0",
+        "anthropic_version": "0.84.0",
+        "api": "messages",
+        "tool": false,
+        "replay_bytes": 1247,
+        "usage_per_request": {
+          "anthropic/claude-haiku-4-5:input_tokens": 21,
+          "anthropic/claude-haiku-4-5:output_tokens": 7
+        }
+      }
+    ]
+  },
+  "openai": {
+    "live": [
+      {
+        "model": "openai/gpt-4.1-mini",
+        "ready_ms": 443.166,
+        "loaded_at_start": "",
+        "rss_ready_mib": 71.59375,
+        "cold_stream": {
+          "first_event_ms": 449.96,
+          "first_text_ms": 1881.205,
+          "total_ms": 1882.2
+        },
+        "cold_health_max_ms": 630.088,
+        "rss_cold_mib": 113.890625,
+        "warm_stream": {
+          "first_event_ms": [3.83, 3.909],
+          "first_text_ms": [299.638, 527.105],
+          "total_ms": [619.967, 718.151]
+        },
+        "warm_run": {
+          "total_ms": [352.479, 889.562]
+        },
+        "rss_warm_mib": 113.8125,
+        "pair": 1,
+        "implementation": "sdk",
+        "python": "3.12.8",
+        "openai_version": "2.24.0",
+        "anthropic_version": "0.84.0",
+        "api": "responses",
+        "tool": false,
+        "replay_bytes": 0,
+        "usage_per_request": {
+          "openai/gpt-4.1-mini:input_text_tokens": 20,
+          "openai/gpt-4.1-mini:output_text_tokens": 4
+        }
+      },
+      {
+        "model": "openai/gpt-4.1-mini",
+        "ready_ms": 521.514,
+        "loaded_at_start": "",
+        "rss_ready_mib": 71.6875,
+        "cold_stream": {
+          "first_event_ms": 59.113,
+          "first_text_ms": 309.902,
+          "total_ms": 640.809
+        },
+        "cold_health_max_ms": 49.14,
+        "rss_cold_mib": 79.640625,
+        "warm_stream": {
+          "first_event_ms": [3.973, 3.197],
+          "first_text_ms": [480.538, 209.569],
+          "total_ms": [986.384, 376.387]
+        },
+        "warm_run": {
+          "total_ms": [694.341, 436.679]
+        },
+        "rss_warm_mib": 79.671875,
+        "pair": 1,
+        "implementation": "httpx",
+        "python": "3.12.8",
+        "openai_version": null,
+        "anthropic_version": null,
+        "api": "responses",
+        "tool": false,
+        "replay_bytes": 0,
+        "usage_per_request": {
+          "openai/gpt-4.1-mini:input_text_tokens": 20,
+          "openai/gpt-4.1-mini:output_text_tokens": 4
+        }
+      },
+      {
+        "model": "openai/gpt-4.1-mini",
+        "ready_ms": 424.182,
+        "loaded_at_start": "",
+        "rss_ready_mib": 71.703125,
+        "cold_stream": {
+          "first_event_ms": 48.249,
+          "first_text_ms": 359.073,
+          "total_ms": 785.267
+        },
+        "cold_health_max_ms": 38.085,
+        "rss_cold_mib": 79.65625,
+        "warm_stream": {
+          "first_event_ms": [3.688, 2.406],
+          "first_text_ms": [259.77, 230.159],
+          "total_ms": [567.398, 385.563]
+        },
+        "warm_run": {
+          "total_ms": [634.626, 414.599]
+        },
+        "rss_warm_mib": 79.65625,
+        "pair": 2,
+        "implementation": "httpx",
+        "python": "3.12.8",
+        "openai_version": null,
+        "anthropic_version": null,
+        "api": "responses",
+        "tool": false,
+        "replay_bytes": 0,
+        "usage_per_request": {
+          "openai/gpt-4.1-mini:input_text_tokens": 20,
+          "openai/gpt-4.1-mini:output_text_tokens": 4
+        }
+      },
+      {
+        "model": "openai/gpt-4.1-mini",
+        "ready_ms": 536.867,
+        "loaded_at_start": "",
+        "rss_ready_mib": 71.09375,
+        "cold_stream": {
+          "first_event_ms": 410.669,
+          "first_text_ms": 938.858,
+          "total_ms": 988.558
+        },
+        "cold_health_max_ms": 406.598,
+        "rss_cold_mib": 117.484375,
+        "warm_stream": {
+          "first_event_ms": [6.708, 3.673],
+          "first_text_ms": [208.375, 214.011],
+          "total_ms": [475.631, 355.211]
+        },
+        "warm_run": {
+          "total_ms": [524.284, 361.029]
+        },
+        "rss_warm_mib": 117.765625,
+        "pair": 2,
+        "implementation": "sdk",
+        "python": "3.12.8",
+        "openai_version": "2.24.0",
+        "anthropic_version": "0.84.0",
+        "api": "responses",
+        "tool": false,
+        "replay_bytes": 0,
+        "usage_per_request": {
+          "openai/gpt-4.1-mini:input_text_tokens": 20,
+          "openai/gpt-4.1-mini:output_text_tokens": 4
+        }
+      },
+      {
+        "model": "openai/gpt-4.1-mini",
+        "ready_ms": 423.441,
+        "loaded_at_start": "",
+        "rss_ready_mib": 71.390625,
+        "cold_stream": {
+          "first_event_ms": 310.259,
+          "first_text_ms": 829.248,
+          "total_ms": 1836.574
+        },
+        "cold_health_max_ms": 304.147,
+        "rss_cold_mib": 118.1875,
+        "warm_stream": {
+          "first_event_ms": [6.323, 4.286],
+          "first_text_ms": [233.31, 212.443],
+          "total_ms": [412.624, 729.733]
+        },
+        "warm_run": {
+          "total_ms": [521.935, 658.812]
+        },
+        "rss_warm_mib": 118.34375,
+        "pair": 3,
+        "implementation": "sdk",
+        "python": "3.12.8",
+        "openai_version": "2.24.0",
+        "anthropic_version": "0.84.0",
+        "api": "responses",
+        "tool": false,
+        "replay_bytes": 0,
+        "usage_per_request": {
+          "openai/gpt-4.1-mini:input_text_tokens": 20,
+          "openai/gpt-4.1-mini:output_text_tokens": 4
+        }
+      },
+      {
+        "model": "openai/gpt-4.1-mini",
+        "ready_ms": 477.973,
+        "loaded_at_start": "",
+        "rss_ready_mib": 71.625,
+        "cold_stream": {
+          "first_event_ms": 63.044,
+          "first_text_ms": 316.582,
+          "total_ms": 480.283
+        },
+        "cold_health_max_ms": 53.189,
+        "rss_cold_mib": 79.53125,
+        "warm_stream": {
+          "first_event_ms": [4.975, 2.592],
+          "first_text_ms": [273.513, 204.75],
+          "total_ms": [622.974, 393.435]
+        },
+        "warm_run": {
+          "total_ms": [393.319, 619.684]
+        },
+        "rss_warm_mib": 79.625,
+        "pair": 3,
+        "implementation": "httpx",
+        "python": "3.12.8",
+        "openai_version": null,
+        "anthropic_version": null,
+        "api": "responses",
+        "tool": false,
+        "replay_bytes": 0,
+        "usage_per_request": {
+          "openai/gpt-4.1-mini:input_text_tokens": 20,
+          "openai/gpt-4.1-mini:output_text_tokens": 4
+        }
+      },
+      {
+        "model": "openai/gpt-4.1-mini",
+        "ready_ms": 409.373,
+        "loaded_at_start": "",
+        "rss_ready_mib": 71.578125,
+        "cold_stream": {
+          "first_event_ms": 56.743,
+          "first_text_ms": 363.025,
+          "total_ms": 566.965
+        },
+        "cold_health_max_ms": 46.474,
+        "rss_cold_mib": 79.703125,
+        "warm_stream": {
+          "first_event_ms": [6.04, 5.173],
+          "first_text_ms": [327.129, 209.001],
+          "total_ms": [737.593, 926.101]
+        },
+        "warm_run": {
+          "total_ms": [522.056, 529.767]
+        },
+        "rss_warm_mib": 79.703125,
+        "pair": 4,
+        "implementation": "httpx",
+        "python": "3.12.8",
+        "openai_version": null,
+        "anthropic_version": null,
+        "api": "responses",
+        "tool": false,
+        "replay_bytes": 0,
+        "usage_per_request": {
+          "openai/gpt-4.1-mini:input_text_tokens": 20,
+          "openai/gpt-4.1-mini:output_text_tokens": 4
+        }
+      },
+      {
+        "model": "openai/gpt-4.1-mini",
+        "ready_ms": 489.855,
+        "loaded_at_start": "",
+        "rss_ready_mib": 71.515625,
+        "cold_stream": {
+          "first_event_ms": 381.166,
+          "first_text_ms": 943.2,
+          "total_ms": 950.736
+        },
+        "cold_health_max_ms": 378.624,
+        "rss_cold_mib": 118.0,
+        "warm_stream": {
+          "first_event_ms": [4.272, 4.583],
+          "first_text_ms": [251.005, 265.787],
+          "total_ms": [373.59, 524.727]
+        },
+        "warm_run": {
+          "total_ms": [519.818, 524.091]
+        },
+        "rss_warm_mib": 118.203125,
+        "pair": 4,
+        "implementation": "sdk",
+        "python": "3.12.8",
+        "openai_version": "2.24.0",
+        "anthropic_version": "0.84.0",
+        "api": "responses",
+        "tool": false,
+        "replay_bytes": 0,
+        "usage_per_request": {
+          "openai/gpt-4.1-mini:input_text_tokens": 20,
+          "openai/gpt-4.1-mini:output_text_tokens": 4
+        }
+      },
+      {
+        "model": "openai/gpt-4.1-mini",
+        "ready_ms": 411.609,
+        "loaded_at_start": "",
+        "rss_ready_mib": 71.46875,
+        "cold_stream": {
+          "first_event_ms": 304.776,
+          "first_text_ms": 776.21,
+          "total_ms": 816.319
+        },
+        "cold_health_max_ms": 298.576,
+        "rss_cold_mib": 117.953125,
+        "warm_stream": {
+          "first_event_ms": [5.113, 3.093],
+          "first_text_ms": [296.735, 206.179],
+          "total_ms": [429.737, 436.545]
+        },
+        "warm_run": {
+          "total_ms": [768.975, 507.67]
+        },
+        "rss_warm_mib": 118.234375,
+        "pair": 5,
+        "implementation": "sdk",
+        "python": "3.12.8",
+        "openai_version": "2.24.0",
+        "anthropic_version": "0.84.0",
+        "api": "responses",
+        "tool": false,
+        "replay_bytes": 0,
+        "usage_per_request": {
+          "openai/gpt-4.1-mini:input_text_tokens": 20,
+          "openai/gpt-4.1-mini:output_text_tokens": 4
+        }
+      },
+      {
+        "model": "openai/gpt-4.1-mini",
+        "ready_ms": 498.995,
+        "loaded_at_start": "",
+        "rss_ready_mib": 71.515625,
+        "cold_stream": {
+          "first_event_ms": 55.941,
+          "first_text_ms": 266.1,
+          "total_ms": 803.892
+        },
+        "cold_health_max_ms": 45.856,
+        "rss_cold_mib": 79.59375,
+        "warm_stream": {
+          "first_event_ms": [3.658, 2.314],
+          "first_text_ms": [254.252, 198.169],
+          "total_ms": [518.907, 300.672]
+        },
+        "warm_run": {
+          "total_ms": [403.863, 586.514]
+        },
+        "rss_warm_mib": 79.609375,
+        "pair": 5,
+        "implementation": "httpx",
+        "python": "3.12.8",
+        "openai_version": null,
+        "anthropic_version": null,
+        "api": "responses",
+        "tool": false,
+        "replay_bytes": 0,
+        "usage_per_request": {
+          "openai/gpt-4.1-mini:input_text_tokens": 20,
+          "openai/gpt-4.1-mini:output_text_tokens": 4
+        }
+      },
+      {
+        "model": "openai/gpt-4.1-mini",
+        "ready_ms": 409.139,
+        "loaded_at_start": "",
+        "rss_ready_mib": 71.3125,
+        "cold_stream": {
+          "first_event_ms": 55.183,
+          "first_text_ms": 350.491,
+          "total_ms": 530.952
+        },
+        "cold_health_max_ms": 45.049,
+        "rss_cold_mib": 79.265625,
+        "warm_stream": {
+          "first_event_ms": [3.944, 3.856],
+          "first_text_ms": [270.787, 213.598],
+          "total_ms": [664.518, 522.272]
+        },
+        "warm_run": {
+          "total_ms": [574.853, 382.68]
+        },
+        "rss_warm_mib": 79.296875,
+        "pair": 6,
+        "implementation": "httpx",
+        "python": "3.12.8",
+        "openai_version": null,
+        "anthropic_version": null,
+        "api": "responses",
+        "tool": false,
+        "replay_bytes": 0,
+        "usage_per_request": {
+          "openai/gpt-4.1-mini:input_text_tokens": 20,
+          "openai/gpt-4.1-mini:output_text_tokens": 4
+        }
+      },
+      {
+        "model": "openai/gpt-4.1-mini",
+        "ready_ms": 423.327,
+        "loaded_at_start": "",
+        "rss_ready_mib": 71.65625,
+        "cold_stream": {
+          "first_event_ms": 421.425,
+          "first_text_ms": 890.264,
+          "total_ms": 891.193
+        },
+        "cold_health_max_ms": 417.737,
+        "rss_cold_mib": 117.9375,
+        "warm_stream": {
+          "first_event_ms": [6.313, 2.943],
+          "first_text_ms": [443.385, 236.606],
+          "total_ms": [886.166, 499.681]
+        },
+        "warm_run": {
+          "total_ms": [495.286, 518.772]
+        },
+        "rss_warm_mib": 118.265625,
+        "pair": 6,
+        "implementation": "sdk",
+        "python": "3.12.8",
+        "openai_version": "2.24.0",
+        "anthropic_version": "0.84.0",
+        "api": "responses",
+        "tool": false,
+        "replay_bytes": 0,
+        "usage_per_request": {
+          "openai/gpt-4.1-mini:input_text_tokens": 20,
+          "openai/gpt-4.1-mini:output_text_tokens": 4
+        }
+      }
+    ],
+    "first": [
+      {
+        "model": "openai/gpt-4.1-mini",
+        "ready_ms": 427.744,
+        "loaded_at_start": "",
+        "rss_ready_mib": 71.75,
+        "cold_stream": {
+          "first_event_ms": 313.838,
+          "first_text_ms": 868.399,
+          "total_ms": 869.453
+        },
+        "cold_health_max_ms": 308.636,
+        "rss_cold_mib": 118.015625,
+        "second_model": "anthropic/claude-haiku-4-5",
+        "second_stream": {
+          "first_event_ms": 149.538,
+          "first_text_ms": 614.463,
+          "total_ms": 615.566,
+          "usage": {
+            "anthropic/claude-haiku-4-5:input_tokens": 21,
+            "anthropic/claude-haiku-4-5:output_tokens": 7
+          }
+        },
+        "rss_both_mib": 128.65625,
+        "pair": 1,
+        "implementation": "sdk",
+        "python": "3.12.8",
+        "openai_version": "2.24.0",
+        "anthropic_version": "0.84.0",
+        "api": "responses",
+        "tool": false,
+        "replay_bytes": 0,
+        "usage_per_request": {
+          "openai/gpt-4.1-mini:input_text_tokens": 20,
+          "openai/gpt-4.1-mini:output_text_tokens": 4
+        }
+      },
+      {
+        "model": "openai/gpt-4.1-mini",
+        "ready_ms": 465.815,
+        "loaded_at_start": "",
+        "rss_ready_mib": 71.734375,
+        "cold_stream": {
+          "first_event_ms": 42.97,
+          "first_text_ms": 523.926,
+          "total_ms": 795.324
+        },
+        "cold_health_max_ms": 33.17,
+        "rss_cold_mib": 79.640625,
+        "second_model": "anthropic/claude-haiku-4-5",
+        "second_stream": {
+          "first_event_ms": 25.025,
+          "first_text_ms": 401.032,
+          "total_ms": 421.451,
+          "usage": {
+            "anthropic/claude-haiku-4-5:input_tokens": 21,
+            "anthropic/claude-haiku-4-5:output_tokens": 7
+          }
+        },
+        "rss_both_mib": 80.46875,
+        "pair": 1,
+        "implementation": "httpx",
+        "python": "3.12.8",
+        "openai_version": null,
+        "anthropic_version": null,
+        "api": "responses",
+        "tool": false,
+        "replay_bytes": 0,
+        "usage_per_request": {
+          "openai/gpt-4.1-mini:input_text_tokens": 20,
+          "openai/gpt-4.1-mini:output_text_tokens": 4
+        }
+      },
+      {
+        "model": "openai/gpt-4.1-mini",
+        "ready_ms": 451.379,
+        "loaded_at_start": "",
+        "rss_ready_mib": 71.546875,
+        "cold_stream": {
+          "first_event_ms": 43.3,
+          "first_text_ms": 430.259,
+          "total_ms": 633.387
+        },
+        "cold_health_max_ms": 32.821,
+        "rss_cold_mib": 71.8125,
+        "second_model": "anthropic/claude-haiku-4-5",
+        "second_stream": {
+          "first_event_ms": 18.387,
+          "first_text_ms": 409.478,
+          "total_ms": 427.74,
+          "usage": {
+            "anthropic/claude-haiku-4-5:input_tokens": 21,
+            "anthropic/claude-haiku-4-5:output_tokens": 7
+          }
+        },
+        "rss_both_mib": 68.765625,
+        "pair": 2,
+        "implementation": "httpx",
+        "python": "3.12.8",
+        "openai_version": null,
+        "anthropic_version": null,
+        "api": "responses",
+        "tool": false,
+        "replay_bytes": 0,
+        "usage_per_request": {
+          "openai/gpt-4.1-mini:input_text_tokens": 20,
+          "openai/gpt-4.1-mini:output_text_tokens": 4
+        }
+      },
+      {
+        "model": "openai/gpt-4.1-mini",
+        "ready_ms": 470.126,
+        "loaded_at_start": "",
+        "rss_ready_mib": 71.078125,
+        "cold_stream": {
+          "first_event_ms": 328.843,
+          "first_text_ms": 985.837,
+          "total_ms": 1223.853
+        },
+        "cold_health_max_ms": 323.211,
+        "rss_cold_mib": 116.671875,
+        "second_model": "anthropic/claude-haiku-4-5",
+        "second_stream": {
+          "first_event_ms": 147.72,
+          "first_text_ms": 577.685,
+          "total_ms": 578.611,
+          "usage": {
+            "anthropic/claude-haiku-4-5:input_tokens": 21,
+            "anthropic/claude-haiku-4-5:output_tokens": 7
+          }
+        },
+        "rss_both_mib": 126.828125,
+        "pair": 2,
+        "implementation": "sdk",
+        "python": "3.12.8",
+        "openai_version": "2.24.0",
+        "anthropic_version": "0.84.0",
+        "api": "responses",
+        "tool": false,
+        "replay_bytes": 0,
+        "usage_per_request": {
+          "openai/gpt-4.1-mini:input_text_tokens": 20,
+          "openai/gpt-4.1-mini:output_text_tokens": 4
+        }
+      },
+      {
+        "model": "openai/gpt-4.1-mini",
+        "ready_ms": 418.66,
+        "loaded_at_start": "",
+        "rss_ready_mib": 71.375,
+        "cold_stream": {
+          "first_event_ms": 337.44,
+          "first_text_ms": 824.42,
+          "total_ms": 1132.257
+        },
+        "cold_health_max_ms": 332.135,
+        "rss_cold_mib": 117.875,
+        "second_model": "anthropic/claude-haiku-4-5",
+        "second_stream": {
+          "first_event_ms": 158.578,
+          "first_text_ms": 631.513,
+          "total_ms": 633.258,
+          "usage": {
+            "anthropic/claude-haiku-4-5:input_tokens": 21,
+            "anthropic/claude-haiku-4-5:output_tokens": 7
+          }
+        },
+        "rss_both_mib": 128.296875,
+        "pair": 3,
+        "implementation": "sdk",
+        "python": "3.12.8",
+        "openai_version": "2.24.0",
+        "anthropic_version": "0.84.0",
+        "api": "responses",
+        "tool": false,
+        "replay_bytes": 0,
+        "usage_per_request": {
+          "openai/gpt-4.1-mini:input_text_tokens": 20,
+          "openai/gpt-4.1-mini:output_text_tokens": 4
+        }
+      },
+      {
+        "model": "openai/gpt-4.1-mini",
+        "ready_ms": 417.597,
+        "loaded_at_start": "",
+        "rss_ready_mib": 71.640625,
+        "cold_stream": {
+          "first_event_ms": 53.491,
+          "first_text_ms": 999.766,
+          "total_ms": 1286.597
+        },
+        "cold_health_max_ms": 43.159,
+        "rss_cold_mib": 79.546875,
+        "second_model": "anthropic/claude-haiku-4-5",
+        "second_stream": {
+          "first_event_ms": 17.694,
+          "first_text_ms": 400.096,
+          "total_ms": 418.084,
+          "usage": {
+            "anthropic/claude-haiku-4-5:input_tokens": 21,
+            "anthropic/claude-haiku-4-5:output_tokens": 7
+          }
+        },
+        "rss_both_mib": 80.4375,
+        "pair": 3,
+        "implementation": "httpx",
+        "python": "3.12.8",
+        "openai_version": null,
+        "anthropic_version": null,
+        "api": "responses",
+        "tool": false,
+        "replay_bytes": 0,
+        "usage_per_request": {
+          "openai/gpt-4.1-mini:input_text_tokens": 20,
+          "openai/gpt-4.1-mini:output_text_tokens": 4
+        }
+      }
+    ],
+    "tool": [
+      {
+        "model": "openai/gpt-4.1-mini",
+        "ready_ms": 413.056,
+        "loaded_at_start": "",
+        "rss_ready_mib": 71.390625,
+        "cold_stream": {
+          "first_event_ms": 390.564,
+          "first_text_ms": 1823.708,
+          "total_ms": 4103.525
+        },
+        "cold_health_max_ms": 387.047,
+        "rss_cold_mib": 118.65625,
+        "pair": 1,
+        "implementation": "sdk",
+        "python": "3.12.8",
+        "openai_version": "2.24.0",
+        "anthropic_version": "0.84.0",
+        "api": "responses",
+        "tool": true,
+        "replay_bytes": 0,
+        "usage_per_request": {
+          "openai/gpt-4.1-mini:input_text_tokens": 107,
+          "openai/gpt-4.1-mini:output_text_tokens": 17,
+          "lookup_ticket:requests": 1
+        }
+      },
+      {
+        "model": "openai/gpt-4.1-mini",
+        "ready_ms": 422.699,
+        "loaded_at_start": "",
+        "rss_ready_mib": 71.65625,
+        "cold_stream": {
+          "first_event_ms": 45.076,
+          "first_text_ms": 1747.439,
+          "total_ms": 2153.265
+        },
+        "cold_health_max_ms": 34.75,
+        "rss_cold_mib": 79.796875,
+        "pair": 1,
+        "implementation": "httpx",
+        "python": "3.12.8",
+        "openai_version": null,
+        "anthropic_version": null,
+        "api": "responses",
+        "tool": true,
+        "replay_bytes": 0,
+        "usage_per_request": {
+          "openai/gpt-4.1-mini:input_text_tokens": 107,
+          "openai/gpt-4.1-mini:output_text_tokens": 17,
+          "lookup_ticket:requests": 1
+        }
+      }
+    ],
+    "burst": [
+      {
+        "model": "openai/gpt-4.1-mini",
+        "ready_ms": 437.778,
+        "loaded_at_start": "",
+        "rss_ready_mib": 71.375,
+        "cold_stream": {
+          "first_event_ms": 527.565,
+          "first_text_ms": 1055.338,
+          "total_ms": 1364.376
+        },
+        "cold_health_max_ms": 518.981,
+        "rss_cold_mib": 114.828125,
+        "burst_stream": {
+          "first_event_ms": [4.313, 5.834, 7.614, 8.492],
+          "first_text_ms": [313.388, 395.623, 308.892, 312.334],
+          "total_ms": [538.976, 643.941, 394.41, 653.854]
+        },
+        "burst_ms": 654.898,
+        "burst_health_max_ms": 4.507,
+        "rss_warm_mib": 115.578125,
+        "pair": 1,
+        "implementation": "sdk",
+        "python": "3.12.8",
+        "openai_version": "2.24.0",
+        "anthropic_version": "0.84.0",
+        "api": "responses",
+        "tool": false,
+        "replay_bytes": 0,
+        "usage_per_request": {
+          "openai/gpt-4.1-mini:input_text_tokens": 20,
+          "openai/gpt-4.1-mini:output_text_tokens": 4
+        }
+      },
+      {
+        "model": "openai/gpt-4.1-mini",
+        "ready_ms": 420.75,
+        "loaded_at_start": "",
+        "rss_ready_mib": 71.421875,
+        "cold_stream": {
+          "first_event_ms": 47.434,
+          "first_text_ms": 284.713,
+          "total_ms": 2371.208
+        },
+        "cold_health_max_ms": 37.052,
+        "rss_cold_mib": 79.3125,
+        "burst_stream": {
+          "first_event_ms": [6.686, 7.275, 9.035, 9.948],
+          "first_text_ms": [263.478, 349.36, 349.17, 576.186],
+          "total_ms": [385.792, 462.831, 787.207, 788.053]
+        },
+        "burst_ms": 790.459,
+        "burst_health_max_ms": 3.933,
+        "rss_warm_mib": 79.84375,
+        "pair": 1,
+        "implementation": "httpx",
+        "python": "3.12.8",
+        "openai_version": null,
+        "anthropic_version": null,
+        "api": "responses",
+        "tool": false,
+        "replay_bytes": 0,
+        "usage_per_request": {
+          "openai/gpt-4.1-mini:input_text_tokens": 20,
+          "openai/gpt-4.1-mini:output_text_tokens": 4
+        }
+      }
+    ],
+    "replay": [
+      {
+        "model": "openai/gpt-4.1-mini",
+        "ready_ms": 434.488,
+        "loaded_at_start": "",
+        "rss_ready_mib": 71.578125,
+        "cold_stream": {
+          "first_event_ms": 373.17,
+          "first_text_ms": 603.503,
+          "total_ms": 603.78
+        },
+        "cold_health_max_ms": 367.644,
+        "rss_cold_mib": 116.609375,
+        "warm_stream": {
+          "first_event_ms": [5.677, 4.706, 4.124, 4.72, 4.384, 4.316, 4.428, 4.692, 4.415, 5.281, 4.936, 4.902, 5.051, 4.795, 4.385, 4.576, 4.524, 4.019, 4.112, 4.339, 4.107, 4.269, 5.368, 4.963, 4.564, 4.31, 4.023, 4.081, 4.38, 4.724],
+          "first_text_ms": [5.724, 4.737, 4.165, 4.762, 4.419, 4.354, 4.465, 4.728, 4.459, 5.32, 4.976, 4.941, 5.09, 4.827, 4.423, 4.611, 4.561, 4.054, 4.152, 4.374, 4.146, 4.305, 5.403, 5.003, 4.6, 4.344, 4.061, 4.116, 4.423, 4.761],
+          "total_ms": [6.116, 5.014, 4.458, 5.052, 4.692, 4.672, 4.755, 4.946, 4.878, 5.631, 5.433, 5.254, 5.326, 5.038, 4.654, 4.902, 4.832, 4.328, 4.436, 4.697, 4.436, 4.608, 5.683, 5.3, 4.919, 4.616, 4.454, 4.403, 4.669, 5.04]
+        },
+        "warm_run": {
+          "total_ms": [4.832, 5.725, 4.3, 4.269, 4.191, 5.552, 5.04, 4.683, 4.287, 4.578, 5.38, 5.451, 4.933, 5.609, 4.575, 4.517, 4.296, 4.208, 4.15, 3.86, 4.276, 4.299, 4.195, 5.143, 5.288, 4.585, 4.299, 4.763, 4.616, 4.153]
+        },
+        "rss_warm_mib": 117.390625,
+        "pair": 1,
+        "implementation": "sdk",
+        "python": "3.12.8",
+        "openai_version": "2.24.0",
+        "anthropic_version": "0.84.0",
+        "api": "responses",
+        "tool": false,
+        "replay_bytes": 6301,
+        "usage_per_request": {
+          "openai/gpt-4.1-mini:input_text_tokens": 20,
+          "openai/gpt-4.1-mini:output_text_tokens": 4
+        }
+      },
+      {
+        "model": "openai/gpt-4.1-mini",
+        "ready_ms": 420.987,
+        "loaded_at_start": "",
+        "rss_ready_mib": 71.625,
+        "cold_stream": {
+          "first_event_ms": 46.72,
+          "first_text_ms": 46.758,
+          "total_ms": 47.054
+        },
+        "cold_health_max_ms": 36.653,
+        "rss_cold_mib": 78.0625,
+        "warm_stream": {
+          "first_event_ms": [6.408, 3.286, 3.405, 2.977, 2.698, 2.479, 2.538, 2.383, 2.374, 2.093, 2.45, 2.397, 2.154, 2.245, 2.056, 1.946, 1.99, 1.919, 1.973, 1.964, 2.417, 1.983, 2.016, 2.672, 1.91, 2.028, 2.071, 1.897, 1.941, 1.803],
+          "first_text_ms": [6.75, 3.343, 3.462, 3.03, 2.752, 2.521, 2.581, 2.424, 2.41, 2.132, 2.492, 2.438, 2.194, 2.286, 2.092, 1.984, 2.026, 1.955, 2.005, 1.998, 2.454, 2.016, 2.047, 2.705, 1.941, 2.063, 2.103, 1.932, 1.973, 1.836],
+          "total_ms": [7.309, 3.728, 3.855, 3.401, 3.084, 2.82, 2.949, 2.708, 2.691, 2.435, 2.788, 2.724, 2.47, 2.604, 2.348, 2.239, 2.294, 2.308, 2.237, 2.286, 2.746, 2.263, 2.313, 2.962, 2.171, 2.303, 2.347, 2.186, 2.208, 2.078]
+        },
+        "warm_run": {
+          "total_ms": [2.33, 1.875, 1.845, 1.813, 2.072, 1.953, 1.936, 1.864, 1.838, 1.84, 1.802, 1.831, 1.86, 2.037, 1.819, 1.783, 1.789, 1.84, 1.779, 1.825, 1.827, 1.898, 1.968, 1.914, 1.788, 1.841, 2.044, 1.932, 1.778, 2.579]
+        },
+        "rss_warm_mib": 78.328125,
+        "pair": 1,
+        "implementation": "httpx",
+        "python": "3.12.8",
+        "openai_version": null,
+        "anthropic_version": null,
+        "api": "responses",
+        "tool": false,
+        "replay_bytes": 6301,
+        "usage_per_request": {
+          "openai/gpt-4.1-mini:input_text_tokens": 20,
+          "openai/gpt-4.1-mini:output_text_tokens": 4
+        }
+      },
+      {
+        "model": "openai/gpt-4.1-mini",
+        "ready_ms": 421.169,
+        "loaded_at_start": "",
+        "rss_ready_mib": 71.078125,
+        "cold_stream": {
+          "first_event_ms": 57.268,
+          "first_text_ms": 57.309,
+          "total_ms": 57.627
+        },
+        "cold_health_max_ms": 47.103,
+        "rss_cold_mib": 77.546875,
+        "warm_stream": {
+          "first_event_ms": [5.063, 3.347, 3.212, 3.25, 2.535, 3.011, 2.76, 2.299, 2.244, 2.257, 2.172, 2.365, 2.032, 2.122, 2.05, 1.912, 2.164, 1.862, 2.015, 1.79, 1.818, 1.928, 1.945, 2.097, 1.78, 2.006, 1.728, 1.835, 1.771, 1.76],
+          "first_text_ms": [5.137, 3.397, 3.276, 3.301, 2.587, 3.062, 2.806, 2.343, 2.286, 2.3, 2.208, 2.407, 2.068, 2.162, 2.091, 1.947, 2.198, 1.897, 2.05, 1.821, 1.853, 1.961, 1.981, 2.132, 1.812, 2.04, 1.755, 1.867, 1.811, 1.793],
+          "total_ms": [5.648, 3.77, 3.829, 3.722, 2.942, 3.428, 3.106, 2.644, 2.575, 2.607, 2.469, 2.684, 2.325, 2.436, 2.374, 2.205, 2.468, 2.153, 2.305, 2.059, 2.096, 2.213, 2.253, 2.383, 2.069, 2.277, 1.975, 2.11, 2.037, 2.024]
+        },
+        "warm_run": {
+          "total_ms": [2.225, 1.775, 1.727, 1.751, 1.812, 1.985, 2.002, 1.876, 1.816, 1.922, 1.775, 1.852, 1.77, 1.864, 1.771, 1.773, 1.776, 1.992, 1.973, 1.863, 1.79, 1.859, 1.769, 1.751, 1.77, 1.821, 2.007, 1.776, 1.699, 1.915]
+        },
+        "rss_warm_mib": 77.8125,
+        "pair": 2,
+        "implementation": "httpx",
+        "python": "3.12.8",
+        "openai_version": null,
+        "anthropic_version": null,
+        "api": "responses",
+        "tool": false,
+        "replay_bytes": 6301,
+        "usage_per_request": {
+          "openai/gpt-4.1-mini:input_text_tokens": 20,
+          "openai/gpt-4.1-mini:output_text_tokens": 4
+        }
+      },
+      {
+        "model": "openai/gpt-4.1-mini",
+        "ready_ms": 416.828,
+        "loaded_at_start": "",
+        "rss_ready_mib": 71.25,
+        "cold_stream": {
+          "first_event_ms": 347.01,
+          "first_text_ms": 657.63,
+          "total_ms": 658.067
+        },
+        "cold_health_max_ms": 343.497,
+        "rss_cold_mib": 116.328125,
+        "warm_stream": {
+          "first_event_ms": [7.187, 5.525, 4.728, 4.556, 4.827, 5.227, 4.372, 4.207, 4.206, 3.88, 4.014, 4.213, 4.081, 4.232, 3.908, 3.575, 3.447, 3.856, 4.23, 3.799, 4.102, 4.122, 3.901, 3.932, 3.785, 3.547, 3.751, 3.667, 3.665, 3.547],
+          "first_text_ms": [7.241, 5.566, 4.766, 4.604, 4.864, 5.265, 4.406, 4.239, 4.25, 3.914, 4.053, 4.253, 4.112, 4.266, 3.939, 3.611, 3.478, 3.896, 4.268, 3.829, 4.137, 4.161, 3.93, 3.969, 3.821, 3.581, 3.785, 3.698, 3.698, 3.582],
+          "total_ms": [7.723, 5.869, 5.037, 5.096, 5.165, 5.494, 4.668, 4.546, 4.508, 4.187, 4.358, 4.525, 4.348, 4.56, 4.181, 3.862, 3.703, 4.22, 4.596, 4.076, 4.451, 4.462, 4.17, 4.391, 4.081, 3.847, 4.043, 3.951, 3.942, 3.839]
+        },
+        "warm_run": {
+          "total_ms": [4.15, 3.529, 3.425, 3.738, 4.333, 5.417, 5.289, 4.39, 3.609, 3.615, 3.577, 3.51, 3.49, 3.468, 4.11, 4.492, 3.786, 3.629, 3.467, 3.642, 4.083, 4.332, 15.224, 8.671, 10.835, 7.623, 5.497, 4.745, 5.061, 4.826]
+        },
+        "rss_warm_mib": 117.0625,
+        "pair": 2,
+        "implementation": "sdk",
+        "python": "3.12.8",
+        "openai_version": "2.24.0",
+        "anthropic_version": "0.84.0",
+        "api": "responses",
+        "tool": false,
+        "replay_bytes": 6301,
+        "usage_per_request": {
+          "openai/gpt-4.1-mini:input_text_tokens": 20,
+          "openai/gpt-4.1-mini:output_text_tokens": 4
+        }
+      },
+      {
+        "model": "openai/gpt-4.1-mini",
+        "ready_ms": 421.532,
+        "loaded_at_start": "",
+        "rss_ready_mib": 71.4375,
+        "cold_stream": {
+          "first_event_ms": 315.799,
+          "first_text_ms": 556.058,
+          "total_ms": 556.467
+        },
+        "cold_health_max_ms": 310.795,
+        "rss_cold_mib": 116.390625,
+        "warm_stream": {
+          "first_event_ms": [6.254, 4.698, 4.16, 4.68, 4.681, 5.126, 4.182, 4.339, 4.89, 4.53, 4.556, 4.527, 4.644, 5.033, 5.437, 4.918, 4.43, 4.247, 4.604, 4.192, 4.888, 4.376, 4.42, 4.655, 4.622, 4.324, 5.633, 4.956, 4.407, 4.016],
+          "first_text_ms": [6.296, 4.74, 4.196, 4.718, 4.718, 5.161, 4.219, 4.377, 4.928, 4.572, 4.596, 4.569, 4.687, 5.08, 5.475, 4.955, 4.466, 4.283, 4.645, 4.226, 4.929, 4.451, 4.462, 4.69, 4.662, 4.364, 5.675, 4.993, 4.446, 4.054],
+          "total_ms": [7.068, 5.096, 4.489, 5.002, 5.09, 5.458, 4.512, 4.899, 5.346, 5.007, 5.014, 4.871, 5.173, 5.523, 5.844, 5.44, 4.759, 4.908, 4.948, 4.694, 5.235, 4.923, 4.737, 5.057, 5.155, 4.864, 6.214, 5.284, 4.739, 4.385]
+        },
+        "warm_run": {
+          "total_ms": [5.616, 4.432, 4.492, 4.645, 4.356, 4.409, 4.58, 4.513, 4.103, 4.39, 7.87, 5.209, 5.221, 4.639, 4.662, 4.441, 4.668, 4.202, 4.655, 4.643, 4.243, 4.176, 4.61, 4.651, 4.348, 3.959, 4.529, 4.346, 4.51, 4.691]
+        },
+        "rss_warm_mib": 117.171875,
+        "pair": 3,
+        "implementation": "sdk",
+        "python": "3.12.8",
+        "openai_version": "2.24.0",
+        "anthropic_version": "0.84.0",
+        "api": "responses",
+        "tool": false,
+        "replay_bytes": 6301,
+        "usage_per_request": {
+          "openai/gpt-4.1-mini:input_text_tokens": 20,
+          "openai/gpt-4.1-mini:output_text_tokens": 4
+        }
+      },
+      {
+        "model": "openai/gpt-4.1-mini",
+        "ready_ms": 439.217,
+        "loaded_at_start": "",
+        "rss_ready_mib": 71.4375,
+        "cold_stream": {
+          "first_event_ms": 54.245,
+          "first_text_ms": 54.286,
+          "total_ms": 54.821
+        },
+        "cold_health_max_ms": 44.939,
+        "rss_cold_mib": 77.84375,
+        "warm_stream": {
+          "first_event_ms": [5.001, 4.589, 3.313, 2.707, 2.464, 2.939, 2.865, 3.04, 2.396, 2.751, 2.535, 2.787, 2.728, 2.452, 2.688, 3.137, 2.966, 2.986, 4.277, 2.875, 2.846, 2.169, 2.383, 2.533, 2.731, 2.856, 2.222, 3.278, 2.958, 2.514],
+          "first_text_ms": [5.217, 4.639, 3.354, 2.746, 2.503, 2.98, 3.0, 3.094, 2.431, 2.787, 2.571, 2.874, 2.766, 2.495, 2.729, 3.174, 3.007, 3.028, 4.318, 2.914, 2.882, 2.2, 2.421, 2.57, 2.769, 2.897, 2.258, 3.314, 2.996, 2.563],
+          "total_ms": [5.96, 5.236, 3.681, 3.056, 2.919, 3.296, 3.3, 3.447, 2.709, 3.227, 2.895, 3.176, 3.14, 2.897, 3.312, 3.498, 3.329, 4.844, 4.821, 3.227, 3.181, 2.447, 2.709, 3.08, 3.072, 3.273, 2.585, 3.599, 3.332, 2.821]
+        },
+        "warm_run": {
+          "total_ms": [3.263, 2.858, 2.783, 2.473, 2.34, 2.194, 2.422, 2.564, 2.573, 2.565, 2.633, 2.338, 2.561, 2.742, 2.658, 2.182, 2.03, 2.34, 2.642, 2.492, 2.423, 2.214, 2.04, 2.395, 2.343, 2.399, 2.598, 2.279, 2.571, 2.203]
+        },
+        "rss_warm_mib": 78.140625,
+        "pair": 3,
+        "implementation": "httpx",
+        "python": "3.12.8",
+        "openai_version": null,
+        "anthropic_version": null,
+        "api": "responses",
+        "tool": false,
+        "replay_bytes": 6301,
+        "usage_per_request": {
+          "openai/gpt-4.1-mini:input_text_tokens": 20,
+          "openai/gpt-4.1-mini:output_text_tokens": 4
+        }
+      },
+      {
+        "model": "openai/gpt-4.1-mini",
+        "ready_ms": 425.755,
+        "loaded_at_start": "",
+        "rss_ready_mib": 71.75,
+        "cold_stream": {
+          "first_event_ms": 50.0,
+          "first_text_ms": 50.049,
+          "total_ms": 50.543
+        },
+        "cold_health_max_ms": 39.963,
+        "rss_cold_mib": 78.25,
+        "warm_stream": {
+          "first_event_ms": [5.499, 3.245, 2.943, 3.089, 2.968, 2.826, 3.488, 3.338, 3.023, 2.991, 2.8, 2.988, 2.885, 3.071, 2.913, 3.588, 2.921, 2.744, 2.886, 2.312, 3.037, 2.164, 1.935, 2.074, 2.252, 2.331, 2.523, 2.477, 2.301, 2.293],
+          "first_text_ms": [5.732, 3.288, 2.989, 3.159, 3.01, 2.875, 3.542, 3.39, 3.073, 3.063, 2.844, 3.026, 2.931, 3.12, 2.964, 3.688, 2.962, 2.784, 2.919, 2.349, 3.072, 2.207, 1.969, 2.176, 2.293, 2.375, 2.553, 2.512, 2.338, 2.328],
+          "total_ms": [6.201, 3.602, 3.313, 3.689, 3.33, 3.234, 3.919, 3.752, 3.488, 3.486, 3.216, 3.389, 3.2, 3.558, 3.549, 4.078, 3.309, 3.116, 3.256, 2.639, 3.348, 2.523, 2.229, 2.585, 2.564, 2.676, 2.829, 2.785, 2.617, 2.559]
+        },
+        "warm_run": {
+          "total_ms": [3.03, 2.275, 2.811, 2.352, 2.49, 2.973, 5.283, 3.545, 2.515, 2.398, 2.808, 2.908, 2.299, 8.469, 2.799, 2.711, 2.539, 2.305, 2.214, 2.507, 2.633, 2.767, 2.537, 2.296, 2.453, 2.726, 2.499, 2.34, 2.245, 2.629]
+        },
+        "rss_warm_mib": 78.515625,
+        "pair": 4,
+        "implementation": "httpx",
+        "python": "3.12.8",
+        "openai_version": null,
+        "anthropic_version": null,
+        "api": "responses",
+        "tool": false,
+        "replay_bytes": 6301,
+        "usage_per_request": {
+          "openai/gpt-4.1-mini:input_text_tokens": 20,
+          "openai/gpt-4.1-mini:output_text_tokens": 4
+        }
+      },
+      {
+        "model": "openai/gpt-4.1-mini",
+        "ready_ms": 433.908,
+        "loaded_at_start": "",
+        "rss_ready_mib": 71.578125,
+        "cold_stream": {
+          "first_event_ms": 330.321,
+          "first_text_ms": 560.853,
+          "total_ms": 561.225
+        },
+        "cold_health_max_ms": 325.175,
+        "rss_cold_mib": 116.578125,
+        "warm_stream": {
+          "first_event_ms": [6.228, 5.685, 6.219, 5.358, 7.316, 9.375, 8.18, 5.079, 5.203, 6.661, 6.296, 4.993, 14.728, 4.616, 5.321, 4.799, 5.684, 17.522, 11.243, 9.851, 11.229, 8.703, 7.124, 6.214, 10.208, 6.346, 4.391, 3.93, 6.78, 8.493],
+          "first_text_ms": [6.503, 5.725, 6.262, 5.398, 7.584, 9.417, 8.222, 5.16, 5.314, 6.708, 6.337, 5.118, 14.775, 4.655, 5.359, 4.839, 5.726, 17.566, 11.285, 9.964, 11.297, 8.747, 7.168, 6.305, 10.272, 6.388, 4.433, 3.965, 6.818, 8.535],
+          "total_ms": [6.917, 6.085, 6.852, 5.841, 8.385, 9.721, 8.468, 5.537, 5.651, 7.209, 6.623, 6.83, 15.302, 4.974, 5.715, 5.314, 6.185, 18.888, 11.981, 11.275, 12.284, 9.471, 8.248, 6.934, 10.797, 6.818, 4.702, 4.228, 7.401, 9.824]
+        },
+        "warm_run": {
+          "total_ms": [9.917, 17.527, 22.814, 17.519, 31.43, 39.387, 34.601, 22.031, 8.76, 11.173, 12.01, 13.587, 10.818, 12.891, 15.001, 15.523, 13.054, 13.715, 11.492, 17.51, 6.907, 4.487, 5.769, 4.864, 4.55, 4.107, 4.489, 4.449, 4.709, 4.162]
+        },
+        "rss_warm_mib": 113.703125,
+        "pair": 4,
+        "implementation": "sdk",
+        "python": "3.12.8",
+        "openai_version": "2.24.0",
+        "anthropic_version": "0.84.0",
+        "api": "responses",
+        "tool": false,
+        "replay_bytes": 6301,
+        "usage_per_request": {
+          "openai/gpt-4.1-mini:input_text_tokens": 20,
+          "openai/gpt-4.1-mini:output_text_tokens": 4
+        }
+      }
+    ]
+  }
+}

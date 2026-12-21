@@ -2149,11 +2149,10 @@ wheels = [
 name = "timbal"
 source = { editable = "." }
 dependencies = [
-    { name = "anthropic", marker = "sys_platform == 'darwin' or sys_platform == 'linux' or sys_platform == 'win32'" },
     { name = "httpx", extra = ["zstd"], marker = "sys_platform == 'darwin' or sys_platform == 'linux' or sys_platform == 'win32'" },
+    { name = "httpx-sse", marker = "sys_platform == 'darwin' or sys_platform == 'linux' or sys_platform == 'win32'" },
     { name = "jsonschema", marker = "sys_platform == 'darwin' or sys_platform == 'linux' or sys_platform == 'win32'" },
     { name = "mcp", marker = "sys_platform == 'darwin' or sys_platform == 'linux' or sys_platform == 'win32'" },
-    { name = "openai", marker = "sys_platform == 'darwin' or sys_platform == 'linux' or sys_platform == 'win32'" },
     { name = "pydantic", extra = ["email"], marker = "sys_platform == 'darwin' or sys_platform == 'linux' or sys_platform == 'win32'" },
     { name = "python-dotenv", marker = "sys_platform == 'darwin' or sys_platform == 'linux' or sys_platform == 'win32'" },
     { name = "pyyaml", marker = "sys_platform == 'darwin' or sys_platform == 'linux' or sys_platform == 'win32'" },
@@ -2210,7 +2209,9 @@ voice-livekit = [
 
 [package.dev-dependencies]
 dev = [
+    { name = "anthropic", marker = "sys_platform == 'darwin' or sys_platform == 'linux' or sys_platform == 'win32'" },
     { name = "lancedb", marker = "sys_platform == 'darwin' or sys_platform == 'linux' or sys_platform == 'win32'" },
+    { name = "openai", marker = "sys_platform == 'darwin' or sys_platform == 'linux' or sys_platform == 'win32'" },
     { name = "pyngrok", marker = "sys_platform == 'darwin' or sys_platform == 'linux' or sys_platform == 'win32'" },
     { name = "pytest", marker = "sys_platform == 'darwin' or sys_platform == 'linux' or sys_platform == 'win32'" },
     { name = "pytest-asyncio", marker = "sys_platform == 'darwin' or sys_platform == 'linux' or sys_platform == 'win32'" },
@@ -2224,10 +2225,10 @@ dev = [
 requires-dist = [
     { name = "aiortc", marker = "extra == 'all'", specifier = ">=1.9.0" },
     { name = "aiortc", marker = "extra == 'voice'", specifier = ">=1.9.0" },
-    { name = "anthropic", specifier = ">=0.83.0" },
     { name = "fastapi", marker = "extra == 'all'", specifier = ">=0.115.8" },
     { name = "fastapi", marker = "extra == 'server'", specifier = ">=0.115.8" },
     { name = "httpx", extras = ["zstd"], specifier = ">=0.28.0" },
+    { name = "httpx-sse", specifier = ">=0.4.0" },
     { name = "huggingface-hub", marker = "extra == 'all'", specifier = ">=0.28.0" },
     { name = "huggingface-hub", marker = "extra == 'voice'", specifier = ">=0.28.0" },
     { name = "jsonschema", specifier = ">=4.20.0" },
@@ -2238,7 +2239,6 @@ requires-dist = [
     { name = "mcp", specifier = ">=1.26.0,<2" },
     { name = "onnxruntime", marker = "extra == 'all'", specifier = ">=1.20.0" },
     { name = "onnxruntime", marker = "extra == 'voice'", specifier = ">=1.20.0" },
-    { name = "openai", specifier = ">=1.60.0" },
     { name = "openpyxl", marker = "extra == 'all'", specifier = ">=3.1.5" },
     { name = "openpyxl", marker = "extra == 'documents'", specifier = ">=3.1.5" },
     { name = "ormsgpack", marker = "extra == 'all'", specifier = ">=1.5.0" },
@@ -2268,7 +2268,9 @@ provides-extras = ["all", "codegen", "documents", "evals", "server", "voice", "v
 
 [package.metadata.requires-dev]
 dev = [
+    { name = "anthropic", specifier = ">=0.83.0" },
     { name = "lancedb", specifier = ">=0.25.3" },
+    { name = "openai", specifier = ">=1.60.0" },
     { name = "pyngrok", specifier = ">=7.2.3" },
     { name = "pytest", specifier = ">=8.3.4" },
     { name = "pytest-asyncio", specifier = ">=0.25.2" },

@@ -1,0 +1,435 @@
+"""Loopback-only diagnostics for stress_server.py. No driver imports in the worker."""
+
+import asyncio
+import contextlib
+import http.client
+import json
+import math
+import os
+import sys
+import time
+from collections import Counter
+from pathlib import Path
+
+
+def tracked_protocol(closed):
+    from uvicorn.protocols.http.h11_impl import H11Protocol
+
+    class TrackedH11(H11Protocol):
+        reason = "other"
+        last_response = None
+
+        def connection_made(self, transport):
+            self.opened = time.monotonic_ns()
+            super().connection_made(transport)
+
+        def timeout_keep_alive_handler(self):
+            if not self.transport.is_closing():
+                self.reason = "keepalive"
+            super().timeout_keep_alive_handler()
+
+        def on_response_complete(self):
+            self.last_response = time.monotonic_ns()
+            super().on_response_complete()
+
+        def connection_lost(self, exc):
+            if self.client:
+                closed.append(
+                    [
+                        self.client[1],
+                        self.opened,
+                        time.monotonic_ns(),
+                        self.last_response,
+                        self.reason,
+                        type(exc).__name__ if exc else None,
+                    ]
+                )
+            super().connection_lost(exc)
+
+    return TrackedH11
+
+
+@contextlib.contextmanager
+def track_peer():
+    # HTTPX doesn't return a response object on a failed read. Record the
+    # local port at the last point where the socket is still available.
+    from unittest.mock import patch
+
+    from anyio import TypedAttributeLookupError
+    from httpcore import AsyncHTTP11Connection
+
+    original = AsyncHTTP11Connection._send_request_headers
+
+    async def record(self, request):
+        stamp = request.extensions.get("bench")
+        if stamp is not None:
+            try:
+                stamp["port"] = self._network_stream.get_extra_info("client_addr")[1]
+            except (OSError, TypeError, TypedAttributeLookupError):
+                pass
+        await original(self, request)
+
+    with patch.object(AsyncHTTP11Connection, "_send_request_headers", record):
+        yield
+
+
+def track_pauses():
+    """Instrument the isolated worker only. Leave GC policy and scheduling untouched."""
+    import gc
+
+    from timbal.server.jobs import JobStore
+
+    collections, sweeps = [], []
+    began = 0
+
+    def track_gc(phase, info):
+        nonlocal began
+        now = time.monotonic_ns()
+        if phase == "start":
+            began = now
+        else:
+            collections.append((began, (now - began) / 1e6, info["generation"]))
+
+    reap = JobStore.reap
+
+    def measure_reap(store, *args, **kwargs):
+        now = time.monotonic_ns()
+        reap(store, *args, **kwargs)
+        sweeps.append((now, (time.monotonic_ns() - now) / 1e6))
+
+    gc.callbacks.append(track_gc)
+    JobStore.reap = measure_reap
+
+    def finish():
+        gc.callbacks.remove(track_gc)
+        JobStore.reap = reap
+        return {"gc": collections, "reap": sweeps}
+
+    return finish
+
+
+def observe_worker(app, closed):
+    """Expose the instant ASGI dispatched a request, excluding time queued before ASGI."""
+    counts = Counter()
+    path = os.environ.get("STRESS_PROFILE")
+    if path:
+        import cProfile
+
+        profile = cProfile.Profile()
+        profile.enable()
+    finish_pauses = track_pauses() if os.environ.get("STRESS_PAUSES") else None
+    stalls = []
+    timer = None
+
+    def tick(planned):
+        now = time.monotonic_ns()
+        stalls.append([planned, (now - planned) / 1e6])
+        asyncio.get_running_loop().call_later(0.01, tick, now + 10_000_000)
+
+    async def measured(scope, receive, send):
+        nonlocal timer
+        if timer is None:
+            timer = asyncio.get_running_loop().call_later(0.01, tick, time.monotonic_ns() + 10_000_000)
+        if scope["type"] != "http":
+            return await app(scope, receive, send)
+        start = time.monotonic_ns()
+        name = scope["path"].split("/")[1]
+        counts[name] += 1
+
+        async def stamp(message):
+            if message["type"] == "http.response.start":
+                counts[f"{name}_{message['status']}"] += 1
+                message["headers"].extend(
+                    [
+                        (b"x-bench-start", str(start).encode()),
+                        (b"x-bench-send", str(time.monotonic_ns()).encode()),
+                    ]
+                )
+            await send(message)
+
+        await app(scope, receive, stamp)
+
+    @app.get("/__counts")
+    async def counters():
+        if path:
+            profile.disable()
+            profile.dump_stats(path)
+        pauses = finish_pauses() if finish_pauses else None
+        return {**counts, "stalls": stalls, "closed": closed, "pauses": pauses}
+
+    return measured
+
+
+def health(port, home, name):
+    """Serial or fixed-rate probe in a separate process. Keep a socket per thread."""
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
+    local = threading.local()
+    connections = []
+
+    def check(planned):
+        t = time.monotonic_ns()
+        if not hasattr(local, "conn"):
+            local.conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+            connections.append(local.conn)
+        elif t - local.used > 3_000_000_000:
+            local.conn.close()
+        conn = local.conn
+        conn.request("GET", "/healthcheck")
+        response = conn.getresponse()
+        response.read()
+        end = local.used = time.monotonic_ns()
+        assert response.status == 204
+        entered = int(response.getheader("x-bench-start"))
+        sent = int(response.getheader("x-bench-send"))
+        assert t <= entered <= sent <= end
+        return [
+            t,
+            (end - t) / 1e6,
+            (entered - t) / 1e6,
+            (sent - entered) / 1e6,
+            (end - sent) / 1e6,
+            (t - planned) / 1e6,
+        ]
+
+    def schedule():
+        planned = time.monotonic_ns()
+        while not (home / f"stop-{name}").exists():
+            time.sleep(max(0, (planned - time.monotonic_ns()) / 1e9))
+            yield planned
+            planned += 20_000_000
+            if name == "health":
+                planned = max(planned, time.monotonic_ns())
+
+    try:
+        # The serial probe waits through each stall. Fixed rate allows probes to
+        # overlap and reports scheduling delay separately from round-trip time.
+        (home / f"ready-{name}").touch()
+        if name == "health":
+            samples = [check(t) for t in schedule()]
+        else:
+            with ThreadPoolExecutor(max_workers=64) as executor:
+                futures = [executor.submit(check, t) for t in schedule()]
+                samples = [f.result() for f in futures]
+    finally:
+        for conn in connections:
+            conn.close()
+    (home / "health.json").write_text(json.dumps(samples))
+
+
+async def provider(port, home, chunks):
+    import uvicorn
+    from stress_server import Upstream
+
+    upstream = Upstream(chunks)
+    server = uvicorn.Server(uvicorn.Config(upstream, host="127.0.0.1", port=port, log_level="error", lifespan="off"))
+    task = asyncio.create_task(server.serve())
+    while not server.started:
+        if task.done():
+            raise RuntimeError("Provider startup failed")
+        await asyncio.sleep(0.01)
+    (home / "ready-provider").touch()
+    while not (home / "stop-provider").exists():
+        await asyncio.sleep(0.05)
+    server.should_exit = True
+    await task
+    (home / "provider.json").write_text(json.dumps(upstream.counters()))
+
+
+@contextlib.asynccontextmanager
+async def separate_process(name, port, home, chunks=0):
+    home = Path(home)
+    child = await asyncio.create_subprocess_exec(
+        sys.executable,
+        "-B",
+        str(Path(__file__).resolve()),
+        name,
+        str(port),
+        str(home),
+        str(chunks),
+        env={"PATH": os.environ["PATH"], "HOME": str(home), "PYTHONPATH": os.environ.get("PYTHONPATH", "")},
+    )
+    try:
+        async with asyncio.timeout(15):
+            while not (home / f"ready-{name}").exists():
+                if child.returncode is not None:
+                    raise RuntimeError(f"{name} exited during startup")
+                await asyncio.sleep(0.02)
+        yield
+    finally:
+        (home / f"stop-{name}").touch()
+        try:
+            code = await asyncio.wait_for(child.wait(), 10)
+        except TimeoutError:
+            child.kill()
+            await child.wait()
+            raise
+        if code:
+            raise RuntimeError(f"{name} exited with {code}")
+
+
+def os_error(exc):
+    """anyio and HTTPX may wrap socket errors via context, cause or an exception group."""
+    check = [exc]
+    seen = set()
+    while check:
+        item = check.pop()
+        if item is None or id(item) in seen:
+            continue
+        seen.add(id(item))
+        if isinstance(item, OSError) and item.errno is not None:
+            return item.errno
+        check.extend([item.__context__, item.__cause__, *getattr(item, "exceptions", ())])
+    return None
+
+
+class Trace:
+    def __init__(self):
+        self.failures = Counter()
+        self.socket_errors = []
+        self.cancels = []
+        self.pending = []
+        self.sends = Counter()
+
+    async def start(self, request):
+        name = request.url.path.split("/")[1]
+        start = time.monotonic_ns()
+        times = {"start": start}
+        request.extensions["bench"] = times
+
+        async def trace(event, info):
+            if event == "connection.connect_tcp.started":
+                times["fresh"] = True
+            if event == "http11.send_request_headers.started":
+                times["send"] = time.monotonic_ns()
+                self.sends[f"{name}/{'fresh' if times.get('fresh') else 'reused'}"] += 1
+                self.pending.append([start, (times["send"] - start) / 1e6])
+            if event.endswith(".failed") and "exception" in info:
+                reuse = "fresh" if times.get("fresh") else "reused"
+                exc = info["exception"]
+                if isinstance(exc, GeneratorExit):
+                    return
+                key = f"{name}/{reuse}/{event}/{type(exc).__name__}/errno={os_error(exc)}"
+                self.failures[key] += 1
+                if "send" in times and "port" in times:
+                    self.socket_errors.append((name, times["port"], times["send"], time.monotonic_ns()))
+
+        request.extensions["trace"] = trace
+
+    async def response(self, response):
+        if response.request.url.path.startswith("/cancel/"):
+            end = time.monotonic_ns()
+            stamp = response.request.extensions["bench"]
+            entered = int(response.headers["x-bench-start"])
+            sent = int(response.headers["x-bench-send"])
+            self.cancels.append(
+                [
+                    stamp["start"],
+                    (end - stamp["start"]) / 1e6,
+                    (stamp["send"] - stamp["start"]) / 1e6,
+                    (entered - stamp["send"]) / 1e6,
+                    (sent - entered) / 1e6,
+                    (end - sent) / 1e6,
+                ]
+            )
+
+
+def summarize(values):
+    if not values:
+        return {}
+    values = sorted(values)
+    return {f"p{p}": values[math.ceil(p * len(values) / 100) - 1] for p in (50, 95, 100)}
+
+
+def summary(rows, fields):
+    return {key: summarize([round(row[i + 1], 3) for row in rows]) for i, key in enumerate(fields)}
+
+
+def match_closes(errors, closed):
+    """Match the loopback client port and lifetime. Discard addresses and absolute times."""
+    for name, port, send, failed in errors:
+        row = {"path": name, "read_ms": round((failed - send) / 1e6, 3)}
+        for peer, opened, lost, last, reason, exc in closed:
+            if peer == port and opened <= send <= lost:
+                row.update(
+                    close=reason,
+                    exception=exc,
+                    closed_after_send_ms=round((lost - send) / 1e6, 3),
+                    since_previous_ms=round((send - last) / 1e6, 3) if last else None,
+                )
+                break
+        yield row
+
+
+def pause_summary(pauses, windows, rows):
+    """Report separate intersections. GC can happen during a sweep."""
+
+    def overlap(events, start, end):
+        return sum(
+            max(0, min(s + ms * 1e6, end) - max(start, s)) / 1e6
+            for s, ms, *_ in events
+            if s < end and start < s + ms * 1e6
+        )
+
+    slow = [row for row in rows if row[1] >= 60]
+    result = {"checks_ge_60ms": len(slow), "total_slow_ms": round(sum(row[1] for row in slow), 3)}
+    full = [event for event in pauses["gc"] if event[2] == 2]
+    for key, events in (("gc", pauses["gc"]), ("full_gc", full), ("reap", pauses["reap"])):
+        durations = [round(ms, 4) for s, ms, *_ in events if any(a <= s < b for a, b in windows)]
+        wave_time = [round(overlap(events, a, b), 3) for a, b in windows]
+        blocked = [overlap(events, t, t + ms * 1e6) for t, ms, *_ in slow]
+        result[key] = dict(
+            count=len(durations),
+            duration_ms=summarize(durations),
+            wave_ms=wave_time,
+            overlap_count=sum(value > 0 for value in blocked),
+            overlap_ms=round(sum(blocked), 3),
+        )
+    return result
+
+
+def analyze(report, home, trace, windows, timings):
+    health_rows = json.loads((Path(home) / "health.json").read_text())
+
+    def active(t):
+        return any(start <= t < end for start, end in windows)
+
+    rows = [row for row in health_rows if active(row[0])]
+    local = [row for row in timings if active(row[0])]
+    cancels = [row for row in trace.cancels if active(row[0])]
+    stalls = [r for r in report["server"].pop("stalls") if active(r[0])]
+
+    def overlaps(row):
+        start, end = row[0], row[0] + row[1] * 1e6
+        return any(s < end and s + ms * 1e6 > start and ms >= 10 for s, ms in stalls)
+
+    slow = [r for r in rows if r[1] >= 100]
+    if pauses := report["server"].pop("pauses"):
+        report["pauses"] = pause_summary(pauses, windows, rows)
+    closed = report["server"].pop("closed")
+    report["timing"] = {
+        "socket_errors": list(match_closes(trace.socket_errors, closed)),
+        "closed_by": dict(Counter(c[4] for c in closed)),
+        "loop_lag_ms": summary(stalls, ["late"])["late"],
+        "health_over_100ms": len(slow),
+        "overlap_loop_stall": sum(overlaps(r) for r in slow),
+        "max_before_asgi_ms": max((round(r[2], 3) for r in rows), default=None),
+        "health_samples": len(rows),
+        "independent_ms": summary(rows, ["total", "before_asgi", "asgi", "return", "scheduler_late"]),
+        "driver_ms": summary(local, ["total", "before_asgi", "asgi", "return"]),
+        "driver_samples": len(local),
+        "cancel_samples": len(cancels),
+        "cancel_ms": summary(cancels, ["total", "pool_connect", "before_asgi", "asgi", "return"]),
+        "failed_io": dict(trace.failures),
+        "header_sends": dict(trace.sends),
+        "pool_to_send_ms": summary([row for row in trace.pending if active(row[0])], ["wait"])["wait"],
+    }
+
+
+if __name__ == "__main__":
+    _, name, port, home, chunks = sys.argv
+    if name in ("health", "fixed"):
+        health(int(port), Path(home), name)
+    elif name == "provider":
+        asyncio.run(provider(int(port), Path(home), int(chunks)))

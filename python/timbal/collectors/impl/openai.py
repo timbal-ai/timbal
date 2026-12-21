@@ -10,39 +10,6 @@ except ImportError:
     from typing_extensions import override
 
 import structlog
-from openai.types.chat import ChatCompletionChunk
-from openai.types.responses import (
-    ResponseCompletedEvent,
-    ResponseContentPartAddedEvent,
-    ResponseContentPartDoneEvent,
-    ResponseCreatedEvent,
-    ResponseCustomToolCall,
-    ResponseCustomToolCallInputDeltaEvent,
-    ResponseCustomToolCallInputDoneEvent,
-    ResponseFunctionCallArgumentsDeltaEvent,
-    ResponseFunctionCallArgumentsDoneEvent,
-    ResponseFunctionToolCall,
-    ResponseFunctionWebSearch,
-    ResponseIncompleteEvent,
-    ResponseInProgressEvent,
-    ResponseOutputItemAddedEvent,
-    ResponseOutputItemDoneEvent,
-    ResponseOutputMessage,
-    ResponseOutputText,
-    ResponseOutputTextAnnotationAddedEvent,
-    ResponseReasoningItem,
-    ResponseReasoningSummaryPartAddedEvent,
-    ResponseReasoningSummaryPartDoneEvent,
-    ResponseReasoningSummaryTextDeltaEvent,
-    ResponseReasoningSummaryTextDoneEvent,
-    ResponseReasoningTextDeltaEvent,
-    ResponseReasoningTextDoneEvent,
-    ResponseTextDeltaEvent,
-    ResponseTextDoneEvent,
-    ResponseWebSearchCallCompletedEvent,
-    ResponseWebSearchCallInProgressEvent,
-    ResponseWebSearchCallSearchingEvent,
-)
 from uuid_extensions import uuid7
 
 from ...core.llm.auto import record_served_model
@@ -83,6 +50,7 @@ from ...types.message import Message
 from .. import register_collector
 from ..base import BaseCollector
 from ..harmony_leak import LEAKED_TOOL_CALL_UNRECOVERED, contains_leak, leak_state, parse_leaked_tool_calls
+from . import ProviderEvent
 
 
 def _usage_tier_suffix(billing_id: str, input_tokens: int, service_tier: str | None = None) -> str:
@@ -132,28 +100,14 @@ def _cache_write_tokens(billing_id: str, input_tokens_details: Any) -> int:
     return _optional_int(input_tokens_details, "cache_write_tokens")
 
 
-# Create type aliases for OpenAI events
-ChatCompletionEvent = ChatCompletionChunk
-ResponseEvent = (
-    ResponseCreatedEvent
-    | ResponseInProgressEvent
-    | ResponseOutputItemAddedEvent
-    | ResponseWebSearchCallInProgressEvent
-    | ResponseWebSearchCallSearchingEvent
-    | ResponseWebSearchCallCompletedEvent
-    | ResponseOutputItemDoneEvent
-    | ResponseContentPartAddedEvent
-    | ResponseOutputTextAnnotationAddedEvent
-    | ResponseTextDeltaEvent
-    | ResponseTextDoneEvent
-    | ResponseContentPartDoneEvent
-    | ResponseCompletedEvent
-    | ResponseReasoningTextDeltaEvent
-    | ResponseReasoningTextDoneEvent
-    | ResponseIncompleteEvent
-    | ResponseCustomToolCallInputDeltaEvent
-    | ResponseCustomToolCallInputDoneEvent
-)
+class OpenAIEvent(ProviderEvent):
+    __slots__ = ()
+
+
+def _openai_event(event: Any) -> bool:
+    # Preserve support for callers yielding SDK objects without importing the SDK.
+    return isinstance(event, OpenAIEvent) or type(event).__module__.startswith("openai.types.")
+
 
 logger = structlog.get_logger("timbal.collectors.impl.openai")
 
@@ -167,7 +121,7 @@ def _delta_reasoning_content(delta: Any) -> str | None:
     rc = getattr(delta, "reasoning_content", None)
     if isinstance(rc, str) and rc:
         return rc
-    extra = getattr(delta, "model_extra", None) or {}
+    extra = delta if isinstance(delta, dict) else getattr(delta, "model_extra", None) or {}
     if isinstance(extra, dict):
         for key in ("reasoning_content", "reasoning"):
             val = extra.get(key)
@@ -178,19 +132,18 @@ def _delta_reasoning_content(delta: Any) -> str | None:
 
 def _is_first_output_event(event: Any) -> bool:
     """A Responses event that carries model output: text, reasoning, or a tool call."""
-    if isinstance(
-        event,
-        ResponseTextDeltaEvent
-        | ResponseReasoningSummaryTextDeltaEvent
-        | ResponseReasoningTextDeltaEvent
-        | ResponseFunctionCallArgumentsDeltaEvent
-        | ResponseCustomToolCallInputDeltaEvent,
-    ):
+    if event.type in {
+        "response.output_text.delta",
+        "response.reasoning_summary_text.delta",
+        "response.reasoning_text.delta",
+        "response.function_call_arguments.delta",
+        "response.custom_tool_call_input.delta",
+    }:
         return bool(event.delta)
-    if isinstance(event, ResponseOutputItemAddedEvent):
-        return isinstance(event.item, ResponseFunctionToolCall | ResponseFunctionWebSearch | ResponseCustomToolCall)
-    if isinstance(event, ResponseContentPartAddedEvent):
-        return isinstance(event.part, ResponseOutputText) and bool(event.part.text)
+    if event.type == "response.output_item.added":
+        return event.item.type in {"function_call", "web_search_call", "custom_tool_call"}
+    if event.type == "response.content_part.added":
+        return event.part.type == "output_text" and bool(event.part.text)
     return False
 
 
@@ -227,7 +180,7 @@ class ChatCompletionCollector(BaseCollector):
     @classmethod
     @override
     def can_handle(cls, event: Any) -> bool:
-        return isinstance(event, ChatCompletionEvent)
+        return _openai_event(event) and hasattr(event, "choices")
 
     def pop_pending_stream_item(self) -> Any | None:
         """Return the next queued stream item, if any (used after process() on the peek chunk)."""
@@ -251,7 +204,7 @@ class ChatCompletionCollector(BaseCollector):
         return first
 
     @override
-    def process(self, event: ChatCompletionEvent) -> Any:
+    def process(self, event: OpenAIEvent) -> Any:
         """Processes OpenAI streaming events."""
         # ``timbal/auto``: the platform routed this call; the chunk's `model`
         # is the one that served it. Relabel usage + span once (no-op otherwise).
@@ -260,19 +213,19 @@ class ChatCompletionCollector(BaseCollector):
         # Some providers (e.g. Gemini) send cumulative usage on every chunk,
         # not just the final one. By always overwriting _pending_usage and
         # writing once in result(), we avoid double-counting.
-        if event.usage:
+        if getattr(event, "usage", None):
             self._pending_usage = event
         if not len(event.choices):
             return None
         # Capture finish_reason from the choice
         # Possible values: 'stop', 'length', 'tool_calls', 'content_filter', 'function_call'
         # 'length' indicates max_tokens was reached
-        if event.choices[0].finish_reason:
+        if getattr(event.choices[0], "finish_reason", None):
             self._stop_reason = event.choices[0].finish_reason
         delta = event.choices[0].delta
-        has_tool_calls = bool(delta.tool_calls)
+        has_tool_calls = bool(getattr(delta, "tool_calls", None))
         reasoning = _delta_reasoning_content(delta)
-        has_text = bool(delta.content)
+        has_text = bool(getattr(delta, "content", None))
         # Calculate TTFT on first visible / reasoning / tool token
         if self._first_token is None and (has_tool_calls or reasoning or has_text):
             self._first_token = time.perf_counter()
@@ -292,7 +245,7 @@ class ChatCompletionCollector(BaseCollector):
     def _usage_billing_id(api_model: str) -> str:
         return get_billing_id() or api_model
 
-    def _handle_usage(self, event: ChatCompletionEvent) -> None:
+    def _handle_usage(self, event: OpenAIEvent) -> None:
         """Handle usage statistics from OpenAI events.
 
         Output rule of thumb: every "billed-as-output" token (visible
@@ -315,7 +268,7 @@ class ChatCompletionCollector(BaseCollector):
         tier = _usage_tier_suffix(billing_id, raw_input, getattr(event, "service_tier", None))
 
         input_tokens = raw_input
-        input_tokens_details = openai_usage.prompt_tokens_details
+        input_tokens_details = getattr(openai_usage, "prompt_tokens_details", None)
         input_cached_tokens = _bounded_usage_detail(input_tokens_details, "cached_tokens", input_tokens)
         if input_cached_tokens:
             input_tokens -= input_cached_tokens
@@ -337,18 +290,18 @@ class ChatCompletionCollector(BaseCollector):
         # inconsistently.
         output_tokens = max(total_tokens - raw_input, raw_output) if total_tokens > 0 else raw_output
         self._output_tokens += output_tokens
-        output_audio_tokens = _bounded_usage_detail(openai_usage.completion_tokens_details, "audio_tokens", output_tokens)
+        output_audio_tokens = _bounded_usage_detail(getattr(openai_usage, "completion_tokens_details", None), "audio_tokens", output_tokens)
         if output_audio_tokens:
             output_tokens -= output_audio_tokens
             run_context.update_usage(f"{billing_id}:output_audio_tokens", output_audio_tokens)
         run_context.update_usage(f"{billing_id}:output_text_tokens{tier}", output_tokens)
 
-    def _handle_tool_calls(self, event: ChatCompletionEvent) -> TimbalToolUse | TimbalToolUseDelta | None:
+    def _handle_tool_calls(self, event: OpenAIEvent) -> TimbalToolUse | TimbalToolUseDelta | None:
         """Handle tool call events from OpenAI."""
         tool_call = event.choices[0].delta.tool_calls[0]
-        fn = tool_call.function
-        fn_name = fn.name if fn is not None else None
-        fn_args_part = fn.arguments if fn is not None else None
+        fn = getattr(tool_call, "function", None)
+        fn_name = getattr(fn, "name", None)
+        fn_args_part = getattr(fn, "arguments", None)
 
         def _merge_same_id_stream() -> TimbalToolUse | TimbalToolUseDelta | None:
             """Continue the same tool_call when the provider resends the same id (e.g. Fireworks/Kimi)."""
@@ -374,7 +327,7 @@ class ChatCompletionCollector(BaseCollector):
             return None
 
         # TODO Review this for parallel tool calls
-        if tool_call.id:
+        if getattr(tool_call, "id", None):
             same_stream = (
                 self._current_tool_call is not None
                 and self._current_tool_call.get("id") == tool_call.id
@@ -449,7 +402,7 @@ class ChatCompletionCollector(BaseCollector):
             thinking_delta=reasoning_chunk,
         )
 
-    def _handle_text_content(self, event: ChatCompletionEvent) -> TimbalText | TimbalTextDelta:
+    def _handle_text_content(self, event: OpenAIEvent) -> TimbalText | TimbalTextDelta:
         """Handle text content from OpenAI events."""
         text_chunk = event.choices[0].delta.content
         # Handle citations if present
@@ -528,7 +481,7 @@ class ResponseCollector(BaseCollector):
     @classmethod
     @override
     def can_handle(cls, event: Any) -> bool:
-        return isinstance(event, ResponseEvent)
+        return _openai_event(event) and str(getattr(event, "type", "")).startswith("response.")
 
     def pop_pending_stream_item(self) -> Any | None:
         if self._pending_stream_items:
@@ -550,65 +503,40 @@ class ResponseCollector(BaseCollector):
         return first
 
     @override
-    def process(self, event: ResponseEvent) -> Any:
+    def process(self, event: OpenAIEvent) -> Any:
         """Processes OpenAI responses streaming events."""
         # ``response.created`` arrives with the HTTP headers, before the model has
         # produced anything. TTFT is the first visible / reasoning / tool token, as
         # in ChatCompletionCollector.
         if self._first_token is None and _is_first_output_event(event):
             self._first_token = time.perf_counter()
-        if isinstance(event, ResponseCreatedEvent):
-            return self._handle_created(event)
-        elif isinstance(event, ResponseInProgressEvent):
-            return None
-        elif isinstance(event, ResponseOutputItemAddedEvent):
-            return self._handle_output_item_added(event)
-        elif isinstance(event, ResponseContentPartAddedEvent):
-            return self._handle_content_part_added(event)
-        elif isinstance(event, ResponseContentPartDoneEvent):
-            return None
-        elif isinstance(event, ResponseTextDeltaEvent):
-            return self._handle_text_delta(event)
-        elif isinstance(event, ResponseTextDoneEvent):
-            return None
-        elif isinstance(event, ResponseFunctionCallArgumentsDeltaEvent):
-            return self._handle_function_call_arguments_delta(event)
-        elif isinstance(event, ResponseFunctionCallArgumentsDoneEvent):
-            return None
-        elif isinstance(event, ResponseWebSearchCallInProgressEvent):
-            return None
-        elif isinstance(event, ResponseWebSearchCallSearchingEvent):
-            return None
-        elif isinstance(event, ResponseWebSearchCallCompletedEvent):
-            return None
-        elif str(getattr(event, "type", "")).startswith("response.image_generation_call."):
-            # Progress of the hosted image tool (and partial previews, when asked
-            # for): the picture arrives whole on the item's `output_item.done`.
-            return None
-        elif isinstance(event, ResponseOutputItemDoneEvent):
-            return self._handle_output_item_done(event)
-        elif isinstance(event, ResponseCompletedEvent | ResponseIncompleteEvent):
-            return self._handle_completed(event)
-        elif isinstance(event, ResponseOutputTextAnnotationAddedEvent):
-            return self._handle_output_text_annotation_added(event)
-        elif isinstance(event, ResponseReasoningSummaryPartAddedEvent):
-            return self._handle_reasoning_summary_part_added(event)
-        elif isinstance(event, ResponseReasoningSummaryTextDeltaEvent):
-            return self._handle_reasoning_summary_text_delta(event)
-        elif isinstance(event, ResponseReasoningSummaryTextDoneEvent):
-            return None
-        elif isinstance(event, ResponseReasoningSummaryPartDoneEvent):
-            return None
-        elif isinstance(event, ResponseReasoningTextDeltaEvent):
-            return self._handle_reasoning_text_delta(event)
-        elif isinstance(event, ResponseReasoningTextDoneEvent):
-            return None
-        elif isinstance(event, ResponseCustomToolCallInputDeltaEvent | ResponseCustomToolCallInputDoneEvent):
-            return None
-        else:
-            logger.warning("Unhandled response event", response_event=event)
+        match event.type:
+            case "response.created":
+                return self._handle_created(event)
+            case "response.output_item.added":
+                return self._handle_output_item_added(event)
+            case "response.content_part.added":
+                return self._handle_content_part_added(event)
+            case "response.output_text.delta":
+                return self._handle_text_delta(event)
+            case "response.function_call_arguments.delta":
+                return self._handle_function_call_arguments_delta(event)
+            case "response.output_item.done":
+                return self._handle_output_item_done(event)
+            case "response.completed" | "response.incomplete":
+                return self._handle_completed(event)
+            case "response.output_text.annotation.added":
+                return self._handle_output_text_annotation_added(event)
+            case "response.reasoning_summary_part.added":
+                return self._handle_reasoning_summary_part_added(event)
+            case "response.reasoning_summary_text.delta":
+                return self._handle_reasoning_summary_text_delta(event)
+            case "response.reasoning_text.delta":
+                return self._handle_reasoning_text_delta(event)
+        # Progress and redundant done notifications carry no additional output.
+        return None
 
-    def _handle_created(self, event: ResponseCreatedEvent) -> None:
+    def _handle_created(self, event: OpenAIEvent) -> None:
         """Handle created events from OpenAI."""
         self.model = event.response.model
 
@@ -623,11 +551,10 @@ class ResponseCollector(BaseCollector):
             return response_fallback
         return ""
 
-    def _handle_output_item_added(self, event: ResponseOutputItemAddedEvent) -> None:
+    def _handle_output_item_added(self, event: OpenAIEvent) -> None:
         """Handle output item added events from OpenAI."""
         if getattr(event.item, "type", None) in CustomContent.OPENAI_ITEMS:
-            # Hosted tool search. Checked before the isinstance branches: an SDK without
-            # these item types parses them as ResponseOutputMessage.
+            # Hosted tool search and image generation.
             self.content[event.item.id] = {"type": "openai_item", "value": None}
             self.content_blocks.add(event.item.id)
             if event.item.type == "tool_search_call":
@@ -636,7 +563,7 @@ class ResponseCollector(BaseCollector):
                 # The provider's own image tool (GenerateImage's native mode).
                 return TimbalToolUse(id=event.item.id, name="generate_image", input="", is_server_tool_use=True)
             return None
-        if isinstance(event.item, ResponseFunctionToolCall):
+        if event.item.type == "function_call":
             self.content[event.item.id] = {
                 "type": "tool_use",
                 "id": event.item.call_id,
@@ -653,10 +580,10 @@ class ResponseCollector(BaseCollector):
                 input=event.item.arguments,
                 is_server_tool_use=False,
             )
-        elif isinstance(event.item, ResponseOutputMessage):
+        elif event.item.type == "message":
             self._message_phase[event.item.id] = getattr(event.item, "phase", None)
             return None
-        elif isinstance(event.item, ResponseFunctionWebSearch):
+        elif event.item.type == "web_search_call":
             # TODO We should add this to the messages history
             content_block_id = event.item.id
             self.content_blocks.add(content_block_id)
@@ -666,7 +593,7 @@ class ResponseCollector(BaseCollector):
                 input="",  # openai gives the query param at the response
                 is_server_tool_use=True,
             )
-        elif isinstance(event.item, ResponseReasoningItem):
+        elif event.item.type == "reasoning":
             content_block_id = event.item.id
             # Register the block now so it keeps its position ahead of the function_call
             # it produced; the encrypted payload (and any summary) land on `.done`.
@@ -676,7 +603,7 @@ class ResponseCollector(BaseCollector):
                 id=content_block_id,
                 thinking="",
             )
-        elif isinstance(event.item, ResponseCustomToolCall):
+        elif event.item.type == "custom_tool_call":
             # Server-side custom tools (e.g. xAI's x_keyword_search, web_fetch).
             # Track as server tool use but don't emit to the stream.
             content_block_id = event.item.id
@@ -690,7 +617,7 @@ class ResponseCollector(BaseCollector):
         else:
             logger.warning("Unhandled output item added event", response_output_item_added_event=event)
 
-    def _handle_content_part_added(self, event: ResponseContentPartAddedEvent) -> None:
+    def _handle_content_part_added(self, event: OpenAIEvent) -> None:
         """Handle content part added events from OpenAI.
 
         The text block is *held* until its first characters show whether it is prose
@@ -698,7 +625,7 @@ class ResponseCollector(BaseCollector):
         released as one ``Text`` carrying what accumulated meanwhile; a leak is never
         streamed — it is recovered as a tool call in ``result()``.
         """
-        if isinstance(event.part, ResponseOutputText):
+        if event.part.type == "output_text":
             self.content[event.item_id] = {
                 "type": "text",
                 "citations": [],
@@ -736,7 +663,7 @@ class ResponseCollector(BaseCollector):
         self.content_blocks.add(item_id)
         return TimbalText(id=item_id, text=entry["text"])
 
-    def _handle_text_delta(self, event: ResponseTextDeltaEvent) -> None:
+    def _handle_text_delta(self, event: OpenAIEvent) -> None:
         """Handle text delta events from OpenAI."""
         entry = self.content[event.item_id]
         entry["text"] += event.delta
@@ -751,11 +678,11 @@ class ResponseCollector(BaseCollector):
             text_delta=event.delta,
         )
 
-    def _handle_output_text_annotation_added(self, event: ResponseOutputTextAnnotationAddedEvent) -> None:
+    def _handle_output_text_annotation_added(self, event: OpenAIEvent) -> None:
         """Handle output text annotation added events from OpenAI."""
         self.content[event.item_id]["citations"].append(event.annotation)
 
-    def _handle_function_call_arguments_delta(self, event: ResponseFunctionCallArgumentsDeltaEvent) -> None:
+    def _handle_function_call_arguments_delta(self, event: OpenAIEvent) -> None:
         """Handle function call arguments delta events from OpenAI."""
         self.content[event.item_id]["input"] += event.delta
         content_block_id = event.item_id
@@ -767,7 +694,7 @@ class ResponseCollector(BaseCollector):
             input_delta=event.delta,
         )
 
-    def _reasoning_entry(self, item: ResponseReasoningItem | None = None, item_id: str | None = None) -> dict[str, Any]:
+    def _reasoning_entry(self, item: OpenAIEvent | None = None, item_id: str | None = None) -> dict[str, Any]:
         """The content block for a reasoning item, created on first sight.
 
         Carries the item id and, once `.done` delivers it, the `encrypted_content` the
@@ -781,16 +708,16 @@ class ResponseCollector(BaseCollector):
             self.content[key] = entry
         if item is not None:
             entry["id"] = item.id
-            if item.encrypted_content:
+            if getattr(item, "encrypted_content", None):
                 entry["encrypted_content"] = item.encrypted_content
             # The final item carries the complete summary; prefer it over what streamed
             # in (identical when parts streamed, filled in when they did not).
-            summary = "\n\n".join(part.text for part in (item.summary or []) if getattr(part, "text", ""))
+            summary = "\n\n".join(part.text for part in (getattr(item, "summary", None) or []) if getattr(part, "text", ""))
             if summary:
                 entry["thinking"] = summary
         return entry
 
-    def _handle_reasoning_summary_part_added(self, event: ResponseReasoningSummaryPartAddedEvent) -> None:
+    def _handle_reasoning_summary_part_added(self, event: OpenAIEvent) -> None:
         """Handle reasoning summary part added events from OpenAI."""
         entry = self._reasoning_entry(item_id=event.item_id)
         # Several summary parts make one thinking block; separate them like paragraphs.
@@ -804,7 +731,7 @@ class ResponseCollector(BaseCollector):
             thinking=event.part.text,
         )
 
-    def _handle_reasoning_summary_text_delta(self, event: ResponseReasoningSummaryTextDeltaEvent) -> None:
+    def _handle_reasoning_summary_text_delta(self, event: OpenAIEvent) -> None:
         """Handle reasoning summary text delta events from OpenAI."""
         self._reasoning_entry(item_id=event.item_id)["thinking"] += event.delta
         content_block_id = event.item_id
@@ -816,7 +743,7 @@ class ResponseCollector(BaseCollector):
             thinking_delta=event.delta,
         )
 
-    def _handle_reasoning_text_delta(self, event: ResponseReasoningTextDeltaEvent) -> None:
+    def _handle_reasoning_text_delta(self, event: OpenAIEvent) -> None:
         """Handle raw reasoning text delta events (e.g. from xAI)."""
         self._reasoning_entry(item_id=event.item_id)["thinking"] += event.delta
         content_block_id = event.item_id
@@ -831,7 +758,7 @@ class ResponseCollector(BaseCollector):
             thinking_delta=event.delta,
         )
 
-    def _handle_output_item_done(self, event: ResponseOutputItemDoneEvent) -> None:
+    def _handle_output_item_done(self, event: OpenAIEvent) -> None:
         """Handle output item done events from OpenAI."""
         if getattr(event.item, "type", None) in CustomContent.OPENAI_ITEMS:
             # Keep hosted search items for replay and convert a completed picture to a persistable File.
@@ -843,7 +770,7 @@ class ResponseCollector(BaseCollector):
                     get_run_context().update_usage(f"{bid}:tool_search_requests", 1)
             self.content[item.id] = {"type": "openai_item", "value": responses_content(value)}
             return TimbalContentBlockStop(id=item.id) if item.id in self.content_blocks else None
-        if isinstance(event.item, ResponseFunctionWebSearch):
+        if event.item.type == "web_search_call":
             bid = self._usage_billing_id()
             if bid:
                 get_run_context().update_usage(
@@ -855,7 +782,7 @@ class ResponseCollector(BaseCollector):
                 return TimbalContentBlockStop(id=content_block_id)
             else:
                 return None
-        elif isinstance(event.item, ResponseReasoningItem):
+        elif event.item.type == "reasoning":
             # `.done` is where `encrypted_content` (and the full summary) arrive.
             self._reasoning_entry(event.item)
             content_block_id = event.item.id
@@ -863,7 +790,7 @@ class ResponseCollector(BaseCollector):
                 return TimbalContentBlockStop(id=content_block_id)
             else:
                 return None
-        elif isinstance(event.item, ResponseOutputMessage):
+        elif event.item.type == "message":
             content_block_id = event.item.id
             phase = getattr(event.item, "phase", None)
             if phase:
@@ -877,7 +804,7 @@ class ResponseCollector(BaseCollector):
             if content_block_id in self.content_blocks:
                 return self._emit_stream_items([released, TimbalContentBlockStop(id=content_block_id)])
             return None
-        elif isinstance(event.item, ResponseFunctionToolCall):
+        elif event.item.type == "function_call":
             content_block_id = event.item.id
             namespace = getattr(event.item, "namespace", None)
             if namespace and content_block_id in self.content:
@@ -886,7 +813,7 @@ class ResponseCollector(BaseCollector):
                 return TimbalContentBlockStop(id=content_block_id)
             else:
                 return None
-        elif isinstance(event.item, ResponseCustomToolCall):
+        elif event.item.type == "custom_tool_call":
             # Track server-side custom tool requests for cost tracking.
             tool_name = event.item.name
             bid = self._usage_billing_id()
@@ -900,19 +827,19 @@ class ResponseCollector(BaseCollector):
         else:
             logger.warning("Unhandled output item done event", response_output_item_done_event=event)
 
-    def _handle_completed(self, event: ResponseCompletedEvent | ResponseIncompleteEvent) -> None:
+    def _handle_completed(self, event: OpenAIEvent) -> None:
         """Handle completed events from OpenAI."""
         # Capture stop reason from the response
         # status can be: 'completed', 'failed', 'in_progress', 'cancelled', 'queued', 'incomplete'
         # incomplete_details.reason can be: 'max_output_tokens', 'content_filter'
-        if event.response.status == "incomplete" and event.response.incomplete_details:
+        if event.response.status == "incomplete" and getattr(event.response, "incomplete_details", None):
             self._stop_reason = event.response.incomplete_details.reason  # 'max_output_tokens' or 'content_filter'
         else:
             self._stop_reason = event.response.status  # 'completed', 'failed', etc.
 
         run_context = get_run_context()
         usage = event.response.usage
-        billing_id = self._usage_billing_id(response_fallback=event.response.model)
+        billing_id = self._usage_billing_id(response_fallback=getattr(event.response, "model", None))
         raw_input = int(usage.input_tokens)
         raw_output = int(usage.output_tokens)
         total_tokens = int(getattr(usage, "total_tokens", 0) or 0)
@@ -921,7 +848,7 @@ class ResponseCollector(BaseCollector):
         tier = _usage_tier_suffix(billing_id, raw_input, getattr(event.response, "service_tier", None))
 
         input_tokens = raw_input
-        input_tokens_details = usage.input_tokens_details
+        input_tokens_details = getattr(usage, "input_tokens_details", None)
         input_cached_tokens = _bounded_usage_detail(input_tokens_details, "cached_tokens", input_tokens)
         if input_cached_tokens:
             input_tokens -= input_cached_tokens
@@ -941,7 +868,7 @@ class ResponseCollector(BaseCollector):
         # into a single bucket via `total - raw_input`.
         output_tokens = max(total_tokens - raw_input, raw_output) if total_tokens > 0 else raw_output
         self._output_tokens += output_tokens
-        output_audio_tokens = _bounded_usage_detail(usage.output_tokens_details, "audio_tokens", output_tokens)
+        output_audio_tokens = _bounded_usage_detail(getattr(usage, "output_tokens_details", None), "audio_tokens", output_tokens)
         if output_audio_tokens:
             output_tokens -= output_audio_tokens
             run_context.update_usage(f"{billing_id}:output_audio_tokens", output_audio_tokens)

@@ -3,9 +3,12 @@
 Framework overhead benchmarks. Each subdirectory targets a specific framework or
 internal optimization, and contains scripts, raw results, and methodology notes.
 
+For end-to-end timings with real OpenAI and Anthropic calls, see the
+[live HTTP server benchmark](live_http/README.md). Live calls are opt-in and billable.
+
 ## Philosophy
 
-All benchmarks measure **pure framework overhead** — what the framework costs on top
+The framework comparisons measure **pure framework overhead** — what the framework costs on top
 of the actual work. Handlers are trivial (e.g. `return a + b`, `asyncio.sleep(0.001)`)
 so results isolate the machinery: parameter resolution, context management, tracing,
 event construction, serialization.
@@ -57,7 +60,7 @@ uv run --no-sync --with langgraph --with langchain-core python benchmarks/langgr
 uv run --no-sync --with langgraph --with langchain-core python benchmarks/langgraph_js/bench_workflow.py --quick
 ```
 
-No API keys required. All LLM calls are faked by inspecting message history.
+The framework comparisons above use simulated LLM calls and require no API keys.
 OpenAI Agents SDK is the one exception to the simple `uv run python ...` command shape:
 its current release requires `openai>=2.26,<3`, so use the `uv run --with ...` command
 shown above instead of relying on the repo's locked `openai` version.

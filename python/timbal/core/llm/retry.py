@@ -7,7 +7,7 @@ import random
 import structlog
 
 from ...errors import ModelStreamStalled
-from ..provider_errors import provider_error_classes
+from ..provider_errors import provider_error_classes, retryable_http_status
 from .effort import add_provider_detail
 
 logger = structlog.get_logger("timbal.core.llm")
@@ -36,18 +36,10 @@ async def _retry_on_error(
 ):
     """Helper to retry an async generator function on transient failures.
 
-    Retryable errors (using SDK exception types):
-    - Empty streams (StopAsyncIteration)
-    - Rate limiting (RateLimitError from OpenAI/Anthropic SDKs)
-    - Timeouts (APITimeoutError from OpenAI/Anthropic SDKs)
-    - Connection errors (APIConnectionError from OpenAI/Anthropic SDKs)
-    - Server errors (APIStatusError with 500, 502, 503, 504 status codes)
-    - Overloaded/capacity errors (APIError with "overload" or "capacity" in message)
-
-    Non-retryable errors (fail immediately):
-    - Authentication errors (401, 403)
-    - Invalid requests (400, 404)
-    - Other 4xx client errors
+    Retry empty streams, connection failures, timeouts, rate limits, conflicts
+    and server errors before the first event. HTTP responses may override the
+    default status policy with x-should-retry. After output, never replay a
+    request even if a transport raises a normally retryable exception.
 
     Retry delays honor a ``Retry-After`` response header as a floor, but are
     always capped at ``MAX_RETRY_DELAY`` — a provider-side cooldown of minutes
@@ -77,11 +69,13 @@ async def _retry_on_error(
 
     for attempt in range(max_retries + 1):
         async_gen = None
+        started = False
         try:
             async_gen = async_gen_func()
             # Try to get the first item to detect empty streams
             first_item = await _next_chunk(async_gen, idle_timeout, after_output=False)
             # Success - yield first item and then all remaining items
+            started = True
             yield first_item
             while True:
                 try:
@@ -109,19 +103,17 @@ async def _retry_on_error(
             error_msg = str(e)
 
         except Exception as e:
-            # Check if it's a retryable error
+            if started:
+                raise
             last_error = e
             error_type = type(e).__name__
             error_msg = str(e)
 
-            # Determine if error is retryable based on SDK exception types
-            # (classes resolved lazily — we're on an LLM error path, the SDK
-            # that raised is already imported).
             is_retryable = False
             err_cls = provider_error_classes()
 
             if isinstance(e, err_cls["rate_limit"]):
-                is_retryable = True
+                is_retryable = retryable_http_status(e, rate_limited=True)
                 error_type = "rate_limit"
 
             elif isinstance(e, err_cls["timeout"]):
@@ -133,17 +125,14 @@ async def _retry_on_error(
                 error_type = "connection_error"
 
             elif isinstance(e, err_cls["status"]):
-                # Check status code for retryable HTTP errors
+                is_retryable = retryable_http_status(e)
                 status_code = getattr(e, "status_code", None)
-                if status_code in [429, 500, 502, 503, 504]:
-                    is_retryable = True
-                    if status_code == 429:
-                        error_type = "rate_limit"
-                    elif status_code == 503:
-                        error_type = "service_unavailable"
-                    else:
-                        error_type = f"server_error_{status_code}"
-                # Don't retry on 4xx errors (client errors like 400, 401, 403, 404)
+                if status_code == 429:
+                    error_type = "rate_limit"
+                elif status_code == 503:
+                    error_type = "service_unavailable"
+                else:
+                    error_type = f"http_error_{status_code}"
 
             # If not retryable, re-raise immediately, with the provider's own
             # explanation when the SDK left it out of the message.
@@ -196,10 +185,22 @@ def _retry_after_seconds(exc: BaseException | None) -> float | None:
     headers = getattr(response, "headers", None)
     if not headers:
         return None
-    retry_after = headers.get("Retry-After")
-    if retry_after is None:
-        return None
-    try:
-        return float(retry_after)
-    except (TypeError, ValueError):
-        return None
+    for header, divisor in (("retry-after-ms", 1000), ("Retry-After", 1)):
+        value = headers.get(header)
+        if not isinstance(value, str):
+            continue
+        try:
+            delay = float(value) / divisor
+        except ValueError:
+            if header != "Retry-After":
+                continue
+            from email.utils import parsedate_to_datetime
+            from time import time
+
+            try:
+                delay = parsedate_to_datetime(value).timestamp() - time()
+            except (TypeError, ValueError, OverflowError, OSError):
+                return None
+        if delay >= 0:
+            return delay
+    return None

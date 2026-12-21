@@ -1,0 +1,640 @@
+{
+  "httpx_runtime": {
+    "platform": "macOS arm64",
+    "python": "3.12.8",
+    "packages": {
+      "timbal": "3.0.0b1",
+      "httpx": "0.28.1",
+      "httpx-sse": "0.4.3",
+      "uvicorn": "0.41.0"
+    },
+    "server_package_count": 40,
+    "provider_sdks": []
+  },
+  "control_sdks": {
+    "openai": "2.24.0",
+    "anthropic": "0.84.0"
+  },
+  "httpx": [
+    {
+      "case": "long_stream",
+      "api": "messages",
+      "route": "direct",
+      "model": "claude-haiku-4-5",
+      "status": "passed",
+      "first_text_ms": 490,
+      "elapsed_ms": 9229,
+      "text_events": 350,
+      "output_tokens": 1403
+    },
+    {
+      "case": "long_stream",
+      "api": "messages",
+      "route": "platform",
+      "model": "claude-haiku-4-5",
+      "status": "passed",
+      "first_text_ms": 627,
+      "elapsed_ms": 9325,
+      "text_events": 350,
+      "output_tokens": 1403
+    },
+    {
+      "case": "long_stream",
+      "api": "responses",
+      "route": "direct",
+      "model": "gpt-4.1-mini",
+      "status": "passed",
+      "first_text_ms": 350,
+      "elapsed_ms": 24865,
+      "text_events": 1399,
+      "output_tokens": 1400
+    },
+    {
+      "case": "long_stream",
+      "api": "responses",
+      "route": "platform",
+      "model": "gpt-4.1-mini",
+      "status": "passed",
+      "first_text_ms": 584,
+      "elapsed_ms": 22839,
+      "text_events": 1399,
+      "output_tokens": 1400
+    },
+    {
+      "case": "hosted_web_search",
+      "api": "messages",
+      "route": "direct",
+      "model": "claude-haiku-4-5",
+      "status": "passed",
+      "web_search_requests": 1,
+      "citations": 2
+    },
+    {
+      "case": "hosted_web_search",
+      "api": "messages",
+      "route": "platform",
+      "model": "claude-haiku-4-5",
+      "status": "passed",
+      "web_search_requests": 1,
+      "citations": 2
+    },
+    {
+      "case": "hosted_web_search",
+      "api": "responses",
+      "route": "direct",
+      "model": "gpt-4.1-mini",
+      "status": "passed",
+      "web_search_requests": 1,
+      "citations": 1
+    },
+    {
+      "case": "hosted_web_search",
+      "api": "responses",
+      "route": "platform",
+      "model": "gpt-4.1-mini",
+      "status": "passed",
+      "web_search_requests": 1,
+      "citations": 1
+    },
+    {
+      "case": "hosted_tool_search",
+      "api": "messages",
+      "route": "direct",
+      "model": "claude-haiku-4-5",
+      "status": "passed",
+      "hosted_searches": 1,
+      "local_calls": 1
+    },
+    {
+      "case": "hosted_tool_search",
+      "api": "messages",
+      "route": "platform",
+      "model": "claude-haiku-4-5",
+      "status": "passed",
+      "hosted_searches": 1,
+      "local_calls": 1
+    },
+    {
+      "case": "hosted_tool_search",
+      "api": "responses",
+      "route": "direct",
+      "model": "gpt-5.4-mini",
+      "status": "passed",
+      "hosted_searches": 1,
+      "local_calls": 1
+    },
+    {
+      "case": "hosted_tool_search",
+      "api": "responses",
+      "route": "platform",
+      "model": "gpt-5.4-mini",
+      "status": "passed",
+      "hosted_searches": 1,
+      "local_calls": 1
+    },
+    {
+      "case": "thinking_replay",
+      "api": "messages",
+      "route": "direct",
+      "model": "claude-haiku-4-5",
+      "status": "passed",
+      "replayed_blocks": 1
+    },
+    {
+      "case": "thinking_replay",
+      "api": "messages",
+      "route": "platform",
+      "model": "claude-haiku-4-5",
+      "status": "passed",
+      "replayed_blocks": 1
+    },
+    {
+      "case": "thinking_replay",
+      "api": "responses",
+      "route": "direct",
+      "model": "gpt-5.4-mini",
+      "status": "passed",
+      "reasoning_tokens": 61,
+      "replayed_blocks": 1
+    },
+    {
+      "case": "thinking_replay",
+      "api": "responses",
+      "route": "platform",
+      "model": "gpt-5.4-mini",
+      "status": "passed",
+      "reasoning_tokens": 84,
+      "replayed_blocks": 1
+    },
+    {
+      "case": "prompt_cache",
+      "api": "messages",
+      "route": "direct",
+      "model": "claude-haiku-4-5",
+      "status": "passed",
+      "written_tokens": 7253,
+      "read_tokens_0": 0,
+      "read_tokens_1": 7228
+    },
+    {
+      "case": "prompt_cache",
+      "api": "messages",
+      "route": "platform",
+      "model": "claude-haiku-4-5",
+      "status": "passed",
+      "written_tokens": 7256,
+      "read_tokens_0": 0,
+      "read_tokens_1": 7231
+    },
+    {
+      "case": "prompt_cache",
+      "api": "responses",
+      "route": "direct",
+      "model": "gpt-5.4-mini",
+      "status": "passed",
+      "input_tokens_0": 5662,
+      "read_tokens_0": 0,
+      "input_tokens_1": 5662,
+      "read_tokens_1": 5504
+    },
+    {
+      "case": "prompt_cache",
+      "api": "responses",
+      "route": "platform",
+      "model": "gpt-5.4-mini",
+      "status": "passed",
+      "input_tokens_0": 5657,
+      "read_tokens_0": 0,
+      "input_tokens_1": 5657,
+      "read_tokens_1": 5504
+    },
+    {
+      "case": "resume_at_token_limit",
+      "api": "messages",
+      "route": "direct",
+      "model": "claude-haiku-4-5",
+      "status": "passed",
+      "resumed_events": 58
+    },
+    {
+      "case": "resume_at_token_limit",
+      "api": "messages",
+      "route": "platform",
+      "model": "claude-haiku-4-5",
+      "status": "passed",
+      "resumed_events": 58
+    },
+    {
+      "case": "resume_at_token_limit",
+      "api": "responses",
+      "route": "direct",
+      "model": "gpt-4.1-mini",
+      "status": "passed",
+      "resumed_events": 249
+    },
+    {
+      "case": "resume_at_token_limit",
+      "api": "responses",
+      "route": "platform",
+      "model": "gpt-4.1-mini",
+      "status": "passed",
+      "resumed_events": 249
+    },
+    {
+      "case": "long_stream",
+      "api": "chat_completions",
+      "route": "direct",
+      "model": "gpt-4.1-mini",
+      "status": "passed",
+      "first_text_ms": 1963,
+      "elapsed_ms": 20783,
+      "text_events": 1399,
+      "output_tokens": 1399
+    },
+    {
+      "case": "long_stream",
+      "api": "chat_completions",
+      "route": "platform",
+      "model": "gpt-4.1-mini",
+      "status": "passed",
+      "first_text_ms": 1559,
+      "elapsed_ms": 21891,
+      "text_events": 1399,
+      "output_tokens": 1399
+    },
+    {
+      "case": "prompt_cache",
+      "api": "chat_completions",
+      "route": "direct",
+      "model": "gpt-5.4-mini",
+      "status": "passed",
+      "input_tokens_0": 5660,
+      "read_tokens_0": 0,
+      "input_tokens_1": 5660,
+      "read_tokens_1": 5504
+    },
+    {
+      "case": "prompt_cache",
+      "api": "chat_completions",
+      "route": "platform",
+      "model": "gpt-5.4-mini",
+      "status": "passed",
+      "input_tokens_0": 5658,
+      "read_tokens_0": 0,
+      "input_tokens_1": 5658,
+      "read_tokens_1": 5504
+    },
+    {
+      "case": "resume_at_token_limit",
+      "api": "chat_completions",
+      "route": "direct",
+      "model": "gpt-4.1-mini",
+      "status": "passed",
+      "resumed_events": 248
+    },
+    {
+      "case": "resume_at_token_limit",
+      "api": "chat_completions",
+      "route": "platform",
+      "model": "gpt-4.1-mini",
+      "status": "passed",
+      "resumed_events": 248
+    }
+  ],
+  "sdk": [
+    {
+      "case": "long_stream",
+      "api": "messages",
+      "route": "direct",
+      "model": "claude-haiku-4-5",
+      "status": "passed",
+      "first_text_ms": 481,
+      "elapsed_ms": 9215,
+      "text_events": 350,
+      "output_tokens": 1403
+    },
+    {
+      "case": "long_stream",
+      "api": "messages",
+      "route": "platform",
+      "model": "claude-haiku-4-5",
+      "status": "passed",
+      "first_text_ms": 648,
+      "elapsed_ms": 9409,
+      "text_events": 350,
+      "output_tokens": 1403
+    },
+    {
+      "case": "long_stream",
+      "api": "responses",
+      "route": "direct",
+      "model": "gpt-4.1-mini",
+      "status": "passed",
+      "first_text_ms": 828,
+      "elapsed_ms": 24379,
+      "text_events": 1399,
+      "output_tokens": 1400
+    },
+    {
+      "case": "long_stream",
+      "api": "responses",
+      "route": "platform",
+      "model": "gpt-4.1-mini",
+      "status": "passed",
+      "first_text_ms": 396,
+      "elapsed_ms": 28400,
+      "text_events": 1399,
+      "output_tokens": 1400
+    },
+    {
+      "case": "hosted_web_search",
+      "api": "messages",
+      "route": "direct",
+      "model": "claude-haiku-4-5",
+      "status": "passed",
+      "web_search_requests": 1,
+      "citations": 2
+    },
+    {
+      "case": "hosted_web_search",
+      "api": "messages",
+      "route": "platform",
+      "model": "claude-haiku-4-5",
+      "status": "passed",
+      "web_search_requests": 1,
+      "citations": 2
+    },
+    {
+      "case": "hosted_web_search",
+      "api": "responses",
+      "route": "direct",
+      "model": "gpt-4.1-mini",
+      "status": "passed",
+      "web_search_requests": 1,
+      "citations": 1
+    },
+    {
+      "case": "hosted_web_search",
+      "api": "responses",
+      "route": "platform",
+      "model": "gpt-4.1-mini",
+      "status": "passed",
+      "web_search_requests": 1,
+      "citations": 1
+    },
+    {
+      "case": "hosted_tool_search",
+      "api": "messages",
+      "route": "direct",
+      "model": "claude-haiku-4-5",
+      "status": "passed",
+      "hosted_searches": 1,
+      "local_calls": 1
+    },
+    {
+      "case": "hosted_tool_search",
+      "api": "messages",
+      "route": "platform",
+      "model": "claude-haiku-4-5",
+      "status": "passed",
+      "hosted_searches": 1,
+      "local_calls": 1
+    },
+    {
+      "case": "hosted_tool_search",
+      "api": "responses",
+      "route": "direct",
+      "model": "gpt-5.4-mini",
+      "status": "passed",
+      "hosted_searches": 1,
+      "local_calls": 1
+    },
+    {
+      "case": "hosted_tool_search",
+      "api": "responses",
+      "route": "platform",
+      "model": "gpt-5.4-mini",
+      "status": "passed",
+      "hosted_searches": 1,
+      "local_calls": 1
+    },
+    {
+      "case": "thinking_replay",
+      "api": "messages",
+      "route": "direct",
+      "model": "claude-haiku-4-5",
+      "status": "passed",
+      "replayed_blocks": 1
+    },
+    {
+      "case": "thinking_replay",
+      "api": "messages",
+      "route": "platform",
+      "model": "claude-haiku-4-5",
+      "status": "passed",
+      "replayed_blocks": 1
+    },
+    {
+      "case": "thinking_replay",
+      "api": "responses",
+      "route": "direct",
+      "model": "gpt-5.4-mini",
+      "status": "passed",
+      "reasoning_tokens": 69,
+      "replayed_blocks": 1
+    },
+    {
+      "case": "thinking_replay",
+      "api": "responses",
+      "route": "platform",
+      "model": "gpt-5.4-mini",
+      "status": "passed",
+      "reasoning_tokens": 60,
+      "replayed_blocks": 1
+    },
+    {
+      "case": "prompt_cache",
+      "api": "messages",
+      "route": "direct",
+      "model": "claude-haiku-4-5",
+      "status": "passed",
+      "written_tokens": 7252,
+      "read_tokens_0": 0,
+      "read_tokens_1": 7227
+    },
+    {
+      "case": "prompt_cache",
+      "api": "messages",
+      "route": "platform",
+      "model": "claude-haiku-4-5",
+      "status": "passed",
+      "written_tokens": 7256,
+      "read_tokens_0": 0,
+      "read_tokens_1": 7231
+    },
+    {
+      "case": "prompt_cache",
+      "api": "responses",
+      "route": "direct",
+      "model": "gpt-5.4-mini",
+      "status": "passed",
+      "input_tokens_0": 5659,
+      "read_tokens_0": 0,
+      "input_tokens_1": 5659,
+      "read_tokens_1": 5504
+    },
+    {
+      "case": "prompt_cache",
+      "api": "responses",
+      "route": "platform",
+      "model": "gpt-5.4-mini",
+      "status": "passed",
+      "input_tokens_0": 5658,
+      "read_tokens_0": 0,
+      "input_tokens_1": 5658,
+      "read_tokens_1": 5504
+    },
+    {
+      "case": "resume_at_token_limit",
+      "api": "messages",
+      "route": "direct",
+      "model": "claude-haiku-4-5",
+      "status": "passed",
+      "resumed_events": 58
+    },
+    {
+      "case": "resume_at_token_limit",
+      "api": "messages",
+      "route": "platform",
+      "model": "claude-haiku-4-5",
+      "status": "passed",
+      "resumed_events": 58
+    },
+    {
+      "case": "resume_at_token_limit",
+      "api": "responses",
+      "route": "direct",
+      "model": "gpt-4.1-mini",
+      "status": "passed",
+      "resumed_events": 249
+    },
+    {
+      "case": "resume_at_token_limit",
+      "api": "responses",
+      "route": "platform",
+      "model": "gpt-4.1-mini",
+      "status": "passed",
+      "resumed_events": 249
+    },
+    {
+      "case": "long_stream",
+      "api": "chat_completions",
+      "route": "direct",
+      "model": "gpt-4.1-mini",
+      "status": "passed",
+      "first_text_ms": 1129,
+      "elapsed_ms": 19536,
+      "text_events": 1399,
+      "output_tokens": 1399
+    },
+    {
+      "case": "long_stream",
+      "api": "chat_completions",
+      "route": "platform",
+      "model": "gpt-4.1-mini",
+      "status": "passed",
+      "first_text_ms": 1187,
+      "elapsed_ms": 20505,
+      "text_events": 1399,
+      "output_tokens": 1399
+    },
+    {
+      "case": "prompt_cache",
+      "api": "chat_completions",
+      "route": "direct",
+      "model": "gpt-5.4-mini",
+      "status": "passed",
+      "input_tokens_0": 5660,
+      "read_tokens_0": 0,
+      "input_tokens_1": 5660,
+      "read_tokens_1": 5504
+    },
+    {
+      "case": "prompt_cache",
+      "api": "chat_completions",
+      "route": "platform",
+      "model": "gpt-5.4-mini",
+      "status": "passed",
+      "input_tokens_0": 5660,
+      "read_tokens_0": 0,
+      "input_tokens_1": 5660,
+      "read_tokens_1": 5504
+    },
+    {
+      "case": "resume_at_token_limit",
+      "api": "chat_completions",
+      "route": "direct",
+      "model": "gpt-4.1-mini",
+      "status": "passed",
+      "resumed_events": 248
+    },
+    {
+      "case": "resume_at_token_limit",
+      "api": "chat_completions",
+      "route": "platform",
+      "model": "gpt-4.1-mini",
+      "status": "passed",
+      "resumed_events": 248
+    }
+  ],
+  "exploratory": {
+    "httpx": [
+      {
+        "case": "prompt_cache",
+        "api": "responses",
+        "route": "direct",
+        "model": "gpt-4.1-mini",
+        "status": "failure",
+        "read_tokens_0": 0,
+        "read_tokens_1": 0,
+        "read_tokens_2": 0,
+        "read_tokens_3": 0
+      },
+      {
+        "case": "prompt_cache",
+        "api": "responses",
+        "route": "platform",
+        "model": "gpt-4.1-mini",
+        "status": "failure",
+        "read_tokens_0": 0,
+        "read_tokens_1": 0,
+        "read_tokens_2": 0,
+        "read_tokens_3": 0
+      }
+    ],
+    "sdk": [
+      {
+        "case": "prompt_cache",
+        "api": "responses",
+        "route": "direct",
+        "model": "gpt-4.1-mini",
+        "status": "passed",
+        "read_tokens_0": 0,
+        "read_tokens_1": 0,
+        "read_tokens_2": 0,
+        "read_tokens_3": 5504
+      },
+      {
+        "case": "prompt_cache",
+        "api": "responses",
+        "route": "platform",
+        "model": "gpt-4.1-mini",
+        "status": "failure",
+        "read_tokens_0": 0,
+        "read_tokens_1": 0,
+        "read_tokens_2": 0,
+        "read_tokens_3": 0
+      }
+    ]
+  }
+}
