@@ -53,6 +53,7 @@ class StreamingEndpoint:
         self.platform_proxy = platform_proxy
         self.client = client
         self.path = path
+        self._decoder = json.JSONDecoder(object_hook=self.event_type)
 
     async def create(
         self,
@@ -95,7 +96,7 @@ class StreamingEndpoint:
                     if message.data.strip() == "[DONE]" and self.read_after_finish:
                         finished = True
                         continue
-                    event = json.loads(message.data, object_hook=self.event_type)
+                    event = self._decoder.decode(message.data)
                     if not isinstance(event, ProviderEvent):
                         raise ValueError("Expected a JSON object in the provider stream")
                     kind = event.get("type", message.event)
@@ -186,6 +187,8 @@ class ProviderClient:
         loop = asyncio.get_running_loop()
         if self.loop is not loop:
             self.loop = loop
+            self._replacement_gate = asyncio.Lock()
+            self._paced_starts = 0
             for pool in self._pools:
                 pool.start_gate = asyncio.Lock()
 
@@ -197,12 +200,33 @@ class ProviderClient:
             self._pools.append(pool)
         pool.users += 1
         try:
-            # httpcore yields between assigning an idle HTTP/1.1 socket and
-            # claiming it. Give it two loop turns to avoid competing claims.
-            # Other pools can start immediately. Release independently of I/O.
+            # Interrupted HTTP/1.1 streams generally need fresh sockets.
+            # While interruptions continue, spread their replacements across
+            # loop turns so connection setup doesn't starve cancel requests.
+            # Resume parallel starts after a success or one round of starts
+            # without another interruption. Neither gate waits on the network.
             await pool.start_gate.acquire()
-            loop.call_soon(loop.call_soon, pool.start_gate.release)
-            yield pool.http
+            try:
+                paced = self._paced_starts > 0
+                if paced:
+                    await self._replacement_gate.acquire()
+                    loop.call_soon(self._replacement_gate.release)
+                    self._paced_starts = max(0, self._paced_starts - 1)
+            finally:
+                # Give httpcore two turns to claim an assigned idle socket
+                # before the next request in this pool looks for one.
+                loop.call_soon(loop.call_soon, pool.start_gate.release)
+            try:
+                yield pool.http
+            except (asyncio.CancelledError, GeneratorExit):
+                # A stray cancellation during a busy, healthy burst should
+                # not slow its peers. Start pacing when demand drains, then
+                # renew it only if the replacement streams also abort.
+                if paced or self.users <= _MAX_POOLS:
+                    self._paced_starts = _MAX_POOLS
+                raise
+            else:
+                self._paced_starts = 0
         finally:
             pool.users -= 1
             if not pool.users:

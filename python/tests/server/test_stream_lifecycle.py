@@ -116,3 +116,37 @@ async def test_asgi_24_keeps_starlette_disconnect_handling(monkeypatch):
     response = _EventStreamResponse(_event_streamer("id", Job()))
     await response(scope, None, None)
     assert calls == [(response, scope, None, None)]
+
+
+@pytest.mark.parametrize("max_bytes", [0, 1_000_000])
+async def test_shared_replay_prefix_is_lossless_for_mixed_payloads(max_bytes):
+    job = Job(compact=True, max_bytes=max_bytes)
+    prefix = '{"id":"' + "ñ" * 256 + '","text":'
+    values = [b"bytes", prefix + '"abc"}', prefix + '"🎵"}', "", "different" * 48, prefix + '"x"}']
+    for value in values:
+        job.append(value)
+    job.finish()
+    expected = list(enumerate(values, 1))
+    assert job.events == expected
+    assert job.read(2, 2) == (expected[2:4], 4, False, False)
+    assert [entry async for entry in job.follow(1)] == expected[1:]
+    assert job.events == expected
+
+
+@pytest.mark.parametrize("cap", ["events", "bytes"])
+async def test_prefix_sharing_preserves_original_limits_and_expires_with_last_suffix(cap):
+    prefix = "a" * 250
+    job = Job(compact=True, max_events=2) if cap == "events" else Job(compact=True, max_bytes=502)
+    for suffix in "123":
+        job.append(prefix + suffix)
+    assert len(job._entries[0]) < len(prefix)
+    assert job.read(0) == ([], 0, True, True)
+    assert job.events == [(2, prefix + "2"), (3, prefix + "3")]
+    job.append("b" * 251)
+    assert job.read(2, 1) == ([(3, prefix + "3")], 3, False, False)
+    job.append("c" * 251)
+    assert not job._prefix
+    assert job.events == [(4, "b" * 251), (5, "c" * 251)]
+    job.append("c" * 250 + "d")
+    job.finish()
+    assert [item async for item in job.follow(4)] == [(5, "c" * 251), (6, "c" * 250 + "d")]

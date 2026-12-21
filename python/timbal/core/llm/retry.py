@@ -15,15 +15,40 @@ logger = structlog.get_logger("timbal.core.llm")
 MAX_RETRY_DELAY = 30.0
 
 
-async def _next_chunk(stream, idle_timeout: float | None, *, after_output: bool):
-    """The stream's next chunk, or ``ModelStreamStalled`` after ``idle_timeout`` seconds of silence."""
-    if idle_timeout is None:
-        return await stream.__anext__()
-    try:
-        async with asyncio.timeout(idle_timeout):
+class _IdleWatchdog:
+    """Apply the idle timeout only while waiting for the next provider chunk."""
+
+    def __init__(self, timeout: float | None):
+        self.timeout = timeout
+        self._loop = asyncio.get_running_loop()
+        self._timer: asyncio.TimerHandle | None = None
+        self._reading: asyncio.Timeout | None = None
+
+    def _arm_deadline(self) -> None:
+        self._timer = None
+        if self._reading is not None:
+            self._reading.reschedule(self._deadline)
+
+    async def read(self, stream, *, after_output: bool):
+        if self.timeout is None:
             return await stream.__anext__()
-    except TimeoutError as e:
-        raise ModelStreamStalled(idle_timeout, after_output=after_output) from e
+        # Share a single early wakeup across fast chunks. At that point arm
+        # asyncio's timeout for the current read's exact deadline. During
+        # a yield there is no active scope and no consumer to cancel.
+        self._deadline = self._loop.time() + self.timeout
+        if self.timeout > 0 and self._timer is None:
+            self._timer = self._loop.call_later(self.timeout / 2, self._arm_deadline)
+        try:
+            async with asyncio.timeout(None if self._timer is not None else self.timeout) as self._reading:
+                return await stream.__anext__()
+        except TimeoutError as e:
+            raise ModelStreamStalled(self.timeout, after_output=after_output) from e
+        finally:
+            self._reading = None
+
+    def close(self) -> None:
+        if self._timer is not None:
+            self._timer.cancel()
 
 
 async def _retry_on_error(
@@ -69,17 +94,18 @@ async def _retry_on_error(
 
     for attempt in range(max_retries + 1):
         async_gen = None
+        watchdog = _IdleWatchdog(idle_timeout)
         started = False
         try:
             async_gen = async_gen_func()
             # Try to get the first item to detect empty streams
-            first_item = await _next_chunk(async_gen, idle_timeout, after_output=False)
+            first_item = await watchdog.read(async_gen, after_output=False)
             # Success - yield first item and then all remaining items
             started = True
             yield first_item
             while True:
                 try:
-                    item = await _next_chunk(async_gen, idle_timeout, after_output=True)
+                    item = await watchdog.read(async_gen, after_output=True)
                 except StopAsyncIteration:
                     break
                 yield item
@@ -151,6 +177,9 @@ async def _retry_on_error(
                     error=error_msg,
                 )
                 raise
+
+        finally:
+            watchdog.close()
 
         # Retry logic for retryable errors
         if attempt < max_retries:

@@ -22,6 +22,10 @@ MAX_READ_LIMIT = 2000
 DEFAULT_MAX_EVENTS = 50_000
 DEFAULT_MAX_BYTES = 32 * 1024 * 1024
 
+# Repeated HTTP deltas share a JSON envelope (run id, path, call id, ...).
+# Bound the per-job prefix and avoid parsing or depending on the wire schema.
+_PREFIX_CHARS = 192
+
 
 class RunIdInUse(Exception):
     """A caller supplied a run id that a still-running job already owns.
@@ -79,6 +83,8 @@ class Job:
         # contiguous even after a trim, so readers can derive them without
         # retaining a tracked tuple per delta. Keep standalone logs as-is.
         self._compact = compact
+        self._prefix = ""
+        self._last_suffix_seq = 0
         self._entries: list[Any] = []
         self._sizes: list[int] = []
         self._nbytes = 0
@@ -92,8 +98,20 @@ class Job:
     def events(self) -> list[tuple[int, Any]]:
         """All retained entries. Compact logs materialize this snapshot on demand."""
         if self._compact:
-            return list(enumerate(self._entries, self.forgotten_through + 1))
+            return self._snapshot(0, len(self._entries))
         return self._entries
+
+    def _snapshot(self, offset: int, limit: int) -> list[tuple[int, Any]]:
+        batch = self._entries[offset : offset + limit]
+        if not self._compact:
+            return batch
+        # The ring always accounts for the original length. A shorter
+        # string is a suffix, without a separate marker object per event.
+        if self._prefix:
+            for i, item in enumerate(batch):
+                if type(item) is str and len(item) < self._sizes[offset + i]:
+                    batch[i] = self._prefix + item
+        return list(enumerate(batch, self.forgotten_through + offset + 1))
 
     @property
     def last_seq(self) -> int:
@@ -104,6 +122,18 @@ class Job:
         # HTTP replay passes the already encoded payload, so the byte limit
         # and the live stream can share a single serialization.
         nbytes = _event_nbytes(event) if self._max_bytes > 0 else 0
+        if self._compact and nbytes >= _PREFIX_CHARS and type(event) is str:
+            if not self._prefix and self._entries:
+                previous = self._entries[-1]
+                if (
+                    type(previous) is str
+                    and len(previous) >= _PREFIX_CHARS
+                    and event.startswith(previous[:_PREFIX_CHARS])
+                ):
+                    self._prefix = previous[:_PREFIX_CHARS]
+            if self._prefix and event.startswith(self._prefix):
+                event = event[_PREFIX_CHARS:]
+                self._last_suffix_seq = self.next_seq
         self._entries.append(event if self._compact else (self.next_seq, event))
         self._sizes.append(nbytes)
         self._nbytes += nbytes
@@ -157,9 +187,7 @@ class Job:
         limit = max(1, min(limit, MAX_READ_LIMIT))
         start = max(after, 0)
         offset = start - self.forgotten_through
-        batch = self._entries[offset : offset + limit]
-        if self._compact and batch:
-            batch = list(enumerate(batch, start + 1))
+        batch = self._snapshot(offset, limit)
         next_cursor = batch[-1][0] if batch else after
         return batch, next_cursor, self.done and next_cursor >= self.last_seq, False
 
@@ -224,9 +252,14 @@ class Job:
         keep = seq - self.forgotten_through
         if keep > 0:
             self._nbytes -= sum(self._sizes[:keep])
-            del self._entries[:keep]
-            del self._sizes[:keep]
-            self.forgotten_through = seq
+            self._drop(keep)
+
+    def _drop(self, count: int) -> None:
+        del self._entries[:count]
+        del self._sizes[:count]
+        self.forgotten_through += count
+        if self.forgotten_through >= self._last_suffix_seq:
+            self._prefix = ""
 
     def _over_cap(self, n: int, nbytes: int) -> bool:
         return (self._max_events > 0 and n > self._max_events) or (
@@ -250,10 +283,8 @@ class Job:
             nbytes -= self._sizes[drop]
             drop += 1
         if drop:
-            del self._entries[:drop]
-            del self._sizes[:drop]
+            self._drop(drop)
             self._nbytes = nbytes
-            self.forgotten_through += drop
 
 
 def _event_nbytes(event: Any) -> int:

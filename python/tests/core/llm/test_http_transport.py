@@ -302,3 +302,73 @@ async def test_pool_growth_starts_independently_and_cancellation_releases_all_po
     await clients.close_idle_clients(0)
     assert all(http.is_closed for http in started)
     assert not clients._CLIENT_CACHE
+
+
+@pytest.mark.usefixtures("wire")
+async def test_cancelled_replacements_do_not_block_other_pools():
+    import asyncio
+
+    from timbal.core.llm import clients
+
+    client, _ = _resolve_client("openai", _PROVIDERS["openai"], "test", None, proxy_context())
+    entered = []
+    release = asyncio.Event()
+
+    async def hold():
+        async with client.borrow() as http:
+            entered.append(http)
+            await release.wait()
+
+    # Start on two separate pools and interrupt both, with other tasks queued.
+    tasks = [asyncio.create_task(hold()) for _ in range(5)]
+    await asyncio.sleep(0)
+    for task in tasks:
+        task.cancel()
+    await asyncio.gather(*tasks, return_exceptions=True)
+    assert len(set(entered)) == 2 and client.users == 0
+    assert client._paced_starts > 0
+
+    # The second replacement can be cancelled while waiting for the first.
+    entered.clear()
+    tasks = [asyncio.create_task(hold()) for _ in range(2)]
+    try:
+        await asyncio.sleep(0)
+        assert len(entered) == 1 and client.users == 2
+        tasks[1].cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await tasks[1]
+    finally:
+        release.set()
+        await asyncio.gather(*tasks, return_exceptions=True)
+    assert client.users == 0
+    assert client._paced_starts == 0
+
+    # Both pools can start on the same turn again without waiting on I/O.
+    entered.clear()
+    release.clear()
+    tasks = [asyncio.create_task(hold()) for _ in range(2)]
+    try:
+        await asyncio.sleep(0)
+        assert len(set(entered)) == 2 and client.users == 2
+    finally:
+        release.set()
+        await asyncio.gather(*tasks)
+    await clients.close_idle_clients(0)
+    assert client.users == 0 and not clients._CLIENT_CACHE
+
+
+@pytest.mark.usefixtures("wire")
+async def test_one_interrupted_stream_does_not_slow_a_busy_provider():
+    import asyncio
+    from contextlib import AsyncExitStack
+
+    client, _ = _resolve_client("openai", _PROVIDERS["openai"], "test", None, proxy_context())
+    async with AsyncExitStack() as stack:
+        for _ in range(16):
+            await stack.enter_async_context(client.borrow())
+        with pytest.raises(asyncio.CancelledError):
+            async with client.borrow():
+                raise asyncio.CancelledError
+        assert client.users == 16
+        assert client._paced_starts == 0
+    assert client.users == 0
