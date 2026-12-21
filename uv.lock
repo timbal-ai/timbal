@@ -2149,7 +2149,7 @@ wheels = [
 name = "timbal"
 source = { editable = "." }
 dependencies = [
-    { name = "httpx", extra = ["zstd"], marker = "sys_platform == 'darwin' or sys_platform == 'linux' or sys_platform == 'win32'" },
+    { name = "httpx", marker = "sys_platform == 'darwin' or sys_platform == 'linux' or sys_platform == 'win32'" },
     { name = "httpx-sse", marker = "sys_platform == 'darwin' or sys_platform == 'linux' or sys_platform == 'win32'" },
     { name = "jsonschema", marker = "sys_platform == 'darwin' or sys_platform == 'linux' or sys_platform == 'win32'" },
     { name = "mcp", marker = "sys_platform == 'darwin' or sys_platform == 'linux' or sys_platform == 'win32'" },
@@ -2165,6 +2165,7 @@ dependencies = [
 all = [
     { name = "aiortc", marker = "sys_platform == 'darwin' or sys_platform == 'linux' or sys_platform == 'win32'" },
     { name = "fastapi", marker = "sys_platform == 'darwin' or sys_platform == 'linux' or sys_platform == 'win32'" },
+    { name = "httpx", extra = ["zstd"], marker = "sys_platform == 'darwin' or sys_platform == 'linux' or sys_platform == 'win32'" },
     { name = "huggingface-hub", marker = "sys_platform == 'darwin' or sys_platform == 'linux' or sys_platform == 'win32'" },
     { name = "libcst", marker = "sys_platform == 'darwin' or sys_platform == 'linux' or sys_platform == 'win32'" },
     { name = "livekit", marker = "sys_platform == 'darwin' or sys_platform == 'linux' or sys_platform == 'win32'" },
@@ -2210,6 +2211,9 @@ voice = [
 voice-livekit = [
     { name = "livekit", marker = "sys_platform == 'darwin' or sys_platform == 'linux' or sys_platform == 'win32'" },
 ]
+zstd = [
+    { name = "httpx", extra = ["zstd"], marker = "sys_platform == 'darwin' or sys_platform == 'linux' or sys_platform == 'win32'" },
+]
 
 [package.dev-dependencies]
 dev = [
@@ -2231,7 +2235,9 @@ requires-dist = [
     { name = "aiortc", marker = "extra == 'voice'", specifier = ">=1.9.0" },
     { name = "fastapi", marker = "extra == 'all'", specifier = ">=0.115.8" },
     { name = "fastapi", marker = "extra == 'server'", specifier = ">=0.115.8" },
-    { name = "httpx", extras = ["zstd"], specifier = ">=0.28.0" },
+    { name = "httpx", specifier = ">=0.28.0" },
+    { name = "httpx", extras = ["zstd"], marker = "extra == 'all'", specifier = ">=0.28.0" },
+    { name = "httpx", extras = ["zstd"], marker = "extra == 'zstd'", specifier = ">=0.28.0" },
     { name = "httpx-sse", specifier = ">=0.4.0" },
     { name = "huggingface-hub", marker = "extra == 'all'", specifier = ">=0.28.0" },
     { name = "huggingface-hub", marker = "extra == 'voice'", specifier = ">=0.28.0" },
@@ -2272,7 +2278,7 @@ requires-dist = [
     { name = "websockets", marker = "extra == 'all'", specifier = ">=15.0.1" },
     { name = "websockets", marker = "extra == 'server'", specifier = ">=15.0.1" },
 ]
-provides-extras = ["all", "codegen", "documents", "evals", "server", "voice", "voice-livekit"]
+provides-extras = ["all", "codegen", "documents", "evals", "server", "voice", "voice-livekit", "zstd"]
 
 [package.metadata.requires-dev]
 dev = [

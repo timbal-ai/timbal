@@ -30,7 +30,7 @@ classifiers = [
 requires-python = ">=3.11"
 
 dependencies = [
-  "httpx[zstd]>=0.28.0",
+  "httpx>=0.28.0",
   "httpx-sse>=0.4.0",
   "jsonschema>=4.20.0",
   "mcp>=1.26.0,<2",
@@ -73,6 +73,9 @@ voice = [
 "voice-livekit" = [
   "livekit>=1.1.14",
 ]
+zstd = [
+  "httpx[zstd]>=0.28.0",
+]
 all = [
   "timbal[codegen]",
   "timbal[documents]",
@@ -80,6 +83,7 @@ all = [
   "timbal[server]",
   "timbal[voice]",
   "timbal[voice-livekit]",
+  "timbal[zstd]",
 ]
 
 [dependency-groups]

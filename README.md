@@ -105,6 +105,7 @@ Install extras as needed:
 pip install 'timbal[server]'      # HTTP serving
 pip install 'timbal[documents]'   # PDF, Excel, Word
 pip install 'timbal[evals]'       # evals CLI
+pip install 'timbal[zstd]'       # optional Zstandard decoding for platform traces
 pip install 'timbal[all]'         # everything
 ```
 

@@ -131,6 +131,7 @@ Install the extras used by your application:
 - `timbal[documents]`: PDF, Word, and Excel parsing.
 - `timbal[evals]` provides Rich CLI output and the `email!` validator.
 - `timbal[codegen]`: Code generation and formatting tools.
+- `timbal[zstd]` enables Zstandard decoding for HTTPX, including platform trace reads.
 - `timbal[all]`: All of the above.
 
 ```bash
@@ -139,6 +140,8 @@ uv add "timbal[documents,evals]"
 ```
 
 If your own schemas use Pydantic’s `EmailStr`, declare `pydantic[email]` in your application or install `timbal[evals]`. The base and server installs no longer include the email validation package.
+
+Platform trace reads work with the base installation. HTTPX negotiates gzip with the platform when Zstandard is unavailable. To enable Zstandard, install `timbal[zstd]` or combine it with the server using `pip install "timbal[server,zstd]"`. HTTPX also uses Zstandard if another package already installed it. Trace uploads negotiate gzip independently.
 
 CSV and plain text do not require document parser extras. External integration examples may need their own SDKs in addition to Timbal.
 
