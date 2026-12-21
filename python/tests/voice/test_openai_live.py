@@ -484,6 +484,48 @@ class TestDelegation:
         prompts = [e.prompt for e in events if isinstance(e, DelegationCreated)]
         assert "first" in prompts[0] and "first" not in prompts[1] and "second" in prompts[1]
 
+    async def test_an_agent_run_with_no_text_still_answers_the_delegation(self):
+        """Seen on gpt-live-1.2: nothing appended, the voice model kept saying the lookup was taking a while."""
+        agent = Agent(name="backend", model=TestModel(responses=[""]), tools=[])
+        script = [user(" how is order 1002?", 1000, 1800), delegation("d1", 1800), "<wait:commentary>", CLOSED]
+        t = FakeLiveTransport(script)
+        events = await _collect(LiveSession(t, agent, delegation_settle_ms=0))
+        comm = t.commands("session.commentary.append")
+        assert [(c["delegation_id"], c["content"]) for c in comm] == [("d1", openai_live._NO_ANSWER)]
+        # It may not say nothing was done: a tool of the run can have acted before the empty answer.
+        assert "not known" in openai_live._NO_ANSWER and "nothing was done" not in openai_live._NO_ANSWER.lower()
+        result = next(e for e in events if isinstance(e, DelegationResult))
+        assert (result.text, result.error, result.spoken) == (openai_live._NO_ANSWER, "empty", True)
+        assert result.run_id is not None  # the run happened: the next delegation continues it
+
+    async def test_an_empty_answer_with_a_hangup_waiting_is_not_reported(self, monkeypatch):
+        """The call is leaving: "no answer came back" and then a dead line would be worse than the silence."""
+        monkeypatch.setattr(openai_live, "_GOODBYE_START_SECS", 0.1)
+
+        def handler(_messages):
+            s.end_call()
+            return ""
+
+        agent = Agent(name="backend", model=TestModel(handler=handler), tools=[])
+        t = FakeLiveTransport([user(" bye", 1000, 1400), delegation("d1", 1400), "<hold>"], end_after=False)
+        s = LiveSession(t, agent, delegation_settle_ms=0)
+        events = await _collect(s)
+        assert isinstance(events[-1], SessionEnded)
+        assert t.commands("session.commentary.append") == []
+        result = next(e for e in events if isinstance(e, DelegationResult))
+        assert (result.text, result.error, result.spoken) == ("", None, False)
+
+    async def test_a_handler_that_returns_nothing_is_left_to_answer_on_its_own(self):
+        async def handler(session, _did, _prompt):
+            await session.say("Order 1002 is out for delivery.")
+
+        script = [user(" how is order 1002?", 1000, 1800), delegation("d1", 1800), "<wait:commentary>", 0.05, CLOSED]
+        t = FakeLiveTransport(script)
+        events = await _collect(LiveSession(t, on_delegation=handler, delegation_settle_ms=0))
+        assert [c["content"] for c in t.commands("session.commentary.append")] == ["Order 1002 is out for delivery."]
+        result = next(e for e in events if isinstance(e, DelegationResult))
+        assert (result.text, result.error, result.spoken) == ("", None, False)
+
     async def test_custom_on_delegation_handler_and_chunking(self):
         long_text = " ".join(f"Sentence number {i} is here." for i in range(120))
 

@@ -133,6 +133,16 @@ _SETTLE_QUIET_SECS = 0.25
 _GOODBYE_START_SECS = 3.0
 _GOODBYE_QUIET_SECS = 0.8
 _GOODBYE_MAX_SECS = 30.0
+# Handed over when the agent's run ends with no text (an empty answer, a turn cut before its
+# answer). A delegation ends on the wire only with an append: without one the voice model
+# has said it is checking and goes on waiting, and asked whether it is still there answers
+# that it is taking a while (seen on gpt-live-1.2), for an answer that is not coming. It
+# does not say that nothing was done: a tool of the run may have acted before the answer
+# came out empty.
+_NO_ANSWER = (
+    "No answer came back for this request, so what came of it is not known. Tell the caller you could not "
+    "confirm it right now and offer to check."
+)
 TRANSFER_TIMEOUT_SECS = 30.0
 # After ``session.closed`` nothing more is owed on the socket, and the service takes ~2 s to
 # answer the close frame: every hangup waited that long for it.
@@ -1664,6 +1674,13 @@ class LiveSession:
                     text = (await self.on_delegation(self, delegation_id, prompt)) or ""
                 elif self.agent is not None:
                     text, run_id = await self._run_agent(delegation_id, prompt)
+                    # Not with a hangup or a transfer waiting on this run: the call is leaving, and
+                    # the caller would be told there is no answer and then lose the line. Not for
+                    # ``on_delegation`` either: a handler may return nothing because it answered
+                    # on its own.
+                    leaving = self._end_call_task is not None and not self._end_call_task.done()
+                    if not text and not leaving:
+                        error, text = "empty", _NO_ANSWER
                 else:
                     text = "No backend is connected to handle this request."
             except TimeoutError:
