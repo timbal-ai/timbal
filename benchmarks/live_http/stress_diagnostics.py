@@ -149,6 +149,33 @@ def track_pauses():
     return finish
 
 
+def _stream_objects():
+    """Summarize objects traced since the first stream started, before the first cancellation."""
+    import gc
+    import tracemalloc
+
+    # Take the list once. Never keep a reference to a request in the report.
+    objects = gc.get_objects()
+    sites, types = Counter(), Counter()
+    try:
+        for obj in objects:
+            trace = tracemalloc.get_object_traceback(obj)
+            if trace:
+                frame = trace[0]
+                types[type(obj).__name__] += 1
+                sites[(frame.filename, frame.lineno, type(obj).__name__)] += 1
+    finally:
+        tracemalloc.stop()
+
+    # Strip absolute paths, including the wheel installation directory.
+    top = []
+    for (filename, line, kind), count in sites.most_common(100):
+        parts = Path(filename).parts
+        name = "/".join(parts[parts.index("timbal") :]) if "timbal" in parts else "/".join(parts[-2:])
+        top.append({"file": name, "line": line, "type": kind, "count": count})
+    return {"tracked_with_trace": sum(types.values()), "types": dict(types.most_common(40)), "sites": top}
+
+
 def observe_worker(app, closed):
     """Expose the instant ASGI dispatched a request, excluding time queued before ASGI."""
     counts = Counter()
@@ -161,6 +188,8 @@ def observe_worker(app, closed):
     finish_pauses = track_pauses() if os.environ.get("STRESS_PAUSES") else None
     stalls = []
     timer = None
+    trace_objects = os.environ.get("STRESS_STREAM_OBJECTS")
+    stream_objects = None
 
     def tick(planned):
         now = time.monotonic_ns()
@@ -168,7 +197,7 @@ def observe_worker(app, closed):
         asyncio.get_running_loop().call_later(0.01, tick, now + 10_000_000)
 
     async def measured(scope, receive, send):
-        nonlocal timer
+        nonlocal timer, stream_objects
         if timer is None:
             timer = asyncio.get_running_loop().call_later(0.01, tick, time.monotonic_ns() + 10_000_000)
         if scope["type"] != "http":
@@ -176,6 +205,13 @@ def observe_worker(app, closed):
         start = time.monotonic_ns()
         name = scope["path"].split("/")[1]
         counts[name] += 1
+        if trace_objects and counts[name] == 1:
+            if name == "stream":
+                import tracemalloc
+
+                tracemalloc.start(1)
+            elif name == "cancel":
+                stream_objects = _stream_objects()
 
         async def stamp(message):
             if message["type"] == "http.response.start":
@@ -196,7 +232,10 @@ def observe_worker(app, closed):
             profile.disable()
             profile.dump_stats(path)
         pauses = finish_pauses() if finish_pauses else None
-        return {**counts, "stalls": stalls, "closed": closed, "pauses": pauses}
+        result = {**counts, "stalls": stalls, "closed": closed, "pauses": pauses}
+        if trace_objects:
+            result["stream_objects"] = stream_objects
+        return result
 
     return measured
 

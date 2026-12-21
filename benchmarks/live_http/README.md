@@ -1,5 +1,8 @@
 # Timbal HTTP server with live providers
 
+See [streaming allocations](STREAM_ALLOCATIONS.md) for the comparison of
+full GC frequency, first text and 128 simultaneous model streams.
+
 See [allocation pressure](ALLOCATIONS.md) for the full GC investigation,
 replay memory and repeated 128-stream checks.
 

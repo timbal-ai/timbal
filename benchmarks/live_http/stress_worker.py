@@ -32,7 +32,7 @@ def serve():
             "retention_s": store._retention_secs,
             "jobs": len(jobs),
             "running": sum(not job.done for job in jobs),
-            "events": sum(len(job.events) for job in jobs),
+            "events": sum(job.last_seq - job.forgotten_through for job in jobs),
             "finished_ids": len(store._finished_ids),
             "tasks": len(asyncio.all_tasks()),
             "blocks": sys.getallocatedblocks(),

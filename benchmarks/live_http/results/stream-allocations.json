@@ -1,0 +1,2097 @@
+{
+  "checkpoint": "dc739a77",
+  "runtime": "CPython 3.12.8 arm64 macOS",
+  "concurrency": 128,
+  "interval_s": 0.3,
+  "health_period_ms": 20,
+  "provider_counts_include_four_probes": true,
+  "immediate": {
+    "checkpoint": {
+      "waves": 80,
+      "requests": 10240,
+      "modes": {
+        "cancel": 10240
+      },
+      "hold_all": false,
+      "retention": 10.0,
+      "cooldown": 16.0,
+      "thresholds": [
+        700,
+        10,
+        10
+      ],
+      "generations": {
+        "0": {
+          "collections": 4256,
+          "collected": 672250
+        },
+        "1": {
+          "collections": 386,
+          "collected": 65653
+        },
+        "2": {
+          "collections": 35,
+          "collected": 16827
+        }
+      },
+      "full_gc_ms": 848.768,
+      "full_pauses_ms": {
+        "p50": 23.7263,
+        "p95": 29.0802,
+        "p100": 31.6966
+      },
+      "all_gc_ms": 1671.767,
+      "first_text_ms": {
+        "p50": 218.022,
+        "p95": 313.25,
+        "p100": 453.109
+      },
+      "median_burst_first_p95_ms": 304.716,
+      "median_burst_ms": 350.857,
+      "slow_bursts_over_1_4x_median": [
+        {
+          "wave": 10,
+          "burst_ms": 502.872,
+          "first_text_p95": 446.67,
+          "gc_ms": 34.394
+        }
+      ],
+      "active_seconds": 28.444,
+      "cancel_ms": {
+        "p50": 4.743,
+        "p95": 6.59,
+        "p100": 50.367
+      },
+      "health_samples": 1431,
+      "health_ms": {
+        "p50": 4.607,
+        "p95": 25.643,
+        "p100": 106.053
+      },
+      "scheduler_late_ms": {
+        "p50": 2.683,
+        "p95": 4.676,
+        "p100": 36.077
+      },
+      "loop_lag_ms": {
+        "p50": 2.533,
+        "p95": 11.949,
+        "p100": 102.142
+      },
+      "checks_ge_60ms": 1,
+      "overlaps_full": 0,
+      "peak_mib": 112.86,
+      "idle": {
+        "rss": 110.42,
+        "blocks": 440108,
+        "jobs": 0,
+        "events": 0,
+        "finished_ids": 0,
+        "inflight": 0,
+        "busy": 0,
+        "running": 0,
+        "clients": 0,
+        "upstream": 0,
+        "close_wait": 0,
+        "tasks": 4
+      },
+      "last_drain": {
+        "rss": 110.33,
+        "blocks": 506684,
+        "jobs": 2160,
+        "events": 9720,
+        "finished_ids": 2160,
+        "inflight": 0,
+        "busy": 0,
+        "running": 0,
+        "clients": 2,
+        "upstream": 0,
+        "close_wait": 0,
+        "tasks": 4
+      },
+      "cancel_204": 10240,
+      "provider": {
+        "started": 10244,
+        "active": 0,
+        "peak": 20,
+        "interrupted": 10240,
+        "chunks": 32,
+        "connections": 10242
+      },
+      "failed_io": {}
+    },
+    "candidate": {
+      "waves": 80,
+      "requests": 10240,
+      "modes": {
+        "cancel": 10240
+      },
+      "hold_all": false,
+      "retention": 10.0,
+      "cooldown": 16.0,
+      "thresholds": [
+        700,
+        10,
+        10
+      ],
+      "generations": {
+        "0": {
+          "collections": 3560,
+          "collected": 642476
+        },
+        "1": {
+          "collections": 324,
+          "collected": 78512
+        },
+        "2": {
+          "collections": 30,
+          "collected": 15532
+        }
+      },
+      "full_gc_ms": 729.228,
+      "full_pauses_ms": {
+        "p50": 22.7208,
+        "p95": 36.3615,
+        "p100": 41.974
+      },
+      "all_gc_ms": 1545.721,
+      "first_text_ms": {
+        "p50": 216.186,
+        "p95": 319.309,
+        "p100": 1720.296
+      },
+      "median_burst_first_p95_ms": 299.355,
+      "median_burst_ms": 345.726,
+      "slow_bursts_over_1_4x_median": [
+        {
+          "wave": 66,
+          "burst_ms": 589.855,
+          "first_text_p95": 533.526,
+          "gc_ms": 10.438
+        },
+        {
+          "wave": 73,
+          "burst_ms": 1751.818,
+          "first_text_p95": 1701.449,
+          "gc_ms": 17.294
+        },
+        {
+          "wave": 80,
+          "burst_ms": 718.298,
+          "first_text_p95": 558.936,
+          "gc_ms": 59.086
+        }
+      ],
+      "active_seconds": 30.097,
+      "cancel_ms": {
+        "p50": 4.745,
+        "p95": 7.621,
+        "p100": 1297.847
+      },
+      "health_samples": 1505,
+      "health_ms": {
+        "p50": 4.707,
+        "p95": 33.347,
+        "p100": 1256.228
+      },
+      "scheduler_late_ms": {
+        "p50": 2.906,
+        "p95": 10.916,
+        "p100": 1001.044
+      },
+      "loop_lag_ms": {
+        "p50": 2.535,
+        "p95": 10.703,
+        "p100": 1284.786
+      },
+      "checks_ge_60ms": 24,
+      "overlaps_full": 2,
+      "peak_mib": 97.92,
+      "idle": {
+        "rss": 63.92,
+        "blocks": 420876,
+        "jobs": 0,
+        "events": 0,
+        "finished_ids": 0,
+        "inflight": 0,
+        "busy": 0,
+        "running": 0,
+        "clients": 0,
+        "upstream": 0,
+        "close_wait": 0,
+        "tasks": 4
+      },
+      "last_drain": {
+        "rss": 87.38,
+        "blocks": 493864,
+        "jobs": 1792,
+        "events": 8070,
+        "finished_ids": 1792,
+        "inflight": 0,
+        "busy": 0,
+        "running": 0,
+        "clients": 2,
+        "upstream": 0,
+        "close_wait": 0,
+        "tasks": 4
+      },
+      "cancel_204": 10240,
+      "provider": {
+        "started": 10244,
+        "active": 0,
+        "peak": 25,
+        "interrupted": 10240,
+        "chunks": 32,
+        "connections": 10242
+      },
+      "failed_io": {}
+    }
+  },
+  "immediate_repeat": {
+    "checkpoint": {
+      "waves": 80,
+      "requests": 10240,
+      "modes": {
+        "cancel": 10240
+      },
+      "hold_all": false,
+      "retention": 10.0,
+      "cooldown": 16.0,
+      "thresholds": [
+        700,
+        10,
+        10
+      ],
+      "generations": {
+        "0": {
+          "collections": 4260,
+          "collected": 697151
+        },
+        "1": {
+          "collections": 387,
+          "collected": 46768
+        },
+        "2": {
+          "collections": 35,
+          "collected": 8415
+        }
+      },
+      "full_gc_ms": 996.63,
+      "full_pauses_ms": {
+        "p50": 28.1345,
+        "p95": 34.3937,
+        "p100": 41.4205
+      },
+      "all_gc_ms": 1976.303,
+      "first_text_ms": {
+        "p50": 241.675,
+        "p95": 343.496,
+        "p100": 411.147
+      },
+      "median_burst_first_p95_ms": 334.741,
+      "median_burst_ms": 388.09,
+      "slow_bursts_over_1_4x_median": [],
+      "active_seconds": 31.21,
+      "cancel_ms": {
+        "p50": 5.245,
+        "p95": 7.833,
+        "p100": 96.282
+      },
+      "health_samples": 1557,
+      "health_ms": {
+        "p50": 5.046,
+        "p95": 28.017,
+        "p100": 94.798
+      },
+      "scheduler_late_ms": {
+        "p50": 3.105,
+        "p95": 4.76,
+        "p100": 13.323
+      },
+      "loop_lag_ms": {
+        "p50": 2.765,
+        "p95": 10.479,
+        "p100": 57.945
+      },
+      "checks_ge_60ms": 3,
+      "overlaps_full": 3,
+      "peak_mib": 111.77,
+      "idle": {
+        "rss": 68.44,
+        "blocks": 441288,
+        "jobs": 0,
+        "events": 0,
+        "finished_ids": 0,
+        "inflight": 0,
+        "busy": 0,
+        "running": 0,
+        "clients": 0,
+        "upstream": 0,
+        "close_wait": 0,
+        "tasks": 4
+      },
+      "last_drain": {
+        "rss": 87.78,
+        "blocks": 505435,
+        "jobs": 2048,
+        "events": 9216,
+        "finished_ids": 2048,
+        "inflight": 0,
+        "busy": 0,
+        "running": 0,
+        "clients": 2,
+        "upstream": 0,
+        "close_wait": 0,
+        "tasks": 4
+      },
+      "cancel_204": 10240,
+      "provider": {
+        "started": 10244,
+        "active": 0,
+        "peak": 26,
+        "interrupted": 10240,
+        "chunks": 32,
+        "connections": 10242
+      },
+      "failed_io": {}
+    },
+    "candidate": {
+      "waves": 80,
+      "requests": 10240,
+      "modes": {
+        "cancel": 10240
+      },
+      "hold_all": false,
+      "retention": 10.0,
+      "cooldown": 16.0,
+      "thresholds": [
+        700,
+        10,
+        10
+      ],
+      "generations": {
+        "0": {
+          "collections": 3547,
+          "collected": 629571
+        },
+        "1": {
+          "collections": 323,
+          "collected": 84257
+        },
+        "2": {
+          "collections": 30,
+          "collected": 33377
+        }
+      },
+      "full_gc_ms": 808.409,
+      "full_pauses_ms": {
+        "p50": 25.9495,
+        "p95": 34.6767,
+        "p100": 46.2015
+      },
+      "all_gc_ms": 1733.785,
+      "first_text_ms": {
+        "p50": 235.727,
+        "p95": 342.85,
+        "p100": 662.876
+      },
+      "median_burst_first_p95_ms": 320.186,
+      "median_burst_ms": 371.819,
+      "slow_bursts_over_1_4x_median": [
+        {
+          "wave": 1,
+          "burst_ms": 705.52,
+          "first_text_p95": 656.16,
+          "gc_ms": 62.267
+        }
+      ],
+      "active_seconds": 30.79,
+      "cancel_ms": {
+        "p50": 5.163,
+        "p95": 7.975,
+        "p100": 75.293
+      },
+      "health_samples": 1540,
+      "health_ms": {
+        "p50": 4.993,
+        "p95": 25.444,
+        "p100": 204.253
+      },
+      "scheduler_late_ms": {
+        "p50": 2.78,
+        "p95": 4.642,
+        "p100": 12.629
+      },
+      "loop_lag_ms": {
+        "p50": 2.77,
+        "p95": 10.152,
+        "p100": 139.786
+      },
+      "checks_ge_60ms": 9,
+      "overlaps_full": 8,
+      "peak_mib": 89.19,
+      "idle": {
+        "rss": 84.73,
+        "blocks": 419193,
+        "jobs": 0,
+        "events": 0,
+        "finished_ids": 0,
+        "inflight": 0,
+        "busy": 0,
+        "running": 0,
+        "clients": 0,
+        "upstream": 0,
+        "close_wait": 0,
+        "tasks": 4
+      },
+      "last_drain": {
+        "rss": 86.86,
+        "blocks": 496355,
+        "jobs": 2138,
+        "events": 9621,
+        "finished_ids": 2138,
+        "inflight": 0,
+        "busy": 0,
+        "running": 0,
+        "clients": 2,
+        "upstream": 0,
+        "close_wait": 0,
+        "tasks": 4
+      },
+      "cancel_204": 10240,
+      "provider": {
+        "started": 10244,
+        "active": 0,
+        "peak": 26,
+        "interrupted": 10240,
+        "chunks": 32,
+        "connections": 10242
+      },
+      "failed_io": {}
+    }
+  },
+  "synchronized": {
+    "checkpoint": {
+      "waves": 40,
+      "requests": 5120,
+      "modes": {
+        "cancel": 5120
+      },
+      "hold_all": true,
+      "retention": 10.0,
+      "cooldown": 16.0,
+      "thresholds": [
+        700,
+        10,
+        10
+      ],
+      "generations": {
+        "0": {
+          "collections": 3391,
+          "collected": 686
+        },
+        "1": {
+          "collections": 308,
+          "collected": 30015
+        },
+        "2": {
+          "collections": 28,
+          "collected": 222404
+        }
+      },
+      "full_gc_ms": 1032.19,
+      "full_pauses_ms": {
+        "p50": 36.7923,
+        "p95": 45.7865,
+        "p100": 55.5492
+      },
+      "all_gc_ms": 1925.454,
+      "first_text_ms": {
+        "p50": 206.164,
+        "p95": 295.751,
+        "p100": 716.321
+      },
+      "median_burst_first_p95_ms": 260.321,
+      "median_burst_ms": 444.434,
+      "slow_bursts_over_1_4x_median": [
+        {
+          "wave": 10,
+          "burst_ms": 1076.81,
+          "first_text_p95": 711.354,
+          "gc_ms": 163.33
+        }
+      ],
+      "active_seconds": 18.623,
+      "cancel_ms": {
+        "p50": 59.614,
+        "p95": 101.146,
+        "p100": 207.078
+      },
+      "health_samples": 930,
+      "health_ms": {
+        "p50": 4.423,
+        "p95": 42.908,
+        "p100": 116.587
+      },
+      "scheduler_late_ms": {
+        "p50": 2.921,
+        "p95": 4.854,
+        "p100": 53.552
+      },
+      "loop_lag_ms": {
+        "p50": 1.812,
+        "p95": 19.746,
+        "p100": 92.778
+      },
+      "checks_ge_60ms": 15,
+      "overlaps_full": 5,
+      "peak_mib": 115.22,
+      "idle": {
+        "rss": 72.23,
+        "blocks": 434411,
+        "jobs": 0,
+        "events": 0,
+        "finished_ids": 0,
+        "inflight": 0,
+        "busy": 0,
+        "running": 0,
+        "clients": 0,
+        "upstream": 0,
+        "close_wait": 0,
+        "tasks": 4
+      },
+      "last_drain": {
+        "rss": 93.09,
+        "blocks": 511530,
+        "jobs": 1920,
+        "events": 10271,
+        "finished_ids": 1920,
+        "inflight": 0,
+        "busy": 0,
+        "running": 0,
+        "clients": 2,
+        "upstream": 0,
+        "close_wait": 0,
+        "tasks": 4
+      },
+      "cancel_204": 5120,
+      "provider": {
+        "started": 5124,
+        "active": 0,
+        "peak": 128,
+        "interrupted": 5120,
+        "chunks": 32,
+        "connections": 5122
+      },
+      "failed_io": {}
+    },
+    "candidate": {
+      "waves": 40,
+      "requests": 5120,
+      "modes": {
+        "cancel": 5120
+      },
+      "hold_all": true,
+      "retention": 10.0,
+      "cooldown": 16.0,
+      "thresholds": [
+        700,
+        10,
+        10
+      ],
+      "generations": {
+        "0": {
+          "collections": 3010,
+          "collected": 896
+        },
+        "1": {
+          "collections": 274,
+          "collected": 35228
+        },
+        "2": {
+          "collections": 25,
+          "collected": 217927
+        }
+      },
+      "full_gc_ms": 799.28,
+      "full_pauses_ms": {
+        "p50": 30.6747,
+        "p95": 43.3832,
+        "p100": 58.0854
+      },
+      "all_gc_ms": 1449.102,
+      "first_text_ms": {
+        "p50": 183.849,
+        "p95": 252.435,
+        "p100": 316.547
+      },
+      "median_burst_first_p95_ms": 234.505,
+      "median_burst_ms": 396.695,
+      "slow_bursts_over_1_4x_median": [],
+      "active_seconds": 16.06,
+      "cancel_ms": {
+        "p50": 52.948,
+        "p95": 77.911,
+        "p100": 100.829
+      },
+      "health_samples": 804,
+      "health_ms": {
+        "p50": 3.516,
+        "p95": 30.504,
+        "p100": 70.581
+      },
+      "scheduler_late_ms": {
+        "p50": 2.464,
+        "p95": 4.812,
+        "p100": 5.793
+      },
+      "loop_lag_ms": {
+        "p50": 1.615,
+        "p95": 17.035,
+        "p100": 60.666
+      },
+      "checks_ge_60ms": 4,
+      "overlaps_full": 4,
+      "peak_mib": 104.2,
+      "idle": {
+        "rss": 72.38,
+        "blocks": 413937,
+        "jobs": 0,
+        "events": 0,
+        "finished_ids": 0,
+        "inflight": 0,
+        "busy": 0,
+        "running": 0,
+        "clients": 0,
+        "upstream": 0,
+        "close_wait": 0,
+        "tasks": 4
+      },
+      "last_drain": {
+        "rss": 99.8,
+        "blocks": 481978,
+        "jobs": 2048,
+        "events": 10783,
+        "finished_ids": 2048,
+        "inflight": 0,
+        "busy": 0,
+        "running": 0,
+        "clients": 2,
+        "upstream": 0,
+        "close_wait": 0,
+        "tasks": 4
+      },
+      "cancel_204": 5120,
+      "provider": {
+        "started": 5124,
+        "active": 0,
+        "peak": 128,
+        "interrupted": 5120,
+        "chunks": 32,
+        "connections": 5122
+      },
+      "failed_io": {}
+    }
+  },
+  "complete": {
+    "checkpoint": {
+      "waves": 16,
+      "requests": 2048,
+      "modes": {
+        "stream": 2048
+      },
+      "hold_all": false,
+      "retention": 10.0,
+      "cooldown": 16.0,
+      "thresholds": [
+        700,
+        10,
+        10
+      ],
+      "generations": {
+        "0": {
+          "collections": 1382,
+          "collected": 10078
+        },
+        "1": {
+          "collections": 125,
+          "collected": 8823
+        },
+        "2": {
+          "collections": 12,
+          "collected": 27650
+        }
+      },
+      "full_gc_ms": 365.487,
+      "full_pauses_ms": {
+        "p50": 29.7482,
+        "p95": 43.6171,
+        "p100": 43.6171
+      },
+      "all_gc_ms": 835.913,
+      "first_text_ms": {
+        "p50": 605.214,
+        "p95": 1709.013,
+        "p100": 1900.132
+      },
+      "median_burst_first_p95_ms": 1560.341,
+      "median_burst_ms": 2161.697,
+      "slow_bursts_over_1_4x_median": [],
+      "active_seconds": 32.204,
+      "cancel_ms": {},
+      "health_samples": 1610,
+      "health_ms": {
+        "p50": 19.807,
+        "p95": 44.574,
+        "p100": 130.166
+      },
+      "scheduler_late_ms": {
+        "p50": 2.825,
+        "p95": 4.718,
+        "p100": 59.258
+      },
+      "loop_lag_ms": {
+        "p50": 6.237,
+        "p95": 22.902,
+        "p100": 105.224
+      },
+      "checks_ge_60ms": 33,
+      "overlaps_full": 10,
+      "peak_mib": 121.42,
+      "idle": {
+        "rss": 107.48,
+        "blocks": 402552,
+        "jobs": 0,
+        "events": 0,
+        "finished_ids": 0,
+        "inflight": 0,
+        "busy": 0,
+        "running": 0,
+        "clients": 0,
+        "upstream": 0,
+        "close_wait": 0,
+        "tasks": 4
+      },
+      "last_drain": {
+        "rss": 107.58,
+        "blocks": 571698,
+        "jobs": 684,
+        "events": 48221,
+        "finished_ids": 684,
+        "inflight": 0,
+        "busy": 0,
+        "running": 0,
+        "clients": 2,
+        "upstream": 108,
+        "close_wait": 0,
+        "tasks": 4
+      },
+      "cancel_204": 0,
+      "provider": {
+        "started": 2052,
+        "active": 0,
+        "peak": 122,
+        "interrupted": 0,
+        "chunks": 64,
+        "connections": 393
+      },
+      "failed_io": {}
+    },
+    "candidate": {
+      "waves": 16,
+      "requests": 2048,
+      "modes": {
+        "stream": 2048
+      },
+      "hold_all": false,
+      "retention": 10.0,
+      "cooldown": 16.0,
+      "thresholds": [
+        700,
+        10,
+        10
+      ],
+      "generations": {
+        "0": {
+          "collections": 1165,
+          "collected": 11132
+        },
+        "1": {
+          "collections": 106,
+          "collected": 9348
+        },
+        "2": {
+          "collections": 10,
+          "collected": 27025
+        }
+      },
+      "full_gc_ms": 264.107,
+      "full_pauses_ms": {
+        "p50": 27.2426,
+        "p95": 30.249,
+        "p100": 30.249
+      },
+      "all_gc_ms": 699.691,
+      "first_text_ms": {
+        "p50": 589.896,
+        "p95": 1615.005,
+        "p100": 1890.046
+      },
+      "median_burst_first_p95_ms": 1590.582,
+      "median_burst_ms": 2195.417,
+      "slow_bursts_over_1_4x_median": [],
+      "active_seconds": 31.748,
+      "cancel_ms": {},
+      "health_samples": 1588,
+      "health_ms": {
+        "p50": 19.293,
+        "p95": 39.6,
+        "p100": 171.738
+      },
+      "scheduler_late_ms": {
+        "p50": 2.519,
+        "p95": 4.822,
+        "p100": 57.681
+      },
+      "loop_lag_ms": {
+        "p50": 6.151,
+        "p95": 22.069,
+        "p100": 152.75
+      },
+      "checks_ge_60ms": 11,
+      "overlaps_full": 3,
+      "peak_mib": 115.05,
+      "idle": {
+        "rss": 104.58,
+        "blocks": 401722,
+        "jobs": 0,
+        "events": 0,
+        "finished_ids": 0,
+        "inflight": 0,
+        "busy": 0,
+        "running": 0,
+        "clients": 0,
+        "upstream": 0,
+        "close_wait": 0,
+        "tasks": 4
+      },
+      "last_drain": {
+        "rss": 104.44,
+        "blocks": 521843,
+        "jobs": 671,
+        "events": 47305,
+        "finished_ids": 671,
+        "inflight": 0,
+        "busy": 0,
+        "running": 0,
+        "clients": 2,
+        "upstream": 110,
+        "close_wait": 0,
+        "tasks": 4
+      },
+      "cancel_204": 0,
+      "provider": {
+        "started": 2052,
+        "active": 0,
+        "peak": 128,
+        "interrupted": 0,
+        "chunks": 64,
+        "connections": 387
+      },
+      "failed_io": {}
+    }
+  },
+  "mixed": {
+    "checkpoint": {
+      "waves": 10,
+      "requests": 1280,
+      "modes": {
+        "run": 320,
+        "stream": 480,
+        "cancel": 320,
+        "drop": 160
+      },
+      "hold_all": false,
+      "retention": 10.0,
+      "cooldown": 16.0,
+      "thresholds": [
+        700,
+        10,
+        10
+      ],
+      "generations": {
+        "0": {
+          "collections": 733,
+          "collected": 45831
+        },
+        "1": {
+          "collections": 66,
+          "collected": 22183
+        },
+        "2": {
+          "collections": 6,
+          "collected": 10558
+        }
+      },
+      "full_gc_ms": 160.172,
+      "full_pauses_ms": {
+        "p50": 20.932,
+        "p95": 46.8492,
+        "p100": 46.8492
+      },
+      "all_gc_ms": 350.695,
+      "first_text_ms": {
+        "p50": 429.572,
+        "p95": 796.204,
+        "p100": 929.407
+      },
+      "median_burst_first_p95_ms": 773.135,
+      "median_burst_ms": 1100.636,
+      "slow_bursts_over_1_4x_median": [],
+      "active_seconds": 11.183,
+      "cancel_ms": {
+        "p50": 24.889,
+        "p95": 39.913,
+        "p100": 56.031
+      },
+      "health_samples": 559,
+      "health_ms": {
+        "p50": 10.015,
+        "p95": 29.79,
+        "p100": 91.956
+      },
+      "scheduler_late_ms": {
+        "p50": 2.72,
+        "p95": 4.873,
+        "p100": 13.067
+      },
+      "loop_lag_ms": {
+        "p50": 4.058,
+        "p95": 13.807,
+        "p100": 78.893
+      },
+      "checks_ge_60ms": 4,
+      "overlaps_full": 4,
+      "peak_mib": 120.38,
+      "idle": {
+        "rss": 99.05,
+        "blocks": 408285,
+        "jobs": 0,
+        "events": 0,
+        "finished_ids": 0,
+        "inflight": 0,
+        "busy": 0,
+        "running": 0,
+        "clients": 0,
+        "upstream": 0,
+        "close_wait": 0,
+        "tasks": 4
+      },
+      "last_drain": {
+        "rss": 99.89,
+        "blocks": 471272,
+        "jobs": 773,
+        "events": 21057,
+        "finished_ids": 1030,
+        "inflight": 0,
+        "busy": 0,
+        "running": 0,
+        "clients": 2,
+        "upstream": 47,
+        "close_wait": 0,
+        "tasks": 4
+      },
+      "cancel_204": 320,
+      "provider": {
+        "started": 1284,
+        "active": 0,
+        "peak": 72,
+        "interrupted": 320,
+        "chunks": 32,
+        "connections": 369
+      },
+      "failed_io": {}
+    },
+    "candidate": {
+      "waves": 10,
+      "requests": 1280,
+      "modes": {
+        "run": 320,
+        "stream": 480,
+        "cancel": 320,
+        "drop": 160
+      },
+      "hold_all": false,
+      "retention": 10.0,
+      "cooldown": 16.0,
+      "thresholds": [
+        700,
+        10,
+        10
+      ],
+      "generations": {
+        "0": {
+          "collections": 608,
+          "collected": 19024
+        },
+        "1": {
+          "collections": 56,
+          "collected": 7791
+        },
+        "2": {
+          "collections": 5,
+          "collected": 11434
+        }
+      },
+      "full_gc_ms": 107.783,
+      "full_pauses_ms": {
+        "p50": 22.4246,
+        "p95": 23.1995,
+        "p100": 23.1995
+      },
+      "all_gc_ms": 249.462,
+      "first_text_ms": {
+        "p50": 420.73,
+        "p95": 768.123,
+        "p100": 932.368
+      },
+      "median_burst_first_p95_ms": 752.844,
+      "median_burst_ms": 1111.579,
+      "slow_bursts_over_1_4x_median": [],
+      "active_seconds": 11.184,
+      "cancel_ms": {
+        "p50": 25.096,
+        "p95": 36.894,
+        "p100": 52.89
+      },
+      "health_samples": 560,
+      "health_ms": {
+        "p50": 9.978,
+        "p95": 23.583,
+        "p100": 69.617
+      },
+      "scheduler_late_ms": {
+        "p50": 2.387,
+        "p95": 4.785,
+        "p100": 37.904
+      },
+      "loop_lag_ms": {
+        "p50": 4.169,
+        "p95": 12.776,
+        "p100": 59.683
+      },
+      "checks_ge_60ms": 4,
+      "overlaps_full": 3,
+      "peak_mib": 102.84,
+      "idle": {
+        "rss": 90.72,
+        "blocks": 387045,
+        "jobs": 0,
+        "events": 0,
+        "finished_ids": 0,
+        "inflight": 0,
+        "busy": 0,
+        "running": 0,
+        "clients": 0,
+        "upstream": 0,
+        "close_wait": 0,
+        "tasks": 4
+      },
+      "last_drain": {
+        "rss": 90.88,
+        "blocks": 431518,
+        "jobs": 771,
+        "events": 20978,
+        "finished_ids": 1028,
+        "inflight": 0,
+        "busy": 0,
+        "running": 0,
+        "clients": 2,
+        "upstream": 50,
+        "close_wait": 0,
+        "tasks": 4
+      },
+      "cancel_204": 320,
+      "provider": {
+        "started": 1284,
+        "active": 0,
+        "peak": 72,
+        "interrupted": 320,
+        "chunks": 32,
+        "connections": 372
+      },
+      "failed_io": {}
+    }
+  },
+  "checkpoint_inflight": {
+    "tracked_with_trace": 63320,
+    "types": {
+      "cell": 6208,
+      "ReferenceType": 4225,
+      "method": 4187,
+      "coroutine": 4161,
+      "list": 4123,
+      "async_generator": 3328,
+      "tuple": 3303,
+      "dict": 3275,
+      "async_generator_asend": 2774,
+      "function": 2061,
+      "deque": 1782,
+      "set": 1677,
+      "Context": 1287,
+      "_GeneratorContextManager": 896,
+      "generator": 896,
+      "Event": 783,
+      "hamt_bitmap_node": 574,
+      "builtin_function_or_method": 533,
+      "_AsyncGeneratorContextManager": 512,
+      "Request": 512,
+      "Headers": 512,
+      "TimerHandle": 484,
+      "AsyncExitStack": 423,
+      "Future": 385,
+      "Task": 384,
+      "TaskState": 384,
+      "GenericAlias": 384,
+      "hamt": 351,
+      "FutureIter": 327,
+      "AnthropicEvent": 320,
+      "Handle": 263,
+      "SelectorKey": 262,
+      "TransportSocket": 260,
+      "KeyedRef": 260,
+      "socket": 260,
+      "_SelectorSocketTransport": 260,
+      "Connection": 260,
+      "ConnectionState": 260,
+      "ReceiveBuffer": 260,
+      "CancelScope": 256
+    },
+    "sites": [
+      {
+        "file": "python3.12/_weakrefset.py",
+        "line": 88,
+        "type": "ReferenceType",
+        "count": 3712
+      },
+      {
+        "file": "timbal/core/runnable.py",
+        "line": 1385,
+        "type": "cell",
+        "count": 1280
+      },
+      {
+        "file": "python3.12/contextlib.py",
+        "line": 301,
+        "type": "_GeneratorContextManager",
+        "count": 896
+      },
+      {
+        "file": "python3.12/contextlib.py",
+        "line": 105,
+        "type": "generator",
+        "count": 896
+      },
+      {
+        "file": "fastapi/routing.py",
+        "line": 130,
+        "type": "cell",
+        "count": 768
+      },
+      {
+        "file": "middleware/exceptions.py",
+        "line": 63,
+        "type": "cell",
+        "count": 768
+      },
+      {
+        "file": "asyncio/events.py",
+        "line": 38,
+        "type": "Context",
+        "count": 683
+      },
+      {
+        "file": "asyncio/locks.py",
+        "line": 167,
+        "type": "deque",
+        "count": 655
+      },
+      {
+        "file": "python3.12/contextlib.py",
+        "line": 334,
+        "type": "_AsyncGeneratorContextManager",
+        "count": 512
+      },
+      {
+        "file": "python3.12/contextlib.py",
+        "line": 105,
+        "type": "async_generator",
+        "count": 512
+      },
+      {
+        "file": "timbal/core/runnable.py",
+        "line": 2027,
+        "type": "cell",
+        "count": 512
+      },
+      {
+        "file": "timbal/core/tool.py",
+        "line": 238,
+        "type": "cell",
+        "count": 512
+      },
+      {
+        "file": "asyncio/base_events.py",
+        "line": 777,
+        "type": "TimerHandle",
+        "count": 484
+      },
+      {
+        "file": "timbal/state/__init__.py",
+        "line": 186,
+        "type": "hamt_bitmap_node",
+        "count": 434
+      },
+      {
+        "file": "python3.12/contextlib.py",
+        "line": 482,
+        "type": "deque",
+        "count": 423
+      },
+      {
+        "file": "asyncio/events.py",
+        "line": 88,
+        "type": "builtin_function_or_method",
+        "count": 386
+      },
+      {
+        "file": "asyncio/base_events.py",
+        "line": 448,
+        "type": "Future",
+        "count": 385
+      },
+      {
+        "file": "asyncio/base_events.py",
+        "line": 457,
+        "type": "Task",
+        "count": 384
+      },
+      {
+        "file": "middleware/proxy_headers.py",
+        "line": 60,
+        "type": "cell",
+        "count": 384
+      },
+      {
+        "file": "python3.12/weakref.py",
+        "line": 428,
+        "type": "ReferenceType",
+        "count": 384
+      },
+      {
+        "file": "timbal/server/http.py",
+        "line": 310,
+        "type": "cell",
+        "count": 384
+      },
+      {
+        "file": "_backends/_asyncio.py",
+        "line": 904,
+        "type": "cell",
+        "count": 384
+      },
+      {
+        "file": "timbal/collectors/base.py",
+        "line": 85,
+        "type": "async_generator_asend",
+        "count": 374
+      },
+      {
+        "file": "timbal/core/llm/router.py",
+        "line": 213,
+        "type": "tuple",
+        "count": 362
+      },
+      {
+        "file": "timbal/core/llm/router.py",
+        "line": 201,
+        "type": "tuple",
+        "count": 359
+      },
+      {
+        "file": "json/decoder.py",
+        "line": 354,
+        "type": "AnthropicEvent",
+        "count": 320
+      },
+      {
+        "file": "asyncio/base_events.py",
+        "line": 457,
+        "type": "Context",
+        "count": 302
+      },
+      {
+        "file": "starlette/datastructures.py",
+        "line": 524,
+        "type": "list",
+        "count": 269
+      },
+      {
+        "file": "h11/_state.py",
+        "line": 290,
+        "type": "set",
+        "count": 269
+      },
+      {
+        "file": "asyncio/selector_events.py",
+        "line": 280,
+        "type": "Handle",
+        "count": 262
+      }
+    ]
+  },
+  "candidate_inflight": {
+    "tracked_with_trace": 55555,
+    "types": {
+      "list": 4171,
+      "coroutine": 4078,
+      "ReferenceType": 4014,
+      "method": 3968,
+      "async_generator": 3328,
+      "dict": 3262,
+      "cell": 3136,
+      "async_generator_asend": 2774,
+      "deque": 1815,
+      "tuple": 1627,
+      "set": 1419,
+      "Context": 1329,
+      "function": 1163,
+      "Event": 824,
+      "_GeneratorContextManager": 768,
+      "generator": 768,
+      "builtin_function_or_method": 578,
+      "Headers": 512,
+      "Request": 512,
+      "_AsyncGeneratorContextManager": 512,
+      "Task": 429,
+      "AsyncExitStack": 417,
+      "Future": 385,
+      "TimerHandle": 372,
+      "FutureIter": 338,
+      "AnthropicEvent": 320,
+      "Handle": 308,
+      "hamt": 305,
+      "hamt_bitmap_node": 305,
+      "SelectorKey": 260,
+      "KeyedRef": 258,
+      "Connection": 258,
+      "ConnectionState": 258,
+      "ReceiveBuffer": 258,
+      "_SelectorSocketTransport": 258,
+      "socket": 258,
+      "TransportSocket": 258,
+      "Trace": 256,
+      "TimbalCollector": 256,
+      "Span": 256
+    },
+    "sites": [
+      {
+        "file": "python3.12/_weakrefset.py",
+        "line": 88,
+        "type": "ReferenceType",
+        "count": 3757
+      },
+      {
+        "file": "middleware/exceptions.py",
+        "line": 63,
+        "type": "cell",
+        "count": 768
+      },
+      {
+        "file": "fastapi/routing.py",
+        "line": 130,
+        "type": "cell",
+        "count": 768
+      },
+      {
+        "file": "python3.12/contextlib.py",
+        "line": 301,
+        "type": "_GeneratorContextManager",
+        "count": 768
+      },
+      {
+        "file": "python3.12/contextlib.py",
+        "line": 105,
+        "type": "generator",
+        "count": 768
+      },
+      {
+        "file": "asyncio/locks.py",
+        "line": 167,
+        "type": "deque",
+        "count": 696
+      },
+      {
+        "file": "asyncio/events.py",
+        "line": 38,
+        "type": "Context",
+        "count": 593
+      },
+      {
+        "file": "python3.12/contextlib.py",
+        "line": 334,
+        "type": "_AsyncGeneratorContextManager",
+        "count": 512
+      },
+      {
+        "file": "python3.12/contextlib.py",
+        "line": 105,
+        "type": "async_generator",
+        "count": 512
+      },
+      {
+        "file": "asyncio/base_events.py",
+        "line": 457,
+        "type": "Task",
+        "count": 429
+      },
+      {
+        "file": "python3.12/contextlib.py",
+        "line": 482,
+        "type": "deque",
+        "count": 417
+      },
+      {
+        "file": "asyncio/events.py",
+        "line": 88,
+        "type": "builtin_function_or_method",
+        "count": 386
+      },
+      {
+        "file": "asyncio/base_events.py",
+        "line": 448,
+        "type": "Future",
+        "count": 385
+      },
+      {
+        "file": "middleware/proxy_headers.py",
+        "line": 60,
+        "type": "cell",
+        "count": 384
+      },
+      {
+        "file": "timbal/server/http.py",
+        "line": 375,
+        "type": "cell",
+        "count": 384
+      },
+      {
+        "file": "timbal/collectors/base.py",
+        "line": 85,
+        "type": "async_generator_asend",
+        "count": 381
+      },
+      {
+        "file": "asyncio/base_events.py",
+        "line": 777,
+        "type": "TimerHandle",
+        "count": 372
+      },
+      {
+        "file": "asyncio/base_events.py",
+        "line": 457,
+        "type": "Context",
+        "count": 368
+      },
+      {
+        "file": "json/decoder.py",
+        "line": 354,
+        "type": "AnthropicEvent",
+        "count": 320
+      },
+      {
+        "file": "starlette/datastructures.py",
+        "line": 524,
+        "type": "list",
+        "count": 267
+      },
+      {
+        "file": "h11/_state.py",
+        "line": 290,
+        "type": "set",
+        "count": 267
+      },
+      {
+        "file": "<string>",
+        "line": 1,
+        "type": "SelectorKey",
+        "count": 260
+      },
+      {
+        "file": "asyncio/selector_events.py",
+        "line": 280,
+        "type": "Handle",
+        "count": 260
+      },
+      {
+        "file": "asyncio/selector_events.py",
+        "line": 285,
+        "type": "tuple",
+        "count": 259
+      },
+      {
+        "file": "python3.12/weakref.py",
+        "line": 348,
+        "type": "KeyedRef",
+        "count": 258
+      },
+      {
+        "file": "h11/_connection.py",
+        "line": 182,
+        "type": "ConnectionState",
+        "count": 258
+      },
+      {
+        "file": "h11/_connection.py",
+        "line": 190,
+        "type": "ReceiveBuffer",
+        "count": 258
+      },
+      {
+        "file": "asyncio/selector_events.py",
+        "line": 72,
+        "type": "_SelectorSocketTransport",
+        "count": 258
+      },
+      {
+        "file": "asyncio/selector_events.py",
+        "line": 965,
+        "type": "method",
+        "count": 258
+      },
+      {
+        "file": "asyncio/selector_events.py",
+        "line": 798,
+        "type": "deque",
+        "count": 258
+      }
+    ]
+  },
+  "pilots": {
+    "t1_clean7": {
+      "requests": 1536,
+      "generations": {
+        "0": {
+          "collections": 1031,
+          "collected": 448
+        },
+        "1": {
+          "collections": 93,
+          "collected": 5168
+        },
+        "2": {
+          "collections": 9,
+          "collected": 66379
+        }
+      },
+      "full_gc_ms": 250.11,
+      "first_text_ms": {
+        "p50": 179.025,
+        "p95": 236.892,
+        "p100": 256.854
+      },
+      "health_ms": {
+        "p50": 3.287,
+        "p95": 30.006,
+        "p100": 44.072
+      },
+      "median_burst_ms": 380.92,
+      "idle": {
+        "rss": 120.5,
+        "blocks": 422760,
+        "jobs": 1536,
+        "events": 7865,
+        "finished_ids": 1538,
+        "inflight": 0,
+        "busy": 0,
+        "running": 0,
+        "clients": 2,
+        "upstream": 0,
+        "close_wait": 0,
+        "tasks": 4
+      }
+    },
+    "t1_tcore": {
+      "requests": 1536,
+      "generations": {
+        "0": {
+          "collections": 974,
+          "collected": 616
+        },
+        "1": {
+          "collections": 88,
+          "collected": 6525
+        },
+        "2": {
+          "collections": 8,
+          "collected": 58410
+        }
+      },
+      "full_gc_ms": 210.579,
+      "first_text_ms": {
+        "p50": 177.63,
+        "p95": 231.53,
+        "p100": 242.137
+      },
+      "health_ms": {
+        "p50": 3.333,
+        "p95": 29.278,
+        "p100": 57.24
+      },
+      "median_burst_ms": 389.38,
+      "idle": {
+        "rss": 122.03,
+        "blocks": 442572,
+        "jobs": 1536,
+        "events": 7877,
+        "finished_ids": 1538,
+        "inflight": 0,
+        "busy": 0,
+        "running": 0,
+        "clients": 2,
+        "upstream": 0,
+        "close_wait": 0,
+        "tasks": 4
+      }
+    },
+    "t1_ttask": {
+      "requests": 1536,
+      "generations": {
+        "0": {
+          "collections": 926,
+          "collected": 672
+        },
+        "1": {
+          "collections": 84,
+          "collected": 8645
+        },
+        "2": {
+          "collections": 8,
+          "collected": 61218
+        }
+      },
+      "full_gc_ms": 226.14,
+      "first_text_ms": {
+        "p50": 179.676,
+        "p95": 244.508,
+        "p100": 292.357
+      },
+      "health_ms": {
+        "p50": 3.498,
+        "p95": 31.327,
+        "p100": 48.609
+      },
+      "median_burst_ms": 387.273,
+      "idle": {
+        "rss": 119.55,
+        "blocks": 421881,
+        "jobs": 1536,
+        "events": 7952,
+        "finished_ids": 1538,
+        "inflight": 0,
+        "busy": 0,
+        "running": 0,
+        "clients": 2,
+        "upstream": 0,
+        "close_wait": 0,
+        "tasks": 4
+      }
+    },
+    "t1_ttransport": {
+      "requests": 1536,
+      "generations": {
+        "0": {
+          "collections": 914,
+          "collected": 294
+        },
+        "1": {
+          "collections": 83,
+          "collected": 7725
+        },
+        "2": {
+          "collections": 8,
+          "collected": 64205
+        }
+      },
+      "full_gc_ms": 227.748,
+      "first_text_ms": {
+        "p50": 182.036,
+        "p95": 246.255,
+        "p100": 258.385
+      },
+      "health_ms": {
+        "p50": 3.288,
+        "p95": 29.483,
+        "p100": 52.878
+      },
+      "median_burst_ms": 399.069,
+      "idle": {
+        "rss": 114.69,
+        "blocks": 421962,
+        "jobs": 1536,
+        "events": 7981,
+        "finished_ids": 1538,
+        "inflight": 0,
+        "busy": 0,
+        "running": 0,
+        "clients": 2,
+        "upstream": 0,
+        "close_wait": 0,
+        "tasks": 4
+      }
+    },
+    "t2_clean7": {
+      "requests": 2560,
+      "generations": {
+        "0": {
+          "collections": 1090,
+          "collected": 157678
+        },
+        "1": {
+          "collections": 99,
+          "collected": 11860
+        },
+        "2": {
+          "collections": 9,
+          "collected": 11737
+        }
+      },
+      "full_gc_ms": 282.593,
+      "first_text_ms": {
+        "p50": 224.964,
+        "p95": 324.563,
+        "p100": 403.204
+      },
+      "health_ms": {
+        "p50": 4.597,
+        "p95": 27.192,
+        "p100": 77.734
+      },
+      "median_burst_ms": 354.509,
+      "idle": {
+        "rss": 95.33,
+        "blocks": 446584,
+        "jobs": 2560,
+        "events": 11520,
+        "finished_ids": 2562,
+        "inflight": 0,
+        "busy": 0,
+        "running": 0,
+        "clients": 2,
+        "upstream": 0,
+        "close_wait": 0,
+        "tasks": 4
+      }
+    },
+    "t2_tcore": {
+      "requests": 2560,
+      "generations": {
+        "0": {
+          "collections": 982,
+          "collected": 149466
+        },
+        "1": {
+          "collections": 89,
+          "collected": 30887
+        },
+        "2": {
+          "collections": 8,
+          "collected": 2030
+        }
+      },
+      "full_gc_ms": 193.251,
+      "first_text_ms": {
+        "p50": 231.584,
+        "p95": 341.993,
+        "p100": 465.349
+      },
+      "health_ms": {
+        "p50": 4.741,
+        "p95": 26.608,
+        "p100": 50.61
+      },
+      "median_burst_ms": 361.814,
+      "idle": {
+        "rss": 96.23,
+        "blocks": 445896,
+        "jobs": 2560,
+        "events": 11520,
+        "finished_ids": 2562,
+        "inflight": 0,
+        "busy": 0,
+        "running": 0,
+        "clients": 2,
+        "upstream": 0,
+        "close_wait": 0,
+        "tasks": 4
+      }
+    },
+    "t2_tselect": {
+      "requests": 2560,
+      "generations": {
+        "0": {
+          "collections": 905,
+          "collected": 165125
+        },
+        "1": {
+          "collections": 82,
+          "collected": 2270
+        },
+        "2": {
+          "collections": 8,
+          "collected": 12982
+        }
+      },
+      "full_gc_ms": 179.369,
+      "first_text_ms": {
+        "p50": 219.726,
+        "p95": 318.991,
+        "p100": 397.918
+      },
+      "health_ms": {
+        "p50": 4.905,
+        "p95": 22.747,
+        "p100": 43.742
+      },
+      "median_burst_ms": 360.077,
+      "idle": {
+        "rss": 93.48,
+        "blocks": 445314,
+        "jobs": 2560,
+        "events": 11520,
+        "finished_ids": 2562,
+        "inflight": 0,
+        "busy": 0,
+        "running": 0,
+        "clients": 2,
+        "upstream": 0,
+        "close_wait": 0,
+        "tasks": 4
+      }
+    },
+    "ts8_clean7": {
+      "requests": 1024,
+      "generations": {
+        "0": {
+          "collections": 740,
+          "collected": 2219
+        },
+        "1": {
+          "collections": 67,
+          "collected": 3445
+        },
+        "2": {
+          "collections": 6,
+          "collected": 12500
+        }
+      },
+      "full_gc_ms": 156.297,
+      "first_text_ms": {
+        "p50": 531.205,
+        "p95": 1569.147,
+        "p100": 2104.727
+      },
+      "health_ms": {
+        "p50": 17.839,
+        "p95": 79.184,
+        "p100": 612.618
+      },
+      "median_burst_ms": 2059.258,
+      "idle": {
+        "rss": 102.44,
+        "blocks": 631064,
+        "jobs": 1024,
+        "events": 72192,
+        "finished_ids": 1026,
+        "inflight": 0,
+        "busy": 0,
+        "running": 0,
+        "clients": 0,
+        "upstream": 0,
+        "close_wait": 0,
+        "tasks": 4
+      }
+    },
+    "ts8_tselect": {
+      "requests": 1024,
+      "generations": {
+        "0": {
+          "collections": 687,
+          "collected": 518
+        },
+        "1": {
+          "collections": 62,
+          "collected": 2535
+        },
+        "2": {
+          "collections": 6,
+          "collected": 17625
+        }
+      },
+      "full_gc_ms": 159.345,
+      "first_text_ms": {
+        "p50": 512.766,
+        "p95": 1464.965,
+        "p100": 1741.293
+      },
+      "health_ms": {
+        "p50": 17.188,
+        "p95": 41.078,
+        "p100": 139.577
+      },
+      "median_burst_ms": 2055.518,
+      "idle": {
+        "rss": 115.89,
+        "blocks": 609275,
+        "jobs": 1024,
+        "events": 72192,
+        "finished_ids": 1026,
+        "inflight": 0,
+        "busy": 0,
+        "running": 0,
+        "clients": 0,
+        "upstream": 0,
+        "close_wait": 0,
+        "tasks": 4
+      }
+    },
+    "ts8_traw": {
+      "requests": 1024,
+      "generations": {
+        "0": {
+          "collections": 613,
+          "collected": 3998
+        },
+        "1": {
+          "collections": 55,
+          "collected": 3460
+        },
+        "2": {
+          "collections": 5,
+          "collected": 11850
+        }
+      },
+      "full_gc_ms": 124.612,
+      "first_text_ms": {
+        "p50": 531.08,
+        "p95": 1456.775,
+        "p100": 1609.039
+      },
+      "health_ms": {
+        "p50": 16.747,
+        "p95": 34.822,
+        "p100": 52.806
+      },
+      "median_burst_ms": 1953.759,
+      "idle": {
+        "rss": 127.75,
+        "blocks": 553357,
+        "jobs": 1024,
+        "events": 72192,
+        "finished_ids": 1026,
+        "inflight": 0,
+        "busy": 0,
+        "running": 0,
+        "clients": 0,
+        "upstream": 0,
+        "close_wait": 0,
+        "tasks": 4
+      }
+    }
+  },
+  "live_direct": {
+    "modes": {
+      "run": 2,
+      "stream": 3,
+      "cancel": 2,
+      "drop": 1
+    },
+    "probe_runs": 4,
+    "idle": {
+      "rss": 89.45,
+      "blocks": 346954,
+      "jobs": 6,
+      "events": 41,
+      "finished_ids": 10,
+      "inflight": 0,
+      "busy": 0,
+      "running": 0,
+      "clients": 0,
+      "upstream": 0,
+      "close_wait": 0,
+      "tasks": 4
+    },
+    "errors": {}
+  },
+  "live_platform": {
+    "modes": {
+      "run": 2,
+      "stream": 3,
+      "cancel": 2,
+      "drop": 1
+    },
+    "probe_runs": 4,
+    "idle": {
+      "rss": 89.31,
+      "blocks": 346840,
+      "jobs": 6,
+      "events": 40,
+      "finished_ids": 10,
+      "inflight": 0,
+      "busy": 0,
+      "running": 0,
+      "clients": 0,
+      "upstream": 0,
+      "close_wait": 0,
+      "tasks": 4
+    },
+    "errors": {}
+  },
+  "candidate": "82818c95",
+  "offline": {
+    "passed": 2127,
+    "deselected": 97
+  },
+  "one_second_pilots": {
+    "tsclean7": {
+      "assertion": "final connection cleanup failed",
+      "busy": 0,
+      "inflight": 0,
+      "close_wait": 61,
+      "upstream": 124,
+      "idle": 124,
+      "jobs": 1024,
+      "events": 72192
+    },
+    "tstselect": {
+      "assertion": "final connection cleanup failed",
+      "busy": 0,
+      "inflight": 0,
+      "close_wait": 46,
+      "upstream": 114,
+      "idle": 114,
+      "jobs": 1024,
+      "events": 72192
+    },
+    "tstlean": {
+      "assertion": "final connection cleanup failed",
+      "busy": 0,
+      "inflight": 0,
+      "close_wait": 64,
+      "upstream": 123,
+      "idle": 123,
+      "jobs": 1024,
+      "events": 72192
+    }
+  }
+}

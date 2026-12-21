@@ -122,6 +122,8 @@ async def worker(args, home, upstream):
             env["STRESS_PAUSES"] = "1"
         if args.trace_allocations:
             env["STRESS_ALLOCATIONS"] = "1"
+        if args.trace_stream_objects:
+            env["STRESS_STREAM_OBJECTS"] = "1"
         if args.trace_sockets:
             env["STRESS_SOCKETS"] = "1"
         env["STRESS_KEEPALIVE"] = str(args.server_ttl)
@@ -366,9 +368,10 @@ async def exercise(args, process, port, control):
                 for _ in range(args.pools):
                     shared.append(await stack.enter_async_context(load_client(count, 2 * count)))
             for n in range(args.waves):
-                modes = [
-                    ("cancel" if args.cancel_only else MODES[(i + n) % len(MODES)]) for i in range(args.concurrency)
-                ]
+                if args.cancel_only or args.stream_only:
+                    modes = ["cancel" if args.cancel_only else "stream"] * args.concurrency
+                else:
+                    modes = [MODES[(i + n) % len(MODES)] for i in range(args.concurrency)]
                 await wave(n + 1, modes, shared)
                 if task.done():
                     task.result()
@@ -389,6 +392,7 @@ async def exercise(args, process, port, control):
         "route": args.route,
         "spread_ms": args.spread_ms,
         "cancel_together": args.cancel_together,
+        "stream_only": args.stream_only,
         "first_text_ms": summarize(first_text),
         "reuse": args.reuse,
         "client_ttl": args.client_ttl,
@@ -444,6 +448,8 @@ def finish(args, report):
         assert idle["upstream"] == idle["clients"] == idle["inflight"] == idle["running"] == 0
     if args.cooldown >= idle["retention_s"] + 6:
         assert idle["jobs"] == idle["finished_ids"] == idle["events"] == 0
+    if args.trace_stream_objects:
+        assert report["server"]["stream_objects"]["tracked_with_trace"] > 0
     if args.diagnose:
         cancels = sum(w["modes"]["cancel"] for w in waves)
         assert report["server"].get("cancel", 0) == report["server"].get("cancel_204", 0) == cancels
@@ -494,7 +500,9 @@ async def main():
     parser.add_argument("--cooldown", type=float, default=12)
     parser.add_argument("--interval", type=float, default=0.5)
     parser.add_argument("--retention", type=float)
-    parser.add_argument("--cancel-only", action="store_true")
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--cancel-only", action="store_true")
+    modes.add_argument("--stream-only", action="store_true", help="Read every stream through its final output")
     parser.add_argument("--pools", type=int, default=1, help="Number of persistent load-generator clients")
     parser.add_argument("--reuse", action="store_true", help="Reuse client TCP connections across load waves")
     parser.add_argument("--rotate", action="store_true", help="Rotate dummy loopback keys between waves")
@@ -541,7 +549,14 @@ async def main():
         action="store_true",
         help="Sample GC-tracked objects with --trace-pauses. Run separately because sampling distorts latency.",
     )
+    parser.add_argument(
+        "--trace-stream-objects",
+        action="store_true",
+        help="Profile live GC-tracked allocation sites once all clients see text. Run separately from timings.",
+    )
     args = parser.parse_args()
+    if args.trace_stream_objects and not (args.diagnose and args.cancel_together and args.waves == 1):
+        parser.error("--trace-stream-objects requires --diagnose --cancel-together --waves 1")
     if args.trace_allocations and not args.trace_pauses:
         parser.error("--trace-allocations requires --trace-pauses")
     if args.cancel_together and (not args.cancel_only or args.route != "local"):
