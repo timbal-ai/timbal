@@ -198,46 +198,45 @@ async def _llm_router(
         "output_model": output_model,
     }
 
-    def prepare(params: dict[str, Any]):
-        if provider == "anthropic":
-            return prepare_messages_request(**request_kwargs, provider_params=params, deferred_tools=deferred_tools)
-        if api == "responses":
-            return prepare_responses_request(
-                provider=provider, **request_kwargs, provider_params=params, deferred_tools=deferred_tools
-            )
-        # OpenAI Chat Completions compatible providers
-        return prepare_chat_completions_request(
-            provider=provider, config=config, **request_kwargs, provider_params=params
-        )
-
-    def stream(params: dict[str, Any]):
-        create_stream, context = prepare(params)
-        return _retry_on_error(
-            create_stream,
-            max_retries,
-            retry_delay,
-            context,
-            fail_fast_rate_limit=fail_fast_rate_limit,
-            idle_timeout=stream_idle_timeout,
-        )
-
-    # Safety net for what the catalog can't know (an unannounced reroute, a
-    # model it doesn't list): a provider that refuses a request naming an
-    # effort gets it once more without one. Messages takes no effort alias.
+    # Retry a refused effort once without it. Keep dispatch in this frame so
+    # each suspended stream need not retain two closures and their cells.
     fallback = without_effort(provider_params) if provider != "anthropic" else None
     emitted = False
-    try:
-        async for res_chunk in stream(provider_params):
-            emitted = True
-            yield res_chunk  # type: ignore[return-type]
-        return
-    except Exception as e:
-        if emitted or fallback is None or asked is None or getattr(e, "status_code", None) != 400:
-            raise
-        _note_effort_change(
-            model,
-            EffortChange(asked=asked, sent=None, served_by=served_model(model), reason="provider_rejected"),
-            error=str(e),
-        )
-    async for res_chunk in stream(fallback):
-        yield res_chunk  # type: ignore[return-type]
+    while True:
+        try:
+            if provider == "anthropic":
+                create_stream, context = prepare_messages_request(
+                    **request_kwargs, provider_params=provider_params, deferred_tools=deferred_tools
+                )
+            elif api == "responses":
+                create_stream, context = prepare_responses_request(
+                    provider=provider,
+                    **request_kwargs,
+                    provider_params=provider_params,
+                    deferred_tools=deferred_tools,
+                )
+            else:
+                create_stream, context = prepare_chat_completions_request(
+                    provider=provider, config=config, **request_kwargs, provider_params=provider_params
+                )
+
+            async for res_chunk in _retry_on_error(
+                create_stream,
+                max_retries,
+                retry_delay,
+                context,
+                fail_fast_rate_limit=fail_fast_rate_limit,
+                idle_timeout=stream_idle_timeout,
+            ):
+                emitted = True
+                yield res_chunk  # type: ignore[return-type]
+            return
+        except Exception as e:
+            if emitted or fallback is None or asked is None or getattr(e, "status_code", None) != 400:
+                raise
+            _note_effort_change(
+                model,
+                EffortChange(asked=asked, sent=None, served_by=served_model(model), reason="provider_rejected"),
+                error=str(e),
+            )
+            provider_params, fallback = fallback, None

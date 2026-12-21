@@ -350,12 +350,10 @@ class TestReconnect:
 
     @pytest.mark.asyncio
     async def test_follow_does_not_miss_an_event_that_lands_mid_read(self):
-        """The waiter has to be registered before the read, not after.
+        """An append can land between the empty read and waiter registration.
 
-        Register after and an append landing in between resolves nothing, so the
-        wake is lost — and when that append is a run's last event, `follow`
-        waits for an event that is never coming. Patching `read` to produce the
-        event as a side effect puts the append exactly in that window.
+        Make the last event arrive in that gap. The reader must recheck
+        the cursor and completion before sleeping or it misses the wakeup.
         """
         job = Job()
         real_read = job.read

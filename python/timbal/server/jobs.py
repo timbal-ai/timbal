@@ -69,15 +69,17 @@ class Job:
         replayable: bool = True,
         max_events: int | None = DEFAULT_MAX_EVENTS,
         max_bytes: int | None = DEFAULT_MAX_BYTES,
+        compact: bool = False,
     ) -> None:
         self.task = task
         self.replayable = replayable
         self._max_events = max_events or 0
         self._max_bytes = max_bytes or 0
-        # (seq, event) for every seq past `forgotten_through`, contiguous, so
-        # seq S sits at index S - forgotten_through - 1 — which is what lets
-        # `read` slice instead of scan.
-        self.events: list[tuple[int, Any]] = []
+        # The HTTP log keeps only JSON strings. Sequence numbers are
+        # contiguous even after a trim, so readers can derive them without
+        # retaining a tracked tuple per delta. Keep standalone logs as-is.
+        self._compact = compact
+        self._entries: list[Any] = []
         self._sizes: list[int] = []
         self._nbytes = 0
         self.forgotten_through = 0
@@ -85,6 +87,13 @@ class Job:
         self.done = False
         self.finished_at: float | None = None
         self._waiters: list[asyncio.Future] = []
+
+    @property
+    def events(self) -> list[tuple[int, Any]]:
+        """All retained entries. Compact logs materialize this snapshot on demand."""
+        if self._compact:
+            return list(enumerate(self._entries, self.forgotten_through + 1))
+        return self._entries
 
     @property
     def last_seq(self) -> int:
@@ -95,7 +104,7 @@ class Job:
         # HTTP replay passes the already encoded payload, so the byte limit
         # and the live stream can share a single serialization.
         nbytes = _event_nbytes(event) if self._max_bytes > 0 else 0
-        self.events.append((self.next_seq, event))
+        self._entries.append(event if self._compact else (self.next_seq, event))
         self._sizes.append(nbytes)
         self._nbytes += nbytes
         self.next_seq += 1
@@ -148,7 +157,9 @@ class Job:
         limit = max(1, min(limit, MAX_READ_LIMIT))
         start = max(after, 0)
         offset = start - self.forgotten_through
-        batch = self.events[offset : offset + limit]
+        batch = self._entries[offset : offset + limit]
+        if self._compact and batch:
+            batch = list(enumerate(batch, start + 1))
         next_cursor = batch[-1][0] if batch else after
         return batch, next_cursor, self.done and next_cursor >= self.last_seq, False
 
@@ -178,23 +189,20 @@ class Job:
         """
         cursor = after
         while True:
-            # Registered before the read, not after: an `append` landing in
-            # between has to resolve a waiter that already exists. Register
-            # second and that wake is lost — and for the last event of a run,
-            # lost means this generator waits for an event that never comes.
-            waiter = self._waiter()
             batch, cursor, done, gapped = self.read(cursor, limit=MAX_READ_LIMIT)
             if gapped:
-                self._discard(waiter)
                 return
             if not batch and not done:
+                # Allocate only when we may sleep. Recheck after registration
+                # so the last append or finish can never leave a reader stuck.
+                waiter = self._waiter()
                 try:
-                    await waiter
+                    if not self.done and self.last_seq <= cursor:
+                        await waiter
                 finally:
                     self._discard(waiter)
                 continue
 
-            self._discard(waiter)
             for entry in batch:
                 yield entry
             if not self.replayable:
@@ -216,7 +224,7 @@ class Job:
         keep = seq - self.forgotten_through
         if keep > 0:
             self._nbytes -= sum(self._sizes[:keep])
-            del self.events[:keep]
+            del self._entries[:keep]
             del self._sizes[:keep]
             self.forgotten_through = seq
 
@@ -236,13 +244,13 @@ class Job:
         the run. Forgetting stays the fast path; this is the backstop.
         """
         drop = 0
-        n = len(self.events)
+        n = len(self._entries)
         nbytes = self._nbytes
         while n - drop > 1 and self._over_cap(n - drop, nbytes):
             nbytes -= self._sizes[drop]
             drop += 1
         if drop:
-            del self.events[:drop]
+            del self._entries[:drop]
             del self._sizes[:drop]
             self._nbytes = nbytes
             self.forgotten_through += drop
@@ -312,6 +320,7 @@ class JobStore:
             replayable=replayable,
             max_events=self._max_events,
             max_bytes=self._max_bytes,
+            compact=encode_event is not None,
         )
         task = asyncio.create_task(self._run(runnable, params, job, _job_id, encode_event))
         job.task = task

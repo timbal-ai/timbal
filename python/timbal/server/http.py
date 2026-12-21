@@ -16,6 +16,7 @@ try:
     from fastapi import FastAPI, HTTPException, Request, Response
     from fastapi.middleware.cors import CORSMiddleware
     from fastapi.responses import JSONResponse, StreamingResponse
+    from starlette.types import Receive, Scope, Send
 except ImportError as e:
     raise ImportError(
         "fastapi and uvicorn are required to run the timbal server. Install them with: pip install 'timbal[server]'"
@@ -28,7 +29,7 @@ from ..logs import setup_logging
 from ..state import RunContext, set_run_context
 from ..state.tracing.providers import TRACING_UNSET
 from ..utils import ImportSpec, is_port_in_use, json_response_carries
-from .jobs import DEFAULT_READ_LIMIT, JobStore, RunIdInUse
+from .jobs import DEFAULT_READ_LIMIT, Job, JobStore, RunIdInUse
 from .voice import merge_voice_config
 
 logger = structlog.get_logger("timbal.server.http")
@@ -37,6 +38,70 @@ logger = structlog.get_logger("timbal.server.http")
 # `/events` endpoints. Long enough to be worth holding open, short enough to
 # stay under the usual proxy idle timeouts.
 MAX_WAIT_MS = 30_000
+
+
+async def _event_streamer(job_id: str, job: Job) -> AsyncGenerator[str, None]:
+    # `id:` carries the seq so a client reading the stream always knows
+    # the cursor to reconnect with, without having to look inside the
+    # payload. Reconnection itself goes through
+    # `GET /runs/{run_id}/events?after=`: this route is a POST, so it is
+    # not reachable by `EventSource` and nothing here consumes
+    # `Last-Event-ID`.
+    last_seen = 0
+    async for seq, event in job.follow():
+        last_seen = seq
+        yield f"id: {seq}\ndata: {event}\n\n"
+
+    if last_seen < job.last_seq:
+        # A reader the log outran (backpressure on a long run) has been
+        # cut off mid-stream. Ending the response here is byte-identical
+        # to a run that finished cleanly — the exact lie `expired`
+        # exists to catch — so say so before closing.
+        notice = json.dumps(
+            {
+                "run_id": job_id,
+                "next_cursor": last_seen,
+                "done": True,
+                "expired": True,
+            }
+        )
+        yield f"event: expired\ndata: {notice}\n\n"
+
+
+class _ReaderDisconnected(Exception):
+    """Stop the response task without cancelling the independent job."""
+
+
+class _EventStreamResponse(StreamingResponse):
+    """Stream in the request task with a single asyncio disconnect watcher."""
+
+    async def _watch(self, receive: Receive) -> None:
+        await self.listen_for_disconnect(receive)
+        raise _ReaderDisconnected
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        # ASGI 2.4+ reports disconnects through send. Starlette already
+        # handles that path without a listener. Older servers require one.
+        version = scope.get("asgi", {}).get("spec_version", "2.0")
+        if tuple(map(int, version.split("."))) >= (2, 4):
+            return await super().__call__(scope, receive, send)
+
+        try:
+            async with asyncio.TaskGroup() as group:
+                watcher = group.create_task(self._watch(receive))
+                try:
+                    await self.stream_response(send)
+                finally:
+                    watcher.cancel()
+        except BaseExceptionGroup as errors:
+            # Match Starlette's propagation of individual send/receive errors.
+            if len(errors.exceptions) != 1:
+                raise
+            error = errors.exceptions[0]
+            if not isinstance(error, _ReaderDisconnected):
+                raise error from None
+        if self.background is not None:
+            await self.background()
 
 
 def _stream_payload(event: Any) -> str:
@@ -415,35 +480,8 @@ def create_app() -> FastAPI:
 
         job_id, job = _create_job(run_id, req_data, require_new=require_new)
 
-        async def event_streamer() -> AsyncGenerator[str, None]:
-            # `id:` carries the seq so a client reading the stream always knows
-            # the cursor to reconnect with, without having to look inside the
-            # payload. Reconnection itself goes through
-            # `GET /runs/{run_id}/events?after=`: this route is a POST, so it is
-            # not reachable by `EventSource` and nothing here consumes
-            # `Last-Event-ID`.
-            last_seen = 0
-            async for seq, event in job.follow():
-                last_seen = seq
-                yield f"id: {seq}\ndata: {event}\n\n"
-
-            if last_seen < job.last_seq:
-                # A reader the log outran (backpressure on a long run) has been
-                # cut off mid-stream. Ending the response here is byte-identical
-                # to a run that finished cleanly — the exact lie `expired`
-                # exists to catch — so say so before closing.
-                notice = json.dumps(
-                    {
-                        "run_id": job_id,
-                        "next_cursor": last_seen,
-                        "done": True,
-                        "expired": True,
-                    }
-                )
-                yield f"event: expired\ndata: {notice}\n\n"
-
-        return StreamingResponse(
-            event_streamer(), media_type="text/event-stream", headers=_policy_headers(run_context)
+        return _EventStreamResponse(
+            _event_streamer(job_id, job), media_type="text/event-stream", headers=_policy_headers(run_context)
         )
 
     @app.get("/runs/{run_id}/events")
