@@ -169,6 +169,18 @@ def _wire_format(sample_rate: int, encoding: str) -> dict[str, Any]:
     raise ValueError(f"Unsupported GPT-Live audio encoding: {encoding!r}")
 
 
+def _wire_voice(voice: str | dict[str, Any]) -> str | dict[str, Any]:
+    """``audio.output.voice``: a built-in voice by its name, a saved one as ``{"id": ...}``.
+
+    A saved voice (``POST /v1/audio/voices``, ids ``voice_…``) is taken only
+    in the object form. Its id as a plain string is refused, with an error
+    that does not name the voice: ``Session access denied``.
+    """
+    if isinstance(voice, str) and voice.startswith("voice_"):
+        return {"id": voice}
+    return voice
+
+
 def _resolve_api_key(explicit: str | SecretStr | None) -> str:
     if isinstance(explicit, SecretStr):
         explicit = explicit.get_secret_value()
@@ -266,12 +278,13 @@ class OpenAILiveClient(LiveTransport):
 
     ``delegation`` — ``"client"`` (default; a :class:`LiveSession` answers
     delegations with a Timbal Agent) or a full ``{"type": "responses", ...}``
-    dict for OpenAI-managed Responses delegation. ``input`` seeds prior text
-    history (Responses-style message items). ``speech_eagerness`` (``"low"`` |
-    ``"medium"`` | ``"high"``, fixed at startup) is how readily the model
-    starts a reply in a pause; None leaves the service default (medium).
-    ``extra`` merges into the ``session`` object verbatim (``store``, future
-    fields).
+    dict for OpenAI-managed Responses delegation. ``voice`` is a built-in
+    voice's name or a saved voice's id (``voice_…``, sent as ``{"id": ...}``).
+    ``input`` seeds prior text history (Responses-style message items).
+    ``speech_eagerness`` (``"low"`` | ``"medium"`` | ``"high"``, fixed at
+    startup) is how readily the model starts a reply in a pause; None leaves
+    the service default (medium). ``extra`` merges into the ``session`` object
+    verbatim (``store``, future fields).
     """
 
     def __init__(
@@ -280,7 +293,7 @@ class OpenAILiveClient(LiveTransport):
         api_key: str | SecretStr | None = None,
         model: str = DEFAULT_MODEL,
         instructions: str = "",
-        voice: str | None = DEFAULT_VOICE,
+        voice: str | dict[str, Any] | None = DEFAULT_VOICE,
         sample_rate: int = 24_000,
         encoding: str = "pcm_s16le",
         delegation: Literal["client"] | dict[str, Any] = "client",
@@ -322,7 +335,7 @@ class OpenAILiveClient(LiveTransport):
     def session_config(self) -> dict[str, Any]:
         audio: dict[str, Any] = {"format": _wire_format(self.sample_rate, self.encoding)}
         if self.voice:
-            audio["output"] = {"voice": self.voice}
+            audio["output"] = {"voice": _wire_voice(self.voice)}
         cfg: dict[str, Any] = {"model": self.model, "audio": audio}
         if self.instructions:
             cfg["instructions"] = self.instructions

@@ -1024,9 +1024,9 @@
               </select>
             </label>
             <label class="field field-wide" id="live-voice-custom-field" hidden>
-              <span class="field-label">Custom voice name</span>
-              <input type="text" id="live-voice-custom-input" aria-label="Custom GPT-Live voice" placeholder="approved custom voice name"
-                     title="Sent as audio.output.voice verbatim. A name the API doesn't know fails the session start — the error shows in the transcript.">
+              <span class="field-label">Custom voice</span>
+              <input type="text" id="live-voice-custom-input" aria-label="Custom GPT-Live voice" placeholder="saved voice id (voice_…)"
+                     title="A voice saved in your OpenAI organization, by its id (voice_…): sent as audio.output.voice {id}. Anything else is sent verbatim as a name. A voice this API key can't use fails the session start — the error shows in the transcript.">
             </label>
             <label class="field field-wide">
               <span class="field-label">Voice-model instructions</span>

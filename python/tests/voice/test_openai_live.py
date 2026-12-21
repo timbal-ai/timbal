@@ -1097,6 +1097,16 @@ class TestClientConfig:
         assert cfg["delegation"]["type"] == "responses"
         assert cfg["input"][0]["role"] == "user" and cfg["store"] is True
 
+    def test_a_saved_voice_is_sent_by_id(self):
+        """Seen on gpt-live-1.2: a saved voice's id as a plain string is refused, "Session access denied"."""
+
+        def output(voice):
+            return OpenAILiveClient(api_key="k", voice=voice).session_config()["audio"]["output"]
+
+        assert output("voice_6b296cba3480") == {"voice": {"id": "voice_6b296cba3480"}}
+        assert output({"id": "voice_6b296cba3480"}) == {"voice": {"id": "voice_6b296cba3480"}}  # the API's own form
+        assert output("senda") == {"voice": "senda"}  # a built-in voice stays a name
+
     def test_bad_pcm_rate_rejected(self):
         with pytest.raises(ValueError):
             OpenAILiveClient(api_key="k", sample_rate=44100).session_config()

@@ -1144,9 +1144,12 @@ class VoiceConfig(BaseModel):
     Spanish: ``senda``/``lino`` (Spain), ``luciernaga``/``destello`` (Mexico),
     ``calandria``/``compas``/``hornero`` (Argentina). Added with gpt-live-1.2:
     ``tanyang``, ``bailin``, ``yaz``, ``orkun``, ``sandeul``, ``aabha``,
-    ``yomna``, ``nader``. Custom voices by name. A voice carries an accent, so
-    pick one that matches ``language``: the *language* itself is a prompt rule
-    (``language`` below). Separate from ``voice`` (TTS voice id)."""
+    ``yomna``, ``nader``. A voice saved in the OpenAI organization (made from a
+    description with ``POST /v1/audio/voices``, or from a recording) goes by
+    its id, ``voice_…``; OpenAI recommends repeating its description in
+    ``live_instructions``. A voice carries an accent, so pick one that matches
+    ``language``: the *language* itself is a prompt rule (``language`` below).
+    Separate from ``voice`` (TTS voice id)."""
     live_speech_eagerness: Literal["low", "medium", "high"] | None = None
     """GPT-Live ``speech_eagerness``, fixed for the session: how readily the
     model starts a reply in a pause. ``low`` gives the caller more time to

@@ -39,6 +39,13 @@ class TestBuild:
         assert session.transport.session_config()["audio"]["output"] == {"voice": "vesper"}
         assert meta["live_voice"] == "vesper"
 
+    def test_a_saved_voice_in_the_config_starts_the_session_by_its_id(self, monkeypatch):
+        monkeypatch.setenv("OPENAI_API_KEY", "k")
+        defaults = VoiceConfig(pipeline="live", live_voice="voice_6b296cba3480")
+        session, meta = build_voice_session(_agent(), defaults, {})
+        assert session.transport.session_config()["audio"]["output"] == {"voice": {"id": "voice_6b296cba3480"}}
+        assert meta["live_voice"] == "voice_6b296cba3480"  # what the client is told stays the id
+
     def test_default_pipeline_is_cascaded(self, monkeypatch):
         monkeypatch.setenv("ELEVENLABS_API_KEY", "k")
         session, meta = build_voice_session(_agent(), VoiceConfig(), {})
