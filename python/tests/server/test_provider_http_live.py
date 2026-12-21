@@ -311,6 +311,29 @@ async def test_streamed_tool_call(probe):
     assert text.strip() == _text(output) == "PINE 842"
 
 
+@pytest.mark.skipif(os.getenv("TIMBAL_TEST_EXTENDED") != "1", reason="Opt in to extra live tool calls")
+async def test_parallel_tool_calls(probe):
+    ran = []
+    codes = {37: "PINE842", 58: "OAK419"}
+
+    def ticket_code(ticket: int) -> str:
+        """Return the exact verification code for one ticket."""
+        ran.append(ticket)
+        return codes[ticket]
+
+    probe.agent(tools=[ticket_code])
+    events = await probe.stream(
+        "Use ticket_code twice in parallel in the SAME turn, for tickets 37 and 58. "
+        "Only after both results, reply with the two exact codes in ticket order."
+    )
+    output = probe.check(events[-1])
+    assert sorted(ran) == [37, 58]
+    assert len(probe.attempts) == 2, "Model did not batch both calls in one turn"
+    assert events[-1]["usage"]["ticket_code:requests"] == 2
+    assert all(code in json.dumps(probe.attempts[1][3]) for code in codes.values())
+    assert _text(output).index(codes[37]) < _text(output).index(codes[58])
+
+
 async def test_retry_then_live(probe):
     # Bound cost and avoid overloading a provider to elicit a rate limit.
     probe.faults = [429, 529 if probe.provider == "anthropic" else 503]

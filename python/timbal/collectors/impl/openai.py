@@ -160,12 +160,10 @@ class ChatCompletionCollector(BaseCollector):
         self._start = start
         self._content: str = ""
         self._thinking: str = ""
-        # `_current_tool_call` is appended to `_tool_calls` by reference (same dict).
-        # Subsequent mutations of `_current_tool_call` propagate to the entry in
-        # `_tool_calls` without needing to re-append.
+        # Keep calls in arrival order for replay. Providers may reuse index 0
+        # for sequential calls, so the active indices alone are insufficient.
         self._tool_calls: list[dict[str, Any]] = []
-        self._current_tool_call: dict[str, Any] | None = None
-        self._tool_use_header_emitted: bool = False
+        self._active_tools: dict[int, dict[str, Any]] | None = None
         self._first_token: float | None = None
         self._output_tokens: int = 0
         self._text_block_started: bool = False
@@ -222,12 +220,14 @@ class ChatCompletionCollector(BaseCollector):
         # 'length' indicates max_tokens was reached
         if getattr(event.choices[0], "finish_reason", None):
             self._stop_reason = event.choices[0].finish_reason
-        delta = event.choices[0].delta
-        has_tool_calls = bool(getattr(delta, "tool_calls", None))
+        delta = getattr(event.choices[0], "delta", None)
+        if delta is None:  # Some gateways send just a finish reason.
+            return None
+        tool_calls = getattr(delta, "tool_calls", None)
         reasoning = _delta_reasoning_content(delta)
         has_text = bool(getattr(delta, "content", None))
         # Calculate TTFT on first visible / reasoning / tool token
-        if self._first_token is None and (has_tool_calls or reasoning or has_text):
+        if self._first_token is None and (tool_calls or reasoning or has_text):
             self._first_token = time.perf_counter()
 
         # Fireworks / Moonshot / DeepSeek-style: reasoning may co-arrive with
@@ -235,15 +235,12 @@ class ChatCompletionCollector(BaseCollector):
         items: list[Any] = []
         if reasoning:
             items.append(self._handle_reasoning_content(reasoning))
-        if has_tool_calls:
-            items.append(self._handle_tool_calls(event))
-        elif has_text:
+        if has_text:
             items.append(self._handle_text_content(event))
+        if tool_calls:
+            for tool_call in tool_calls:
+                items.append(self._handle_tool_call(tool_call))
         return self._emit_stream_items(items)
-
-    @staticmethod
-    def _usage_billing_id(api_model: str) -> str:
-        return get_billing_id() or api_model
 
     def _handle_usage(self, event: OpenAIEvent) -> None:
         """Handle usage statistics from OpenAI events.
@@ -258,7 +255,9 @@ class ChatCompletionCollector(BaseCollector):
         `total_tokens` is missing/inconsistent.
         """
         run_context = get_run_context()
-        billing_id = self._usage_billing_id(event.model)
+        # A usage-only tail may omit the model. The router already knows it,
+        # including the resolved provider for timbal/auto.
+        billing_id = get_billing_id() or event.model
         openai_usage = event.usage
         raw_input = int(openai_usage.prompt_tokens)
         raw_output = int(openai_usage.completion_tokens)
@@ -296,95 +295,47 @@ class ChatCompletionCollector(BaseCollector):
             run_context.update_usage(f"{billing_id}:output_audio_tokens", output_audio_tokens)
         run_context.update_usage(f"{billing_id}:output_text_tokens{tier}", output_tokens)
 
-    def _handle_tool_calls(self, event: OpenAIEvent) -> TimbalToolUse | TimbalToolUseDelta | None:
-        """Handle tool call events from OpenAI."""
-        tool_call = event.choices[0].delta.tool_calls[0]
+    def _handle_tool_call(self, tool_call: Any) -> TimbalToolUse | TimbalToolUseDelta | None:
+        """Route each fragment by index, even when a chunk updates several calls."""
+        if self._active_tools is None:
+            self._active_tools = {}
+        index = getattr(tool_call, "index", None)
+        call_id = getattr(tool_call, "id", None)
+        if index is None:
+            # Compatible providers sometimes omit the index on single calls.
+            # Never guess where anonymous arguments belong in a parallel batch.
+            if len(self._active_tools) > 1:
+                index = next((i for i, t in self._active_tools.items() if call_id and t["id"] == call_id), None)
+                if index is None:
+                    raise ValueError("Ambiguous tool call fragment without an index")
+            else:
+                index = next(iter(self._active_tools), 0)
+
+        call = self._active_tools.get(index)
+        if call is None or (call_id and call["id"] and call_id != call["id"]):
+            call = {"type": "tool_use", "id": "", "name": "", "input": ""}
+            self._active_tools[index] = call
+            self._tool_calls.append(call)
+
+        # Fireworks/Kimi can send the id and name separately or repeat the id.
+        started = bool(call["id"] and call["name"])
         fn = getattr(tool_call, "function", None)
-        fn_name = getattr(fn, "name", None)
-        fn_args_part = getattr(fn, "arguments", None)
+        if call_id:
+            call["id"] = call_id
+        if name := getattr(fn, "name", None):
+            call["name"] = name
+        args = getattr(fn, "arguments", None)
+        if args is not None:
+            call["input"] += args
+        extra = getattr(tool_call, "extra_content", None)
+        if extra and extra.get("google"):
+            call["thought_signature"] = extra["google"].get("thought_signature")
 
-        def _merge_same_id_stream() -> TimbalToolUse | TimbalToolUseDelta | None:
-            """Continue the same tool_call when the provider resends the same id (e.g. Fireworks/Kimi)."""
-            assert self._current_tool_call is not None
-            if fn_name:
-                self._current_tool_call["name"] = fn_name
-            if fn_args_part is not None:
-                self._current_tool_call["input"] += fn_args_part
-            if not self._tool_use_header_emitted and self._current_tool_call["name"]:
-                self._tool_calls.append(self._current_tool_call)
-                self._tool_use_header_emitted = True
-                return TimbalToolUse(
-                    id=self._current_tool_call["id"],
-                    name=self._current_tool_call["name"],
-                    input=self._current_tool_call["input"],
-                    is_server_tool_use=False,
-                )
-            if self._tool_use_header_emitted and fn_args_part is not None:
-                return TimbalToolUseDelta(
-                    id=self._current_tool_call["id"],
-                    input_delta=fn_args_part,
-                )
-            return None
-
-        # TODO Review this for parallel tool calls
-        if getattr(tool_call, "id", None):
-            same_stream = (
-                self._current_tool_call is not None
-                and self._current_tool_call.get("id") == tool_call.id
-            )
-            if same_stream:
-                return _merge_same_id_stream()
-
-            # New tool call stream. Some providers (e.g. Fireworks / Kimi) send tool_call.id before
-            # function.name is set; defer emitting TimbalToolUse until we have a name.
-            self._tool_use_header_emitted = bool(fn_name)
-            self._current_tool_call = {
-                "type": "tool_use",
-                "id": tool_call.id,
-                "name": fn_name or "",
-                "input": fn_args_part if fn_args_part is not None else "",
-            }
-
-            # Check for extra_content (Google Gemini thought signature)
-            extra_content = getattr(tool_call, "extra_content", None)
-            if extra_content:
-                google_extra = extra_content.get("google")
-                if google_extra:
-                    self._current_tool_call["thought_signature"] = google_extra.get("thought_signature")
-
-            self._content_blocks.add(tool_call.id)
-            if fn_name:
-                self._tool_calls.append(self._current_tool_call)
-                return TimbalToolUse(
-                    id=tool_call.id,
-                    name=fn_name,
-                    input=self._current_tool_call["input"],
-                    is_server_tool_use=False,
-                )
-            return None
-
-        if self._current_tool_call is None:
-            return None
-
-        if fn_name:
-            self._current_tool_call["name"] = fn_name
-        if fn_args_part is not None:
-            self._current_tool_call["input"] += fn_args_part
-
-        if not self._tool_use_header_emitted and self._current_tool_call["name"]:
-            self._tool_calls.append(self._current_tool_call)
-            self._tool_use_header_emitted = True
-            return TimbalToolUse(
-                id=self._current_tool_call["id"],
-                name=self._current_tool_call["name"],
-                input=self._current_tool_call["input"],
-                is_server_tool_use=False,
-            )
-        if self._tool_use_header_emitted and fn_args_part is not None:
-            return TimbalToolUseDelta(
-                id=self._current_tool_call["id"],
-                input_delta=fn_args_part,
-            )
+        if not started and call["id"] and call["name"]:
+            self._content_blocks.add(call["id"])
+            return TimbalToolUse(id=call["id"], name=call["name"], input=call["input"], is_server_tool_use=False)
+        if started and args is not None:
+            return TimbalToolUseDelta(id=call["id"], input_delta=args)
         return None
 
     def _handle_reasoning_content(self, reasoning_chunk: str) -> TimbalThinking | TimbalThinkingDelta:
@@ -445,12 +396,17 @@ class ChatCompletionCollector(BaseCollector):
         if self._content:
             content.append(self._content)
 
-        if self._tool_calls:
-            # Openai allows the use of custom IDs for tool calls.
-            # We choose to generate our own random IDs for consistency and to make sure they don't collide
-            # (they are not transparent with the algs being used)
-            tool_calls = [{**tc, "id": uuid7(as_type="hex")} for tc in self._tool_calls]
-            content.extend(tool_calls)
+        for call in self._tool_calls:
+            # Empty input normally means a no-argument call. At a token limit
+            # it may just be the header of a call whose arguments never arrived.
+            if self._stop_reason in ("length", "content_filter") and not call["input"].strip():
+                raise ValueError("Chat Completions stopped before the tool arguments arrived")
+            if not call["id"] or not call["name"]:
+                if self._stop_reason == "tool_calls":
+                    raise ValueError("Incomplete tool call in Chat Completions stream")
+                continue
+            # Keep Timbal's unique replay ids even if a provider reused one.
+            content.append({**call, "id": uuid7(as_type="hex")})
 
         return Message.validate({"role": "assistant", "content": content, "stop_reason": self._stop_reason})
 
@@ -521,6 +477,11 @@ class ResponseCollector(BaseCollector):
                 return self._handle_text_delta(event)
             case "response.function_call_arguments.delta":
                 return self._handle_function_call_arguments_delta(event)
+            case "response.function_call_arguments.done":
+                # Some gateways send the full arguments only in the done event.
+                entry = self.content.get(event.item_id)
+                if entry is not None and not entry.get("input") and getattr(event, "arguments", None):
+                    entry["input"] = event.arguments
             case "response.output_item.done":
                 return self._handle_output_item_done(event)
             case "response.completed" | "response.incomplete":
@@ -568,7 +529,7 @@ class ResponseCollector(BaseCollector):
                 "type": "tool_use",
                 "id": event.item.call_id,
                 "name": event.item.name,
-                "input": event.item.arguments,  # openai sends an empty string here
+                "input": getattr(event.item, "arguments", None) or "",
                 # Not on older SDK models, so read loosely; set for functions tool search loaded.
                 "namespace": getattr(event.item, "namespace", None),
             }
@@ -577,7 +538,7 @@ class ResponseCollector(BaseCollector):
             return TimbalToolUse(
                 id=content_block_id,
                 name=event.item.name,
-                input=event.item.arguments,
+                input=self.content[content_block_id]["input"],
                 is_server_tool_use=False,
             )
         elif event.item.type == "message":
@@ -806,9 +767,14 @@ class ResponseCollector(BaseCollector):
             return None
         elif event.item.type == "function_call":
             content_block_id = event.item.id
-            namespace = getattr(event.item, "namespace", None)
-            if namespace and content_block_id in self.content:
-                self.content[content_block_id]["namespace"] = namespace
+            call = self.content.get(content_block_id)
+            if call is not None:
+                if namespace := getattr(event.item, "namespace", None):
+                    call["namespace"] = namespace
+                if not call["input"] and getattr(event.item, "arguments", None):
+                    call["input"] = event.item.arguments
+                if getattr(event.item, "status", None) == "incomplete":
+                    call["incomplete"] = True
             if content_block_id in self.content_blocks:
                 return TimbalContentBlockStop(id=content_block_id)
             else:
@@ -894,6 +860,11 @@ class ResponseCollector(BaseCollector):
         leak_recovered_here = False  # a leaked block has been seen in this response (content order)
         for content_block in self.content.values():  # Python dicts are ordered
             if content_block["type"] == "tool_use":
+                if content_block.get("incomplete") or (
+                    self._stop_reason in ("max_output_tokens", "content_filter", "incomplete")
+                    and not content_block["input"].strip()
+                ):
+                    raise ValueError("Responses stream stopped before the tool call completed")
                 content.append(
                     ToolUseContent(
                         id=content_block["id"],

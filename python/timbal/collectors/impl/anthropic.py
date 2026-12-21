@@ -368,6 +368,9 @@ class AnthropicCollector(BaseCollector):
         content = []
         for content_block in self.content:
             if content_block["type"] == "tool_use":
+                # A cut-off tool header must not become a call with default arguments.
+                if self._stop_reason == "max_tokens" and not content_block["input"].strip():
+                    raise ValueError("Messages stream stopped before the tool arguments arrived")
                 content.append(
                     ToolUseContent(
                         id=content_block["id"],

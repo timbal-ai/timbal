@@ -1,5 +1,8 @@
 # Timbal HTTP server with live providers
 
+See [provider stream compatibility](PROVIDER_SHAPES.md) for paired SDK
+checks, parallel tool dispatch, truncation and the latest live HTTP runs.
+
 See [warm MCP calls](MCP_WARM.md) for the randomized regression check,
 HTTP/1.1 socket reuse, 128-way overlap and memory after close.
 
