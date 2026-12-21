@@ -1,16 +1,21 @@
 import ast
 import asyncio
+import collections
 import contextvars
 import hashlib
 import inspect
 import json
 import logging
 import os
+import threading
 import time
 import traceback
+import unicodedata
+import weakref
 from abc import ABC, abstractmethod
-from collections.abc import AsyncGenerator, Callable
+from collections.abc import AsyncGenerator, Callable, Coroutine
 from functools import cached_property
+from types import CodeType
 from typing import Any, Literal
 
 from pydantic import (
@@ -18,11 +23,11 @@ from pydantic import (
     ConfigDict,
     Field,
     TypeAdapter,
+    ValidationError,
     computed_field,
     field_validator,
     model_serializer,
 )
-from uuid_extensions import uuid7
 
 from ..collectors import get_collector_registry
 from ..errors import (
@@ -32,18 +37,20 @@ from ..errors import (
     InterruptError,
     PauseRequired,
     RunCancelled,
+    RunTimeout,
     Suspend,
     WorkflowStepError,
 )
 from ..state import (
-    get_call_id,
-    get_parent_call_id,
-    get_run_context,
     set_call_id,
     set_parent_call_id,
-    set_run_context,
 )
-from ..state.context import RunContext, _EmitSink
+from ..state.context import (  # noqa: F401  (_own_copy: chat_session imports it from here)
+    _DETACHED_CALLS,
+    _EmitSink,
+    _note_abandoned_call,
+    _own_copy,
+)
 from ..state.dependency_analyzer import RunContextDependencyAnalyzer
 from ..state.tracing.providers import TRACING_UNSET
 from ..state.tracing.span import Span
@@ -51,7 +58,6 @@ from ..types.approval import (
     APPROVAL_GRANTS_SESSION_KEY,
     ApprovalGrant,
     ApprovalPolicyDecision,
-    ApprovalResolution,
     Cancel,
 )
 from ..types.events import (
@@ -66,6 +72,11 @@ from ..types.events.delta import Custom, DeltaEvent, DeltaItem
 from ..types.message import Message
 from ..types.run_status import RunStatus
 from ..utils import dump, invalidate_message_dump_caches, sync_to_async_gen
+from ..utils.serialization import dump_trace, dump_workflow
+from . import approval
+from .approval import _approval_id_for as _approval_id_for
+from .run_lifecycle import Invocation, inherit_answers
+from .speculative_gate import _GATE as _SPECULATIVE_GATE
 
 
 def _get_logger():
@@ -77,16 +88,195 @@ def _get_logger():
 _stdlib_events_logger = logging.getLogger("timbal.core.runnable")
 
 
-def _events_logging_enabled() -> bool:
-    """Cheap gate for per-event INFO logging.
+def _visited(node: Any) -> tuple[str, ...]:
+    """The step dependencies one function or lambda node reads; none if it cannot be read."""
+    try:
+        analyzer = RunContextDependencyAnalyzer()
+        analyzer.visit(node)
+        return tuple(analyzer.dependencies)
+    except Exception:  # noqa: BLE001 - as before: a callable whose source cannot be read reads no steps
+        _get_logger().debug("Could not determine step dependencies for runtime callable.")
+        return ()
 
-    ``event.model_dump()`` is expensive and is evaluated eagerly as a call
-    argument, so callers must check this BEFORE building the log kwargs.
-    Timbal's structlog setup is stdlib-backed (see logs.setup_logging), so the
-    stdlib effective level (which also respects ``logging.disable``) is
-    authoritative.
-    """
-    return _stdlib_events_logger.isEnabledFor(logging.INFO)
+
+# A file with no step dependencies anywhere in it.
+_NO_DEPENDENCIES: tuple[dict, dict] = ({}, {})
+
+# Whether `st_ctime_ns` is the time of the file's last change. It is on POSIX;
+# on Windows it is the time the file was created.
+_CTIME_IS_CHANGE_TIME = os.name != "nt"
+
+_FileDependencies = tuple[dict[str, tuple[tuple[int, tuple[str, ...]], ...]], dict[int, tuple[str, ...]]]
+
+# What each version of a source file reads, by path and version (`_version_of`):
+# at most `_FILE_CACHE_SIZE` of them, the least recently used going first.
+_FILE_DEPENDENCIES: collections.OrderedDict[tuple[str, tuple[Any, ...]], _FileDependencies] = collections.OrderedDict()
+_FILE_CACHE_SIZE = 256
+_FILE_CACHE_LOCK = threading.Lock()
+
+
+def _version_of(stat: os.stat_result, data: bytes | None) -> tuple[Any, ...]:
+    """What tells one version of a file from another: the file it is (device and
+    inode, the file index on Windows: a path a release switch points at another
+    file), its size and mtime, and what shows a rewrite that keeps those: on
+    POSIX its change time, which moves on any rewrite; on Windows, which keeps
+    no change time, a digest of its text (`data`, the bytes read)."""
+    version = (stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns)
+    if _CTIME_IS_CHANGE_TIME:
+        return (*version, stat.st_ctime_ns)
+    return (*version, hashlib.blake2b(data or b"", digest_size=16).digest())
+
+
+def _cached_file(key: tuple[str, tuple[Any, ...]]) -> _FileDependencies | None:
+    with _FILE_CACHE_LOCK:
+        found = _FILE_DEPENDENCIES.get(key)
+        if found is not None:
+            _FILE_DEPENDENCIES.move_to_end(key)
+        return found
+
+
+def _cache_file(key: tuple[str, tuple[Any, ...]], found: _FileDependencies) -> None:
+    with _FILE_CACHE_LOCK:
+        _FILE_DEPENDENCIES[key] = found
+        _FILE_DEPENDENCIES.move_to_end(key)
+        while len(_FILE_DEPENDENCIES) > _FILE_CACHE_SIZE:
+            _FILE_DEPENDENCIES.popitem(last=False)
+
+
+def _file_dependencies(path: str) -> tuple[_FileDependencies, bool]:
+    """The step dependencies of every function in a source file, by name (with
+    the line of each definition), and of every lambda, by line. Read once per
+    version of the file: a module's tools are built one after another, and each
+    would parse the whole file again. Only what was found is kept, since a big
+    module's tree runs to tens of MB.
+
+    Kept under the version of the file that was read: the one opened, unchanged
+    from before the read to after it. Never under a version the path showed a
+    moment earlier: a release switch between that look and the read would keep
+    one release's steps under the other's key. On POSIX the version `stat`
+    shows finds what was kept without opening the file; on Windows the digest
+    needs the text, so the file is read every time.
+
+    Also whether the path showed that one file throughout (settled): what was
+    read while it moved to another is not kept for the function either."""
+    looked = None
+    if _CTIME_IS_CHANGE_TIME:
+        looked = _version_of(os.stat(path), None)
+        found = _cached_file((path, looked))
+        if found is not None:
+            return found, True
+    with open(path, "rb") as f:
+        before = os.fstat(f.fileno())
+        data = f.read()
+        after = os.fstat(f.fileno())
+    key = (path, _version_of(before, data))
+    unchanged = _version_of(after, data) == key[1]
+    found = _cached_file(key)
+    if found is None:
+        found = _read_dependencies(data)
+        if unchanged:
+            _cache_file(key, found)
+    return found, unchanged and looked in (None, key[1])
+
+
+def _read_dependencies(data: bytes) -> _FileDependencies:
+    """What a source file's functions and lambdas read, from its bytes.
+
+    The analyzer finds a dependency only at a `.step_span(...)` call, so a file
+    whose text never names `step_span` has none and is not parsed. Its text is
+    read as Python reads identifiers (NFKC), which folds look-alikes into ASCII."""
+    # As `open(path, encoding="utf-8")` reads it: universal newlines.
+    source = data.decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")
+    names = source if source.isascii() else unicodedata.normalize("NFKC", source)
+    if "step_span" not in names:
+        return _NO_DEPENDENCIES
+    tree = ast.parse(source)
+    functions: dict[str, list[tuple[int, tuple[str, ...]]]] = {}
+    lambdas: dict[int, tuple[str, ...]] = {}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef):
+            functions.setdefault(node.name, []).append((node.lineno, _visited(node)))
+        elif isinstance(node, ast.Lambda) and node.lineno not in lambdas:
+            lambdas[node.lineno] = _visited(node)
+    return {name: tuple(found) for name, found in functions.items()}, lambdas
+
+
+# A function's step dependencies, by its code object and name: the closures one
+# `def` makes (a tool built for each request) share that object, so each
+# definition is looked up once. Keyed by the object's identity, never by
+# equality: two code objects compare equal when two files hold the same body at
+# the same line, and their defaults or decorators, which are not in the code,
+# may read different steps. A wrapper (`__wrapped__`) is not kept: which
+# definition its lookup lands on depends on the function it wraps, which its
+# code does not say. An entry goes with its code object.
+class _CodeEntry(weakref.ref):
+    """A code object's entry: a weak reference to it, its id (`slot`) and what
+    its functions were found to read, by name (`kept`)."""
+
+    __slots__ = ("kept", "slot")
+
+    def __init__(self, code: CodeType, callback: Callable[[Any], None] | None = None) -> None:
+        super().__init__(code, callback)
+        self.slot = id(code)
+        self.kept: dict[str, tuple[str, ...]] = {}
+
+
+def _forget(entry: _CodeEntry) -> None:
+    # Only this code object's entry: a new one may hold its id by now.
+    if _STEP_DEPENDENCIES.get(entry.slot) is entry:
+        del _STEP_DEPENDENCIES[entry.slot]
+
+
+_STEP_DEPENDENCIES: dict[int, _CodeEntry] = {}
+
+
+def _kept_dependencies(code: CodeType) -> dict[str, tuple[str, ...]] | None:
+    entry = _STEP_DEPENDENCIES.get(id(code))
+    return entry.kept if entry is not None and entry() is code else None
+
+
+def _keep_dependencies(code: CodeType, name: str, dependencies: tuple[str, ...]) -> None:
+    entry = _STEP_DEPENDENCIES.get(id(code))
+    if entry is None or entry() is not code:
+        entry = _STEP_DEPENDENCIES[id(code)] = _CodeEntry(code, _forget)
+    entry.kept[name] = dependencies
+
+
+def _step_dependencies(fn: Any) -> list[str]:
+    """The sibling steps `fn` reads (`get_run_context().step_span(...)`), from its source."""
+    code, name = getattr(fn, "__code__", None), getattr(fn, "__name__", None)
+    kept = isinstance(code, CodeType) and isinstance(name, str) and not hasattr(fn, "__wrapped__")
+    if kept:
+        found = (_kept_dependencies(code) or {}).get(name)
+        if found is not None:
+            return list(found)
+    try:
+        source_file = inspect.getsourcefile(fn)
+    except TypeError:
+        source_file = None
+    if not source_file or source_file == "<string>":
+        return []
+    try:
+        (functions, lambdas), settled = _file_dependencies(source_file)
+        candidates = functions.get(fn.__name__, ())
+        if len(candidates) == 1:
+            dependencies = candidates[0][1]
+        elif len(candidates) > 1:
+            # Narrow by source line range when multiple definitions share the same name.
+            source_lines, start_line = inspect.getsourcelines(fn)
+            dependencies = next(
+                (found for line, found in candidates if start_line <= line <= start_line + len(source_lines)),
+                candidates[0][1],
+            )
+        else:
+            # Fallback for lambdas: match by first line number.
+            dependencies = lambdas.get(fn.__code__.co_firstlineno, ())
+    except Exception:
+        _get_logger().debug("Could not determine step dependencies for runtime callable.")
+        return []
+    if kept and settled:
+        _keep_dependencies(code, name, tuple(dependencies))
+    return list(dependencies)
 
 
 def _collector_output_on_interrupt(collector: Any) -> Any:
@@ -107,42 +297,191 @@ def _collector_output_on_interrupt(collector: Any) -> Any:
             error=str(e),
             exc_info=True,
         )
-        raw = None
-        ev = getattr(collector, "_output_event", None)
-        if ev is not None:
-            raw = ev
+        raw = getattr(collector, "_output_event", None)
+        if raw is None:
+            raw = getattr(collector, "_message", None)
+    return raw.output if isinstance(raw, OutputEvent) else raw
+
+
+_UNSET_SINK = object()
+
+
+def _pause_status(event: ApprovalEvent | InteractionEvent) -> RunStatus:
+    if isinstance(event, ApprovalEvent):
+        return RunStatus(
+            code="cancelled", reason="approval_required", message="Approval required before runnable execution."
+        )
+    return RunStatus(code="cancelled", reason="input_required", message="Input required to resume.")
+
+
+def _record_error(span: Span, err: BaseException) -> None:
+    # Commit the status before formatting user exceptions. Even str(err) can raise.
+    span.status = RunStatus(code="error", reason=None, message=None)
+    span.error = {"type": type(err).__name__, "message": str(err), "traceback": traceback.format_exc()}
+
+
+async def _interrupt(span: Span, ctx: Any, err: BaseException, collector: Any) -> None:
+    """Preserve partial output on close, timeout or cancellation. Set status before any cleanup await."""
+    closing = isinstance(err, GeneratorExit)
+    if closing:
+        _note_abandoned_call(span.call_id, ctx)
+        # A caller can stop at an approval or question before its child's output arrives.
+        if span.status is None:
+            span.status = RunStatus(code="cancelled", reason="interrupted", message="")
+            if collector is not None:
+                span.output = _collector_output_on_interrupt(collector)
+                try:
+                    span._output_dump = await dump(span.output)
+                except Exception as exc:
+                    _get_logger().warning("output_dump_failed_on_exit", error=str(exc))
+    elif isinstance(err, RunTimeout):
+        span.status = RunStatus(code="timeout", reason="timeout", message=str(err))
+        span.error = {"type": "RunTimeout", "message": str(err), "timeout": err.timeout}
+        _get_logger().warning(
+            "Timed out", run_id=ctx.id, call_id=span.call_id, runnable_path=span.path, timeout=err.timeout
+        )
+        if collector is not None:
+            span.output = _collector_output_on_interrupt(collector)
+    else:
+        span.status = RunStatus(code="cancelled", reason="interrupted", message=str(err))
+        # If admission or input resolution was interrupted, keep the prompt for history recovery.
+        if span._input_dump is None and span.input is not None:
+            try:
+                span._input_dump = await dump_trace(span.input)
+            except Exception:
+                span._input_dump = None
+        if isinstance(err, InterruptError):
+            _get_logger().warning(
+                "Interrupted",
+                run_id=ctx.id,
+                call_id=span.call_id,
+                type="timbal.InterruptError",
+                from_call_id=err.call_id,
+            )
+            span.output = err.output
         else:
-            msg = getattr(collector, "_message", None)
-            if msg is not None:
-                raw = msg
-    if isinstance(raw, OutputEvent):
-        return raw.output
-    return raw
+            _get_logger().warning("Interrupted", run_id=ctx.id, call_id=span.call_id, type="asyncio.CancelledError")
+            if collector is None:
+                return
+            span.output = _collector_output_on_interrupt(collector)
+        span._output_dump = await dump(span.output)
+        return
+
+    # An async for loop does not forward aclose to a nested iterator.
+    if collector is not None:
+        try:
+            await collector.aclose()
+        except Exception as exc:
+            name = "collector_close_failed_on_exit" if closing else "collector_close_failed_on_timeout"
+            _get_logger().warning(name, error=str(exc))
+    if not closing:
+        # A timed-out post hook may have edited a message before the normal cache invalidation.
+        invalidate_message_dump_caches(span.output)
+        span._output_dump = await dump(span.output)
 
 
-_Tool = None
-_record_tool_requests = None
+async def _stop_call(span: Span, ctx: Any, err: BaseException, collector: Any) -> None:
+    """Translate a control signal or handler failure to the trace's terminal state."""
+    if isinstance(err, (GeneratorExit, RunTimeout, asyncio.CancelledError, InterruptError)):
+        await _interrupt(span, ctx, err, collector)
+    elif isinstance(err, RunCancelled):
+        span.status = RunStatus(code="cancelled", reason=err.reason, message=err.message)
+        span.output = {"status": err.reason, "reason": err.message}
+        span._output_dump = await dump(span.output)
+    elif isinstance(err, EarlyExit):
+        reason = "early_exit" if err.propagate else "early_exit_local"
+        span.status = RunStatus(code="cancelled", reason=reason, message=err.message)
+        span.output = span._output_dump = None
+    elif isinstance(err, GuardrailBlocked):
+        span.status = RunStatus(code="blocked", reason=f"guardrail:{err.rail}:{err.stage}", message=err.reason)
+        span.output = err.output
+        span._output_dump = await dump(span.output)
+    elif isinstance(err, PauseRequired):
+        event = err.output_event
+        span.status, span.output = event.status, event.output
+        span._output_dump = event._output_dump if hasattr(event, "_output_dump") else await dump(span.output)
+    elif isinstance(err, ApprovalPolicyError):
+        original = err.original
+        span.status = RunStatus(code="error", reason="approval_policy_error", message=str(original))
+        span.error = {
+            "type": type(original).__name__,
+            "message": str(original),
+            "traceback": "".join(traceback.format_exception(original)),
+            "runnable_path": err.runnable_path,
+        }
+    elif isinstance(err, WorkflowStepError):
+        step = err.step_error
+        span.status = RunStatus(code="error", reason="step_failed", message=step.get("message") if step else str(err))
+        if step is None:
+            step = {
+                "type": type(err).__name__,
+                "message": str(err),
+                "traceback": traceback.format_exc(),
+                "step_name": err.step_name,
+            }
+        span.error = step
+    elif isinstance(err, (KeyboardInterrupt, SystemExit)):
+        span.status = RunStatus(code="cancelled", reason="interrupted", message="")
+    else:
+        _record_error(span, err)
 
 
-def _emit_default_tool_usage(runnable: Any) -> None:
-    """On successful Tool completion, record ``{tool.name}:requests`` for billing defaults.
+async def _relay_until(agen: Any, deadline: float, path: str, timeout: float) -> AsyncGenerator[Any, None]:
+    """Relay ``agen`` until the loop clock passes ``deadline``, then close it and raise ``RunTimeout``.
 
-    Runs on every successful call — the imports are cached in module globals
-    after the first invocation.
+    The deadline wraps each ``__anext__`` only, never a ``yield``: a timeout held
+    across a yield would cancel whatever the consumer is awaiting instead.
+    Nested runnables absorb the cancellation and may still hand back their
+    ``interrupted`` events. Those are relayed, but ``agen`` is then closed
+    rather than resumed: leaving the timeout un-cancels the task, so the
+    handler would otherwise carry on as if nothing happened.
     """
-    global _Tool, _record_tool_requests
-    if _Tool is None:
-        from ..state import _record_tool_requests as _record_fn
-        from .tool import Tool
+    loop = asyncio.get_running_loop()
+    while True:
+        if loop.time() >= deadline:
+            await agen.aclose()
+            raise RunTimeout(path, timeout)
+        cm = asyncio.timeout_at(deadline)
+        try:
+            async with cm:
+                item = await agen.__anext__()
+        except StopAsyncIteration:
+            if cm.expired():
+                raise RunTimeout(path, timeout) from None
+            return
+        except Exception as exc:
+            if cm.expired():
+                raise RunTimeout(path, timeout) from exc
+            raise
+        yield item
+        if cm.expired():
+            await agen.aclose()
+            raise RunTimeout(path, timeout)
 
-        _Tool = Tool
-        _record_tool_requests = _record_fn
 
-    if not isinstance(runnable, _Tool):
-        return
-    if not runnable.record_default_request_usage:
-        return
-    _record_tool_requests(runnable.name)
+async def _await_until(awaitable: Coroutine[Any, Any, Any], deadline: float, path: str, timeout: float) -> Any:
+    """Await ``awaitable`` under ``deadline``; ``RunTimeout`` once it has passed.
+
+    Checked on exit too: a nested runnable absorbs the cancellation and returns
+    its interrupted output normally, which must not read as success.
+    """
+    loop = asyncio.get_running_loop()
+    if loop.time() >= deadline:
+        # Do not start the next stage after a previous hook used the budget.
+        # The coroutine was constructed by the caller but has not been awaited.
+        awaitable.close()
+        raise RunTimeout(path, timeout)
+    cm = asyncio.timeout_at(deadline)
+    try:
+        async with cm:
+            result = await awaitable
+    except Exception as exc:
+        if cm.expired():
+            raise RunTimeout(path, timeout) from exc
+        raise
+    if cm.expired() or loop.time() >= deadline:
+        raise RunTimeout(path, timeout)
+    return result
 
 
 _TimbalCollector = None
@@ -154,6 +493,10 @@ _BLOCKING_HANDLER_WARN_MS = float(os.getenv("TIMBAL_BLOCKING_WARN_MS", "100"))
 warning suggesting offload_blocking=True / an async handler. Set to 0 to warn
 on any sync handler; raise it (or set very high) to silence."""
 
+
+# ElevenLabs Agents tool interruption modes. Set on a Tool, or on an Agent or
+# Workflow passed in ``tools``. ``allow`` leaves caller barge-in unchanged.
+InterruptionMode = Literal["allow", "disable_during_tool", "disable_during_tool_and_turn"]
 
 ApprovalPolicy = bool | Callable[..., bool | ApprovalPolicyDecision | dict[str, Any]]
 ApprovalPrompt = str | Callable[..., str | None] | None
@@ -183,34 +526,9 @@ def _normalize_resume_values(raw: Any) -> dict[str, Any]:
     return normalized
 
 
-def _coerce_approval_resolution(value: Any) -> ApprovalResolution:
-    """Coerce a resume value landing on an approval gate into an ``ApprovalResolution``.
-
-    Accepts ``bool``, ``dict``, or ``ApprovalResolution``. Raises ``ValueError``
-    for anything else so a misrouted resume value fails fast at the gate rather
-    than silently approving/denying.
-    """
-    if isinstance(value, ApprovalResolution):
-        return value
-    if isinstance(value, bool):
-        return ApprovalResolution(approved=value)
-    if isinstance(value, dict):
-        return ApprovalResolution.model_validate(value)
-    raise ValueError(
-        f"resume value for an approval gate must be a bool, dict, or ApprovalResolution; got {type(value).__name__}."
-    )
-
-
-def _approval_id_for(path: str, input_dump: Any) -> str:
-    """Compute a stable approval_id for an invocation.
-
-    Hashes ``(path, validated_input)`` so the same decision resumes any retry
-    of the same call. Treat the returned id as opaque: the derivation is an
-    internal contract and may change across SDK versions, so do not persist
-    ids beyond the lifetime of a single pending run.
-    """
-    payload = {"path": path, "input": input_dump}
-    return hashlib.sha256(json.dumps(payload, sort_keys=True, default=str).encode()).hexdigest()[:32]
+ATTENDED_TRIGGER_KINDS = ("user_message", "resume")
+"""Root ``metadata.trigger`` kinds an approval reviewer reads as a person's turn (``ApprovalRequest.attended``;
+no trigger at all counts too). What an application starts (a wake, a routine) must not use them."""
 
 
 class Runnable(ABC, BaseModel):
@@ -280,12 +598,27 @@ class Runnable(ABC, BaseModel):
     approval_grant_key: str | Callable[..., str | None] | None = None
     """What a ``scope="session"`` approval ("yes, don't ask again") is remembered
     under, or a callable over the validated input returning it. ``None`` means
-    this runnable's path — "this tool". Set one per subcommand on a tool that
-    multiplexes them. A policy callable's ``ApprovalPolicyDecision.grant_key``
-    takes precedence."""
+    "this tool": this runnable's path, followed, inside an agent, for a tool set's
+    tool or one of the agent's own, by ``@`` and a digest of whose tool it is
+    (``_grant_key_for``). Set one per subcommand on a tool that multiplexes them.
+    A key set here is used as given. A policy callable's
+    ``ApprovalPolicyDecision.grant_key`` takes precedence."""
     approval_grantable: bool = True
     """Whether a human may remember an approval of this runnable for the rest of
     the session. ``False`` for decisions that must be taken every time."""
+    defer_until_eot: bool = False
+    """Mark a tool that must not run before a voice turn is confirmed.
+
+    Deepgram's ``defer_until_eot`` name, for work that cannot be undone (book,
+    charge, send, hang up). While speculative generation is on, every tool
+    call waits for that confirmation, flagged or not: the handler, its
+    ``pre_hook``, the approval gate, argument guardrails, and default-parameter
+    callables do not start, and a discarded attempt cancels the wait. The flag
+    records the intent (MCP sets it on tools annotated destructive). It does
+    not by itself hold or release a call. With speculative generation off
+    there is no gate, and a turn only starts after EndOfTurn, so tool timing
+    is unchanged.
+    """
 
     schema_params_mode: Literal["all", "required"] = "all"
     """Parameter inclusion mode: 'all' includes all params, 'required' only required ones."""
@@ -301,12 +634,13 @@ class Runnable(ABC, BaseModel):
     pre_hook: Callable[[], Any] | None = None
     """Pre-execution hook: parameterless callable; use get_run_context() for state.
 
-    Runs after input resolution and before Pydantic validation, so the params
-    model can see in-place changes to ``span.input`` (e.g. STT, middleware). A
-    callable ``requires_approval`` policy is evaluated *after* validation, but
-    this hook still runs on the first attempt, including when the run later cancels
-    for ``approval_required``. Defer expensive work until after approval by using
-    the handler or a nested Runnable.
+    Runs after input resolution, Pydantic validation, and the approval gate,
+    and only when the handler is about to run. Tool and workflow handlers
+    receive the already-validated kwargs; mutating ``span.input`` updates the
+    span record and is visible to later readers (an agent's
+    ``resolve_memory``, a system-prompt callable, a post-hook) but does not
+    change those kwargs. Defer expensive work until after approval by using
+    this hook, the handler, or a nested Runnable.
     """
     post_hook: Callable[[], Any] | None = None
     """Post-execution hook for runtime processing. Must be a parameterless callable.
@@ -320,6 +654,17 @@ class Runnable(ABC, BaseModel):
     Pydantic validation and before the approval gate; an ``escalate`` verdict forces the
     approval gate."""
 
+    timeout: float | None = None
+    """Optional wall-clock seconds for one foreground call of this runnable (for an
+    Agent, the whole turn: every LLM call and tool). Pre/post hooks share the
+    same deadline with the handler. On expiry the handler is
+    cancelled and closed, and the call ends with status ``timeout`` and a
+    ``RunTimeout`` error, keeping any partial output. A parent agent sees that
+    as an error tool result; a workflow step fails. ``None`` / non-positive = no
+    deadline. Starts after input resolution and the approval gate, so a paused
+    run does not spend it. Detached children use ``background_timeout`` instead.
+    A sync handler running inline on the event loop cannot be interrupted."""
+
     background_mode: Literal["auto", "always", "never"] = "never"
     """Background execution mode"""
 
@@ -332,6 +677,24 @@ class Runnable(ABC, BaseModel):
     """Optional seconds without log events before a background child is
     cancelled as ``stalled``. Resets on every emitted event. Distinct from
     ``background_timeout`` (wall-clock). ``None`` / non-positive = disabled."""
+
+    interruption_mode: InterruptionMode = "allow"
+    """Whether a voice caller can barge in around this runnable when it is used as a tool.
+
+    ``allow`` (default) interrupts at any time. ``disable_during_tool`` ignores
+    barge-in only while it runs; the spoken reply after it can be interrupted.
+    ``disable_during_tool_and_turn`` also plays that reply through, including the
+    reply after an approval or ``ask_user`` pause. Speech during the protected
+    window is still transcribed and opens the next turn. When several tools run
+    together, the strictest mode applies to that batch. A mode on a tool inside
+    a nested agent applies when that agent is the one on the call.
+    """
+
+    background_announce: Literal["when_idle", "silent", "interrupt"] | None = None
+    """How this child's completion asks for the session's attention, overriding
+    the channel's default: ``when_idle`` starts a turn once the channel is free,
+    ``silent`` only reaches the next turn, ``interrupt`` cuts in where the
+    channel can (voice; elsewhere it acts as ``when_idle``). ``None`` = default."""
 
     on_background_cancel: Callable[..., Any] | None = Field(default=None, exclude=True)
     """Optional hook fired when ``cancel_background_task`` cancels this child.
@@ -430,62 +793,16 @@ class Runnable(ABC, BaseModel):
             required_params = [
                 name
                 for name, param in sig.parameters.items()
-                if param.default is inspect.Parameter.empty
-                and param.kind != inspect.Parameter.VAR_POSITIONAL
-                and param.kind != inspect.Parameter.VAR_KEYWORD
+                if param.default is param.empty and param.kind not in (param.VAR_POSITIONAL, param.VAR_KEYWORD)
             ]
             if required_params:
                 raise ValueError(f"Callable must not have any required parameters, got required: {required_params}")
-
-        dependencies = []
-        try:
-            source_file = inspect.getsourcefile(fn)
-        except TypeError:
-            source_file = None
-        if source_file and source_file != "<string>":
-            try:
-                with open(source_file, encoding="utf-8") as f:
-                    full_file_source = f.read()
-
-                tree = ast.parse(full_file_source)
-                func_name = fn.__name__
-
-                # Collect all named function nodes matching func_name in one pass.
-                candidates = [
-                    node
-                    for node in ast.walk(tree)
-                    if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef) and node.name == func_name
-                ]
-
-                if len(candidates) == 1:
-                    target_node = candidates[0]
-                elif len(candidates) > 1:
-                    # Narrow by source line range when multiple definitions share the same name.
-                    source_lines, start_line = inspect.getsourcelines(fn)
-                    target_node = next(
-                        (n for n in candidates if start_line <= n.lineno <= start_line + len(source_lines)),
-                        candidates[0],
-                    )
-                else:
-                    # Fallback for lambdas: match by first line number.
-                    first_line = fn.__code__.co_firstlineno
-                    target_node = next(
-                        (n for n in ast.walk(tree) if isinstance(n, ast.Lambda) and n.lineno == first_line),
-                        None,
-                    )
-
-                if target_node:
-                    analyzer = RunContextDependencyAnalyzer()
-                    analyzer.visit(target_node)
-                    dependencies = analyzer.dependencies
-            except Exception:
-                _get_logger().debug("Could not determine step dependencies for runtime callable.")
 
         return {
             "is_coroutine": is_coroutine,
             "is_gen": is_gen,
             "is_async_gen": is_async_gen,
-            "dependencies": dependencies,
+            "dependencies": _step_dependencies(fn),
         }
 
     @field_validator("pre_hook", "post_hook")
@@ -498,24 +815,26 @@ class Runnable(ABC, BaseModel):
         instances of the same class with different sync/async hooks clobber each
         other's flags.
         """
-        if v is None:
-            return v
-        cls._inspect_callable(v)
+        if v is not None:
+            cls._inspect_callable(v)
         return v
+
+    def _hook_info(self, hook: Callable | None) -> tuple[bool | None, list[str]]:
+        info = self._inspect_callable(hook) if hook is not None else {}
+        return info.get("is_coroutine"), info.get("dependencies", [])
 
     def _prepare_default_params(self, default_params: dict[str, Any]) -> None:
         """Separates default_params into fixed (static) and runtime (callable) parameters."""
         if not isinstance(default_params, dict):
             raise ValueError("default_params must be a dictionary")
-        for param_name, param_value in default_params.items():
-            self.default_params[param_name] = param_value
-            if callable(param_value):
+        for name, value in default_params.items():
+            self.default_params[name] = value
+            if callable(value):
                 # Validate and store callable parameter
-                inspect_result = self._inspect_callable(param_value)
-                self._default_runtime_params[param_name] = {"callable": param_value, **inspect_result}
+                self._default_runtime_params[name] = {"callable": value, **self._inspect_callable(value)}
             else:
                 # Store static parameter
-                self._default_fixed_params[param_name] = param_value
+                self._default_fixed_params[name] = value
 
     def model_post_init(self, __context: Any) -> None:
         """Initialize the Runnable after Pydantic model creation."""
@@ -526,26 +845,14 @@ class Runnable(ABC, BaseModel):
         self._blocking_warned: bool = False
         # Guardrail wiring (see timbal.guardrails). _agent_guardrails is injected by the
         # owning Agent; _guardrails_exempt marks framework-internal runnables (the LLM
-        # wrapper, read_tool_result) whose inputs are framework-owned.
+        # wrapper, read_offloaded) whose inputs are framework-owned.
         self._agent_guardrails: Any = None
         self._guardrails_exempt: bool = False
         self._own_guardrail_runner: Any = None
         self._combined_guardrail_runner: Any = None
         self._combined_agent_runner: Any = None
-        if self.pre_hook is not None:
-            pre_hook_inspect = self._inspect_callable(self.pre_hook)
-            self._pre_hook_is_coroutine: bool | None = pre_hook_inspect["is_coroutine"]
-            self._pre_hook_dependencies: list[str] = pre_hook_inspect["dependencies"]
-        else:
-            self._pre_hook_is_coroutine = None
-            self._pre_hook_dependencies = []
-        if self.post_hook is not None:
-            post_hook_inspect = self._inspect_callable(self.post_hook)
-            self._post_hook_is_coroutine: bool | None = post_hook_inspect["is_coroutine"]
-            self._post_hook_dependencies: list[str] = post_hook_inspect["dependencies"]
-        else:
-            self._post_hook_is_coroutine = None
-            self._post_hook_dependencies = []
+        self._pre_hook_is_coroutine, self._pre_hook_dependencies = self._hook_info(self.pre_hook)
+        self._post_hook_is_coroutine, self._post_hook_dependencies = self._hook_info(self.post_hook)
 
         log_events = os.getenv("TIMBAL_LOG_EVENTS", "START,OUTPUT").split(",")
         self._log_events = set(event.strip() for event in log_events)
@@ -603,7 +910,7 @@ class Runnable(ABC, BaseModel):
         if isinstance(value, (list, tuple, set)):
             return [Runnable._coerce_to_json_safe(v) for v in value]
         if hasattr(value, "model_name"):
-            chain = getattr(value, "model_name")
+            chain = value.model_name
             if isinstance(chain, str):
                 return chain
         try:
@@ -682,7 +989,9 @@ class Runnable(ABC, BaseModel):
         plus a ``value`` key holding the current value. Override in subclasses
         to expose additional construction-time settings.
         """
-        return self._annotate_config({"name": self.name, "description": self.description})
+        return self._annotate_config(
+            {"name": self.name, "description": self.description, "interruption_mode": self.interruption_mode}
+        )
 
     @abstractmethod
     def nest(self, parent_path: str) -> None:
@@ -722,8 +1031,7 @@ class Runnable(ABC, BaseModel):
         Returns:
             The JSON schema representation of the params_model
         """
-        params_model_schema = self.params_model.model_json_schema()
-        return params_model_schema
+        return self.params_model.model_json_schema()
 
     # NOTE: Pydantic's `@computed_field` and functool's `@cached_property` interfere
     # with the abstract method's ability to force an implementation at instantiation time
@@ -751,8 +1059,7 @@ class Runnable(ABC, BaseModel):
         Returns:
             The JSON schema representation of the return_model
         """
-        return_model_schema = TypeAdapter(self.return_model).json_schema()
-        return return_model_schema
+        return TypeAdapter(self.return_model).json_schema()
 
     @cached_property
     def _formatted_params_schema(self) -> dict[str, Any]:
@@ -762,51 +1069,27 @@ class Runnable(ABC, BaseModel):
         schema_include_params, schema_exclude_params, and background_mode —
         all of which are fixed at construction time.
         """
-        selected_params = set()
-        # Start with either all params or just required ones
-        if self.schema_params_mode == "required":
-            selected_params = set(self.params_model_schema.get("required", []))
-        else:
-            selected_params = set(self.params_model_schema["properties"].keys())
+        schema = self.params_model_schema
+        required = schema.get("required", [])
+        fields = schema["properties"]
+        selected = set(required if self.schema_params_mode == "required" else fields)
+        selected.update(self.schema_include_params or ())
+        selected.difference_update(self.schema_exclude_params or ())
 
-        # Add any explicitly included params
-        if self.schema_include_params is not None:
-            selected_params.update(self.schema_include_params)
-
-        # Remove any explicitly excluded params
-        if self.schema_exclude_params is not None:
-            selected_params.difference_update(self.schema_exclude_params)
-
-        # Filter properties to only include selected params
+        # Keep schema order and expose message envelopes as ordinary agent prompts.
         properties = {}
-        for k, v in self.params_model_schema["properties"].items():
-            if k not in selected_params:
-                continue
-            # Simplify the structure of messages for LLM tool calling
-            if v.get("title") == "TimbalMessage":
-                properties[k] = {
-                    "type": "string",
-                    "description": "The input message to the agent.",
-                }
-            else:
-                properties[k] = v
-
-        # When background mode is auto, we'll expose this parameter to the LLM to let it decide
+        for name, spec in fields.items():
+            if name in selected:
+                if spec.get("title") == "TimbalMessage":
+                    spec = {"type": "string", "description": "The input message to the agent."}
+                properties[name] = spec
         if self.background_mode != "never":
             properties["run_in_background"] = {
                 "type": "boolean",
-                "default": True if self.background_mode == "always" else False,
+                "default": self.background_mode == "always",
                 "description": "Run in the background",
             }
-
-        # Strip excluded params from required
-        required = [r for r in self.params_model_schema.get("required", []) if r in selected_params]
-
-        return {
-            **self.params_model_schema,
-            "properties": properties,
-            "required": required,
-        }
+        return {**schema, "properties": properties, "required": [name for name in required if name in selected]}
 
     def format_params_model_schema(self) -> dict[str, Any]:
         """Format the parameter schema based on filtering rules.
@@ -883,6 +1166,17 @@ class Runnable(ABC, BaseModel):
 
         return _cancel(task_id)
 
+    def message_background_task(self, task_id: str, message: str) -> dict[str, Any]:
+        """Send a running background agent a message it reads after its current step."""
+        from ..state.background import message_background_task as _message
+
+        return _message(task_id, message, source="parent")
+
+    @property
+    def _takes_task_messages(self) -> bool:
+        """Whether this runnable, detached as a background task, reads messages sent to it (agents do)."""
+        return False
+
     def read_background_transcript(self, task_id: str, after: int = 0) -> dict[str, Any]:
         """Raw events for a background task from cursor ``after``."""
         from ..state.background import read_background_transcript as _read
@@ -926,13 +1220,7 @@ class Runnable(ABC, BaseModel):
         if inspect.iscoroutinefunction(fn):
             return await fn(**kwargs)
 
-        loop = asyncio.get_running_loop()
-        ctx = contextvars.copy_context()
-
-        def fn_with_ctx():
-            return ctx.run(fn, **kwargs)
-
-        return await loop.run_in_executor(None, fn_with_ctx)
+        return await asyncio.to_thread(fn, **kwargs)
 
     async def _resolve_approval_decision(self, validated_input: dict[str, Any]) -> ApprovalPolicyDecision:
         """Normalize approval configuration for this invocation.
@@ -945,60 +1233,45 @@ class Runnable(ABC, BaseModel):
         future code added here inherits the same contract.
         """
         try:
-            raw_policy = self.requires_approval
-            if callable(raw_policy):
-                raw_decision = await self._execute_approval_callable(raw_policy, validated_input)
-            else:
-                raw_decision = raw_policy
-
-            if isinstance(raw_decision, ApprovalPolicyDecision):
-                decision = raw_decision
-            elif isinstance(raw_decision, bool):
-                decision = ApprovalPolicyDecision(required=raw_decision)
-            elif isinstance(raw_decision, dict):
-                decision = ApprovalPolicyDecision.model_validate(raw_decision)
+            policy = self.requires_approval
+            raw = await self._execute_approval_callable(policy, validated_input) if callable(policy) else policy
+            if isinstance(raw, bool):
+                required, decision = raw, None
+            elif isinstance(raw, (ApprovalPolicyDecision, dict)):
+                decision = ApprovalPolicyDecision.model_validate(raw)
+                required = decision.required
             else:
                 raise TypeError(
                     "requires_approval must be a bool or callable returning bool, dict, or ApprovalPolicyDecision; "
-                    f"got {type(raw_decision).__name__}."
+                    f"got {type(raw).__name__}."
                 )
 
-            prompt = decision.prompt
-            if decision.required and prompt is None and self.approval_prompt is not None:
-                if callable(self.approval_prompt):
-                    prompt = await self._execute_approval_callable(self.approval_prompt, validated_input)
-                else:
+            prompt = decision.prompt if decision is not None else None
+            ui = decision.ui if decision is not None else None
+            key = decision.grant_key if decision is not None else None
+            if required:
+                if prompt is None:
                     prompt = self.approval_prompt
-
-            # Resolve the structured card. Callables receive the *redacted* input
-            # so a redactor/redact_keys config keeps secrets out of the card for
-            # free; static dict/BaseModel values are used as-authored.
-            ui = decision.ui
-            if decision.required and ui is None and self.approval_ui is not None:
-                if callable(self.approval_ui) and not isinstance(self.approval_ui, BaseModel):
-                    redacted = self._redact_validated_input(validated_input)
-                    ui = await self._execute_approval_callable(self.approval_ui, redacted)
-                else:
+                    if callable(prompt):
+                        prompt = await self._execute_approval_callable(prompt, validated_input)
+                if ui is None:
                     ui = self.approval_ui
-            if isinstance(ui, BaseModel):
-                ui = ui.model_dump(mode="json")
-
-            grant_key = decision.grant_key
-            if decision.required and grant_key is None and self.approval_grant_key is not None:
-                if callable(self.approval_grant_key):
-                    grant_key = await self._execute_approval_callable(self.approval_grant_key, validated_input)
-                else:
-                    grant_key = self.approval_grant_key
+                    if callable(ui) and not isinstance(ui, BaseModel):
+                        ui = await self._execute_approval_callable(ui, self._redact_validated_input(validated_input))
+                if key is None:
+                    key = self.approval_grant_key
+                    if callable(key):
+                        key = await self._execute_approval_callable(key, validated_input)
 
             return ApprovalPolicyDecision(
-                required=decision.required,
+                required=required,
                 prompt=prompt,
-                description=decision.description or self.approval_description,
-                kind=decision.kind or self.approval_kind,
-                ui=ui,
-                grant_key=grant_key,
-                grantable=decision.grantable and self.approval_grantable,
-                metadata=decision.metadata,
+                description=(decision and decision.description) or self.approval_description,
+                kind=(decision and decision.kind) or self.approval_kind,
+                ui=ui.model_dump(mode="json") if isinstance(ui, BaseModel) else ui,
+                grant_key=key,
+                grantable=(decision is None or decision.grantable) and self.approval_grantable,
+                metadata=decision.metadata if decision is not None else {},
             )
         except ApprovalPolicyError:
             raise
@@ -1048,19 +1321,20 @@ class Runnable(ABC, BaseModel):
 
     async def _resolve_input_params(self, input: dict[str, Any] | None = None) -> dict[str, Any]:
         """Merge fixed defaults, runtime defaults (lambdas), and input. Input takes priority."""
+        if not self._default_runtime_params:
+            return {**self._default_fixed_params, **(input or {})}
         input = input or {}
         resolved = dict(self._default_fixed_params)
 
         # Resolve runtime params (lambdas), skipping any already in input
-        if self._default_runtime_params:
-            pending = {
-                name: self._execute_runtime_callable(info["callable"], info["is_coroutine"])
-                for name, info in self._default_runtime_params.items()
-                if name not in input
-            }
-            if pending:
-                results = await asyncio.gather(*pending.values())
-                resolved.update(zip(pending.keys(), results, strict=True))
+        pending = {
+            name: self._execute_runtime_callable(info["callable"], info["is_coroutine"])
+            for name, info in self._default_runtime_params.items()
+            if name not in input
+        }
+        if pending:
+            results = await asyncio.gather(*pending.values())
+            resolved.update(zip(pending.keys(), results, strict=True))
 
         # Input takes priority over defaults
         resolved.update(input)
@@ -1076,13 +1350,7 @@ class Runnable(ABC, BaseModel):
         if self._is_coroutine:
             return await self.handler(**validated_input)
         if self.offload_blocking:
-            loop = asyncio.get_running_loop()
-            ctx = contextvars.copy_context()
-
-            def handler_func():
-                return ctx.run(self.handler, **validated_input)
-
-            return await loop.run_in_executor(None, handler_func)
+            return await asyncio.to_thread(self.handler, **validated_input)
         # Sync handlers run inline on the event loop: while one runs, every
         # other coroutine on this worker waits. Cheap handlers benefit (no
         # threadpool hop); blocking ones degrade concurrent request latency,
@@ -1105,104 +1373,66 @@ class Runnable(ABC, BaseModel):
     async def _execute_handler(
         self, validated_input: dict[str, Any], run_context: Any, span: Any, event_queue: Any | None = None
     ) -> AsyncGenerator[tuple[Event | None, Any, Any], None]:
-        """Execute the handler with optional event streaming.
-
-        Yields tuples of (event, output, collector) where output is None until the final iteration.
-        Collector is yielded so it can be accessed for partial results on interruption.
-        """
-        handler_start = time.perf_counter()
-        async_gen = None
-        output = None
-        collector = None
-
+        """Relay chunks, exposing the collector before the first event for interruption and handoff."""
+        if not self._is_gen and not self._is_async_gen:
+            yield None, await self._execute_simple(validated_input), None
+            return
+        start = time.perf_counter()
         if self._is_gen:
-            loop = asyncio.get_running_loop()
-            ctx = contextvars.copy_context()
-            gen = self.handler(**validated_input)
-            async_gen = sync_to_async_gen(gen, loop, ctx)
-        elif self._is_async_gen:
-            async_gen = self.handler(**validated_input)
+            loop, ctx = asyncio.get_running_loop(), contextvars.copy_context()
+            source = sync_to_async_gen(self.handler(**validated_input), loop, ctx)
         else:
-            output = await self._execute_simple(validated_input)
+            source = self.handler(**validated_input)
+        try:
+            first = await source.__anext__()
+        except StopAsyncIteration:
+            # Empty workflows and generators have no collector or result.
+            yield None, None, None
+            return
+        factory = get_collector_registry().get_collector_type(first)
+        if not factory:
+            yield None, None, None
+            return
+        collector = factory(async_gen=source, start=start)
+        if event_queue is not None and hasattr(event_queue, "_handler_aclose"):
+            event_queue._handler_aclose = collector.aclose
+        yield None, None, collector
 
-        if async_gen:
-            output = None
-            # Peek at first element to determine collector type.
-            # An empty generator (e.g. a Workflow with zero steps) is valid: leave
-            # output as None and skip collector setup. We must catch
-            # StopAsyncIteration here because letting it escape the body of
-            # this async generator becomes a RuntimeError per PEP 479/525.
-            try:
-                first_chunk = await async_gen.__anext__()
-            except StopAsyncIteration:
-                first_chunk = None
-                async_gen = None
-        if async_gen:
-            collector_type = get_collector_registry().get_collector_type(first_chunk)
-            if collector_type:
-                collector = collector_type(async_gen=async_gen, start=handler_start)
-                if event_queue is not None and hasattr(event_queue, "_handler_aclose"):
-                    event_queue._handler_aclose = collector.aclose
+        def publish(item):
+            # Nested events have already been logged but still belong in the background transcript.
+            if isinstance(item, BaseEvent):
+                event = item
+            else:
+                event = DeltaEvent(
+                    run_id=run_context.id,
+                    parent_run_id=run_context.parent_id,
+                    path=span.path,
+                    call_id=span.call_id,
+                    parent_call_id=span.parent_call_id,
+                    item=item if isinstance(item, DeltaItem) else Custom(id=span.call_id, data=item),
+                )
+                self._log_event(event)
+            if event_queue:
+                event_queue.put_nowait(event)
+            return event
 
-                # Yield collector immediately so it's available for interruption handling
-                yield (None, None, collector)
+        # A provider can produce several items from the chunk used to choose the collector.
+        first_item = collector.process(first)
+        pop = getattr(collector, "pop_pending_stream_item", None)
+        if callable(pop):
+            pending = [first_item] if first_item is not None else []
+            while (item := pop()) is not None:
+                pending.append(item)
+            for item in pending:
+                yield publish(item), None, collector
+        elif first_item is not None:
+            yield publish(first_item), None, collector
+        async for item in collector:
+            yield publish(item), None, collector
+        yield None, collector.result(), collector
 
-                def process_event(event):
-                    # Already a BaseEvent: a nested runnable (or a handler that
-                    # speaks Timbal events natively, e.g. a coding-harness
-                    # sidecar) built and logged it, so it needs no wrapping. It
-                    # still has to reach the sink — after detach the background
-                    # event log is the *only* copy of a child's stream, and
-                    # dropping these leaves the parent with an empty transcript
-                    # and no child ids to cancel or resume by.
-                    if isinstance(event, BaseEvent):
-                        if event_queue:
-                            event_queue.put_nowait(event)
-                        return event
-                    # Wrap non-delta events in a CustomItem
-                    if not isinstance(event, DeltaItem):
-                        # We use the runnable call id to aggregate events from the same call
-                        event = Custom(id=span.call_id, data=event)
-                    event = DeltaEvent(
-                        run_id=run_context.id,
-                        parent_run_id=run_context.parent_id,
-                        path=span.path,
-                        call_id=span.call_id,
-                        parent_call_id=span.parent_call_id,
-                        item=event,
-                    )
-                    if event.type in self._log_events and _events_logging_enabled():
-                        _get_logger().info(event.type, **event.model_dump())
-                    if event_queue:
-                        event_queue.put_nowait(event)
-                    return event
-
-                # We need to manually process the first chunk, since we removed it from the generator.
-                # Some collectors (e.g. ChatCompletionCollector) can emit multiple stream items
-                # per source chunk — process() returns the first and queues the rest.
-                first_event = collector.process(first_chunk)
-                pending_events = [first_event] if first_event is not None else []
-                pop_pending = getattr(collector, "pop_pending_stream_item", None)
-                if callable(pop_pending):
-                    while True:
-                        pending_item = pop_pending()
-                        if pending_item is None:
-                            break
-                        pending_events.append(pending_item)
-                for raw_event in pending_events:
-                    event = process_event(raw_event)
-                    if event is not None:
-                        yield (event, None, collector)
-                # Process remaining events
-                async for event in collector:
-                    event = process_event(event)
-                    if event is not None:
-                        yield (event, None, collector)
-                # Keep the final result
-                output = collector.result()
-
-        # Yield a final marker with the output and collector
-        yield (None, output, collector)
+    def _record_default_usage(self) -> None:
+        """Tools opt into per-request billing on successful completion."""
 
     def _set_agent_guardrails(self, runner: Any) -> None:
         """Inject the owning agent's guardrail runner (called at tool registration)."""
@@ -1293,7 +1523,7 @@ class Runnable(ABC, BaseModel):
                         runnable_path=self._path,
                     )
             if new_args is not None:
-                validated_input = dict(self.params_model.model_validate(new_args))
+                validated_input = dict(iter(self.params_model.model_validate(new_args)))
 
         verdict, rail = outcome.verdict, outcome.rail
         if verdict is None:
@@ -1309,6 +1539,8 @@ class Runnable(ABC, BaseModel):
                 prompt=prompt,
                 description=verdict.reason,
                 kind="guardrail_escalation",
+                # (A runnable whose approvals cannot be remembered keeps that when a guardrail asks for one.)
+                grantable=self.approval_grantable,
                 metadata={"guardrail": rail.name},
             )
             return validated_input, events, forced, False
@@ -1324,260 +1556,111 @@ class Runnable(ABC, BaseModel):
         span._output_dump = None
         return validated_input, events, None, True
 
-    async def _apply_approval_gate(
+    _apply_approval_gate = approval.apply_approval_gate
+
+    async def _review_gate(
         self,
         approval_decision: ApprovalPolicyDecision,
-        validated_input: dict[str, Any],
+        redacted_input: Any,
         span: Any,
         run_context: Any,
-    ) -> tuple[bool, "ApprovalEvent | None", dict[str, Any]]:
-        """Run the human-approval gate for one invocation.
+        *,
+        hidden: bool = False,
+    ) -> Any:
+        """The verdict of the nearest calling agent's ``approval_reviewer`` on this gate, or None (no reviewer, or
+        one that does not review this kind of approval)."""
+        from ..types.message import Message
 
-        All span status/output/metadata mutations for the gate happen here.
+        caller = run_context.parent_of(span)
+        while caller is not None and getattr(caller.runnable, "_approval_reviewer", None) is None:
+            caller = run_context.parent_of(caller)
+        if caller is None:
+            return None
+        reviewer = caller.runnable._approval_reviewer
+        if not reviewer.reviews(approval_decision.kind):
+            return None
+        from .approval_reviewer import ApprovalRequest, said_by_the_user
 
-        Returns ``(proceed, approval_event, validated_input)``:
+        # Evidence is what the person said, to the agent the person talks to: the root agent of the run a person
+        # (or a channel) started. Every agent below it got its prompt from a model or from code: a subagent,
+        # an agent under a workflow step, and an agent some call's code started as a run of its own (inside a
+        # tool or step body, where it is its run's root). Followed up the call chain, across those runs.
+        outermost, top_context, top_span = caller, run_context, caller
+        while True:
+            above = top_context.parent_of(top_span)
+            if above is None:
+                invoker = top_context.__dict__.get("_invoker")
+                if invoker is None:
+                    break
+                invoking_context, invoking_call_id = invoker
+                above = invoking_context._trace.get(invoking_call_id) if invoking_context is not None else None
+                if above is None:
+                    outermost = None  # the call that started this run cannot be found: nobody to cite
+                    break
+                top_context = invoking_context
+            top_span = above
+            if isinstance(top_span.memory, list):
+                outermost = top_span
 
-        - ``proceed=False, event=None`` — the gate ended the run (claimed by
-          another worker, cancelled, or denied); the caller just returns.
-        - ``proceed=False, event=ApprovalEvent`` — the gate is pending; the
-          caller yields the event and returns.
-        - ``proceed=True`` — approved; ``validated_input`` may carry the
-          human's edit-on-approve overrides.
-        """
-        # ``approval_id`` MUST be derived from the unredacted input
-        # so the resume call (which carries the full input) lands
-        # on the same id as the original gate.
-        input_dump = await dump(validated_input)
-        approval_id = _approval_id_for(span.path, input_dump)
+        def said(span: Any) -> list[str]:
+            memory = span.memory if isinstance(span.memory, list) else []
+            return [
+                text
+                for message in memory
+                if isinstance(message, Message)
+                and said_by_the_user(message)
+                and (text := message.collect_text().strip())
+            ]
 
-        # Compute the redacted view once and use it for every
-        # public surface. The unredacted ``validated_input`` is
-        # still what the handler sees on resume.
-        redacted_input = self._redact_validated_input(validated_input)
-        redaction_active = self.approval_redactor is not None or bool(self.approval_redact_keys)
-        if redaction_active:
-            span.input = redacted_input
-            span._input_dump = await dump(redacted_input)
+        # The request the person-facing agent is acting on may itself be one a running call posted to its
+        # session (``ChatSession.send`` from a tool): its latest message that is not the runtime's.
+        posted_by_code = None
+        if outermost is not None:
+            for message in reversed(outermost.memory if isinstance(outermost.memory, list) else []):
+                if (
+                    isinstance(message, Message)
+                    and message.role == "user"
+                    and (message.metadata or {}).get("source") is None
+                ):
+                    if (message.metadata or {}).get("sent_by"):
+                        posted_by_code = message.collect_text().strip() or None
+                    break
 
-        try:
-            input_schema = self.format_params_model_schema()
-        except Exception:
-            input_schema = None
-        # Set by the agent on the START event when this gate fires inside a
-        # tool call (see Agent._safe_tool_dispatch). None for direct calls.
-        tool_call_id = span.metadata.get("tool_call_id")
-        # "This tool" unless the decision named something narrower.
-        grant_key = approval_decision.grant_key or span.path
-        span.metadata["approval"] = {
-            "id": approval_id,
-            "required": True,
-            "prompt": approval_decision.prompt,
-            "description": approval_decision.description,
-            "kind": approval_decision.kind,
-            "ui": approval_decision.ui,
-            "input_schema": input_schema,
-            "tool_call_id": tool_call_id,
-            "grant_key": grant_key,
-            "grantable": approval_decision.grantable,
-            "metadata": approval_decision.metadata,
-            "input": redacted_input,
-        }
-        approval_resolution = None
-        approval_cancel: Cancel | None = None
-        granted_by: ApprovalGrant | None = None
-        if approval_id in run_context._resume_values:
-            run_context._used_resume_ids.add(approval_id)
-            raw_resume = run_context._resume_values[approval_id]
-            # A Cancel value aborts the whole run rather than approving or
-            # denying. It is not a valid ApprovalResolution input, so it
-            # routes around coercion — but still flows through the durable
-            # claim below so a cancel and an approve racing on two workers
-            # can't both win.
-            if isinstance(raw_resume, Cancel):
-                approval_cancel = raw_resume
-            else:
-                approval_resolution = _coerce_approval_resolution(raw_resume)
-        if approval_resolution is not None and approval_resolution.is_expired():
-            span.metadata["approval"]["expired"] = True
-            span.metadata["approval"]["expired_at"] = approval_resolution.expires_at
-            # Counter fires for the *expired* resolution. The gate
-            # then re-emits below, which adds a fresh :required tick.
-            run_context.update_usage("approvals:expired", 1)
-            approval_resolution = None
-
-        # No explicit answer for this call: an earlier "don't ask again" in this
-        # session may cover it. An explicit resume value always wins — a human who
-        # declined *this* call after remembering the tool meant this call.
-        if approval_resolution is None and approval_cancel is None and approval_decision.grantable:
-            granted_by = await self._find_approval_grant(run_context, grant_key)
-            if granted_by is not None:
-                approval_resolution = ApprovalResolution(
-                    approved=True,
-                    scope="session",
-                    reason="Approved by a session grant.",
-                    approver_id=granted_by.approver_id,
-                    comment=granted_by.comment,
-                    decided_at=granted_by.granted_at,
-                    expires_at=granted_by.expires_at,
-                    metadata={"granted_by": granted_by.approval_id, "grant_key": granted_by.key},
-                )
-                span.metadata["approval"]["granted"] = granted_by.model_dump(mode="json")
-                run_context.update_usage("approvals:granted", 1)
-
-        # A decision OR a cancel claims the gate; the first claimer wins and
-        # any later duplicate (resolve or cancel) stops here. A grant is not a
-        # resume of a pending gate, so there is nothing to race for.
-        if (
-            (approval_resolution is not None or approval_cancel is not None)
-            and granted_by is None
-            and run_context._tracing_provider is not None
-        ):
-            claimed = await run_context._tracing_provider.claim_approval(
-                str(run_context.parent_id) if run_context.parent_id else None,
-                approval_id,
-                str(run_context.id),
-            )
-            if not claimed:
-                span.metadata["approval"]["claim"] = {
-                    "claimed": False,
-                    "parent_id": str(run_context.parent_id) if run_context.parent_id else None,
-                }
-                span.status = RunStatus(
-                    code="cancelled",
-                    reason="approval_already_claimed",
-                    message="Approval was already claimed by another resume run.",
-                )
-                span.output = {
-                    "approval_id": approval_id,
-                    "status": "approval_already_claimed",
-                }
-                span._output_dump = await dump(span.output)
-                return False, None, validated_input
-
-        if approval_cancel is not None:
-            run_context.update_usage("approvals:cancelled", 1)
-            message = approval_cancel.reason or "Run cancelled by user."
-            span.metadata["approval"]["cancelled"] = True
-            span.status = RunStatus(code="cancelled", reason="cancelled", message=message)
-            span.output = {"approval_id": approval_id, "status": "cancelled", "reason": message}
-            span._output_dump = await dump(span.output)
-            return False, None, validated_input
-
-        if approval_resolution is None:
-            # Status/output MUST be set BEFORE the caller yields the event.
-            # If the consumer breaks the stream right after seeing the
-            # ApprovalEvent, GeneratorExit fires at the yield and we'd
-            # otherwise persist this span as 'interrupted'.
-            span.status = RunStatus(
-                code="cancelled",
-                reason="approval_required",
-                message="Approval required before runnable execution.",
-            )
-            span.output = {
-                "approval_id": approval_id,
-                "status": "approval_required",
-                "prompt": approval_decision.prompt,
-            }
-            span._output_dump = await dump(span.output)
-
-            approval_event = ApprovalEvent(
-                run_id=run_context.id,
-                parent_run_id=run_context.parent_id,
-                path=span.path,
-                call_id=span.call_id,
-                parent_call_id=span.parent_call_id,
-                t0=int(time.time() * 1000),
-                approval_id=approval_id,
-                runnable_path=span.path,
-                runnable_name=self.name,
-                runnable_type=self.metadata.get("type", self.__class__.__name__),
-                tool_call_id=tool_call_id,
-                input=redacted_input,
-                input_schema=input_schema,
-                prompt=approval_decision.prompt,
-                description=approval_decision.description,
-                kind=approval_decision.kind,
-                ui=approval_decision.ui,
-                grant_key=grant_key,
-                grantable=approval_decision.grantable,
-                metadata=approval_decision.metadata,
-            )
-            run_context.update_usage("approvals:required", 1)
-            return False, approval_event, validated_input
-
-        # Resolution found and not expired — capture the audit
-        # snapshot before deciding the gate's outcome. Typed fields
-        # are surfaced under ``resolution`` so trace consumers can
-        # query e.g. ``approval.resolution.approver_id`` directly.
-        span.metadata["approval"]["resolution"] = {
-            "approved": approval_resolution.approved,
-            "scope": approval_resolution.scope,
-            "reason": approval_resolution.reason,
-            "approver_id": approval_resolution.approver_id,
-            "comment": approval_resolution.comment,
-            "decided_at": approval_resolution.decided_at,
-            "expires_at": approval_resolution.expires_at,
-            "override_input": approval_resolution.override_input,
-            "metadata": approval_resolution.metadata,
-        }
-        if not approval_resolution.approved:
-            run_context.update_usage("approvals:denied", 1)
-            span.status = RunStatus(
-                code="cancelled",
-                reason="approval_denied",
-                message=approval_resolution.reason or "Approval denied.",
-            )
-            span.output = {
-                "approval_id": approval_id,
-                "status": "approval_denied",
-                "reason": approval_resolution.reason,
-            }
-            span._output_dump = await dump(span.output)
-            return False, None, validated_input
-
-        run_context.update_usage("approvals:approved", 1)
-
-        # "Yes, and don't ask again": remember the human's decision for the rest
-        # of the session. A grant-derived resolution is already remembered.
-        if approval_resolution.scope == "session" and granted_by is None:
-            if approval_decision.grantable:
-                await self._store_approval_grant(
-                    run_context,
-                    ApprovalGrant(
-                        key=grant_key,
-                        runnable_path=span.path,
-                        approval_id=approval_id,
-                        run_id=str(run_context.id),
-                        granted_at=approval_resolution.decided_at or int(time.time() * 1000),
-                        expires_at=approval_resolution.expires_at,
-                        approver_id=approval_resolution.approver_id,
-                        comment=approval_resolution.comment,
-                    ),
-                )
-                run_context.update_usage("approvals:remembered", 1)
-            else:
-                # The call itself is approved; only the memory is refused.
-                span.metadata["approval"]["grant_refused"] = True
-                _get_logger().warning(
-                    "Approval resolution asked for scope='session' on a gate that is not grantable; "
-                    "approving this call only.",
-                    runnable_path=span.path,
-                    approval_id=approval_id,
-                )
-
-        # Edit-on-approve: merge the human's overrides over the proposed
-        # input (override wins) and re-validate so the handler runs with
-        # the corrected, type-checked values. The audit snapshot above
-        # already recorded what was overridden.
-        if approval_resolution.override_input:
-            merged_input = {**validated_input, **approval_resolution.override_input}
-            validated_input = dict(self.params_model.model_validate(merged_input))
-            # Reflect what actually runs on the public input surface (redacted).
-            span.input = self._redact_validated_input(validated_input)
-            span._input_dump = await dump(span.input)
-            span.metadata["approval"]["effective_input"] = span.input
-
-        return True, None, validated_input
+        if outermost is not None and outermost is top_span:
+            # ``top_span`` is the root of the run nothing else started: an agent there talks to the person.
+            user_messages = said(outermost)
+            delegated_by = caller if outermost is not caller else None
+        else:
+            # Under a workflow step, a tool, or a chain that cannot be followed: a request, not the user's words.
+            user_messages = []
+            delegated_by = caller
+        # Who started the turn is on the root of that same run; a chain that cannot be followed shows nobody,
+        # and neither does a turn opened by a message a call's code posted.
+        trigger = (top_span.metadata or {}).get("trigger") if outermost is not None else None
+        attended = (
+            outermost is not None
+            and posted_by_code is None
+            and (not isinstance(trigger, dict) or trigger.get("kind") in ATTENDED_TRIGGER_KINDS)
+        )
+        user_messages = user_messages[-reviewer.context_messages :] if reviewer.context_messages else []
+        delegation = posted_by_code
+        if delegated_by is not None:
+            asked = said(delegated_by)
+            delegation = asked[-1] if asked else delegation
+        request = ApprovalRequest(
+            tool=self.name,
+            arguments=redacted_input,
+            description=getattr(self, "description", None),
+            prompt=approval_decision.prompt,
+            kind=approval_decision.kind,
+            ui=approval_decision.ui,
+            user_messages=user_messages,
+            attended=attended,
+            trigger=trigger if isinstance(trigger, dict) else None,
+            delegation=delegation,
+            hidden_arguments=hidden,
+        )
+        return await reviewer.decide(request)
 
     @staticmethod
     async def _find_approval_grant(run_context: Any, grant_key: str) -> ApprovalGrant | None:
@@ -1598,28 +1681,22 @@ class Runnable(ABC, BaseModel):
             )
             return None
         grants = session.get(APPROVAL_GRANTS_SESSION_KEY)
-        if not isinstance(grants, dict):
-            return None
-        raw = grants.get(grant_key)
-        if raw is None:
+        if not isinstance(grants, dict) or grant_key not in grants:
             return None
         try:
-            grant = ApprovalGrant.model_validate(raw)
+            grant = ApprovalGrant.model_validate(grants[grant_key])
         except Exception:
             return None
-        if grant.is_expired():
-            return None
-        return grant
+        return None if grant.is_expired() else grant
 
     @staticmethod
     async def _store_approval_grant(run_context: Any, grant: ApprovalGrant) -> None:
-        """Persist a grant in the session; ``_save_trace`` writes it to the root span."""
+        """Extend this branch alone. The parent and siblings may still read the old grant map."""
         session = await run_context.get_session()
         grants = session.get(APPROVAL_GRANTS_SESSION_KEY)
-        if not isinstance(grants, dict):
-            grants = {}
-            session[APPROVAL_GRANTS_SESSION_KEY] = grants
-        grants[grant.key] = grant.model_dump(mode="json")
+        updated = dict(grants) if isinstance(grants, dict) else {}
+        updated[grant.key] = grant.model_dump(mode="json")
+        session[APPROVAL_GRANTS_SESSION_KEY] = updated
 
     async def _finalize_suspend(self, suspend_signal: Suspend, span: Any, run_context: Any) -> InteractionEvent:
         """Record a ``suspend()`` pause on the span and build its InteractionEvent.
@@ -1627,248 +1704,144 @@ class Runnable(ABC, BaseModel):
         The same durable resume rails as approvals (parent_id + tracing
         provider) re-fire the handler with the supplied value on resume.
         """
-        span.status = RunStatus(
-            code="cancelled",
-            reason="input_required",
-            message="Input required to resume.",
-        )
-        span.output = {
-            "suspension_id": suspend_signal.suspension_id,
-            "status": "input_required",
-            "kind": suspend_signal.kind,
-            "payload": suspend_signal.payload,
-        }
+        key = suspend_signal.suspension_id
+        body = {"kind": suspend_signal.kind, "payload": suspend_signal.payload}
+        span.status = RunStatus(code="cancelled", reason="input_required", message="Input required to resume.")
+        span.output = {"suspension_id": key, "status": "input_required", **body}
         span._output_dump = await dump(span.output)
-        # Set by the agent on the START event when this suspension fires
-        # inside a tool call. None for direct (non-agent) calls.
-        tool_call_id = span.metadata.get("tool_call_id")
-        span.metadata["suspension"] = {
-            "id": suspend_signal.suspension_id,
-            "kind": suspend_signal.kind,
-            "payload": suspend_signal.payload,
-            "response_schema": suspend_signal.response_schema,
-            "tool_call_id": tool_call_id,
-        }
+        body["response_schema"] = suspend_signal.response_schema
+        body["tool_call_id"] = span.metadata.get("tool_call_id")
+        origin = await run_context._question_origin_for_pause(key)
+        span.metadata["suspension"] = {"id": key, **body}
+        if origin is not None:
+            span.metadata["suspension"]["pending_since"] = origin
         run_context.update_usage("suspends:required", 1)
-        return InteractionEvent(
-            run_id=run_context.id,
-            parent_run_id=run_context.parent_id,
-            path=span.path,
-            call_id=span.call_id,
-            parent_call_id=span.parent_call_id,
-            t0=int(time.time() * 1000),
-            interaction_id=suspend_signal.suspension_id,
-            kind=suspend_signal.kind,
-            runnable_path=span.path,
-            runnable_name=self.name,
-            runnable_type=self.metadata.get("type", self.__class__.__name__),
-            tool_call_id=tool_call_id,
-            payload=suspend_signal.payload,
-            response_schema=suspend_signal.response_schema,
-        )
+        return InteractionEvent(interaction_id=key, **approval.card_fields(self, run_context, span), **body)
 
     def _spawn_background_task(
-        self, validated_input: dict[str, Any], input: dict[str, Any], run_context: Any, span: Any
-    ) -> dict[str, Any]:
-        """Spawn the handler as a background task on the session bag.
+        self, input: dict, run_context: Any, span: Span, *, params=None, events=None, collector=None
+    ) -> tuple[dict[str, Any], asyncio.Future[None], Any]:
+        """Start a handler or take over its live stream. Only a handoff waits for a foreground snapshot.
 
-        Returns the ``{"task_id", "status"}`` placeholder output for the
-        launching span. Events go to an append-only log on the current
-        :class:`~timbal.state.background.BackgroundTaskStore` (inherited
-        across sequential turns via ``parent_id``). They are **not** yielded
-        back onto the parent stream after detach.
+        A new task owns its output but the foreground call owns its placeholder status. A continuation
+        owns the original span, including its final status, post-hook edits and durable final save.
         """
-        from ..state.background import (
-            ensure_background_store,
-            get_background_depth,
-            register_background_task,
-            reset_background_depth,
-            set_background_depth,
-        )
+        from ..state import background
 
-        parent_span = run_context.parent_span()
-        if not parent_span:
+        continuing = events is not None
+        if not continuing and not run_context.parent_span():
             raise ValueError("Parent span not found. Cannot run in background.")
 
-        store = ensure_background_store(run_context)
-        depth = get_background_depth()
-        # Reserve before create_task so parallel tool spawns cannot overrun the cap.
-        store.begin_spawn(depth)
-        record_box: list[Any] = []
+        store = background.ensure_background_store(run_context)
+        depth = background.get_background_depth()
+        ready = asyncio.get_running_loop().create_future()
 
-        async def _bg_handler_execution():
-            token = set_background_depth(depth + 1)
-            record = record_box[0]
-            # Ambient emits from the detached child must reach its background
-            # log — after detach the only copy of its stream — not the finished
-            # foreground call. Nested runnables inside the child attach their
-            # own per-call sinks whose drained events reach the record via
-            # process_event; only this root frame needs the forwarding sink.
-            bg_emit_sink = _EmitSink(asyncio.get_running_loop(), forward=record.put_nowait)
-            span._emit_sink = bg_emit_sink
-            output = None
+        async def run() -> Any:
+            token = background.set_background_depth(depth + 1)
+            run_context._live_background += 1
+            sink = output = task_token = None
             try:
-                async for _, final_output, _handler_collector in self._execute_handler(
-                    validated_input, run_context, span, record
-                ):
-                    if final_output is not None:
-                        output = final_output
-
-                # Post hook might modify the output, so we dump afterwards
-                span._output_dump = await dump(output)
-                span.output = output
-                _emit_default_tool_usage(self)
-
-                set_parent_call_id(span.parent_call_id)
-                set_call_id(span.call_id)
-                if self.post_hook is not None:
-                    await self._execute_runtime_callable(self.post_hook, self._post_hook_is_coroutine)
-
-            except asyncio.CancelledError:
-                raise
-            finally:
-                bg_emit_sink.close()
-                reset_background_depth(token)
-                record.log.close()
-            return output
-
-        task: asyncio.Task | None = None
-        registered = False
-        try:
-            task = asyncio.create_task(_bg_handler_execution(), context=contextvars.copy_context())
-            record = register_background_task(
-                name=self.name,
-                input=input,
-                task=task,
-                on_cancel=self.on_background_cancel,
-                timeout=self.background_timeout,
-                stall_timeout=self.background_stall_timeout,
-            )
-            registered = True
-        except BaseException:
-            if not registered:
-                store.abort_spawn()
-                if task is not None:
-                    task.cancel()
-            raise
-        record_box.append(record)
-        return {"task_id": record.task_id, "status": "running"}
-
-    def _handoff_background_task(
-        self,
-        handler_events: AsyncGenerator[tuple[Event | None, Any, Any], None],
-        input: dict[str, Any],
-        run_context: Any,
-        span: Any,
-        collector: Any,
-    ) -> tuple[dict[str, Any], asyncio.Event, Any]:
-        """Transfer exclusive ownership of a live handler iterator to a child task."""
-        from ..state.background import (
-            ensure_background_store,
-            get_background_depth,
-            register_background_task,
-            reset_background_depth,
-            set_background_depth,
-        )
-
-        store = ensure_background_store(run_context)
-        depth = get_background_depth()
-        store.begin_spawn(depth)
-        start = asyncio.Event()
-        record_box: list[Any] = []
-
-        async def _continue_in_background() -> Any:
-            token = set_background_depth(depth + 1)
-            output = None
-            bg_emit_sink = None
-            try:
-                await start.wait()
-                record = record_box[0]
-                # After cutover the record log is the only copy of the child's
-                # stream: rebind ambient RunContext.emit() delivery to it (the
-                # foreground sink was drained and closed by _stream's finally).
-                bg_emit_sink = _EmitSink(asyncio.get_running_loop(), forward=record.put_nowait)
-                span._emit_sink = bg_emit_sink
-                record.schedule_stall_watchdog()
-                async for event, final_output, _handler_collector in handler_events:
-                    if event is not None:
+                # The record must exist before even an eager task can emit. A handoff also waits
+                # for the final foreground save, outside the stall watchdog but inside the timeout.
+                await ready
+                task_token = background.set_background_task_id(record.task_id)
+                sink = span._emit_sink = _EmitSink(asyncio.get_running_loop(), forward=record.put_nowait)
+                if continuing:
+                    record.schedule_stall_watchdog()
+                    stream = events
+                else:
+                    stream = self._execute_handler(params, run_context, span, record)
+                async for event, result, _ in stream:
+                    if continuing and event is not None:
                         record.ingest(event)
-                    if final_output is not None:
-                        output = final_output
+                    if result is not None:
+                        output = result
 
-                if isinstance(output, OutputEvent):
-                    if output.status.code in {"cancelled", "error"}:
-                        span.status = output.status
-                        span.error = output.error
+                if continuing and isinstance(output, OutputEvent):
+                    if output.status.code in {"cancelled", "error", "timeout"}:
+                        span.status, span.error = output.status, output.error
                     output = output.output
+                if not continuing:
+                    span._output_dump = await dump(output)
                 span.output = output
-                if span.status is None:
-                    _emit_default_tool_usage(self)
+                if not continuing or span.status is None:
+                    self._record_default_usage()
 
                 set_parent_call_id(span.parent_call_id)
                 set_call_id(span.call_id)
                 if self.post_hook is not None:
                     await self._execute_runtime_callable(self.post_hook, self._post_hook_is_coroutine)
-                    invalidate_message_dump_caches(span.output)
-                span._output_dump = await dump(span.output)
-                if span.status is None:
-                    stop_reason = output.stop_reason if isinstance(output, Message) else None
-                    span.status = RunStatus(code="success", reason=stop_reason, message=None)
+                    if continuing:
+                        invalidate_message_dump_caches(span.output)
+                if continuing:
+                    span._output_dump = await dump(span.output)
+                    if span.status is None:
+                        reason = output.stop_reason if isinstance(output, Message) else None
+                        span.status = RunStatus(code="success", reason=reason, message=None)
                 return output
             except asyncio.CancelledError:
-                span.status = RunStatus(code="cancelled", reason="interrupted", message="")
+                if continuing:
+                    span.status = RunStatus(code="cancelled", reason="interrupted", message="")
                 raise
             except Exception as err:
-                span.status = RunStatus(code="error", reason=None, message=None)
-                span.error = {
-                    "type": type(err).__name__,
-                    "message": str(err),
-                    "traceback": traceback.format_exc(),
-                }
+                if continuing:
+                    _record_error(span, err)
                 raise
             finally:
-                if bg_emit_sink is not None:
-                    bg_emit_sink.close()
-                span.t1 = int(time.time() * 1000)
+                if sink is not None:
+                    sink.close()
                 try:
-                    await run_context._save_trace()
+                    if continuing:
+                        span.t1 = int(time.time() * 1000)
+                        run_context._live_background -= 1
+                        await run_context._save_trace(barrier=True)
                 finally:
-                    reset_background_depth(token)
-                    if record_box:
-                        record_box[0].log.close()
+                    if task_token is not None:
+                        background.reset_background_task_id(task_token)
+                    background.reset_background_depth(token)
+                    if record is not None:
+                        record.log.close()
+                    if not continuing:
+                        await run_context._end_background_work()
 
-        task: asyncio.Task | None = None
-        registered = False
+        # Reserve before creating the task so concurrent launches cannot exceed the session cap.
+        store.begin_spawn(depth)
+        task = record = None
         try:
-            task = asyncio.create_task(_continue_in_background(), context=contextvars.copy_context())
-            record = register_background_task(
+            task = asyncio.create_task(run())
+            _DETACHED_CALLS[span.call_id] = run_context
+            task.add_done_callback(lambda _, call_id=span.call_id: _DETACHED_CALLS.pop(call_id, None))
+            record = background.register_background_task_on(
+                store,
+                reserved=True,
                 name=self.name,
                 input=input,
                 task=task,
                 on_cancel=self.on_background_cancel,
                 timeout=self.background_timeout,
                 stall_timeout=self.background_stall_timeout,
+                announce=self.background_announce,
             )
-            # Stall time starts when the continuation owns the iterator. Keep
-            # the wall-clock timeout armed so a stuck trace snapshot is bounded.
-            record.clear_watchdogs()
-            record.schedule_timeout()
+            inherit_answers(run_context, span.path, record.task_id, task)
+            record.steerable, record.call_id = self._takes_task_messages, span.call_id
+            if continuing:
 
-            async def _close_handler() -> None:
-                await handler_events.aclose()
-                if collector is not None:
-                    await collector.aclose()
+                async def close_stream() -> None:
+                    await events.aclose()
+                    if collector is not None:
+                        await collector.aclose()
 
-            record._handler_aclose = _close_handler
-            registered = True
+                record.clear_watchdogs()
+                record.schedule_timeout()
+                record._handler_aclose = close_stream
+            else:
+                ready.set_result(None)
         except BaseException:
-            if not registered:
-                store.abort_spawn()
-                if task is not None:
-                    task.cancel()
+            store.abort_spawn()
+            if task is not None:
+                task.cancel()
             raise
-        record_box.append(record)
-        return {"task_id": record.task_id, "status": "running"}, start, record
+        return {"task_id": record.task_id, "status": "running"}, ready, record
 
     def __call__(self, **kwargs: Any) -> Any:
         """Execute the runnable, returning a TimbalCollector over its event stream.
@@ -1904,622 +1877,228 @@ class Runnable(ABC, BaseModel):
             background_handoff=background_handoff,
         )
 
-    async def _stream(self, _background_handoff_control: Any = None, **kwargs: Any) -> AsyncGenerator[Event, None]:
-        """Raw event stream for one runnable execution (internal entry point).
+    def _holds_for_unconfirmed_turn(self, parent_call_id: str | None) -> bool:
+        """Whether this call waits until a speculative voice turn is confirmed.
 
-        Handles:
-        - Parameter validation and merging with default_params
-        - Run context management and tracing setup
-        - Event streaming (StartEvent, DeltaEvents, OutputEvent)
-        - Error handling and cleanup
+        False for the root agent, the internal LLM tool, and any call with no
+        speculative gate. See :func:`timbal.core.speculative_gate.holds_for_unconfirmed_turn`.
         """
+        from .speculative_gate import holds_for_unconfirmed_turn
+
+        return holds_for_unconfirmed_turn(self, parent_call_id)
+
+    def _log_event(self, event: Event) -> None:
+        # Avoid serializing the event when INFO is disabled.
+        if event.type in self._log_events and _stdlib_events_logger.isEnabledFor(logging.INFO):
+            _get_logger().info(event.type, **event.model_dump())
+
+    def _handoff(
+        self, control, event, stream, raw, ctx, span, collector
+    ) -> tuple[dict, asyncio.Future[None], Any] | None:
+        if isinstance(event, (ApprovalEvent, InteractionEvent)):
+            control.fail(RuntimeError("A runnable waiting for approval or input cannot move to the background."))
+            return None
+        try:
+            return self._spawn_background_task(raw, ctx, span, events=stream, collector=collector)
+        except Exception as exc:
+            control.fail(exc)
+            return None
+
+    async def _stream(self, _background_handoff_control: Any = None, **kwargs: Any) -> AsyncGenerator[Event, None]:
+        """Run one invocation. Keep the stream here so each chunk crosses only one foreground yield."""
         t0 = int(time.time() * 1000)
-
-        if self.background_mode == "auto":
-            run_in_background = kwargs.pop("run_in_background", False)
-        elif self.background_mode == "always":
-            run_in_background = True
-        else:
-            run_in_background = False
-
-        resume_values: dict[str, Any] = {}
-        if "resume" in kwargs:
-            resume_values.update(_normalize_resume_values(kwargs.pop("resume")))
-        explicit_parent_id = kwargs.pop("parent_id", None)
-
-        # Generate new context or reset it if appropriate
-        _parent_call_id = get_parent_call_id()
-        _call_id = get_call_id()
-        run_context = get_run_context()
-        # Entry snapshot for the finally block. A non-None entry call id means
-        # we're executing inside another runnable's call on this task; if we
-        # swap in a fresh RunContext below (top-level runnable invoked from a
-        # handler, e.g. an agent called inside a tool), the caller's context
-        # must be restored on exit or the swap leaks into the caller's run.
-        _entry_run_context = run_context
-        _entry_call_id = _call_id
-        if run_context is None:
-            run_context = RunContext(parent_id=explicit_parent_id, tracing_provider=self.tracing_provider)
-            _parent_call_id = None
-            _call_id = None
-        elif "." not in self._path:
-            if run_context._trace:
-                # Top-level runnable sees an existing context with traces.
-                # If the root span has completed (t1 is set), this is a finished
-                # previous run — chain session data via parent_id.
-                # If the root span is still running (t1 is None), this context
-                # belongs to a concurrent sibling — create a fresh context.
-                # Inherit the parent's platform_config: a forked child run (linked
-                # by parent_id, same process/deployment) shares it. Without this, the
-                # fresh context re-resolves from env only and an explicitly-injected
-                # platform_config is lost — breaking platform API calls (e.g. a
-                # standalone Agent instantiated inside a step body).
-                _inherited_platform_config = run_context.platform_config
-                root = run_context.root_span()
-                if root is not None and root.t1 is not None:
-                    run_context = RunContext(
-                        parent_id=explicit_parent_id or run_context.id,
-                        tracing_provider=self.tracing_provider,
-                        platform_config=_inherited_platform_config,
-                    )
-                else:
-                    run_context = RunContext(
-                        parent_id=explicit_parent_id,
-                        tracing_provider=self.tracing_provider,
-                        platform_config=_inherited_platform_config,
-                    )
-            # Whether we forked above or kept a caller-provided context whose
-            # trace is still empty (e.g. `set_run_context(RunContext(...))`
-            # inside a handler, a common platform-bootstrap pattern), the
-            # ambient call ids belong to the *previous* context on this task.
-            # A top-level invoke always mints the first span of its context,
-            # and that span must be a root: carrying the stale ids over would
-            # produce an orphan parent_call_id that trace validation rejects.
-            _parent_call_id = None
-            _call_id = None
-        # Session data is loaded once per run; nested calls see it already set.
-        if run_context._session_data is None:
-            await run_context.get_session()
-        previous_handoff_control = getattr(run_context, "_background_handoff_control", None)
-        if _background_handoff_control is not None:
-            run_context._background_handoff_control = _background_handoff_control
-        previous_resume_values = dict(run_context._resume_values)
-        run_context._resume_values.update(resume_values)
-        set_run_context(run_context)
-
-        _new_parent_call_id = _call_id
-        if _new_parent_call_id is not None and _new_parent_call_id not in run_context._trace:
-            # The ambient parent id doesn't resolve within this context: the
-            # call ids leaked from another context (e.g. a caller swapped in a
-            # RunContext mid-handler). An unresolvable parent is fatal — usage
-            # propagation asserts trace closure and platform trace validation
-            # rejects the whole run — so repair to the only in-trace answer:
-            # the current root (None on an empty trace, making this span the
-            # root; the existing root otherwise, keeping the trace closed and
-            # single-rooted).
-            _repaired_parent_call_id = run_context._trace._root_call_id
-            _get_logger().warning(
-                "Ambient parent call id not found in the current run context; reparenting the "
-                "span to the context's root so the trace stays closed. This usually means call "
-                "ids leaked across a manual set_run_context() swap.",
-                runnable_path=self._path,
-                orphan_parent_call_id=_new_parent_call_id,
-                repaired_parent_call_id=_repaired_parent_call_id,
-                run_id=run_context.id,
-            )
-            _new_parent_call_id = _repaired_parent_call_id
-        _new_call_id: str = uuid7(as_type="hex")  # type: ignore
-        set_parent_call_id(_new_parent_call_id)
-        set_call_id(_new_call_id)
-
-        assert _new_call_id not in run_context._trace, f"Call ID {_new_call_id} already exists in trace."
+        background = self.background_mode == "always" or (
+            self.background_mode == "auto" and kwargs.pop("run_in_background", False)
+        )
+        resume = _normalize_resume_values(kwargs.pop("resume")) if "resume" in kwargs else {}
+        call = Invocation(self, kwargs.pop("parent_id", None))
+        ctx = call.context
         span = Span(
             path=self._path,
-            call_id=_new_call_id,
-            parent_call_id=_new_parent_call_id,
+            call_id=call.call_id,
+            parent_call_id=call.parent_id,
             t0=t0,
-            metadata={**self.metadata},  # Shallow copy
+            metadata=call.metadata(self),
             runnable=self,
+            input=kwargs,
         )
-        run_context._trace[_new_call_id] = span
-        # Capture the loop once per run so off-thread emit() can marshal onto
-        # it. The per-call sink itself is allocated lazily on first emit() —
-        # benches never emit, so this is a pointer compare, not an object.
-        if run_context._loop is None:
-            run_context._loop = asyncio.get_running_loop()
-
-        def _restore_context():
-            """Restore this invocation's context vars.
-
-            Between yields, another coroutine sharing the same asyncio Task
-            may overwrite the context vars. Call this after every yield to
-            reclaim ownership. Skips the writes if context is already correct
-            (the common single-consumer case). The run-context check matters
-            independently of the call-id one: a nested top-level runnable may
-            have swapped in (and restored the ids around) a fresh RunContext.
-            """
-            if get_call_id() != _new_call_id or get_run_context() is not run_context:
-                set_run_context(run_context)
-                set_parent_call_id(_new_parent_call_id)
-                set_call_id(_new_call_id)
-
-        # We store a preliminary version of the input and output in the span, in case resolution fails
-        input, output, error = kwargs, None, None
-        span.input = input
-        span._input_dump = None  # ? await dump(input)
-        span._output_dump = None
-        collector = None
-        suspend_signal: Suspend | None = None
-        _generator_closed = False
-        handed_off = False
-        handoff_start: asyncio.Event | None = None
-        handoff_result: dict[str, Any] | None = None
-        handoff_record = None
-        # Foreground sink this _stream owns. Spawn-at-birth rebinds
-        # span._emit_sink to a forwarding sink on the same span; we snapshot
-        # first so finally closes *this* object, not the child's.
-        emit_sink = None
-        spawned_background = False
-        handoff_control = (
-            getattr(run_context, "_background_handoff_control", None)
-            if self.background_mode == "auto" and self._is_async_gen and not self._is_orchestrator
-            else None
-        )
-        if handoff_control is not None:
-            handoff_control.register(span.call_id, self.name)
+        span._input_dump = span._output_dump = None
+        collector = output = handoff = deadline = loop = None
+        foreground_sink = _UNSET_SINK
+        closed = False
+        control = call.attach(span, resume, _background_handoff_control)
         try:
-            start_event = StartEvent(
-                run_id=run_context.id,
-                parent_run_id=run_context.parent_id,
+            event = StartEvent(
+                run_id=ctx.id,
+                parent_run_id=ctx.parent_id,
                 path=span.path,
                 call_id=span.call_id,
                 parent_call_id=span.parent_call_id,
             )
-            if start_event.type in self._log_events and _events_logging_enabled():
-                _get_logger().info(start_event.type, **start_event.model_dump())
-            yield start_event
-            _restore_context()
+            self._log_event(event)
+            yield event
+            call.reclaim()
 
-            # Resolve input params (merging fixed defaults, runtime defaults, and provided input)
-            # We then store the unvalidated input, as sent by the user to ensure full replayability of the run.
-            input = await self._resolve_input_params(input)
-            span.input = input
-            span._input_dump = await dump(input)
+            # A speculative tool must wait before defaults, guardrails, approvals and hooks.
+            if _SPECULATIVE_GATE.get() is not None and self._holds_for_unconfirmed_turn(call.parent_id):
+                from .speculative_gate import wait_for_turn_confirmation
 
-            # Pydantic model_validate() does not mutate the input dict
-            validated_input = dict(self.params_model.model_validate(input))
+                await wait_for_turn_confirmation()
+                call.reclaim()
+            if call.parent_id is None and (ctx._bg_store is not None or ctx.parent_id is not None):
+                await call.admit()
+            if ctx._session_data is None:
+                await ctx.get_session()
+                call.reclaim()
 
-            # tool_args guardrails: after validation, before the approval gate — so an
-            # escalate verdict can force that gate, and a block spends nothing.
-            forced_approval: ApprovalPolicyDecision | None = None
-            guardrail_runner = self._resolve_guardrail_runner()
-            if guardrail_runner is not None:
-                from ..guardrails.types import GuardrailStage as _GuardrailStage
+            # Preserve the arguments before validation and any approval override.
+            raw = span.input = await self._resolve_input_params(kwargs)
+            if raw and (
+                self.previous_steps is not None or (call.parent_id is None and span.metadata.get("type") == "Workflow")
+            ):
+                span._input_dump = await dump_workflow(raw, span)
+            else:
+                span._input_dump = await dump_trace(raw)
+            try:
+                # Pydantic yields field pairs. Passing the model directly probes a possibly user-defined keys field.
+                params = dict(iter(self.params_model.model_validate(raw)))
+            except ValidationError:
+                object.__setattr__(span, "_arguments_invalid", True)
+                raise
 
-                if guardrail_runner.has_stage(_GuardrailStage.TOOL_ARGS):
-                    (
-                        validated_input,
-                        guardrail_events,
-                        forced_approval,
-                        guardrail_blocked,
-                    ) = await self._apply_tool_args_guardrails(guardrail_runner, validated_input, span, run_context)
-                    for guardrail_event in guardrail_events:
-                        if guardrail_event.type in self._log_events and _events_logging_enabled():
-                            _get_logger().info(guardrail_event.type, **guardrail_event.model_dump())
-                        yield guardrail_event
-                        _restore_context()
-                    if guardrail_blocked:
+            forced = None
+            runner = self._resolve_guardrail_runner()
+            if runner is not None:
+                from ..guardrails.types import GuardrailStage
+
+                if runner.has_stage(GuardrailStage.TOOL_ARGS):
+                    params, events, forced, blocked = await self._apply_tool_args_guardrails(runner, params, span, ctx)
+                    for event in events:
+                        self._log_event(event)
+                        yield event
+                        call.reclaim()
+                    if blocked:
                         return
 
-            # Fast path: requires_approval=False (the default) skips the whole
-            # gate — no policy resolution, no ApprovalPolicyDecision construction.
-            if self.requires_approval is not False or forced_approval is not None:
-                if self.requires_approval is not False:
-                    approval_decision = await self._resolve_approval_decision(validated_input)
-                    if not approval_decision.required and forced_approval is not None:
-                        approval_decision = forced_approval
-                else:
-                    approval_decision = forced_approval
-                if approval_decision.required:
-                    proceed, approval_event, validated_input = await self._apply_approval_gate(
-                        approval_decision, validated_input, span, run_context
-                    )
-                    if approval_event is not None:
-                        if approval_event.type in self._log_events and _events_logging_enabled():
-                            _get_logger().info(approval_event.type, **approval_event.model_dump())
-                        yield approval_event
-                        _restore_context()
-                        if handoff_control is not None and handoff_control.target_call_id == span.call_id:
-                            handoff_control.fail(
-                                RuntimeError("A runnable waiting for approval cannot move to the background.")
-                            )
+            if self.requires_approval is not False or forced is not None:
+                decision = (
+                    await self._resolve_approval_decision(params) if self.requires_approval is not False else forced
+                )
+                if not decision.required and forced is not None:
+                    decision = forced
+                if decision.required:
+                    proceed, event, params = await self._apply_approval_gate(decision, params, span, ctx)
+                    if event is not None:
+                        self._log_event(event)
+                        yield event
+                        call.reclaim()
+                        if control is not None and control.target_call_id == span.call_id:
+                            control.fail(RuntimeError("A runnable waiting for approval cannot move to the background."))
                     if not proceed:
                         return
 
-            # pre_hook runs only when we're actually going to execute the
-            # handler. We deliberately defer it past the approval gate so
-            # external side-effects don't fire on gated/denied attempts.
+            if span._reapproval is not None:
+                raise ValueError(
+                    "This paused call did not record its project endpoint or caller. The current tool does not "
+                    "require approval, so the call was not run. Make a new call if it is still needed."
+                )
+
+            # One deadline from pre-hook through end hooks. A handoff transfers the raw iterator.
+            timeout = self.timeout
+            if not background and timeout is not None and timeout > 0:
+                loop = asyncio.get_running_loop()
+                deadline = loop.time() + timeout
             if self.pre_hook is not None:
-                await self._execute_runtime_callable(self.pre_hook, self._pre_hook_is_coroutine)
-                set_parent_call_id(_new_parent_call_id)
-                set_call_id(_new_call_id)
+                hook = self._execute_runtime_callable(self.pre_hook, self._pre_hook_is_coroutine)
+                await (hook if deadline is None else _await_until(hook, deadline, self._path, timeout))
+                set_parent_call_id(call.parent_id)
+                set_call_id(call.call_id)
 
-            # Background task
-            if run_in_background:
-                emit_sink = span._emit_sink
-                spawned_background = True
-                output = self._spawn_background_task(validated_input, input, run_context, span)
-            elif not self._is_async_gen and not self._is_gen:
-                # Fast path: plain sync/coroutine handlers cannot yield events,
-                # so skip the async-generator/tuple protocol entirely.
-                # RunContext.emit() during the handler is buffered on the span
-                # and flushed in finally, still before OUTPUT. We deliberately
-                # do NOT Task-wrap this await: that extra schedule hop shows up
-                # in the framework-overhead benches (trivial `return a + b`).
+            if background:
+                # The child can rebind the span's sink before we publish the placeholder.
+                foreground_sink = span._emit_sink
+                output, _, _ = self._spawn_background_task(raw, ctx, span, params=params)
+            else:
                 try:
-                    output = await self._execute_simple(validated_input)
-                except Suspend as susp:
-                    suspend_signal = susp
-            else:
-                # Iterate over events from handler and yield them
-                handler_events = self._execute_handler(validated_input, run_context, span)
-                try:
-                    async for event, final_output, handler_collector in handler_events:
-                        # Update collector immediately so it's available for interruption handling
-                        if handler_collector is not None:
-                            collector = handler_collector
-                        # Interleave ambient RunContext.emit() events at chunk
-                        # boundaries. The sink is None until the first emit —
-                        # the `is not None` check is a slot load, not an alloc.
-                        emit_sink = span._emit_sink
-                        if emit_sink is not None and emit_sink.has_pending():
-                            for emitted in emit_sink.drain():
-                                if emitted.type in self._log_events and _events_logging_enabled():
-                                    _get_logger().info(emitted.type, **emitted.model_dump())
-                                yield emitted
-                                _restore_context()
-                        if event is not None:
-                            # If a child gates/suspends, set our own status BEFORE the
-                            # yield so that a consumer breaking the stream right after
-                            # the ApprovalEvent/InteractionEvent doesn't end up with our
-                            # span recorded as 'interrupted' (GeneratorExit clobbers
-                            # late-set status). See test_agent_break_on_approval_event.
-                            if span.status is None and isinstance(event, ApprovalEvent | InteractionEvent):
-                                reason, message = (
-                                    ("approval_required", "Approval required before runnable execution.")
-                                    if isinstance(event, ApprovalEvent)
-                                    else ("input_required", "Input required to resume.")
-                                )
-                                span.status = RunStatus(code="cancelled", reason=reason, message=message)
-                            yield event
-                            _restore_context()
-                            if handoff_control is not None and handoff_control.target_call_id == span.call_id:
-                                if isinstance(event, ApprovalEvent | InteractionEvent):
-                                    handoff_control.fail(
-                                        RuntimeError(
-                                            "A runnable waiting for approval or input cannot move to the background."
-                                        )
-                                    )
-                                else:
-                                    try:
-                                        output, handoff_start, handoff_record = self._handoff_background_task(
-                                            handler_events,
-                                            input,
-                                            run_context,
-                                            span,
-                                            collector,
-                                        )
-                                    except Exception as exc:
-                                        handoff_control.fail(exc)
-                                    else:
-                                        handed_off = True
-                                        handoff_result = output
-                                        break
-                        if final_output is not None:
-                            output = final_output
-                except Suspend as susp:
-                    # This runnable's own handler called suspend(). Pause: emit an
-                    # InteractionEvent and end with status input_required. The same
-                    # durable resume rails as approvals (parent_id + tracing provider)
-                    # re-fire the handler with the supplied value on resume.
-                    suspend_signal = susp
-
-            if handed_off:
-                pass
-            elif suspend_signal is not None:
-                interaction_event = await self._finalize_suspend(suspend_signal, span, run_context)
-                if interaction_event.type in self._log_events and _events_logging_enabled():
-                    _get_logger().info(interaction_event.type, **interaction_event.model_dump())
-                yield interaction_event
-                _restore_context()
-            else:
-                # If the output is an OutputEvent, we extract the output
-                # to avoid nesting an output event inside another output event
-                status_already_set = False
-                if isinstance(output, OutputEvent):
-                    if output.status.code in {"cancelled", "error"}:
-                        span.status = output.status
-                        if output.error is not None:
-                            span.error = output.error
-                        status_already_set = True
-                    output = output.output
-
-                if not status_already_set:
-                    # Determine stop_reason from Message output (LLM responses)
-                    stop_reason = output.stop_reason if isinstance(output, Message) else None
-                    span.status = RunStatus(code="success", reason=stop_reason, message=None)
-
-                span.output = output
-
-                if not run_in_background and not handed_off and span.status.code == "success":
-                    _emit_default_tool_usage(self)
-
-                set_parent_call_id(_new_parent_call_id)
-                set_call_id(_new_call_id)
-                if self.post_hook is not None and not run_in_background and not handed_off:
-                    await self._execute_runtime_callable(self.post_hook, self._post_hook_is_coroutine)
-                    # Hooks may mutate message content in place; drop any cached
-                    # dumps on the output so the re-dump below sees the changes.
-                    invalidate_message_dump_caches(span.output)
-
-                # Post hook might modify the output, so we dump afterwards
-                span._output_dump = await dump(span.output)
-
-        except GeneratorExit:
-            _generator_closed = True
-            # Only overwrite status if no earlier branch (e.g. approval gate)
-            # already set it. This keeps approval_required, early_exit etc.
-            # intact when a consumer breaks the stream right after their event.
-            if span.status is None:
-                span.status = RunStatus(code="cancelled", reason="interrupted", message="")
-                if collector is not None:
-                    span.output = _collector_output_on_interrupt(collector)
-            raise
-
-        except RunCancelled as cancelled:
-            # A human supplied a Cancel on the resume channel (approval or
-            # suspend). Terminal: the whole run ends cancelled and nothing is
-            # fed back to the model. Distinct from a denial (approval_denied).
-            span.status = RunStatus(code="cancelled", reason="cancelled", message=cancelled.message)
-            span.output = {"status": "cancelled", "reason": cancelled.message}
-            span._output_dump = await dump(span.output)
-
-        except EarlyExit as early_exit:
-            reason = "early_exit" if early_exit.propagate else "early_exit_local"
-            span.status = RunStatus(code="cancelled", reason=reason, message=early_exit.message)
-            span.output = None
-            span._output_dump = None
-
-        except GuardrailBlocked as guardrail_blocked_err:
-            # A guardrail blocked the run. This is a controlled stop, not an error: the
-            # output carries the user-safe blocked message (rendered like any assistant
-            # reply) and the status names the rail so callers can branch on it.
-            span.status = RunStatus(
-                code="blocked",
-                reason=f"guardrail:{guardrail_blocked_err.rail}:{guardrail_blocked_err.stage}",
-                message=guardrail_blocked_err.reason,
-            )
-            span.output = guardrail_blocked_err.output
-            span._output_dump = await dump(span.output)
-
-        except PauseRequired as pause_required:
-            # A child runnable paused — either on an approval gate
-            # (approval_required) or a suspend() call (input_required). It already
-            # emitted its Approval/Interaction event; we just propagate the paused
-            # status so this run also ends paused and persists for resume.
-            output_event = pause_required.output_event
-            span.status = output_event.status
-            span.output = output_event.output
-            span._output_dump = (
-                output_event._output_dump if hasattr(output_event, "_output_dump") else await dump(span.output)
-            )
-
-        except ApprovalPolicyError as policy_err:
-            original = policy_err.original
-            span.status = RunStatus(
-                code="error",
-                reason="approval_policy_error",
-                message=str(original),
-            )
-            span.error = {
-                "type": type(original).__name__,
-                "message": str(original),
-                "traceback": "".join(traceback.format_exception(type(original), original, original.__traceback__)),
-                "runnable_path": policy_err.runnable_path,
-            }
-
-        except (asyncio.CancelledError, InterruptError) as e:
-            # Set status FIRST before any awaits. A second CancelledError can arrive
-            # at any subsequent await (e.g. dump() below) and exit this handler before
-            # the original assignment, leaving span.status=None and causing a Pydantic
-            # ValidationError in the finally block (OutputEvent.status is required).
-            span.status = RunStatus(code="cancelled", reason="interrupted", message=str(e))
-            if isinstance(e, InterruptError):
-                _get_logger().warning(
-                    "Interrupted",
-                    run_id=run_context.id,
-                    call_id=span.call_id,
-                    type="timbal.InterruptError",
-                    from_call_id=e.call_id,
-                )
-                span.output = e.output
-                span._output_dump = await dump(e.output)
-            else:
-                _get_logger().warning(
-                    "Interrupted",
-                    run_id=run_context.id,
-                    call_id=span.call_id,
-                    type="asyncio.CancelledError",
-                )
-                if collector is not None:
-                    output = _collector_output_on_interrupt(collector)
-                    span.output = output
-                    span._output_dump = await dump(output)
-
-        except WorkflowStepError as workflow_step_err:
-            step_error = workflow_step_err.step_error
-            span.status = RunStatus(
-                code="error",
-                reason="step_failed",
-                message=step_error.get("message") if step_error else str(workflow_step_err),
-            )
-            if step_error is not None:
-                span.error = step_error
-            else:
-                span.error = {
-                    "type": type(workflow_step_err).__name__,
-                    "message": str(workflow_step_err),
-                    "traceback": traceback.format_exc(),
-                    "step_name": workflow_step_err.step_name,
-                }
-
-        except Exception as err:
-            # Set status FIRST before any operations that could raise (str(err),
-            # traceback.format_exc()).  If those fail, span.status is already valid.
-            span.status = RunStatus(
-                code="error",
-                reason=None,  # TODO
-                message=None,  # TODO
-            )
-            error = {
-                "type": type(err).__name__,
-                "message": str(err),
-                "traceback": traceback.format_exc(),
-            }
-            span.error = error  # No need to model dump the error. It's already a json compatible dict
-
-        except (KeyboardInterrupt, SystemExit):
-            span.status = RunStatus(code="cancelled", reason="interrupted", message="")
-            raise
-
-        except BaseException as err:
-            # Any remaining BaseException subclass that is not an Exception —
-            # e.g. custom BaseException subclasses from user code.
-            span.status = RunStatus(code="error", reason=None, message=None)
-            span.error = {
-                "type": type(err).__name__,
-                "message": str(err),
-                "traceback": traceback.format_exc(),
-            }
-            raise
-
-        finally:
-            # Only skip the snapshot when spawn actually rebound the sink.
-            # run_in_background is set at _stream entry; a raise / early
-            # return from pre_hook, approval, guardrails, or param
-            # resolution never reaches spawn — those buffered emits still
-            # live on span._emit_sink and must flush before OUTPUT.
-            # Handoff snapshots here, before handoff_start.set(), so the
-            # continuation can rebind after.
-            if not spawned_background:
-                emit_sink = span._emit_sink
-            if handoff_control is not None and not handed_off:
-                handoff_control.unregister(span.call_id)
-            t1 = int(time.time() * 1000)
-            if handed_off:
-                output_event = OutputEvent(
-                    run_id=run_context.id,
-                    parent_run_id=run_context.parent_id,
-                    path=span.path,
-                    call_id=span.call_id,
-                    parent_call_id=span.parent_call_id,
-                    input=span.input,
-                    status=RunStatus(code="success", reason=None, message=None),
-                    output=handoff_result,
-                    error=None,
-                    t0=span.t0,
-                    t1=t1,
-                    usage=dict(span.usage),
-                    metadata={**span.metadata, "background_handoff": True},
-                )
-            else:
-                span.t1 = t1
-                output_event = OutputEvent(
-                    run_id=run_context.id,
-                    parent_run_id=run_context.parent_id,
-                    path=span.path,
-                    call_id=span.call_id,
-                    parent_call_id=span.parent_call_id,
-                    input=span.input,
-                    status=span.status,
-                    output=span.output,
-                    error=span.error,
-                    t0=span.t0,
-                    t1=span.t1,
-                    usage=dict(span.usage),
-                    metadata=span.metadata,
-                )
-            output_event._input_dump = span._input_dump
-            output_event._output_dump = await dump(handoff_result) if handed_off else span._output_dump
-            if handoff_start is None:
-                await run_context._save_trace()
-            else:
-                # The continuation must not mutate the shared span until the
-                # foreground placeholder has been snapshotted for tracing.
-                try:
-                    await run_context._save_trace()
-                finally:
-                    handoff_start.set()
-                    if handoff_control is not None and handoff_result is not None:
-                        if handoff_record is not None and (
-                            handoff_record.task.done() or handoff_record.task.cancelling()
-                        ):
-                            status = handoff_record.status_code()
-                            output_event.output = {**handoff_result, "status": status}
-                            output_event._output_dump = await dump(output_event.output)
-                            handoff_control.fail(
-                                RuntimeError(f"Foreground-to-background handoff ended before cutover: {status}.")
-                            )
-                            handoff_control.unregister(span.call_id)
-                        else:
-                            handoff_control.complete(span.call_id, handoff_result)
-            # Warn about resume values that didn't match any gate or suspend()
-            # so callers find typos / stale IDs instead of silently dropping
-            # them. Only check the IDs introduced by THIS call; nested children
-            # don't re-introduce them.
-            if resume_values:
-                unused = [rid for rid in resume_values if rid not in run_context._used_resume_ids]
-                if unused:
-                    _get_logger().warning(
-                        "Unrecognized resume values ignored — these IDs did not "
-                        "match any approval gate or suspend() during this run.",
-                        unused_resume_ids=unused,
-                        runnable_path=self._path,
-                    )
-            run_context._resume_values = previous_resume_values
-            if _background_handoff_control is not None:
-                _background_handoff_control.close()
-                if previous_handoff_control is None:
-                    if getattr(run_context, "_background_handoff_control", None) is _background_handoff_control:
-                        del run_context._background_handoff_control
+                    if not self._is_async_gen and not self._is_gen:
+                        work = self._execute_simple(params)
+                        output = await (work if deadline is None else _await_until(work, deadline, self._path, timeout))
+                    else:
+                        stream = self._execute_handler(params, ctx, span)
+                        relay = stream if deadline is None else _relay_until(stream, deadline, self._path, timeout)
+                        async for event, result, current in relay:
+                            if current is not None:
+                                collector = current
+                            sink = span._emit_sink
+                            if sink is not None and sink.has_pending():
+                                for emitted in sink.drain():
+                                    self._log_event(emitted)
+                                    yield emitted
+                                    call.reclaim()
+                            if event is not None:
+                                # Stopping at a child's card must leave the parent resumable.
+                                if span.status is None and isinstance(event, (ApprovalEvent, InteractionEvent)):
+                                    span.status = _pause_status(event)
+                                yield event
+                                call.reclaim()
+                                if control is not None and control.target_call_id == span.call_id:
+                                    handoff = self._handoff(control, event, stream, raw, ctx, span, collector)
+                                    if handoff is not None:
+                                        return
+                            if result is not None:
+                                output = result
+                except Suspend as signal:
+                    event = await self._finalize_suspend(signal, span, ctx)
                 else:
-                    run_context._background_handoff_control = previous_handoff_control
-            set_parent_call_id(_parent_call_id)
-            set_call_id(_call_id)
-            if _entry_call_id is not None:
-                # Nested invocation: restore the caller's run context. A
-                # top-level runnable invoked from a handler may have swapped in
-                # a fresh RunContext above; with direct in-task iteration
-                # (agent tool fast path, linear workflow steps) that swap would
-                # otherwise leak into the caller's run. Top-level invocations
-                # (entry call id None) deliberately leave their context set so
-                # sequential same-task runs chain sessions implicitly.
-                set_run_context(_entry_run_context)
-            # Flush any still-buffered RunContext.emit() events (post_hook,
-            # error paths, plain handlers) so every emission is ordered
-            # before this call's OUTPUT. Close first: a racing off-loop emit
-            # either lands in this drain or is dropped, never stranded.
-            if emit_sink is not None:
-                emit_sink.close()
-                if not _generator_closed:
-                    for emitted in emit_sink.drain():
-                        if emitted.type in self._log_events and _events_logging_enabled():
-                            _get_logger().info(emitted.type, **emitted.model_dump())
+                    event = None
+                if event is not None:
+                    self._log_event(event)
+                    yield event
+                    call.reclaim()
+                    return
+
+            status = None
+            if isinstance(output, OutputEvent):
+                if output.status.code in {"cancelled", "error", "timeout"}:
+                    status = output.status
+                    if output.error is not None:
+                        span.error = output.error
+                output = output.output
+            if status is None:
+                reason = output.stop_reason if isinstance(output, Message) else None
+                status = RunStatus(code="success", reason=reason, message=None)
+            span.status, span.output = status, output
+            if not background and status.code == "success":
+                self._record_default_usage()
+
+            set_parent_call_id(call.parent_id)
+            set_call_id(call.call_id)
+            if self.post_hook is not None and not background:
+                hook = self._execute_runtime_callable(self.post_hook, self._post_hook_is_coroutine)
+                await (hook if deadline is None else _await_until(hook, deadline, self._path, timeout))
+                invalidate_message_dump_caches(span.output)
+            if self.previous_steps is not None and type(span.output) in (dict, list):
+                span._output_dump = await dump_workflow(span.output, span, output=True)
+            else:
+                span._output_dump = await dump(span.output)
+        except BaseException as err:
+            closed = isinstance(err, GeneratorExit)
+            await _stop_call(span, ctx, err, collector)
+            if not isinstance(err, (Exception, asyncio.CancelledError)):
+                raise
+        finally:
+            # Snapshot before finish wakes a continuation. Close before draining to exclude racing emits.
+            sink = foreground_sink if foreground_sink is not _UNSET_SINK else span._emit_sink
+            event = await call.finish(span, deadline, loop, control, handoff)
+            if sink is not None:
+                sink.close()
+                if not closed:
+                    for emitted in sink.drain():
+                        self._log_event(emitted)
                         yield emitted
-            if output_event.type in self._log_events and _events_logging_enabled():
-                _get_logger().info(output_event.type, **output_event.model_dump())
-            if not _generator_closed:
-                yield output_event
+            self._log_event(event)
+            if not closed:
+                yield event
 
 
 RunnableLike = Runnable | dict[str, Any] | Callable[..., Any]

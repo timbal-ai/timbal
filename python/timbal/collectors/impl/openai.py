@@ -45,6 +45,7 @@ from openai.types.responses import (
 )
 from uuid_extensions import uuid7
 
+from ...core.llm.auto import record_served_model
 from ...core.models import (
     LONG_CONTEXT_USAGE_SUFFIX,
     has_cache_write_pricing,
@@ -52,8 +53,9 @@ from ...core.models import (
     uses_long_context_pricing,
 )
 from ...state import get_billing_id, get_run_context
+from ...types.content.custom import CustomContent
+from ...types.content.hosted_image import responses_content
 from ...types.content.text import TextContent
-from ..harmony_leak import LEAKED_TOOL_CALL_UNRECOVERED, contains_leak, leak_state, parse_leaked_tool_calls
 from ...types.content.thinking import ThinkingContent
 from ...types.content.tool_use import ToolUseContent
 from ...types.events.delta import (
@@ -80,6 +82,7 @@ from ...types.events.delta import (
 from ...types.message import Message
 from .. import register_collector
 from ..base import BaseCollector
+from ..harmony_leak import LEAKED_TOOL_CALL_UNRECOVERED, contains_leak, leak_state, parse_leaked_tool_calls
 
 
 def _usage_tier_suffix(billing_id: str, input_tokens: int, service_tier: str | None = None) -> str:
@@ -173,6 +176,24 @@ def _delta_reasoning_content(delta: Any) -> str | None:
     return None
 
 
+def _is_first_output_event(event: Any) -> bool:
+    """A Responses event that carries model output: text, reasoning, or a tool call."""
+    if isinstance(
+        event,
+        ResponseTextDeltaEvent
+        | ResponseReasoningSummaryTextDeltaEvent
+        | ResponseReasoningTextDeltaEvent
+        | ResponseFunctionCallArgumentsDeltaEvent
+        | ResponseCustomToolCallInputDeltaEvent,
+    ):
+        return bool(event.delta)
+    if isinstance(event, ResponseOutputItemAddedEvent):
+        return isinstance(event.item, ResponseFunctionToolCall | ResponseFunctionWebSearch | ResponseCustomToolCall)
+    if isinstance(event, ResponseContentPartAddedEvent):
+        return isinstance(event.part, ResponseOutputText) and bool(event.part.text)
+    return False
+
+
 @register_collector
 class ChatCompletionCollector(BaseCollector):
     """Collector for OpenAI chat completions streaming events."""
@@ -232,6 +253,9 @@ class ChatCompletionCollector(BaseCollector):
     @override
     def process(self, event: ChatCompletionEvent) -> Any:
         """Processes OpenAI streaming events."""
+        # ``timbal/auto``: the platform routed this call; the chunk's `model`
+        # is the one that served it. Relabel usage + span once (no-op otherwise).
+        record_served_model(getattr(event, "model", None))
         # Stash usage for deferred processing in result().
         # Some providers (e.g. Gemini) send cumulative usage on every chunk,
         # not just the final one. By always overwriting _pending_usage and
@@ -528,7 +552,10 @@ class ResponseCollector(BaseCollector):
     @override
     def process(self, event: ResponseEvent) -> Any:
         """Processes OpenAI responses streaming events."""
-        if self._first_token is None:
+        # ``response.created`` arrives with the HTTP headers, before the model has
+        # produced anything. TTFT is the first visible / reasoning / tool token, as
+        # in ChatCompletionCollector.
+        if self._first_token is None and _is_first_output_event(event):
             self._first_token = time.perf_counter()
         if isinstance(event, ResponseCreatedEvent):
             return self._handle_created(event)
@@ -553,6 +580,10 @@ class ResponseCollector(BaseCollector):
         elif isinstance(event, ResponseWebSearchCallSearchingEvent):
             return None
         elif isinstance(event, ResponseWebSearchCallCompletedEvent):
+            return None
+        elif str(getattr(event, "type", "")).startswith("response.image_generation_call."):
+            # Progress of the hosted image tool (and partial previews, when asked
+            # for): the picture arrives whole on the item's `output_item.done`.
             return None
         elif isinstance(event, ResponseOutputItemDoneEvent):
             return self._handle_output_item_done(event)
@@ -594,12 +625,25 @@ class ResponseCollector(BaseCollector):
 
     def _handle_output_item_added(self, event: ResponseOutputItemAddedEvent) -> None:
         """Handle output item added events from OpenAI."""
+        if getattr(event.item, "type", None) in CustomContent.OPENAI_ITEMS:
+            # Hosted tool search. Checked before the isinstance branches: an SDK without
+            # these item types parses them as ResponseOutputMessage.
+            self.content[event.item.id] = {"type": "openai_item", "value": None}
+            self.content_blocks.add(event.item.id)
+            if event.item.type == "tool_search_call":
+                return TimbalToolUse(id=event.item.id, name="tool_search", input="", is_server_tool_use=True)
+            if event.item.type == "image_generation_call":
+                # The provider's own image tool (GenerateImage's native mode).
+                return TimbalToolUse(id=event.item.id, name="generate_image", input="", is_server_tool_use=True)
+            return None
         if isinstance(event.item, ResponseFunctionToolCall):
             self.content[event.item.id] = {
                 "type": "tool_use",
                 "id": event.item.call_id,
                 "name": event.item.name,
                 "input": event.item.arguments,  # openai sends an empty string here
+                # Not on older SDK models, so read loosely; set for functions tool search loaded.
+                "namespace": getattr(event.item, "namespace", None),
             }
             content_block_id = event.item.id
             self.content_blocks.add(content_block_id)
@@ -789,6 +833,16 @@ class ResponseCollector(BaseCollector):
 
     def _handle_output_item_done(self, event: ResponseOutputItemDoneEvent) -> None:
         """Handle output item done events from OpenAI."""
+        if getattr(event.item, "type", None) in CustomContent.OPENAI_ITEMS:
+            # Keep hosted search items for replay and convert a completed picture to a persistable File.
+            item = event.item
+            value = item.model_dump(mode="json", exclude_none=True) if hasattr(item, "model_dump") else dict(item)
+            if value.get("type") == "tool_search_output":
+                bid = self._usage_billing_id()
+                if bid:
+                    get_run_context().update_usage(f"{bid}:tool_search_requests", 1)
+            self.content[item.id] = {"type": "openai_item", "value": responses_content(value)}
+            return TimbalContentBlockStop(id=item.id) if item.id in self.content_blocks else None
         if isinstance(event.item, ResponseFunctionWebSearch):
             bid = self._usage_billing_id()
             if bid:
@@ -825,6 +879,9 @@ class ResponseCollector(BaseCollector):
             return None
         elif isinstance(event.item, ResponseFunctionToolCall):
             content_block_id = event.item.id
+            namespace = getattr(event.item, "namespace", None)
+            if namespace and content_block_id in self.content:
+                self.content[content_block_id]["namespace"] = namespace
             if content_block_id in self.content_blocks:
                 return TimbalContentBlockStop(id=content_block_id)
             else:
@@ -894,10 +951,11 @@ class ResponseCollector(BaseCollector):
     def result(self) -> Message:
         """Returns structured OpenAI response."""
         span = get_run_context().current_span()
-        ttft = self._first_token - self._start
-        span.metadata["ttft"] = ttft
-        tps = self._output_tokens / (time.perf_counter() - self._first_token)
-        span.metadata["tps"] = tps
+        # A response with no output delta never set _first_token — keep metrics defined.
+        first = self._first_token if self._first_token is not None else time.perf_counter()
+        span.metadata["ttft"] = first - self._start
+        elapsed = time.perf_counter() - first
+        span.metadata["tps"] = self._output_tokens / elapsed if elapsed > 0 else 0.0
 
         content = []
         # Leaked tool calls are recovered only when the response produced no structured
@@ -914,12 +972,16 @@ class ResponseCollector(BaseCollector):
                         id=content_block["id"],
                         name=content_block["name"],
                         input=content_block["input"],
+                        namespace=content_block.get("namespace"),
                     )
                 )
             elif content_block["type"] == "server_tool_use":
                 continue
             elif content_block["type"] == "server_tool_result":
                 continue
+            elif content_block["type"] == "openai_item":
+                if content_block["value"] is not None:
+                    content.append(content_block["value"])
             elif content_block["type"] == "thinking":
                 thinking = content_block.get("thinking") or ""
                 encrypted = content_block.get("encrypted_content")
@@ -991,4 +1053,6 @@ class ResponseCollector(BaseCollector):
                                model=getattr(self, "model", None))
                 get_run_context().update_usage("unrecovered_tool_call_leaks", 1)
 
+        if any(isinstance(c, ThinkingContent) and c.encrypted_content for c in content):
+            metadata = {**(metadata or {}), "reasoning_model": getattr(self, "model", "")}
         return Message(role="assistant", content=content, stop_reason=self._stop_reason, metadata=metadata)

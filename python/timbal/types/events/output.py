@@ -1,5 +1,6 @@
 from typing import Any
 
+from ..._slots import dump_value
 from ...types.run_status import RunStatus
 from .base import BaseEvent
 
@@ -63,12 +64,14 @@ class OutputEvent(BaseEvent):
         # _input_dump / _output_dump are assigned post-construction by the
         # framework (dumped/serialized versions of input/output for internal use).
 
-    def model_dump(self, mode: str = "python", **kwargs: Any) -> dict[str, Any]:
-        """Override model_dump to use dumped versions of input and output during serialization."""
-        data = super().model_dump(mode=mode, **kwargs)
-        # Use dumped versions if available, otherwise fall back to originals
-        if hasattr(self, "_input_dump"):
-            data["input"] = self._input_dump
-        if hasattr(self, "_output_dump"):
-            data["output"] = self._output_dump
+    def model_dump(self, mode: str = "python", **_kwargs: Any) -> dict[str, Any]:
+        """Use captured snapshots directly. Live containers may have changed or become cyclic."""
+        data = {}
+        for field in self._FIELDS:
+            if field == "input" and hasattr(self, "_input_dump"):
+                data[field] = self._input_dump
+            elif field == "output" and hasattr(self, "_output_dump"):
+                data[field] = self._output_dump
+            else:
+                data[field] = dump_value(getattr(self, field, None), mode)
         return data

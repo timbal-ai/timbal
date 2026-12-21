@@ -1,720 +1,381 @@
-# CLAUDE.md
+# Working on Timbal
 
-This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
+Timbal is a Python framework for agents, tools and workflows. A **run** is one execution. Each runnable call
+in the run gets a **span**. A conversation links runs through `parent_id`. Start with the public call in
+[Runnable](python/timbal/core/runnable.py) and follow `_stream` into the relevant handler.
+
+[Earlier guide](https://github.com/timbal-ai/timbal/blob/a187c4c94967017b1dea68216bd13197755d32ca/CLAUDE.md)
 
 ## Commands
 
-### Development and Testing
-- **Install dependencies**: `uv sync --dev` (from repo root — `pyproject.toml` is at root)
-- **Run all tests**: `uv run pytest` (from repo root)
-- **Run single test**: `uv run pytest python/tests/core/test_agent.py::TestClass::test_method`
-- **Linting**: `uv run ruff check`
-- **Format**: `uv run ruff format`
-- **Fix lint**: `uv run ruff check --fix`
-- **Line length**: 120 chars (configured in `pyproject.toml`)
+Run from the repository root. Python 3.11 is the minimum. Use Python 3.12 or newer for instruction counts.
+The Python configuration and 120-character line length live in [pyproject.toml](pyproject.toml).
 
-### Benchmarks
-- **Langchain benchmarks**: `cd benchmarks/langchain && uv pip install langchain-core langsmith langgraph && uv run pytest bench_*.py`
-- **Quick mode** (faster, fewer iterations): default
-- **Full mode**: set env `TIMBAL_BENCH_MODE=full`
-
----
-
-## Repository Layout
-
-```
-timbal/
-├── python/
-│   ├── timbal/               # Main package
-│   │   ├── __init__.py       # Top-level exports: Agent, Workflow
-│   │   ├── core/
-│   │   │   ├── runnable.py   # Base class for all executable components
-│   │   │   ├── agent.py      # Agent execution engine
-│   │   │   ├── workflow.py   # DAG workflow engine
-│   │   │   ├── tool.py       # Tool wrapper
-│   │   │   ├── tool_set.py   # ToolSet ABC for runtime tool resolution
-│   │   │   ├── mcp.py        # MCPServer — MCP servers as tool sources
-│   │   │   ├── llm/          # Multi-provider LLM dispatch (router, registry, clients, retry + one module per API)
-│   │   │   ├── models.py     # Model strings + context window lookup
-│   │   │   └── test_model.py # Offline TestModel for testing
-│   │   ├── state/
-│   │   │   ├── __init__.py   # get_run_context, get_call_id, etc.
-│   │   │   ├── context.py    # RunContext definition
-│   │   │   ├── background.py # Session-scoped background-task store
-│   │   │   └── tracing/
-│   │   │       ├── providers/
-│   │   │       │   ├── base.py       # TracingProvider ABC + Exporter ABC
-│   │   │       │   ├── in_memory.py  # Default in-memory provider
-│   │   │       │   ├── jsonl.py      # JSONL file provider
-│   │   │       │   └── platform.py   # Timbal platform provider
-│   │   │       └── exporters/
-│   │   │           └── otel.py       # OTelExporter (fire-and-forget OTLP/HTTP)
-│   │   ├── types/
-│   │   │   ├── message.py    # Message with role + content list
-│   │   │   ├── file.py       # File type with auto content detection
-│   │   │   ├── content/      # TextContent, ToolUseContent, FileContent, etc.
-│   │   │   └── events/       # StartEvent, DeltaEvent, OutputEvent
-│   │   ├── collectors/       # Output processing; TimbalCollector is default
-│   │   └── tools/            # Built-in tool library (Bash, Slack, Gmail, etc.)
-│   └── tests/
-│       └── core/             # Test files mirroring package structure
-├── benchmarks/
-│   ├── README.md             # General benchmark guide
-│   └── langchain/            # Timbal vs LangChain/LangGraph benchmarks
-├── planning/                 # In-progress feature plans (gitignored)
-└── pyproject.toml            # Root package config + dev deps
+```sh
+uv sync --dev
+uv run pytest python/tests/core/test_agent.py -n auto
+uv run pytest python/tests/core/test_agent.py::TestAgentCreation::test_minimal_agent
+uv run ruff check
+uv run ruff check --fix
+uv run ruff format
+uv run python benchmarks/instructions/gate.py --base origin/main
 ```
 
----
+- Run the relevant test files first. Ask the owner before running the full suite (`uv run pytest -n auto`).
+  Add `--cov=timbal --cov-report=term-missing` for coverage. Integration tests require `-m integration` and
+  real services. The default selection excludes them.
+- The [performance gate](.github/workflows/perf.yml) measures both revisions with the same interpreter,
+  dependencies and harness. Any case over +1% fails. `uv run python benchmarks/instructions/count.py` prints
+  counts for just this checkout.
+- For the [3.0 consolidation](rfcs/3.0-performance.md), measure the affected workload before and after each change.
+  Check the default path too. Record latency, peak allocations and relevant work such as writes or model calls.
+  Compare against the fixed baselines at milestones. Run correctness tests alongside benchmarks.
+- Keep tracing on. Compare equivalent workloads against pinned Mastra and LangGraph versions.
+  Report differences in trace coverage, persistence and side effects alongside the timings.
+- Check documentation offline with `uv run python scripts/audit_docs.py`. Register new pages in `docs/docs.json`.
 
-## Core Primitives
+### Branches and releases
+
+Develop on `main` for 3.0. Nothing is published from it until 3.0. APIs can change there. Use merge commits
+only and never force-push. Land changes on `main` first. Never commit directly to
+a release branch. `scripts/backport.sh <pr> [<line>]` cherry-picks a merged PR and opens a backport PR.
+Cut each new 2.x minor from the previous release branch. Versions come from tags. Follow
+[RELEASING.md](RELEASING.md) for tagging and `scripts/release.sh <version>`.
+
+## Repository layout
+
+| Path | What lives here |
+|---|---|
+| `python/timbal/` | Python package with lazy exports in `__init__.py` and `core/__init__.py` |
+| `python/tests/` | Tests by subsystem, shared fixtures in `conftest.py` |
+| `cli/` and `tui/` | Command-line and terminal interfaces |
+| `docs/` and `examples/` | User guides, API reference and example projects |
+| `rfcs/` | Design proposals and trade-offs. Check status before assuming an API exists. |
+| `benchmarks/` | [Benchmark guide](benchmarks/README.md), performance harnesses and results |
+| `scripts/` and `.github/workflows/` | Code generation, checks, release tooling and CI |
+
+Package paths below are relative to `python/timbal/`. Keep this guide short. Point to a feature's entry point
+and tests. Explain implementation details beside the code and user-facing behaviour in `docs/`.
+
+## Calling a runnable
+
+`Agent`, `Workflow` and `Tool` share `Runnable`. Calling one returns a `TimbalCollector`. Iterate it for live
+events or await its `collect()` for the root `OutputEvent`. This example runs offline.
+
+```python
+import asyncio
+
+from timbal import Agent
+from timbal.core import TestModel
+
+
+async def main():
+    agent = Agent(name="greeting", model=TestModel(responses=["Hello!"]), tracing_provider=None)
+    result = await agent(prompt="Hi").collect()
+    assert result.status.code == "success"
+    assert result.output.collect_text() == "Hello!"
+
+
+asyncio.run(main())
+```
+
+- `name` identifies the runnable in trace paths. `description` and the input schema describe it to the model.
+  `default_params` accepts fixed or callable defaults. Call arguments take precedence. `pre_hook` and `post_hook`
+  take no arguments and can read `get_run_context()`.
+- `core/run_lifecycle.py` owns admission and final saves. `_spawn_background_task` handles new and live streams.
+- `timeout` bounds one foreground call, including an agent's whole turn. The default is `None`. Use
+  `offload_blocking=True` for blocking synchronous work. Detached tasks have their own timeouts.
+- Each event has a `run_id`, `parent_run_id`, `path`, `call_id` and `parent_call_id`. Nested calls emit their own
+  events. Filter by call or path when displaying an individual stream. See [events](docs/core-concepts/events.mdx).
+- `StartEvent` opens a call. A `DeltaEvent.item` can carry text, thinking, tool input, block boundaries or custom
+  data. Only read `item.text_delta` on a `TextDelta`. `GuardrailEvent`, `ApprovalEvent` and `InteractionEvent`
+  report policy decisions or a request for input. See `types/events/` and `types/events/delta.py`.
+- Check `OutputEvent.status.code` (`success`, `error`, `cancelled`, `timeout`, `blocked`) and `status.reason`
+  before using `output`. The event also carries `input`, `error`, `usage`, `metadata`, `t0` and `t1`.
+- `collectors/impl/timbal.py` collects the root result and pending requests. SDK-specific collectors are loaded
+  lazily. See `collectors/base.py` and `collectors/registry.py` for `can_handle`, `process` and `result`.
+
+## Core primitives
 
 ### Agent
 
-Autonomous execution unit. An LLM with tools that runs until it decides to stop.
+[Agent](python/timbal/core/agent.py) runs a model, dispatches its tool calls and feeds results into the next
+step. Construct it with `name` and `model`. Use `prompt=` for one message with automatic memory resolution,
+or `messages=` to supply the history yourself. See the [agent guide](docs/agents/index.mdx).
 
-```python
-from timbal import Agent
-
-agent = Agent(
-    name="my_agent",            # required — used as path in traces
-    model="anthropic/claude-sonnet-4-6",  # see Models section
-    tools=[my_fn, AnotherTool()],         # functions or Runnable instances
-    system_prompt="You are...",           # str or sync/async callable -> str
-    max_iter=10,                          # max LLM↔tool iterations (default: 10)
-    max_tokens=1024,                      # required for Anthropic models
-    output_model=MyPydanticModel,         # structured output via Pydantic
-    temperature=0.7,
-    model_params={"thinking": {"type": "enabled", "budget_tokens": 2000}},
-    tracing_provider=MyProvider,          # see Tracing section
-    memory_compaction=compact_tool_results(),
-)
-```
-
-**Key constructor params:**
-- `model` — provider-prefixed string or `TestModel` instance
-- `tools` — list of functions, dicts `{"name", "description", "handler"}`, or `Runnable`
-- `system_prompt` — str, or a callable (sync/async) that returns str at runtime
-- `output_model` — Pydantic model for structured output
-- `max_iter` — max LLM→tool→LLM loops before forced stop
-- `max_tokens` — required for Anthropic; sets max completion tokens
-- `memory_compaction` — strategy or list of strategies; triggers at `memory_compaction_ratio` (default 0.75) of context window
-- `tracing_provider` — `TracingProvider` subclass, `None` to disable, or `TRACING_UNSET` (default, auto-detects)
-- `default_params` — fixed or callable defaults applied before user kwargs
-- `pre_hook` / `post_hook` — parameterless callables; can call `get_run_context()`
-
----
+- `system_prompt` accepts text, `SystemPrompt`, named sections or a sync or async callable. Named sections
+  keep the root prompt stable across turns. See [dynamic prompts](docs/agents/dynamic.mdx).
+- `tools` accepts callables, handler dictionaries, runnables and tool sets. `skills_path` loads skills with
+  `skills_include` or `skills_exclude`. See `core/skill.py` and [skills](docs/agents/skills.mdx).
+- `max_iter` defaults to 10. `on_max_iter` defaults to one final model call without tools. Options include
+  `"stop"`, `"error"` and a callable. `stream_idle_timeout` bounds silence in a model stream (300 s by default).
+- Set `max_tokens` for Anthropic. `temperature`, `model_params`, `api_key` and `base_url` configure requests.
+  `provider_params` supplies provider options at call time. For a typed response, pass a Pydantic class as
+  `output_model` and optionally `output_model_context`. See [structured output](docs/agents/structured-output.mdx).
+- `delivery="text"` is the default. With `delivery="tool"` a root agent sends replies through `send_message`.
+  Use the delivered messages for the transcript. The agent handles overrides in `_uses_tool_delivery`.
+  In `core/delivery.py`, `in_send_order` controls publication and cleanup. `deliver_final` handles silence
+  and checks fallback drafts with `_gate_draft`. `deliver_reply` screens replies from `on_max_iter`.
+  In `core/commands.py`, `start_command` stores a marked call. `_AgentTurn.record_card` ties approvals
+  and questions to it. `CommandRun.restore` keeps the call on pause. `reopen_command` retrieves it on resume.
+  `ChatSession` reads the same marker for recovery. The agent streams events directly and forwards a stop
+  before acting on it. See `python/tests/core/test_command_resume.py` and `test_delivery_tool.py`.
+  `salience_tool=True` enables `mark_salient` on the root agent.
+- In `core/prompt_sections.py`, `prepare_sections` adds updates before the memory snapshot.
+  `_sections_untold` checks the prefix and surviving notes. After compaction, `PromptSections.refresh`
+  rebuilds the prefix if an update was lost. The agent reapplies delivery and voice instructions.
+  See `python/tests/core/test_prompt_sections.py`.
+- `Agent.handler` starts with `_prepare_turn`. It calls the public `resolve_memory` hook through
+  `_resolve_turn_memory`. After background completions and prompt updates, `snapshot_memory` captures the
+  history. Input guardrails run before the handler reopens a command.
+  `_turn_tools` checks peer messaging, salience and whether a turn might need tool search.
+  `_AgentTurn.select_tools` keeps the current tools and providers even on a pause during search setup.
+  `_resolve_step_tools` skips resolution at the iteration limit. Otherwise `core/tool_catalog.py` resolves
+  once per step. Keep names and bindings for hidden tools and bind commands by identity.
+  See `python/tests/core/test_step_tools.py`.
+  `BuiltinTools.offer` reserves names for the turn. In `core/tool_search.py`, `plan_tool_search` separates
+  the schemas offered to the model from the tools it can run. Keep client load order per agent path.
+  `_score_tools` reads current schemas and descriptions on each search. Count a word once per field.
+  Ignore words shared by all tools unless that removes every query word. Break ties in catalog order.
+  Dispatch returns schemas in the search result. Only unwrap the actual dispatcher, even if a user
+  tool has its usual name. See `python/tests/core/test_tool_search.py` and `test_tool_search_dispatch.py`.
+  `StepTools` indexes executable tools and snapshots their result settings after search. Rebuild the
+  index each step even if a dynamic catalog returns the same names.
+  A shared tool can carry an injected guardrail runner. Preserve it when optimizing default settings.
+  See `python/tests/core/test_agent_guardrails.py`.
+  `_open_tool_batch` gives the hook the original calls, then resolves dispatch targets and delivery order.
+  In `core/tool_execution.py`, `stream_tool` runs each child directly or in a worker.
+  `stream_batch` merges concurrent calls and handles interruptions. Track each child by batch position.
+  Provider IDs can repeat. Stamp the binding and result policy at START, before approval.
+  For repeated IDs, `tool_calls.index_repeated` identifies each call before filtering or dispatch.
+  Keep provider IDs in model history. Preserve `tool_call_index` in tool result message metadata.
+  `resume.pending_calls` uses that position to exclude completed siblings. Ambiguous partial records
+  cancel. Keep individual answers separate and tool-wide grants shared. See `test_repeated_pause.py`
+  and `test_steer_now.py` in `python/tests/core/`.
+  On interruption, `_AgentTurn.abandon` drops pending compaction and restores waiting calls.
+  `_AgentTurn.close` closes the active stream before recovering partial output from its trace.
+  See `test_command_resume.py` and `test_interrupted_between_steps.py` in `python/tests/core/`.
+  `_max_iter_answer` applies the limit once per request, including across retries. A user notice lets
+  the model answer without tools. An assistant message ends the turn. `_check_denials` consumes a pending
+  denial for this agent's path and leaves sibling paths intact.
+  In `core/turn_memory.py`, `append_memory` and `pop_memory` keep history and its serialized copy in sync.
+  `_open_model_stream` prepares history and output checks for one request. `_compact_step_memory` refreshes
+  stored history and prompt sections before request-only attachment limits. The turn owns background
+  compaction even if setup fails. See `python/tests/core/test_background_compaction.py`.
+  `core/model_events.py` handles interruption and redaction across blocks. Close before reading a partial answer.
+  `_screen_model_answer` checks the reply. `_finish_model_answer` records usage. A correction costs a step.
+  See `python/tests/core/test_agent_streams.py`.
+  `_model_outcome` selects a new batch, correction, token retry, structured result or ordinary answer.
+  A token retry raises the budget once without spending a step. See `python/tests/core/test_loop_controls.py`.
+  Only new calls use `_prepare_model_batch` for deferred tools, the save before acting and peer send IDs.
+  `prepare_deferred_calls` in `core/tool_search.py` checks which schemas the model has seen.
+  In `core/tool_results.py`, `process_tool_event` handles direct completions for new calls, resumes
+  and commands. Screen once before offload. Delivered commands retain the full screened reply.
+  A pinned result stays whole.
+  Forward guardrail events before the tool completion. See `python/tests/core/test_tool_result_offload.py`.
+  `_select_batch_stop` handles cancellation immediately and prefers a lost claim to a pause.
+  After siblings finish, `_raise_batch_stop` raises the selected stop. A fresh command stops at its first pause.
 
 ### Workflow
 
-Explicit DAG execution. Steps run concurrently; dependencies are auto-inferred or explicit.
+[Workflow](python/timbal/core/workflow.py) executes a directed acyclic graph. Chain
+`Workflow(name=...).step(runnable, depends_on=..., when=..., while_=..., **kwargs)`. Unbound inputs become
+workflow parameters. Independent steps run concurrently.
 
-```python
-from timbal import Workflow
-from timbal.state import get_run_context
+- Pass values or callables for step inputs. Read a previous result with
+  `get_run_context().step_span("fetch").output`. Supply `default=` when a span may be missing.
+- The dependency analyzer recognizes literal `step_span` references in resolvers and conditions. Use
+  `depends_on=["fetch"]` for dynamic dependencies. See `state/dependency_analyzer.py` and `_step_dependencies`
+  in `core/runnable.py`.
+- `when` gates the first iteration. `while_` takes a positive count or a condition checked after each success.
+  Parameters resolve once. Each iteration has its own span and `step_span` returns the latest.
+  See [control flow](docs/workflows/control-flow.mdx).
+- `core/_workflow_resume.py` verifies progress. Route resumes to a compatible worker even on rollback.
+  See [resuming](docs/human-in-the-loop/resuming.mdx).
 
-workflow = (
-    Workflow(name="my_workflow")
-    .step(fetch_data)                           # auto-named "fetch_data"
-    .step(                                       # explicit wiring
-        process_data,
-        data=lambda: get_run_context().step_span("fetch_data").output,
-    )
-    .step(
-        save_result,
-        when=lambda: get_run_context().step_span("process_data").output["ok"],
-    )
-)
+### Tool and ToolSet
 
-result = await workflow(url="https://...").collect()
-```
+[Tool](python/timbal/core/tool.py) wraps a handler. Type hints and docstrings supply its schema and description.
+An agent wraps plain functions automatically. Use `Tool(name=..., handler=...)` to configure `requires_approval`,
+`read_only`, `interruptible`, `defer_loading`, `result_limit` or `pin_result`. Mark a tool `read_only=True` only
+when it has no external side effects. Integrations are exported from `tools/__init__.py`.
 
-**`.step(runnable, depends_on=None, when=None, while_=None, **kwargs)`**
-- `runnable` — function, dict, or `Runnable`
-- `depends_on` — explicit list of step names to wait for
-- `when` — parameterless callable returning bool; step is skipped if False
-- `while_` — int (>= 1, run exactly N times) or parameterless callable evaluated after each iteration (do-while: always runs at least once). Each iteration gets its own span; `step_span()` returns the latest. Params resolve ONCE before iteration 1 — the step owns its cursor state. No built-in cap for callable conditions. Pausing mid-loop (approval/suspend) restarts the loop from iteration 1 on resume, and one approval resolution covers every iteration (approval id derives from the fixed input).
-- `**kwargs` — param overrides; can be plain values or callables for runtime resolution
-- Returns `self` for chaining
-
-**Dependency resolution (automatic):**
-The framework inspects `when`/`while_` and `**kwargs` callables for `step_span()` calls and automatically adds those steps as dependencies (a `while_` self-reference is ignored — not a cycle). No need to specify `depends_on` when using `get_run_context().step_span()`.
-
-**Concurrent execution:** Independent steps run in parallel via asyncio. DAG cycle detection runs after each `.step()`.
-
----
-
-### Tool
-
-Wraps any callable as a Timbal Runnable. Usually you don't instantiate directly — pass functions to `Agent.tools` and they're wrapped automatically.
-
-```python
-from timbal.core.tool import Tool
-
-tool = Tool(
-    name="add_numbers",
-    handler=lambda x, y: x + y,
-    description="Add two integers",
-    default_params={"y": 0},
-)
-```
-
-Schema is auto-generated from type hints and docstrings for LLM consumption.
-
----
+- A `ToolSet` resolves tools asynchronously at runtime. Give distinct backends distinct, stable names.
+  See `core/tool_set.py` and `_tell_alike_sets_apart` in `core/tool_catalog.py`.
+- `tool_search="auto"` uses native discovery when supported and client search otherwise. `"client"` loads
+  matches through `search_tools`. `"dispatch"` returns schemas and calls matches via `call_tool`. `"off"` loads
+  all tools. See [tool configuration](docs/agents/tools.mdx) and `python/tests/core/test_tool_search_dispatch.py`.
+- Set `command` on a tool, agent or workflow to invoke it from a [slash command](docs/agents/commands.mdx)
+  without a model call. The approval gate still applies.
 
 ### MCPServer
 
-Connects any MCP server as a tool source. Tools are resolved at runtime (it's a `ToolSet`) and exposed to the LLM with the server-declared JSON schemas.
-
-```python
-from timbal.core import MCPServer
-
-agent = Agent(
-    name="my_agent",
-    model="...",
-    tools=[
-        MCPServer(transport="stdio", command="npx", args=["-y", "@modelcontextprotocol/server-filesystem", "."]),
-        MCPServer(
-            name="timbal", transport="http", url="https://api.timbal.ai/mcp", headers={"Authorization": "Bearer ..."},
-            approval="destructive",                   # gate tools the server annotates as destructive
-            sampling_model="anthropic/claude-haiku-4-5",  # answer sampling/createMessage with this model
-        ),
-    ],
-)
-```
-
-- `transport` — `"stdio"` (spawns `command` + `args` with optional `env`) or `"http"` (streamable HTTP at `url` with optional `headers`)
-- `name` — optional identifier; when set, tools are exposed as `{name}__{tool}` (bare name still used for `call_tool`). Required for codegen (`remove-tool --name`) and whenever multiple servers might share tool names
-- Connections are lazy and each lives in its own owner task (`close()` works from any task, any order). Failure handling: a transport that dies mid-call fails the call immediately (`connection lost`) and reconnects on the next call; a stale HTTP session (`Session terminated` 404 after a server restart) is reset and the request retried once; connect failures surface as `ConnectionError("MCP server 'x' failed to connect: <real cause>")`. `timeout=` (seconds, default 600; `None` = forever) bounds `tools/list`/`tools/call` on a live session, `tool_timeouts={bare_name: seconds | None}` overrides it per tool; `connect_timeout=` bounds the handshake separately (stdio cold starts are slow; HTTP TCP connect is capped at 30s regardless). The HTTP transport's read timeout is unbounded — a bare `httpx.AsyncClient()` 5s default used to hang any tool slower than 5s because the SDK swallows the `ReadTimeout`. `tools/call` is never retried after a mid-flight loss; `tools/list` is. The tool list is cached until `await server.close()`. Tools are sorted by name (stable LLM tools prefix → prompt-cache friendly)
-- Pinned `mcp>=1.26,<2`: SDK 2.x (2026-07-28 protocol) renames `FastMCP`→`MCPServer`, replaces the `ClientSession` layering with `Client`, and changes `streamable_http_client`'s yield — migration is a separate effort
-- Results: text → str, images/audio/blobs → `File`s in a `Message`, `structuredContent` fallback, `isError` → raised so the LLM sees an error tool result
-- `MCPTool` carries `input_schema`, `title`, `tool_annotations` (server `ToolAnnotations` as a dict)
-- **`approval=`** — client-side policy routed through the normal approval gate (`ApprovalEvent`, `kind="mcp_tool"`, `ui={server, tool, title, annotations}`, `input_schema` = server schema). `"destructive"` gates tools whose annotations say destructive (`destructiveHint` not false and `readOnlyHint` not true; unannotated tools are *not* gated), `"all"` gates everything, a one-arg callable receives the `mcp.types.Tool` at resolve time, a two-arg callable `(tool, arguments)` is decided per call with the LLM's arguments (may be async; returns bool/dict/`ApprovalPolicyDecision`) — for one tool multiplexing subcommands. The gate runs client-side before the wire call, so it is unaffected by parallel tool calls and by rebuilding the `MCPServer` between pause and resume. Default `None`
-- **"Don't ask again"** (any gated runnable, not MCP-specific) — resume with `{approval_id: {"approved": true, "scope": "session"}}`: approves the call and stores an `ApprovalGrant` in the run's session data (`RunContext.get_session()`, root-span `session`, so it persists with the trace on every provider) under the decision's `grant_key` (default: runnable path = "this tool"; `ApprovalPolicyDecision.grant_key` / `Runnable.approval_grant_key` narrow it, e.g. `codegen:delete-workforce`). Later gates in the same `parent_id` chain with that key are approved without an `ApprovalEvent` (`span.metadata.approval.granted`, resolution `scope="session"`, `metadata.granted_by`; usage `approvals:granted` / `approvals:remembered`). `ApprovalEvent.grant_key` / `.grantable` tell the client what the button remembers and whether to show it; `grantable=False` (`Runnable.approval_grantable` or the decision) approves such a resolution for the call only (`grant_refused`). Explicit resume values beat grants; declines are never remembered; `expires_at` bounds the grant
-- **Elicitation** (`elicitation=True`, default) — the client advertises the capability and a server `elicit()` mid tool call becomes a `suspend()`: the run ends `input_required` with an `InteractionEvent` of `kind="mcp_elicitation"`, `payload={server, tool, mode, message, requested_schema | url + elicitation_id}`, `response_schema=requested_schema`. Resume with `{interaction_id: value}` where `value` is a content dict (→ accept), `True` (accept, empty content), `False`/`None` (decline), `{"action": "accept"|"decline"|"cancel", "content": {...}}`, or `Cancel(...)`. Content is checked against `requested_schema` (required keys, primitive types, enums) before it is sent. Constraints: the tool is re-invoked on resume, so the server's tool must be idempotent up to the `elicit()` point and its message deterministic for identical input (the suspension id hashes `(path, payload, tool_call_id)`). Two or more calls in flight on one session cannot be attributed when one elicits (the protocol carries no correlation), so the question is answered `cancel`: a call the server then fails gets an error telling the LLM to call the tool on its own; one the server answers normally succeeds with an auto-cancelled note appended to its text result (every in-flight call carries it). Prefer `approval=` for confirmations on tools likely to run in parallel. URL mode is best-effort: resume `True` once the out-of-band flow is done. `elicitation=False` hides the capability — servers should then fail closed on tools that need confirmation. **Stateless HTTP servers** (no `Mcp-Session-Id`) cannot receive our answers: detected at connect (warning), and a server-initiated request fails the tool call fast (`...server is stateless...`) instead of hanging; requests a server sends without `related_request_id` never leave it — only `timeout=` covers those
-- **`tools/list_changed`** — marks the cached list stale; it is refetched at the next run boundary (different run id), never mid-run
-- **Logging** — server `notifications/message` are emitted through structlog (`"MCP server log"`, with `server`, `level`, `logger`, `data`)
-- **`sampling_model=`** — model string (or `TestModel`) used to serve `sampling/createMessage`; runs as an `mcp_sampling` LLM span under the in-flight tool call. The SDK answers server requests inline on the receive loop, so other traffic on that session waits while the LLM call runs
-- Codegen: `python -m timbal.codegen add-mcp --name x --url ... --headers '{"Authorization": "Bearer $API_KEY"}'` ($VAR placeholders become `os.environ` lookups; also supports `--command/--args/--env` and `--from-json` with standard `mcpServers` configs)
-
----
-
-## Calling Runnables
-
-All `Agent`, `Workflow`, and `Tool` instances share the same calling convention.
-
-### `__call__(**kwargs)` → async generator of Events
-
-```python
-async for event in agent(prompt="Hello"):
-    if isinstance(event, DeltaEvent):
-        print(event.item.text_delta, end="")   # streaming token
-    elif isinstance(event, OutputEvent):
-        print(event.output)                     # final result
-```
-
-### `.collect(**kwargs)` → `OutputEvent`
-
-Consumes all events and returns the final `OutputEvent`. Subsequent calls return the cached result.
-
-```python
-result = await agent.collect(prompt="Hello")
-print(result.output)          # final output (str, dict, Pydantic model, etc.)
-print(result.status.code)     # "success" | "error" | "cancelled"
-print(result.usage)           # {"anthropic/claude-sonnet-4-6:input_tokens": 42, ...}
-print(result.t0, result.t1)   # Unix ms timestamps
-```
-
-**Input params for Agent:**
-- `prompt` — str or `Message`; converted to a user message
-- `messages` — full `list[Message]`; bypasses memory resolution when provided
-
-**Input params for Workflow:** whatever the first steps' unbound params are — they become the workflow's inputs.
-
----
-
-## Event System
-
-All events inherit `BaseEvent`:
-```python
-class BaseEvent(BaseModel):
-    type: str           # "START" | "DELTA" | "OUTPUT"
-    run_id: str
-    parent_run_id: str | None
-    path: str           # "agent_name" or "workflow.step_name"
-    call_id: str
-    parent_call_id: str | None
-```
-
-### `StartEvent` — fires when a runnable begins
-No additional fields.
-
-### `DeltaEvent` — streaming content
-```python
-event.item  # one of:
-    TextDelta(id, text_delta)          # incremental LLM text
-    Text(id, text)                      # complete text block
-    ToolUse(id, name, input)            # tool call (input accumulates)
-    ToolUseDelta(id, input_delta)       # incremental tool input
-    Thinking(id, thinking)              # reasoning (Anthropic extended thinking)
-    ThinkingDelta(id, thinking_delta)
-    ContentBlockStop(id)                # block finished
-    Custom(id, data)                    # custom content
-```
-
-### `OutputEvent` — final result
-```python
-class OutputEvent(BaseEvent):
-    input: Any
-    status: RunStatus        # .code: "success" | "error" | "cancelled"
-    output: Any              # final return value
-    error: dict | None       # {type, message, traceback} on failure
-    t0: int                  # start time, Unix ms
-    t1: int                  # end time, Unix ms
-    usage: dict[str, int]    # token counts keyed by "{model}:{token_type}"
-    metadata: dict[str, Any]
-```
-
----
-
-## Models
-
-### Model strings
-
-Provider-prefixed strings. Examples:
-```
-anthropic/claude-fable-5
-anthropic/claude-opus-5
-anthropic/claude-sonnet-5
-anthropic/claude-opus-4-8
-anthropic/claude-opus-4-7
-anthropic/claude-opus-4-6
-anthropic/claude-sonnet-4-6
-anthropic/claude-haiku-4-5
-openai/gpt-6-astra
-openai/gpt-5.5
-openai/gpt-5.5-2026-04-23
-openai/gpt-4o
-openai/gpt-4o-mini
-openai/o3
-openai/gpt-5.4-nano
-google/gemini-2.5-flash
-google/gemini-2.5-pro-preview
-groq/openai/gpt-oss-120b
-xai/grok-4
-cerebras/gpt-oss-120b
-sambanova/Meta-Llama-3.3-70B-Instruct
-```
-
-Full list: `python/timbal/core/models.py`. Context window lookup:
-```python
-from timbal.core.models import get_context_window
-tokens = get_context_window("anthropic/claude-sonnet-4-6")  # int | None
-```
-
-### TestModel — offline testing
-
-```python
-from timbal.core.test_model import TestModel
-
-# Cycle through fixed responses
-model = TestModel(responses=["Hello!", "Goodbye."])
-
-# Dynamic handler
-model = TestModel(handler=lambda messages: f"Echo: {messages[-1].collect_text()}")
-
-agent = Agent(name="test", model=model, tools=[])
-result = await agent.collect(prompt="Hi")
-assert result.output.collect_text() == "Hello!"
-print(model.call_count)  # 1
-```
-
-Responses can be strings or `Message` objects (for tool-calling flows). Cycles to the last response when exhausted. No network calls.
-
----
-
-## Tracing
-
-### Providers
-
-Providers persist and retrieve traces. Passed as a **class** (not instance) to `Agent`.
-
-```python
-from timbal.state.tracing.providers import (
-    TracingProvider,      # ABC
-    InMemoryTracingProvider,   # default
-    JsonlTracingProvider,      # append to .jsonl file
-    PlatformTracingProvider,   # Timbal platform
-)
-```
-
-**`configured(**kwargs)`** — creates an isolated subclass with class-level attributes set. Original class is never mutated.
-
-```python
-provider = JsonlTracingProvider.configured(_path=Path("traces.jsonl"))
-agent = Agent(model="...", tracing_provider=provider)
-```
-
-**Session chaining** — pass `parent_id` via `RunContext` to retrieve the parent run's trace in `get()`. Used for multi-turn memory across process restarts.
-
-### Exporters
-
-Write-only sinks attached to any provider. Fire after `_store()` completes.
-
-```python
-from timbal.state.tracing.exporters import OTelExporter
-
-provider = JsonlTracingProvider.configured(
-    _path=Path("traces.jsonl"),
-    _exporters=[
-        OTelExporter(
-            endpoint="http://localhost:4318",
-            service_name="my-agent",
-            headers={"x-honeycomb-team": "YOUR_KEY"},
-            retry_delays=(1.0, 2.0, 4.0),
-        ),
-    ],
-)
-```
-
-**`OTelExporter`** — fire-and-forget OTLP HTTP/JSON. `export()` returns immediately after scheduling a background task. `close()` drains all in-flight tasks. Works as async context manager.
-
-**Custom exporter:**
-```python
-from timbal.state.tracing.providers.base import Exporter
-
-class MyExporter(Exporter):
-    async def export(self, run_context) -> None:
-        # run_context._trace contains all spans
-        # run_context.id is the run ID
-        ...
-```
-
-### Implementing a custom provider
-
-```python
-class MyProvider(TracingProvider):
-    endpoint: str = ""
-
-    @classmethod
-    async def get(cls, run_context) -> Trace | None:
-        # return parent run's Trace, or None
-        ...
-
-    @classmethod
-    async def _store(cls, run_context) -> None:
-        # persist run_context._trace keyed by run_context.id
-        ...
-```
-
----
-
-## Background Tasks
-
-`background_mode="auto"|"always"` detaches a child (`python/timbal/state/background.py`). The spawn returns `{"task_id", "status": "running"}` immediately; the child's events go to an append-only log, not the parent's stream.
-
-```python
-from timbal.state import (
- cancel_background_task,
- get_background_task, # peek a bounded summary — does NOT drain
- list_background_tasks,
- read_background_transcript, # raw events from a cursor: (task_id, after=)
-)
-
-Tool(name="build", handler=..., background_mode="always",
- on_background_cancel=lambda record: remote.stop(record.metadata["run_id"]))
-
-# A foreground async-generator tool with background_mode="auto" can be parked
-# cooperatively while its collector keeps being consumed:
-run = agent(prompt="start the build")
-handoff = run.background()  # or run.background(call_id=...) if several auto children
-async for event in run:
- ...
-task = await handoff  # {"task_id": "...", "status": "running"}
-```
-
-- `collector.background()` parks one in-flight streaming runnable with `background_mode="auto"` at its next event. Foreground events are not copied into the ring. With one eligible child, omit the argument; with several, pass `call_id=` (from that child's `START`/`DELTA`) or it fails fast as ambiguous. Continue consuming the collector while the returned future is pending.
-- Tasks live on a `BackgroundTaskStore` bound to the `RunContext`, inherited across sequential turns via `parent_id`. Concurrent runs of the same Agent get isolated stores (no shared `parent_id`), so a foreign `task_id` is `not_found`. Process-local — does not survive a restart.
-- Once *this session* has a task, the agent auto-gains `get_background_task` / `list_background_tasks` / `cancel_background_task`. Opt in to `read_background_transcript` with `background_transcript_tool=True`.
-- The log is peekable, not consume-once: the parent agent and a frontend can both watch one child. `record.log.subscribe(after=)` replays then streams live.
-- `get_background_task` returns `{status, task_id, name, title, input, started_at, summary: {text, phase, pct, last_tool, tools_in_flight, event_count}, transcript_cursor}` (+ `result`/`error` when done). `summary.text` is capped — for briefing, not for dumping a build into context.
-- `background_timeout` → store enforces wall-clock deadline; status `timed_out`. `background_stall_timeout` → no log events within window; status `stalled` (timer resets on every event).
-- Cancel stops in-flight work: the Task is cancelled *and* the handler generator is closed (an async gen suspended at a yield would otherwise never run its `finally`), then `on_background_cancel` fires for work the loop can't reach.
-- `wait_for_background(task_id, timeout=..., after=...)` blocks until terminal (no `after`) or until the log advances past `after` — app/frontends; does not ack completion notices.
-
----
-
-## Tool Result Offloading & Memory Compaction
-
-Two layers keep the context window bounded (`python/timbal/core/tool_result_offload.py` and `python/timbal/core/memory_compaction.py`):
-
-### Production-time offload (size-triggered, per result)
-
-```python
-from timbal.core import LocalOffloadStore, Spill, ToolResultLimit, Truncate
-
-agent = Agent(
- model="...",
- tool_result_limit=ToolResultLimit( # or an int shorthand for the threshold
- threshold=20_000, # chars of text content
- action=Spill(preview_chars=1_000), # or Truncate(strategy="head"|"tail"|"head_tail")
- store=LocalOffloadStore(), # default; keep-forever, opt-in cleanup_after=timedelta
- ),
- tools=[
- Tool(name="logs", handler=..., result_limit=ToolResultLimit(threshold=8_000, action=Truncate(strategy="tail"))),
- Tool(name="docs", handler=..., result_limit=None), # exempt
- ],
-)
-```
-
-- Oversized results are reduced **once, when produced** — before entering memory/dumps — so history stays append-only (prompt-cache friendly) and the reduction persists into traces.
-- `Spill` is lossless: payload goes to the store, a preview + handle stays inline, and a bounded `read_tool_result(handle, offset, limit, pattern)` tool is auto-registered for paged read-back. Falls back to `Truncate` when the store fails.
-- Always exempt: error results, pinned tools (`pin_result=True`), `read_tool_result` itself. Precedence: `Tool.result_limit` > agent `tool_result_limit`.
-- Offload events are recorded in `span.metadata["offload"]`; the handle lives on `ToolResultContent.offload_handle`.
-
-### History compaction (utilization-triggered, whole memory)
-
-`memory_compaction=` strategies fire at `memory_compaction_ratio` (default 0.75) of the context window: `compact_tool_results(keep_last_n, replacement, keep_offloaded=True)`, `keep_last_n_messages(n)`, `keep_last_n_turns(n)`, `summarize(...)`.
-
-`summarize()` builds a sectioned summary message where everything except the LLM summary is mechanical: user messages carried **verbatim** (`preserve_user_messages=True`), a **canonical record** of each summarized region written to the offload store and readable via `read_tool_result` (`canonical_record=True`; store shared automatically from `tool_result_limit`), a conservative continuation note, and an optional `rehydrate=` callable re-run every pass. `compact_tool_results` keeps offloaded placeholders intact by default so their handles stay dereferenceable.
-
----
-
-## Guardrails
-
-Content policy at the edges of a run (`python/timbal/guardrails/`): `input` (before the first LLM call — a block spends zero tokens), `model_output` (final assistant message, stream-safe), `model_step` (opt-in: every assistant message, incl. intermediate tool-calling steps; per-stage override `on_step=`), `tool_args` (after Pydantic validation, before the approval gate), `tool_result` (before offload, so rails see full text).
-
-```python
-Agent(..., guardrails="default")  # DetectPII(redact) + RedactSecrets + PromptInjection(block)
-Agent(..., guardrails=["pii:redact", "injection:block", "moderation:warn"])
-
-from timbal.guardrails import DetectPII, LLMJudge, Verdict, guardrail
-Agent(
- ...,
- guardrails=[
- DetectPII(on_input="redact", on_output="block", types=["email", "ssn"]),
- LLMJudge("Must not give medical advice", model="openai/gpt-5.4-nano", action="retry"),
- guardrail(lambda text: Verdict.block("competitor") if "acme" in text else True, stages=["model_output"]),
- ],
- guardrail_mode="shadow", # record verdicts, enforce nothing (rollout); default "enforce"
- max_guardrail_retries=2, # budget for retry (reask) verdicts per turn
-)
-Tool(handler=..., guardrails=[...]) # tool-local rails, work with or without an agent
-```
-
-- **Verdicts**: `allow | block | replace | retry | escalate | warn` (`Verdict.block/redact/retry/escalate/warn` helpers). Callable coercion: `True`/`None`→allow, `False`→block, `str`→replace.
-- **Block** → `OutputEvent` with `status.code="blocked"`, `status.reason="guardrail:{rail}:{stage}"`, output = user-safe `blocked_message` as an assistant Message (also appended to memory). Blocked tool args feed `[Blocked by guardrail]` back to the LLM.
-- **`escalate`** (tool_args) forces the existing HITL approval gate (`ApprovalEvent`, `kind="guardrail_escalation"`, resume flow unchanged).
-- **Streaming**: redact-only deterministic rails scrub text AND thinking deltas in flight (per-content-block holdback window); block/retry-capable rails buffer-until-verdict — no chunk escapes. Thinking blocks on stored messages are scrubbed too.
-- **Trace redaction**: `provider.configured(_trace_redactor=timbal.guardrails.trace_redactor(...))` scrubs every span's serialized surfaces (incl. the inner LLM span) on copies at store/export time — live run untouched; resumed sessions load the redacted history. Deterministic rails only.
-- **Built-ins** (lazy exports from `timbal.guardrails`): `DetectPII`, `RedactSecrets`, `PromptInjection` (patterns + optional `model=` classifier), `KeywordGuard`, `MaxLength`, `Moderate` (OpenAI moderation / llama-guard-style), `TopicGuard`, `LLMJudge`.
-- **Rubrics** (`timbal.guardrails.rubric`): `parse_rubric` (markdown bullets / list of str/dicts with weights) + `grade_rubric` (one isolated structured judge per criterion; verdicts pass/fail/unknown + reason; weighted score vs `pass_threshold`). Consumers: `LLMJudge(rubric=..., action="retry")` — grade → revise → re-grade loop with failing criteria as feedback, per-criterion results in verdict metadata — and the `rubric!` eval validator (`timbal/evals/validators/rubric.py`), whose failure message lists every failing criterion with the judge's reason. Write criteria around verifiable structure, not unverifiable facts.
-- **Observability**: `GuardrailEvent` per triggered rail (stream + wire), report on `OutputEvent.metadata["guardrails"]`, usage keys `guardrails:triggered` / `guardrails:shadow_triggered`, `agent.explain_guardrails()`.
-- **Testing**: `await check_guardrails(agent_or_spec, text, stage="input")` runs rails only (no LLM loop) and returns a per-rail report.
-- Rail crashes fail **open** by default (recorded as `action="error"`); `strict=True` fails closed. Orchestrators never apply their own `guardrails` config as tool-local rails on themselves — only parent-injected rails apply to a sub-agent used as a tool.
-- **Sampled monitoring**: `Guardrail(sample_rate=0.05, shadow=True)` grades ~5% of checks (online-evals pattern; sampled-out checks record nothing). Sampling an enforcing rail logs a warning — enforcement gaps + streaming still buffers every run.
-
----
-
-## RunContext & Context Access
-
-`RunContext` carries all execution state for a single run.
-
-```python
-from timbal.state import get_run_context, get_call_id, get_parent_call_id
-
-ctx = get_run_context()   # RunContext | None
-ctx.id                    # run ID (UUID7)
-ctx.parent_id             # parent run ID for session chaining
-ctx.platform_config       # PlatformConfig | None
-ctx._trace                # Trace — all spans for this run
-```
-
-All context vars are concurrency-safe via `contextvars.ContextVar` — isolated per async task.
-
-### `step_span(name, default=...)` — access step outputs in workflows
-
-```python
-# In workflow default params or when conditions:
-output = get_run_context().step_span("fetch_data").output
-```
-
-Returns the `Span` for the named step. Raises `SpanNotFound` if missing and no default provided.
-
-### `update_usage(key, value)`
-
-```python
-get_run_context().update_usage("my_api:calls", 1)
-```
-
-Propagates up the call stack. Usage accumulates in `OutputEvent.usage`.
-
-### `emit(data)` — fire-and-forget custom DELTA events
-
-```python
-from timbal.state import emit  # no-op without a run context (unit tests)
-
-get_run_context().emit({"kind": "ui-event", "event": "preview_ready", "url": "..."})
-emit({"kind": "progress", "pct": 50})  # module-level convenience
-```
-
-Out-of-band event channel from anywhere inside a handler (including helpers deep in the call stack): wraps `data` in a `Custom` delta item (`item.type == "custom"`, `item.id` = current call id) and interleaves it with the current call's processed events. Foreground calls surface emissions on the parent event stream; detached background children surface them in their background log/transcript. Always ordered before that call's OUTPUT.
-
-- Never passes through the collector — unlike a generator `yield`, it cannot alter the call's output or the persisted span.
-- Thread-safe from `offload_blocking` / sync-generator executor threads (marshalled onto the owning loop).
-- Fire-and-forget: no await, no backpressure, never raises; outside a run it's a silent no-op (`emit` module function) or log-and-drop (`RunContext.emit`).
-- Zero cost when unused: the per-call sink is allocated on first `emit()`, not on every runnable invocation.
-- Generator handlers: emits between yields surface at the next chunk boundary (or at completion, still before OUTPUT).
-- Plain (non-generator) handlers: emits flush when the handler returns, still before OUTPUT. Not raced against the handler — Task-wrapping every tool/step would show up in the framework-overhead benches.
-
----
-
-## Types
-
-### Message
-
-```python
-from timbal.types.message import Message
-from timbal.types.content import TextContent, ToolUseContent, ToolResultContent, FileContent
-
-msg = Message(
-    role="user",
-    content=[TextContent(text="Hello"), FileContent(file=my_file)],
-)
-msg.collect_text()   # concatenate all TextContent.text
-msg.to_anthropic_input()
-msg.to_openai_chat_completions_input()
-# Optional metadata (not sent to providers). Runtime control messages use:
-# metadata={"source": "runtime", "kind": "background_task_completed"}
-# Filter with msg.is_runtime() when painting human transcripts.
-```
-
-### File
-
-```python
-from timbal.types.file import File
-
-f = File.from_path("/path/to/doc.pdf")
-f = File.from_url("https://...")
-f = await File.from_upload(upload_obj)
-```
-
-Auto-detects MIME type. Serializes to base64 for LLM APIs.
-
-### Content types
-`TextContent`, `ToolUseContent`, `ToolResultContent`, `FileContent`, `ThinkingContent`, `CustomContent` — all in `timbal.types.content`.
-
----
-
-## Built-in Tools
-
-Large tool library in `python/timbal/tools/`. Import selectively:
-
-```python
-from timbal.tools import WebSearch, Bash, Edit, Write
-from timbal.tools.slack import send_message
-from timbal.tools.gmail import send_email
-from timbal.tools.tavily import search
-```
-
-Full list: `python/timbal/tools/__init__.py`.
-
----
-
-## Collectors
-
-Collectors process event streams. The default (`TimbalCollector`) is used transparently via `.collect()`. You only interact with the collector system when building custom integrations.
-
-```python
-from timbal.collectors import BaseCollector, get_collector_registry
-
-class MyCollector(BaseCollector):
-    @classmethod
-    def can_handle(cls, event): ...
-    def process(self, event): ...
-    def result(self): ...
-```
-
-Collectors are lazily loaded to avoid importing provider SDKs at module init.
-
----
-
-## Key Patterns
-
-### Structured output
-```python
-from pydantic import BaseModel
-
-class Summary(BaseModel):
-    title: str
-    points: list[str]
-
-agent = Agent(model="...", output_model=Summary)
-result = await agent.collect(prompt="Summarise this...")
-summary: Summary = result.output
-```
-
-### Streaming tokens
-```python
-from timbal.types.events import DeltaEvent
-from timbal.types.events.delta import TextDelta
-
-async for event in agent(prompt="Write a poem"):
-    if isinstance(event, DeltaEvent) and isinstance(event.item, TextDelta):
-        print(event.item.text_delta, end="", flush=True)
-```
-
-### Multi-step workflow with conditional skip
-```python
-workflow = (
-    Workflow(name="pipeline")
-    .step(validate_input)
-    .step(
-        process,
-        when=lambda: get_run_context().step_span("validate_input").output["valid"],
-        data=lambda: get_run_context().step_span("validate_input").output["data"],
-    )
-)
-```
-
-### Testing without API calls
-```python
-from timbal.core.test_model import TestModel
-
-agent = Agent(name="t", model=TestModel(responses=["ok"]), tools=[])
-result = await agent.collect(prompt="test")
-assert result.status.code == "success"
-```
-
-### OTel observability
-```python
-from timbal.state.tracing.exporters import OTelExporter
-from timbal.state.tracing.providers import JsonlTracingProvider
-from pathlib import Path
-
-async with OTelExporter(endpoint="http://localhost:4318") as exporter:
-    provider = JsonlTracingProvider.configured(
-        _path=Path("traces.jsonl"),
-        _exporters=[exporter],
-    )
-    agent = Agent(model="...", tracing_provider=provider)
-    result = await agent.collect(prompt="Hello")
-# exporter.close() awaits all in-flight exports before exiting
-```
-
----
-
-## Testing Strategy
-
-- Tests live under `python/tests/` mirroring the package (`core/`, `core/llm/`, `state/tracing/`, `collectors/`, …)
-- All async tests use `pytest-asyncio` (mode=AUTO — no `@pytest.mark.asyncio` needed if configured)
-- Use `TestModel` to avoid API calls in unit tests
-- `tmp_path` pytest fixture for file-based provider tests
-- Test classes group related tests: `TestProviderName`, `TestFeature`
-- `python/tests/guardrails/conftest.py` provides `StreamingTestModel`, which streams real
-  `TextDelta`/`ThinkingDelta`/`ToolUse` items through the router — use it whenever a test
-  depends on delta handling rather than just the final message
-- `test_injection_corpus.py` is a regression fence for the injection pattern pack. Changes
-  to the pack must keep it green; genuinely uncatchable attacks belong in `KNOWN_GAPS`
-  (xfail) rather than being deleted
+[MCPServer](python/timbal/core/mcp.py) is a `ToolSet`. Import it from `timbal.core`. Use `transport="stdio"`
+with `command`, `args`, `env` or `transport="http"` with `url`, `headers`, `auth`. A named server exposes
+`name__tool`. `service="api"` resolves the project endpoint and caller per run.
+
+- `connect_timeout` covers setup. `timeout` and `tool_timeouts` bound requests. A standalone connection belongs
+  to one event loop at a time. Await `server.close()` there. Construct servers after fork.
+- `approval` selects gated tools. `elicitation` allows server questions. `sampling_model` handles sampling.
+  `provenance` controls call metadata. See [MCP configuration and lifecycle](docs/agents/mcp.mdx).
+- `mcp.py` owns the loop. See `mcp_transport.py`, `mcp_requests.py`, `mcp_schemas.py` and
+  `mcp_connections.py`. Test MCP 1.x changes with `python/tests/core/test_mcp*.py`.
+
+## Model routing and data
+
+- Use `provider/model` IDs. Edit `models.yaml` and run `uv run python scripts/generate_models.py` to refresh
+  the `Model` literal in `core/models.py`. That module also exposes `get_context_window`. Check
+  `core/llm/effort.py` for reasoning effort and `scripts/audit_models.py` for catalog checks.
+- `core/llm/router.py` dispatches through the registry and clients to `messages.py`, `chat_completions.py` or
+  `responses.py`. Retry logic lives in `core/llm/retry.py`. Test adapters under `python/tests/core/llm/`.
+- `FallbackModel(*models, fallback_on=...)` can switch before the first streamed chunk. Shared credentials,
+  endpoint and provider options apply only to the primary provider. Use `ModelEntry` for explicit overrides.
+  See `core/fallback_model.py` and the [model guide](docs/models/overview.mdx).
+- `types/message.py` holds `Message(role=..., content=[...])`. Blocks in `types/content/` represent text,
+  files, thinking, tool calls and results. Use `collect_text()` for visible text and `is_runtime()` to
+  distinguish runtime notes. `types/file.py` handles `File.from_path`, `File.from_url` and `File.from_upload`.
+- `utils/serialization.py` caches message dumps. Prefer replacing content. After editing a block in place,
+  call `invalidate_message_dump_caches(message)` before persisting. Provider-specific media conversion
+  belongs in the adapter. See `move_tool_result_media` in `core/llm/chat_completions.py`.
+
+## Context, memory and tracing
+
+[RunContext](python/timbal/state/context.py) carries state across a run. From `timbal.state` use
+`get_run_context()`, `get_call_id()` and `get_parent_call_id()`. The context's `id` identifies the run.
+`parent_id` points to an earlier run, while `parent_call_id` links calls within this run.
+
+- `ctx._trace` maps call IDs to spans. `await ctx.get_session()` loads session data. `ctx.trigger` records why
+  the run started. `ctx.update_usage(key, value)` propagates usage. `ctx.on_end(hook)` registers cleanup.
+  `emit(data)` sends a custom delta independently of the handler's result.
+  See [context](docs/core-concepts/context.mdx).
+- `core/memory.py` loads a stored history or rebuilds interrupted turns from up to eight earlier traces.
+  A stored empty list is complete. Explicit messages replace the past even if cleaning removes them all.
+  Skip the placeholder prompt on resume. In `assemble_history`, adjust the measured prefix while cleaning.
+  Invalidate cached dumps after nested edits. See `python/tests/core/test_history_reconstruction.py`,
+  `python/tests/core/test_history_assembly.py` and `python/tests/utils/test_history_dump.py`.
+- An override of `Agent.resolve_memory` normally awaits `super().resolve_memory()` first. Check
+  `_previous_memory`, `_synthesize_missing_tool_results` and `python/tests/core/test_resolve_memory_override.py`
+  when changing [history loading](docs/agents/memory.mdx). In `core/resume.py`, `pending_calls` matches
+  only the latest assistant batch. Compaction can reuse `last_assistant` within the same check. Read
+  history again after hooks or new results. See `python/tests/core/test_pending_calls.py`.
+- On a fresh prompt, `_synthesize_missing_tool_results` delegates to `core/turn_memory.py`'s `repair_history`.
+  Preserve recorded results in order, keep interruption notices outside the measured prefix and use client
+  call positions for shared IDs. Leave approvals and `suspend()` questions for the resume path.
+  See `python/tests/core/test_tool_result_pairing.py`.
+- `tool_result_limit` reduces a result when it is produced. `ToolResultLimit` uses `Spill` with a store or
+  `Truncate`. `read_offloaded` retrieves spilled content. `attachment_limit` bounds text attachments per request.
+  See `core/tool_result_offload.py` and `core/attachment_limit.py`.
+- `memory_compaction` runs one strategy or a list at `memory_compaction_ratio` (default 0.75). Strategies include
+  `compact_tool_results`, `keep_last_n_turns` and `summarize`. A lower `memory_compaction_prepare_ratio` opts into
+  background preparation. See `core/memory_compaction.py` and [compaction](docs/agents/memory-compaction.mdx).
+- `core/context_usage.py` tracks the latest model call that reported context tokens. Its measurement
+  covers a prefix of history. Estimate the rest, including new tool results. Update the boundary when
+  repair, cleaning or compaction changes the prefix. See `python/tests/core/test_context_usage.py`.
+- `core/memory.py` makes one decision per history between model calls. Count the complete request.
+  Keep the last assistant message and its results out of inline compaction during resume and between
+  calls. A strategy may edit the list it returns. After waiting for a stale summary, check the current
+  token measurement and trace again. See `python/tests/core/test_compaction_boundary.py` and
+  `python/tests/core/test_protected_compaction.py`.
+- `core/memory_compaction.py` runs the same ordered strategies inline and in the background.
+  Only background passes move synchronous work to a worker thread. Keep agent defaults for
+  `summarize()` local to each call. Two agents can share a strategy but use different transcript
+  stores. Check both cases in `python/tests/core/test_memory_compaction.py`.
+- `core/background_compaction.py` starts or reuses one worker per session and passes summaries between turns.
+  Check the live history before use. Consume a summary once per run and agent path. A successor
+  can use it before the trace write finishes. After cancellation, keep a running worker’s slot until it returns.
+  See `python/tests/core/test_background_compaction.py`.
+- Pass a provider **class** as `tracing_provider`. Omit it for automatic selection or use `None` to disable.
+  `InMemoryTracingProvider` is process-local. JSONL, SQLite and platform providers persist traces.
+  `SqliteTracingProvider.configured(path=path)` creates an isolated subclass.
+- In `state/tracing/providers/base.py`, `put` redacts, stores and exports. Implement `_store` and `get` for
+  new providers. Preserve span start order and distinguish missing traces from read failures in `get_strict`.
+  `state/tracing/exporters/otel.py` sends OTLP over HTTP. Await `exporter.close()` to drain it.
+- `state/tracing/uploads.py` controls `sync`, `buffered` and `end` durability. The platform buffers by default.
+  With `store_before_acting`, a buffered agent awaits a save before a batch containing a write-capable tool.
+  `ChatSession._turn_provider` sets this for the buffered providers it configures. The platform cache, run paths,
+  projections, deltas and size limits live in `state/tracing/providers/platform.py`.
+  Use [one writer loop](docs/core-concepts/tracing.mdx#save-order) per run.
+  See [platform storage](rfcs/platform-trace-storage.md).
+
+## Approvals and guardrails
+
+- `requires_approval` gates a runnable before its handler. `suspend(payload)` asks inside a handler. Resuming
+  reruns the handler from the start, so ask before a non-idempotent action. On the new call pass
+  `parent_id=paused.run_id` and either `resume={approval_id: True}` or `resume={interaction_id: answer}`.
+- Read `pending_approvals` and `pending_interactions` from the collected output's metadata. A denial is a
+  decision on one call. `Cancel` ends the run. A session grant can cover subsequent calls. See
+  [approval gates](docs/human-in-the-loop/approval-gates.mdx) and [resume](docs/human-in-the-loop/resuming.mdx).
+- Memory (one process), JSONL (one writer) and SQLite claim approvals and answers. Check other providers.
+  `core/approval.py` applies decisions. `state/__init__.py` handles `suspend`. On a second setup pause,
+  `state/pending.py` keeps the original bindings and claim keys. See `test_pending_batch.py`.
+- `core/approval_reviewer.py` handles `approval_reviewer`.
+  `max_consecutive_denials` defaults to 3 per streak. `max_denials_window=(denied, calls)` spans session turns.
+  `core/tool_policy.py` restricts available tools. In `core/resume.py`, `note_pause` snapshots bindings before
+  each card and on close. `PauseBatch` reuses built-in names within one batch. Keep each snapshot independent.
+  `paused_calls` checks history after memory resolution. Keep unreadable parents distinct from
+  legacy parents without bindings. `check_calls` retires refused answers before dispatch. `carry_peer_ids`
+  preserves pending peer sends. Ordinary calls and `commands._can_resume_command` use `resume_bindings` and
+  `matches_binding` in `core/tool_calls.py`. Run
+  `python/tests/core/test_paused_call_binding.py`, its overrides and `test_approval_double_resume.py`.
+- `guardrails/` contains the runner, presets, built-ins and rubric grading. Stages include `input`, `model_step`,
+  `model_output`, `tool_args` and `tool_result`. `guardrail_mode="shadow"` records decisions without enforcement.
+  `_ModelGuardrails` checks one stream of visible text across block IDs and separate thinking streams.
+  `StreamScrubber` carries block boundaries through each rail. Check live output, buffered replay and
+  saved history together in `python/tests/guardrails/test_streaming.py`.
+  `max_guardrail_retries` bounds rewrites. Use `check_guardrails` to exercise a stage in isolation.
+- A changed waiting input stops the agent with `resume_input_changed`.
+  See [trace redaction](docs/agents/guardrails.mdx).
+
+## Conversations, background work and voice
+
+- [ChatSession](docs/agents/chat-sessions.mdx) runs a foreground agent across turns. Use `send`, `events`,
+  `resume`, `interrupt` and `wake`. `busy_mode`, `collect_window` and per-message `options` control scheduling.
+  In `core/chat_session.py` start with `_serve_turns` and `_run_turn`. `Agent.steering` controls mid-turn input.
+  `_CuttableModelEvents` handles immediate interruptions. Close the stream before `_record_cut_answer`.
+  `_steer` resets `_AgentTurn.steered` after each cut, answer or batch. Only user input kept in history
+  restores tools and resets the step budget. See `python/tests/core/test_steer_now.py`.
+- `state/chat_store.py` persists sessions. In `core/` see `chat_ownership.py`, `chat_inbox.py`,
+  `chat_snapshot.py`, `chat_saves.py` and `chat_recovery.py`. Follow `_note_dispatch`, `_write_ahead`
+  and `_recover`. SQLite startup uses `_ParentRead`. Routes live in `server/chat.py`.
+  Tests in `python/tests/` include `core/test_chat_session_{durable,crash_points,inbox}.py`,
+  `core/test_chat_message_options.py` and `server/test_chat_{durable,inbox}_http.py`.
+- `background_mode="always"` detaches a child. `"auto"` allows handoff with `collector.background()` while the
+  stream is consumed. `state/background.py` owns task records, logs, cancellation, progress and session events.
+  Use `message_background_task` to steer a running background agent. `background_timeout` bounds elapsed time
+  and `background_stall_timeout` bounds silence. `background_transcript_tool` exposes the task log to the agent.
+  See [background tasks](docs/agents/background-tasks.mdx) for timeouts, retention and `on_background_cancel`.
+- `core/session_scheduler.py` coordinates follow-up work. `core/continuation.py` drives `stream_until_idle`.
+  `core/peers.py` provides `AgentDirectory` and `RemotePeer` for [peer messaging](docs/agents/peers.mdx).
+- `VoiceSession(agent, stt, tts, ...)` in `voice/session.py` runs spoken turns. See `voice/config.py` for
+  `VoiceConfig`, `voice/providers.py` for speech interfaces, `voice/turn_detection.py` for turn boundaries,
+  `voice/playback.py` for playback and `core/speculative_gate.py` for tool execution during speculation.
+  Start with [voice configuration](docs/voice/configuration.mdx) and `python/tests/voice/test_chat_and_call.py`.
+
+## Other entry points
+
+- [Server reference](python/timbal/server/README.md) covers HTTP, SSE, chat, voice and telephony. Start at
+  `server/http.py`, `server/jobs.py`, `server/voice.py` or `server/rtc.py`. Platform clients live in `platform/`.
+- [Code generation](python/timbal/codegen/README.md) lives in `codegen/`. `evals/` contains the runner,
+  CLI and reporters. See [evals](docs/evals/index.mdx).
+
+## Testing rules
+
+- Mirror the package under `python/tests/`. Group related cases in `TestFeature` classes. Pytest-asyncio uses
+  auto mode. Use `TestModel(responses=[...])` or `TestModel(handler=...)` in offline tests. When deltas matter,
+  use `StreamingTestModel` from `python/tests/guardrails/conftest.py`.
+- Isolate files with `tmp_path` and avoid shared ports and global state. Every xdist worker must collect
+  identical test IDs. Avoid timestamps and object addresses in parameter IDs. `outside_any_run` clears ambient
+  context. `close_test_databases` closes SQLite handles. See [shared fixtures](python/tests/conftest.py).
+- Put a deadline on waits for network I/O or another task. Wait for an event or predicate. Avoid fixed sleeps
+  and tick counts. Install faults before the operation they target. Give deadlines headroom on busy runners.
+  `loop_watchdog` diagnoses event-loop stalls. `faulthandler_timeout` dumps stacks after 300 seconds.
+- Coarse clocks can give two events the same timestamp, especially on Windows. Use counters or explicitly
+  controlled clocks for ordering. Reuse a database within a test instead of creating one per iteration.
+- After changing session tests, run them with `TIMBAL_TEST_SLOW_IO=0.08` and `0.25`, also with
+  `TIMBAL_TEST_SLOW_IO_JITTER=1`. `TIMBAL_TEST_SLOW_IO_SEED` reproduces jitter. Account for `slow_io_s()`
+  in bounds for stores that respond. Keep hung-store tests bounded.
+- Keep `python/tests/guardrails/test_injection_corpus.py` green. Document genuinely uncatchable cases as
+  expected failures in `KNOWN_GAPS` and retain their inputs.
+- [CI](.github/workflows/ci.yml) runs parallel tests then `serial` tests separately. [The planner](scripts/ci_plan.py)
+  defines the fast lane, full Python 3.11–3.13 matrix and paths that skip tests. `CI result` is the required
+  check. Investigate tests that pass only on retry (`scripts/ci_flaky.py`). Do not increase reruns to hide flakes.

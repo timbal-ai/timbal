@@ -34,6 +34,9 @@ Env contract for the boot-env path (all platform-owned):
 * ``TIMBAL_VOICE_HELLO_WAIT_SECS`` / ``TIMBAL_VOICE_SIP_HELLO_WAIT_SECS`` —
   the config-hello window for browser (default 2) and SIP (default 0) callers;
   see ``hello_wait_secs``.
+* ``TIMBAL_VOICE_CALLER_WAIT_SECS`` — default 120; how long the agent waits in
+  the room for the caller's microphone before ending the session. ``0``
+  waits indefinitely. See ``caller_wait_secs``.
 
 Env contract for the per-request path (both optional, both recommended on
 anything long-lived — the dial tells the process where to connect and what to
@@ -46,10 +49,9 @@ place calls for you):
 * ``TIMBAL_VOICE_DIAL_SECRET`` — when set, a dial must present it in
   ``X-Timbal-Dial-Secret``. See :mod:`timbal.server.rtc`.
 
-On the per-request path the process may hold several rooms at once. Session
-count is bounded by :mod:`timbal.server.capacity` — and on *this* path the
-``auto`` ceiling applies even when nothing is configured, because no
-deployment can regress to a cap on a path that did not exist. A full process
+On the per-request path the process may hold several rooms at once. Every
+session holds a :mod:`timbal.server.capacity` slot until its driver task ends.
+Admission is uncapped unless the operator configures a limit; a full process
 answers 503 rather than degrading the calls it already has.
 
 ``TIMBAL_VOICE_SINGLE_SESSION=1`` still applies where it is set (serverless).
@@ -58,6 +60,13 @@ fires on the caller's mic track being subscribed. Session + TTS track are built
 only after that subscribe (and the hello window), so playground config actually
 applies. Without the guard (the per-request path) nothing exits the process:
 one room ends, the next request starts another.
+
+Every terminal path ends the driver task, which is what releases the slot and
+the room key on a long-lived process: the room or SFU connection going away
+(before or after the session is built), the caller abandoning (the guard's
+window, or ``TIMBAL_VOICE_ABANDON_SECS`` when there is no guard), and a caller
+whose microphone never arrives (``TIMBAL_VOICE_CALLER_WAIT_SECS``). Each
+teardown step is bounded, so a stalled disconnect cannot hold the slot.
 """
 
 from __future__ import annotations
@@ -66,6 +75,7 @@ import asyncio
 import base64
 import contextlib
 import json
+import math
 import os
 import time
 import uuid
@@ -75,6 +85,7 @@ from typing import Any
 
 import structlog
 
+from ..state.background import ANNOUNCE_POLICIES, MAX_SESSION_EVENT_CHARS
 from ..voice.config import VoiceConfig
 from .capacity import acquire_session_slot, max_concurrent_sessions, release_session_slot
 from .voice import (
@@ -125,10 +136,59 @@ def hello_wait_secs(*, caller_is_sip: bool, defaults: Any = None) -> float:
             logger.warning("livekit_bad_hello_wait_secs", env=name, value=raw)
     return default
 
+
 # How long a per-request join may take before the caller gets a 504. The SFU is
 # in the same VPC, so this covers the FFI import on a cold process, not a WAN
 # round trip.
 _JOIN_TIMEOUT_SECS = 15.0
+
+# Joined, but no caller microphone yet. Covers a browser's permission prompt
+# and an outbound SIP leg ringing out (its audio lands on answer). Past this,
+# nobody is coming, and the session would hold its slot for nothing.
+_CALLER_WAIT_SECS = 120.0
+
+# A browser caller's rejoin window when no guard owns their lifetime — the
+# same default ``SingleSessionGuard`` gives them on a single-session box.
+_ABANDON_SECS = 45.0
+
+# Upper bound on each teardown step. The slot and room key are released only
+# when the driver task ends, so one stalled await must not hold them forever.
+_TEARDOWN_STEP_SECS = 10.0
+
+
+def _env_secs(name: str, default: float) -> float:
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return default
+    try:
+        value = float(raw)
+    except ValueError:
+        value = math.nan
+    if not math.isfinite(value):
+        logger.warning("livekit_bad_env_secs", env=name, value=raw)
+        return default
+    return max(0.0, value)
+
+
+def caller_wait_secs() -> float | None:
+    """How long to wait for the caller's mic after joining; ``None`` = forever.
+
+    ``TIMBAL_VOICE_CALLER_WAIT_SECS``, read per call. ``0`` disables the bound.
+    """
+    secs = _env_secs("TIMBAL_VOICE_CALLER_WAIT_SECS", _CALLER_WAIT_SECS)
+    return secs or None
+
+
+def guardless_abandon_secs() -> float:
+    """A browser caller's rejoin window on a host without a session guard."""
+    return _env_secs("TIMBAL_VOICE_ABANDON_SECS", _ABANDON_SECS)
+
+
+async def _bounded_teardown_step(step: str, awaitable: Any) -> None:
+    try:
+        await asyncio.wait_for(awaitable, _TEARDOWN_STEP_SECS)
+    except TimeoutError:
+        logger.warning("voice_livekit_teardown_step_timeout", step=step, timeout=_TEARDOWN_STEP_SECS)
 
 
 @dataclass(frozen=True)
@@ -294,14 +354,10 @@ async def start_livekit_session(
     if live is not None and not live.done():
         return 409, {"error": f"a voice session is already live for room {dial.room or key}"}
 
-    # Rejecting here beats degrading the calls already on this process. This is
-    # the one path that defaults to a ceiling: nothing predates it, so nothing
-    # regresses, and a request-driven join is otherwise unbounded.
-    if not acquire_session_slot(default_auto=True):
-        return 503, {
-            "error": f"server is at its voice session capacity "
-            f"({max_concurrent_sessions(default_auto=True)} concurrent)"
-        }
+    # Admission is uncapped unless the operator configured a limit. Track
+    # every session so diagnostics and explicit caps use the same counter.
+    if not acquire_session_slot():
+        return 503, {"error": f"server is at its voice session capacity ({max_concurrent_sessions()} concurrent)"}
 
     join = _Join()
     task = asyncio.create_task(
@@ -475,6 +531,68 @@ def parse_interaction_answer(data: dict[str, Any]) -> tuple[str, str, str | None
     return interaction_id, value, run_id or None
 
 
+def parse_notify(data: dict[str, Any]) -> tuple[str, str | None, str | None] | None:
+    """Event the agent should speak up about (``notify``): ``(text, key, announce)``.
+
+    ``announce`` is ``"when_idle"``, ``"silent"``, ``"interrupt"`` or absent
+    (the session's default); the legacy ``policy: "when_idle"`` reads the same.
+    ``None`` when the frame is not this event, has no text or more than
+    ``MAX_SESSION_EVENT_CHARS`` of it, a non-string ``key``, or an unknown policy;
+    a ``notify`` frame refused here is answered with :func:`invalid_notify_ack`.
+    """
+    if data.get("type") != "notify":
+        return None
+    text = data.get("text")
+    if not isinstance(text, str) or not text.strip() or len(text) > MAX_SESSION_EVENT_CHARS:
+        return None
+    key = data.get("key")
+    if key is not None and not isinstance(key, str):
+        return None
+    if data.get("policy") not in (None, "when_idle"):
+        return None
+    announce = data.get("announce", data.get("policy"))
+    if announce is not None and announce not in ANNOUNCE_POLICIES:
+        return None
+    return text.strip(), (key or "").strip() or None, announce
+
+
+def notify_ack(key: str | None, *, event: Any = None, reason: str | None = None) -> dict[str, Any]:
+    """Reply to a ``notify`` frame: the event's receipt, or ``state="rejected"`` with a ``reason``."""
+    if event is not None:
+        return {"type": "notify_ack", **event.receipt()}
+    return {"type": "notify_ack", "key": key, "state": "rejected", "reason": reason}
+
+
+def invalid_notify_ack(data: dict[str, Any]) -> dict[str, Any]:
+    """Reply to a ``notify`` frame :func:`parse_notify` refused, echoing its key when it has a usable one."""
+    key = data.get("key")
+    return notify_ack(key.strip() or None if isinstance(key, str) else None, reason="invalid")
+
+
+async def deliver_notify(
+    session: Any, text: str, key: str | None, *, source: str, announce: str | None = None
+) -> dict[str, Any]:
+    """Post a ``notify`` frame's event on ``session``; returns the ack to send back.
+
+    ``source="client"`` (the caller's device) needs the session's
+    ``client_events``, may not ``interrupt``, and its text goes through the
+    agent's input guardrails.
+    """
+    if source == "client" and not getattr(session, "client_events", False):
+        return notify_ack(key, reason="not_enabled")
+    if source == "client" and announce == "interrupt":
+        return notify_ack(key, reason="not_allowed")
+    try:
+        event = await session.notify(text, key=key, source=source, announce=announce)
+    except PermissionError:
+        return notify_ack(key, reason="blocked")
+    except RuntimeError:
+        return notify_ack(key, reason="closed")
+    except (TypeError, ValueError):
+        return notify_ack(key, reason="invalid")
+    return notify_ack(key, event=event)
+
+
 def merge_client_config(env_raw: str, hello: dict[str, Any] | None) -> dict[str, Any]:
     """Env JSON is the base; the data-message hello overlays it."""
     config: dict[str, Any] = {}
@@ -501,12 +619,15 @@ def _local_identity(room: Any, dial: LivekitDial) -> str:
 def _resolve_call_id(dial: LivekitDial, sip_attributes: dict[str, str] | None) -> str:
     if dial.call_id:
         return dial.call_id
-    from .livekit_sip import SIP_ATTR_CALL_ID, call_id_from_env
+    from .livekit_sip import SIP_ATTR_CALL_ID, call_id_from_env, platform_call_context
 
     env = call_id_from_env()
     if env:
         return env
     if sip_attributes:
+        platform_id = platform_call_context(sip_attributes).get("call_id")
+        if isinstance(platform_id, str) and platform_id:
+            return platform_id
         val = sip_attributes.get(SIP_ATTR_CALL_ID)
         if isinstance(val, str) and val:
             return val
@@ -549,6 +670,7 @@ async def _run_livekit_session(
         is_eligible_caller,
         is_sip_participant,
         phone_tuned_voice_config,
+        platform_outcome_schema,
         sip_abandon_secs,
         sip_call_context,
         sip_recording_meta,
@@ -688,6 +810,15 @@ async def _run_livekit_session(
             return
         if guard is not None:
             guard.mark_disconnected(on_abandon=_close_session_if_any)
+            return
+        # No guard owns this caller's lifetime (a long-lived per-request
+        # host): give them the window to rejoin, then end the call. A rejoin
+        # cancels it in `_on_participant_connected`.
+        _cancel_pending_disconnect()
+        pending_disconnect = asyncio.create_task(
+            _close_session_later(guardless_abandon_secs()),
+            name="voice-livekit-abandon",
+        )
 
     def _note_caller(participant: Any) -> None:
         nonlocal caller_participant, caller_identity, caller_is_sip
@@ -728,8 +859,14 @@ async def _run_livekit_session(
         caller_ready.set()
 
     def _close_session_if_any() -> Any:
+        # The guard's abandon callback. Before the session is built there is
+        # nothing to close, so stop the startup waits instead: otherwise the
+        # driver waits on a microphone that is not coming back.
         sess = session_holder.get("s")
-        return sess.close() if sess is not None else None
+        if sess is None:
+            _abort()
+            return None
+        return sess.close()
 
     def _on_participant_disconnected(participant: Any) -> None:
         identity = getattr(participant, "identity", "") or ""
@@ -745,8 +882,11 @@ async def _run_livekit_session(
             if guard is not None:
                 guard.mark_reconnected()
 
-    def _on_disconnected(*_args: object) -> None:
-        logger.warning("voice_livekit_sfu_disconnected")
+    def _on_disconnected(*args: object) -> None:
+        logger.warning("voice_livekit_sfu_disconnected", reason=str(args[0]) if args else None)
+        # Terminal: the room was deleted, or the SDK gave up reconnecting.
+        # Before the session exists, the startup waits must end too.
+        _abort()
         sess = session_holder.get("s")
         if sess is not None:
             asyncio.create_task(sess.close())
@@ -797,6 +937,35 @@ async def _run_livekit_session(
             except (KeyError, TypeError, ValueError):
                 logger.debug("voice_livekit_bad_playback_ack", data=str(data)[:120])
             return
+        if typ == "notify":
+            note = parse_notify(data)
+            sender = getattr(getattr(pkt, "participant", None), "identity", "") or ""
+            # No participant: the server API's SendData, i.e. the app's own backend.
+            if not sender:
+                source = "app"
+            elif not caller_identity or sender == caller_identity:
+                source = "client"
+            else:
+                logger.debug("voice_livekit_notify_ignored", reason="not_caller")
+                return
+            if sess is None:
+                logger.info("voice_livekit_notify_dropped", reason="no_session")
+                return
+
+            async def _notify() -> None:
+                if note is None:
+                    await send_q.put(invalid_notify_ack(data))
+                    return
+                text, key, announce = note
+                try:
+                    ack = await deliver_notify(sess, text, key, source=source, announce=announce)
+                except Exception as e:  # noqa: BLE001 — an event must not kill the call
+                    logger.warning("voice_livekit_notify_failed", error=str(e))
+                    return
+                await send_q.put(ack)
+
+            asyncio.create_task(_notify(), name="voice-livekit-notify")
+            return
         parsed = parse_interaction_answer(data)
         if parsed is not None:
             interaction_id, value, run_id = parsed
@@ -811,16 +980,12 @@ async def _run_livekit_session(
 
             async def _submit_tap() -> None:
                 try:
-                    ok = await sess.submit_user_text(
-                        value, interaction_id=interaction_id, run_id=run_id
-                    )
+                    ok = await sess.submit_user_text(value, interaction_id=interaction_id, run_id=run_id)
                 except Exception as e:  # noqa: BLE001 — a tap must not kill the call
                     logger.warning("voice_livekit_interaction_answer_failed", error=str(e))
                     return
                 if ok:
-                    await send_q.put(
-                        {"type": "interaction_answer_ack", "interaction_id": interaction_id}
-                    )
+                    await send_q.put({"type": "interaction_answer_ack", "interaction_id": interaction_id})
 
             asyncio.create_task(_submit_tap(), name="voice-livekit-interaction-answer")
 
@@ -870,7 +1035,16 @@ async def _run_livekit_session(
         # the platform has already answered 200.
         if join is not None:
             join.ok()
-        await _wait_event_or_abort(caller_ready)
+        caller_wait = caller_wait_secs()
+        await _wait_event_or_abort(caller_ready, timeout=caller_wait)
+        if not caller_ready.is_set() and not session_aborted.is_set():
+            logger.warning(
+                "voice_livekit_caller_never_arrived",
+                room=room_name or getattr(room, "name", None),
+                caller_identity=caller_identity,
+                waited_secs=caller_wait,
+            )
+            _abort()
         if session_aborted.is_set():
             _release_if_never_connected()
             return
@@ -894,14 +1068,22 @@ async def _run_livekit_session(
         config = merge_client_config(dial.client_config, hello_holder["hello"])
         if caller_is_sip:
             config = phone_tuned_voice_config(config)
-        sip_ctx: dict[str, str] = {}
+        sip_ctx: dict[str, Any] = {}
         sip_meta: dict[str, str] = {}
+        outcome_schema: dict[str, Any] | None = None
         if caller_is_sip:
             sip_meta["transport_detail"] = "livekit_sip"
             if caller_participant is not None:
                 attrs = dict(getattr(caller_participant, "attributes", None) or {})
-                sip_ctx = sip_call_context(attrs)
+                cfg_direction = config.get("direction")
+                sip_ctx = sip_call_context(
+                    attrs,
+                    direction=cfg_direction if isinstance(cfg_direction, str) and cfg_direction else None,
+                )
+                if not cfg_direction and isinstance(sip_ctx.get("direction"), str) and sip_ctx["direction"]:
+                    config = {**config, "direction": sip_ctx["direction"]}
                 sip_meta.update(sip_recording_meta(attrs))
+                outcome_schema = platform_outcome_schema(attrs)
         merged = merge_client_voice_overrides(defaults, config)
         # GPT-Live's native PCM rate. Browser hello is often 16 kHz (RNNoise);
         # LiveKit resamples the published track to this.
@@ -925,6 +1107,8 @@ async def _run_livekit_session(
             parent_run_id=dial.parent_id or None,
         )
         session_holder["s"] = session
+        if call_control_holder["c"] is not None:
+            session.call_control = call_control_holder["c"].outcome_control(outcome_schema)
         if session_aborted.is_set() or session.closed:
             with contextlib.suppress(BaseException):
                 await session.close()
@@ -966,6 +1150,11 @@ async def _run_livekit_session(
             rtc.TrackPublishOptions(source=rtc.TrackSource.SOURCE_MICROPHONE),
         )
         await downlink.start()
+        logger.info(
+            "voice_livekit_session_ready",
+            room=room_name or getattr(room, "name", None),
+            transport="livekit",
+        )
 
         async def _mic_pcm() -> Any:
             # Stay open across caller blips: a rejoin publishes a new track and
@@ -992,19 +1181,15 @@ async def _run_livekit_session(
         except Exception as e:
             logger.error("voice_livekit_session_error", error=str(e), exc_info=True)
     except BaseException as e:
-        # A failure before `join.ok()` is the request's answer; after it, the
-        # request is long gone and this is just teardown (`fail` is a no-op
-        # once the handshake completed). The reason the caller sees is
-        # deliberately fixed — `e` carries internal hostnames and stack detail
-        # and this route is reachable by whoever can reach the process — so the
-        # detail goes to the log, once, and only for a real join failure
-        # (a cancel here is a shutdown or the 504 path, not news).
-        if join is not None and not join.done.is_set() and not isinstance(e, asyncio.CancelledError):
-            logger.error("voice_livekit_join_failed", room=room_name, error=str(e), exc_info=True)
-        elif not isinstance(e, asyncio.CancelledError):
-            # Post-join failures (session.closed AttributeError, publish_track,
-            # …) used to unwind with no log — playground just saw ClientInitiated.
-            logger.error("voice_livekit_session_error", error=str(e), exc_info=True)
+        # Joining the room is not the end of startup: provider preparation
+        # and track publication can still fail before session.run can report
+        # an error. Keep internal details in logs and notify connected clients.
+        if not isinstance(e, asyncio.CancelledError):
+            if join is not None and not join.done.is_set():
+                logger.error("voice_livekit_join_failed", room=room_name, error=str(e), exc_info=True)
+            else:
+                logger.error("voice_livekit_startup_failed", room=room_name, error=str(e), exc_info=True)
+                send_q.put_nowait({"type": "error", "message": "Voice session could not start. Please try again."})
         _reject("the agent could not join the room")
         # Before the caller's mic subscribed, the idle timer is still armed —
         # release the claim and let it own the exit. After subscribe,
@@ -1025,14 +1210,17 @@ async def _run_livekit_session(
         # would skip the rest — room left connected, guard.finish never runs.
         # Suppress BaseException per step so the whole tail always executes;
         # the original unwind (if any) re-raises when the finally completes.
+        # The media steps are also bounded: this task ending is what frees the
+        # slot. ``guard.finish`` is not — a single-session box drains its
+        # recording uploads there before it exits.
         if downlink is not None:
             with contextlib.suppress(BaseException):
-                await downlink.aclose()
+                await _bounded_teardown_step("downlink", downlink.aclose())
         send_q.put_nowait(None)  # unbounded queue — no cancellation point
         with contextlib.suppress(BaseException):
-            await sender_task
+            await _bounded_teardown_step("sender", sender_task)
         with contextlib.suppress(BaseException):
-            await room.disconnect()
+            await _bounded_teardown_step("room_disconnect", room.disconnect())
         logger.info("voice_livekit_disconnected")
         if guard is not None and caller_ready.is_set():
             with contextlib.suppress(BaseException):

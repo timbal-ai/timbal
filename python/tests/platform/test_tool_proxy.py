@@ -68,9 +68,6 @@ def test_build_tool_proxy_headers_from_subject():
 
 
 def test_build_tool_proxy_headers_env_fallback(monkeypatch):
-    monkeypatch.setenv("TIMBAL_APP_ID", "env-app")
-    monkeypatch.setenv("TIMBAL_PROJECT_ID", "env-project")
-
     run_context = RunContext(
         platform_config=PlatformConfig(
             host="api.example.com",
@@ -80,6 +77,8 @@ def test_build_tool_proxy_headers_env_fallback(monkeypatch):
         tracing_provider=None,
     )
     set_run_context(run_context)
+    monkeypatch.setenv("TIMBAL_APP_ID", "env-app")
+    monkeypatch.setenv("TIMBAL_PROJECT_ID", "env-project")
 
     headers = build_tool_proxy_headers()
     assert headers["x-timbal-app-id"] == "env-app"
@@ -113,6 +112,27 @@ async def test_execute_tool_proxy_posts_to_tools_path():
     assert kwargs["headers"]["x-timbal-project-id"] == "proj-7"
     assert kwargs["headers"]["x-timbal-run-id"] == run_context.id
     assert kwargs["headers"]["x-timbal-call-id"] == "call-1"
+    assert "x-timbal-integration-id" not in kwargs["headers"]
+
+
+@pytest.mark.asyncio
+async def test_execute_tool_proxy_scopes_request_to_integration():
+    set_run_context(RunContext(platform_config=_platform_config(), tracing_provider=None))
+    with patch("timbal.platform.tool_proxy._request", new_callable=AsyncMock) as request:
+        request.return_value = httpx.Response(200, json={"output": {"rows": []}})
+        await execute_tool_proxy("sap_odata_read", {"operation": "orders"}, integration_id="123")
+    assert request.await_args.kwargs["headers"]["x-timbal-integration-id"] == "123"
+    assert request.await_args.kwargs["json"] == {"operation": "orders"}
+    assert "max_retries" not in request.await_args.kwargs
+
+
+@pytest.mark.asyncio
+async def test_sap_status_request_disables_transport_replay():
+    set_run_context(RunContext(platform_config=_platform_config(), tracing_provider=None))
+    with patch("timbal.platform.tool_proxy._request", new_callable=AsyncMock) as request:
+        request.return_value = httpx.Response(200, json={"output": {"state": "pending"}})
+        await execute_tool_proxy("sap_odata_status_update", {"operation": "update"}, integration_id="123")
+    assert request.await_args.kwargs["max_retries"] == 0
 
 
 @pytest.mark.asyncio
@@ -123,7 +143,10 @@ async def test_execute_tool_proxy_resolves_platform_config_from_env(monkeypatch)
 
     run_context = RunContext(tracing_provider=None)
     set_run_context(run_context)
-    assert run_context.platform_config is None
+    assert run_context.platform_config is not None
+    assert run_context.platform_config.host == "api.env.test"
+    assert run_context.platform_config.subject is not None
+    assert run_context.platform_config.subject.org_id == "org-from-env"
 
     mock_response = MagicMock()
     mock_response.json.return_value = {"ok": True}

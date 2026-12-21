@@ -11,7 +11,7 @@ from timbal.guardrails import trace_redactor
 from timbal.state.tracing.providers import JsonlTracingProvider
 
 provider = JsonlTracingProvider.configured(
-    _path=Path("traces.jsonl"),
+    path=Path("traces.jsonl"),
     _trace_redactor=trace_redactor(),          # PII + secrets, deterministic
     # _trace_redactor=trace_redactor("pii:redact", DetectPII(types=["ssn"])),
 )
@@ -56,20 +56,24 @@ def trace_redactor(*specs: Any) -> Callable[[Any], Any]:
                 "Trace redaction runs on every span store — an LLM call there is a footgun."
             )
 
-    def _scrub(text: str) -> str:
-        for rail in rails:
-            text = rail.scrub(text)
-        return text
+    return _TraceRedactor(rails)
 
-    def _walk(value: Any) -> Any:
+
+class _TraceRedactor:
+    """Rebuild containers as we scrub them. Only strings reach user-supplied rails."""
+
+    def __init__(self, rails: list[Guardrail]) -> None:
+        self._rails = rails
+
+    def __call__(self, value: Any) -> Any:
         if isinstance(value, str):
-            return _scrub(value)
+            for rail in self._rails:
+                value = rail.scrub(value)
+            return value
         if isinstance(value, dict):
-            return {k: _walk(v) for k, v in value.items()}
+            return {k: self(v) for k, v in value.items()}
         if isinstance(value, list):
-            return [_walk(v) for v in value]
+            return [self(v) for v in value]
         if isinstance(value, tuple):
-            return tuple(_walk(v) for v in value)
+            return tuple(self(v) for v in value)
         return value
-
-    return _walk

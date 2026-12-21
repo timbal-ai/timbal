@@ -1,6 +1,7 @@
 ---
-title: "Overview"
-description: "Master proven strategies for designing advanced, specialized AI agents using an architecture that work together seamlessly to tackle complex challenges"
+title: "Agents"
+sidebarTitle: "Overview"
+description: "Build an agent that calls tools, keeps memory, and stops when the turn is done."
 ---
 
 ## What are Agents?
@@ -14,7 +15,7 @@ from timbal import Agent
 
 agent = Agent(
     name="my_agent",
-    model="openai/gpt-5"
+    model="openai/gpt-6.1-sol"
 )  # That's it! You've created your first agent!
 ```
 
@@ -34,6 +35,8 @@ The sidebar follows a **basics → platform → production** path. You can jump 
 6. **[Background tasks](/agents/background-tasks)** · **[Commands](/agents/commands)** — utilities (async tools, slash shortcuts)
 
 After **[Workflows](/workflows)**, see **[Human in the loop](/human-in-the-loop)** for approvals, `suspend()`, and durable resume (agents, workflow steps, and tools).
+
+For live spoken conversations, continue to **[Voice agents](/voice)** for speech providers, browser and phone transports, interruptions, and usage tracking.
 
 This page covers running agents, models, and I/O. The sections below are the reference for that; the linked pages go deeper on each topic.
 
@@ -60,7 +63,7 @@ ANTHROPIC_API_KEY=your_claude_api_key
 
 ### Fallback Models
 
-Use `FallbackModel` when you want an agent to try another model if the primary provider is rate limited, temporarily unavailable, times out, or returns a retryable server error.
+Use `FallbackModel` when you want an agent to try another model if the primary provider fails, including authentication errors, rate limits, timeouts, and server errors.
 
 ```python
 from timbal import Agent, FallbackModel
@@ -70,13 +73,13 @@ agent = Agent(
     model=FallbackModel(
         "anthropic/claude-sonnet-4-6",
         "openai/gpt-5.5",
-        "google/gemini-2.5-pro",
+        "google/gemini-3.5-flash",
     ),
     max_tokens=1024,  # Required for Anthropic models
 )
 ```
 
-Models are tried in order. By default, each model gets two retries before Timbal moves to the next model in the chain. If every model fails with a retryable provider error, Timbal raises `FallbackExhausted` with the per-model errors.
+Models are tried in order. By default, each model gets up to two retries for transient errors. Authentication errors trigger fallback immediately, as do rate limits when another model is available. If every model fails, Timbal raises `FallbackExhausted` with the per-model errors.
 
 For per-model settings, use `ModelEntry`:
 
@@ -90,10 +93,12 @@ agent = Agent(
             "anthropic/claude-sonnet-4-6",
             max_retries=3,
             retry_delay=0.5,
+            provider_params={"thinking": {"type": "adaptive"}},
         ),
         ModelEntry(
             "openai/gpt-5.5",
             max_retries=1,
+            provider_params={"reasoning": {"effort": "low"}},
         ),
     ),
     max_tokens=1024,
@@ -101,6 +106,10 @@ agent = Agent(
 ```
 
 Fallback only switches models before the first streamed chunk is emitted. If a stream fails after output has started, Timbal raises the error instead of silently switching models and risking duplicated or inconsistent output.
+
+The agent's `api_key` and `base_url` apply only to models from the primary provider. When the chain switches providers, Timbal resolves that provider's own credentials and endpoint from its environment variables or the platform proxy. Use `ModelEntry(api_key=..., base_url=...)` to override these for an individual model, including when multiple providers share a gateway.
+
+The agent's `model_params` (or per-request `provider_params`) also apply only to models from the primary provider. Other providers use their defaults unless their `ModelEntry` sets `provider_params`. An entry's dict **replaces**, rather than merges with, the shared params; use `{}` to clear them explicitly. An omitted value or `None` inherits shared params only for the primary provider. Timbal does not translate provider-specific options such as OpenAI's `reasoning` into Anthropic's `thinking`. This scoping also applies to providers that share an API format, such as OpenAI and xAI; set entry-level params explicitly to reuse compatible options. Shared `max_tokens`, `temperature`, tools, and structured output configuration still apply across the chain.
 
 ### Thinking and reasoning
 
@@ -120,10 +129,14 @@ agent = Agent(
 # OpenAI
 agent = Agent(
     name="reasoning_agent",
-    model="openai/gpt-5",
+    model="openai/gpt-6.1-sol",
     model_params={"reasoning": {"effort": "high", "summary": "auto"}},
 )
 ```
+
+After a model switch, Timbal accepts either `reasoning_effort` or `reasoning.effort` and sends it in the selected API’s format. For example, Gemini 3.5 Flash Lite maps `none` to `minimal`. Responses keeps other reasoning options such as `summary`. Chat Completions sends only the effort from that object.
+
+The router looks up `reasoning_efforts` for Chat Completions and `responses_reasoning_efforts` for Responses in `models.yaml`, following announced reroutes from their effective date. It sends the nearest accepted level, choosing the lower level for ties. If the endpoint has no list, it sends the requested level. If a provider returns a 400 before output starts, Timbal retries once without the effort and logs `reasoning_effort_rejected`. The LLM span records the original and final effort in `metadata["reasoning_effort"]` when they differ.
 
 Define tools as Python functions - the framework handles schema generation, parameter validation, and execution orchestration.
 
@@ -161,15 +174,62 @@ The notice matters: silently handed an empty tool list, models narrate the step 
 For anything custom, pass a callable (sync or async). It receives a `MaxIterContext(max_iter, memory, agent_path)` and returns a message: `role="user"` is used as the notice for a final tool-less call, `role="assistant"` is the reply and ends the turn, `None` makes the tool-less call with no notice, and raising fails the run.
 
 ```python
+def search(query: str) -> str:
+    """Search for a query."""
+    return query
+
+def write_report(text: str) -> str:
+    """Write a report."""
+    return text
+
 def out_of_budget(ctx):
     if ctx.agent_path != "assistant":  # sub-agents: stop cheaply, let the parent decide
         return {"role": "assistant", "content": f"[Stopped after {ctx.max_iter} steps.]"}
     return {"role": "user", "content": "Budget spent. Report what is done and what is not; claim nothing else."}
 
-agent = Agent(name="assistant", model="openai/gpt-5", tools=[search, write_report], max_iter=16, on_max_iter=out_of_budget)
+agent = Agent(name="assistant", model="openai/gpt-6.1-sol", tools=[search, write_report], max_iter=16, on_max_iter=out_of_budget)
 ```
 
 Every mode records `metadata["max_iter_reached"] = {"max_iter", "behavior"}` on the agent span. Injected messages are persisted in memory tagged `metadata={"source": "runtime", "kind": "max_iter_notice" | "max_iter_stop"}`, so `Message.is_runtime()` lets you hide them when rendering a human transcript.
+
+### Timeout
+
+`max_iter` bounds steps; `timeout` bounds time. It is the wall-clock budget, in seconds, for one turn — every LLM call and tool call included. Default `None` (no limit).
+
+```python
+def search(query: str) -> str:
+    """Search for a query."""
+    return query
+
+def write_report(text: str) -> str:
+    """Write a report."""
+    return text
+
+agent = Agent(name="assistant", model="openai/gpt-6.1-sol", tools=[search, write_report], timeout=120)
+
+result = await agent(prompt="Research and write the report").collect()
+if result.status.code == "timeout":
+    print(result.error["message"])  # "assistant timed out after 120s"
+    partial = result.output         # whatever the turn produced before the deadline
+```
+
+When the deadline passes, the in-flight LLM or tool call is cancelled and the turn ends with `status.code == "timeout"` and an `error` of type `RunTimeout`. Memory stays consistent: an interrupted tool call gets a synthetic result, so the next turn runs normally.
+
+`timeout` is available on every runnable, not just agents:
+
+- **Sub-agents and tools.** A child's own `timeout` fails only that call. The parent agent receives it as an error tool result and can recover. A `timeout` on the parent bounds the whole turn, children included.
+- **Workflow steps.** A step that times out blocks its dependents, including transitive dependents. Unrelated branches may finish before the workflow reports the step failure. An agent inside a workflow can still recover from its own tools' timeouts; the workflow uses that agent's final result. See [Errors & failure](/workflows/errors-and-failure#timeouts).
+- **Hooks.** `pre_hook`, the handler, and `post_hook` share one deadline. A slow hook times out the call; the budget is not restarted between stages. If the handler finished before a post-hook timed out, its output is retained.
+- **What doesn't count.** The clock starts after input validation and the approval gate, so time a run spends paused waiting for approval does not use up the budget. Children detached with `background_mode` use `background_timeout` instead (see [Background Tasks](/agents/background-tasks#timeouts)).
+- **Sync handlers.** A sync tool running inline on the event loop can't be interrupted. Make it async, or set `offload_blocking=True`.
+
+A `TimeoutError` raised inside a handler, such as a slow HTTP call, is still reported as a regular `error`. Only the runnable's own deadline produces `timeout`.
+
+**Performance.** An unset timeout has negligible overhead: the per-call check remains, but the stream relay and timers are bypassed. Enabling a timeout adds timer and relay work per streamed event. The `benchmarks/timeout/bench_streaming.py` benchmark measures this cost separately from network and LLM latency.
+
+### Empty answers at the output limit
+
+A final answer (no tool calls) that hits the output limit — `max_tokens`, `max_output_tokens`, or `length` — with no visible text is dropped and retried once. A reasoning model can spend the whole budget thinking. The retry uses `max_tokens` ×4, capped at 32,000, and records `metadata.max_tokens_retry` with `from` (the previous budget) and `to` (the retry). Agents with an [`output_model`](/agents/structured-output) are retried the same way. If the answer is still empty, no `max_tokens` was set, or the budget is already at 32,000, the run fails with `timbal.errors.ModelOutputTruncated` and `status.code == "error"`. A truncated answer that does have text is kept, and `status.reason` is that stop reason.
 
 ### Approval-Required Tools
 
@@ -181,12 +241,13 @@ from timbal.types.events import ApprovalEvent
 
 
 refund = Tool(
+    name="refund",
     handler=lambda amount: f"refunded ${amount}",
     requires_approval=lambda amount: amount > 100,
     approval_prompt=lambda amount: f"Approve refunding ${amount}?",
 )
 
-agent = Agent(name="support_agent", model="openai/gpt-5", tools=[refund])
+agent = Agent(name="support_agent", model="openai/gpt-6.1-sol", tools=[refund])
 
 approval_id = None
 async for event in agent(prompt="Refund $250"):
@@ -215,8 +276,13 @@ response = await agent(
 
 Agents accept multiple input formats, automatically converting them to `Message` objects:
 
-```python highlight={3, 9, 14}
+```python highlight={7, 13, 18}
+from pathlib import Path
+
 from timbal.types.file import File
+
+image = Path("image.png")
+image.write_bytes(b"\x89PNG\r\n\x1a\n")
 
 # String
 response = await agent(
@@ -225,13 +291,14 @@ response = await agent(
 
 # File - Timbal type
 response = await agent(
-    prompt=File.validate("image.png")
+    prompt=File.validate(str(image))
 ).collect()
 
 # List
 response = await agent(
-    prompt=["Describe this image", File.validate("image.png")]
+    prompt=["Describe this image", File.validate(str(image))]
 ).collect()
+```
 
 ### Passing Input Parameters
 
@@ -249,7 +316,7 @@ def get_user_info():
 
 agent = Agent(
     name="user_agent",
-    model="openai/gpt-4o-mini",
+    model="openai/gpt-6-luna",
     tools=[Tool(handler=get_user_info)]
 )
 
@@ -275,11 +342,11 @@ What if you want to change the model, `max_tokens`, or thinking config for each 
 # Agent with default values
 agent = Agent(
     name="my_agent",
-    model="openai/gpt-4o-mini",  # Default model
+    model="openai/gpt-6-luna",  # Default model
     max_tokens=1024  # Default max_tokens
 )
 
-# Override model: was "openai/gpt-4o-mini", now "anthropic/claude-sonnet-4-6"
+# Override model: was "openai/gpt-6-luna", now "anthropic/claude-sonnet-4-6"
 response = await agent(
     prompt="What is the capital of Germany?",
     model="anthropic/claude-sonnet-4-6"
@@ -338,12 +405,52 @@ print(result.output.collect_text())
 ```
 
 <Warning>
-**Important:** When using models with thinking enabled, the content array structure changes:
-- `content[0]` will contain the thinking/reasoning content
-- `content[1]` will contain the actual text response
-
-Directly accessing `result.output.content[0].text` may return thinking content instead of the response text. Always use `collect_text()` to reliably extract the text response, regardless of whether thinking is enabled.
+Response content can contain thinking, text, tool, and other blocks in a provider-dependent order. `content[0]` is not guaranteed to be text, and reasoning need not occupy a fixed position. Use `collect_text()` to extract the text response.
 </Warning>
+
+### Replying through a tool
+
+By default the reply is the agent's final text. With `delivery="tool"` the agent gets a `send_message(text, end_turn=False)` tool, and only what it sends with that tool reaches the user. A turn can then say several things, give an update before a slow tool finishes, or say nothing.
+
+```python
+from timbal import Agent
+from timbal.types.events import DeltaEvent
+
+def search_orders(order_id: str) -> str:
+    """Look up an order's status."""
+    return f"Order {order_id} ships tomorrow."
+
+agent = Agent(
+    name="assistant",
+    model="anthropic/claude-sonnet-4-6",
+    max_tokens=1024,
+    tools=[search_orders],
+    delivery="tool",
+)
+
+async for event in agent(prompt="Where is my order?"):
+    if isinstance(event, DeltaEvent) and event.item.type == "custom":
+        data = event.item.data
+        if data.get("kind") == "message":
+            print(data["text"])  # {"kind": "message", "text", "index", "end_turn"}
+```
+
+- **Messages.** Each one is delivered when its call runs, as a `Custom` delta of kind `"message"`. Several sends in one step go out in the order the model wrote them. Show these events to the user, not the tool call's input: the text is checked by the agent's `model_output` [guardrails](/agents/guardrails) before the event goes out.
+- **`end_turn=True`** ends the turn after that tool batch, with no further model call. If a message or an event joined the turn in the meantime, the agent answers it first.
+- **Other text is a draft.** The user does not see it. It is delivered (a `message` event with `fallback: True`) when the turn sent nothing, and when a step had no tools to send with, which happens once `max_iter` is spent or a denial limit withheld the tools. The result of a [slash command](/agents/commands) is delivered the same way, as the tool's `tool_result` guardrails left it, and the next turn's model reads that screened result, not the raw output. A command that returns a list delivers its items on separate lines.
+- **Output.** `result.output` is one assistant message that joins everything the turn sent. `metadata.messages_sent` lists the messages and `metadata.delivery` summarizes them.
+- **Guardrails.** A blocked message is not sent: the tool returns an error and the model rewrites it. A redacted message is sent as redacted, and the tool result tells the model what the user received.
+- **Approvals.** A turn that pauses for an [approval](#approval-required-tools) goes on in the run that resumes it: what it sent before the pause still counts, so a draft after the resume stays private.
+- **Denial limits.** A message sent does not reset `max_consecutive_denials` or count in `max_denials_window`: telling the user "trying again" is not a call that went through.
+- **Name.** The tool is called `send_message`. If one of the agent's tools has that name, including a tool from an MCP server, it is `send_to_user`, then `reply_to_user`. A [tool policy](/agents/tools) never hides it.
+
+`delivery` only applies to the agent the user talks to. An agent used as a tool answers with its text. Pass `delivery="text"` on a call to get the plain reply from an agent configured with `"tool"`. A voice call does this, because it reads the reply aloud as it streams. Only `"text"` is read this way. Any other value, and any value passed to an agent that is not set to `"tool"`, is passed through like any [custom input](#passing-input-parameters).
+
+```python
+result = await agent(prompt="Where is my order?", delivery="text").collect()
+```
+
+An agent with an [`output_model`](/agents/structured-output) answers with its structured output: `delivery="tool"` does not apply to it.
 
 ## Messages
 
@@ -370,15 +477,20 @@ Messages contain a **role** and **content**:
 Messages can contain different types of content - text, files, tool calls, and tool results. The framework automatically handles complex content structures:
 
 ```python
+from pathlib import Path
+
 from timbal.types.content import FileContent, TextContent
 from timbal.types.file import File
+
+report = Path("report.pdf")
+report.write_bytes(b"%PDF-1.1\n")
 
 # Message with text and file
 mixed_message = Message(
     role="user",
     content=[
         TextContent(text="Analyze this document:"),
-        FileContent(file=File.validate("report.pdf"))
+        FileContent(file=File.validate(str(report)))
     ]
 )
 ```
@@ -386,11 +498,16 @@ mixed_message = Message(
 The same message above can be created easily using `Message.validate()`:
 
 ```python
+from pathlib import Path
+
 from timbal.types.file import File
+
+quarterly_report = Path("quarterly_report.pdf")
+quarterly_report.write_bytes(b"%PDF-1.1\n")
 
 message = Message.validate([
     "Summarize this document:",
-    File.validate("quarterly_report.pdf")
+    File.validate(str(quarterly_report))
 ])
 ```
 
@@ -414,5 +531,11 @@ The framework supports common document and media formats:
 Files are automatically converted to Timbal `File` objects using `File.validate()`:
 
 ```python
-file = File.validate("quarterly_report.pdf")
+from pathlib import Path
+
+from timbal.types.file import File
+
+quarterly_report = Path("quarterly_report.pdf")
+quarterly_report.write_bytes(b"%PDF-1.1\n")
+file = File.validate(str(quarterly_report))
 ```

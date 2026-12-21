@@ -35,6 +35,7 @@ from typing import Any
 import structlog
 
 from ..core.tool import Tool
+from ..core.voice_context import CALL_TOKEN_HEADER, CallControl
 from ..platform.utils import _request
 from .livekit_sip import call_id_from_env, dtmf_code
 
@@ -62,6 +63,15 @@ class LivekitCallControl:
         self.is_sip = is_sip
         self._call_control_url = call_control_url or _call_control_url()
         self._call_control_token = call_control_token or _call_control_token()
+
+    def outcome_control(self, outcome_schema: dict[str, Any] | None) -> CallControl | None:
+        """Handle for ``report_call_outcome`` when the platform asked this call for an outcome."""
+        if not outcome_schema or not self._call_control_token:
+            return None
+        url = _control_endpoint(self._call_control_url, self.call_id)
+        if url is None:
+            return None
+        return CallControl(url=url, token=self._call_control_token, outcome_schema=outcome_schema)
 
     async def send_dtmf(self, digit: str) -> None:
         """Send one DTMF tone into the room (SIP leg receives it)."""
@@ -115,15 +125,15 @@ def _call_control_token() -> str:
     return os.environ.get("TIMBAL_VOICE_CALL_CONTROL_TOKEN", "").strip()
 
 
-def _control_endpoint(base: str, call_id: str, operation: str) -> str | None:
+def _control_endpoint(base: str, call_id: str, operation: str = "") -> str | None:
     if not base or not str(call_id).strip():
         return None
     expanded = base.format(call_id=call_id) if "{call_id}" in base else base
-    return f"{expanded.rstrip('/')}/{operation}"
+    return f"{expanded.rstrip('/')}/{operation}" if operation else expanded
 
 
 async def _call_control_request(url: str, token: str, body: dict[str, Any]) -> None:
-    headers = {"X-Timbal-Sip-Call-Token": token}
+    headers = {CALL_TOKEN_HEADER: token}
     if url.startswith(("http://", "https://")):
         import httpx
 

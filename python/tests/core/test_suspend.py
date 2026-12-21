@@ -4,6 +4,9 @@ suspend() generalizes the approval gate: instead of resuming with a bool, the
 run resumes with an arbitrary value supplied via ``resume={interaction_id: ...}``.
 """
 
+import gc
+import weakref
+
 from timbal import Agent, Tool, Workflow
 from timbal.core.test_model import TestModel
 from timbal.state import get_run_context, suspend
@@ -38,6 +41,25 @@ class TestToolSuspend:
         assert outputs[-1].status.code == "cancelled"
         assert outputs[-1].status.reason == "input_required"
         assert outputs[-1].output["suspension_id"] == ev.interaction_id
+
+    async def test_showing_a_question_releases_the_suspended_handler_frame(self):
+        class Scratch:
+            pass
+
+        refs = []
+
+        async def ask() -> str:
+            scratch = Scratch()
+            refs.append(weakref.ref(scratch))
+            return suspend({"question": "favorite color?"})
+
+        released = None
+        async for event in Tool(handler=ask)():
+            if isinstance(event, InteractionEvent):
+                # The stream is still open. Only the question needs to survive until the user answers.
+                gc.collect()
+                released = refs[0]() is None
+        assert released
 
     async def test_tool_resumes_with_value(self):
         tool = Tool(handler=ask_color)

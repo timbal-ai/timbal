@@ -14,7 +14,7 @@ This guide shows how to create a Slack bot using Timbal that can:
   <Accordion title="Installing Packages">
     Install the Slack SDK:
     ```bash
-    pip install slack-sdk
+    pip install "timbal[server]" slack-sdk
     ```
     <Note>
       For all available Slack API methods and capabilities, see the [Slack API Methods Reference](https://docs.slack.dev/reference/methods).
@@ -101,7 +101,7 @@ SLACK_BOT_TOKEN=xoxb-your-bot-token-here  # Your bot token
 
 Then configure your Python code:
 
-```python
+```python fragment
 import os
 
 from dotenv import load_dotenv
@@ -119,13 +119,13 @@ client = WebClient(token=os.getenv("SLACK_BOT_TOKEN"))
 
 Create the Timbal agent with pre and post hooks for Slack integration:
 
-```python
+```python fragment
 from timbal import Agent
 
 agent = Agent(
     name="SlackAgent",
     system_prompt="You are a tech support AI assistant. Help users with their technical questions clearly and concisely.",
-    model="openai/gpt-4.1-mini",
+    model="openai/gpt-6-luna",
     pre_hook=pre_hook,
     post_hook=post_hook,
 )
@@ -144,7 +144,7 @@ The pre-hook handles incoming Slack webhook events and extracts relevant informa
 Just ensure the same name is used consistently in both the agent call and the pre_hook check.
 </Note>
 
-```python
+```python fragment
 from timbal.state import get_run_context
 from timbal.errors import bail
 
@@ -157,16 +157,18 @@ async def pre_hook():
     if "_webhook" not in span.input:
         return  # Not triggered by Slack
 
-    slack_event = span.input["_webhook"]["event"]
+    slack_event = span.input["_webhook"].get("event") or {}
 
     # Ignore bot's own messages to prevent infinite loops
-    if slack_event.get("user") == SLACK_BOT_USER_ID:
-        raise bail()
+    if slack_event.get("bot_id") or slack_event.get("user") == SLACK_BOT_USER_ID:
+        bail()
 
     # Extract and validate message text
+    if slack_event.get("type") not in ("message", "app_mention"):
+        bail()
     text = slack_event.get("text", "")
     if not text:
-        raise bail()
+        bail()
 
     # Store Slack context for response
     span.slack_channel = slack_event["channel"]
@@ -178,7 +180,7 @@ async def pre_hook():
 
 The post-hook sends the agent's response back to Slack:
 
-```python
+```python fragment
 from timbal.state import get_run_context
 
 def post_hook():
@@ -205,9 +207,9 @@ def post_hook():
 
 ### Complete Example
 
-Here's the full implementation ready to use:
+Combine the snippets into these files for local development. Thread timestamps control where replies appear; maintaining history per thread additionally requires storing each thread's latest run ID and passing it as `parent_id` with a suitable tracing provider. See [Memory](/agents/memory).
 
-```python agent.py
+```python fragment agent.py
 import os
 
 from dotenv import load_dotenv
@@ -232,16 +234,18 @@ async def pre_hook():
     if "_webhook" not in span.input:
         return
 
-    slack_event = span.input["_webhook"]["event"]
+    slack_event = span.input["_webhook"].get("event") or {}
 
     # Prevent infinite loops by ignoring bot's own messages
-    if slack_event.get("user") == SLACK_BOT_USER_ID:
-        raise bail()
+    if slack_event.get("bot_id") or slack_event.get("user") == SLACK_BOT_USER_ID:
+        bail()
 
     # Extract message text
+    if slack_event.get("type") not in ("message", "app_mention"):
+        bail()
     text = slack_event.get("text", "")
     if not text:
-        raise bail()
+        bail()
 
     # Store context for response
     span.slack_channel = slack_event["channel"]
@@ -271,7 +275,7 @@ def post_hook():
 agent = Agent(
     name="SlackAgent",
     system_prompt="You are a tech support AI assistant. Help users with their technical questions clearly and concisely.",
-    model="openai/gpt-4.1-mini",
+    model="openai/gpt-6-luna",
     pre_hook=pre_hook,
     post_hook=post_hook,
 )
@@ -279,7 +283,7 @@ agent = Agent(
 
 ## Running the Agent
 
-Timbal provides built-in ngrok integration for easy local development. To use this feature:
+This example uses `pyngrok` to expose the FastAPI app during local development. For production, verify Slack request signatures, deduplicate event IDs, acknowledge before Slack's request deadline, and process events in a durable worker.
 
 <Steps>
   <Step title="Set up ngrok account and authtoken">
@@ -297,7 +301,7 @@ Timbal provides built-in ngrok integration for easy local development. To use th
   <Step title="Create FastAPI Webhook Handler">
     Create a simple FastAPI server to handle Slack's URL verification and webhook events:
     
-    ```python server.py
+    ```python fragment server.py
     import uvicorn
     from dotenv import load_dotenv
     from fastapi import FastAPI, Request
@@ -355,7 +359,6 @@ Timbal provides built-in ngrok integration for easy local development. To use th
         message.groups    # Bot receives messages in private channels it's added to
         message.im        # Bot receives direct messages sent to it
         app_mention       # Bot receives messages that mention it (@botname)
-        reaction_added    # Bot receives events when reactions are added to messages
         ```
       </Step>
 </Steps>
@@ -365,7 +368,7 @@ Your Slack bot is now ready! 🚀 Start a direct message with your bot or mentio
 ## Key Features
 
 - **Real-time Responses**: Instantly processes Slack messages via webhooks
-- **Thread Support**: Maintains conversation context in Slack threads  
+- **Thread Replies**: Sends replies to the incoming message's thread; history requires explicit run chaining
 - **Loop Prevention**: Automatically ignores bot's own messages
 - **Flexible AI**: Uses any LLM model supported by Timbal
 - **Easy Integration**: Minimal setup with existing Slack handlers
@@ -389,7 +392,7 @@ Your Slack bot is now ready! 🚀 Start a direct message with your bot or mentio
   
   <Accordion title="Agent Not Processing Messages">
     - Check that OpenAI API key is valid and has sufficient credits
-    - Verify agent model name is correct (e.g., `openai/gpt-4o-mini`)
+    - Verify agent model name is correct (e.g., `openai/gpt-6-luna`)
     - Ensure pre-hook is setting `span.input["prompt"]` correctly
     - Add logging to debug webhook payload structure
   </Accordion>

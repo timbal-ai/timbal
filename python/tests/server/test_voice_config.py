@@ -8,6 +8,7 @@ import os
 import re
 import sys
 from pathlib import Path
+from typing import Any
 
 import pytest
 from fastapi import FastAPI
@@ -99,9 +100,15 @@ class TestVoiceWarmupIntended:
 class TestVoiceOnnxWarmupIntended:
     """Flux / provider EOU must not pull Smart Turn + Namo + Silero at boot."""
 
-    def test_flux_skips_onnx(self) -> None:
+    def test_flux_skips_onnx(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setenv("DEEPGRAM_API_KEY", "test-key")
         cfg = VoiceConfig(stt_provider="deepgram", stt_model="flux-general-multi")
         assert voice_routes.voice_onnx_warmup_intended(cfg) is False
+
+    def test_flux_without_key_loads_onnx(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """Sessions fall back to Scribe + the local detector, so boot warms it."""
+        monkeypatch.delenv("DEEPGRAM_API_KEY", raising=False)
+        assert voice_routes.voice_onnx_warmup_intended(VoiceConfig()) is True
 
     def test_elevenlabs_loads_onnx(self) -> None:
         cfg = VoiceConfig(
@@ -111,8 +118,9 @@ class TestVoiceOnnxWarmupIntended:
         )
         assert voice_routes.voice_onnx_warmup_intended(cfg) is True
 
-    def test_flux_with_explicit_local_still_skips(self) -> None:
+    def test_flux_with_explicit_local_still_skips(self, monkeypatch: pytest.MonkeyPatch) -> None:
         # Session setup overrides local → provider for Flux; warmup must match.
+        monkeypatch.setenv("DEEPGRAM_API_KEY", "test-key")
         cfg = VoiceConfig(
             stt_provider="deepgram",
             stt_model="flux-general-multi",
@@ -141,9 +149,11 @@ class TestVoiceOnnxWarmupIntended:
 class TestDefaultVoiceConfigFromEnv:
     def test_defaults_when_unset(self) -> None:
         cfg = voice_routes.default_voice_config_from_env()
-        assert cfg.stt_provider == "elevenlabs"
-        assert cfg.stt_model == "scribe_v2_realtime"
-        assert cfg.tts_model == "eleven_flash_v2_5"
+        assert cfg.stt_provider == "deepgram"
+        assert cfg.stt_model == "flux-general-multi"
+        assert cfg.turn_detector is None  # → "provider" on Flux
+        assert cfg.tts_provider == "elevenlabs"
+        assert cfg.tts_model == "eleven_v4_turbo"
         assert cfg.voice == DEFAULT_VOICE_ID
         assert cfg.language is None  # provider auto-detect
         assert cfg.sample_rate == 16_000
@@ -187,7 +197,7 @@ class TestMergeVoiceConfig:
         merged = voice_routes.merge_voice_config(R())
         assert merged.voice == "v1"
         assert merged.language == "pt"
-        assert merged.stt_model == "scribe_v2_realtime"
+        assert merged.stt_model == "flux-general-multi"
 
     def test_callable_voice_config(self) -> None:
         class R:
@@ -205,7 +215,7 @@ class TestMergeVoiceConfig:
         merged = voice_routes.merge_voice_config(R())
         assert merged.voice == "typed_v"
         assert merged.language == "de"
-        assert merged.stt_model == "scribe_v2_realtime"
+        assert merged.stt_model == "flux-general-multi"
 
     def test_stt_extra_deep_merge(self) -> None:
         class R:
@@ -275,9 +285,7 @@ class TestMergeVoiceConfig:
 
         assert voice_routes.merge_voice_config(R()).filler.system_prompt == "PLATFORM PROMPT"
 
-    def test_filler_via_voice_config_instance_merges_sparsely(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
+    def test_filler_via_voice_config_instance_merges_sparsely(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """Unset FillerConfig fields (e.g. the default prompt) must not clobber env values."""
         monkeypatch.setenv("TIMBAL_VOICE_FILLER_SYSTEM_PROMPT", "PLATFORM PROMPT")
 
@@ -297,9 +305,9 @@ class TestMergeVoiceConfig:
 
     def test_invalid_filler_key_fails_fast(self) -> None:
         class R:
-            voice_config = {"filler": {"phrases": ["nope"]}}
+            voice_config = {"filler": {"phrase_list": ["nope"]}}
 
-        with pytest.raises(ValidationError, match="phrases"):
+        with pytest.raises(ValidationError, match="phrase_list"):
             voice_routes.merge_voice_config(R())
 
 
@@ -328,6 +336,20 @@ class TestMergeClientVoiceOverrides:
     def test_allowlist_is_subset_of_model_fields(self) -> None:
         assert voice_routes.CLIENT_SETTABLE_VOICE_FIELDS <= set(VoiceConfig.model_fields)
         assert "recording" not in voice_routes.CLIENT_SETTABLE_VOICE_FIELDS
+
+    def test_entity_patience_hello_overrides_and_rejects_garbage(self) -> None:
+        base = VoiceConfig()
+        assert base.entity_patience is False
+        out = voice_routes.merge_client_voice_overrides(
+            base, {"entity_patience": True, "entity_patience_secs": "3.5"}
+        )
+        assert out.entity_patience is True
+        assert out.entity_patience_secs == 3.5
+        kept = voice_routes.merge_client_voice_overrides(
+            out, {"entity_patience": "yes", "entity_patience_secs": 0}
+        )
+        assert kept.entity_patience is True
+        assert kept.entity_patience_secs == 3.5
 
 
 _HOSTILE_HELLO = {
@@ -451,6 +473,151 @@ class TestClientExtrasAllowlist:
         assert session.audio_output.extra["speed"] == 1.1
 
 
+class TestDefaultPipeline:
+    """Deepgram Flux with provider turn detection, ElevenLabs v4 turbo speech."""
+
+    @staticmethod
+    def _session(defaults: VoiceConfig) -> tuple[Any, dict[str, Any]]:
+        from timbal import Agent
+        from timbal.core.test_model import TestModel
+
+        agent = Agent(name="voice_test", model=TestModel(responses=["hi"]), tools=[])
+        return voice_routes.build_voice_session(agent, defaults, {})
+
+    def test_defaults(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setenv("DEEPGRAM_API_KEY", "test-key")
+        session, meta = self._session(VoiceConfig())
+        assert meta["stt_provider"] == "deepgram-flux"
+        assert meta["stt_model"] == "flux-general-multi"
+        assert meta["turn_detector"] == "ProviderTurnDetector"
+        assert meta["tts_provider"] == "elevenlabs"
+        assert session.audio_output.model == "eleven_v4_turbo"
+
+    def test_backchannel_and_unfinished_reach_the_provider_detector(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setenv("DEEPGRAM_API_KEY", "test-key")
+        session, _ = self._session(VoiceConfig(ignore_backchannels=True, hold_unfinished_secs=1.2))
+        assert session.turn_detector.ignore_backchannels is True
+        assert session.turn_detector.hold_unfinished_secs == 1.2
+
+    def test_hold_unfinished_ignored_for_a_non_provider_detector(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setenv("DEEPGRAM_API_KEY", "test-key")
+        session, _ = self._session(
+            VoiceConfig(turn_detector="heuristic", ignore_backchannels=True, hold_unfinished_secs=1.2)
+        )
+        assert session.turn_detector.ignore_backchannels is True
+        assert getattr(session.turn_detector, "hold_unfinished_secs", None) is None
+
+    def test_prompt_call_context_keys_reach_the_session(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setenv("DEEPGRAM_API_KEY", "test-key")
+        session, _ = self._session(VoiceConfig(turn_detector="heuristic", prompt_call_context_keys=["from"]))
+        assert session.prompt_call_context_keys == ("from",)
+        session, _ = self._session(VoiceConfig(turn_detector="heuristic"))
+        assert session.prompt_call_context_keys == ()
+
+    def test_hello_cannot_choose_call_context_for_the_prompt(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setenv("DEEPGRAM_API_KEY", "test-key")
+        from timbal import Agent
+        from timbal.core.test_model import TestModel
+
+        out = voice_routes.merge_client_voice_overrides(VoiceConfig(), {"prompt_call_context_keys": ["crm_token"]})
+        assert out.prompt_call_context_keys is None
+        agent = Agent(name="voice_test", model=TestModel(responses=["hi"]), tools=[])
+        session, _ = voice_routes.build_voice_session(
+            agent, VoiceConfig(turn_detector="heuristic"), {"prompt_call_context_keys": ["crm_token"]}
+        )
+        assert session.prompt_call_context_keys == ()
+
+    @pytest.mark.parametrize("key", ["", " from", "a\nb"])
+    def test_prompt_call_context_keys_are_plain(self, key: str) -> None:
+        with pytest.raises(ValueError):
+            VoiceConfig(prompt_call_context_keys=[key])
+
+    def test_client_cannot_enable_turn_taking_knobs(self) -> None:
+        out = voice_routes.merge_client_voice_overrides(
+            VoiceConfig(ignore_backchannels=True, hold_unfinished_secs=1.2),
+            {"ignore_backchannels": False, "hold_unfinished_secs": 9},
+        )
+        assert out.ignore_backchannels is True
+        assert out.hold_unfinished_secs == 1.2
+
+    def test_without_deepgram_key_falls_back_to_scribe(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """Deepgram reads its key only at connect: every session would fail there."""
+        monkeypatch.delenv("DEEPGRAM_API_KEY", raising=False)
+        session, meta = self._session(VoiceConfig(turn_detector="heuristic"))
+        assert meta["stt_provider"] == "elevenlabs"
+        assert meta["stt_model"] is None  # the Flux id never reaches the Scribe wire
+        assert session.audio_output.model == "eleven_v4_turbo"
+
+    def test_endpointing_floors_reach_the_session(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setenv("DEEPGRAM_API_KEY", "test-key")
+        session, _ = self._session(VoiceConfig(turn_detector="heuristic", min_delay_secs=0.4, stop_silence_secs=0.25))
+        assert session._endpoint_min_delay_secs == 0.4
+        assert session._endpoint_stop_silence_secs == 0.25
+
+    def test_hello_cannot_change_endpointing_floors(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setenv("DEEPGRAM_API_KEY", "test-key")
+        from timbal import Agent
+        from timbal.core.test_model import TestModel
+
+        agent = Agent(name="voice_test", model=TestModel(responses=["hi"]), tools=[])
+        defaults = VoiceConfig(turn_detector="heuristic", min_delay_secs=0.45, stop_silence_secs=0.2)
+        session, _ = voice_routes.build_voice_session(
+            agent,
+            defaults,
+            {"min_delay_secs": 0.1, "stop_silence_secs": 0.01},
+        )
+        assert session._endpoint_min_delay_secs == 0.45
+        assert session._endpoint_stop_silence_secs == 0.2
+        assert session._first_flush_min_words is None
+
+    def test_first_flush_min_words_reaches_the_session(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setenv("DEEPGRAM_API_KEY", "test-key")
+        session, _ = self._session(VoiceConfig(turn_detector="heuristic", first_flush_min_words=4))
+        assert session._first_flush_min_words == 4
+
+    def test_hello_cannot_enable_comma_flush(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setenv("DEEPGRAM_API_KEY", "test-key")
+        from timbal import Agent
+        from timbal.core.test_model import TestModel
+
+        agent = Agent(name="voice_test", model=TestModel(responses=["hi"]), tools=[])
+        session, _ = voice_routes.build_voice_session(
+            agent,
+            VoiceConfig(turn_detector="heuristic"),
+            {"first_flush_min_words": 4},
+        )
+        assert session._first_flush_min_words is None
+
+
+class TestEndpointingFloorConfig:
+    def test_defaults_match_the_endpointer(self) -> None:
+        from timbal.voice.endpointing import VadEndpointer
+
+        cfg = VoiceConfig()
+        assert cfg.min_delay_secs == VadEndpointer.MIN_DELAY_SECS == 0.45
+        assert cfg.stop_silence_secs == VadEndpointer.STOP_SILENCE_SECS == 0.20
+        assert cfg.min_delay_secs <= VadEndpointer.MAX_DELAY_SECS
+        assert cfg.first_flush_min_words is None
+
+    @pytest.mark.parametrize(
+        "kwargs",
+        [
+            {"min_delay_secs": -0.1},
+            {"min_delay_secs": 3.1},
+            {"stop_silence_secs": -0.01},
+            {"stop_silence_secs": 2.1},
+            {"min_delay_secs": True},
+            {"stop_silence_secs": "fast"},
+            {"first_flush_min_words": 0},
+            {"first_flush_min_words": True},
+            {"first_flush_min_words": -1},
+        ],
+    )
+    def test_rejects_out_of_range(self, kwargs: dict[str, object]) -> None:
+        with pytest.raises(ValidationError):
+            VoiceConfig(**kwargs)  # type: ignore[arg-type]
+
+
 class TestLifespanVoiceState:
     @pytest.mark.asyncio
     async def test_lifespan_sets_voice_config_from_runnable(
@@ -460,9 +627,7 @@ class TestLifespanVoiceState:
     ) -> None:
         mod = tmp_path / "runnable_voice.py"
         mod.write_text(
-            'class R:\n'
-            '    voice_config = {"language": "nl", "voice": "nl_voice"}\n'
-            "agent = R()\n",
+            'class R:\n    voice_config = {"language": "nl", "voice": "nl_voice"}\nagent = R()\n',
         )
         monkeypatch.setenv("TIMBAL_RUNNABLE", f"{mod.resolve()}::agent")
         for k in VOICE_ENV_KEYS:
@@ -502,9 +667,7 @@ class TestCreateAppVoiceIntegration:
     ) -> None:
         mod = tmp_path / "app.py"
         mod.write_text(
-            'class R:\n'
-            '    voice_config = {"language": "sv"}\n'
-            "x = R()\n",
+            'class R:\n    voice_config = {"language": "es"}\nx = R()\n',
         )
         monkeypatch.setenv("TIMBAL_RUNNABLE", f"{mod.resolve()}::x")
         for k in VOICE_ENV_KEYS:
@@ -514,7 +677,7 @@ class TestCreateAppVoiceIntegration:
         with TestClient(app) as client:
             r = client.get("/healthcheck")
             assert r.status_code == 204
-            assert app.state.voice_config.language == "sv"
+            assert app.state.voice_config.language == "es"
 
     def test_voice_page_injects_runnable_meta(
         self,
@@ -523,8 +686,7 @@ class TestCreateAppVoiceIntegration:
     ) -> None:
         mod = tmp_path / "named.py"
         mod.write_text(
-            "from timbal import Agent\n"
-            'r = Agent(name="voice_demo", model="timbal/TestModel", tools=[])\n',
+            'from timbal import Agent\nr = Agent(name="voice_demo", model="timbal/TestModel", tools=[])\n',
         )
         monkeypatch.setenv("TIMBAL_RUNNABLE", f"{mod.resolve()}::r")
         for k in VOICE_ENV_KEYS:
@@ -622,10 +784,10 @@ class TestDeclaredVoiceConfig:
 
     def test_voice_config_instance_only_reports_fields_the_agent_set(self):
         class R:
-            voice_config = VoiceConfig(language="ca", greeting="Bon dia")
+            voice_config = VoiceConfig(language="es", greeting="Bon dia")
 
         out = voice_routes.declared_voice_config(R())
-        assert out["language"] == "ca"
+        assert out["language"] == "es"
         assert out["greeting"] == {"text": "Bon dia"}
         # Defaults the agent never touched are not "declared".
         assert "stt_provider" not in out and "voice" not in out and "sample_rate" not in out
@@ -714,7 +876,10 @@ class TestDeclaredVoiceConfig:
         declared = voice_routes.declared_voice_config(Both())
         # A bare string travels as written (the consumer coerces, like ``""``); a block stays sparse.
         assert declared["greeting"] == "Hey, this is your calorie coach. What have you eaten today?"
-        assert declared["outbound_greeting"] == {"text": "Hi, it's your coach checking in — got a minute?", "delay_ms": 500}
+        assert declared["outbound_greeting"] == {
+            "text": "Hi, it's your coach checking in — got a minute?",
+            "delay_ms": 500,
+        }
         merged = voice_routes.merge_voice_config(Both())
         assert greeting_for_direction(merged, outbound=False).text.startswith("Hey")
         assert greeting_for_direction(merged, outbound=True).text.startswith("Hi, it's")
@@ -722,7 +887,10 @@ class TestDeclaredVoiceConfig:
         class Quiet:  # inbound opener, silence on outbound
             voice_config = {"greeting": "Thanks for calling.", "outbound_greeting": ""}
 
-        assert voice_routes.declared_voice_config(Quiet()) == {"greeting": "Thanks for calling.", "outbound_greeting": ""}
+        assert voice_routes.declared_voice_config(Quiet()) == {
+            "greeting": "Thanks for calling.",
+            "outbound_greeting": "",
+        }
         merged = voice_routes.merge_voice_config(Quiet())
         assert greeting_for_direction(merged, outbound=False).text == "Thanks for calling."
         assert greeting_for_direction(merged, outbound=True) is None

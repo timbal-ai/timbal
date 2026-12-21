@@ -6,7 +6,7 @@ from typing import Any
 
 import structlog
 
-from ..errors import FallbackExhausted
+from ..errors import FallbackExhausted, ModelStreamStalled
 from .provider_errors import provider_error_classes
 
 logger = structlog.get_logger("timbal.core.fallback_model")
@@ -16,13 +16,18 @@ _RETRYABLE_STATUS_CODES = {429, 500, 502, 503, 504}
 
 @dataclass(frozen=True, slots=True)
 class ModelEntry:
-    """One model in a fallback chain."""
+    """One model in a fallback chain.
+
+    ``provider_params`` replaces shared provider parameters for this entry.
+    ``None`` inherits them only for the primary provider; ``{}`` clears them.
+    """
 
     model: str
     max_retries: int = 2
     retry_delay: float = 1.0
     api_key: str | None = None
     base_url: str | None = None
+    provider_params: dict[str, Any] | None = None
 
 
 class FallbackModel:
@@ -42,6 +47,14 @@ class FallbackModel:
     Pass ``fallback_on=`` (an exception class, tuple/list of classes, or a
     predicate) to narrow the default. Use :func:`is_retryable_provider_error`
     for the conservative "transient provider errors only" behavior.
+
+    Shared ``api_key`` and ``base_url`` apply only to the primary provider.
+    Other providers resolve their own credentials and endpoint unless their
+    ``ModelEntry`` supplies an explicit override.
+
+    Shared ``provider_params`` also apply only to the primary provider.
+    An entry's explicit ``provider_params`` replaces the shared dict, including
+    when it is empty. Provider-specific parameters are never translated.
     """
 
     __timbal_fallback_model__ = True
@@ -60,11 +73,21 @@ class FallbackModel:
             raise ValueError("FallbackModel requires at least one model.")
 
         self.entries = tuple(entry if isinstance(entry, ModelEntry) else ModelEntry(entry) for entry in models)
+        self._shared_provider = self.entries[0].model.partition("/")[0]
         self.fallback_on = fallback_on
         self.model_name = " -> ".join(entry.model for entry in self.entries)
 
     def __str__(self) -> str:
         return self.entries[0].model
+
+    def select(self, model: str) -> FallbackModel | None:
+        """Pin an exact entry with its routing settings, without trying the rest of the chain."""
+        for entry in self.entries:
+            if entry.model == model:
+                selected = FallbackModel(entry, fallback_on=())
+                selected._shared_provider = self._shared_provider
+                return selected
+        return None
 
     async def route(
         self,
@@ -87,10 +110,18 @@ class FallbackModel:
                 # The last entry has nowhere to go, so it retries normally.
                 "fail_fast_rate_limit": has_fallback,
             }
+            if entry.model.split("/", 1)[0] != self._shared_provider:
+                # Never send the primary provider's credentials or endpoint
+                # to a different provider. Let the router resolve its defaults.
+                kwargs.pop("api_key", None)
+                kwargs.pop("base_url", None)
+                kwargs.pop("provider_params", None)
             if entry.api_key is not None:
                 kwargs["api_key"] = entry.api_key
             if entry.base_url is not None:
                 kwargs["base_url"] = entry.base_url
+            if entry.provider_params is not None:
+                kwargs["provider_params"] = entry.provider_params
 
             try:
                 async for chunk in router(**kwargs):
@@ -132,6 +163,9 @@ class FallbackModel:
 def is_retryable_provider_error(exc: BaseException) -> bool:
     # Classes resolved lazily — this runs on an LLM error path, where the SDK
     # that raised is already imported (see provider_errors).
+    if isinstance(exc, ModelStreamStalled):
+        # Silent before its first chunk: transient, like a timeout. After it, never (nothing may be repeated).
+        return not exc.after_output
     err_cls = provider_error_classes()
     if isinstance(exc, err_cls["rate_limit"]):
         return True

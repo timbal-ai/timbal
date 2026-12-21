@@ -26,7 +26,7 @@ refund = Tool(
 
 agent = Agent(
     name="support_agent",
-    model="openai/gpt-5",
+    model="openai/gpt-6.1-sol",
     tools=[refund],
 )
 
@@ -56,6 +56,11 @@ When a gate fires, the run ends with `status.code == "cancelled"` and `status.re
 `requires_approval` accepts `True`, `False`, or a callable that receives the same kwargs as the handler and returns `bool`. `approval_prompt` and `approval_description` accept strings or callables and surface in the `ApprovalEvent` so the human reviewer has context.
 
 ```python
+from timbal import Tool
+
+def deploy_handler(env: str) -> str:
+    return f"deployed to {env}"
+
 high_risk_deploy = Tool(
     handler=deploy_handler,
     requires_approval=lambda env, **_: env == "production",
@@ -100,6 +105,8 @@ A reviewer often wants to approve *with a tweak* (fix a typo'd recipient, lower 
 ```python
 from timbal.types.approval import ApprovalResolution
 
+paused_run_id = None
+approval_id = "approval"
 result = await agent(
     prompt="email the customer",
     parent_id=paused_run_id,
@@ -144,6 +151,8 @@ This is useful when an operator stamps a decision in a UI but a worker doesn't p
 An `approval_id` covers one exact call. A human who has approved `rm /tmp/a` will be asked again for `rm /tmp/b`. To let them stop being asked, resume with `scope="session"`:
 
 ```python
+paused_run_id = None
+approval_id = "approval"
 result = await agent(
     prompt="clean up",
     parent_id=paused_run_id,
@@ -153,14 +162,25 @@ result = await agent(
 
 That approves the call **and** leaves an `ApprovalGrant` in the run's session data (`RunContext.get_session()`, the dict that follows a conversation across runs on the root span), keyed by the gate's `grant_key`. Every later gate in the same session — the chain of runs linked by `parent_id` — that resolves to the same key is approved without an `ApprovalEvent`. The synthesized resolution is written to `span.metadata["approval"]["resolution"]` like any other, with `scope: "session"` and `metadata.granted_by` = the `approval_id` the human actually answered; the grant itself is at `span.metadata["approval"]["granted"]`. Because grants ride the session, they persist wherever the trace does (JSONL, SQLite, the platform) with no extra storage.
 
+Each branch keeps its own grants. When a trace redactor removes grants from storage, a later turn
+can use only the ones that remain. The agent can ask again.
+
 Every `ApprovalEvent` carries the two fields a client needs to offer the option:
 
-- `grant_key` — what a session approval would remember. Defaults to the runnable's path ("this tool"). Show it on the button: *Always allow `rm` in this chat*.
+- `grant_key` — what a session approval would remember. Defaults to "this tool": the runnable's path, followed, for a tool from a tool set (an MCP server, a `ToolSet`) or one of the agent's own tools, by `@` and a digest of whose tool it is. Remembering one MCP server's `lookup` then does not approve another server's `lookup`. The key is an identity, not a label: name the tool on the button (*Always allow `rm` in this chat*, from `runnable_name`), or show the key when you set a readable one yourself (`admin:delete`).
 - `grantable` — whether the option may be offered at all.
 
 Narrow or forbid remembering from the tool side:
 
 ```python
+from timbal import Tool
+
+def admin_impl(command: str) -> str:
+    return command
+
+def wire_impl(amount: int) -> str:
+    return f"wired {amount}"
+
 # One tool, several subcommands: remembering `delete` must not cover `drop`.
 admin = Tool(
     handler=admin_impl,
@@ -180,7 +200,36 @@ Rules:
 - A decline is never remembered (`scope` is ignored when `approved=False`).
 - A `scope="session"` resolution on a gate that is not `grantable` approves that call only and sets `span.metadata["approval"]["grant_refused"] = True`.
 - `expires_at` on the resolution bounds the grant too; an expired grant is ignored and the gate asks again.
+- A key you set (`approval_grant_key`, a decision's `grant_key`) is used as given: every tool that resolves to it shares one grant, whichever tool set it comes from.
+- A tool set's grant follows its current configuration. Switching tenants on a reused tool set or rotating a token in an MCP server's headers requires approval for the new configuration.
+- After upgrading, a grant stored under a plain runnable path requires fresh approval once, even for an application tool. Older records cannot identify the tool that received the grant. A gate that explicitly requests an older key can still use it when the key differs from the original runnable path.
+- A custom `ToolSet` that changes its public configuration inside `resolve()` can approve a single call. To offer session approval, keep runtime bookkeeping in private attributes, define a stable `_provider_identity()` that includes the tenant or backend, or set an explicit grant key.
+- A project MCP server's default grant follows the same endpoint and caller as its approvals.
+  A refreshed credential requires a new decision unless you configure a
+  [verified project identity](/agents/mcp#approvals-across-credential-refreshes).
 - `scope="call"` is the default and is what a bare `True` means. Other scopes (a user across sessions, an org) may be added later; they will be additive.
+
+## Review before asking a person
+
+Set `approval_reviewer` on an agent to let a model or a function decide eligible tool requests. It can approve
+an action **without showing a card**. Leave this option unset for decisions that always need a person.
+
+The nearest calling agent with a reviewer supplies it. An explicit answer or a matching session grant takes
+precedence. By default the reviewer handles ordinary tool gates and MCP tool gates. A guardrail escalation
+still goes to a person unless you opt that kind into review.
+
+- A function receives an `ApprovalRequest` and can return `"approve"`, `"deny"` or `"escalate"`.
+  Check `arguments`, `hidden_arguments` and `attended`. A wake can carry earlier user messages even though
+  nobody requested this action in the current turn. Treat `delegation` as a request from code or another agent.
+- Pass a model ID or configure `ApprovalReviewer` from `timbal.core.approval_reviewer` with `model` or `review`.
+  The model sees the approval's public arguments and recent user messages. It escalates if argument values
+  are hidden, too large to inspect in full, or only a delegated request is available without user messages.
+- Escalation, timeout (30 seconds by default), errors and unreadable decisions leave the choice to a person.
+  Check `metadata.approval.review` on the tool span for the decision, reason and reviewer.
+
+To stop repeated attempts, `max_consecutive_denials` defaults to three consecutive denied or argument-blocked
+calls. Set `max_denials_window=(10, 50)` to also count ten refusals in the last fifty eligible calls across
+session turns. At either limit the agent asks the model to answer without tools.
 
 ## Redacting approval input
 
@@ -189,6 +238,11 @@ Approval input is shown to humans and written to traces. If a gated runnable rec
 The simple form lists keys to mask with `"***"`:
 
 ```python
+from timbal import Tool
+
+def rotate_key_impl(api_key: str, password: str = "") -> str:
+    return "rotated"
+
 rotate_key = Tool(
     handler=rotate_key_impl,
     requires_approval=True,
@@ -200,6 +254,11 @@ rotate_key = Tool(
 For custom logic, use `approval_redactor`. It receives a copy of the validated input dict and returns the public snapshot:
 
 ```python
+from timbal import Tool
+
+def rotate_key_impl(api_key: str, customer_email: str) -> str:
+    return "rotated"
+
 rotate_key = Tool(
     handler=rotate_key_impl,
     requires_approval=True,
@@ -211,17 +270,71 @@ rotate_key = Tool(
 )
 ```
 
-The redacted snapshot is used everywhere the input would otherwise be visible: `ApprovalEvent.input`, `span.input` while the gate is pending, `span.metadata["approval"]["input"]`, `OutputEvent.metadata["pending_approvals"]`, and any exporter (OTel, Langfuse, etc.). The handler still receives the **original unredacted input** when the approval is resumed.
+Approval redaction controls the input shown on the card and the pending approval snapshot.
+The handler receives the original input when it runs. Check other copies of sensitive data, including
+messages and tool results, separately. A [trace redactor](/agents/guardrails) that changes a waiting
+tool's arguments can prevent the run from resuming.
 
 <Note>
 A redactor that raises or returns a non-dict falls back to a placeholder so secrets never leak through a buggy redactor.
 </Note>
 
+### Protecting short secrets in approval IDs
+
+Masking a PIN on the card can still leave enough information for someone reading a trace to guess it.
+By default the ID is a deterministic hash of the full call. An observer can test guesses against that hash.
+
+For deployments handling sensitive inputs, set **`TIMBAL_APPROVAL_SIGNING_KEY`** to the same high-entropy
+secret on every worker. Generate at least 32 random bytes, encode them as hex and store the result in
+your secret manager. Keep it separate from trace data. The SDK uses HMAC-SHA256 for approval IDs and
+the keys that distinguish repeated calls. A blank key fails. Leaving it unset keeps the previous IDs.
+
+Drain outstanding approvals before enabling or rotating the key. Roll out the same value everywhere.
+Answers using an earlier key no longer match. Review the new card before approving it. Existing session
+grants have their own lifetime. The key protects identifiers only. Redact sensitive fields separately.
+Question IDs are separate. Check the identity and permissions of the person answering the card.
+
 ## `approval_id` semantics
 
-The `approval_id` is derived from `(runnable_path, validated_input)`. The same path + input shares one decision, so a single resolution survives retries of the same call (stream resumes, transient failures, agent loops re-asking for the same tool). Treat the id as **opaque**: the derivation is an internal contract and may change across SDK versions, so don't persist ids across deploys.
+Treat the ID as opaque. It can repeat for the same path and validated arguments. Keep it with the
+paused run ID and the intended caller. Check that the caller can decide this operation before resuming.
 
-For irreversible operations (money movement, destructive deletes) where every call must require a fresh decision, include a unique value in the input so each call derives a distinct `approval_id`, typically an `idempotency_key: str` parameter with `default_params={"idempotency_key": lambda: str(uuid4())}`. Timbal evaluates the callable per-invocation.
+### Keeping the same target
+
+For tools from a tool set or the agent itself, the ID also binds the call to its provider.
+A decision for one server's `lookup` cannot authorize a different server's `lookup` even if you
+resume with your own `messages`. This check also applies to nested calls. It works independently
+of duplicate protection, which needs a stored parent.
+
+A change in the server's name, transport, address, headers, environment or authentication can change
+the ID. For credentials that refresh, expose a stable, trusted account and user through the auth
+object's `_provider_identity()` or your tool set's identity method. Include every field that changes
+who can act or the resource they can access. See [Snowflake MCP](/agents/tools#snowflake).
+
+For `MCPServer(service="api")`, the default binding includes the resolved URL and authorization headers.
+If credentials rotate on every request, [configure a local verifier](/agents/mcp#approvals-across-credential-refreshes)
+that can confirm the same caller and scope, or keep credentials stable across the pause.
+
+When upgrading from a version that issued IDs without a provider binding, a tool-set or built-in
+call can ask again. An answer or `Cancel` for the old ID cannot settle the new card. Review or cancel
+the new card instead. Application tools outside a provider binding keep their existing IDs when
+the signing configuration is unchanged.
+
+Give tool sets distinct, stable names when they share both configuration and the same nonempty catalog.
+The agent rejects this ambiguity before dispatch. Catalogs with different names keep their existing bindings.
+
+With `SnowflakeAuth`, the first listing binds the resolved account, host, user when supplied, and
+authentication method. Refreshing credentials for that identity does not require another listing.
+Use a new auth instance and server to change accounts. With bearer credentials, supply a stable user and
+keep the instance scoped to one principal. The SDK cannot infer the owner of an opaque token.
+
+Preserve the tool configuration and stored claim metadata when upgrading. A replacement card for
+a legacy tool-set approval can keep the original durable claim. Mappings may use a different key order.
+See [duplicate worker protection](/human-in-the-loop/resuming#duplicate-worker-protection).
+
+For operations that require a fresh decision every time, include a unique operation ID in the input
+and disable session grants with `approval_grantable=False`. Generate the ID once per intended action.
+Reuse that ID when you resume or retry the same action.
 
 ## Approvals in workflows
 
@@ -229,6 +342,15 @@ Workflow steps follow the same rules as tools. `requires_approval` is a `Runnabl
 
 ```python
 from timbal import Tool, Workflow
+
+def deploy_prod_impl() -> str:
+    return "prod"
+
+def deploy_staging() -> str:
+    return "staging"
+
+def announce() -> str:
+    return "announced"
 
 deploy_prod = Tool(
     name="deploy_prod",

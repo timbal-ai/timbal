@@ -35,7 +35,7 @@ from timbal.core.llm.responses import (
     prepare_responses_request,
     supports_encrypted_reasoning,
 )
-from timbal.types.content import ThinkingContent, ToolUseContent
+from timbal.types.content import CustomContent, TextContent, ThinkingContent, ToolResultContent, ToolUseContent
 from timbal.types.message import Message
 
 
@@ -65,6 +65,8 @@ class TestSupportsEncryptedReasoning:
             "gpt-5.1-codex",
             "GPT-5.6-luna",
             "gpt-6-astra",
+            "gpt-6-sol",
+            "gpt-6-luna",
             "o3",
             "o3-mini",
             "o4-mini",
@@ -76,7 +78,7 @@ class TestSupportsEncryptedReasoning:
         assert supports_encrypted_reasoning(model)
 
     @pytest.mark.parametrize(
-        "model", ["gpt-4o", "gpt-4o-mini", "gpt-4.1", "gpt-4.1-nano", "grok-4.6", "grok-3", "", "   "]
+        "model", ["gpt-4o", "gpt-4o-mini", "gpt-4.1", "gpt-4.1-nano", "grok-4.7", "grok-4.6", "grok-3", "", "   "]
     )
     def test_non_reasoning_models_and_xai(self, model):
         assert not supports_encrypted_reasoning(model)
@@ -85,6 +87,7 @@ class TestSupportsEncryptedReasoning:
 def _prepare(model_name: str, provider_params: dict | None = None, messages: list[Message] | None = None):
     client = MagicMock()
     _, _ = prepare_responses_request(
+        provider="xai" if model_name.startswith("grok") else "openai",
         client=client,
         model_name=model_name,
         request_headers={},
@@ -112,6 +115,7 @@ async def _kwargs_sent(
     client = MagicMock()
     client.responses.create = fake_create
     create_stream, _ = prepare_responses_request(
+        provider="xai" if model_name.startswith("grok") else "openai",
         client=client,
         model_name=model_name,
         request_headers={},
@@ -187,6 +191,33 @@ class TestPrepareResponsesRequestInclude:
         assert types == ["user", "reasoning", "function_call"]
         assert kwargs["input"][1] == {"type": "reasoning", "id": "rs_1", "encrypted_content": "enc-1", "summary": []}
 
+    @pytest.mark.parametrize("follow_up", [False, True])
+    async def test_generated_images_follow_all_parallel_call_outputs(self, follow_up):
+        image = CustomContent(value={"type": "image_generation_call", "result": "iVBORw0KGgo="})
+        calls = [ToolUseContent(id=f"c{i}", name="lookup", input={"i": i}) for i in range(2)]
+        memory = [
+            Message.validate("Draw and look up both items"),
+            Message(
+                role="assistant",
+                content=[ThinkingContent(thinking="", id="rs_1", encrypted_content="enc-1"), calls[0], image, calls[1]],
+            ),
+        ]
+        for call in calls:
+            result = ToolResultContent(id=call.id, content=[TextContent(text="ok")])
+            memory.append(Message(role="tool", content=[result]))
+        if follow_up:
+            memory.append(Message.validate("Edit the picture"))
+        items = (await _kwargs_sent("gpt-5.6-luna", messages=memory))["input"]
+        expected = [
+            "user", "reasoning", "function_call", "function_call",
+            "function_call_output", "function_call_output", "user",
+        ]
+        if follow_up:
+            expected.append("user")
+        assert [item.get("type") or item["role"] for item in items] == expected
+        assert [item["call_id"] for item in items[2:6]] == ["c0", "c1", "c0", "c1"]
+        assert items[6]["content"][-1]["type"] == "input_image"
+
 
 # ---------------------------------------------------------------------------
 # Agent tool loop, offline
@@ -198,7 +229,7 @@ def _usage(inp=20, out=5):
         input_tokens=inp,
         output_tokens=out,
         total_tokens=inp + out,
-        input_tokens_details=InputTokensDetails(cached_tokens=0),
+        input_tokens_details=InputTokensDetails(cached_tokens=0, cache_write_tokens=0),
         output_tokens_details=OutputTokensDetails(reasoning_tokens=0),
     )
 
@@ -357,7 +388,7 @@ class _ScriptedResponses:
         return gen()
 
 
-async def _run_agent(scripted: _ScriptedResponses, *, prompt: str = "look it up"):
+async def _run_agent(scripted: _ScriptedResponses, *, prompt: str = "look it up", model="openai/gpt-5.6-luna"):
     """Run a one-tool Agent against the scripted client; return (OutputEvent, tool calls made).
 
     Everything — including `collect()` — runs inside the patches: the collector is lazy,
@@ -372,7 +403,7 @@ async def _run_agent(scripted: _ScriptedResponses, *, prompt: str = "look it up"
         calls.append({"q": q})
         return f"result for {q}"
 
-    agent = Agent(name="agent", model="openai/gpt-5.6-luna", tools=[search])
+    agent = Agent(name="agent", model=model, tools=[search])
     client = MagicMock()
     client.responses.create = scripted.create
     with patch("timbal.core.llm.router._resolve_client", return_value=(client, None)):
@@ -385,14 +416,15 @@ async def _run_agent(scripted: _ScriptedResponses, *, prompt: str = "look it up"
 
 class TestAgentToolLoopReplaysReasoning:
     @pytest.mark.asyncio
-    async def test_second_request_carries_first_steps_reasoning_item(self):
+    @pytest.mark.parametrize("model", ["openai/gpt-5.6-luna", "openai/gpt-6-sol", "openai/gpt-6-luna"])
+    async def test_second_request_carries_first_steps_reasoning_item(self, model):
         scripted = _ScriptedResponses(
             [
                 _tool_call_turn("rs_1", "enc-1", "call_1", "fc_1", "search", '{"q": "x"}'),
                 _text_turn("rs_2", "enc-2", "Done: x"),
             ]
         )
-        result, calls = await _run_agent(scripted)
+        result, calls = await _run_agent(scripted, model=model)
 
         assert calls == [{"q": "x"}]
         assert isinstance(result.output, Message)
@@ -600,7 +632,7 @@ class TestCrossProviderReplayScrub:
         assert kw["input"][-1]["phase"] == "final_answer"
 
     @pytest.mark.asyncio
-    @pytest.mark.parametrize("model", ["gpt-4.1", "grok-4"])
+    @pytest.mark.parametrize("model", ["gpt-4.1", "grok-4", "grok-4.7"])
     async def test_other_target_gets_neither(self, model):
         """FallbackModel to xAI, or a gpt-4.1 follow-up on a gpt-5 history: the function_call
         stays, the encrypted reasoning item and the phase do not."""
@@ -609,3 +641,43 @@ class TestCrossProviderReplayScrub:
         assert kinds == ["user", "function_call", "assistant"], (model, kinds)
         assert "phase" not in kw["input"][-1]
         assert kw["input"][-1]["content"] == [{"type": "output_text", "text": "Done."}]
+
+
+class TestGrok47ReasoningReplay:
+    @pytest.mark.asyncio
+    async def test_tool_loop_preserves_grok_reasoning_without_include(self):
+        turns = [
+            _tool_call_turn("rs_1", "grok-enc", "call_1", "fc_1", "search", '{"q": "x"}'),
+            _text_turn("rs_2", "grok-enc-2", "Done: x"),
+        ]
+        for events in turns:
+            for index, event in enumerate(events):
+                if isinstance(event, (ResponseCreatedEvent, ResponseCompletedEvent)):
+                    events[index] = event.model_copy(update={
+                        "response": event.response.model_copy(update={"model": "grok-4.7"}),
+                    })
+        scripted = _ScriptedResponses(turns)
+        result, calls = await _run_agent(scripted, model="xai/grok-4.7")
+        assert calls == [{"q": "x"}]
+        assert result.output.metadata["reasoning_model"] == "grok-4.7"
+        second = scripted.requests[1]
+        assert REASONING_ENCRYPTED_CONTENT_INCLUDE not in second["include"]
+        assert [i.get("type") or i.get("role") for i in second["input"]] == [
+            "user", "reasoning", "function_call", "function_call_output",
+        ]
+        assert second["input"][1]["encrypted_content"] == "grok-enc"
+        assert "reasoning_model" not in second["input"][1]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("target", ["gpt-5.6-luna", "grok-4.6"])
+    async def test_grok_ciphertext_is_dropped_on_fallback(self, target):
+        history = [Message(
+            role="assistant",
+            content=[
+                ThinkingContent(thinking="", id="rs_grok", encrypted_content="grok-enc"),
+                ToolUseContent(id="call_1", name="search", input={"q": "x"}),
+            ],
+            metadata={"reasoning_model": "grok-4.7"},
+        )]
+        kwargs = await _kwargs_sent(target, messages=history)
+        assert [item["type"] for item in kwargs["input"]] == ["function_call"]

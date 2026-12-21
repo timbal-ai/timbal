@@ -3,17 +3,48 @@ title: "OpenAI"
 description: "GPT-6, GPT-5, GPT-4, and o-series models with specs, pricing, and capabilities"
 ---
 
-<Note>Source: [OpenAI model docs](https://platform.openai.com/docs/models) · [API pricing](https://developers.openai.com/api/docs/pricing) (GPT-5.6 Sol promo at least through Nov 21, 2026). Prices are Standard tier; Batch/Flex are 50%, Fast mode (`service_tier: "fast"`) is 2x.</Note>
+<Note>Source: [OpenAI model docs](https://platform.openai.com/docs/models) · [API pricing](https://developers.openai.com/api/docs/pricing). Prices are USD per million tokens at Standard tier, checked November 20, 2026. Published post-promotion rates take precedence; promotional rates are retained when no post-promotion rates are published. Processing discounts and premiums are model-specific; see the GPT-6 notes below.</Note>
 
 ## GPT-6 Series
 
 <CardGroup cols={2}>
+  <Card title="gpt-6.2-astra">
+  <Icon icon="lightbulb" size={14} /> <Icon icon="lightbulb" size={14} /> <Icon icon="lightbulb" size={14} /> <Icon icon="lightbulb" size={14} /> <Icon icon="lightbulb" size={14} /> Reasoning · <Icon icon="bolt" size={14} /> <Icon icon="bolt" size={14} /> <Icon icon="bolt" size={14} /> Speed
+
+  `openai/gpt-6.2-astra`
+
+  OpenAI's flagship model for the hardest end-to-end work: complex reasoning, agentic coding, computer use, research, and document creation. Released November 17, 2026, at 20% lower prices than GPT-6 Astra. `reasoning.effort` accepts `low`, `medium`, `high`, `xhigh`, and `max`; `none` is rejected and OpenAI publishes no default (start with `medium`).
+
+  - &#36;8 / &#36;40 per 1M tokens (input / output); cached input &#36;0.40 / 1M; cache writes &#36;10 / 1M (30m)
+  - <Icon icon="triangle-exclamation" size={14} /> Prompts over 272K input tokens bill the **full request** at long-context rates: &#36;16 / &#36;60, cached &#36;0.80, cache writes &#36;20
+  - <Icon icon="triangle-exclamation" size={14} /> Function tools require the Responses API (Timbal's default). Flex processing is not supported
+  - <Icon icon="window-maximize" size={14} /> 1.05M context
+  - <Icon icon="right-from-bracket" size={14} /> 128K max output
+  - <Icon icon="keyboard" size={14} /> Text, Image input
+  - <Icon icon="brain" size={14} /> Extended thinking
+  - <Icon icon="globe" size={14} /> Web search
+  - <Icon icon="calendar" size={14} /> Knowledge cutoff May 18, 2026
+  </Card>
+
+  <Card title="gpt-6.2-sol">
+  `openai/gpt-6.2-sol`
+
+  Complex coding, computer use, and professional work at a lower cost than Astra. Released November 17, 2026, at the same price as GPT-6.1 Sol.
+
+  - &#36;2 input / &#36;10 output per 1M tokens; cached input &#36;0.10; cache writes &#36;2.50 (30m)
+  - Above 272K input tokens, the full request costs &#36;4 / &#36;15; cached input &#36;0.20; cache writes &#36;5
+  - 1.05M context; 128K max output; text and image input, text output; knowledge cutoff Jun 1, 2026
+  - Reasoning: `low`, `medium`, `high`, `xhigh`, `max`; `none` is rejected
+  - Function tools require Responses. Chat Completions supports requests without tools. Flex processing is not supported
+  - [Model reference](https://developers.openai.com/api/docs/models/gpt-6.2-sol), crosschecked against [API pricing](https://developers.openai.com/api/docs/pricing)
+  </Card>
+
   <Card title="gpt-6-astra">
   <Icon icon="lightbulb" size={14} /> <Icon icon="lightbulb" size={14} /> <Icon icon="lightbulb" size={14} /> <Icon icon="lightbulb" size={14} /> <Icon icon="lightbulb" size={14} /> Reasoning · <Icon icon="bolt" size={14} /> <Icon icon="bolt" size={14} /> <Icon icon="bolt" size={14} /> Speed
 
   `openai/gpt-6-astra`
 
-  OpenAI's most capable model, built for the hardest end-to-end work: complex reasoning, agentic coding, computer use, research, and document creation. Successor to GPT-5.6 Sol. `reasoning.effort` accepts `low`, `medium`, `high`, `xhigh`, and `max` (API default `low`).
+  Previous Astra generation for the hardest end-to-end work. Successor to GPT-5.6 Sol; superseded by GPT-6.2 Astra at 20% lower prices. `reasoning.effort` accepts `low`, `medium`, `high`, `xhigh`, and `max` (API default `low`).
 
   - &#36;10 / &#36;50 per 1M tokens (input / output); cached input &#36;1 / 1M; cache writes &#36;12.50 / 1M
   - <Icon icon="triangle-exclamation" size={14} /> Prompts over 272K input tokens bill the **full request** at long-context rates: &#36;20 / &#36;75, cached &#36;2, cache writes &#36;25
@@ -25,20 +56,100 @@ description: "GPT-6, GPT-5, GPT-4, and o-series models with specs, pricing, and 
   - <Icon icon="globe" size={14} /> Web search
   - <Icon icon="calendar" size={14} /> Knowledge cutoff Apr 30, 2026
   </Card>
+
+  <Card title="gpt-6.1-sol">
+  `openai/gpt-6.1-sol`
+
+  Previous Sol generation for complex coding, computer use, and professional work. Released September 29, 2026; superseded by GPT-6.2 Sol at the same price.
+
+  - &#36;2 input / &#36;10 output per 1M tokens; cached input &#36;0.10; cache writes &#36;2.50
+  - Above 272K input tokens, the full request costs &#36;4 / &#36;15; cached input &#36;0.20; cache writes &#36;5
+  - 1.05M context; 128K max output; text and image input, text output
+  - Reasoning: `low`, `medium` (default), `high`, `xhigh`, `max`; `none` and `minimal` are unsupported
+  - Function tools require Responses. Chat Completions supports requests without tools
+  - [Model reference](https://developers.openai.com/api/docs/models/gpt-6.1-sol), crosschecked against [API pricing](https://developers.openai.com/api/docs/pricing) and [release notes](https://developers.openai.com/api/docs/changelog)
+  </Card>
+
+  <Card title="gpt-6.1-terra">
+  `openai/gpt-6.1-terra`
+
+  Fast, efficient model for visual reasoning, precise computer use, and clear writing, priced between Sol and Luna.
+
+  - &#36;1 input / &#36;5 output per 1M tokens; cached input &#36;0.05; cache writes &#36;1.25 (30m)
+  - Above 272K input tokens, the full request costs &#36;2 / &#36;7.50; cached input &#36;0.10; cache writes &#36;2.50
+  - 1.05M context; 128K max output; text and image input, text output; knowledge cutoff Jun 1, 2026
+  - Reasoning: `none`, `low`, `medium` (default), `high`, `xhigh`, `max`
+  - Function tools require Responses. Chat Completions supports requests without tools. Ultrafast is not offered
+  - [Model reference](https://developers.openai.com/api/docs/models/gpt-6.1-terra), crosschecked against [API pricing](https://developers.openai.com/api/docs/pricing)
+  </Card>
+
+  <Card title="gpt-6-sol">
+  `openai/gpt-6-sol`
+
+  For complex coding and agentic workflows.
+
+  - &#36;2 / &#36;10 per 1M tokens (input / output); cached input &#36;0.20; cache writes &#36;2.50
+  - Over 272K input tokens: &#36;4 / &#36;15; cached input &#36;0.40; cache writes &#36;5, applied to the full request
+  - <Icon icon="window-maximize" size={14} /> 1.05M context
+  - <Icon icon="right-from-bracket" size={14} /> 128K max output
+  - <Icon icon="keyboard" size={14} /> Text and Image input; Text output
+  - Streaming, function calling, and structured outputs
+  - <Icon icon="brain" size={14} /> Reasoning: `none`, `low`, `medium` (default), `high`, `xhigh`, `max`
+  - <Icon icon="calendar" size={14} /> Knowledge cutoff Apr 20, 2026
+  </Card>
+
+  <Card title="gpt-6-luna">
+  `openai/gpt-6-luna`
+
+  For focused tasks and high-volume workloads at low cost.
+
+  - &#36;0.10 / &#36;0.50 per 1M tokens (input / output); cached input &#36;0.01; cache writes &#36;0.125
+  - Over 272K input tokens: &#36;0.20 / &#36;0.75; cached input &#36;0.02; cache writes &#36;0.25, applied to the full request
+  - <Icon icon="window-maximize" size={14} /> 1.05M context
+  - <Icon icon="right-from-bracket" size={14} /> 128K max output
+  - <Icon icon="keyboard" size={14} /> Text and Image input; Text output
+  - Streaming, function calling, and structured outputs
+  - <Icon icon="brain" size={14} /> Reasoning: `none`, `low`, `medium` (default), `high`, `xhigh`, `max`
+  - <Icon icon="calendar" size={14} /> Knowledge cutoff May 18, 2026
+  </Card>
 </CardGroup>
 
-<Note>GPT-6 Astra was released September 3, 2026 in a staged rollout. Verified reachable on a standard API key via both `/v1/responses` and `/v1/chat/completions` on September 5, 2026; if your org still gets `model_not_found`, the rollout hasn't reached it yet.</Note>
+### Using GPT-6.2 and GPT-6
+
+Set `OPENAI_API_KEY` and choose `openai/gpt-6.2-sol`:
+
+```python
+from timbal import Agent
+
+agent = Agent(
+    name="assistant",
+    model="openai/gpt-6.2-sol",
+    max_tokens=4096,
+    model_params={"reasoning": {"effort": "medium"}},
+)
+```
+
+Use the Responses API (Timbal's default) for reasoning with tools. With `TIMBAL_OPENAI_API=chat_completions`, function calling on the older GPT-6 Sol and GPT-6 Luna requires `model_params={"reasoning_effort": "none"}`. GPT-6.2 Astra/Sol, GPT-6.1 Sol and GPT-6 Astra require Responses for tool calling.
+
+GPT-6.2 Astra/Sol, GPT-6 Astra and GPT-6.1 Sol offer [Ultrafast](https://developers.openai.com/api/docs/guides/ultrafast-mode) at **6x** Standard, including cache and long-context rates, using `model_params={"service_tier": "ultrafast"}`. Usage uses `_ultrafast` units. GPT-6.2 Astra/Sol are promotionally **3x** through February 28, 2027 and 6x from March 1, 2027; the catalog meters at the 6x list rate, so costs are overestimated until then.
+GPT-6.1 Sol's Ultrafast input / output / cached input / cache writes cost **&#36;12 / &#36;60 / &#36;0.60 / &#36;15** per 1M tokens;
+above 272K input tokens they cost **&#36;24 / &#36;90 / &#36;1.20 / &#36;30** for the full request.
+Availability and [rates](https://developers.openai.com/api/docs/pricing) rechecked October 17, 2026.
+
+All GPT-6 prices shown are Standard rates. Batch and Flex cost half the applicable rates (GPT-6.2 Astra/Sol do not support Flex); Fast mode costs twice as much, including cache and long-context rates. Opt into Flex or Fast with `model_params={"service_tier": "flex"}` or `{"service_tier": "fast"}`; metering follows the tier reported by the provider. Regional processing adds 10% where eligible. GPT-6 Sol and Luna support EU data residency with Standard, Flex, and Batch; Fast is unavailable there. GPT-6.1 Sol also supports EU residency without Fast. Regional premiums are not included in the catalog token rates.
+
+Sol and Luna launched September 22, 2026. Specs and prices verified September 23, 2026 against [Sol's model reference](https://developers.openai.com/api/docs/models/gpt-6-sol), [Luna's model reference](https://developers.openai.com/api/docs/models/gpt-6-luna), and [OpenAI pricing](https://developers.openai.com/api/docs/pricing).
 
 ### How long-context and cache pricing is tracked
 
-GPT-6 Astra, GPT-5.6 Sol/Terra/Luna, GPT-5.5, GPT-5.4 and GPT-5.4 Pro bill the **entire request** at long-context rates once the prompt exceeds **272K input tokens** — including cache reads, cache writes, and output. (GPT-5.5 Pro's model card publishes no long-context tier and no cached-input discount, so it is billed flat.) Timbal's collectors decide the tier from the raw prompt size reported by OpenAI (cache hits included; exactly 272K is still short context) and emit distinct usage units so each tier can be priced separately:
+GPT-6.2 Astra/Sol, GPT-6.1 Sol/Terra, GPT-6 Astra/Sol/Luna, GPT-5.6 Sol/Terra/Luna, GPT-5.5/Pro, GPT-5.4 and GPT-5.4 Pro bill the **entire request** at long-context rates once the prompt exceeds **272K input tokens** — including cache reads, cache writes, and output. (GPT-5.5 Pro also has a long-context tier in the pricing table, although its model card omits it; no cache discount is published.) Timbal's collectors decide the tier from the raw prompt size reported by OpenAI (cache hits included; exactly 272K is still short context) and emit distinct usage units so each tier can be priced separately:
 
 | Request | Usage keys on `OutputEvent.usage` |
 | --- | --- |
 | ≤ 272K input | `input_text_tokens`, `input_cached_tokens`, `input_cache_write_tokens`, `output_text_tokens` |
 | > 272K input | the same units suffixed `_long_context`, e.g. `openai/gpt-6-astra:output_text_tokens_long_context` |
 
-`input_cache_write_tokens` is split out only for models whose catalog entry has a `cache_write_price` (OpenAI bills prompt-cache writes at 1.25x the input rate); on any other model those tokens stay in `input_text_tokens` so they are still billed. Reasoning tokens are folded into `output_text_tokens` (they are billed as output). Astra responses served by Flex or Fast processing additionally use `_flex` or `_fast` (for example, `output_text_tokens_long_context_fast`) so the processing multiplier is preserved. Eval usage assertions treat all pricing tiers as the same underlying tokens. The per-model thresholds and tier rates live in `python/timbal/models.yaml` (`cached_input_price`, `cache_write_price`, `long_context`, `service_tiers`).
+`input_cache_write_tokens` is split out only for models whose catalog entry has a `cache_write_price` (OpenAI bills prompt-cache writes at 1.25x the input rate); on any other model those tokens stay in `input_text_tokens` so they are still billed. Reasoning tokens are folded into `output_text_tokens` (they are billed as output). GPT-6 responses served by Flex or Fast processing additionally use `_flex` or `_fast` (for example, `output_text_tokens_long_context_fast`) so the processing multiplier is preserved. Eval usage assertions treat all pricing tiers as the same underlying tokens. The per-model thresholds and tier rates live in `python/timbal/models.yaml` (`cached_input_price`, `cache_write_price`, `long_context`, `service_tiers`).
 
 ---
 
@@ -71,6 +182,7 @@ GPT-6 Astra, GPT-5.6 Sol/Terra/Luna, GPT-5.5, GPT-5.4 and GPT-5.4 Pro bill the *
   - <Icon icon="window-maximize" size={14} /> 1.05M context
   - <Icon icon="keyboard" size={14} /> Text, Image input
   - <Icon icon="brain" size={14} /> Extended thinking
+  - Above 272K input: &#36;60 / &#36;270 per 1M tokens for the full request, per the [pricing table](https://developers.openai.com/api/docs/pricing)
   </Card>
 
   <Card title="gpt-5.5-2026-04-23">
@@ -94,7 +206,9 @@ GPT-6 Astra, GPT-5.6 Sol/Terra/Luna, GPT-5.5, GPT-5.4 and GPT-5.4 Pro bill the *
 
   GPT-5.6 flagship tier for the hardest coding, agentic, and long-horizon tasks. Supports programmatic tool calling and multi-agent flows in the Responses API.
 
-  - &#36;4 / &#36;20 per 1M tokens (input / output; promo at least through Nov 21, 2026); cached input &#36;0.40 / 1M
+  - &#36;4 input / &#36;20 output per 1M tokens; cached input &#36;0.40; cache writes &#36;5
+  - Above 272K input: &#36;8 / &#36;30; cached input &#36;0.80; cache writes &#36;10 for the full request
+  - Promotional rates, available at least through November 21, 2026, retained because post-promotion rates are not published. Sources: [model card](https://developers.openai.com/api/docs/models/gpt-5.6-sol), [pricing table](https://developers.openai.com/api/docs/pricing).
   - <Icon icon="window-maximize" size={14} /> 1.05M context
   - <Icon icon="right-from-bracket" size={14} /> 128K max output
   - <Icon icon="keyboard" size={14} /> Text, Image input
@@ -146,6 +260,7 @@ GPT-6 Astra, GPT-5.6 Sol/Terra/Luna, GPT-5.5, GPT-5.4 and GPT-5.4 Pro bill the *
   - <Icon icon="brain" size={14} /> Extended thinking
   - <Icon icon="globe" size={14} /> Web search
   - <Icon icon="calendar" size={14} /> Knowledge cutoff Aug 2025
+  - Cached input: &#36;0.25 per 1M tokens
   </Card>
 
   <Card title="gpt-5.4-pro">
@@ -175,12 +290,15 @@ GPT-6 Astra, GPT-5.6 Sol/Terra/Luna, GPT-5.5, GPT-5.4 and GPT-5.4 Pro bill the *
   - <Icon icon="brain" size={14} /> Thinking
   - <Icon icon="globe" size={14} /> Web search
   - <Icon icon="calendar" size={14} /> Knowledge cutoff Aug 2025
+  - Cached input: &#36;0.075 per 1M tokens
   </Card>
 
   <Card title="gpt-5.4-nano">
   <Icon icon="lightbulb" size={14} /> <Icon icon="lightbulb" size={14} /> Reasoning · <Icon icon="bolt" size={14} /> <Icon icon="bolt" size={14} /> <Icon icon="bolt" size={14} /> <Icon icon="bolt" size={14} /> <Icon icon="bolt" size={14} /> Speed
 
   `openai/gpt-5.4-nano`
+
+  Deprecated October 1, 2026; scheduled retirement April 1, 2027. Migrate before that date.
 
   The smallest, cheapest version of GPT-5.4 for tasks where speed and cost matter most. Ideal for classification, data extraction, ranking, and coding subagents.
 
@@ -189,6 +307,7 @@ GPT-6 Astra, GPT-5.6 Sol/Terra/Luna, GPT-5.5, GPT-5.4 and GPT-5.4 Pro bill the *
   - <Icon icon="right-from-bracket" size={14} /> 128K max output
   - <Icon icon="keyboard" size={14} /> Text, Image input
   - <Icon icon="calendar" size={14} /> Knowledge cutoff Aug 2025
+  - Cached input: &#36;0.02 per 1M tokens
   </Card>
 
   <Card title="gpt-5.2">
@@ -205,6 +324,7 @@ GPT-6 Astra, GPT-5.6 Sol/Terra/Luna, GPT-5.5, GPT-5.4 and GPT-5.4 Pro bill the *
   - <Icon icon="brain" size={14} /> Thinking
   - <Icon icon="globe" size={14} /> Web search
   - <Icon icon="calendar" size={14} /> Knowledge cutoff Aug 2025
+  - Cached input: &#36;0.175 per 1M tokens
   </Card>
 
   <Card title="gpt-5.2-pro">
@@ -228,6 +348,8 @@ GPT-6 Astra, GPT-5.6 Sol/Terra/Luna, GPT-5.5, GPT-5.4 and GPT-5.4 Pro bill the *
 
   `openai/gpt-5.1`
 
+  Deprecated October 1, 2026; scheduled retirement April 1, 2027. Migrate before that date.
+
   Improves meaningfully on both intelligence and communication style; the first model to use adaptive reasoning to decide when to think before responding.
 
   - &#36;1.25 / &#36;10
@@ -237,22 +359,7 @@ GPT-6 Astra, GPT-5.6 Sol/Terra/Luna, GPT-5.5, GPT-5.4 and GPT-5.4 Pro bill the *
   - <Icon icon="brain" size={14} /> Thinking
   - <Icon icon="globe" size={14} /> Web search
   - <Icon icon="calendar" size={14} /> Knowledge cutoff Sep 2024
-  </Card>
-
-  <Card title="gpt-5.1-codex">
-  <Icon icon="lightbulb" size={14} /> <Icon icon="lightbulb" size={14} /> <Icon icon="lightbulb" size={14} /> <Icon icon="lightbulb" size={14} /> Reasoning · <Icon icon="bolt" size={14} /> <Icon icon="bolt" size={14} /> <Icon icon="bolt" size={14} /> Speed
-
-  `openai/gpt-5.1-codex`
-
-  A faster, more intelligent agentic coding model designed for long-running, project-scale work with enhanced reasoning and token efficiency.
-
-  - &#36;1.25 / &#36;10
-  - <Icon icon="window-maximize" size={14} /> 400K context
-  - <Icon icon="right-from-bracket" size={14} /> 128K max output
-  - <Icon icon="keyboard" size={14} /> Text, Image input
-  - <Icon icon="brain" size={14} /> Thinking
-  - <Icon icon="globe" size={14} /> Web search
-  - <Icon icon="calendar" size={14} /> Knowledge cutoff Sep 2024
+  - Cached input: &#36;0.125 per 1M tokens
   </Card>
 
   <Card title="gpt-5">
@@ -269,6 +376,7 @@ GPT-6 Astra, GPT-5.6 Sol/Terra/Luna, GPT-5.5, GPT-5.4 and GPT-5.4 Pro bill the *
   - <Icon icon="brain" size={14} /> Thinking
   - <Icon icon="globe" size={14} /> Web search
   - <Icon icon="calendar" size={14} /> Knowledge cutoff Sep 2024
+  - Cached input: &#36;0.125 per 1M tokens
   </Card>
 
   <Card title="gpt-5-mini">
@@ -284,6 +392,7 @@ GPT-6 Astra, GPT-5.6 Sol/Terra/Luna, GPT-5.5, GPT-5.4 and GPT-5.4 Pro bill the *
   - <Icon icon="keyboard" size={14} /> Text, Image input
   - <Icon icon="globe" size={14} /> Web search
   - <Icon icon="calendar" size={14} /> Knowledge cutoff May 2024
+  - Cached input: &#36;0.025 per 1M tokens
   </Card>
 
   <Card title="gpt-5-nano">
@@ -298,6 +407,7 @@ GPT-6 Astra, GPT-5.6 Sol/Terra/Luna, GPT-5.5, GPT-5.4 and GPT-5.4 Pro bill the *
   - <Icon icon="right-from-bracket" size={14} /> 128K max output
   - <Icon icon="keyboard" size={14} /> Text, Image input
   - <Icon icon="calendar" size={14} /> Knowledge cutoff May 2024
+  - Cached input: &#36;0.005 per 1M tokens
   </Card>
 </CardGroup>
 
@@ -319,6 +429,7 @@ GPT-6 Astra, GPT-5.6 Sol/Terra/Luna, GPT-5.5, GPT-5.4 and GPT-5.4 Pro bill the *
   - <Icon icon="keyboard" size={14} /> Text, Image input
   - <Icon icon="globe" size={14} /> Web search
   - <Icon icon="calendar" size={14} /> Knowledge cutoff Jun 2024
+  - Cached input: &#36;0.5 per 1M tokens
   </Card>
 
   <Card title="gpt-4.1-mini">
@@ -334,6 +445,7 @@ GPT-6 Astra, GPT-5.6 Sol/Terra/Luna, GPT-5.5, GPT-5.4 and GPT-5.4 Pro bill the *
   - <Icon icon="keyboard" size={14} /> Text, Image input
   - <Icon icon="globe" size={14} /> Web search
   - <Icon icon="calendar" size={14} /> Knowledge cutoff Jun 2024
+  - Cached input: &#36;0.1 per 1M tokens
   </Card>
 
   <Card title="gpt-4.1-nano">
@@ -349,6 +461,7 @@ GPT-6 Astra, GPT-5.6 Sol/Terra/Luna, GPT-5.5, GPT-5.4 and GPT-5.4 Pro bill the *
   - <Icon icon="keyboard" size={14} /> Text, Image input
   - <Icon icon="globe" size={14} /> Web search
   - <Icon icon="calendar" size={14} /> Knowledge cutoff Jun 2024
+  - Cached input: &#36;0.025 per 1M tokens
   </Card>
 
   <Card title="gpt-4o">
@@ -363,6 +476,7 @@ GPT-6 Astra, GPT-5.6 Sol/Terra/Luna, GPT-5.5, GPT-5.4 and GPT-5.4 Pro bill the *
   - <Icon icon="right-from-bracket" size={14} /> 16K max output
   - <Icon icon="keyboard" size={14} /> Text, Image, Audio input
   - <Icon icon="calendar" size={14} /> Knowledge cutoff Jun 2024
+  - Cached input: &#36;1.25 per 1M tokens
   </Card>
 
   <Card title="gpt-4o-mini">
@@ -377,6 +491,7 @@ GPT-6 Astra, GPT-5.6 Sol/Terra/Luna, GPT-5.5, GPT-5.4 and GPT-5.4 Pro bill the *
   - <Icon icon="right-from-bracket" size={14} /> 16K max output
   - <Icon icon="keyboard" size={14} /> Text, Image input
   - <Icon icon="calendar" size={14} /> Knowledge cutoff Oct 2023
+  - Cached input: &#36;0.075 per 1M tokens
   </Card>
 </CardGroup>
 
@@ -399,22 +514,7 @@ GPT-6 Astra, GPT-5.6 Sol/Terra/Luna, GPT-5.5, GPT-5.4 and GPT-5.4 Pro bill the *
   - <Icon icon="brain" size={14} /> Thinking
   - <Icon icon="globe" size={14} /> Web search
   - <Icon icon="calendar" size={14} /> Knowledge cutoff Jun 2024
-  </Card>
-
-  <Card title="o4-mini-deep-research">
-  <Icon icon="lightbulb" size={14} /> <Icon icon="lightbulb" size={14} /> <Icon icon="lightbulb" size={14} /> <Icon icon="lightbulb" size={14} /> Reasoning · <Icon icon="bolt" size={14} /> <Icon icon="bolt" size={14} /> Speed
-
-  `openai/o4-mini-deep-research`
-
-  Deep research variant of o4-mini designed for extended multi-step research tasks with mandatory search.
-
-  - &#36;2 / &#36;8
-  - <Icon icon="window-maximize" size={14} /> 200K context
-  - <Icon icon="right-from-bracket" size={14} /> 100K max output
-  - <Icon icon="keyboard" size={14} /> Text, Image input
-  - <Icon icon="brain" size={14} /> Thinking
-  - <Icon icon="globe" size={14} /> Web search (required)
-  - <Icon icon="calendar" size={14} /> Knowledge cutoff Jun 2024
+  - Cached input: &#36;0.275 per 1M tokens
   </Card>
 
   <Card title="o3">
@@ -431,6 +531,7 @@ GPT-6 Astra, GPT-5.6 Sol/Terra/Luna, GPT-5.5, GPT-5.4 and GPT-5.4 Pro bill the *
   - <Icon icon="brain" size={14} /> Thinking
   - <Icon icon="globe" size={14} /> Web search
   - <Icon icon="calendar" size={14} /> Knowledge cutoff Jun 2024
+  - Cached input: &#36;0.5 per 1M tokens
   </Card>
 
   <Card title="o3-mini">
@@ -446,6 +547,7 @@ GPT-6 Astra, GPT-5.6 Sol/Terra/Luna, GPT-5.5, GPT-5.4 and GPT-5.4 Pro bill the *
   - <Icon icon="keyboard" size={14} /> Text input
   - <Icon icon="brain" size={14} /> Thinking
   - <Icon icon="calendar" size={14} /> Knowledge cutoff Oct 2023
+  - Cached input: &#36;0.55 per 1M tokens
   </Card>
 
   <Card title="o3-pro">
@@ -464,22 +566,6 @@ GPT-6 Astra, GPT-5.6 Sol/Terra/Luna, GPT-5.5, GPT-5.4 and GPT-5.4 Pro bill the *
   - <Icon icon="calendar" size={14} /> Knowledge cutoff Jun 2024
   </Card>
 
-  <Card title="o3-deep-research">
-  <Icon icon="lightbulb" size={14} /> <Icon icon="lightbulb" size={14} /> <Icon icon="lightbulb" size={14} /> <Icon icon="lightbulb" size={14} /> <Icon icon="lightbulb" size={14} /> Reasoning · <Icon icon="bolt" size={14} /> Speed
-
-  `openai/o3-deep-research`
-
-  Deep research variant of o3 for extended multi-step research tasks with mandatory search and maximum reasoning depth.
-
-  - &#36;10 / &#36;40
-  - <Icon icon="window-maximize" size={14} /> 200K context
-  - <Icon icon="right-from-bracket" size={14} /> 100K max output
-  - <Icon icon="keyboard" size={14} /> Text, Image input
-  - <Icon icon="brain" size={14} /> Thinking
-  - <Icon icon="globe" size={14} /> Web search (required)
-  - <Icon icon="calendar" size={14} /> Knowledge cutoff Jun 2024
-  </Card>
-
   <Card title="o1">
   <Icon icon="lightbulb" size={14} /> <Icon icon="lightbulb" size={14} /> <Icon icon="lightbulb" size={14} /> <Icon icon="lightbulb" size={14} /> Reasoning · <Icon icon="bolt" size={14} /> <Icon icon="bolt" size={14} /> Speed
 
@@ -493,7 +579,14 @@ GPT-6 Astra, GPT-5.6 Sol/Terra/Luna, GPT-5.5, GPT-5.4 and GPT-5.4 Pro bill the *
   - <Icon icon="keyboard" size={14} /> Text, Image input
   - <Icon icon="brain" size={14} /> Thinking
   - <Icon icon="calendar" size={14} /> Knowledge cutoff Oct 2023
+  - Cached input: &#36;7.5 per 1M tokens
   </Card>
 </CardGroup>
 
 <Note>Reasoning tokens are billed as output tokens on all o-series models.</Note>
+
+## Retirement review — October 3, 2026
+
+The active catalog no longer includes `gpt-5.1-codex`, `o3-deep-research`, or `o4-mini-deep-research`: their aliases and snapshots shut down July 23, 2026. OpenAI recommends GPT-5.6 Sol as the replacement. GPT-4.1 Nano, o1, o3 Mini, and o4 Mini remain listed until their October 23, 2026 shutdown. GPT-5.1 and GPT-5.4 Nano remain available until April 1, 2027. A newer generation alone is not a retirement notice. See [OpenAI deprecations](https://developers.openai.com/api/docs/deprecations).
+
+Specialized audio, image, Live, and restricted-access research models need their own endpoints and billing units; they are not general `Agent` text-model additions. Availability here reflects public documentation, not an authenticated access check for your account.

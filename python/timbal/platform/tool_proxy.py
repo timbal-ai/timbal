@@ -60,19 +60,20 @@ def _tool_proxy_path(org_id: str, tool_name: str) -> str:
     return f"orgs/{org_id}{_PROXY_PREFIX}/{tool_name}"
 
 
-async def execute_tool_proxy(tool_name: str, params: dict[str, Any]) -> Any:
+async def execute_tool_proxy(tool_name: str, params: dict[str, Any], *, integration_id: str | None = None) -> Any:
     """Execute a tool via the platform proxy (no credentials in the client runtime).
 
     POST ``/orgs/{org_id}/proxies/v1/tools/{tool_name}`` with handler params as JSON body.
-    Returns the tool handler result JSON as-is (no response wrapping).
+    When supplied, the integration ID travels in a separate header, outside the handler parameters.
+    Returns the platform's response JSON unchanged: the handler's result sits under
+    ``output``, next to ``tool``, ``provider`` and ``version``.
     """
     run_context = get_or_create_run_context()
     platform_config = run_context.platform_config
     if platform_config is None or platform_config.subject is None:
-        # The run context may have skipped platform_config resolution (e.g. tracing was
-        # explicitly disabled). Resolve it on demand — the proxy needs the org subject.
-        # force_refresh bypasses a stale cached default (a default call could have cached
-        # None before TIMBAL_API_KEY / TIMBAL_ORG_ID were set in this process).
+        # Credentials or subject may have been populated in the environment after
+        # the RunContext was created. Resolve on demand — the proxy needs the org
+        # subject. force_refresh bypasses a stale cached default.
         from ..state.config_loader import resolve_platform_config
 
         platform_config = resolve_platform_config(platform_config, force_refresh=True)
@@ -86,6 +87,8 @@ async def execute_tool_proxy(tool_name: str, params: dict[str, Any]) -> Any:
     org_id = platform_config.subject.org_id
     path = _tool_proxy_path(org_id, tool_name)
     headers = build_tool_proxy_headers()
+    if integration_id is not None:
+        headers["x-timbal-integration-id"] = integration_id
 
     logger.debug("tool_proxy_execute", tool=tool_name, path=path)
 
@@ -94,5 +97,7 @@ async def execute_tool_proxy(tool_name: str, params: dict[str, Any]) -> Any:
         path,
         headers=headers,
         json=params,
+        # A lost approval receipt has an uncertain outcome. Reconcile explicitly with the original event ID.
+        **({"max_retries": 0} if tool_name == "sap_odata_status_update" else {}),
     )
     return response.json()

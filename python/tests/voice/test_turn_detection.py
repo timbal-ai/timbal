@@ -56,6 +56,56 @@ class TestContentlessSingleToken:
         for text in ("I need help.", "The blue one.", "To account 448."):
             assert not _is_contentless_single_token(text), text
 
+    def test_spanish_function_words_are_dropped(self) -> None:
+        for text in ("de", "De.", "del", "la", "El.", "en", "un"):
+            assert _is_contentless_single_token(text), text
+
+    def test_spanish_one_word_turns_survive(self) -> None:
+        # "¿Y?" asks for more, "o"/"u" can be a spelled letter, "una" answers a count, "con" and "sin" answer
+        # "¿Con hielo o sin hielo?", the rest are plain answers.
+        for text in (
+            "Sí.",
+            "No.",
+            "Vale.",
+            "Hola.",
+            "¿Y?",
+            "O.",
+            "U.",
+            "Una.",
+            "Con.",
+            "con",
+            "Sin.",
+            "Gracias.",
+            "Dígame.",
+            "¿Qué?",
+        ):
+            assert not _is_contentless_single_token(text), text
+
+    async def test_provider_answers_con_to_a_choice(self) -> None:
+        """'Con.' answers "¿Con hielo o sin hielo?". It is a whole answer, not a fragment."""
+        decision = await ProviderTurnDetector().on_committed("Con.", _state())
+        assert decision.action is CommitAction.NEW_TURN
+
+    def test_a_bare_de_is_dropped_even_as_the_letter_d(self) -> None:
+        """A deliberate choice, not an oversight. "De." is also the letter D ("¿Y la letra del DNI?" "De."),
+        but text cannot tell it from the ghost "de" Flux commits after an entity hold, which is why the set
+        exists. That answer goes unanswered; said in more words it gets through."""
+        assert _is_contentless_single_token("De.")
+        for text in ("La de.", "De de Dinamarca.", "La letra de."):
+            assert not _is_contentless_single_token(text), text
+
+    def test_a_spanish_function_word_inside_an_utterance_survives(self) -> None:
+        for text in ("Es de Sevilla.", "De nada.", "La de octubre.", "Sí, de acuerdo."):
+            assert not _is_contentless_single_token(text), text
+
+    async def test_provider_ignores_the_ghost_de_after_a_dictated_dni(self) -> None:
+        """Flux commits "de" on the silence after the patient thresholds are restored."""
+        det = ProviderTurnDetector()
+        for _ in range(3):
+            decision = await det.on_committed("de", _state())
+            assert decision.action is CommitAction.IGNORE
+            assert decision.reason == "contentless"
+
     async def test_provider_ignores_a_lone_pronoun(self) -> None:
         """Observed on flux/heuristic: 'I' committing its own turn after a finished one,
         which is a ghost turn — the assistant answers a word the user did not say."""
@@ -1212,9 +1262,9 @@ class TestHoldInSession:
     async def test_hold_expiry_deferred_while_user_speaking(self) -> None:
         """HOLD must stay armed while STT partials keep being *processed*.
 
-        Grace keys off ``_last_partial_at`` after the session drains the event
-        (``inject`` only enqueues). Wait for ``_latest_partial_text`` — not
-        ``_last_partial_at > before``: Windows monotonic can return the same
+        Grace keys off ``_caller.partial_at`` after the session drains the event
+        (``inject`` only enqueues). Wait for ``_caller.partial_text`` — not
+        ``_caller.partial_at > before``: Windows monotonic can return the same
         tick for consecutive partials, so the timestamp predicate hangs.
         """
         import asyncio
@@ -1263,7 +1313,7 @@ class TestHoldInSession:
         async def _inject_processed_partial(text: str) -> None:
             await stt.inject(TranscriptEvent(type="partial", text=text))
             await _wait_until(
-                lambda t=text: session._latest_partial_text == t,
+                lambda t=text: session._caller.partial_text == t,
                 msg=f"partial processed ({text!r})",
             )
 
@@ -1274,17 +1324,17 @@ class TestHoldInSession:
                 msg="session_started",
             )
             await stt.inject(TranscriptEvent(type="committed", text="I was wondering about"))
-            await _wait_until(lambda: session._held_user_text is not None, msg="HOLD armed")
-            # Extend immediately — do not wait on _last_commit_at (expiry bumps it).
+            await _wait_until(lambda: session._caller.held_text is not None, msg="HOLD armed")
+            # Extend immediately — do not wait on _caller.settled_at (expiry bumps it).
             await _inject_processed_partial("the weather")
-            assert session._held_user_text is not None
+            assert session._caller.held_text is not None
 
             # Keep refreshing past the nominal hold timeout.
             deadline = time.monotonic() + hold_timeout + 0.25
             i = 0
             while time.monotonic() < deadline:
                 await _inject_processed_partial(f"the weather {i}")
-                assert session._held_user_text is not None, (
+                assert session._caller.held_text is not None, (
                     f"HOLD expired while partials were still being processed (iter {i})"
                 )
                 refreshes_while_held += 1
@@ -1292,7 +1342,7 @@ class TestHoldInSession:
                 i += 1
 
             assert refreshes_while_held >= 3
-            assert session._held_user_text is not None
+            assert session._caller.held_text is not None
 
             # Stop refreshing — hold should expire into a turn.
             await _wait_until(
@@ -1316,7 +1366,7 @@ class TestHoldInSession:
         await asyncio.wait_for(_run(), timeout=12)
         assert refreshes_while_held >= 3
         assert any(getattr(e, "type", None) == "transcript_committed" for e in events)
-        assert session._held_user_text is None
+        assert session._caller.held_text is None
 
     async def test_hold_timeout_starts_turn(self) -> None:
         """HOLD must not start the agent until the hold timer expires."""
@@ -1421,7 +1471,7 @@ class TestHoldInSession:
                 await asyncio.sleep(0.01)
             await stt.inject(TranscriptEvent(type="committed", text="I was wondering about"))
             for _ in range(50):
-                if session._held_user_text == "I was wondering about":
+                if session._caller.held_text == "I was wondering about":
                     break
                 await asyncio.sleep(0.01)
             else:
@@ -1466,8 +1516,8 @@ class TestHoldInSession:
             hold_timeout_secs=5.0,
         )
         # Seed a pending HOLD the same way _arm_hold would.
-        session._held_user_text = "I was wondering about"
-        session._last_commit_at = 0.0
+        session._caller.held_text = "I was wondering about"
+        session._caller.settled_at = 0.0
         events: list[VoiceSessionEvent] = []
         held_during: list[str | None] = []
         # Keep under HALLUCINATION_MIN_CHARS so 0-partial commits aren't dropped.
@@ -1482,8 +1532,8 @@ class TestHoldInSession:
                 await asyncio.sleep(0.01)
             await stt.inject(TranscriptEvent(type="committed", text=longer))
             for _ in range(50):
-                if session._held_user_text == longer:
-                    held_during.append(session._held_user_text)
+                if session._caller.held_text == longer:
+                    held_during.append(session._caller.held_text)
                     break
                 await asyncio.sleep(0.01)
             await stt.finish()
@@ -1512,16 +1562,16 @@ class TestHoldInSession:
         agent = Agent(name="t", model=TestModel(responses=["ok"]), tools=[])
         session = VoiceSession(agent=agent, stt=MockSTT(script=[]), tts=MockTTS(), turn_detector="heuristic")
 
-        await session._arm_hold("I was wondering about", 0.01)
+        session._arm_hold("I was wondering about", 0.01)
         stale = session._hold_task
         # Simulate the stale timer surviving the re-arm's cancel.
         session._hold_task = None
         refined = "I was wondering about the weather"
-        await session._arm_hold(refined, 60.0)
+        session._arm_hold(refined, 60.0)
 
         await asyncio.sleep(0.05)  # stale timer fires and must no-op
         assert stale.done()
-        assert session._held_user_text == refined
+        assert session._caller.held_text == refined
         assert session._current_turn_task is None
         session._cancel_hold()
         await asyncio.sleep(0)  # let the cancellation land
@@ -1582,12 +1632,12 @@ class TestHoldInSession:
             while not any(getattr(e, "type", None) == "session_started" for e in events):
                 await asyncio.sleep(0.01)
             await stt.inject(TranscriptEvent(type="committed", text="I was wondering about"))
-            while session._held_user_text != "I was wondering about":
+            while session._caller.held_text != "I was wondering about":
                 await asyncio.sleep(0.01)
             await stt.inject(TranscriptEvent(type="committed", text=refined))
             # The re-armed hold replaces the fragment, then expires into a real
             # turn (it may expire before this loop observes the held text).
-            while session._held_user_text != refined and not any(
+            while session._caller.held_text != refined and not any(
                 getattr(e, "type", None) == "agent_text_done" for e in events
             ):
                 await asyncio.sleep(0.01)

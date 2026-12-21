@@ -8,10 +8,7 @@ try:
     from rich.text import Text
     from rich.tree import Tree
 except ImportError as e:
-    raise ImportError(
-        "rich is required to display eval results. "
-        "Install it with: pip install 'timbal[evals]'"
-    ) from e
+    raise ImportError("rich is required to display eval results. Install it with: pip install 'timbal[evals]'") from e
 
 from .models import Eval, EvalResult, EvalSummary, ValidatorResult
 from .validators.base import BaseValidator
@@ -144,7 +141,7 @@ def print_eval_result(result: EvalResult) -> None:
         validator_results_map[(vr.path_key, vr.name)] = vr
 
     # Add validators
-    validators = eval._validators + eval._invalid_validators
+    validators = [v for v, _ in eval.iter_validators()] + eval._invalid_validators
     if validators:
         # Add root path as first branch
         root_path = eval.runnable._path
@@ -198,11 +195,11 @@ def print_failure_details(result: EvalResult) -> None:
                 content = vr.error
             else:
                 content = "Validation failed"
-            
+
             # For semantic and prompt validators, show the full output at the beginning
             if vr.name in ("semantic!", "prompt!") and vr.actual_value is not None:
                 content = f"[dim]Output:[/dim]\n{vr.actual_value}\n\n{content}"
-            
+
             console.print(
                 Panel(
                     content,
@@ -323,7 +320,7 @@ NEGATED_VALIDATOR_NAMES: dict[str, str] = {
 
 
 def _format_validator_status(
-    target: str,
+    _target: str,
     validator: str,
     value: Any,
     results_map: dict[tuple[str, str], ValidatorResult] | None,
@@ -422,6 +419,9 @@ def _build_validator_tree(
         flow_line = _format_validator_status(target, validator, steps, results_map, "", neg, trans, pk)
         branch = parent.add(flow_line)
 
+        if validator == "parallel!" and isinstance(steps, dict):
+            steps = steps.get("spans", [])
+
         # Track which validators we've handled (by path_key)
         handled = set()
         handled.add(pk)
@@ -461,8 +461,10 @@ def _build_validator_tree(
                     nested_flow_line = f"{status} [bold cyan]{step_key}[/bold cyan]"
                     nested_branch = branch.add(nested_flow_line)
 
+                    if step_key == "parallel!" and isinstance(step_value, dict):
+                        step_value = step_value.get("spans", [])
                     if isinstance(step_value, list):
-                        nested_step_counters: dict[str, int] = {}
+                        nested_step_counters = step_occurrence_counters
                         for nested_step in step_value:
                             if isinstance(nested_step, str):
                                 nested_branch.add(f"[yellow]{nested_step}[/yellow]")
@@ -633,7 +635,7 @@ def print_eval_tree(evals: list[Eval]) -> None:
         tree = Tree(header)
 
         # Add validators
-        validators = eval._validators
+        validators = [v for v, _ in eval.iter_validators()]
         if validators:
             count = _build_validator_tree(tree, validators, eval.runnable._path)
             total_validators += count

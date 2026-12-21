@@ -5,6 +5,8 @@ description: "AI agents can process audio files for transcription and analysis u
 
 Transcribe audio files in a `pre_hook` before processing.
 
+For a live microphone conversation with streaming responses and interruptions, see [Voice Agents](/voice).
+
 <Note>
 This example uses OpenAI's transcription API, but you can use any transcription service (ElevenLabs, Google Cloud, or custom implementations).
 </Note>
@@ -14,7 +16,7 @@ The `[Audio]` prefix is added to the transcribed text to clearly indicate that t
 - **Mixed Content**: When combining text and audio in the same prompt, the prefix distinguishes transcribed content
 - **Traceability**: Makes it easier to track which parts of the conversation came from audio vs. text input
 
-```python
+```python fragment
 from timbal import Agent
 from timbal.state import get_run_context
 from timbal.types.file import File
@@ -45,7 +47,7 @@ async def pre_hook():
 
 agent = Agent(
     name="AudioAgent",
-    model="openai/gpt-4.1-mini",
+    model="openai/gpt-6-luna",
     pre_hook=pre_hook
 )
 

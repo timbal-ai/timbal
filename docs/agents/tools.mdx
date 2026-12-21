@@ -8,13 +8,15 @@ description: "Give your agents the ability to interact with the outside world th
 Add functions directly as tools:
 
 ```python
+from timbal import Agent
+
 def get_weather(location: str) -> str:
     """Get weather for a location."""
     return f"Weather in {location}: 22°C"
 
 agent = Agent(
     name="weather_agent",
-    model="openai/gpt-4o-mini",
+    model="openai/gpt-6.1-terra",
     tools=[get_weather]  # Function automatically becomes a tool
 )
 ```
@@ -24,14 +26,33 @@ agent = Agent(
 Use the `Tool` type for custom descriptions and parameter control. The `handler` parameter is required and must be the function:
 
 ```python
-from timbal import Tool
+from timbal import Agent, Tool
 
 agent = Agent(
     name="weather_agent",
-    model="openai/gpt-4o-mini",
+    model="openai/gpt-6.1-terra",
     tools=[Tool(handler=get_weather)]
 )
 ```
+
+### Read-only tools
+
+`Tool(read_only=True)` declares that the tool only reads: it sends, writes, deletes, and buys nothing. A run with `tool_policy="read_only"` — [`context.tool_policy`](/deployment/self-hosted#request-context) on `/run` and `/stream`, and `ChatSession.wake` by default — offers only those tools, plus the agent's own readers (`read_skill`, `read_offloaded`, `get_background_task`, `list_background_tasks`, `read_background_transcript`). A call to anything else comes back as `tool_not_found`. An MCP tool takes `read_only` from the server's `readOnlyHint`.
+
+### Tool search
+
+`Tool(defer_loading=True)` keeps a tool's schema out of the model's context until the model looks for it.
+`Agent(tool_search=...)` accepts `"auto"` (default), `"client"`, `"dispatch"` or `"off"`.
+
+With `"auto"`, Claude Opus, Sonnet, and Haiku 4.5 and later, and OpenAI gpt-5.4 and later on the Responses API, search natively: every tool is still sent, deferred ones flagged `defer_loading`, and the provider searches inside the same response. `TIMBAL_OPENAI_API=chat_completions` falls back to client search. Other models, a [`FallbackModel`](/agents#fallback-models), and `"client"` get a read-only `search_tools(query, limit=5)` tool. If a tool already has that name, it is named `find_tools` (then `load_tools`, then `search_deferred_tools`). Tools it finds stay loaded for the session. A deferred tool called by its exact name still runs. The agent's own readers are never deferred, and a [tool policy](#read-only-tools) is applied before deferral, so hidden tools are absent from the search catalog too.
+
+`Tool.search_group` groups deferred tools into one OpenAI namespace, so the model sees the group instead of every description until it searches. Without a group, OpenAI still sends each deferred tool's name and description. An [MCP server](/agents/mcp) sets the group to its `name`. A run that searches or loads a deferred tool records `metadata.tool_search` as `{mode, loaded, searches: [{query, loaded}]}`. When no tool is deferred, nothing changes; `tool_search="off"` sends every schema as well. Deferral pays off for large catalogs. A few KB of stable tools costs about the same with it off once cached. Native search leaves that prefix alone. Client search rewrites the tool list each time a tool loads, so the conversation is cached again.
+
+Use `tool_search="dispatch"` to keep the advertised tool list stable across searches. The model calls
+`search_tools(query)` to read matching schemas, then `call_tool(name, arguments)` to invoke a match. For example,
+after finding a deferred `get_weather`, the model can call `call_tool("get_weather", {"city": "Paris"})`.
+The target runs under its own name with its usual validation, guardrails, approvals and trace span. The tool
+policy still filters the catalog. A known name alone does not grant access to a tool excluded by policy.
 
 ### Custom Description
 
@@ -49,6 +70,12 @@ Tool(
 When a tool has many parameters, reduce tokens and avoid overwhelming the LLM by showing only required parameters:
 
 ```python
+from timbal import Tool
+
+def search(query: str, limit: int = 10) -> str:
+    """Search documents."""
+    return query
+
 Tool(
     handler=search,
     schema_params_mode="required"  # Only show required params (default: "all")
@@ -58,6 +85,16 @@ Tool(
 You can also include or exclude specific parameters to fine-tune what the LLM sees:
 
 ```python
+from timbal import Tool
+
+def search_function(query: str, model: str | None = None) -> str:
+    """Search with an optional model hint."""
+    return query
+
+def api_function(query: str, api_key: str = "", debug_mode: bool = False) -> str:
+    """Call an API."""
+    return query
+
 # Include extra parameters even in "required" mode
 Tool(
     handler=search_function,
@@ -77,6 +114,12 @@ Tool(
 Set default values that are automatically applied when the tool is called. These values are used when not specified by the LLM:
 
 ```python
+from timbal import Tool
+
+def database_query(sql: str, timeout: int = 5) -> str:
+    """Run a query."""
+    return sql
+
 Tool(
     handler=database_query,
     default_params={
@@ -88,6 +131,10 @@ Tool(
 You can also use functions or environment variables as default parameters:
 
 ```python
+from datetime import datetime
+
+from timbal import Tool
+
 def get_current_timestamp():
     return datetime.now().isoformat()
 
@@ -109,13 +156,40 @@ tool = Tool(
 
 Timbal provides built-in tools for common use cases. These tools are ready to use and don't require implementing handlers.
 
+### GenerateImage
+
+`GenerateImage()` makes and edits pictures. Supported OpenAI Responses models and xAI's `grok-4.7`
+can generate pictures inside the model call. Other models use the function tool, which defaults to Gemini.
+To edit attachments, use `image:1`, `image:2`, and so on. Count from the newest message and use
+display order within each message. A generated picture also includes an `image:result:…` reference
+in its tool result. Use that reference to edit the same picture after more pictures arrive.
+
+The function defaults to Gemini even on OpenAI agents when approval, hooks, deferred loading,
+tool-local guardrails, or enforcing agent-wide tool argument guardrails select function mode.
+To require approval before billing and keep image generation on OpenAI, pass the OpenAI image model explicitly.
+
+```python
+from timbal.tools import GenerateImage
+from timbal.tools.generate_image import NATIVE_OPENAI_MODEL
+
+tool = GenerateImage(model=NATIVE_OPENAI_MODEL, requires_approval=True)
+```
+
+When passing `api_key`, set `model` to an image model from the same provider. Hosted generation
+runs inside the model request, so monitoring-only tool argument rails and tool result rails do not
+observe it. Use `via="platform"` or `via="direct"` to run those rails on every image.
+
+HTTPS input URLs connect directly to validated public addresses and bypass proxy settings. The downloader honors
+`SSL_CERT_FILE` and `SSL_CERT_DIR` for certificate verification. Deployments that require an
+egress proxy should pass image attachments or image data URLs.
+
 ### WebSearch
 
 `WebSearch` enables agents to search the web. 
 
-<Warning>
-`WebSearch` only works with **OpenAI** and **Anthropic** models. It's a specification-only tool that defines the tool schema for the LLM but doesn't contain executable logic. The actual web search execution is handled by the model provider. Other model providers are not supported.
-</Warning>
+With no `provider`, `WebSearch()` defines native search for Anthropic and OpenAI/xAI Responses, and the model provider executes it. Chat Completions has no native search, so on those models (`timbal/auto`, Gemini, Groq, …) the agent searches through the Timbal platform instead; that needs a platform subject (a deployed app, or `TIMBAL_API_KEY` with an app). Domain filters are applied to the results there too. With `provider="tavily"`, `"scraperapi"`, `"cala"`, `"firecrawl"`, or `"google"`, it becomes an executable function tool usable with any tool-capable model. Configure the selected search service's credentials separately.
+
+Native search also falls back to the platform when the model can't apply the domain filters: OpenAI's `gpt-4.1-mini` and `gpt-4o-mini` (including dated snapshots) take none, OpenAI takes up to 100 domains per list, and xAI takes up to 5 and only one of `allowed_domains` / `blocked_domains`. That fallback also needs a platform subject; unfiltered searches stay native. To search without platform credentials, select an executable provider with your own key.
 
 ```python
 from timbal import Agent
@@ -123,7 +197,7 @@ from timbal.tools import WebSearch
 
 agent = Agent(
     name="research_agent",
-    model="openai/gpt-4o-mini",
+    model="openai/gpt-6.1-terra",
     tools=[
         WebSearch(
             allowed_domains=["wikipedia.org", "github.com"],  # Restrict to specific domains
@@ -139,8 +213,10 @@ agent = Agent(
 
 Available options:
 - `allowed_domains`: List of domains to restrict searches to
-- `blocked_domains`: List of domains to exclude (Anthropic only)
+- `blocked_domains`: List of domains to exclude; native Anthropic uses `blocked_domains`, OpenAI/xAI Responses uses `filters.excluded_domains`
 - `user_location`: Dictionary with location info to localize search results. Must include `type` field. Common values are `"approximate"` or `"exact"`, but valid values depend on the provider.
+
+For example, set `TAVILY_API_KEY` and use `WebSearch(provider="tavily")` with a Gemini or Groq agent. Executable mode resolves an explicit `api_key` first, then a platform integration, then the search provider's environment credentials. Google Custom Search additionally needs `GOOGLE_CSE_CX` or an explicit `cx`.
 
 #### Multiple Instances of the Same Tool
 
@@ -157,10 +233,60 @@ domain_search.description = "Search only within example.com domain."
 
 agent = Agent(
     name="research_agent",
-    model="anthropic/claude-opus-4-6",
+    model="openai/gpt-6.1-terra",
     tools=[general_search, domain_search]
 )
 ```
+
+### SAP
+
+Connect workflows and agents to HANA Cloud, published application APIs, CDS, SAP-managed agents and deterministic GUI scripts. [SAP framework tools](/agents/sap)
+
+### Snowflake
+
+`SnowflakeQuery`, `SnowflakeExecute`, `SnowflakeListTables`, `SnowflakeDescribeTable`, and `SnowflakeInsertRows` run against Snowflake. `SnowflakeQuery` is read-only (`SELECT`, `WITH`, `SHOW`, `DESCRIBE`, `EXPLAIN`, `LIST`). `SnowflakeExecute` runs writes and DDL — prefer `SnowflakeQuery` for reads. `SnowflakeListTables` and `SnowflakeDescribeTable` inspect tables and views. `SnowflakeInsertRows` inserts rows.
+
+```python
+from timbal import Agent
+from timbal.tools import SnowflakeListTables, SnowflakeQuery
+
+agent = Agent(
+    name="warehouse_agent",
+    model="openai/gpt-6.1-terra",
+    tools=[
+        SnowflakeQuery(database="ANALYTICS", schema_name="PUBLIC"),
+        SnowflakeListTables(database="ANALYTICS"),
+    ],
+)
+```
+
+Each value resolves tool field → `Integration("snowflake")` → env: `SNOWFLAKE_ACCOUNT`, `SNOWFLAKE_USER`, `SNOWFLAKE_PRIVATE_KEY` or `SNOWFLAKE_PRIVATE_KEY_PATH`, `SNOWFLAKE_PRIVATE_KEY_PASSPHRASE`, `SNOWFLAKE_TOKEN`, and `SNOWFLAKE_PAT`, plus optional `SNOWFLAKE_HOST` (PrivateLink), `SNOWFLAKE_WAREHOUSE`, `SNOWFLAKE_DATABASE`, `SNOWFLAKE_SCHEMA`, and `SNOWFLAKE_ROLE`. The schema tool field is `schema_name`. Auth precedence is OAuth token → PAT → key pair. Use `?` bindings.
+
+<Warning>
+The Snowflake role is the real permission boundary. `SnowflakeQuery`'s read-only check is only a guardrail. Put write tools (`SnowflakeExecute`, `SnowflakeInsertRows`) behind `requires_approval`. See [Approval gates](/human-in-the-loop/approval-gates).
+</Warning>
+
+To use a [Snowflake-managed MCP server](https://docs.snowflake.com/en/user-guide/snowflake-cortex/cortex-agents-mcp) (Cortex Search, Cortex Analyst, custom tools) with the same credentials, pass `SnowflakeAuth` as the `MCPServer`'s `auth`. It refreshes key-pair tokens before they expire, so long sessions keep working.
+
+```python
+from timbal.core import MCPServer
+from timbal.tools.snowflake import SnowflakeAuth
+
+snowflake_mcp = MCPServer(
+    name="snowflake",
+    transport="http",
+    url="https://myorg-myaccount.snowflakecomputing.com/api/v2/databases/ANALYTICS/schemas/PUBLIC/mcp-servers/ANALYST",
+    auth=SnowflakeAuth(),
+)
+```
+
+For resumable calls through Snowflake MCP in 3.0, use one server and auth instance per account and user.
+With an opaque OAuth token or programmatic access token, supply the stable Snowflake user from a trusted
+credential mapping, for example through `SnowflakeAuth(user=...)` or `SNOWFLAKE_USER`. The SDK cannot
+verify the owner of an opaque token from the token alone. Verify that mapping when credentials refresh.
+
+If the account, host, user or authentication method changes, create a new server and auth instance
+and request a fresh decision. Never let a caller supply a different user's identity on resume.
 
 ## Agent as a Tool
 
@@ -179,7 +305,7 @@ def calculate_cost(days: int, hotel_rate: float, flights: float = 0) -> float:
 pricing_agent = Agent(
     name="pricing_calculator",
     description="Calculate travel costs",  # Tool description for other agents
-    model="openai/gpt-4o-mini",
+    model="openai/gpt-6.1-terra",
     system_prompt="Answer only with the price. Any text",
     tools=[calculate_cost]
 )
@@ -187,7 +313,7 @@ pricing_agent = Agent(
 # Main travel agent
 travel_agent = Agent(
     name="travel_assistant", 
-    model="openai/gpt-4o",
+    model="openai/gpt-6.1-terra",
     system_prompt="Help plan trips and provide travel advice.",
     tools=[pricing_agent]
 )
@@ -202,6 +328,12 @@ travel_agent = Agent(
 Some tool results are durable context the model must keep referencing (loaded policy docs, skill guidance). Opt in with `pin_result=True` — [memory compaction](/agents/memory-compaction) never drops or truncates those results, and [tool result offloading](/agents/memory-compaction#tool-result-offloading) skips them too:
 
 ```python
+from timbal import Tool
+
+def load_policy() -> str:
+    """Load the durable policy document."""
+    return "policy"
+
 Tool(
     handler=load_policy,
     pin_result=True,  # survive compaction for the life of the conversation
@@ -210,12 +342,37 @@ Tool(
 
 The built-in `read_skill` tool sets this automatically. See [Pinned results](/agents/memory-compaction#pinned-results).
 
+### Voice interruption mode
+
+On a voice call, `interruption_mode` chooses whether the caller can barge in around this tool. The default is `allow`. `disable_during_tool` and `disable_during_tool_and_turn` both let the tool finish without barge-in, and `disable_during_tool_and_turn` also plays the reply that follows in full. Words the caller says meanwhile are kept for the next turn. The same field exists on an agent or workflow you pass in `tools`. See [Keep a tool from being cut off](/voice/tools#keep-a-tool-from-being-cut-off).
+
+```python
+from timbal import Tool
+
+
+def confirm_payment(order_id: str) -> str:
+    """Confirm a payment."""
+    return order_id
+
+
+Tool(handler=confirm_payment, interruption_mode="disable_during_tool")
+```
+
 ### Limiting oversized results
 
 When a tool can return huge payloads, set a per-tool size limit. Results over the threshold are spilled to a store (or truncated) **once, when produced**, before they enter memory:
 
 ```python
+from timbal import Tool
 from timbal.core import ToolResultLimit, Truncate
+
+def run_tests() -> str:
+    """Run the test suite."""
+    return "ok"
+
+def load_policy() -> str:
+    """Load the durable policy document."""
+    return "policy"
 
 Tool(
     handler=run_tests,
@@ -253,7 +410,7 @@ from timbal.core import MCPServer
 
 agent = Agent(
     name="my_agent",
-    model="openai/gpt-4o-mini",
+    model="openai/gpt-6.1-terra",
     tools=[
         MCPServer(
             name="filesystem",
@@ -265,7 +422,7 @@ agent = Agent(
 )
 ```
 
-The server's tools are discovered at runtime and offered to the LLM alongside your other tools. See [MCP Servers](/agents/mcp) for transports, authentication, result handling, and connection lifecycle.
+The server's tools are discovered at runtime and offered to the LLM alongside your other tools. Set `defer_loading=True` to keep every tool on that server out of the prompt until [tool search](#tool-search) loads it. See [MCP Servers](/agents/mcp) for transports, authentication, result handling, and connection lifecycle.
 
 ## Dynamic Tools
 
@@ -293,6 +450,7 @@ See [Dynamic Agents](/agents/dynamic#dynamic-tools) for implementation details a
 - **Performance**: Concurrent execution and optimized patterns
 - **Robustness**: Improved error handling and tracing
 - **Tool Sets**: Dynamic tool resolution
+- **Tool search**: Large catalogs stay out of the prompt until the model searches for them
 - **MCP Servers**: Any Model Context Protocol server as a tool source — see [MCP Servers](/agents/mcp)
 - **Commands**: Slash-command shortcuts for direct tool invocation — see [Commands](/agents/commands)
 - **Result limits & pinning**: Keep oversized or durable tool output under control — see [Memory Compaction](/agents/memory-compaction)

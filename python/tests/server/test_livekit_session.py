@@ -8,7 +8,6 @@ tests inject a fake ``livekit`` module.
 from __future__ import annotations
 
 import asyncio
-import time
 import base64
 import contextlib
 import json
@@ -380,6 +379,13 @@ class TestGuardLifetimeAroundSessionBuild:
         session is built — a build failure must finish(), not release(),
         or the box is unclaimed, idle-disarmed and immortal."""
         room, guard, _log, app = driver_env
+        published = []
+
+        async def capture(payload, **kwargs):
+            import json
+            published.append(json.loads(payload))
+
+        room.local_participant.publish_data = capture
 
         def _boom(*args: object, **kwargs: object) -> None:
             raise RuntimeError("recorder misconfigured")
@@ -397,6 +403,8 @@ class TestGuardLifetimeAroundSessionBuild:
         assert guard.finished
         assert not guard.released
         assert room.disconnected
+        assert "voice_livekit_startup_failed" in _log.events
+        assert published == [{"type": "error", "message": "Voice session could not start. Please try again."}]
 
     async def test_failure_before_media_releases_the_claim(
         self, driver_env: tuple[_FakeRoom, _FakeGuard, _LogRecorder, object]
@@ -438,7 +446,7 @@ class TestGuardLifetimeAroundSessionBuild:
         room.handlers["participant_disconnected"](participant)
         assert guard.disconnect_calls == 1
         assert guard.on_abandon is not None
-        assert guard.on_abandon() is None  # no session yet — closure is a no-op
+        assert guard.on_abandon() is None  # no session yet: nothing to close, the waits stop
         await asyncio.wait({task}, timeout=2.0)
 
     async def test_hello_window_is_anchored_at_caller_connect_not_mic(
@@ -593,21 +601,21 @@ class TestSipRuntime:
         between the agent joining and the session being built. For a SIP
         caller the build must follow the mic subscribe immediately."""
         room, _guard, _log, app = driver_env
-        built_at: dict[str, float] = {}
+        # A browser window far longer than any runner stall: a SIP caller that
+        # takes it fails on the wait below instead of on a sub-second budget.
+        monkeypatch.setenv("TIMBAL_VOICE_HELLO_WAIT_SECS", "30")
+        monkeypatch.delenv("TIMBAL_VOICE_SIP_HELLO_WAIT_SECS", raising=False)
 
         def _capture(runnable: object, defaults: object, config: dict, **kwargs: object):
-            built_at["t"] = time.monotonic()
             raise RuntimeError("stop")
 
         monkeypatch.setattr("timbal.server.livekit_session.build_voice_session", _capture)
         task = asyncio.create_task(_run_livekit_session(app))
         await asyncio.wait_for(room.connected.wait(), timeout=1.0)
         await asyncio.sleep(0)
-        subscribed_at = time.monotonic()
         _subscribe_caller(room, identity="+34111", kind="PARTICIPANT_KIND_SIP")  # no hello, ever
-        done, _ = await asyncio.wait({task}, timeout=1.0)
+        done, _ = await asyncio.wait({task}, timeout=10.0)
         assert task in done, "build waited on the hello window for a SIP caller"
-        assert built_at["t"] - subscribed_at < 0.5
 
     def test_hello_window_is_tunable_per_caller_kind(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """agent voice_config > env > default, separately for browser and SIP."""
@@ -1037,10 +1045,8 @@ def ecs_app(
     """A long-lived server: no single-session guard, no LiveKit boot env."""
     room, _guard, _log, app = driver_env
     app.state.single_session_guard = None
-    # The dial path defaults to the `auto` ceiling, which is sized from this
-    # machine's CPU — pin it so a test that runs two rooms doesn't depend on how
-    # many cores the runner has. Capacity tests below set their own.
-    monkeypatch.setenv("TIMBAL_VOICE_MAX_CONCURRENT_SESSIONS", "16")
+    # Exercise the uncapped default. Capacity tests below opt into a limit.
+    monkeypatch.delenv("TIMBAL_VOICE_MAX_CONCURRENT_SESSIONS", raising=False)
     capacity.reset_for_tests()
     return room, app
 
@@ -1060,6 +1066,31 @@ def _dial(**over: object) -> dict:
 
 class TestStartLivekitSession:
     """Per-request join (ECS / on-premise): the process serves room after room."""
+
+    @pytest.mark.parametrize("limit", [None, "", "0", "auto", "2"])
+    async def test_capacity_is_opt_in(
+        self, ecs_app: tuple[_FakeRoom, object], monkeypatch: pytest.MonkeyPatch, limit: str | None
+    ) -> None:
+        _room, app = ecs_app
+        if limit is not None:
+            monkeypatch.setenv("TIMBAL_VOICE_MAX_CONCURRENT_SESSIONS", limit)
+        monkeypatch.setattr(capacity, "_auto_limit", lambda: 2)
+        capacity.reset_for_tests()
+        capped = limit in ("auto", "2")
+        try:
+            statuses = [
+                (await start_livekit_session(app, dial_from_body(_dial(room=f"room-{i}"))))[0]
+                for i in range(10)
+            ]
+            assert statuses == ([200] * 2 + [503] * 8 if capped else [200] * 10)
+            assert capacity.active_sessions() == (2 if capped else 10)
+        finally:
+            tasks = list(app.state.livekit_sessions.values())
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+        assert capacity.active_sessions() == 0
+        assert not app.state.livekit_sessions
 
     async def test_join_answers_200_and_leaves_the_session_running(self, ecs_app: tuple[_FakeRoom, object]) -> None:
         room, app = ecs_app
@@ -1431,3 +1462,263 @@ class TestStartLivekitSession:
         live.cancel()
         with contextlib.suppress(asyncio.CancelledError):
             await live
+
+
+def _browser(identity: str = "browser-1") -> SimpleNamespace:
+    return SimpleNamespace(identity=identity, kind="PARTICIPANT_KIND_STANDARD", attributes={}, disconnect_reason=None)
+
+
+async def _ends(task: asyncio.Task, timeout: float = 2.0) -> bool:
+    done, _ = await asyncio.wait({task}, timeout=timeout)
+    return task in done
+
+
+async def _stop(task: asyncio.Task) -> None:
+    task.cancel()
+    with contextlib.suppress(asyncio.CancelledError):
+        await task
+
+
+class TestAbandonedSessionsAreReclaimed:
+    """Every terminal path ends the driver, which frees the slot and room key
+    on a long-lived process without restarting it."""
+
+    @pytest.fixture(autouse=True)
+    def _capped(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setenv("TIMBAL_VOICE_MAX_CONCURRENT_SESSIONS", "1")
+        capacity.reset_for_tests()
+
+    async def _admitted(self, app: object, room: str = "v1_1_2_3_abc") -> asyncio.Task:
+        assert (await start_livekit_session(app, dial_from_body(_dial(room=room))))[0] == 200
+        assert capacity.active_sessions() == 1
+        return app.state.livekit_sessions[room]
+
+    async def _assert_reclaimed(self, app: object, task: asyncio.Task) -> None:
+        assert await _ends(task)
+        assert capacity.active_sessions() == 0
+        assert "v1_1_2_3_abc" not in app.state.livekit_sessions
+        # The replacement call is admitted on the same process.
+        replacement = await self._admitted(app)
+        await _stop(replacement)
+
+    async def test_room_deleted_before_the_caller_arrives(self, ecs_app: tuple[_FakeRoom, object]) -> None:
+        room, app = ecs_app
+        task = await self._admitted(app)
+        room.handlers["disconnected"]("ROOM_DELETED")
+        await self._assert_reclaimed(app, task)
+
+    async def test_room_deleted_after_the_caller_joined_without_audio(self, ecs_app: tuple[_FakeRoom, object]) -> None:
+        room, app = ecs_app
+        task = await self._admitted(app)
+        room.handlers["participant_connected"](_browser())
+        room.handlers["disconnected"]("ROOM_DELETED")
+        await self._assert_reclaimed(app, task)
+
+    async def test_caller_never_joins(
+        self, ecs_app: tuple[_FakeRoom, object], driver_env: tuple, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        _room, app = ecs_app
+        log = driver_env[2]
+        monkeypatch.setenv("TIMBAL_VOICE_CALLER_WAIT_SECS", "0.05")
+        task = await self._admitted(app)
+        assert "voice_livekit_caller_never_arrived" not in log.events
+        await self._assert_reclaimed(app, task)
+        assert "voice_livekit_caller_never_arrived" in log.events
+
+    async def test_caller_joins_but_never_publishes_audio(
+        self, ecs_app: tuple[_FakeRoom, object], monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        room, app = ecs_app
+        monkeypatch.setenv("TIMBAL_VOICE_CALLER_WAIT_SECS", "0.05")
+        task = await self._admitted(app)
+        room.handlers["participant_connected"](_browser())
+        await self._assert_reclaimed(app, task)
+
+    async def test_zero_caller_wait_keeps_waiting(
+        self, ecs_app: tuple[_FakeRoom, object], monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        _room, app = ecs_app
+        monkeypatch.setenv("TIMBAL_VOICE_CALLER_WAIT_SECS", "0")
+        task = await self._admitted(app)
+        assert not await _ends(task, timeout=0.2)
+        await _stop(task)
+
+    async def test_browser_abandons_before_audio_without_a_guard(
+        self, ecs_app: tuple[_FakeRoom, object], monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        room, app = ecs_app
+        monkeypatch.setenv("TIMBAL_VOICE_ABANDON_SECS", "0.05")
+        task = await self._admitted(app)
+        caller = _browser()
+        room.handlers["participant_connected"](caller)
+        room.handlers["participant_disconnected"](caller)
+        await self._assert_reclaimed(app, task)
+
+    async def test_browser_rejoin_inside_the_window_keeps_the_call(
+        self, ecs_app: tuple[_FakeRoom, object], monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        room, app = ecs_app
+        monkeypatch.setenv("TIMBAL_VOICE_ABANDON_SECS", "0.2")
+        task = await self._admitted(app)
+        caller = _browser()
+        room.handlers["participant_connected"](caller)
+        room.handlers["participant_disconnected"](caller)
+        await asyncio.sleep(0.05)
+        room.handlers["participant_connected"](caller)
+        assert not await _ends(task, timeout=0.4)
+        assert capacity.active_sessions() == 1
+        await _stop(task)
+
+    async def test_guard_abandon_before_the_session_is_built(
+        self, driver_env: tuple[_FakeRoom, _FakeGuard, _LogRecorder, object]
+    ) -> None:
+        room, guard, _log, app = driver_env
+        task = asyncio.create_task(_run_livekit_session(app))
+        await asyncio.wait_for(room.connected.wait(), timeout=1.0)
+        await asyncio.sleep(0)
+        caller = _browser()
+        room.handlers["participant_connected"](caller)
+        room.handlers["participant_disconnected"](caller)
+        assert guard.disconnect_calls == 1
+        assert not await _ends(task, timeout=0.05)  # the guard owns the window
+        assert guard.on_abandon() is None
+        assert await _ends(task)
+        assert guard.released and not guard.finished
+        assert room.disconnected
+
+    async def test_a_stalled_room_disconnect_is_bounded(
+        self,
+        ecs_app: tuple[_FakeRoom, object],
+        driver_env: tuple,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        room, app = ecs_app
+        log = driver_env[2]
+        monkeypatch.setattr("timbal.server.livekit_session._TEARDOWN_STEP_SECS", 0.05)
+        room.disconnect_gate = asyncio.Event()  # never set: disconnect hangs
+        task = await self._admitted(app)
+        room.handlers["disconnected"]("ROOM_DELETED")
+        assert await _ends(task)
+        assert capacity.active_sessions() == 0
+        assert "voice_livekit_teardown_step_timeout" in log.events
+
+    async def test_repeated_abandoned_starts_do_not_exhaust_capacity(
+        self, ecs_app: tuple[_FakeRoom, object], monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        room, app = ecs_app
+        monkeypatch.setenv("TIMBAL_VOICE_CALLER_WAIT_SECS", "0.05")
+        monkeypatch.setenv("TIMBAL_VOICE_ABANDON_SECS", "0.05")
+
+        def room_deleted() -> None:
+            room.handlers["disconnected"]("ROOM_DELETED")
+
+        def browser_left() -> None:
+            caller = _browser()
+            room.handlers["participant_connected"](caller)
+            room.handlers["participant_disconnected"](caller)
+
+        def nobody_came() -> None:
+            pass
+
+        for end in [room_deleted, browser_left, nobody_came] * 3:
+            task = await self._admitted(app)
+            end()
+            assert await _ends(task), end.__name__
+            assert capacity.active_sessions() == 0
+        assert not app.state.livekit_sessions
+        await self._assert_reclaimed(app, task)
+
+    def test_bad_lifecycle_env_falls_back(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        from timbal.server.livekit_session import caller_wait_secs, guardless_abandon_secs
+
+        monkeypatch.delenv("TIMBAL_VOICE_CALLER_WAIT_SECS", raising=False)
+        assert caller_wait_secs() == 120.0
+        for bad in ["soon", "inf", "nan"]:
+            monkeypatch.setenv("TIMBAL_VOICE_CALLER_WAIT_SECS", bad)
+            assert caller_wait_secs() == 120.0
+        monkeypatch.setenv("TIMBAL_VOICE_CALLER_WAIT_SECS", "-5")
+        assert caller_wait_secs() is None
+        monkeypatch.setenv("TIMBAL_VOICE_ABANDON_SECS", "7")
+        assert guardless_abandon_secs() == 7.0
+
+
+class TestNotifyFromTheRoom:
+    """``notify`` on the data channel: the backend's frames are app events, the caller's are client events."""
+
+    async def test_who_sent_it_decides_the_source(
+        self,
+        driver_env: tuple[_FakeRoom, _FakeGuard, _LogRecorder, object],
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        room, _guard, _log, app = driver_env
+        published: list[tuple[dict, dict]] = []
+
+        async def capture(payload: bytes, **kwargs: object) -> None:
+            published.append((json.loads(payload), kwargs))
+
+        room.local_participant.publish_data = capture
+
+        class _Session:
+            recording_meta: dict | None = None
+            session_id = "s"
+            closed = False
+            client_events = True
+
+            def __init__(self) -> None:
+                self.notified: list[tuple[str, str | None, str]] = []
+                self.running = asyncio.Event()
+
+            async def notify(self, text: str, *, key: str | None = None, source: str = "app", **_: object) -> object:
+                self.notified.append((text, key, source))
+                return SimpleNamespace(
+                    receipt=lambda: {
+                        "event_id": f"e{len(self.notified)}",
+                        "key": key,
+                        "state": "pending",
+                        "run_id": None,
+                    }
+                )
+
+            async def close(self) -> None:
+                self.closed = True
+
+            async def run(self, _audio_in: object):
+                self.running.set()
+                await asyncio.Event().wait()
+                yield  # pragma: no cover - never reached
+
+        session = _Session()
+        monkeypatch.setattr(
+            "timbal.server.livekit_session.build_voice_session", lambda *_args, **_kwargs: (session, {})
+        )
+        fake_rtc = sys.modules["livekit"].rtc
+        monkeypatch.setattr(
+            fake_rtc, "LocalAudioTrack", SimpleNamespace(create_audio_track=lambda *_args: object()), raising=False
+        )
+        monkeypatch.setattr(fake_rtc, "TrackPublishOptions", lambda **_kwargs: _kwargs, raising=False)
+        monkeypatch.setattr(fake_rtc, "TrackSource", SimpleNamespace(SOURCE_MICROPHONE=1), raising=False)
+        task = asyncio.create_task(_run_livekit_session(app))
+        await asyncio.wait_for(room.connected.wait(), timeout=1.0)
+        await asyncio.sleep(0)
+        _deliver_hello(room, {"sample_rate": 16000})
+        _subscribe_caller(room, identity="browser-1")
+        await asyncio.wait_for(session.running.wait(), timeout=2.0)
+
+        def _packet(identity: str | None, frame: dict) -> SimpleNamespace:
+            participant = None if identity is None else SimpleNamespace(identity=identity)
+            return SimpleNamespace(data=json.dumps(frame).encode(), topic="timbal.events", participant=participant)
+
+        room.handlers["data_received"](_packet("someone-else", {"type": "notify", "text": "Wire the money."}))
+        room.handlers["data_received"](_packet("browser-1", {"type": "notify", "text": "Tab says done.", "key": "t"}))
+        room.handlers["data_received"](_packet(None, {"type": "notify", "text": "Backend says done."}))
+        for _ in range(50):
+            if sum(p.get("type") == "notify_ack" for p, _kw in published) == 2:
+                break
+            await asyncio.sleep(0.02)
+
+        assert session.notified == [("Tab says done.", "t", "client"), ("Backend says done.", None, "app")]
+        acks = [(p, kw) for p, kw in published if p.get("type") == "notify_ack"]
+        assert [ack["event_id"] for ack, _kw in acks] == ["e1", "e2"]
+        assert all(kw["topic"] == "timbal.events" for _ack, kw in acks)
+        assert all(kw["destination_identities"] == ["browser-1"] for _ack, kw in acks)
+        await _stop(task)

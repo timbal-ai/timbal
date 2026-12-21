@@ -47,7 +47,7 @@ def _run_context_with_config(cfg: PlatformConfig | None = None) -> RunContext:
 
 
 @pytest.fixture(autouse=True)
-def _isolated_env(monkeypatch):
+def _isolated_env(monkeypatch, tmp_path):
     """Strip all relevant env vars and reset the run-context before each test."""
     for var in (
         "TIMBAL_PROJECT_ENV_ID",
@@ -58,6 +58,11 @@ def _isolated_env(monkeypatch):
         "TIMBAL_START_WORKFORCE",
         "TIMBAL_WORKFORCE",
         "TIMBAL_API_KEY",
+        "TIMBAL_API_TOKEN",
+        "TIMBAL_APP_ID",
+        "TIMBAL_PROJECT_ID",
+        "TIMBAL_REV",
+        "TIMBAL_PROFILE",
         "TIMBAL_API_HOST",
         "TIMBAL_ORG_ID",
         "TIMBAL_HTTP_TIMEOUT",
@@ -65,6 +70,9 @@ def _isolated_env(monkeypatch):
         "TIMBAL_HTTP_READ_TIMEOUT",
     ):
         monkeypatch.delenv(var, raising=False)
+    # Resolve against an empty config directory, never the developer's credentials.
+    monkeypatch.setattr("timbal.state.config_loader.TIMBAL_CONFIG_DIR", tmp_path)
+    monkeypatch.setattr("timbal.state.config_loader._file_config_cache", {})
     # Reset config-loader cache so RunContext() doesn't pick up a stale hit
     monkeypatch.setattr("timbal.state.config_loader._cached_default_config", None)
     monkeypatch.setattr("timbal.state.config_loader._default_config_resolved", False)
@@ -392,6 +400,35 @@ class TestRequest:
                 with pytest.raises(ConnectionError):
                     await _request("GET", "health", service="api", max_retries=2)
         assert mock_http.request.call_count == 3
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("total_timeout", [None, 30])
+    @pytest.mark.parametrize(
+        ("failure", "raised"),
+        [
+            (_make_http_status_error(503, "Service Unavailable"), PlatformError),
+            (httpx.ReadTimeout("slow"), PlatformError),
+            (httpx.ConnectError("down"), httpx.ConnectError),
+        ],
+    )
+    async def test_backoff_is_not_consulted_after_the_last_attempt(self, failure, raised, total_timeout):
+        """A backoff backed by one delay per retry has none to give for the terminal failure."""
+        delays = [0.0]
+        consulted = []
+
+        def backoff(attempt: int) -> float:
+            consulted.append(attempt)
+            return delays[attempt]
+
+        mock_http = AsyncMock()
+        mock_http.request = AsyncMock(side_effect=failure)
+        with patch("timbal.platform.utils.httpx.AsyncClient", return_value=_mock_httpx_client(mock_http)):
+            with pytest.raises(raised):
+                await _request(
+                    "GET", "health", service="api", max_retries=1, backoff=backoff, total_timeout=total_timeout
+                )
+        assert consulted == [0]
+        assert mock_http.request.call_count == 2
 
     @pytest.mark.asyncio
     async def test_default_timeout_passed_to_client(self):

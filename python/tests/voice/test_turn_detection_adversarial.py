@@ -50,6 +50,9 @@ class TestHesitationAdversarial:
 
         assert _is_hesitation_only("Uh...")
         assert _is_hesitation_only("Um, uh...")
+        assert _is_hesitation_only("Eee...")
+        assert _is_hesitation_only("Emm, eeh")
+        assert not _is_hesitation_only("Este.")  # Spanish "this one", an answer
         assert not _is_hesitation_only("Uh, tell me a story")
         assert not _is_hesitation_only("no")
         assert not _is_hesitation_only("Sí")
@@ -306,10 +309,10 @@ class TestHoldSessionRaces:
             # cancelling the timer at commit-start, expiry starts a fragment turn
             # mid-decision and we get two user entries.
             for _ in range(80):
-                if session._held_user_text:
+                if session._caller.held_text:
                     break
                 await asyncio.sleep(0.01)
-            assert session._held_user_text, "hold never armed"
+            assert session._caller.held_text, "hold never armed"
             await stt.inject(TranscriptEvent(type="committed", text="about the weather in Paris tomorrow please"))
             for _ in range(100):
                 if sum(1 for e in events if getattr(e, "type", None) == "agent_text_done") >= 1:
@@ -356,7 +359,7 @@ class TestHoldSessionRaces:
                 await asyncio.sleep(0.01)
             await stt.inject(TranscriptEvent(type="committed", text="I was thinking about"))
             for _ in range(50):
-                if session._held_user_text:
+                if session._caller.held_text:
                     break
                 await asyncio.sleep(0.01)
             await stt.inject(TranscriptEvent(type="committed", text="Uh..."))
@@ -416,7 +419,7 @@ class TestHoldSessionRaces:
                 await asyncio.sleep(0.01)
             await stt.inject(TranscriptEvent(type="committed", text="I was thinking about"))
             for _ in range(50):
-                if session._held_user_text:
+                if session._caller.held_text:
                     break
                 await asyncio.sleep(0.01)
             # Speak for ~0.5s with partials every 0.1s (past the 0.08s hold).

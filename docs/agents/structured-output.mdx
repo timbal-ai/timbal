@@ -42,14 +42,14 @@ class Recipe(BaseModel):
 
 agent = Agent(
     name="chef_agent",
-    model="openai/gpt-4o-mini",
+    model="openai/gpt-6.1-terra",
     output_model=Recipe,
 )
 
 result = await agent(prompt="I want to make lasagna").collect()
-recipe: Recipe = result.output
-
-print(recipe.total_time)       # float
+recipe = result.output  # a Recipe, not a Message
+print(type(recipe).__name__)
+print(recipe.total_time)
 print(recipe.ingredients[0].name)
 ```
 
@@ -62,9 +62,23 @@ If the model returns JSON that fails validation, the agent feeds the error back 
 Pass extra validation context with `output_model_context` when your model's validators need runtime data:
 
 ```python
+from pydantic import BaseModel, Field
+
+from timbal import Agent
+
+class Ingredient(BaseModel):
+    name: str = Field(..., description="Name of the ingredient")
+    amount: float = Field(..., description="Amount of the ingredient")
+    unit: str = Field(..., description="Unit of the ingredient")
+
+class Recipe(BaseModel):
+    ingredients: list[Ingredient] = Field(..., description="List of ingredients")
+    total_time: float = Field(..., description="Total time in minutes")
+    steps: list[str] = Field(..., description="Steps to follow")
+
 agent = Agent(
     name="chef_agent",
-    model="openai/gpt-4o-mini",
+    model="openai/gpt-6.1-terra",
     output_model=Recipe,
     output_model_context={"locale": "en-US"},
 )

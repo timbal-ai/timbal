@@ -9,14 +9,26 @@ from timbal.state import set_run_context
 from timbal.state.context import RunContext
 
 NEW_MODEL_IDS = [
+    "google/gemini-4-argon",
+    "anthropic/claude-haiku-5-5",
+    "anthropic/claude-sonnet-5-5",
+    "anthropic/claude-opus-5-5",
+    "xai/grok-4.7",
     "xai/grok-4.6",
     "xai/grok-4.5",
     "xai/grok-4.3",
     "fireworks/accounts/fireworks/models/minimax-m3",
-    "fireworks/accounts/fireworks/models/qwen3p8-max",
+    "togetherai/Qwen/Qwen3.8-2.4T-A95B",
     "fireworks/accounts/fireworks/models/deepseek-v4-flash-0731",
     "fireworks/accounts/fireworks/models/kimi-k2p7-code",
+    "anthropic/claude-fable-5-2",
+    "openai/gpt-6.2-astra",
+    "openai/gpt-6.2-sol",
     "openai/gpt-6-astra",
+    "openai/gpt-6.1-sol",
+    "openai/gpt-6.1-terra",
+    "openai/gpt-6-sol",
+    "openai/gpt-6-luna",
     "openai/gpt-5.6-sol",
     "openai/gpt-5.6-terra",
     "openai/gpt-5.6-luna",
@@ -76,6 +88,51 @@ async def _empty_async_stream():
     yield
 
 
+@pytest.mark.parametrize("effort", ["low", "medium", "high"])
+async def test_argon_uses_google_chat_route(effort):
+    from pydantic import BaseModel
+    from timbal.core.llm import _llm_router
+    from timbal.core.llm.registry import _PROVIDERS
+    from timbal.types.content import TextContent
+    from timbal.types.message import Message
+
+    class Answer(BaseModel):
+        answer: str
+
+    captured = {}
+
+    async def stream():
+        yield {"choices": []}
+
+    async def fake_create(**kwargs):
+        captured.update(kwargs)
+        return stream()
+
+    client = MagicMock()
+    client.chat.completions.create = fake_create
+    _make_run_context()
+    with patch("timbal.core.llm.clients._get_client", return_value=client) as get_client:
+        with patch.dict(os.environ, {"GEMINI_API_KEY": "test-key"}):
+            async for _ in _llm_router(
+                model="google/gemini-4-argon",
+                messages=[Message(role="user", content=[TextContent(text="Reply with ok")])],
+                max_tokens=32768,
+                output_model=Answer,
+                provider_params={"reasoning_effort": effort},
+            ):
+                pass
+
+    assert captured["model"] == "gemini-4-argon"
+    assert captured["max_completion_tokens"] == 32768
+    assert captured["reasoning_effort"] == effort
+    assert captured["response_format"]["type"] == "json_schema"
+    assert captured["stream"] is True
+    assert captured["stream_options"] == {"include_usage": True}
+    assert "temperature" not in captured
+    assert get_context_window("google/gemini-4-argon") == 1048576
+    assert _PROVIDERS["google"].default_base_url in str(get_client.call_args)
+
+
 class TestXaiRouterDispatch:
     def _make_mock_client_and_capturer(self):
         captured_kwargs = {}
@@ -91,6 +148,7 @@ class TestXaiRouterDispatch:
     @pytest.mark.parametrize(
         "model_id,api_name",
         [
+            ("xai/grok-4.7", "grok-4.7"),
             ("xai/grok-4.6", "grok-4.6"),
             ("xai/grok-4.5", "grok-4.5"),
             ("xai/grok-4.3", "grok-4.3"),
@@ -201,3 +259,38 @@ class TestMoonshotRouterDispatch:
         assert captured_kwargs.get("model") == api_name
         assert captured_kwargs.get("max_completion_tokens") == 16
         assert captured_kwargs.get("reasoning_effort") == "max"
+
+
+class TestHaiku55RouterDispatch:
+    @pytest.mark.asyncio
+    async def test_haiku_55_uses_messages_with_effort_and_automatic_caching(self):
+        from anthropic.types import RawMessageStopEvent
+        from timbal.core.llm import _llm_router
+
+        _make_run_context()
+        captured = {}
+
+        async def response_stream():
+            yield RawMessageStopEvent(type="message_stop")
+
+        async def fake_create(**kwargs):
+            captured.update(kwargs)
+            return response_stream()
+
+        client = MagicMock()
+        client.messages.create = fake_create
+        with patch("timbal.core.llm.clients._get_client", return_value=client):
+            with patch.dict(os.environ, {"ANTHROPIC_API_KEY": "key"}):
+                async for _ in _llm_router(
+                    model="anthropic/claude-haiku-5-5",
+                    max_tokens=4096,
+                    provider_params={"output_config": {"effort": "medium"}},
+                ):
+                    pass
+
+        assert captured["model"] == "claude-haiku-5-5"
+        assert captured["max_tokens"] == 4096
+        assert captured["cache_control"] == {"type": "ephemeral"}
+        assert captured["output_config"] == {"effort": "medium"}
+        assert "temperature" not in captured
+        assert get_context_window("anthropic/claude-haiku-5-5") == 1_000_000

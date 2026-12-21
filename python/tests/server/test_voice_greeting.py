@@ -37,6 +37,7 @@ from timbal.voice import (
     VoiceSession,
     VoiceSessionEvent,
 )
+from timbal.voice.playback import BufferedPlaybackTracker
 
 from .test_voice_ws import _collect_ws_messages, _make_stt_class, _make_tts_class
 from .voice_env import VOICE_ENV_KEYS
@@ -119,6 +120,27 @@ class _PacedTTS(TextToSpeech):
             yield self.marker(text) * self.chunk_bytes
 
 
+def _spy_on_resolved_voice_prompts(monkeypatch: pytest.MonkeyPatch) -> list[str | None]:
+    """Record the prompt a voice turn actually sends, after the cache split.
+
+    The greeting note lives in the dynamic suffix (:meth:`VoiceSession.prompt_for_turn`),
+    not in the ``system_prompt`` kwarg. The kwarg stays unset so the static prefix
+    can cache.
+    """
+    from timbal.core.llm.prompt_cache import system_prompt_text
+
+    seen: list[str | None] = []
+    original = Agent._voice_system_prompt
+
+    def spy(self: Agent, system_prompt: Any) -> Any:
+        result = original(self, system_prompt)
+        seen.append(system_prompt_text(result))
+        return result
+
+    monkeypatch.setattr(Agent, "_voice_system_prompt", spy)
+    return seen
+
+
 def _spy_on_system_prompts(monkeypatch: pytest.MonkeyPatch) -> list[str | None]:
     """Record the ``system_prompt`` kwarg every agent run is invoked with.
 
@@ -144,6 +166,7 @@ def _make_session(
     tts: TextToSpeech | None = None,
     model: Any = None,
     system_prompt: str | None = SYSTEM_PROMPT,
+    playback_tracker: BufferedPlaybackTracker | None = None,
 ) -> VoiceSession:
     agent = Agent(
         name="voice_test",
@@ -157,6 +180,7 @@ def _make_session(
         tts or _make_tts_class()(),
         turn_detector="heuristic",
         greeting=greeting,
+        playback_tracker=playback_tracker,
     )
 
 
@@ -262,6 +286,24 @@ class TestGreetingConfig:
         with pytest.raises(ValidationError):
             VoiceConfig(greeting={"delay_ms": 500})
 
+    def test_cleared_block_means_no_greeting(self) -> None:
+        """A form that empties the greeting field emits ``{"text": ""}``. That
+        is ``""`` spelled as a dict — no opener — not a boot failure. Seen live:
+        a Studio publish wrote it and every inbound call rang into the void."""
+        assert VoiceConfig(greeting={"text": ""}).greeting is None
+        assert VoiceConfig(greeting={"text": "   "}).greeting is None
+        assert VoiceConfig(greeting={"text": None}).greeting is None
+        assert VoiceConfig(greeting={"text": "", "instructions": ""}).greeting is None
+        # Blank text but the form kept its knobs: still "cleared".
+        assert VoiceConfig(greeting={"text": "", "delay_ms": 800}).greeting is None
+        assert VoiceConfig(outbound_greeting={"text": ""}).outbound_greeting is None
+        # One blank, one set → the set one wins, as before.
+        cfg = VoiceConfig(greeting={"text": "", "instructions": "greet them"})
+        assert cfg.greeting is not None and cfg.greeting.instructions == "greet them"
+        # No speech key at all is still a typo.
+        with pytest.raises(ValidationError):
+            VoiceConfig(greeting={"interruptible": True})
+
     def test_session_coerces_bare_string(self) -> None:
         session = _make_session(greeting=GREETING)
         assert isinstance(session.greeting, GreetingConfig)
@@ -347,9 +389,7 @@ class TestClientGreetingOverrides:
         """End to end over the two hops a TeXML ``<Parameter>`` actually takes."""
         custom = {"greeting": GREETING, "recording": "/tmp/evil", "bogus": "x"}
         client_config = {
-            k: v
-            for k, v in custom.items()
-            if k in telephony_routes._CONFIG_PARAM_KEYS and isinstance(v, str) and v
+            k: v for k, v in custom.items() if k in telephony_routes._CONFIG_PARAM_KEYS and isinstance(v, str) and v
         }
         assert client_config == {"greeting": GREETING}
 
@@ -629,9 +669,7 @@ class TestGreetingSpoken:
         def _boom(messages):
             raise RuntimeError("generator down")
 
-        session = _make_session(
-            greeting={"instructions": "say hi", "model": TestModel(handler=_boom)}, stt=stt
-        )
+        session = _make_session(greeting={"instructions": "say hi", "model": TestModel(handler=_boom)}, stt=stt)
         events = await _run(session, stt, settle=0.15)
 
         assert session.transcript == []
@@ -667,15 +705,14 @@ class TestGreetingMemory:
 
         return drive
 
-    async def test_first_turn_prompt_says_do_not_greet_again(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        prompts = _spy_on_system_prompts(monkeypatch)
+    async def test_first_turn_prompt_says_do_not_greet_again(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        prompts = _spy_on_resolved_voice_prompts(monkeypatch)
         stt = _OpenSTT()
         session = _make_session(greeting={"text": GREETING}, stt=stt)
         await _run(session, stt, drive=self._turns(stt, "Yes, hello."))
 
         [prompt] = prompts
+        assert prompt is not None
         assert SYSTEM_PROMPT in prompt  # the agent's own prompt survives intact
         assert GREETING in prompt
         assert "Do not greet" in prompt
@@ -705,11 +742,13 @@ class TestGreetingMemory:
         # Not a filler: fillers are dimmed / excluded from reply text downstream.
         assert all(e.filler is False for e in session.transcript)
 
-    async def test_no_greeting_means_no_prompt_override(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        """Existing behaviour unchanged: the agent resolves its own prompt."""
-        prompts = _spy_on_system_prompts(monkeypatch)
+    async def test_no_greeting_still_sets_reply_language(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """No opener note. The reply-language policy is still on the turn.
+
+        ``language`` is unset here, so the policy matches the latest substantive
+        message and does not pin a language. The agent's own prompt is kept.
+        """
+        prompts = _spy_on_resolved_voice_prompts(monkeypatch)
         stt = _OpenSTT()
         session = _make_session(stt=stt)
 
@@ -721,12 +760,17 @@ class TestGreetingMemory:
         await _run(session, stt, drive=drive)
 
         assert session.greeting is None
-        assert prompts == [None]  # no override at all — Agent.handler resolves it
+        [prompt] = prompts
+        assert SYSTEM_PROMPT in prompt
+        assert "latest substantive message" in prompt
+        assert "Do not greet" not in prompt
+        assert "Reply in English" not in prompt
 
-    async def test_second_turn_has_no_override(self, monkeypatch: pytest.MonkeyPatch) -> None:
+    async def test_second_turn_drops_the_greeting_note(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """Turn two chains through turn one's memory, which carries the note's
-        effect — re-stating it every turn would be dead weight in the prompt."""
-        prompts = _spy_on_system_prompts(monkeypatch)
+        effect — re-stating it every turn would be dead weight. The reply-language
+        policy stays, because it is not in that memory."""
+        prompts = _spy_on_resolved_voice_prompts(monkeypatch)
         stt = _OpenSTT()
         session = _make_session(
             greeting={"text": GREETING},
@@ -736,13 +780,16 @@ class TestGreetingMemory:
         await _run(session, stt, drive=self._turns(stt, "Yes, hello.", "What time was it again?"))
 
         first, second = prompts
-        assert GREETING in first
-        assert second is None
+        assert first is not None and GREETING in first
+        assert "Do not greet" in first
+        assert "latest substantive message" in first
+        # Turn two keeps the static prefix (so it can cache) and drops the note.
+        assert second is not None and "Do not greet" not in second
+        assert GREETING not in second
+        assert "latest substantive message" in second
 
-    async def test_prompt_note_survives_a_callable_system_prompt(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        prompts = _spy_on_system_prompts(monkeypatch)
+    async def test_prompt_note_survives_a_callable_system_prompt(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        prompts = _spy_on_resolved_voice_prompts(monkeypatch)
         stt = _OpenSTT()
 
         def dynamic_prompt() -> str:
@@ -754,14 +801,14 @@ class TestGreetingMemory:
             tools=[],
             system_prompt=dynamic_prompt,
         )
-        session = VoiceSession(
-            agent, stt, _make_tts_class()(), turn_detector="heuristic", greeting=GREETING
-        )
+        session = VoiceSession(agent, stt, _make_tts_class()(), turn_detector="heuristic", greeting=GREETING)
         await _run(session, stt, drive=self._turns(stt, "Yes, hello."))
 
         [prompt] = prompts
+        assert prompt is not None
         assert prompt.startswith("RESOLVED PROMPT")
         assert GREETING in prompt
+        assert "latest substantive message" in prompt
 
 
 # ---------------------------------------------------------------------------
@@ -815,6 +862,7 @@ class TestGreetingInterruptions:
         session = _make_session(greeting={"text": GREETING, "interruptible": True}, tts=tts)
         await session._claim_greeting(GREETING)  # synthesis is instant here
         assert session.transcript[-1].text == GREETING  # recorded in full...
+        said_at = session.transcript[-1].timestamp
 
         await asyncio.sleep(0.2)  # ...of which ~0.2s of 1.0s has played
         await session.interrupt()
@@ -822,11 +870,18 @@ class TestGreetingInterruptions:
         [entry] = session.transcript  # ...then rewritten to the heard prefix
         assert entry.text != GREETING
         assert GREETING.startswith(entry.text)
+        assert entry.timestamp == said_at  # when it was said, not when it was cut off
 
     async def test_unheard_greeting_is_removed_from_the_transcript(self) -> None:
         """Interrupted before a single word landed → it was never said."""
         tts = _PacedTTS(num_chunks=2, every_secs=0.0)
-        session = _make_session(greeting={"text": GREETING, "interruptible": True}, tts=tts)
+        # Playback is estimated from the clock: a frozen one keeps a slow runner from
+        # "playing" a word between the claim and the interrupt.
+        session = _make_session(
+            greeting={"text": GREETING, "interruptible": True},
+            tts=tts,
+            playback_tracker=BufferedPlaybackTracker(bytes_per_second=32_000, clock=lambda: 0.0),
+        )
         await session._claim_greeting(GREETING)
 
         await session.interrupt()
@@ -842,7 +897,7 @@ class TestGreetingInterruptions:
         session._greeting_task = asyncio.create_task(session._greeting_flow())
         await asyncio.sleep(0.12)
         assert session._greeting_speaking is True
-        speak = session._tts_tail
+        speak = session._speech.tail
 
         await asyncio.wait_for(session.close(), timeout=1.0)
         await asyncio.gather(session._greeting_task, speak, return_exceptions=True)
@@ -952,9 +1007,7 @@ class TestGreetingOverWs:
         f"agent = Agent(name='voice_test', model=TestModel(responses=[{REPLY!r}]), tools=[])\n"
     )
 
-    def test_agent_voice_config_greeting_is_spoken_first(
-        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-    ) -> None:
+    def test_agent_voice_config_greeting_is_spoken_first(self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
         body = self._AGENT + f"agent.voice_config = {{'greeting': {GREETING!r}}}\n"
         messages = self._run_ws(monkeypatch, tmp_path, module_body=body, hello={})
 
@@ -962,25 +1015,17 @@ class TestGreetingOverWs:
         transcript = next(m for m in messages if m["type"] == "session_transcript")["entries"]
         assert [e["text"] for e in transcript] == [GREETING, "Yes, hello.", REPLY]
 
-    def test_client_hello_string_override_is_spoken(
-        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-    ) -> None:
+    def test_client_hello_string_override_is_spoken(self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
         """Same shape a telephony ``<Parameter name="greeting">`` arrives in."""
-        messages = self._run_ws(
-            monkeypatch, tmp_path, module_body=self._AGENT, hello={"greeting": GREETING}
-        )
+        messages = self._run_ws(monkeypatch, tmp_path, module_body=self._AGENT, hello={"greeting": GREETING})
         assert [m["text"] for m in messages if m["type"] == "agent_text_done"] == [GREETING, REPLY]
 
-    def test_client_can_switch_off_a_server_greeting(
-        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-    ) -> None:
+    def test_client_can_switch_off_a_server_greeting(self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
         body = self._AGENT + f"agent.voice_config = {{'greeting': {GREETING!r}}}\n"
         messages = self._run_ws(monkeypatch, tmp_path, module_body=body, hello={"greeting": ""})
         assert [m["text"] for m in messages if m["type"] == "agent_text_done"] == [REPLY]
 
-    def test_no_greeting_configured_stays_reactive(
-        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-    ) -> None:
+    def test_no_greeting_configured_stays_reactive(self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
         messages = self._run_ws(monkeypatch, tmp_path, module_body=self._AGENT, hello={})
         assert [m["text"] for m in messages if m["type"] == "agent_text_done"] == [REPLY]
 
@@ -1091,7 +1136,7 @@ class TestGreetingConcurrentTurns:
         assert session._greeting_speaking is True  # the opener kept the wire
         assert session._greeting_holds_interrupt() is True
         # ...and kept the TTS chain, which the torn-down turn had nulled.
-        assert session._tts_tail is speak
+        assert session._speech.tail is speak
 
         session._cancel_turn.clear()
         await session._begin_user_turn("Are you there?", replace_user_entry=False)
@@ -1115,7 +1160,7 @@ class TestGreetingConcurrentTurns:
         await asyncio.sleep(0.05)
 
         session._schedule_tts("A reply that is about to be abandoned.")
-        reply_segment = session._tts_tail
+        reply_segment = session._speech.tail
         assert reply_segment is not speak
         await asyncio.sleep(0.01)
 
@@ -1197,14 +1242,10 @@ class TestGreetingTurnMetrics:
 class TestGreetingPromptNoteAfterBargeIn:
     """The note quotes what the caller *heard*, not what was configured."""
 
-    async def test_note_quotes_only_the_heard_prefix(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        prompts = _spy_on_system_prompts(monkeypatch)
+    async def test_note_quotes_only_the_heard_prefix(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        prompts = _spy_on_resolved_voice_prompts(monkeypatch)
         tts = _PacedTTS(num_chunks=4, every_secs=0.05)
-        session = _make_session(
-            greeting={"text": GREETING, "interruptible": True}, tts=tts
-        )
+        session = _make_session(greeting={"text": GREETING, "interruptible": True}, tts=tts)
         speak = session._claim_greeting(GREETING)
         await asyncio.sleep(0.12)
         await session.interrupt()
@@ -1213,28 +1254,48 @@ class TestGreetingPromptNoteAfterBargeIn:
         heard = session.transcript[-1].text
         assert heard and heard != GREETING
 
-        await session._run_turn("Sorry, who is this?")
+        # interrupt() leaves the cancel flag set. A real next turn clears it
+        # in _begin_user_turn before the agent runs; this test calls _run_turn
+        # directly. The greeting note is applied only while this session is
+        # current, which session.run() would have set.
+        from timbal.voice.session import _current_voice_session
+
+        session._cancel_turn.clear()
+        token = _current_voice_session.set(session)
+        try:
+            await session._run_turn("Sorry, who is this?")
+        finally:
+            _current_voice_session.reset(token)
 
         [prompt] = prompts
+        assert prompt is not None
         assert heard in prompt
         assert GREETING not in prompt  # never claim words that were cut off
 
-    async def test_no_note_when_the_opener_was_never_heard(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
+    async def test_no_note_when_the_opener_was_never_heard(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """Cut before a single word landed → the agent should greet normally."""
-        prompts = _spy_on_system_prompts(monkeypatch)
+        prompts = _spy_on_resolved_voice_prompts(monkeypatch)
         tts = _PacedTTS(num_chunks=2, every_secs=0.0)
         session = _make_session(
-            greeting={"text": GREETING, "interruptible": True}, tts=tts
+            greeting={"text": GREETING, "interruptible": True},
+            tts=tts,
+            # Playback frozen at 0 bytes: "never heard" by construction. With the real clock, the few ms between
+            # the claim and the interrupt on a busy runner already counted as a heard "H".
+            playback_tracker=BufferedPlaybackTracker(bytes_per_second=32_000, clock=lambda: 0.0),
         )
         await session._claim_greeting(GREETING)
         await session.interrupt()
         assert session.transcript == []
 
+        # interrupt() leaves the cancel flag set. A real next turn clears it
+        # before the agent runs; this test calls _run_turn directly.
+        session._cancel_turn.clear()
         await session._run_turn("Hello?")
 
-        assert prompts == [None]
+        [prompt] = prompts
+        assert GREETING not in prompt
+        assert "Do not greet" not in prompt
+        assert "latest substantive message" in prompt
 
 
 # ---------------------------------------------------------------------------
@@ -1378,9 +1439,7 @@ class TestClientCallContext:
         monkeypatch.setenv("TIMBAL_VOICE_ALLOW_CLIENT_CALL_CONTEXT", "1")
         assert voice_routes.client_call_context({"call_context": raw}) == {}
 
-    def test_meta_reports_the_switch_so_the_page_can_hide_the_field(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
+    def test_meta_reports_the_switch_so_the_page_can_hide_the_field(self, monkeypatch: pytest.MonkeyPatch) -> None:
         agent = Agent(name="voice_test", model=TestModel(responses=[REPLY]), tools=[])
         monkeypatch.delenv("TIMBAL_VOICE_ALLOW_CLIENT_CALL_CONTEXT", raising=False)
         assert voice_routes.runnable_meta_for_voice_page(agent, "")["allow_client_call_context"] is False
@@ -1417,9 +1476,7 @@ class TestClientCallContext:
         )
         assert seen["call_context"] == {"rep_id": "R001", "task": "reminder"}
 
-    def test_ws_hello_is_dropped_when_the_door_is_shut(
-        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-    ) -> None:
+    def test_ws_hello_is_dropped_when_the_door_is_shut(self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
         seen: dict[str, Any] = {}
         real = voice_routes.build_voice_session
 

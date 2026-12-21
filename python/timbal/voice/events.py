@@ -31,6 +31,26 @@ class VoiceSessionEvent(BaseModel):
     type: str
 
 
+class VoiceUsageEvent(VoiceSessionEvent):
+    """One provider operation's usage, independent of playback or turn timing.
+
+    ``usage`` preserves the provider's counters (including token breakdowns),
+    never a dollar estimate. ``status=incomplete`` means no authoritative
+    counters arrived; it must not be interpreted as zero cost. Consumers must
+    deduplicate by ``usage_id``. Request/item ids support provider reconciliation.
+    """
+
+    type: Literal["voice_usage"] = "voice_usage"
+    usage_id: str
+    provider: str
+    operation: Literal["stt", "tts"]
+    model: str
+    status: Literal["complete", "incomplete"]
+    usage: dict[str, Any] | None = None
+    request_id: str | None = None
+    item_id: str | None = None
+
+
 class SessionStarted(VoiceSessionEvent):
     type: Literal["session_started"] = "session_started"
 
@@ -47,7 +67,8 @@ class TranscriptPartial(VoiceSessionEvent):
 class TranscriptCommitted(VoiceSessionEvent):
     type: Literal["transcript_committed"] = "transcript_committed"
     text: str
-    # True → rewrite last user bubble (CONTINUE_TURN merge), don't append another.
+    # True → rewrite the last user bubble instead of appending another.
+    # Empty text retracts that bubble (a cancelled early Flux turn).
     replace: bool = False
 
 
@@ -152,6 +173,32 @@ class FillerSpoken(VoiceSessionEvent):
 
     type: Literal["filler"] = "filler"
     text: str
+
+
+class BackchannelSpoken(VoiceSessionEvent):
+    """A listening sound ("ajá") was said while the caller was still talking.
+
+    Not a turn and not part of any reply: nothing follows it, and the
+    transcript does not hold it. ``reason`` is what said the caller was not
+    done: ``entity``, ``held``, ``unfinished`` or ``long``
+    (:mod:`timbal.voice.backchannel`)."""
+
+    type: Literal["backchannel"] = "backchannel"
+    text: str
+    reason: str = ""
+
+
+class EventTurnStarted(VoiceSessionEvent):
+    """The agent started a turn on its own (finished tasks, posted events), not for the caller.
+
+    Comes before the turn's ``AgentTextDelta``/``AgentTextDone``, so a client
+    can mark the reply as unprompted. ``urgent`` when it cut in (``interrupt``)."""
+
+    type: Literal["event_turn_started"] = "event_turn_started"
+    task_ids: list[str] = []
+    event_ids: list[str] = []
+    keys: list[str] = []
+    urgent: bool = False
 
 
 class AudioOutput(VoiceSessionEvent):

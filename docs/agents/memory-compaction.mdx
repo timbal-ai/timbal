@@ -19,9 +19,17 @@ Tool result offloading intercepts a result when it is produced. If it exceeds a 
 ```python
 from timbal import Agent
 
+def search_docs(query: str) -> str:
+    """Search the docs."""
+    return query
+
+def run_query(sql: str) -> str:
+    """Run a query."""
+    return sql
+
 agent = Agent(
     name="my_agent",
-    model="openai/gpt-4o-mini",
+    model="openai/gpt-6.1-terra",
     tools=[search_docs, run_query],
     tool_result_limit=20_000,  # offload results over 20,000 chars
 )
@@ -31,7 +39,7 @@ Results under the threshold pass through untouched. Oversized ones are replaced 
 
 ```text
 [Tool result offloaded: 184,203 chars from 'search_docs'. The full content was saved and
-can be read with read_tool_result(handle="06a7.../t1") — page with offset/limit or filter
+can be read with read_offloaded(handle="06a7.../t1") — page with offset/limit or filter
 with pattern.]
 Shape: {"results": list[92], "total": int}
 Preview (first 1,000 of 184,203 chars):
@@ -53,7 +61,7 @@ from timbal.core import LocalOffloadStore, Spill, ToolResultLimit, Truncate
 
 agent = Agent(
     name="my_agent",
-    model="openai/gpt-4o-mini",
+    model="openai/gpt-6.1-terra",
     tool_result_limit=ToolResultLimit(
         threshold=20_000,                  # chars of text content (default 20,000)
         action=Spill(preview_chars=1_000), # what to do when the threshold is reached
@@ -81,11 +89,20 @@ Truncate(strategy="head_tail")  # keep both ends, elide the middle (default)
 `Tool(result_limit=...)` overrides the agent default. `None` exempts a tool entirely:
 
 ```python
+from timbal import Agent
 from timbal.core import Tool, ToolResultLimit, Truncate
+
+def run_tests() -> str:
+    """Run the test suite."""
+    return "ok"
+
+def load_policy() -> str:
+    """Load the durable policy document."""
+    return "policy"
 
 agent = Agent(
     name="my_agent",
-    model="openai/gpt-4o-mini",
+    model="openai/gpt-6.1-terra",
     tool_result_limit=20_000,  # agent-wide default: spill over 20k
     tools=[
         Tool(name="run_tests", handler=run_tests,
@@ -99,19 +116,20 @@ Some results are never reduced, regardless of configuration:
 
 - **Error results** — the model needs the full error to recover.
 - **Pinned tools** (`pin_result=True`) — durable context like [skill](/agents/skills) documentation. See [Pinned results](#pinned-results).
-- **`read_tool_result`'s own output** — it is bounded by construction.
+- **`read_offloaded`'s own output** — it is bounded by construction.
 
 ### Reading content back
 
-When offloading is active, the agent auto-registers a `read_tool_result` tool:
+When offloading is active, the agent auto-registers a `read_offloaded` tool. It reads everything behind a handle: offloaded tool results, [offloaded attachments](#attachments), and compacted transcripts.
 
-```python
-read_tool_result(handle, offset=0, limit=200, pattern=None)
+```python fragment
+read_offloaded(handle, offset=0, limit=200, pattern=None)
 ```
 
-- Line-numbered paging via `offset`/`limit` (hard-capped at 500 lines / 50,000 chars per call, so a read can never blow the window back up).
-- `pattern` filters to lines containing a **literal substring** (not a regex).
+- Line-numbered paging via `offset`/`limit` (hard-capped at 500 lines / 50,000 chars per call, so a read can never blow the window back up). Lines over 10,000 chars, such as minified JSON, are split into consecutive numbered segments so they can be paged too.
+- `pattern` filters to lines containing a **literal substring** (not a regex). A match spanning a segment boundary returns both segments; real newline boundaries are preserved.
 - Unknown or expired handles return a clean tool error the model can react to.
+- Earlier versions named it `read_tool_result`. Placeholders already stored in memory still say so, and calls to that name reach the same tool; it is not advertised to the model.
 
 The model uses it on its own — the placeholder tells it how.
 
@@ -120,33 +138,81 @@ The model uses it on its own — the placeholder tells it how.
 Spilled payloads go through a narrow protocol, so the backend is swappable:
 
 ```python
+from typing import Protocol
+
 class OffloadStore(Protocol):
-    async def write(self, key: str, data: bytes) -> str:  # returns a handle
-    async def read(self, handle: str) -> bytes:
+    async def write(self, key: str, data: bytes) -> str: ...  # returns a handle
+    async def read(self, handle: str) -> bytes: ...
 ```
 
 The default `LocalOffloadStore` writes one file per result under `~/.timbal/offload/` (owner-only permissions; reads are hardened against path traversal and symlink escapes). Handles are store-relative keys, not absolute paths, so a different backend can resolve the same handle in another process.
+
+A handle is only readable while its payload exists, so the store must outlive the run that wrote it: later turns of the conversation still hold the handle. Set `TIMBAL_OFFLOAD_DIR` to move the default root wherever that holds. This matters when the home directory is thrown away with the process, as in containers and sandboxes. Timbal platform runs set it to the workforce's persistent directory. An explicit `LocalOffloadStore(root=...)` takes precedence. When a payload is gone anyway, `read_offloaded` returns an error telling the model not to retry the handle.
 
 Payloads are kept **forever by default** — deleting on run end would break a resumed or chained session that still holds handles. Bound disk usage with opt-in age-based pruning:
 
 ```python
 from datetime import timedelta
+
+from timbal import Agent
 from timbal.core import LocalOffloadStore, ToolResultLimit
 
 store = LocalOffloadStore(cleanup_after=timedelta(days=7))
-agent = Agent(..., tool_result_limit=ToolResultLimit(store=store))
+agent = Agent(
+    name="my_agent",
+    model="openai/gpt-6.1-terra",
+    tool_result_limit=ToolResultLimit(store=store),
+)
 ```
 
 Pruning runs off the hot path and never fails a run.
+
+### Attachments
+
+Files in a user message reach the model in one of two ways. Images, PDFs and audio are sent natively. Everything else (plain text, JSON, CSV, logs, code, HAR captures, and `.xlsx`/`.docx` after text extraction) is pasted into the prompt whole. One large upload can overflow the context window, and because the message stays in memory, every later turn of that conversation fails the same way.
+
+`attachment_limit` bounds those pasted attachments with the same `ToolResultLimit` config:
+
+```python
+agent = Agent(
+    name="my_agent",
+    model="openai/gpt-6.1-terra",
+    tool_result_limit=20_000,
+    attachment_limit=20_000,  # attachments whose text reaches 20,000 chars are offloaded
+)
+```
+
+The model sees a stand-in instead of the file, and reads the full text back with `read_offloaded`:
+
+```text
+[Attached file offloaded: "export.json" (application/json), 3,754,724 chars. The full text was saved
+and can be read with read_offloaded(handle="attachments/ae87...") — page with offset/limit or filter
+with pattern.]
+Shape: {"log": object}
+Preview (first 1,000 of 3,754,724 chars):
+...
+```
+
+Unlike tool results, attachments are reduced in **each request**, not when they enter memory:
+
+- **Memory and traces keep the file.** The `FileContent` the caller sent is what gets stored and replayed; only the request to the model differs.
+- **Existing conversations are fixed on their next call.** A chat that already holds an oversized upload is bounded as soon as the limit is configured, without rewriting stored history.
+- **Prompt-cache friendly.** The stand-in depends only on the file's text and the limit. The text is saved under a content hash and reused while its payload exists. If cleanup removes it, the next request restores it from the original attachment. With `LocalOffloadStore`, the restored handle and stand-in stay identical.
+
+`Spill` (default) shares the offload store with `tool_result_limit` and registers `read_offloaded` if it isn't already there. `Truncate` needs no store. If no store is available, the attachment is truncated rather than pasted whole. Images, PDFs, audio, `.eml` files and attachments under the threshold are always sent as before.
+
+Without `attachment_limit` (the default), a text attachment estimated to exceed the model's context window on its own (more than 4 characters per token of the window) is replaced by its first 20,000 chars and a note on every model call, and a warning is logged. This is a character-based heuristic: token density varies, so it can also shorten files that would fit, and it does not account for the combined size of other attachments, history, or output tokens. Use `attachment_limit` to explicitly bound attachments. Models with an unknown context window are left alone.
 
 ## How Compaction Works
 
 Compaction is triggered automatically when context-window utilization exceeds `memory_compaction_ratio` (default `0.75`, i.e. 75%), at two points:
 
-- **Turn start** — before the first LLM call of a turn, utilization is estimated from the **previous run's** token usage. The configured compactors are applied to the resolved memory before it reaches the LLM.
-- **Mid-loop** — between iterations *within* a turn (after each tool round), utilization is read from the **previous LLM call's** reported usage. This bounds a single turn that makes many or large tool calls instead of letting it grow until it overflows. Mid-loop compaction always protects the most recent, still-unconsumed assistant tool batch (the results the next model call must read), so it never sends the agent back to re-plan the same step.
+- **Turn start** — before the first LLM call of a turn, utilization is read from the previous run's **context measurement** — the usage of its last LLM call that reported context tokens — plus an estimate of the messages added after that call's request and output (the new prompt, and any tool results a failed call never sent). The configured compactors are applied to the resolved memory before it reaches the LLM.
+- **Mid-loop** — between iterations *within* a turn (after each tool round), utilization is read from the same **context measurement**, plus an estimate of the tool results appended since. This bounds a single turn that makes many or large tool calls instead of letting it grow until it overflows. Mid-loop compaction always protects the most recent, still-unconsumed assistant tool batch (the results the next model call must read), so it never sends the agent back to re-plan the same step.
 
-Both use the same strategies and the same ratio; you don't configure them separately.
+Both use the same strategies and the same ratio; you don't configure them separately. Utilization is measured against the context window of the model the run calls: a per-run `model` input when given, otherwise the agent's `model`.
+
+For traces saved before context measurements were recorded, the first continuation uses the previous run's recorded token usage plus a content estimate of the full memory. This conservative fallback may compact early, but preserves file-token usage and counts content that was never measured. The next LLM call that reports context tokens replaces it with a measurement and its request boundary. Traces without any usable token usage use the content estimate alone.
 
 ```python
 from timbal import Agent
@@ -154,15 +220,30 @@ from timbal.core.memory_compaction import keep_last_n_turns
 
 agent = Agent(
     name="my_agent",
-    model="openai/gpt-4o-mini",
+    model="openai/gpt-6.1-terra",
     memory_compaction=keep_last_n_turns(10),
-    memory_compaction_ratio=0.75,  # trigger when previous run used >75% of context
+    memory_compaction_ratio=0.75,  # trigger when the context passes 75% of the window
 )
 ```
 
 Set `memory_compaction_ratio=0.0` to always compact, or `1.0` to effectively disable auto-triggering.
 
-Offloading and compaction compose cleanly: offloaded placeholders are small, so they push utilization down and compaction triggers later or never; `compact_tool_results` keeps offloaded placeholders intact by default so their handles stay dereferenceable; and `summarize` writes its canonical record to the same store, readable back through the same `read_tool_result` tool.
+Offloading and compaction compose cleanly: offloaded placeholders are small, so they push utilization down and compaction triggers later or never; `compact_tool_results` keeps offloaded placeholders intact by default so their handles stay dereferenceable; and `summarize` writes its canonical record to the same store, readable back through the same `read_offloaded` tool.
+
+### Prepare a shorter history in the background
+
+If summarization makes the next turn slow, set `memory_compaction_prepare_ratio` to a number above zero and
+below `memory_compaction_ratio`. For example, with ratios of `0.60` and `0.75`, the agent can start preparing
+at 60% utilization while the conversation continues. Preparation is off by default.
+
+The compactor works on a copy. Between steps the agent can replace the part it prepared if that history still
+matches, keeping newer messages and pending tool calls. A finished turn can save prepared history in session data
+for the next turn. If that turn still fits, it can start without waiting for unfinished work. At the higher
+threshold the agent waits for applicable work in progress. A stale or failed preparation leaves the original
+history available for normal compaction.
+
+Look for `background: true` in the span's `metadata.compaction` when a prepared result was applied. A summarizer
+may spend tokens even if the user never sends another message.
 
 ## Built-in Strategies
 
@@ -172,12 +253,14 @@ Import strategies from `timbal.core.memory_compaction`.
 
 Keeps only the last `n` user/assistant turn pairs. Structure-aware: never leaves orphaned tool calls or results.
 
+If the compacted conversation would open on a non-user message — typically pinned tool pairs kept from outside the window — a short user note `(earlier conversation)` is inserted after any leading system messages. That is the same opening shape as `summarize`, which leads with a user-role summary. The note is a runtime message: it is not counted as a turn, and it is not treated as something the user wrote.
+
 ```python
 from timbal.core.memory_compaction import keep_last_n_turns
 
 agent = Agent(
     name="my_agent",
-    model="openai/gpt-4o-mini",
+    model="openai/gpt-6.1-terra",
     memory_compaction=keep_last_n_turns(5),
 )
 ```
@@ -186,12 +269,14 @@ agent = Agent(
 
 Keeps only the last `n` messages regardless of role. Also structure-aware.
 
+If the compacted conversation would open on a non-user message — typically pinned tool pairs kept from outside the window — a short user note `(earlier conversation)` is inserted after any leading system messages. That is the same opening shape as `summarize`, which leads with a user-role summary. The note is a runtime message: it is not counted as a turn, and it is not treated as something the user wrote.
+
 ```python
 from timbal.core.memory_compaction import keep_last_n_messages
 
 agent = Agent(
     name="my_agent",
-    model="openai/gpt-4o-mini",
+    model="openai/gpt-6.1-terra",
     memory_compaction=keep_last_n_messages(20),
 )
 ```
@@ -205,7 +290,7 @@ from timbal.core.memory_compaction import compact_tool_results
 
 agent = Agent(
     name="my_agent",
-    model="openai/gpt-4o-mini",
+    model="openai/gpt-6.1-terra",
     memory_compaction=compact_tool_results(
         keep_last_n=2,       # keep last 2 tool call pairs intact
         threshold=10,        # only apply when memory exceeds 10 messages
@@ -221,6 +306,8 @@ agent = Agent(
 - `callable(tool_name, call_id, result_text) -> str` — call a function per result and use the return value as the replacement.
 
 **`keep_offloaded`** (default `True`) — results already [offloaded at production time](#tool-result-offloading) are kept intact: they are small placeholders whose handle keeps the full payload reachable. Set `False` to compact them like any other result.
+
+**Messages sent with `delivery="tool"`** — what the agent told the user through [`send_message`](/agents#replying-through-a-tool) is conversation, not tool output. In both modes, those calls and their results are kept as they are, so the agent still knows what it told the user and can tell it from its own drafts. A send that failed is compacted like any tool call.
 
 ```python
 # Drop all tool results
@@ -247,10 +334,10 @@ from timbal.core.memory_compaction import summarize
 
 agent = Agent(
     name="my_agent",
-    model="openai/gpt-4o-mini",
+    model="openai/gpt-6.1-terra",
     memory_compaction=summarize(
         threshold=20,                     # summarize when non-system messages exceed 20
-        model="openai/gpt-4o-mini",       # model used for summarization (defaults to agent's model)
+        model="openai/gpt-6.1-terra",       # model used for summarization (defaults to agent's model)
         keep_last_n=4,                    # keep last 4 messages unsummarized
         max_summary_tokens=500,
     ),
@@ -258,13 +345,13 @@ agent = Agent(
 ```
 
 <Tip>
-Use a smaller, cheaper model for summarization to reduce cost. For example, `model="openai/gpt-5.4-nano"` works well for summarization tasks.
+Summarization uses the agent's model unless you pass `model=`. A smaller model is enough when the summary does not need the same capability as the conversation.
 </Tip>
 
 The summary message is **sectioned**, and everything except the LLM summary itself is assembled mechanically — never paraphrased by the summarizer:
 
 - **Verbatim User Messages** — the user's own words from the summarized region, carried forward verbatim across passes (`preserve_user_messages=True`, default). Summaries that drop or mischaracterize user instructions are the most damaging compaction failure, so the user's words are never trusted to the LLM. Budgeted by `max_verbatim_chars` (default 10,000; oldest entries dropped first).
-- **Compacted Transcripts** — when an offload store is available, the full untruncated text of every summarized region is persisted and its handle listed, readable via `read_tool_result` (`canonical_record=True`, default). Summarization becomes recoverable instead of destructive. The store is shared automatically from the agent's [`tool_result_limit`](#tool-result-offloading), or passed explicitly via `store=`.
+- **Compacted Transcripts** — when an offload store is available, the full untruncated text of every summarized region is persisted and its handle listed, readable via `read_offloaded` (`canonical_record=True`, default). Summarization becomes recoverable instead of destructive. The store is shared automatically from the agent's [`tool_result_limit`](#tool-result-offloading), or passed explicitly via `store=`.
 - **Note** — conservative continuation guidance: the model is told to verify intent against the user's verbatim words rather than acting on the summary alone.
 - **Rehydrated Context** — output of an optional `rehydrate=` callable (sync or async, returning `str`, `list[str]`, or `None`), re-run on **every** compaction pass. Use it to re-inject working state that must survive summarization — the active plan, recently edited files:
 
@@ -284,13 +371,21 @@ Some tool results are durable context the model must keep referencing — for ex
 [skill](/agents/skills) documentation. Those results are **pinned**: every compaction strategy
 preserves them verbatim (and never orphans their paired tool call), regardless of `keep_last_n`,
 turn windows, or drop/replacement mode. For `keep_last_n_messages` / `keep_last_n_turns` the
-effective behavior is "last N **plus** pinned"; for `summarize`, pinned results are kept verbatim
-and never fed to the summarizer (like system messages). Offloading skips pinned results too.
+effective behavior is "last N **plus** pinned". Older pinned pairs stay in their original order,
+ahead of the kept window. When that would open the conversation on a non-user message, the
+`(earlier conversation)` note is inserted after any leading system messages, in front of those
+pairs. The pairs are not moved to after the first kept user message. For `summarize`, pinned
+results are kept verbatim and never fed to the summarizer (like system messages). Offloading
+skips pinned results too.
 
 You opt a tool in declaratively with `pin_result=True`:
 
 ```python
 from timbal.core.tool import Tool
+
+def load_policy() -> str:
+    """Load the durable policy document."""
+    return "policy"
 
 tool = Tool(
     name="load_policy",
@@ -311,7 +406,7 @@ from timbal.core.memory_compaction import compact_tool_results, keep_last_n_turn
 
 agent = Agent(
     name="my_agent",
-    model="openai/gpt-4o-mini",
+    model="openai/gpt-6.1-terra",
     memory_compaction=[
         compact_tool_results(keep_last_n=2),  # first: shrink tool results
         keep_last_n_turns(10),                # then: trim to last 10 turns

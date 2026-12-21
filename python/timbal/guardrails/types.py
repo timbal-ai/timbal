@@ -209,7 +209,7 @@ class Guardrail(BaseModel):
     """User-safe text shown when this rail blocks. Defaults per stage."""
     scrub_window: int = 256
     """Holdback window (chars) for in-flight stream scrubbing. Must cover the longest
-    pattern this rail can match across chunk boundaries."""
+    pattern and the context it needs across chunks. Set to zero for whole-message checks."""
 
     def model_post_init(self, __context: Any) -> None:
         if not self.name:
@@ -266,19 +266,58 @@ class Guardrail(BaseModel):
 
     def scrub(self, text: str) -> str:
         """Replace every detection in ``text``. Used by redact actions and stream transforms."""
+        return self._scrub_segment(text, self.detect(text), 0, len(text))[0]
+
+    def _scrub_window(
+        self, text: str, start: int, limit: int, boundaries: list[int], _offsets: list[int], /
+    ) -> tuple[str, int, int]:
+        """Return the safe output, the consumed input offset and how much left context to discard."""
         matches = self.detect(text)
+        safe, end = self._scrub_segment(text, matches, start, limit, boundaries)
+        trim = max(0, end - self.scrub_window)
+        if matches and trim:
+            # Avoid restarting a detector in the middle of an earlier non-overlapping match.
+            trim = min((m.start for m in matches if m.start < trim < m.end), default=trim)
+        return safe, end, trim
+
+    def _scrub_segment(
+        self,
+        text: str,
+        matches: list[GuardrailMatch],
+        start: int,
+        limit: int,
+        boundaries: list[int] | None = None,
+    ) -> tuple[str, int]:
+        """Render complete matches and return the input offset consumed. Detect with context on both sides."""
         if not matches:
-            return text
+            return text[start:limit], limit
         out: list[str] = []
-        cursor = 0
+        cursor = start
+        index = shift = 0
         for m in sorted(matches, key=lambda m: (m.start, -m.end)):
             if m.start < cursor:
-                continue  # overlapping match already covered
+                continue  # Overlap with a previous match or already released input.
+            if m.end > limit or (m.start == limit and limit < len(text)):
+                limit = min(limit, m.start)
+                break
             out.append(text[cursor : m.start])
-            out.append(self.redact_match(m))
+            replacement = self.redact_match(m)
+            out.append(replacement)
+            if boundaries:
+                # Offsets are relative to the unreleased input. A replacement belongs to its first block.
+                while index < len(boundaries) and boundaries[index] <= m.end - start:
+                    offset = boundaries[index]
+                    if offset > m.start - start:
+                        offset = m.start - start + len(replacement)
+                    boundaries[index] = offset + shift
+                    index += 1
+                shift += len(replacement) - (m.end - m.start)
             cursor = m.end
-        out.append(text[cursor:])
-        return "".join(out)
+        if boundaries and shift:
+            for i in range(index, len(boundaries)):
+                boundaries[i] += shift
+        out.append(text[cursor:limit])
+        return "".join(out), limit
 
     async def check(self, text: str, ctx: GuardrailContext) -> Any:
         """Run the rail against ``text``. Default: detect() + configured action."""

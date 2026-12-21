@@ -17,7 +17,7 @@ from timbal import Agent
 from timbal.tools import ask_user
 from timbal.types.events import InteractionEvent, OutputEvent
 
-agent = Agent(name="assistant", model="openai/gpt-5", tools=[ask_user])
+agent = Agent(name="assistant", model="openai/gpt-6.1-sol", tools=[ask_user])
 
 # First call — the model asks a question and the run suspends.
 pending = []
@@ -32,11 +32,12 @@ async for event in agent(prompt="set up my database"):
 # pending[0].payload == {"question": "Which database?", "options": [...]}
 
 # Resume with the user's answer.
-result = await agent(
-    prompt="set up my database",
-    parent_id=final.run_id,
-    resume={pending[0].interaction_id: "postgres"},
-).collect()
+if pending and final is not None:
+    result = await agent(
+        prompt="set up my database",
+        parent_id=final.run_id,
+        resume={pending[0].interaction_id: "postgres"},
+    ).collect()
 ```
 
 ## Writing an interaction tool
@@ -62,7 +63,7 @@ Because the handler **re-executes from the top** on resume, `suspend()` must com
 
 ## `InteractionEvent`
 
-```python
+```python fragment
 class InteractionEvent(BaseEvent):
     type: Literal["INTERACTION"]
     t0: int                       # Unix-ms timestamp at which the run suspended
@@ -76,7 +77,7 @@ class InteractionEvent(BaseEvent):
     response_schema: dict | None  # optional JSON Schema for the resume value
 ```
 
-The `interaction_id` is a deterministic hash of the handler path + payload, stable across the pause/resume round-trip, so the client always sends back the id it received. `tool_call_id` lets the client correlate the interaction with the exact tool_use block in the chat transcript when the agent triggered it.
+The `interaction_id` is a deterministic hash of the handler path + payload (inside an agent, also the tool call id, and the tool set or MCP server the tool came from, so an answer given for one provider's tool is not taken by another's of the same name), stable across the pause/resume round-trip, so the client always sends back the id it received. `tool_call_id` lets the client correlate the interaction with the exact tool_use block in the chat transcript when the agent triggered it.
 
 ### Declaring a response schema
 

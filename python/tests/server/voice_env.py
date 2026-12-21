@@ -5,6 +5,9 @@ from __future__ import annotations
 # Env vars that affect voice server behavior: ``default_voice_config_from_env``
 # / ``merge_voice_config``, the single-session lifetime, and RTC ICE.
 VOICE_ENV_KEYS = (
+    # Flux is the default STT: with its key in a developer's .env, sessions under
+    # test would leave the mocked ElevenLabs STT for a live Deepgram socket.
+    "DEEPGRAM_API_KEY",
     "TIMBAL_STT_PROVIDER",
     "TIMBAL_STT_MODEL",
     "TIMBAL_TTS_MODEL",
@@ -22,6 +25,7 @@ VOICE_ENV_KEYS = (
     "TIMBAL_VOICE_FILLER_MODEL",
     "TIMBAL_VOICE_FILLER_DELAY_SECS",
     "TIMBAL_VOICE_FILLER_REPEAT_SECS",
+    "TIMBAL_VOICE_FILLER_THINK_DELAY_SECS",
     "TIMBAL_VOICE_GREETING",
     "TIMBAL_VOICE_IDENTITY_PARAMS",
     "TIMBAL_VOICE_ALLOW_CLIENT_CALL_CONTEXT",

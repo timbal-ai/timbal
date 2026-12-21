@@ -4,9 +4,9 @@ from dataclasses import dataclass
 from typing import Literal
 
 from ...state.tracing.span import Span
-from ._spans import get_span_name, validate_parallel_spans
-from .base import BaseValidator
+from ._spans import get_span_name
 from .context import ValidationContext
+from .parallel import FlowValidator, ParallelPattern
 
 
 @dataclass
@@ -29,14 +29,6 @@ class AnyPattern:
                 if forbidden in span_names:
                     return False
         return True
-
-
-@dataclass
-class ParallelPattern:
-    """Represents a parallel! pattern with expected span names."""
-
-    span_names: list[str]
-    tolerance_ms: int = 0
 
 
 def _parse_wildcard(s: str) -> AnyPattern | None:
@@ -78,7 +70,7 @@ def _parse_wildcard(s: str) -> AnyPattern | None:
     return None
 
 
-class SeqValidator(BaseValidator):
+class SeqValidator(FlowValidator):
     """Sequence validator - checks if trace spans match a sequence pattern.
 
     Uses dynamic programming to match patterns against trace spans,
@@ -110,7 +102,7 @@ class SeqValidator(BaseValidator):
             raise ValueError(f"expected list of patterns, got {type(self.value).__name__}")
 
         patterns: list[str | AnyPattern | ParallelPattern] = []
-        for item in self.value:
+        for index, item in enumerate(self.value):
             if isinstance(item, str):
                 # Check for wildcard patterns
                 pattern = _parse_wildcard(item)
@@ -135,28 +127,9 @@ class SeqValidator(BaseValidator):
                         pattern = AnyPattern()
                     patterns.append(pattern)
                 elif "parallel!" in item:
-                    # Nested parallel! - extract span names and optional tolerance
-                    parallel_spec = item["parallel!"]
-                    tolerance_ms = 0
-
-                    if isinstance(parallel_spec, dict):
-                        # Dict format with tolerance: {tolerance: 100, spans: [...]}
-                        tolerance_ms = parallel_spec.get("tolerance", 0)
-                        spans_list = parallel_spec.get("spans", [])
-                    elif isinstance(parallel_spec, list):
-                        # Simple list format
-                        spans_list = parallel_spec
-                    else:
-                        raise ValueError(f"invalid parallel! spec: {parallel_spec}")
-
-                    # Extract span names from spans list
-                    span_names = []
-                    for p_item in spans_list:
-                        if isinstance(p_item, str):
-                            span_names.append(p_item)
-                        elif isinstance(p_item, dict) and len(p_item) == 1:
-                            span_names.append(next(iter(p_item.keys())))
-                    patterns.append(ParallelPattern(span_names=span_names, tolerance_ms=tolerance_ms))
+                    patterns.append(self.group(index, item["parallel!"]))
+                elif index in self.groups:
+                    patterns.append(self.groups[index])
                 elif len(item) == 1:
                     # Span name with nested validators (e.g., "get_datetime: {...}")
                     span_name = next(iter(item.keys()))
@@ -168,75 +141,42 @@ class SeqValidator(BaseValidator):
 
         return patterns
 
-    def _dp_match(self, patterns: list[str | AnyPattern | ParallelPattern], span_names: list[str]) -> tuple[bool, str]:
-        """Use dynamic programming to match patterns against span names.
-
-        Args:
-            patterns: List of pattern objects (strings, AnyPattern, or ParallelPattern)
-            span_names: List of span names to match against
-
-        Returns:
-            Tuple of (matched: bool, error_message: str)
-        """
-        m = len(patterns)
-        n = len(span_names)
-
-        # dp[i][j] = True if patterns[0:i] can match span_names[0:j]
-        dp = [[False] * (n + 1) for _ in range(m + 1)]
-        dp[0][0] = True
-
-        # Initialize first column (matching zero spans)
-        for i in range(1, m + 1):
-            pattern = patterns[i - 1]
-            if isinstance(pattern, AnyPattern) and pattern.min == 0:
-                # Optional any! can match zero spans
-                if pattern.validate_spans([]):
-                    dp[i][0] = dp[i - 1][0]
-            else:
+    async def _match(self, patterns, spans: list[Span], ctx: ValidationContext) -> None:
+        """Keep the checks for each reachable prefix, so wildcards cannot move a matched group."""
+        span_names = [get_span_name(s.path) for s in spans]
+        reachable = {0: {}}
+        for pattern in patterns:
+            error = None
+            following = {}
+            cache = {}
+            for start, matched in reachable.items():
+                if isinstance(pattern, ParallelPattern):
+                    end = start + len(pattern.span_names)
+                    names = span_names[start:end]
+                    if names != pattern.span_names and Counter(names) != pattern.required:
+                        continue
+                    try:
+                        checks = await pattern.match(ctx, spans[start:end], nested=True, cache=cache)
+                    except AssertionError as exc:
+                        error = str(exc)
+                        continue
+                    following[end] = matched | checks
+                elif isinstance(pattern, AnyPattern):
+                    stop = int(min(len(spans), start + pattern.max))
+                    for end in range(start + pattern.min, stop + 1):
+                        if end not in following and pattern.validate_spans(span_names[start:end]):
+                            following[end] = matched
+                elif start < len(spans) and pattern == span_names[start]:
+                    following[start + 1] = matched
+            reachable = following
+            if not reachable:
+                if error:
+                    raise AssertionError(error)
                 break
 
-        # Fill the DP table
-        for i in range(1, m + 1):
-            for j in range(1, n + 1):
-                pattern = patterns[i - 1]
-
-                if isinstance(pattern, ParallelPattern):
-                    # Parallel pattern: match exactly N spans where N = len(span_names)
-                    # and all specified span names must be present (order doesn't matter)
-                    k = len(pattern.span_names)
-
-                    if j >= k and dp[i - 1][j - k]:
-                        # Extract the k spans that would be consumed
-                        consumed_spans = span_names[j - k : j]
-
-                        # Check if all parallel span names are present (multiset comparison)
-                        # Using Counter to handle duplicate span names correctly
-                        if Counter(consumed_spans) == Counter(pattern.span_names):
-                            dp[i][j] = True
-
-                elif isinstance(pattern, AnyPattern):
-                    # Try consuming k spans where min <= k <= max
-                    max_k = j + 1 if pattern.max == float("inf") else min(int(pattern.max) + 1, j + 1)
-                    for k in range(pattern.min, max_k):
-                        if j - k < 0:
-                            continue
-                        if not dp[i - 1][j - k]:
-                            continue
-
-                        # Extract the k spans that would be consumed
-                        consumed_spans = span_names[j - k : j]
-
-                        # Validate content restrictions
-                        if pattern.validate_spans(consumed_spans):
-                            dp[i][j] = True
-                            break
-                else:
-                    # Exact match (string pattern)
-                    if pattern == span_names[j - 1] and dp[i - 1][j - 1]:
-                        dp[i][j] = True
-
-        if dp[m][n]:
-            return True, ""
+        if spans and len(spans) in reachable:
+            ctx.matched.update(reachable[len(spans)])
+            return
 
         # Generate helpful error message with pattern details
         pattern_strs = []
@@ -253,45 +193,8 @@ class SeqValidator(BaseValidator):
             else:
                 pattern_strs.append(str(p))
 
-        return (
-            False,
-            f"expected sequence ({' -> '.join(pattern_strs)}) but got ({' -> '.join(span_names)})",
-        )
-
-    def _find_parallel_matches(
-        self, patterns: list[str | AnyPattern | ParallelPattern], spans: list[Span]
-    ) -> list[tuple[ParallelPattern, list[Span]]]:
-        """Find which spans matched each ParallelPattern.
-
-        Uses greedy matching based on the DP result to identify span groups.
-        """
-        matches = []
-        span_idx = 0
-
-        for pattern in patterns:
-            if isinstance(pattern, ParallelPattern):
-                k = len(pattern.span_names)
-                # Find k spans starting from span_idx that match the parallel pattern
-                consumed = spans[span_idx : span_idx + k]
-                matches.append((pattern, consumed))
-                span_idx += k
-            elif isinstance(pattern, AnyPattern):
-                # Find how many spans this pattern consumed
-                # We need to find the minimum k that allows remaining patterns to match
-                remaining_patterns = patterns[patterns.index(pattern) + 1 :]
-                min_remaining = sum(
-                    len(p.span_names) if isinstance(p, ParallelPattern) else (p.min if isinstance(p, AnyPattern) else 1)
-                    for p in remaining_patterns
-                )
-                remaining_spans = len(spans) - span_idx
-                k = remaining_spans - min_remaining
-                k = max(pattern.min, min(k, int(pattern.max) if pattern.max != float("inf") else k))
-                span_idx += k
-            else:
-                # Exact match - consume 1 span
-                span_idx += 1
-
-        return matches
+        actual = f"({' -> '.join(span_names)})" if spans else f"no spans at target '{self.target}'"
+        raise AssertionError(f"expected sequence ({' -> '.join(pattern_strs)}) but got {actual}")
 
     async def __call__(self, ctx: ValidationContext) -> None:
         """Check if trace spans match the sequence pattern.
@@ -305,43 +208,6 @@ class SeqValidator(BaseValidator):
         except Exception as e:
             raise AssertionError(f"failed to parse patterns: {e}") from e
 
-        # Get all spans that are direct children of the target. Should already be sorted
-        spans = ctx.trace.get_level(self.target)
-        span_names = [get_span_name(s.path) for s in spans]
-
         if not patterns:
             raise AssertionError(f"no patterns defined in seq! value: {self.value}")
-
-        if not span_names:
-            # Generate pattern strings for error message
-            pattern_strs = []
-            for p in patterns:
-                if isinstance(p, AnyPattern):
-                    if p.min == p.max:
-                        pattern_strs.append(f"any({p.min})")
-                    elif p.max == float("inf"):
-                        pattern_strs.append(f"any({p.min}+)")
-                    else:
-                        pattern_strs.append(f"any({p.min}-{p.max})")
-                elif isinstance(p, ParallelPattern):
-                    pattern_strs.append(f"parallel({', '.join(p.span_names)})")
-                else:
-                    pattern_strs.append(str(p))
-            raise AssertionError(
-                f"expected sequence ({' -> '.join(pattern_strs)}) but got no spans at target '{self.target}'"
-            )
-
-        # Run DP matching
-        matched, error_msg = self._dp_match(patterns, span_names)
-
-        if not matched:
-            raise AssertionError(error_msg)
-
-        # If matched, also validate that parallel patterns actually ran in parallel
-        parallel_matches = self._find_parallel_matches(patterns, spans)
-        for pattern, matched_spans in parallel_matches:
-            is_parallel, parallel_error = validate_parallel_spans(
-                matched_spans, pattern.tolerance_ms, label=" in parallel!",
-            )
-            if not is_parallel:
-                raise AssertionError(parallel_error)
+        await self._match(patterns, ctx.trace.get_level(self.target), ctx)

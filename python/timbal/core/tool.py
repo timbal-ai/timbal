@@ -13,6 +13,7 @@ from pydantic import BaseModel, Field, SkipValidation, computed_field, model_val
 
 from ..errors import CredentialNotAvailable, PlatformError, ToolProxyUnavailable
 from ..platform.tool_proxy import execute_tool_proxy
+from ..state import _record_tool_requests
 from ..utils import create_model_from_handler
 from .runnable import Runnable
 from .tool_result_offload import ToolResultLimit
@@ -48,6 +49,42 @@ class Tool(Runnable):
             "If True, the agent marks this tool's results as pinned, so memory compaction never "
             "drops or truncates them. Use for tools whose output is durable context the model must "
             "keep referencing (e.g. loaded skill documentation)."
+        ),
+    )
+
+    read_only: bool = Field(
+        default=False,
+        description=(
+            "Declares that the tool only reads: it sends, writes, deletes and buys nothing. "
+            "Turns run with tool_policy='read_only' (e.g. ChatSession.wake) offer only these. "
+            "MCP tools take it from the server's readOnlyHint."
+        ),
+    )
+
+    defer_loading: bool = Field(
+        default=False,
+        description=(
+            "Keep this tool's schema out of the model's context until it searches for it "
+            "(Agent.tool_search). Claude 4.5+ and OpenAI gpt-5.4+ (Responses API) search natively; "
+            "others get a search_tools tool. "
+            "For large catalogs (many MCP tools); keep the few tools used on most turns loaded."
+        ),
+    )
+
+    interruptible: bool | None = Field(
+        default=None,
+        description=(
+            "Whether a 'now' message (ChatSession.send(mode='now')) may cancel this tool mid-run; it then "
+            "returns an interrupted result. None follows read_only: readers are cut, anything that acts "
+            "runs to the end before the message is delivered."
+        ),
+    )
+
+    search_group: str | None = Field(
+        default=None,
+        description=(
+            "Deferred tools sharing a group are offered to OpenAI's tool search as one namespace, so the "
+            "model first sees one short entry instead of every tool's description. MCPServer sets its name."
         ),
     )
 
@@ -93,6 +130,7 @@ class Tool(Runnable):
         if "name" not in values:
             # If the subclass declares a default for name, let Pydantic apply it.
             from pydantic_core import PydanticUndefined
+
             name_field = cls.model_fields.get("name")
             if name_field is not None and name_field.default is not PydanticUndefined:
                 pass
@@ -131,6 +169,11 @@ class Tool(Runnable):
         self._is_gen = inspect_result["is_gen"]
         self._is_async_gen = inspect_result["is_async_gen"]
         self._dependencies = inspect_result["dependencies"]
+
+    @override
+    def _record_default_usage(self) -> None:
+        if self.record_default_request_usage:
+            _record_tool_requests(self.name)
 
     @override
     async def _execute_simple(self, validated_input: dict[str, Any]) -> Any:
@@ -225,16 +268,23 @@ class Tool(Runnable):
     @override
     def nest(self, parent_path: str) -> None:
         """See base class."""
-        self._path = f"{parent_path}.{self.name}"
+        # A dynamic catalog can return the same tools on every step.
+        path = f"{parent_path}.{self.name}"
+        if type(self) is not Tool or self._path != path:
+            self._path = path
 
     @override
     @computed_field
     @cached_property
     def params_model(self) -> BaseModel:
         """See base class."""
-        params_model_name = self.name.title().replace("_", "") + "Params"
-        params_model = create_model_from_handler(name=params_model_name, handler=self.handler)
-        return params_model
+        if self.name == "llm":
+            from .llm.router import _llm_params_model, _llm_router
+
+            if self.handler is _llm_router:
+                return _llm_params_model()
+        name = self.name.title().replace("_", "") + "Params"
+        return create_model_from_handler(name=name, handler=self.handler)
 
     @override
     @computed_field

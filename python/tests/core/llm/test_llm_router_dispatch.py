@@ -117,13 +117,12 @@ class TestResolveClient:
     def test_platform_proxy_used_when_no_api_key(self):
         from timbal.state.config import PlatformConfig
 
-        platform_config = MagicMock(spec=PlatformConfig)
-        platform_config.subject = MagicMock()
-        platform_config.subject.org_id = "org_123"
-        platform_config.subject.app_id = "app_456"
-        platform_config.host = "api.timbal.ai"
-        platform_config.auth = MagicMock()
-        platform_config.auth.header_value = "Bearer platform_token"
+        platform_config = PlatformConfig(
+            host="api.timbal.ai",
+            auth={"type": "bearer", "token": "platform_token"},
+            subject={"org_id": "org_123", "app_id": "app_456"},
+        )
+        platform_config._fully_resolved = True  # keep routing tests independent of local config
 
         ctx = _make_run_context(platform_config=platform_config)
         config = _PROVIDERS["openai"]
@@ -854,16 +853,12 @@ class TestLlmRouterPlatformHeaders:
     def _make_platform_context(self, app_id=None, project_id=None):
         from timbal.state.config import PlatformConfig
 
-        platform_config = MagicMock(spec=PlatformConfig)
-        platform_config.subject = MagicMock()
-        platform_config.subject.org_id = "org_999"
-        # Explicit None — MagicMock attributes are truthy by default and would
-        # otherwise leak a mock object into the header value.
-        platform_config.subject.app_id = app_id
-        platform_config.subject.project_id = project_id
-        platform_config.host = "api.timbal.ai"
-        platform_config.auth = MagicMock()
-        platform_config.auth.header_value = "Bearer tok"
+        platform_config = PlatformConfig(
+            host="api.timbal.ai",
+            auth={"type": "bearer", "token": "tok"},
+            subject={"org_id": "org_999", "app_id": app_id, "project_id": project_id},
+        )
+        platform_config._fully_resolved = True  # preserve explicit None fields in header tests
         return _make_run_context(platform_config=platform_config)
 
     async def _capture_headers(self, **platform_kwargs):
@@ -959,8 +954,11 @@ class TestLlmRouterAnthropicStructuredOutput:
 
         assert stable_captured, "Expected client.messages.create to be called"
 
+    @pytest.mark.parametrize(
+        "model", ["anthropic/claude-sonnet-4-6", "anthropic/claude-opus-5-5", "anthropic/claude-sonnet-5-5"],
+    )
     @pytest.mark.asyncio
-    async def test_output_model_sets_output_config(self):
+    async def test_output_model_sets_output_config(self, model):
         from timbal.core.llm import _llm_router
 
         _make_run_context()
@@ -982,14 +980,19 @@ class TestLlmRouterAnthropicStructuredOutput:
             with patch.dict(os.environ, {"ANTHROPIC_API_KEY": "key"}):
                 try:
                     async for _ in _llm_router(
-                        model="anthropic/claude-sonnet-4-6",
+                        model=model,
                         max_tokens=100,
                         output_model=MyOutput,
+                        provider_params={"output_config": {"effort": "low"}},
                     ):
                         pass
                 except (RuntimeError, StopAsyncIteration):
                     pass
 
+        assert captured_kwargs["model"] == model.split("/", 1)[1]
+        assert captured_kwargs["output_config"]["effort"] == "low"
+        assert "thinking" not in captured_kwargs
+        assert "tool_choice" not in captured_kwargs
         assert "betas" not in captured_kwargs
         assert captured_kwargs.get("output_config", {}).get("format", {}).get("type") == "json_schema"
 

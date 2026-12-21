@@ -952,6 +952,30 @@ class TestApprovalCardSurface:
 
 class TestApprovalOverrideInput:
     @pytest.mark.asyncio
+    async def test_keys_argument_survives_guardrail_and_approval_edits(self):
+        from timbal.guardrails import DetectPII
+        from timbal.guardrails.types import GuardrailStage
+
+        seen = []
+
+        def submit(keys: list[int], note: str) -> str:
+            seen.append((keys, note))
+            return "ok"
+
+        tool = Tool(
+            handler=submit,
+            guardrails=[DetectPII(stages={GuardrailStage.TOOL_ARGS}, action="redact", types=["ssn"])],
+            requires_approval=True,
+        )
+        proposal = {"keys": ["1"], "note": "ssn 123-45-6789"}
+        approval = _approval_event([event async for event in tool(**proposal)])
+        assert seen == []
+        edit = {"approved": True, "override_input": {"keys": ["2"]}}
+        result = await tool(**proposal, resume={approval.approval_id: edit}).collect()
+        assert result.status.code == "success"
+        assert seen == [([2], "ssn [REDACTED_SSN]")]
+
+    @pytest.mark.asyncio
     async def test_override_runs_handler_with_edited_input(self):
         seen: list[dict] = []
 

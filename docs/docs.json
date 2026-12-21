@@ -34,6 +34,7 @@
             "pages": [
               "agents/index",
               "agents/tools",
+              "agents/sap",
               "agents/mcp",
               "agents/structured-output",
               "agents/memory",
@@ -41,8 +42,38 @@
               "agents/guardrails",
               "agents/skills",
               "agents/dynamic",
+              "agents/chat-sessions",
               "agents/background-tasks",
+              "agents/peers",
               "agents/commands"
+            ]
+          },
+          {
+            "group": "Voice Agents",
+            "pages": [
+              "voice/index",
+              "voice/quickstart",
+              {
+                "group": "Conversation",
+                "pages": [
+                  "voice/greetings",
+                  "voice/tools",
+                  "voice/prompts",
+                  "voice/thinking-sounds",
+                  "voice/fillers",
+                  "voice/background-audio",
+                  "voice/turn-taking",
+                  "voice/silence"
+                ]
+              },
+              {
+                "group": "Connecting and operating",
+                "pages": ["voice/recording", "voice/transports", "voice/outbound-calls", "voice/observability"]
+              },
+              {
+                "group": "Reference and extensions",
+                "pages": ["voice/configuration", "voice/custom-pipelines"]
+              }
             ]
           },
           {
@@ -53,16 +84,7 @@
               "workflows/branching",
               "workflows/errors-and-failure",
               "workflows/agents-and-llms",
-              "workflows/human-in-the-loop",
-              {
-                "group": "Examples",
-                "pages": [
-                  "examples/workflows/sequential-steps",
-                  "examples/workflows/parallel-fan-out",
-                  "examples/workflows/conditional-routing",
-                  "examples/workflows/workflow-composition"
-                ]
-              }
+              "workflows/human-in-the-loop"
             ]
           },
           {
@@ -116,6 +138,8 @@
             "group": "Guides",
             "pages": [
               "examples/guides/mail-assistant",
+              "examples/guides/notion-assistant",
+              "examples/guides/qlik-analyst",
               "examples/guides/slack-bot",
               "examples/guides/whatsapp-assistant"
             ]
@@ -182,6 +206,30 @@
               "examples/workflows/conditional-routing",
               "examples/workflows/parallel-fan-out",
               "examples/workflows/workflow-composition"
+            ]
+          }
+        ]
+      },
+      {
+        "tab": "Model Reference",
+        "groups": [
+          {
+            "group": "Model Reference",
+            "pages": [
+              "models/overview",
+              "models/anthropic",
+              "models/byteplus",
+              "models/cerebras",
+              "models/fireworks",
+              "models/google",
+              "models/groq",
+              "models/moonshot",
+              "models/openai",
+              "models/sambanova",
+              "models/timbal",
+              "models/togetherai",
+              "models/xai",
+              "models/xiaomi"
             ]
           }
         ]
@@ -630,29 +678,6 @@
         ]
       },
       {
-        "tab": "Model Reference",
-        "groups": [
-          {
-            "group": "Model Reference",
-            "pages": [
-              "models/overview",
-              "models/anthropic",
-              "models/byteplus",
-              "models/cerebras",
-              "models/fireworks",
-              "models/google",
-              "models/groq",
-              "models/moonshot",
-              "models/openai",
-              "models/sambanova",
-              "models/togetherai",
-              "models/xai",
-              "models/xiaomi"
-            ]
-          }
-        ]
-      },
-      {
         "tab": "MCP Integration",
         "pages": [
           {
@@ -668,6 +693,37 @@
               "mcp-integration/windsurf",
               "mcp-integration/zed"
             ]
+          }
+        ]
+      },
+      {
+        "tab": "Data Gateway",
+        "groups": [
+          {
+            "group": "Timbal Connect",
+            "pages": ["connect/index", "connect/network-requirements"]
+          },
+          {
+            "group": "Install",
+            "pages": ["connect/install-windows", "connect/install-linux-macos"]
+          },
+          {
+            "group": "Guided setup",
+            "pages": ["connect/guided-setup"]
+          },
+          {
+            "group": "Configure and operate",
+            "pages": [
+              "connect/connections",
+              "connect/filesystems",
+              "connect/web-services",
+              "connect/operate",
+              "connect/troubleshooting"
+            ]
+          },
+          {
+            "group": "Use your data",
+            "pages": ["connect/sync-data", "connect/mcp"]
           }
         ]
       }

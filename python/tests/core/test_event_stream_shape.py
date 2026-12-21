@@ -270,3 +270,21 @@ class TestNestedGrandchildStream:
         _assert_paired(events, "outer_wf.inner_wf.leaf", count=1)
         assert len(events) == 6, _shape(events)
         assert events[-1].output == 42
+
+
+@pytest.mark.asyncio
+async def test_custom_collector_can_await_and_filter_events():
+    from timbal.collectors.impl.timbal import TimbalCollector
+
+    class OutputOnly(TimbalCollector):
+        async def process(self, event):
+            return super().process(event) if isinstance(event, OutputEvent) else None
+
+    async def stream():
+        yield StartEvent(run_id="r", path="test", call_id="c")
+        yield output
+
+    output = OutputEvent(run_id="r", path="test", call_id="c", status={"code": "success"}, t0=0, t1=1, output=42)
+    collector = OutputOnly(async_gen=stream())
+    assert [event async for event in collector] == [output]
+    assert await collector.collect() is output

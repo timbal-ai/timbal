@@ -38,9 +38,10 @@ both directions.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import os
 import threading
-from functools import lru_cache, partial
+from functools import lru_cache
 
 import numpy as np
 import onnxruntime as ort
@@ -196,18 +197,31 @@ class SmartTurnEouModel(AudioEouModel):
         return _load_ort_session(str(path), self.cpu_count)
 
     async def predict_complete(self, pcm: bytes, *, sample_rate: int) -> float:
+        _, score = await self._smart_turn_window(pcm, sample_rate)
+        return score
+
+    async def _smart_turn_window(
+        self, pcm: bytes, sample_rate: int, *, endpoint: bool = False, previous: tuple[bytes, float] | None = None
+    ) -> tuple[bytes, float]:
         if self._session is None:
             await self.start(sample_rate=sample_rate)
         loop = asyncio.get_running_loop()
-        return await loop.run_in_executor(None, partial(self._predict_sync, pcm, sample_rate))
+        return await loop.run_in_executor(None, self._predict_sync, pcm, sample_rate, endpoint, previous)
 
-    def _predict_sync(self, pcm: bytes, sample_rate: int) -> float:
+    def _predict_sync(
+        self, pcm: bytes, sample_rate: int, endpoint: bool, previous: tuple[bytes, float] | None
+    ) -> tuple[bytes, float]:
         audio = self._prepare_audio(pcm, sample_rate)
+        # Provider debounce often adds only silence beyond the trim point. Compare the exact model
+        # input after resampling and padding, without retaining a second copy of the caller's audio.
+        key = hashlib.sha256(audio).digest() if endpoint or previous is not None else b""
+        if previous is not None and previous[0] == key:
+            return previous
         features = compute_whisper_log_mel_features(audio, do_normalize=True)
         input_features = np.expand_dims(features, axis=0)  # (1, 80, 800)
         outputs = self._session.run(None, {"input_features": input_features})
         # The model returns sigmoid probabilities.
-        return float(outputs[0][0].item())
+        return key, float(outputs[0][0].item())
 
     @staticmethod
     def _trim_trailing_silence(audio: np.ndarray) -> np.ndarray:

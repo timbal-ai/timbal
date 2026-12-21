@@ -55,7 +55,14 @@ class TestGetLongContextThreshold:
     @pytest.mark.parametrize(
         "model_id,expected",
         [
+            ("anthropic/claude-haiku-5-5", 100_000),
+            ("openai/gpt-6.2-astra", 272_000),
+            ("openai/gpt-6.2-sol", 272_000),
             ("openai/gpt-6-astra", 272_000),
+            ("openai/gpt-6.1-sol", 272_000),
+            ("openai/gpt-6.1-terra", 272_000),
+            ("openai/gpt-6-sol", 272_000),
+            ("openai/gpt-6-luna", 272_000),
             ("openai/gpt-5.6-sol", 272_000),
             ("openai/gpt-5.5", 272_000),
             ("openai/gpt-5.4", 272_000),
@@ -74,6 +81,8 @@ class TestGetLongContextThreshold:
         assert get_long_context_threshold("fake/nonexistent-model-xyz") is None
 
     def test_provider_specific_boundary_semantics(self):
+        assert uses_long_context_pricing("anthropic/claude-haiku-5-5", 100_000) is False
+        assert uses_long_context_pricing("anthropic/claude-haiku-5-5", 100_001) is True
         assert uses_long_context_pricing("openai/gpt-6-astra", 272_000) is False
         assert uses_long_context_pricing("openai/gpt-6-astra", 272_001) is True
         assert uses_long_context_pricing("xai/grok-4.6", 199_999) is False
@@ -89,7 +98,10 @@ class TestGetLongContextThreshold:
 
 
 class TestCacheWritePricing:
-    @pytest.mark.parametrize("model_id", ["openai/gpt-6-astra", "openai/gpt-5.6-sol", "openai/gpt-5.6-luna"])
+    @pytest.mark.parametrize(
+        "model_id",
+        ["openai/gpt-6.2-astra", "openai/gpt-6.2-sol", "openai/gpt-6-astra", "openai/gpt-6.1-sol", "openai/gpt-6.1-terra", "openai/gpt-6-sol", "openai/gpt-6-luna", "openai/gpt-5.6-sol", "openai/gpt-5.6-luna"],
+    )
     def test_models_with_published_cache_write_rate(self, model_id: str):
         assert has_cache_write_pricing(model_id) is True
 
@@ -112,10 +124,20 @@ class TestBaseUsageMetric:
 
 
 class TestServiceTierUsageSuffix:
-    def test_astra_tiers(self):
-        assert service_tier_usage_suffix("openai/gpt-6-astra", "fast") == FAST_USAGE_SUFFIX
-        assert service_tier_usage_suffix("openai/gpt-6-astra", "priority") == FAST_USAGE_SUFFIX
-        assert service_tier_usage_suffix("openai/gpt-6-astra", "flex") == FLEX_USAGE_SUFFIX
+    @pytest.mark.parametrize("model", ["openai/gpt-6-astra", "openai/gpt-6.1-sol", "openai/gpt-6.1-terra", "openai/gpt-6-sol", "openai/gpt-6-luna"])
+    def test_gpt6_tiers(self, model):
+        assert service_tier_usage_suffix(model, "fast") == FAST_USAGE_SUFFIX
+        assert service_tier_usage_suffix(model, "priority") == FAST_USAGE_SUFFIX
+        assert service_tier_usage_suffix(model, "flex") == FLEX_USAGE_SUFFIX
+
+    @pytest.mark.parametrize("model", ["openai/gpt-6.2-astra", "openai/gpt-6.2-sol"])
+    def test_gpt62_tiers_have_no_flex(self, model):
+        assert service_tier_usage_suffix(model, "fast") == FAST_USAGE_SUFFIX
+        assert service_tier_usage_suffix(model, "priority") == FAST_USAGE_SUFFIX
+        assert service_tier_usage_suffix(model, "flex") == ""
+
+    def test_terra_has_no_ultrafast(self):
+        assert service_tier_usage_suffix("openai/gpt-6.1-terra", "ultrafast") == ""
 
     def test_unpriced_tier_is_ignored(self):
         assert service_tier_usage_suffix("openai/gpt-4o", "fast") == ""

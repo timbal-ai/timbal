@@ -373,16 +373,16 @@ class TestWorkflowSuspendDurable:
 
 
 # ---------------------------------------------------------------------------
-# True process restart — second interpreter resumes via the JSONL file.
+# True process restart — one worker resumes, then a different worker retries.
 # ---------------------------------------------------------------------------
 
 
 _SETUP = textwrap.dedent(
     """
     from pathlib import Path
-    from timbal.state.tracing.providers.jsonl import JsonlTracingProvider
+    from timbal.state.tracing.providers import {provider_name}
     TRACE_PATH = Path(r"{path}")
-    provider = JsonlTracingProvider.configured(_path=TRACE_PATH)
+    provider = {provider_name}.configured(path=TRACE_PATH)
     """
 )
 
@@ -440,7 +440,8 @@ _RESUME_BODY = textwrap.dedent(
 
     async def main():
         out = await tool(parent_id=RUN_ID, resume={INTERACTION_ID: "postgres"}).collect()
-        sys.stdout.write("<<<RESULT>>>" + out.status.code + "::" + str(out.output) + "<<<END>>>")
+        detail = out.output if out.status.code == "success" else out.status.reason
+        sys.stdout.write("<<<RESULT>>>" + out.status.code + "::" + str(detail) + "<<<END>>>")
 
     asyncio.run(main())
     """
@@ -455,10 +456,11 @@ def _extract_result(stdout: str) -> str:
 
 
 class TestRealSubprocessResume:
-    def test_suspend_in_one_process_resume_in_another(self, tmp_path):
-        path = tmp_path / "traces.jsonl"
+    @pytest.mark.parametrize("provider_name", ["JsonlTracingProvider", "SqliteTracingProvider"])
+    def test_suspend_in_one_process_resume_in_another(self, tmp_path, provider_name):
+        path = tmp_path / "traces"
         side_effect = tmp_path / "side_effect.txt"
-        setup = _SETUP.format(path=path.as_posix()).strip()
+        setup = _SETUP.format(path=path.as_posix(), provider_name=provider_name).strip()
         suspend_script = setup + "\n" + _SUSPEND_BODY
         resume_script = setup + "\n" + _RESUME_BODY
 
@@ -473,11 +475,15 @@ class TestRealSubprocessResume:
         assert path.exists(), first.stderr
         assert not side_effect.exists(), "post-suspend code must NOT run before resume"
 
-        second = subprocess.run(  # noqa: S603
-            [sys.executable, "-c", resume_script, str(side_effect), payload["run_id"], payload["interaction_id"]],
-            capture_output=True, text=True, timeout=60,
-        )
+        command = [sys.executable, "-c", resume_script, str(side_effect), payload["run_id"], payload["interaction_id"]]
+        second = subprocess.run(command, capture_output=True, text=True, timeout=60)  # noqa: S603
         assert second.returncode == 0, f"resume failed:\nstdout={second.stdout}\nstderr={second.stderr}"
         result = _extract_result(second.stdout)
         assert result == "success::postgres", second.stderr
-        assert side_effect.read_text() == "postgres", "handler must resume across processes via the JSONL trace"
+        assert side_effect.read_text() == "postgres"
+
+        side_effect.unlink()
+        retry = subprocess.run(command, capture_output=True, text=True, timeout=60)  # noqa: S603
+        assert retry.returncode == 0, retry.stderr
+        assert _extract_result(retry.stdout) == "cancelled::interaction_already_claimed"
+        assert not side_effect.exists()

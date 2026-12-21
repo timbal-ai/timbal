@@ -26,6 +26,7 @@ import asyncio
 import os
 import re
 import sys
+from collections import Counter
 from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
@@ -116,7 +117,7 @@ def _load_dotenv() -> None:
     env_path = ROOT / ".env"
     if not env_path.exists():
         return
-    for line in env_path.read_text().splitlines():
+    for line in env_path.read_text(encoding="utf-8").splitlines():
         line = line.strip()
         if not line or line.startswith("#") or "=" not in line:
             continue
@@ -125,7 +126,7 @@ def _load_dotenv() -> None:
 
 
 def _load_models() -> list[dict]:
-    with MODELS_YAML.open() as f:
+    with MODELS_YAML.open(encoding="utf-8") as f:
         data = yaml.safe_load(f)
     return data.get("models", [])
 
@@ -167,11 +168,53 @@ def _offline_audit(models: list[dict]) -> list[str]:
             errors.append(f"model has both requires_activation and dedicated_only: {mid}")
 
         errors.extend(_check_pricing_fields(m))
+        errors.extend(_check_effort_fields(m))
+
+    ids = {m["id"] for m in models}
+    for m in models:
+        target = m.get("routes_to")
+        if target is not None and target not in ids:
+            errors.append(f"routes_to on {m['id']} names a model not in the catalog: {target}")
+        if target == m["id"]:
+            errors.append(f"routes_to on {m['id']} names itself")
 
     return errors
 
 
-_PRICE_FIELDS = ("input_price", "output_price", "cached_input_price", "cache_write_price")
+def _check_effort_fields(m: dict) -> list[str]:
+    """``reasoning_efforts`` / ``routes_to`` / ``routes_from``, which the router maps efforts from."""
+    import datetime as dt
+
+    from timbal.core.llm.effort import EFFORT_FIELDS, EFFORT_ORDER
+
+    errors: list[str] = []
+    mid = m["id"]
+    for field in EFFORT_FIELDS.values():
+        efforts = m.get(field)
+        if efforts is None:
+            continue
+        if not isinstance(efforts, list) or not all(isinstance(e, str) for e in efforts):
+            errors.append(f"{field} on {mid} must be a list of strings")
+        else:
+            unknown = [e for e in efforts if e not in EFFORT_ORDER]
+            if unknown:
+                errors.append(f"{field} on {mid} has unknown levels {unknown} (known: {list(EFFORT_ORDER)})")
+            if efforts != [e for e in EFFORT_ORDER if e in efforts]:
+                errors.append(f"{field} on {mid} must be in EFFORT_ORDER order: {efforts}")
+            if "reasoning" not in (m.get("capabilities") or []):
+                errors.append(f"{field} on {mid}, which lacks the reasoning capability")
+    since = m.get("routes_from")
+    if since is not None:
+        try:
+            dt.date.fromisoformat(since)
+        except (TypeError, ValueError):
+            errors.append(f"routes_from on {mid} must be a quoted ISO date: {since}")
+    if since is not None and m.get("routes_to") is None:
+        errors.append(f"routes_from on {mid} without routes_to")
+    return errors
+
+
+_PRICE_FIELDS = ("input_price", "output_price", "cached_input_price", "cache_write_price", "cache_write_1h_price")
 
 
 def _check_pricing_fields(m: dict) -> list[str]:
@@ -189,7 +232,7 @@ def _check_pricing_fields(m: dict) -> list[str]:
         if not isinstance(service_tiers, dict):
             errors.append(f"service_tiers must be a mapping on {mid}")
         else:
-            unknown_tiers = set(service_tiers) - {"fast", "flex"}
+            unknown_tiers = set(service_tiers) - {"fast", "flex", "ultrafast"}
             if unknown_tiers:
                 errors.append(f"unknown service_tiers on {mid}: {sorted(unknown_tiers)}")
             for tier, multiplier in service_tiers.items():
@@ -222,6 +265,8 @@ def _check_pricing_fields(m: dict) -> list[str]:
         errors.append(f"long_context.cache_write_price is required on {mid} because cache_write_price is set")
     if m.get("cached_input_price") is not None and long_context.get("cached_input_price") is None:
         errors.append(f"long_context.cached_input_price is required on {mid} because cached_input_price is set")
+    if m.get("cache_write_1h_price") is not None and long_context.get("cache_write_1h_price") is None:
+        errors.append(f"long_context.cache_write_1h_price is required on {mid} because cache_write_1h_price is set")
     for field in _PRICE_FIELDS:
         value = long_context.get(field)
         if value is not None and (not isinstance(value, (int, float)) or value < 0):
@@ -243,7 +288,7 @@ def _check_pricing_fields(m: dict) -> list[str]:
 
 
 def _literal_model_ids() -> list[str]:
-    source = MODELS_PY.read_text()
+    source = MODELS_PY.read_text(encoding="utf-8")
     match = _LITERAL_PATTERN.search(source)
     if not match:
         raise ValueError(f"could not find Model = Literal[...] block in {MODELS_PY}")
@@ -285,7 +330,7 @@ def _check_docs_sync(models: list[dict]) -> list[str]:
             errors.append(f"no docs file for provider {provider} (model {m['id']})")
             continue
         if provider not in doc_cache:
-            doc_cache[provider] = doc_path.read_text()
+            doc_cache[provider] = doc_path.read_text(encoding="utf-8")
         if f"`{m['id']}`" not in doc_cache[provider]:
             rel = doc_path.relative_to(ROOT)
             errors.append(f"model id not documented in {rel}: {m['id']}")
@@ -350,12 +395,23 @@ def _classify_error(
     if status_code == 400 and any(m in lower for m in ("non-serverless", "dedicated endpoint", "model_not_available")):
         return Status.DEDICATED_ONLY if dedicated_only else Status.DEAD
 
+    if "endpoint_not_ready" in lower:
+        return Status.DEDICATED_ONLY if dedicated_only else Status.SKIPPED
+
     if status_code == 402:
+        return Status.SKIPPED
+
+    # Account and transient failures do not establish that a model was retired.
+    if status_code in (401, 403, 408, 429) or status_code >= 500:
         return Status.SKIPPED
 
     if status_code in (404, 410):
         if requires_activation:
             return Status.ACTIVATION_REQUIRED
+        # A catalog entry already marked dedicated-only is expected to fail
+        # on the serverless endpoint until a deployment is provisioned.
+        if dedicated_only and status_code == 404:
+            return Status.DEDICATED_ONLY
         return Status.DEAD
 
     if status_code == 200:
@@ -613,19 +669,6 @@ def _print_results(results: list[ModelResult]) -> None:
             print(f"  {r.model_id}{suffix}")
 
 
-def _is_expected_live_result(r: ModelResult, models_by_id: dict[str, dict]) -> bool:
-    m = models_by_id[r.model_id]
-    if r.status in (Status.OK, Status.IN_CATALOG, Status.ACTIVATION_REQUIRED):
-        return True
-    if r.status == Status.DEDICATED_ONLY and m.get("dedicated_only"):
-        return True
-    if r.status == Status.SKIPPED:
-        return True
-    if r.status == Status.NO_KEY:
-        return True
-    return False
-
-
 def main() -> int:
     parser = argparse.ArgumentParser(description="Audit models.yaml")
     parser.add_argument("--offline", action="store_true", help="Structural checks only (no network)")
@@ -683,21 +726,26 @@ def main() -> int:
             if args.strict:
                 exit_code = 1
 
-    keyed = [r for r in results if r.status != Status.NO_KEY]
-    if not keyed:
-        print("\nNo provider API keys set — live audit skipped (offline checks only).")
-    else:
-        okish = sum(1 for r in results if _is_expected_live_result(r, models_by_id))
-        print(f"\nLive summary: {okish}/{len(keyed)} models ok, skipped, or expected ({len(keyed)} with keys)")
-        if dead:
-            print(f"  {len(dead)} DEAD — review IDs or run with context above")
-        if unexpected_dedicated:
-            print(f"  {len(unexpected_dedicated)} DEDICATED_ONLY without dedicated_only flag in yaml")
+    _print_summary(results)
+    if unexpected_dedicated:
+        print(f"  {len(unexpected_dedicated)} DEDICATED_ONLY without dedicated_only flag in yaml")
 
     if args.strict and dead:
         exit_code = 1
 
     return exit_code
+
+
+def _print_summary(results: list[ModelResult]) -> None:
+    """Keep unverified entries separate from successful probes in audit output."""
+    counts = Counter(r.status for r in results)
+    print(f"\nLive summary ({len(results)} models): "
+          f"{counts[Status.OK]} OK, {counts[Status.IN_CATALOG]} IN_CATALOG, "
+          f"{counts[Status.ACTIVATION_REQUIRED]} ACTIVATION_REQUIRED, "
+          f"{counts[Status.DEDICATED_ONLY]} DEDICATED_ONLY, "
+          f"{counts[Status.DEAD]} DEAD, {counts[Status.SKIPPED]} SKIPPED, {counts[Status.NO_KEY]} NO_KEY")
+    if counts[Status.SKIPPED] or counts[Status.NO_KEY]:
+        print("  SKIPPED and NO_KEY entries are unverified, not confirmed available.")
 
 
 if __name__ == "__main__":

@@ -325,6 +325,52 @@ class TestAnthropicCollectorWebSearch:
         assert isinstance(msg.content[0], CustomContent)
 
 
+class TestAnthropicCollectorToolSearch:
+    def test_tool_search_result_kept_verbatim(self):
+        from anthropic.types import ServerToolUseBlock, ToolSearchToolResultBlock
+
+        _make_context()
+        collector = _make_collector()
+        collector.process(_make_message_start())
+        collector.process(RawContentBlockStartEvent(**{
+            "type": "content_block_start",
+            "index": 0,
+            "content_block": ServerToolUseBlock(
+                type="server_tool_use", id="srvtoolu_1", name="tool_search_tool_bm25", input={}
+            ),
+        }))
+        collector.process(RawContentBlockStopEvent(**{"type": "content_block_stop", "index": 0}))
+        item = collector.process(RawContentBlockStartEvent(**{
+            "type": "content_block_start",
+            "index": 1,
+            "content_block": ToolSearchToolResultBlock(
+                type="tool_search_tool_result",
+                tool_use_id="srvtoolu_1",
+                content={
+                    "type": "tool_search_tool_search_result",
+                    "tool_references": [{"type": "tool_reference", "tool_name": "get_weather"}],
+                },
+            ),
+        }))
+        assert item is None
+
+        msg = collector.result()
+        assert msg.content[0].is_server_tool_use
+        block = msg.content[1]
+        assert isinstance(block, CustomContent)
+        assert block.to_anthropic_input() == {
+            "type": "tool_search_tool_result",
+            "tool_use_id": "srvtoolu_1",
+            "content": {
+                "type": "tool_search_tool_search_result",
+                "tool_references": [{"type": "tool_reference", "tool_name": "get_weather"}],
+            },
+        }
+        # Provider-internal: never sent to OpenAI after a fallback switch.
+        assert block.to_openai_responses_input(role="assistant") is None
+        assert block.to_openai_chat_completions_input() is None
+
+
 class TestAnthropicCollectorMessageDelta:
     def test_stop_reason_end_turn(self):
         _make_context()
@@ -527,6 +573,41 @@ class TestAnthropicCollectorUsageAccounting:
             "anthropic/claude-sonnet-5:output_tokens": 4,
         }
 
+    def test_sonnet_55_mixed_cache_and_thinking_costs_are_disjoint(self):
+        usage = self._run(
+            {
+                "input_tokens": 100, "output_tokens": 1,
+                "cache_read_input_tokens": 1000, "cache_creation_input_tokens": 700,
+                "cache_creation": {"ephemeral_5m_input_tokens": 200, "ephemeral_1h_input_tokens": 500},
+            },
+            {
+                "output_tokens": 50, "output_tokens_details": {"thinking_tokens": 30},
+                "server_tool_use": {"web_search_requests": 2, "web_fetch_requests": 1},
+            },
+            billing_id="anthropic/claude-sonnet-5-5",
+        )
+        assert usage == {
+            "anthropic/claude-sonnet-5-5:input_tokens": 100,
+            "anthropic/claude-sonnet-5-5:cache_read_input_tokens": 1000,
+            "anthropic/claude-sonnet-5-5:ephemeral_5m_input_tokens": 200,
+            "anthropic/claude-sonnet-5-5:ephemeral_1h_input_tokens": 500,
+            "anthropic/claude-sonnet-5-5:output_tokens": 50,
+            "anthropic/claude-sonnet-5-5:web_search_requests": 2,
+            "anthropic/claude-sonnet-5-5:web_fetch_requests": 1,
+        }
+
+        # Official global standard rates, USD per token/request. Thinking is already
+        # in output_tokens; aggregate cache writes must not be billed a second time.
+        from decimal import Decimal
+
+        rates = {
+            "input_tokens": "0.000002", "output_tokens": "0.000010",
+            "cache_read_input_tokens": "0.0000001", "ephemeral_5m_input_tokens": "0.0000025",
+            "ephemeral_1h_input_tokens": "0.000004", "web_search_requests": "0.01", "web_fetch_requests": "0",
+        }
+        cost = sum(count * Decimal(rates[key.split(":", 1)[1]]) for key, count in usage.items())
+        assert cost == Decimal("0.0233")
+
     def test_one_hour_cache_write_bills_at_its_own_unit(self):
         """1h writes are 2x input (vs 1.25x for 5m); the aggregate unit would under-bill them."""
         usage = self._run(
@@ -599,22 +680,23 @@ class TestAnthropicCollectorUsageAccounting:
         assert usage["anthropic/claude-sonnet-5:web_search_requests"] == 2
         assert "anthropic/claude-sonnet-5:web_fetch_requests" not in usage
 
-    def test_fast_mode_suffixes_token_units_when_catalog_prices_it(self):
-        """Opus 5 fast mode (2x): ``usage.speed == "fast"`` ships on message_start only."""
+    @pytest.mark.parametrize("billing_id", ["anthropic/claude-opus-5", "anthropic/claude-opus-5-5"])
+    def test_fast_mode_suffixes_token_units_when_catalog_prices_it(self, billing_id):
+        """Opus fast mode (2x): ``usage.speed == "fast"`` ships on message_start only."""
         usage = self._run(
             {"input_tokens": 11, "output_tokens": 1, "cache_creation_input_tokens": 200, "cache_read_input_tokens": 50,
              "cache_creation": {"ephemeral_5m_input_tokens": 200, "ephemeral_1h_input_tokens": 0},
              "service_tier": "standard", "inference_geo": "global", "speed": "fast"},
             {"input_tokens": 11, "output_tokens": 5, "cache_creation_input_tokens": 200, "cache_read_input_tokens": 50,
              "server_tool_use": {"web_search_requests": 1, "web_fetch_requests": 0}},
-            billing_id="anthropic/claude-opus-5",
+            billing_id=billing_id,
         )
         assert usage == {
-            "anthropic/claude-opus-5:input_tokens_fast": 11,
-            "anthropic/claude-opus-5:cache_read_input_tokens_fast": 50,
-            "anthropic/claude-opus-5:ephemeral_5m_input_tokens_fast": 200,
-            "anthropic/claude-opus-5:output_tokens_fast": 5,
-            "anthropic/claude-opus-5:web_search_requests": 1,
+            f"{billing_id}:input_tokens_fast": 11,
+            f"{billing_id}:cache_read_input_tokens_fast": 50,
+            f"{billing_id}:ephemeral_5m_input_tokens_fast": 200,
+            f"{billing_id}:output_tokens_fast": 5,
+            f"{billing_id}:web_search_requests": 1,
         }
 
     def test_fast_mode_is_ignored_for_models_without_a_fast_tier(self):
@@ -680,4 +762,81 @@ class TestAnthropicCollectorUsageAccounting:
         assert usage == {
             "anthropic/claude-sonnet-5:input_tokens": 40,
             "anthropic/claude-sonnet-5:output_tokens": 12,
+        }
+
+    @pytest.mark.parametrize("prompt_tokens", [99_999, 100_000, 100_001])
+    @pytest.mark.parametrize("bucket", ["input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens"])
+    @pytest.mark.parametrize("interrupted", [False, True])
+    def test_haiku_55_threshold_counts_all_prompt_buckets(self, prompt_tokens, bucket, interrupted):
+        # All buckets remain non-zero; each can contribute enough to cross the
+        # boundary. The TTL breakdown must not be added to the total a second time.
+        start = {
+            "input_tokens": 10,
+            "cache_read_input_tokens": 10,
+            "cache_creation_input_tokens": 10,
+            "output_tokens": 1,
+        }
+        start[bucket] = prompt_tokens - 20
+        writes = start["cache_creation_input_tokens"]
+        start["cache_creation"] = {
+            "ephemeral_5m_input_tokens": writes - 5,
+            "ephemeral_1h_input_tokens": 5,
+        }
+        delta = None if interrupted else {
+            "output_tokens": 50,
+            "server_tool_use": {"web_search_requests": 1, "web_fetch_requests": 0},
+        }
+        model = "anthropic/claude-haiku-5-5"
+        usage = self._run(start, delta, billing_id=model)
+        suffix = "_long_context" if prompt_tokens > 100_000 else ""
+        expected = {
+            f"{model}:input_tokens{suffix}": start["input_tokens"],
+            f"{model}:cache_read_input_tokens{suffix}": start["cache_read_input_tokens"],
+            f"{model}:ephemeral_5m_input_tokens{suffix}": writes - 5,
+            f"{model}:ephemeral_1h_input_tokens{suffix}": 5,
+        }
+        if not interrupted:
+            expected[f"{model}:output_tokens{suffix}"] = 50
+            expected[f"{model}:web_search_requests"] = 1
+        assert usage == expected
+
+    def test_haiku_55_long_context_aggregate_cache_fallback(self):
+        model = "anthropic/claude-haiku-5-5"
+        usage = self._run(
+            {"input_tokens": 1, "cache_creation_input_tokens": 100_000,
+             "cache_read_input_tokens": 0, "output_tokens": 1},
+            {"output_tokens": 5},
+            billing_id=model,
+        )
+        assert usage == {
+            f"{model}:input_tokens_long_context": 1,
+            f"{model}:cache_creation_input_tokens_long_context": 100_000,
+            f"{model}:output_tokens_long_context": 5,
+        }
+
+    def test_haiku_55_tier_uses_final_prompt_totals(self):
+        model = "anthropic/claude-haiku-5-5"
+        usage = self._run(
+            {"input_tokens": 100_000, "cache_read_input_tokens": 0,
+             "cache_creation_input_tokens": 0, "output_tokens": 1},
+            {"input_tokens": 100_001, "output_tokens": 5},
+            billing_id=model,
+        )
+        assert usage == {
+            f"{model}:input_tokens_long_context": 100_001,
+            f"{model}:output_tokens_long_context": 5,
+        }
+
+    @pytest.mark.parametrize("model", ["anthropic/claude-sonnet-5-5", "anthropic/claude-opus-5-5"])
+    def test_full_window_models_keep_standard_units(self, model):
+        usage = self._run(
+            {"input_tokens": 1, "cache_read_input_tokens": 500_000,
+             "cache_creation_input_tokens": 0, "output_tokens": 1},
+            {"output_tokens": 5},
+            billing_id=model,
+        )
+        assert usage == {
+            f"{model}:input_tokens": 1,
+            f"{model}:cache_read_input_tokens": 500_000,
+            f"{model}:output_tokens": 5,
         }

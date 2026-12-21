@@ -12,7 +12,7 @@ from typing import Any
 from timbal.collectors import _collector_registry
 from timbal.collectors.base import BaseCollector
 from timbal.types.content import TextContent, ThinkingContent, ToolUseContent
-from timbal.types.events.delta import DeltaItem, TextDelta, ThinkingDelta, ToolUse
+from timbal.types.events.delta import DeltaItem, Text, TextDelta, Thinking, ThinkingDelta, ToolUse
 from timbal.types.message import Message
 
 
@@ -51,12 +51,12 @@ class StreamingTestCollector(BaseCollector):
 
     def process(self, event: Any) -> Any:
         item = event.item
-        if isinstance(item, TextDelta):
+        if isinstance(item, Text | TextDelta):
             self._track("text", item.id)
-            self._text[item.id] = self._text.get(item.id, "") + item.text_delta
-        elif isinstance(item, ThinkingDelta):
+            self._text[item.id] = self._text.get(item.id, "") + (getattr(item, item.type) or "")
+        elif isinstance(item, Thinking | ThinkingDelta):
             self._track("thinking", item.id)
-            self._thinking[item.id] = self._thinking.get(item.id, "") + item.thinking_delta
+            self._thinking[item.id] = self._thinking.get(item.id, "") + (getattr(item, item.type) or "")
         elif isinstance(item, ToolUse):
             self._track("tool_use", item.id)
             self._tool_uses[item.id] = item

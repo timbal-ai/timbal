@@ -732,6 +732,60 @@ class TestResponseCollectorReasoning:
         assert item.thinking_delta == "reasoning step"
 
 
+class TestResponseCollectorTTFT:
+    """``ttft`` is the first output token, not ``response.created`` (sent with the HTTP headers)."""
+
+    def _start(self) -> tuple[RunContext, ResponseCollector, float]:
+        ctx = _make_context()
+        start = time.perf_counter()
+        collector = ResponseCollector(async_gen=_empty_gen(), start=start)
+        collector.process(ResponseCreatedEvent(
+            type="response.created", response=_make_response(), sequence_number=0,
+        ))
+        collector.process(ResponseInProgressEvent(
+            type="response.in_progress", response=_make_response(), sequence_number=1,
+        ))
+        # Hidden reasoning: the item opens at once, then nothing streams until it is done.
+        collector.process(ResponseOutputItemAddedEvent(
+            type="response.output_item.added", output_index=0, sequence_number=2,
+            item=ResponseReasoningItem(type="reasoning", id="r1", status="in_progress", summary=[]),
+        ))
+        return ctx, collector, start
+
+    def test_hidden_reasoning_is_not_the_first_token(self):
+        ctx, collector, start = self._start()
+        assert collector._first_token is None
+        collector.process(ResponseContentPartAddedEvent(
+            type="response.content_part.added", item_id="m1", output_index=1, content_index=0,
+            part=ResponseOutputText(type="output_text", text="", annotations=[]), sequence_number=3,
+        ))
+        assert collector._first_token is None
+        before_text = time.perf_counter()
+        collector.process(ResponseTextDeltaEvent(
+            type="response.output_text.delta", item_id="m1", output_index=1, content_index=0,
+            delta="Hasta", logprobs=[], sequence_number=4,
+        ))
+        assert collector._first_token is not None and collector._first_token >= before_text
+        collector.result()
+        assert ctx.current_span().metadata["ttft"] == pytest.approx(collector._first_token - start)
+
+    def test_a_tool_call_is_the_first_token(self):
+        _ctx, collector, _start = self._start()
+        collector.process(ResponseOutputItemAddedEvent(
+            type="response.output_item.added", output_index=1, sequence_number=3,
+            item=ResponseFunctionToolCall(
+                type="function_call", id="fc1", call_id="call_1", name="end_call", arguments="", status="in_progress",
+            ),
+        ))
+        assert collector._first_token is not None
+
+    def test_a_response_with_no_output_still_records_metrics(self):
+        ctx, collector, _start = self._start()
+        collector.result()
+        assert ctx.current_span().metadata["ttft"] >= 0
+        assert ctx.current_span().metadata["tps"] >= 0
+
+
 # ---------------------------------------------------------------------------
 # New tests to cover remaining gaps
 # ---------------------------------------------------------------------------
@@ -889,15 +943,16 @@ def _cc_usage_chunk(
         prompt_tokens_details=PromptTokensDetails(cached_tokens=cached, audio_tokens=None, cache_write_tokens=cache_write),
         completion_tokens_details=CompletionTokensDetails(audio_tokens=None, reasoning_tokens=0),
     )
+    # Match SDK response parsing, which accepts new provider values such as "fast"
+    # before they appear in the SDK's service_tier Literal.
     return ChatCompletionChunk(
         id="chatcmpl_usage_tier",
         choices=[],
         created=int(time.time()),
         model=model,
         object="chat.completion.chunk",
-        service_tier=service_tier,
         usage=usage,
-    )
+    ).model_copy(update={"service_tier": service_tier})
 
 
 class TestChatCompletionCollectorPricingTiers:
@@ -976,6 +1031,32 @@ class TestChatCompletionCollectorPricingTiers:
         assert usage["openai/gpt-6-astra:input_cached_tokens"] == 80
         assert usage["openai/gpt-6-astra:input_cache_write_tokens"] == 20
         assert usage["openai/gpt-6-astra:input_text_tokens"] == 0
+
+    @pytest.mark.parametrize("prompt_tokens,suffix", [(199_999, ""), (200_000, "_long_context"), (200_001, "_long_context")])
+    def test_grok_47_cache_hits_count_toward_long_context(self, prompt_tokens, suffix):
+        usage = self._run("xai/grok-4.7", prompt_tokens=prompt_tokens, completion_tokens=10, cached=50_000)
+        assert usage == {
+            f"xai/grok-4.7:input_text_tokens{suffix}": prompt_tokens - 50_000,
+            f"xai/grok-4.7:input_cached_tokens{suffix}": 50_000,
+            f"xai/grok-4.7:output_text_tokens{suffix}": 10,
+        }
+
+    @pytest.mark.parametrize("model", ["openai/gpt-6.1-sol", "openai/gpt-6-sol", "openai/gpt-6-luna"])
+    @pytest.mark.parametrize("tokens,context_suffix", [(272_000, ""), (272_001, "_long_context")])
+    @pytest.mark.parametrize(
+        "tier,tier_suffix", [("default", ""), ("flex", "_flex"), ("fast", "_fast"), ("priority", "_fast")],
+    )
+    def test_gpt6_sol_luna_pricing_buckets(self, model, tokens, context_suffix, tier, tier_suffix):
+        usage = self._run(
+            model, prompt_tokens=tokens, completion_tokens=10, cached=1_000, cache_write=2_000, service_tier=tier,
+        )
+        suffix = context_suffix + tier_suffix
+        assert usage == {
+            f"{model}:input_text_tokens{suffix}": tokens - 3_000,
+            f"{model}:input_cached_tokens{suffix}": 1_000,
+            f"{model}:input_cache_write_tokens{suffix}": 2_000,
+            f"{model}:output_text_tokens{suffix}": 10,
+        }
 
     def test_short_context_uses_base_units(self):
         usage = self._run("openai/gpt-6-astra", prompt_tokens=200_000, completion_tokens=10)
@@ -1610,6 +1691,32 @@ class TestResponseCollectorHandleCompleted:
 
 class TestResponseCollectorPricingTiers:
     """Cache-write accounting and long-context repricing on the Responses path."""
+
+    @pytest.mark.parametrize("prompt_tokens,suffix", [(199_999, ""), (200_000, "_long_context"), (200_001, "_long_context")])
+    def test_grok_47_cache_hits_count_toward_long_context(self, prompt_tokens, suffix):
+        usage = self._run("xai/grok-4.7", input_tokens=prompt_tokens, output_tokens=10, cached=50_000)
+        assert usage == {
+            f"xai/grok-4.7:input_text_tokens{suffix}": prompt_tokens - 50_000,
+            f"xai/grok-4.7:input_cached_tokens{suffix}": 50_000,
+            f"xai/grok-4.7:output_text_tokens{suffix}": 10,
+        }
+
+    @pytest.mark.parametrize("model", ["openai/gpt-6.1-sol", "openai/gpt-6-sol", "openai/gpt-6-luna"])
+    @pytest.mark.parametrize("tokens,context_suffix", [(272_000, ""), (272_001, "_long_context")])
+    @pytest.mark.parametrize(
+        "tier,tier_suffix", [("default", ""), ("flex", "_flex"), ("fast", "_fast"), ("priority", "_fast")],
+    )
+    def test_gpt6_sol_luna_pricing_buckets(self, model, tokens, context_suffix, tier, tier_suffix):
+        usage = self._run(
+            model, input_tokens=tokens, output_tokens=10, cached=1_000, cache_write=2_000, service_tier=tier,
+        )
+        suffix = context_suffix + tier_suffix
+        assert usage == {
+            f"{model}:input_text_tokens{suffix}": tokens - 3_000,
+            f"{model}:input_cached_tokens{suffix}": 1_000,
+            f"{model}:input_cache_write_tokens{suffix}": 2_000,
+            f"{model}:output_text_tokens{suffix}": 10,
+        }
 
     def _run(
         self,
@@ -2313,3 +2420,110 @@ class TestResponseCollectorTextAfterLeak:
         assert msg.content[0].phase == "commentary"
         items = msg.to_openai_responses_input()
         assert [i.get("type") or i.get("phase") for i in items] == ["commentary", "function_call"]
+
+
+class TestResponseCollectorToolSearch:
+    """Hosted tool_search items: an SDK without their types parses them as ResponseOutputMessage."""
+
+    CALL = {"id": "tsc_1", "status": "completed", "type": "tool_search_call",
+            "arguments": {"paths": ["get_weather"]}, "execution": "server"}
+    OUTPUT = {"id": "tso_1", "status": "completed", "type": "tool_search_output", "execution": "server",
+              "tools": [{"type": "function", "name": "get_weather", "parameters": {"type": "object"}}]}
+
+    def test_items_kept_verbatim_in_order(self):
+        from timbal.types.content.custom import CustomContent
+
+        _make_context()
+        collector = ResponseCollector(async_gen=_empty_gen(), start=time.perf_counter())
+        items = [
+            ResponseOutputMessage.model_construct(**self.CALL),
+            ResponseOutputMessage.model_construct(**self.OUTPUT),
+            ResponseFunctionToolCall(
+                id="fc_1", call_id="call_1", type="function_call", name="get_weather", arguments='{"city":"Oslo"}'
+            ),
+        ]
+        streamed = []
+        for index, item in enumerate(items):
+            streamed.append(collector.process(ResponseOutputItemAddedEvent(
+                type="response.output_item.added", item=item, output_index=index, sequence_number=index,
+            )))
+            collector.process(ResponseOutputItemDoneEvent(
+                type="response.output_item.done", item=item, output_index=index, sequence_number=index,
+            ))
+        assert isinstance(streamed[0], ToolUse) and streamed[0].is_server_tool_use and streamed[0].name == "tool_search"
+        assert streamed[1] is None
+        message = collector.result()
+        kinds = [c.value["type"] if isinstance(c, CustomContent) else c.type for c in message.content]
+        assert kinds == ["tool_search_call", "tool_search_output", "tool_use"]
+        assert message.content[0].value == self.CALL
+        assert message.content[1].value["tools"][0]["name"] == "get_weather"
+
+    def test_function_call_namespace_is_kept_for_replay(self):
+        _make_context()
+        collector = ResponseCollector(async_gen=_empty_gen(), start=time.perf_counter())
+        # A function hosted tool search loaded comes back in a namespace of its own name;
+        # older SDK models don't declare the field, so it arrives as an extra.
+        fn = ResponseFunctionToolCall.model_construct(
+            id="fc_1", call_id="call_1", type="function_call", name="get_weather",
+            arguments='{"city":"Oslo"}', namespace="get_weather",
+        )
+        plain = ResponseFunctionToolCall(id="fc_2", call_id="call_2", type="function_call", name="get_time",
+                                         arguments="{}")
+        for index, item in enumerate((fn, plain)):
+            collector.process(ResponseOutputItemAddedEvent(
+                type="response.output_item.added", item=item, output_index=index, sequence_number=index,
+            ))
+            collector.process(ResponseOutputItemDoneEvent(
+                type="response.output_item.done", item=item, output_index=index, sequence_number=index,
+            ))
+        message = collector.result()
+        assert [c.namespace for c in message.content] == ["get_weather", None]
+        items = message.to_openai_responses_input()
+        assert items[0]["namespace"] == "get_weather" and "namespace" not in items[1]
+        assert "namespace" not in str(message.to_anthropic_input())
+
+
+class TestResponseCollectorImageGeneration:
+    """The hosted image tool's item (GenerateImage's native mode, OpenAI's and xAI's)."""
+
+    def test_the_picture_is_kept_for_replay_and_its_progress_is_quiet(self, caplog):
+        import base64
+
+        from openai.types.responses import ResponseImageGenCallGeneratingEvent, ResponseImageGenCallInProgressEvent
+        from openai.types.responses.response_output_item import ImageGenerationCall
+        from timbal.tools.generate_image import images_in
+        from timbal.types.content.hosted_image import HostedImageContent
+
+        _make_context()
+        collector = ResponseCollector(async_gen=_empty_gen(), start=time.perf_counter())
+        picture = b"\x89PNG\r\n\x1a\n" + b"\x00" * 16
+        started = ImageGenerationCall(id="ig_1", type="image_generation_call", status="in_progress", result=None)
+        finished = ImageGenerationCall.model_construct(
+            id="ig_1", type="image_generation_call", status="completed",
+            result=base64.b64encode(picture).decode(), revised_prompt="A red cube.",
+        )
+        streamed = collector.process(ResponseOutputItemAddedEvent(
+            type="response.output_item.added", item=started, output_index=0, sequence_number=0,
+        ))
+        assert isinstance(streamed, ToolUse) and streamed.is_server_tool_use and streamed.name == "generate_image"
+        for index, event in enumerate((
+            ResponseImageGenCallInProgressEvent(
+                type="response.image_generation_call.in_progress", item_id="ig_1", output_index=0, sequence_number=1),
+            ResponseImageGenCallGeneratingEvent(
+                type="response.image_generation_call.generating", item_id="ig_1", output_index=0, sequence_number=2),
+        )):
+            assert collector.process(event) is None, index
+        collector.process(ResponseOutputItemDoneEvent(
+            type="response.output_item.done", item=finished, output_index=0, sequence_number=3,
+        ))
+        assert "Unhandled response event" not in caplog.text
+        message = collector.result()
+        (kept,) = [c for c in message.content if isinstance(c, HostedImageContent)]
+        assert kept.image_generation_call["type"] == "image_generation_call"
+        assert kept.image_generation_call["revised_prompt"] == "A red cube."
+        replayed = message.to_openai_responses_input()[0]
+        assert replayed["role"] == "user"
+        assert replayed["content"][1]["image_url"] == "data:image/png;base64," + finished.result
+        (shown,) = images_in(message)
+        shown.seek(0)
+        assert shown.read() == picture

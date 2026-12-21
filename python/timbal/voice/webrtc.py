@@ -35,7 +35,7 @@ except ImportError as e:  # pragma: no cover — exercised only without the extr
         "uv pip install 'timbal[voice]'"
     ) from e
 
-from .playback import PlaybackTracker
+from .playback import INTERRUPT_FADE_SECS, PlaybackTracker, fade_out
 
 logger = structlog.get_logger("timbal.voice.webrtc")
 
@@ -55,20 +55,23 @@ class PcmQueueTrack(MediaStreamTrack):
     48kHz itself, so no resampling happens here.
 
     ``played_bytes`` counts only *real* PCM dequeued into sent frames —
-    silence padding and audio dropped by :meth:`flush` never touch the played
-    axis. That is exactly the contract interruption truncation needs.
+    silence padding, audio dropped by :meth:`flush` and the faded tail it
+    leaves never touch the played axis. That is exactly the contract
+    interruption truncation needs.
     """
 
     kind = "audio"
 
-    def __init__(self, sample_rate: int = 16_000) -> None:
+    def __init__(self, sample_rate: int = 16_000, *, fade_secs: float = INTERRUPT_FADE_SECS) -> None:
         super().__init__()
         if sample_rate <= 0:
             raise ValueError("sample_rate must be positive")
         self._sample_rate = sample_rate
         self._samples_per_frame = int(sample_rate * _FRAME_SECS)
         self._frame_bytes = self._samples_per_frame * 2
+        self._fade_secs = fade_secs
         self._buf = bytearray()
+        self._fade = bytearray()
         self._played_bytes = 0
         self._timestamp = 0
         self._started_at: float | None = None
@@ -81,10 +84,13 @@ class PcmQueueTrack(MediaStreamTrack):
     def flush(self) -> int:
         """Barge-in: drop everything not yet handed to the RTP sender.
 
-        Returns the number of bytes discarded. The played position is
-        untouched — dropped audio was never heard.
+        Its first ``fade_secs`` still go out, faded to silence, ahead of any
+        later audio. Returns the number of bytes discarded, that tail
+        included. The played position is untouched — dropped audio was never
+        heard.
         """
         dropped = len(self._buf)
+        self._fade = bytearray(fade_out(self._buf, self._sample_rate, self._fade_secs))
         self._buf.clear()
         return dropped
 
@@ -114,9 +120,13 @@ class PcmQueueTrack(MediaStreamTrack):
             if wait > 0:
                 await asyncio.sleep(wait)
 
-        chunk = bytes(self._buf[: self._frame_bytes])
-        del self._buf[: len(chunk)]
-        self._played_bytes += len(chunk)
+        if self._fade:
+            chunk = bytes(self._fade[: self._frame_bytes])
+            del self._fade[: len(chunk)]
+        else:
+            chunk = bytes(self._buf[: self._frame_bytes])
+            del self._buf[: len(chunk)]
+            self._played_bytes += len(chunk)
         if len(chunk) < self._frame_bytes:
             # Underrun (or idle): pad with silence. Not counted as played.
             chunk += b"\x00" * (self._frame_bytes - len(chunk))
