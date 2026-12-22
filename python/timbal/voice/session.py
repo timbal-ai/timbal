@@ -177,6 +177,7 @@ from .turn_detection import (
     MAX_UNVOICED_COMMIT_WORDS,
     CommitAction,
     CommitDecision,
+    LocalAudioTurnDetector,
     PartialDecision,
     ProviderTurnDetector,
     TurnDetector,
@@ -5181,7 +5182,14 @@ class VoiceSession:
         cannot swallow it.
         """
         pending = self._eager_unconfirmed
-        if pending and _same_spoken_words(pending, text):
+        # A final can add a cutoff mark without changing a word. Retract
+        # the eager turn and let the local detector decide on that final
+        # before any tool waiting on the prediction is released.
+        if (
+            pending
+            and _same_spoken_words(pending, text)
+            and not (isinstance(self.turn_detector, LocalAudioTurnDetector) and self.turn_detector.cut_off_word(text))
+        ):
             self._eager_unconfirmed = None
             self._settle_eager_gate(confirm=True)
             logger.info("flux_eager_confirmed", text_preview=text[:80])

@@ -1991,6 +1991,11 @@ class LocalAudioTurnDetector(HeuristicTurnDetector):
             self._endpoint_score = (model, result)
         return result[1]
 
+    @staticmethod
+    def cut_off_word(text: str) -> bool:
+        """A provider cutoff mark carries meaning even when the words match an earlier prediction."""
+        return bool(re.search(r"[^\W\d_][-–—]\s*$", text)) and not _is_interrupt_command(text)
+
     async def on_committed(self, text: str, state: TurnState) -> CommitDecision:
         decision = await self._local_decision(text, state)
         # A provider final can end inside a word while the caller is still
@@ -1999,8 +2004,7 @@ class LocalAudioTurnDetector(HeuristicTurnDetector):
         if (
             decision.action in (CommitAction.NEW_TURN, CommitAction.HOLD)
             and not state.assistant_active
-            and re.search(r"[^\W\d_][-–—]\s*$", text)
-            and not _is_interrupt_command(text)
+            and self.cut_off_word(text)
         ):
             minimum = min(self.text_incomplete_hold_timeout_secs, self.hold_timeout_secs)
             if decision.action is CommitAction.HOLD and decision.hold_timeout_secs is None:
