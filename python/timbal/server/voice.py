@@ -46,6 +46,7 @@ from ..voice.config import (
     greeting_for_direction,
     omit_empty_voice_blocks,
 )
+from ..voice.prompt import LIVE_TOOL_LIMIT, live_tool_line
 from .capacity import acquire_session_slot, release_session_slot
 
 logger = structlog.get_logger("timbal.server.voice")
@@ -1731,7 +1732,7 @@ def _build_recorder(defaults: VoiceConfig, *, sample_rate: int) -> tuple[str | N
     return None, None
 
 
-def default_live_instructions(runnable: Any, *, max_tools: int = 12) -> str:
+def default_live_instructions(runnable: Any, *, max_tools: int = LIVE_TOOL_LIMIT) -> str:
     """The recommended GPT-Live prompt skeleton, with the delegation policy built from the Agent's tools.
 
     Follows OpenAI's structure (role → backchannel policy → interruption policy →
@@ -1750,11 +1751,7 @@ def default_live_instructions(runnable: Any, *, max_tools: int = 12) -> str:
             continue
         if name.startswith(("get_background_task", "list_background_tasks", "cancel_background_task", "read_")):
             continue
-        # Plain-function tools keep description=None; their docstring is the next best summary.
-        desc = getattr(t, "description", None) or getattr(getattr(t, "handler", None), "__doc__", None) or ""
-        desc = desc.strip().split("\n", 1)[0]
-        desc = desc[:110].rstrip() + ("…" if len(desc) > 110 else "")
-        caps.append(f"- {name.replace('_', ' ')}: {desc}" if desc else f"- {name.replace('_', ' ')}")
+        caps.append(live_tool_line(t))
     extra = len(caps) - max_tools
     caps = caps[:max_tools]
     if extra > 0:

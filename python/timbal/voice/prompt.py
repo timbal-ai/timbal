@@ -16,10 +16,13 @@ from __future__ import annotations
 import unicodedata
 from collections.abc import Collection, Mapping
 from datetime import UTC, datetime
+from typing import Any
 
 from ..core.llm.prompt_cache import SystemPrompt, voice_prompt
 
 __all__ = ["compose_voice_system_prompt", "voice_prompt"]
+
+LIVE_TOOL_LIMIT = 12
 
 VOICE_TOOL_GUIDANCE = (
     "Speech recognition can garble a question or drop its punctuation. Answer the specific details the caller "
@@ -31,6 +34,15 @@ VOICE_TOOL_GUIDANCE = (
 
 CALL_CONTEXT_VALUE_MAX_CHARS = 200
 """A call-context value longer than this is cut (with ``…``) before it reaches the prompt."""
+
+
+def live_tool_line(tool: Any) -> str:
+    """One bounded capability line for a named tool in the GPT-Live prompt."""
+    name = tool.name.replace("_", " ")
+    desc = getattr(tool, "description", None) or getattr(getattr(tool, "handler", None), "__doc__", None) or ""
+    desc = desc.strip().split("\n", 1)[0]
+    desc = desc[:110].rstrip() + ("…" if len(desc) > 110 else "")
+    return f"- {name}: {desc}" if desc else f"- {name}"
 
 
 def compose_voice_system_prompt(

@@ -90,7 +90,7 @@ from .events import (
 )
 from .language import normalize_language_tag, reply_language_instruction
 from .metrics import TurnMetrics, TurnMetricsEvent
-from .prompt import VOICE_TOOL_GUIDANCE, compose_voice_system_prompt
+from .prompt import LIVE_TOOL_LIMIT, VOICE_TOOL_GUIDANCE, compose_voice_system_prompt, live_tool_line
 from .providers import AudioInputConfig, AudioOutputConfig
 from .session import VoiceSession
 from .turn_detection import (
@@ -2441,6 +2441,33 @@ class LiveSession:
         """The tag the backend agent is told to answer in, or None (it follows the caller)."""
         return self.reply_language
 
+    def _backend_note(self) -> str:
+        from ..core.tool import Tool
+
+        tools = getattr(self.agent, "tools", None)
+        if not tools:
+            return LIVE_BACKEND_NOTE
+        note = LIVE_BACKEND_NOTE + "\n\n" + VOICE_TOOL_GUIDANCE
+        # A plain function can have a summary in the voice prompt but an empty
+        # description in its backend schema. Only fill that gap. The voice
+        # instructions can be client-supplied, so never copy text from them.
+        instructions = getattr(self.transport, "instructions", None)
+        if not isinstance(instructions, str) or not instructions:
+            return note
+        visible = set(instructions.splitlines())
+        summaries = []
+        for tool in tools:
+            if not isinstance(tool, Tool) or tool.description is not None or tool.defer_loading:
+                continue
+            line = live_tool_line(tool)
+            if ": " in line and line in visible:
+                summaries.append(line)
+                if len(summaries) == LIVE_TOOL_LIMIT:
+                    break
+        if summaries:
+            note += "\n\nTool descriptions:\n" + "\n".join(summaries)
+        return note
+
     def prompt_for_turn(self, resolved: Any) -> Any:
         """The backend agent's prompt for one delegation: its own, then the call's facts.
 
@@ -2452,11 +2479,7 @@ class LiveSession:
         """
         return compose_voice_system_prompt(
             resolved,
-            voice_note=(
-                LIVE_BACKEND_NOTE + "\n\n" + VOICE_TOOL_GUIDANCE
-                if getattr(self.agent, "tools", None)
-                else LIVE_BACKEND_NOTE
-            ),
+            voice_note=self._backend_note(),
             call_context=self.call_context,
             call_context_keys=self.prompt_call_context_keys,
             now=datetime.now(UTC),

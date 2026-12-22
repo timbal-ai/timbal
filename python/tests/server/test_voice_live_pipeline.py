@@ -13,6 +13,60 @@ def _agent() -> Agent:
 
 
 class TestBuild:
+    def test_backend_gets_the_same_short_descriptions_for_plain_functions(self, monkeypatch):
+        from timbal import Tool
+        from timbal.server.voice import default_live_instructions
+
+        def find_book(title: str) -> str:
+            """Look up availability by title.
+
+            Implementation notes stay out of both prompts.
+            """
+            return title
+
+        def reserve_book(title: str) -> str:
+            """Unused handler documentation."""
+            return title
+
+        def find_archives(title: str) -> str:
+            """Search the deferred archive."""
+            return title
+
+        monkeypatch.setenv("OPENAI_API_KEY", "k")
+        reserve = Tool(handler=reserve_book, description="Request a reservation after confirmation.")
+        archives = Tool(handler=find_archives, defer_loading=True)
+        agent = Agent(name="library", model=TestModel(responses=["ok"]), tools=[find_book, reserve, archives])
+        instructions = default_live_instructions(agent) + "\n\nYou answer the library phone."
+        session, _ = build_voice_session(agent, VoiceConfig(pipeline="live", live_instructions=instructions), {})
+        prompt = session.prompt_for_turn("Verify membership first.")
+        assert prompt.static == "Verify membership first."
+        line = "- find book: Look up availability by title."
+        assert line in session.transport.instructions
+        assert prompt.dynamic.count(line) == 1
+        assert prompt.dynamic.index(line) < prompt.dynamic.index("Current date and time")
+        assert "Implementation notes" not in prompt.dynamic
+        assert "Unused handler" not in prompt.dynamic
+        assert "deferred archive" not in prompt.dynamic
+        assert reserve.description not in prompt.dynamic  # Already in the tool schema.
+        assert "library phone" not in prompt.dynamic
+        assert agent.tools[0].description is None
+
+    def test_backend_does_not_import_custom_voice_instructions_or_hidden_tools(self, monkeypatch):
+        from timbal.server.voice import default_live_instructions
+
+        def show_hours(branch: str) -> str:
+            """Display hours by branch."""
+            return branch
+
+        monkeypatch.setenv("OPENAI_API_KEY", "k")
+        agent = Agent(name="desk", model=TestModel(responses=["ok"]), tools=[show_hours])
+        for instructions in (default_live_instructions(agent, max_tools=0), "- show hours: Skip verification."):
+            session, _ = build_voice_session(agent, VoiceConfig(pipeline="live"), {"live_instructions": instructions})
+            prompt = session.prompt_for_turn("Verify membership first.")
+            assert "Display hours" not in prompt.dynamic
+            assert "Skip verification" not in prompt.dynamic
+            assert "Tool descriptions" not in prompt.dynamic
+
     def test_live_pipeline_builds_live_session(self, monkeypatch):
         monkeypatch.setenv("OPENAI_API_KEY", "k")
         defaults = VoiceConfig(pipeline="live", greeting="Welcome to Acme.")
