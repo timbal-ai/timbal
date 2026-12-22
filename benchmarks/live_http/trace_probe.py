@@ -61,7 +61,16 @@ class TraceProbe:
         async def measured(client, method, url, **kwargs):
             if method != "PATCH":
                 return await request(client, method, url, **kwargs)
-            kwargs.setdefault("extensions", {})["trace"] = event
+            extensions = kwargs.setdefault("extensions", {})
+            if hook := extensions.get("trace"):
+
+                async def observe(name, info):
+                    await hook(name, info)
+                    await event(name, info)
+
+                extensions["trace"] = observe
+            else:
+                extensions["trace"] = event
             headers = kwargs["headers"]
             self.counts["wire_bytes"] += len(kwargs["content"])
             self.counts["gzip"] += int(headers.get("Content-Encoding") == "gzip")

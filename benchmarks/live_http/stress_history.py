@@ -401,6 +401,27 @@ async def run_wave(args, turn, parents, proc, control, upstream, clients, cancel
     keys = ["first", "answer", "wall", "cancel_204", "cancel_eof", "cancel_upstream", "cancel_finished", "cancel_saved"]
     if args.cancel_profile:
         keys += ["write", "dispatch", "unwind", "disconnect", "gc"]
+    if args.ack_mode:
+        from ack_probe import intervals
+
+        for i, r in enumerate(results):
+            stop = m["finished"][i] - r["cancel_finished"] if targets[i] else None
+            r.update(intervals(m["ack_steps"][i], begin, m["finished"][i], stop))
+            if not targets[i]:
+                r["success"] = r["wall"]
+        keys += [
+            "first_ack",
+            "terminal",
+            "to_barrier",
+            "previous",
+            "prepare",
+            "queued",
+            "headers",
+            "body",
+            "reply",
+            "finish",
+            "success",
+        ]
     per = {k: ms([r[k] for r in results if k in r]) for k in keys}
     lags = m["lag"]
     wave = dict(
@@ -566,6 +587,8 @@ async def run(args):
         retention=None,
         tracing="platform" if args.live or args.trace_fixture else "memory",
         trace_fixture=args.trace_fixture,
+        ack_mode=args.ack_mode,
+        ack_limit=args.ack_limit,
         trace_socket_profile=args.trace_socket_profile,
         trace_socket_idle=args.trace_socket_idle,
         history_bytes=args.size,
@@ -625,6 +648,8 @@ async def run(args):
                 dedup=args.dedup,
                 live=args.live,
                 trace_fixture=args.trace_fixture,
+                ack_mode=args.ack_mode,
+                ack_limit=args.ack_limit,
                 cancel_profile=args.cancel_profile,
                 trace_socket_profile=args.trace_socket_profile,
                 trace_socket_idle=args.trace_socket_idle,
@@ -683,6 +708,17 @@ if __name__ == "__main__":
         help="Count HTTP/1.1 trace reuse and retirement in httpcore 1.0.9",
     )
     p.add_argument("--trace-socket-idle", type=float, help="Override TIMBAL_TRACE_SOCKET_IDLE_SECS for this worker")
+    p.add_argument(
+        "--ack-mode",
+        choices=("fifo", "priority", "protected", "terminal", "adaptive"),
+        help="Time trace barriers and optionally prioritize cancelled runs in this benchmark worker",
+    )
+    p.add_argument(
+        "--ack-limit",
+        type=int,
+        default=128,
+        help="Admission threshold for queued PATCHes. Bypassed requests still count toward it",
+    )
     p.add_argument("--target", type=Path)
     p.add_argument("--width", type=int, default=128)
     p.add_argument("--turns", type=int, default=5)
@@ -717,6 +753,8 @@ if __name__ == "__main__":
             p.error("Expected --target containing the SDK-free timbal installation")
         if options.live and not os.getenv("TIMBAL_APP_ID"):
             p.error("Set the test TIMBAL_APP_ID")
+        if options.ack_limit < 1 or (options.ack_mode and not (options.live or options.trace_fixture)):
+            p.error("Acknowledgement probes require platform tracing and a positive limit")
         if options.trace_socket_idle is not None and (
             not math.isfinite(options.trace_socket_idle) or options.trace_socket_idle < 0
         ):

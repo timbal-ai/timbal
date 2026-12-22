@@ -121,6 +121,9 @@ async def worker(args, home, upstream):
             env["STRESS_TRACE_SOCKET_PROFILE"] = "1"
         if getattr(args, "trace_socket_idle", None) is not None:
             env["TIMBAL_TRACE_SOCKET_IDLE_SECS"] = str(args.trace_socket_idle)
+        if getattr(args, "ack_mode", None):
+            env["STRESS_ACK"] = args.ack_mode
+            env["STRESS_ACK_LIMIT"] = str(args.ack_limit)
         env["STRESS_HISTORY_BYTES"] = str(size)
         env["STRESS_DEDUP"] = str(int(args.dedup))
     if args.diagnose:

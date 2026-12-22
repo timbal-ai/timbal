@@ -50,6 +50,11 @@ def history_agent(provider, size):
 
 def monitor(app, probe):
     """Measure lag in the worker and stamp the last acknowledged save for each run."""
+    steps = None
+    if mode := os.getenv("STRESS_ACK"):
+        from ack_probe import AckProbe
+
+        steps = AckProbe(mode, int(os.environ["STRESS_ACK_LIMIT"]))
     if os.getenv("STRESS_TRACE_SOCKET_PROFILE"):
         from trace_socket_probe import install as profile_sockets
 
@@ -86,7 +91,10 @@ def monitor(app, probe):
         timer = asyncio.get_running_loop().call_later(0.01, tick, now + 0.01)
 
     async def timed(client, method, url, **kwargs):
-        response = await request(client, method, url, **kwargs)
+        if steps and method == "PATCH":
+            response = await steps.patch(request, client, method, url, **kwargs)
+        else:
+            response = await request(client, method, url, **kwargs)
         if method == "PATCH":
             counts = probe.counts
             counts["zstd"] += int(kwargs["headers"].get("Content-Encoding") == "zstd")
@@ -122,6 +130,8 @@ def monitor(app, probe):
             timer.cancel()
         lags.clear()
         ack.clear()
+        if steps:
+            steps.reset()
         if mode:
             reset()
         peak = 0
@@ -168,6 +178,7 @@ def monitor(app, probe):
             "packed": sum(getattr(job, "_packed", None) is not None for job in jobs.values()),
             "finished": [jobs[k].finished_at for k in ids],
             "ack": [ack.get(k) for k in ids],
+            **(steps.sample(ids) if steps else {}),
             **(sample(ids) if mode else {}),
             **({"profile": profile} if profile else {}),
         }
