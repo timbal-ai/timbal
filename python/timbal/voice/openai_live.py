@@ -126,20 +126,23 @@ _BACKCHANNEL = re.compile(
 )
 # Same-turn objections must be complete clauses. In particular, "don't want
 # that" can be a refusal, while "don't want that robot" qualifies the request.
+_CALL_OBJECT = r"(?:me|us|(?:the|my|our|this|that) (?:call|line|caller))"
 _TRANSFER_OBJECTION = re.compile(
     r"(?:(?:please|por favor|si us plau) )?(?:"
     r"never ?mind|(?:cancel|stop)(?: it| that| (?:the |that |this )?transfer\b.*)?|"
     r"(?:hold on|wait|espera)(?: (?:a |one |just a |un )?(?:sec(?:ond)?|minute|momento?|segundo?|minuto?))?|"
     r"(?:no )?(?:i |we )?(?:don'?t|do not)(?: "
     r"(?:want (?:that|this|it|(?:(?:a|the|this|that) transfer|to be transferred)\b.*)|"
-    r"(?:transfer|connect)(?: me\b.*)?|put me through\b.*|send me|do (?:that|it)))?|"
+    rf"(?:transfer|connect)(?: {_CALL_OBJECT}\b.*| (?:to|with) .+)?|"
+    rf"put {_CALL_OBJECT} through\b.*|send {_CALL_OBJECT}(?: (?:to|through|over|on|back)\b.*)?|"
+    r"do (?:that|it)))?|"
     r"(?:mejor|millor) no|no (?:ho vull|lo quiero)|"
     r"no (?:(?:quiero|vull) que )?(?:me |em |m')?(?:lo |la |el |l')?"
     r"(?:pases|pase|passis|passeu|transfieras|transfiera|transfereixis|connectis|conectes)"
     r"\b.*"
     r")(?: please| por favor| si us plau)?"
 )
-_TRANSFER_DECLINE = re.compile(r"no(?:,? (?:thanks?|thank you|gracias|gràcies|please|por favor|si us plau))?")
+_TRANSFER_DECLINE = re.compile(r"(?:^|, *)no(?:,? (?:thanks?|thank you|gracias|gràcies|please|por favor|si us plau))?$")
 
 
 # A caller's transcript that stays this quiet is a finished sentence (see ``_settle_request``).
@@ -1917,7 +1920,7 @@ class LiveSession:
                 continue
             # A leading "no," can introduce a correction. Read what follows
             # before deciding whether the caller actually declined the transfer.
-            if _TRANSFER_DECLINE.fullmatch(sentence) or _is_interrupt_command(sentence):
+            if _TRANSFER_DECLINE.search(sentence) or _is_interrupt_command(sentence):
                 return True
             if _LEADING_INTERRUPT.match(sentence):
                 return True
