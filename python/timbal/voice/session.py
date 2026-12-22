@@ -5056,6 +5056,13 @@ class VoiceSession:
                 text_preview=text[:80],
             )
             return
+        held = self._caller.held_text
+        if held and _ends_in_cut_off_word(held):
+            # Completing a clipped word can replace the stem, or absorb
+            # the prediction into it. Neither leaves a separate span that
+            # TurnResumed can safely retract or the eager tool gate can own.
+            self._arm_hold(held, self._caller.hold_timeout or self.hold_timeout_secs, segment=self._caller.held_segment)
+            return
         from .predictive_eou import AUDIO_COMPLETE
 
         p_audio = await self._audio_vote()

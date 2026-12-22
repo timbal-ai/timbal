@@ -862,6 +862,20 @@ class TestLocalAudioTurnDetector:
         finally:
             await det.close()
 
+    async def test_cutoff_keeps_short_words_and_repairs_a_restarted_stem(self) -> None:
+        det = LocalAudioTurnDetector(audio_eou=_FixedAudioEou(0.99), fallback_text_eou=_FixedTextEou(0.99))
+        await det.start(type("C", (), {"sample_rate": 16000})())
+        try:
+            det.push_audio(b"\x00\x01" * 8000)
+            more = await det.on_committed("the", _state(holding=True, active_user_text="Could you check-"))
+            assert more.action is CommitAction.HOLD and more.text == "Could you check- the"
+            merged = await det.on_committed("schedule?", _state(holding=True, active_user_text=more.text))
+            assert merged.text == "Could you check- the schedule?"
+            fixed = await det.on_committed("delivery time?", _state(holding=True, active_user_text="What's the deli-"))
+            assert fixed.text == "What's the delivery time?"
+        finally:
+            await det.close()
+
     @pytest.mark.parametrize("text", ["Stop-", "Check the round-trip fare.", "Is A-12 available?", "Can I book it?"])
     async def test_complete_or_interrupting_commit_is_not_cut_off(self, text: str) -> None:
         det = LocalAudioTurnDetector(audio_eou=_FixedAudioEou(0.99), fallback_text_eou=_FixedTextEou(0.99))

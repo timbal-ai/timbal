@@ -299,6 +299,11 @@ class TestHoldUnfinished:
         ("first", "next_text", "expected"),
         [
             ("Busca mi reser-", "Busca mi reserva.", "Busca mi reserva."),
+            ("Busca mi reser-", "reserva de hoy.", "Busca mi reserva de hoy."),
+            ("Canvia la reser—", "reserva de demà.", "Canvia la reserva de demà."),
+            ("When is the appoint-", "appointment?", "When is the appointment?"),
+            ("Find a book-", "-store nearby.", "Find a bookstore nearby."),
+            ("Can I have a-", "apple, please?", "Can I have a- apple, please?"),
             ("Mira el tren. Quan—", "surt?", "Mira el tren. Quan— surt?"),
             ("Check the opening-", "Check the opening hours.", "Check the opening hours."),
         ],
@@ -311,6 +316,17 @@ class TestHoldUnfinished:
         merged = await detector.on_committed(next_text, _state(holding=True, active_user_text=held.text))
         assert merged.action is CommitAction.NEW_TURN
         assert merged.text == expected
+
+    async def test_short_continuation_after_cutoff_is_kept_until_next_word(self) -> None:
+        detector = ProviderTurnDetector()
+        held = await detector.on_committed("Could you check-", _state())
+        more = await detector.on_committed("the", _state(holding=True, active_user_text=held.text))
+        assert more.action is CommitAction.HOLD
+        assert more.text == "Could you check- the"
+        merged = await detector.on_committed("schedule?", _state(holding=True, active_user_text=more.text))
+        assert merged.action is CommitAction.NEW_TURN
+        assert merged.text == "Could you check- the schedule?"
+        assert (await detector.on_committed("the", _state())).action is CommitAction.IGNORE
 
     async def test_cutoff_keeps_explicit_timeout_and_allows_interrupts(self) -> None:
         detector = ProviderTurnDetector(hold_unfinished_secs=2.5)

@@ -553,6 +553,19 @@ def _join_held(held: str, text: str) -> str:
     held = held.strip()
     if not held:
         return text
+    if _ends_in_cut_off_word(held):
+        # A restart repeats the stem ("the sched-" / "schedule"). An
+        # explicitly split word has a mark on both sides. A lone trailing
+        # dash can also mean a pause between words, so don't guess there.
+        tail = text.lstrip()
+        if re.match(r"[-–—][^\W\d_]", tail):
+            return held[:-1] + tail[1:]
+        stem = re.search(r"\b([^\W\d_]+)[-–—]$", held)
+        word = re.match(r"[^\W\d_]+", tail)
+        if stem and word and not _is_contentless_single_token(stem[1]):
+            prefix, full = stem[1].casefold(), word[0].casefold()
+            if len(full) > len(prefix) and full.startswith(prefix):
+                return held[: stem.start()] + tail
     return held + " " + text
 
 
@@ -1131,6 +1144,11 @@ def _ends_in_cut_off_word(text: str) -> bool:
     return bool(re.search(r"[^\W\d_][-–—]\s*$", text)) and not _is_interrupt_command(text)
 
 
+def _has_cutoff_hold(state: TurnState) -> bool:
+    """The mark can be followed by a short intervening commit ('check- the')."""
+    return state.holding and bool(re.search(r"[^\W\d_][-–—](?:\s|$)", state.active_user_text))
+
+
 def _is_si_pero(text: str) -> bool:
     """Acknowledgement that already continues ("sí, pero…", "sí, espera")."""
     words = _normalize_spoken(text).split()
@@ -1411,7 +1429,7 @@ class HeuristicTurnDetector(TurnDetector):
             return CommitDecision(action=CommitAction.IGNORE, text=text, reason="garbage")
         if _is_hesitation_only(text):
             return CommitDecision(action=CommitAction.IGNORE, text=text, reason="hesitation")
-        if _is_contentless_single_token(text):
+        if _is_contentless_single_token(text) and not _has_cutoff_hold(state):
             return CommitDecision(action=CommitAction.IGNORE, text=text, reason="contentless")
         # A long commit with zero preceding partials while nothing is playing is
         # almost always an STT hallucination on silence. Uses assistant_active
@@ -1449,7 +1467,7 @@ class HeuristicTurnDetector(TurnDetector):
                 and len(text) < self.CONTINUATION_MAX_CHARS
                 and not _looks_like_fresh_hold_utterance(text)
             ):
-                combined = state.active_user_text.rstrip(", ") + " " + text
+                combined = _join_held(state.active_user_text.rstrip(", "), text)
                 return CommitDecision(action=CommitAction.HOLD, text=combined, reason="hold_merge")
             # Supersede = start the turn NOW, but never DROP the held fragment:
             # it is speech the user actually said and was never answered. STT
@@ -1573,6 +1591,8 @@ class ProviderTurnDetector(TurnDetector):
         is right for a ghost "the" after a finished turn and wrong once a
         phrase is already open ("I need it for" + "the").
         """
+        if _has_cutoff_hold(state) and _is_contentless_single_token(text):
+            return True
         if self.hold_unfinished_secs is None or not state.holding or not state.active_user_text:
             return False
         words = _normalize_spoken(text).split()
@@ -1588,14 +1608,19 @@ class ProviderTurnDetector(TurnDetector):
         # Flux can commit a clipped word even when its eager prediction
         # looked complete. Keep it together with its continuation, including
         # cumulative revisions, without enabling lexical holds by default.
-        if not state.assistant_active and not state.audio_playing and _ends_in_cut_off_word(text):
+        cutoff_hold = _has_cutoff_hold(state)
+        if (
+            not state.assistant_active
+            and not state.audio_playing
+            and (_ends_in_cut_off_word(text) or (cutoff_hold and _is_contentless_single_token(text)))
+        ):
             return CommitDecision(
                 action=CommitAction.HOLD,
                 text=_merge_cumulative(held, text) if held else text,
                 reason="cut_off_word",
                 hold_timeout_secs=self.hold_unfinished_secs or _CUT_OFF_HOLD_SECS,
             )
-        if self.hold_unfinished_secs is None and not (held and _ends_in_cut_off_word(held)):
+        if self.hold_unfinished_secs is None and not cutoff_hold:
             return None
         if held:
             merged = _merge_cumulative(held, text)
@@ -2024,7 +2049,7 @@ class LocalAudioTurnDetector(HeuristicTurnDetector):
         if (
             decision.action in (CommitAction.NEW_TURN, CommitAction.HOLD)
             and not state.assistant_active
-            and _ends_in_cut_off_word(text)
+            and (_ends_in_cut_off_word(text) or (_has_cutoff_hold(state) and _is_contentless_single_token(text)))
         ):
             minimum = min(self.text_incomplete_hold_timeout_secs, self.hold_timeout_secs)
             if decision.action is CommitAction.HOLD and decision.hold_timeout_secs is None:
@@ -2080,7 +2105,7 @@ class LocalAudioTurnDetector(HeuristicTurnDetector):
             and self.audio_eou is not None
             and not _looks_like_fresh_hold_utterance(text)
         ):
-            combined = state.active_user_text.rstrip(", ") + " " + text
+            combined = _join_held(state.active_user_text.rstrip(", "), text)
             decision = CommitDecision(action=CommitAction.HOLD, text=combined, reason="hold_merge")
         # Distinct utterance already replaced the hold — start immediately even
         # if the audio EOU still scores the previous window as incomplete.

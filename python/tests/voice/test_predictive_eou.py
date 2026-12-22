@@ -1081,6 +1081,20 @@ class TestEagerGateOwnership:
         _stub_tts(session)
         return session
 
+    @pytest.mark.parametrize("tail", ["booking.", "-ing."])
+    async def test_only_a_final_can_rewrite_the_held_stem(self, monkeypatch: pytest.MonkeyPatch, tail: str) -> None:
+        ran: list[str] = []
+        session = self._session(monkeypatch, ran)
+        await session._handle_provider_commit("Cancel my book-")
+        await session._handle_provider_prediction(TranscriptEvent(type="eager", text=tail, confidence=0.9))
+        assert session._caller.held_text == "Cancel my book-"
+        assert session._current_turn_task is None and not ran
+        await session._handle_provider_prediction(TranscriptEvent(type="resumed", text="", confidence=0.1))
+        await session._handle_provider_commit(tail)
+        await asyncio.wait_for(session._current_turn_task, 3.0)
+        assert [e.text for e in session.transcript if e.role == "user"] == ["Cancel my booking."]
+        assert ran == ["friday"]
+
     async def test_a_turn_merged_with_a_held_fragment_is_confirmed_by_end_of_turn(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
