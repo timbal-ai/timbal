@@ -28,6 +28,8 @@ except ImportError:
 
 from .. import uploads
 from ..trace import Trace
+from ._history import HistorySnapshot
+from ._history import snapshot as _history_snapshot
 from .base import TracingProvider, _inputs_changed
 
 if TYPE_CHECKING:
@@ -300,13 +302,27 @@ async def _gzip(body: bytes, level: int) -> bytes:
     return await asyncio.to_thread(gzip.compress, body, level)
 
 
+async def _zstd(body: bytes) -> bytes | None:
+    """Match repeated JSON across large model inputs when the optional codec is installed."""
+    try:
+        from zstandard import ZstdCompressor
+    except ImportError:
+        return None
+    compress = ZstdCompressor(level=3).compress
+    if len(body) <= _GZIP_INLINE_MAX:
+        return compress(body)
+    return await asyncio.to_thread(compress, body)
+
+
 class _HostCaps:
     """What a platform host advertised it accepts (learned from its responses), and what it turned down."""
 
-    __slots__ = ("delta", "delta_rejected", "gzip", "gzip_rejected", "select_resume")
+    __slots__ = ("delta", "delta_rejected", "gzip", "gzip_rejected", "select_resume", "zstd", "zstd_rejected")
 
     def __init__(self) -> None:
         self.gzip = False
+        self.zstd = False
+        self.zstd_rejected = False
         self.delta = False
         # A rejection outlives later advertisements (a proxy may pass the header but not the body) and
         # overrides a forced format, so one bad host never drops saves.
@@ -318,6 +334,8 @@ class _HostCaps:
         found = _header_items(headers)
         if "gzip" in found.get("accept-encoding", "").lower():
             self.gzip = True
+        if any(item.strip().lower() == "zstd" for item in found.get("accept-encoding", "").split(",")):
+            self.zstd = True
         if DELTA_MEDIA_TYPE in found.get("accept-patch", "").lower():
             self.delta = True
         if "resume" in found.get(SELECT_HEADER, "").lower():
@@ -580,6 +598,12 @@ class PlatformTracingProvider(TracingProvider):
     once the endpoint advertised it (``Accept-Encoding: gzip`` on a response, RFC 7694; for an app's runs, the
     host)."""
 
+    deduplicate_history: bool = False
+    """Encode shared history prefixes once per full snapshot and retain them once in the local
+    cache. Requests and reads still contain complete message lists. With timbal[zstd] installed,
+    prefer Zstandard for uploads to endpoints advertising it, unless compress is explicitly set.
+    No change to platform storage, decompressed size limits, or when checkpoints are taken."""
+
     gzip_level: int = 5
     """Compression level for gzipped snapshots, from 0 to 9. Lower levels favor CPU time over
     upload size. This setting leaves the endpoint negotiation and plain JSON fallback unchanged."""
@@ -607,7 +631,7 @@ class PlatformTracingProvider(TracingProvider):
     _keepalives: ClassVar[OrderedDict[str, _KeepAlive]] = OrderedDict()
 
     # run key -> (monotonic time of the last successful save, the exact PATCH body sent)
-    _recent: ClassVar[OrderedDict[str, tuple[float, bytes]]] = OrderedDict()
+    _recent: ClassVar[OrderedDict[str, tuple[float, bytes | HistorySnapshot]]] = OrderedDict()
     # Snapshots are numbered as they are taken (_next_snapshot): saves of one run overlap (parallel
     # tools, background children) and their PATCHes can finish in any order.
     # run key -> the run's saves in flight. Kept apart from _recent so eviction cannot lose it, and dropped
@@ -697,7 +721,7 @@ class PlatformTracingProvider(TracingProvider):
             size -= len(body)
 
     @classmethod
-    def _remember(cls, key: str, snapshot: int, body: bytes | None) -> None:
+    def _remember(cls, key: str, snapshot: int, body: bytes | HistorySnapshot | None) -> None:
         """Settle a finished save of ``snapshot``; ``body`` is None when the save failed."""
         capacity, ttl = cls._recent_limits()
         now = time.monotonic()
@@ -727,7 +751,8 @@ class PlatformTracingProvider(TracingProvider):
         if entry is None:
             return None
         # Parsed afresh each time, so a reader can never change what the next one sees.
-        stored = json.loads(entry[1])
+        body = entry[1]
+        stored = json.loads(body.expand() if isinstance(body, HistorySnapshot) else body)
         return Trace(stored["trace"], parent_id=stored.get("parent_id"))
 
     @staticmethod
@@ -1211,7 +1236,9 @@ class PlatformTracingProvider(TracingProvider):
         return platform_config, run_path, cls._recent_key(platform_config, run_path)
 
     @classmethod
-    async def _save(cls, run_context: RunContext, *, plain: bool = False, resend: bool = True) -> None:
+    async def _save(
+        cls, run_context: RunContext, *, plain: bool = False, resend: bool = True, allow_zstd: bool = True
+    ) -> None:
         """One PATCH. ``plain``: whole and uncompressed whatever the host advertised. ``resend``: send it
         again, numbered above, if the platform kept a newer snapshot this process did not write."""
         from ....errors import PlatformError
@@ -1236,7 +1263,12 @@ class PlatformTracingProvider(TracingProvider):
             payload = {"parent_id": run_context.parent_id, "trace": _shrink(trace) if shrink else trace}
             if rev is not None:
                 payload["rev"] = rev
-            body = cache_body = _encode(payload)
+            shared = _history_snapshot(payload, _encode) if cls.deduplicate_history and not shrink else None
+            if shared is None:
+                body = cache_body = _encode(payload)
+            else:
+                body = shared.expand()
+                cache_body = shared
             sent = {}
         saves = PlatformTracingProvider._saving.setdefault(key, _Saves())
         saves.pending[snapshot] = asyncio.get_running_loop().create_future()
@@ -1249,10 +1281,26 @@ class PlatformTracingProvider(TracingProvider):
             "X-Timbal-Snapshot": str(snapshot),
         }
         compressed = not plain and cls._compressing(caps)
-        if compressed:
-            headers["Content-Encoding"] = "gzip"
+        zstd = False
         try:
-            wire = await _gzip(body, cls.gzip_level) if compressed else body
+            wire = None
+            if (
+                cls.deduplicate_history
+                and allow_zstd
+                and not plain
+                and cls.compress is None
+                and caps.zstd
+                and not caps.zstd_rejected
+            ):
+                wire = await _zstd(body)
+            if wire is not None:
+                headers["Content-Encoding"] = "zstd"
+                zstd = True
+            elif compressed:
+                headers["Content-Encoding"] = "gzip"
+                wire = await _gzip(body, cls.gzip_level)
+            else:
+                wire = body
             with _pooled(), _as_run(run_context):
                 res = await _request(
                     method="PATCH",
@@ -1274,6 +1322,12 @@ class PlatformTracingProvider(TracingProvider):
                     oversized.popitem(last=False)
                 logger.warning("platform_trace_too_large", run_id=run_context.id, bytes=len(body))
                 await cls._save(run_context, plain=plain, resend=resend)
+                return
+            if zstd and getattr(e, "status_code", None) in (400, 415, 422):
+                # Retry with the existing negotiated gzip/plain path. Do not disable gzip or
+                # span deltas just because a proxy refused the Zstandard body.
+                await cls._save(run_context, resend=resend, allow_zstd=False)
+                caps.zstd_rejected = True
                 return
             if not (delta or compressed) or getattr(e, "status_code", None) not in (400, 415, 422):
                 raise
