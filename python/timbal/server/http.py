@@ -184,6 +184,7 @@ async def lifespan(
 
     stop_reaper = asyncio.Event()
     reaper = asyncio.create_task(_reap_idle_resources(app.state.job_store, stop_reaper))
+    packer = asyncio.create_task(app.state.job_store.pack_finished())
     try:
         # Inside the try: whatever fails here, what startup already began (the voice warmup, the LiveKit
         # driver) is stopped below, not left running in a server that never came up.
@@ -191,6 +192,9 @@ async def lifespan(
         yield
     finally:
         stop_reaper.set()
+        packer.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await packer
         await reaper
         from .chat import close_chat_sessions
 

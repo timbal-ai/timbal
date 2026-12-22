@@ -1,11 +1,15 @@
 import asyncio
+import logging
 import time
+import weakref
 from array import array
 from collections import OrderedDict
 from collections.abc import AsyncGenerator, Callable
 from typing import Any
 
 from uuid_extensions import uuid7
+
+from ._replay import MIN_BYTES, PackedReplay, pack
 
 # How long a finished job stays readable before the store forgets it. The window
 # is what makes reconnection work at the edges: a consumer that dropped just
@@ -87,6 +91,7 @@ class Job:
         self._prefix = ""
         self._last_suffix_seq = 0
         self._entries: list[Any] = []
+        self._packed: PackedReplay | None = None
         # Compact replay stores ASCII payload lengths, often just above
         # Python's small-int cache. Keep one unboxed length per entry.
         # A single oversized event is allowed, so use a 64-bit counter.
@@ -102,11 +107,11 @@ class Job:
     def events(self) -> list[tuple[int, Any]]:
         """All retained entries. Compact logs materialize this snapshot on demand."""
         if self._compact:
-            return self._snapshot(0, len(self._entries))
+            return self._snapshot(0, len(self._sizes))
         return self._entries
 
     def _snapshot(self, offset: int, limit: int) -> list[tuple[int, Any]]:
-        batch = self._entries[offset : offset + limit]
+        batch = self._entries[offset : offset + limit] if self._packed is None else self._packed.read(offset, limit)
         if not self._compact:
             return batch
         # The ring always accounts for the original length. A shorter
@@ -123,6 +128,9 @@ class Job:
         return self.next_seq - 1
 
     def append(self, event: Any) -> None:
+        if self._packed is not None:
+            self._entries = self._packed.read(0, len(self._sizes))
+            self._packed = None
         # HTTP replay passes the already encoded payload, so the byte limit
         # and the live stream can share a single serialization.
         nbytes = _event_nbytes(event) if self._max_bytes > 0 else 0
@@ -266,9 +274,7 @@ class Job:
             self._prefix = ""
 
     def _over_cap(self, n: int, nbytes: int) -> bool:
-        return (self._max_events > 0 and n > self._max_events) or (
-            self._max_bytes > 0 and nbytes > self._max_bytes
-        )
+        return (self._max_events > 0 and n > self._max_events) or (self._max_bytes > 0 and nbytes > self._max_bytes)
 
     def _trim(self) -> None:
         """Drop the oldest events until the ring fits. Never drops the tip.
@@ -313,6 +319,7 @@ class JobStore:
         share_trace_pool: bool = False,
     ) -> None:
         self._jobs: dict[str, Job] = {}
+        self._pack_queue: asyncio.Queue[tuple[weakref.ReferenceType[Job], int]] | None = None
         # All jobs have the same retention window. Track them in completion
         # order so a new request only pays for ids that actually expired.
         # Non-replayable jobs keep only this entry for the require_new check.
@@ -428,6 +435,55 @@ class JobStore:
         self._finished_ids[job_id] = job.finished_at
         if not job.replayable:
             del self._jobs[job_id]
+        elif job._compact and MIN_BYTES <= job._nbytes <= DEFAULT_MAX_BYTES:
+            queue = self._pack_queue
+            if queue is not None and not queue.full():
+                queue.put_nowait((weakref.ref(job), job._nbytes))
+
+    async def pack_finished(self) -> None:
+        """One consumer per HTTP lifespan. Excess work stays readable in plain form."""
+        queue = self._pack_queue = asyncio.Queue(maxsize=1024)
+        try:
+            while True:
+                # Amortize executor handoffs for bursts without waiting for more jobs.
+                first, size = await queue.get()
+                refs = [first]
+                # Stop collecting once a batch reaches 8 MiB. A single large job
+                # may exceed that, but never combine a burst of 32 MiB logs.
+                while size < 8 * 1024 * 1024 and len(refs) < 16 and not queue.empty():
+                    ref, nbytes = queue.get_nowait()
+                    refs.append(ref)
+                    size += nbytes
+                try:
+                    await self._pack_batch(refs)
+                except Exception:
+                    # An optional space saving must never affect job completion or replay.
+                    logging.getLogger(__name__).exception("Failed to compress replay logs")
+                finally:
+                    for _ in refs:
+                        queue.task_done()
+        finally:
+            self._pack_queue = None
+
+    async def _pack_batch(self, refs: list[weakref.ReferenceType[Job]]) -> None:
+        batch = []
+        for ref in refs:
+            job = ref()
+            if job is not None and not job.expired(self._retention_secs):
+                batch.append((job, job.next_seq, job._entries.copy()))
+        if not batch:
+            return
+
+        def compress():
+            return [pack(entries) for _, _, entries in batch]
+
+        results = await asyncio.to_thread(compress)
+        for (job, seq, _), packed in zip(batch, results, strict=True):
+            if packed is not None and seq == job.next_seq:
+                # Readers already have their own batch. Publish on the event loop in
+                # one step, preserving the original sizes, prefix and cursor floor.
+                job._packed = packed
+                job._entries = []
 
     async def _run(self, runnable, params, job: Job, job_id: str, encode_event):
         from ..platform._http_session import platform_http_session
