@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING, Any
 from ...types.message import Message
 from ...utils import transform_schema
 from .prompt_cache import SystemPrompt, anthropic_system_param
+from .retry import _stream_factory
 
 if TYPE_CHECKING:
     from pydantic import BaseModel
@@ -183,21 +184,12 @@ def prepare_messages_request(
         anthropic_kwargs["messages"], {tool.get("name") for tool in anthropic_kwargs.get("tools") or ()}
     )
 
-    async def _create_stream():
-        if output_model is not None:
-            anthropic_kwargs["output_config"] = {
-                **anthropic_kwargs.get("output_config", {}),
-                "format": {
-                    "type": "json_schema",
-                    "schema": transform_schema(output_model),
-                },
-            }
-        res = await client.messages.create(extra_headers=extra_headers, **anthropic_kwargs)
-        try:
-            async for chunk in res:
-                yield chunk
-        finally:
-            if hasattr(res, "aclose"):
-                await res.aclose()
-
-    return _create_stream, "Anthropic"
+    if output_model is not None:
+        anthropic_kwargs["output_config"] = {
+            **anthropic_kwargs.get("output_config", {}),
+            "format": {
+                "type": "json_schema",
+                "schema": transform_schema(output_model),
+            },
+        }
+    return _stream_factory(client.messages.create, extra_headers, anthropic_kwargs), "Anthropic"

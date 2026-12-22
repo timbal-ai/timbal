@@ -14,7 +14,7 @@ from .registry import _PROVIDERS, _ProviderConfig
 
 logger = structlog.get_logger("timbal.core.llm")
 
-# Module-level client cache keyed by (client_class, api_key, base_url, provider, platform_proxy).
+# HTTPX connections and their locks belong to the loop that opened them.
 # Reusing clients preserves the underlying httpx connection pool, avoiding a
 # fresh TCP+TLS handshake on every LLM call (~200-300ms saved per request).
 # Per-request tracing headers (run_id, call_id) are passed via extra_headers
@@ -23,7 +23,7 @@ logger = structlog.get_logger("timbal.core.llm")
 # and insertion have no intervening await, so concurrent callers on the same
 # loop never open duplicate clients for a key.
 _ClientKey = tuple[type, str, str | None, str, bool]
-_CLIENT_CACHE: dict[_ClientKey, Any] = {}
+_CLIENT_CACHE: dict[tuple[asyncio.AbstractEventLoop | None, *_ClientKey], Any] = {}
 
 # Shared httpx client for async file loading. Reused across LLM calls to
 # preserve connection pools to file origins (CDNs, S3, etc.). Lazy-initialized
@@ -58,8 +58,17 @@ def _get_client(
     *,
     verify: ssl.SSLContext | None = None,
 ) -> Any:
-    cache_key = (cls, api_key, base_url, provider, platform_proxy)
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:  # Synchronous construction before a loop starts.
+        loop = None
+    cache_key = (loop, cls, api_key, base_url, provider, platform_proxy)
     if cache_key not in _CLIENT_CACHE:
+        # Forget closed asyncio.run() loops on a miss. A transport cannot
+        # be closed from a different event loop.
+        for key in list(_CLIENT_CACHE):
+            if key[0] is not None and key[0].is_closed():
+                _CLIENT_CACHE.pop(key, None)
         kwargs: dict[str, Any] = {"api_key": api_key, "default_headers": {"x-provider": provider}}
         if verify is not None:
             kwargs["verify"] = verify
@@ -76,7 +85,7 @@ async def close_idle_clients(idle_seconds: float) -> None:
     for key, client in list(_CLIENT_CACHE.items()):
         # Another cleanup can run while a previous pool is closing. Check
         # identity and remove before awaiting so a new caller gets a fresh pool.
-        if _CLIENT_CACHE.get(key) is not client or client.loop not in (None, loop):
+        if key[0] is not loop or _CLIENT_CACHE.get(key) is not client:
             continue
         try:
             if client.users or client.idle_since > cutoff:
@@ -144,7 +153,7 @@ async def _resolve_client_async(
 ) -> tuple[Any, str | None]:
     """Keep warm requests synchronous and load CA certificates off-loop on a miss."""
     key, resolved_url = _client_key(provider, config, api_key, base_url, run_context)
-    client = _CLIENT_CACHE.get(key)
+    client = _CLIENT_CACHE.get((asyncio.get_running_loop(), *key))
     if client is None:
         from .._http_trust import load_trust
 

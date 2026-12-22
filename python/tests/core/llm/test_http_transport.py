@@ -332,79 +332,137 @@ async def test_pool_growth_starts_independently_and_cancellation_releases_all_po
         await asyncio.gather(*tasks, return_exceptions=True)
 
     assert client.users == 0
+    # Cancelled borrowers must leave both pools available for subsequent requests.
+    async with asyncio.timeout(2):
+        async with client.borrow() as first, client.borrow() as second:
+            assert {first, second} == started
     await clients.close_idle_clients(0)
     assert all(http.is_closed for http in started)
     assert not clients._CLIENT_CACHE
 
 
-@pytest.mark.usefixtures("wire")
-async def test_cancelled_replacements_do_not_block_other_pools():
+@pytest.mark.parametrize("provider, terminal", [("openai", "response.completed"), ("anthropic", "message_stop")])
+@pytest.mark.parametrize("disconnect", [True, False])
+async def test_terminal_frame_finishes_even_if_eof_is_delayed_or_broken(wire, provider, terminal, disconnect):
+    import asyncio
+
+    class Stream(httpx.AsyncByteStream):
+        closed = False
+
+        async def __aiter__(self):
+            yield f'data: {{"type":"{terminal}"}}\n\n'.encode()
+            if disconnect:
+                raise httpx.ReadError("closed after terminal frame")
+            await asyncio.Event().wait()
+
+        async def aclose(self):
+            self.closed = True
+
+    calls, replies = wire
+    stream = Stream()
+    replies.append(httpx.Response(200, headers={"content-type": "text/event-stream"}, stream=stream))
+    client, _ = _resolve_client(provider, _PROVIDERS[provider], "local", None, proxy_context())
+    endpoint = client.messages if provider == "anthropic" else client.responses
+    async with asyncio.timeout(1):
+        assert [e.type async for e in await endpoint.create(stream=True)] == [terminal]
+    assert len(calls) == 1 and stream.closed and client.users == 0
+
+
+def test_repeated_asyncio_run_does_not_reuse_sockets_from_a_closed_loop(monkeypatch):
+    import asyncio
+    import threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    from timbal.core.llm import clients
+
+    peers = []
+    monkeypatch.setattr(clients, "_CLIENT_CACHE", {})
+    monkeypatch.setenv("NO_PROXY", "*")
+
+    class Handler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def do_POST(self):
+            self.rfile.read(int(self.headers["Content-Length"]))
+            peers.append(self.client_address)
+            body = _sse_reply().content
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    async def request():
+        client, _ = await _resolve_client_async("openai", _PROVIDERS["openai"], "local", url, None)
+        assert _resolve_client("openai", _PROVIDERS["openai"], "local", url, None)[0] is client
+        events = await client.responses.create(stream=True)
+        assert [event.type async for event in events] == ["response.completed"]
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+        url = f"http://127.0.0.1:{server.server_port}/v1"
+        thread = threading.Thread(target=server.serve_forever, args=(0.02,), daemon=True)
+        thread.start()
+        try:
+            for _ in range(3):
+                asyncio.run(request())
+                assert len(clients._CLIENT_CACHE) == 1
+        finally:
+            server.shutdown()
+            thread.join()
+    assert len(peers) == len(set(peers)) == 3
+
+
+def test_reaping_one_event_loop_leaves_another_loops_client_open(monkeypatch):
     import asyncio
 
     from timbal.core.llm import clients
 
-    client, _ = _resolve_client("openai", _PROVIDERS["openai"], "test", None, proxy_context())
-    entered = []
-    release = asyncio.Event()
+    monkeypatch.setattr(clients, "_CLIENT_CACHE", {})
 
-    async def hold():
-        async with client.borrow() as http:
-            entered.append(http)
-            await release.wait()
+    async def resolve():
+        client, _ = await _resolve_client_async("anthropic", _PROVIDERS["anthropic"], "local", None, None)
+        return client
 
-    # Start on two separate pools and interrupt both, with other tasks queued.
-    tasks = [asyncio.create_task(hold()) for _ in range(5)]
-    await asyncio.sleep(0)
-    for task in tasks:
-        task.cancel()
-    await asyncio.gather(*tasks, return_exceptions=True)
-    assert len(set(entered)) == 2 and client.users == 0
-    assert client._paced_starts > 0
-
-    # The second replacement can be cancelled while waiting for the first.
-    entered.clear()
-    tasks = [asyncio.create_task(hold()) for _ in range(2)]
-    try:
-        await asyncio.sleep(0)
-        assert len(entered) == 1 and client.users == 2
-        tasks[1].cancel()
-        with pytest.raises(asyncio.CancelledError):
-            await tasks[1]
-    finally:
-        release.set()
-        await asyncio.gather(*tasks, return_exceptions=True)
-    assert client.users == 0
-    assert client._paced_starts == 0
-
-    # Both pools can start on the same turn again without waiting on I/O.
-    entered.clear()
-    release.clear()
-    tasks = [asyncio.create_task(hold()) for _ in range(2)]
-    try:
-        await asyncio.sleep(0)
-        assert len(set(entered)) == 2 and client.users == 2
-    finally:
-        release.set()
-        await asyncio.gather(*tasks)
-    await clients.close_idle_clients(0)
-    assert client.users == 0 and not clients._CLIENT_CACHE
+    with asyncio.Runner() as first, asyncio.Runner() as second:
+        a, b = first.run(resolve()), second.run(resolve())
+        assert a is not b
+        first.run(clients.close_idle_clients(0))
+        assert a.http.is_closed and not b.http.is_closed
+        assert second.run(resolve()) is b
+        second.run(clients.close_idle_clients(0))
+        assert not clients._CLIENT_CACHE
 
 
-@pytest.mark.usefixtures("wire")
-async def test_one_interrupted_stream_does_not_slow_a_busy_provider():
+async def test_terminal_deadline_cannot_interrupt_a_pool_release(monkeypatch):
+    """The EOF read completed, but returning the connection outlasts the drain deadline."""
     import asyncio
-    from contextlib import AsyncExitStack
 
-    client, _ = _resolve_client("openai", _PROVIDERS["openai"], "test", None, proxy_context())
-    async with AsyncExitStack() as stack:
-        for _ in range(16):
-            await stack.enter_async_context(client.borrow())
-        with pytest.raises(asyncio.CancelledError):
-            async with client.borrow():
-                raise asyncio.CancelledError
-        assert client.users == 16
-        assert client._paced_starts == 0
-    assert client.users == 0
+    import httpcore
+    from httpcore._async.http11 import AsyncHTTP11Connection
+    from timbal.core.llm.openai_http import OpenAIClient
+
+    close = AsyncHTTP11Connection._response_closed
+
+    async def delayed_close(connection):
+        await asyncio.sleep(0.03)
+        await close(connection)
+
+    monkeypatch.setattr(AsyncHTTP11Connection, "_response_closed", delayed_close)
+    monkeypatch.setenv("NO_PROXY", "*")
+    body = _sse_reply().content
+    reply = b"HTTP/1.1 200 OK\r\nContent-Length: " + str(len(body)).encode() + b"\r\n\r\n" + body
+    backend = httpcore.AsyncMockBackend([reply, reply])
+    client = OpenAIClient(api_key="test", default_headers={}, base_url="http://example.invalid")
+    pool = client.http._transport._pool
+    monkeypatch.setattr(pool._network_backend, "connect_tcp", backend.connect_tcp)
+    try:
+        for _ in range(2):
+            events = await client.responses.create(stream=True)
+            assert [event.type async for event in events] == ["response.completed"]
+            assert not pool._requests and len(pool.connections) == 1
+            assert pool.connections[0].is_idle()
+    finally:
+        await client.close()
 
 
 @pytest.mark.parametrize("chat", [False, True])

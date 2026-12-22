@@ -75,47 +75,69 @@ def test_cached_trace_preserves_json_values_and_deep_tool_inputs(depth):
     assert Provider._recall("tool")["c1"].input == value
 
 
-async def test_cached_reads_yield_and_recheck_the_snapshot_after_waiting(monkeypatch):
-    from timbal.platform._http_session import _ServerTraceSession
-    from timbal.state.tracing.providers import platform
+async def test_cached_reads_yield_and_recheck_the_snapshot_after_waiting():
+    from timbal.platform._http_session import platform_http_session
 
-    pool = _ServerTraceSession()
-    pool.cache_reads = asyncio.Semaphore(1)
-    monkeypatch.setitem(platform._SERVER_TRACE_POOLS, asyncio.get_running_loop(), pool)
+    gate = asyncio.Semaphore(1)
     key = Provider._recent_key(CONFIG, Provider._run_path(CONFIG, "parent"))
     _remember(key, _body(output="first"))
-    readers = [asyncio.create_task(Provider.get(_context(parent_id="parent"))) for _ in range(3)]
-    await asyncio.sleep(0)
-    assert [task.done() for task in readers] == [True, False, False]
-    readers[1].cancel()
-    _remember(key, _body(output="updated"))
-    first, cancelled, last = await asyncio.wait_for(asyncio.gather(*readers, return_exceptions=True), 2)
+    async with platform_http_session(share_trace_pool=True, cache_reads=gate):
+        readers = [asyncio.create_task(Provider.get(_context(parent_id="parent"))) for _ in range(3)]
+        await asyncio.sleep(0)
+        # Keep the scope active until the last reader is admitted.
+        assert [task.done() for task in readers] == [True, False, False]
+        readers[1].cancel()
+        _remember(key, _body(output="updated"))
+        first, cancelled, last = await asyncio.wait_for(asyncio.gather(*readers, return_exceptions=True), 2)
     assert first["c1"].output == "first"
     assert isinstance(cancelled, asyncio.CancelledError)
     assert last["c1"].output == "updated"
-    assert not pool.cache_reads.locked()
+    assert not gate.locked()
 
 
-async def test_only_the_immediate_history_read_can_reuse_a_session_decode(monkeypatch):
-    from timbal.platform._http_session import _ServerTraceSession
+async def test_cache_limit_survives_idle_socket_cleanup():
+    from timbal.platform._http_session import platform_http_session
+    from timbal.server.jobs import JobStore
     from timbal.state.tracing.providers import platform
 
-    pool = _ServerTraceSession()
-    monkeypatch.setitem(platform._SERVER_TRACE_POOLS, asyncio.get_running_loop(), pool)
+    key = Provider._recent_key(CONFIG, Provider._run_path(CONFIG, "parent"))
+    _remember(key, _body(output="local"))
+    async with platform_http_session(share_trace_pool=True):
+        with platform._pooled():
+            pass
+    await platform.close_idle_trace_pool(0)
+
+    async def work():
+        yield (await Provider.get(_context(parent_id="parent")))["c1"].output
+
+    store = JobStore(share_trace_pool=True)
+    jobs = [store.create_job(work, {})[1] for _ in range(25)]
+    await asyncio.sleep(0)
+    assert sum(job.done for job in jobs) == 24
+    await asyncio.gather(*(job.task for job in jobs))
+    assert all(job.events == [(1, "local")] for job in jobs)
+
+
+async def test_only_the_immediate_history_read_can_reuse_a_session_decode():
+    from timbal.platform._http_session import platform_http_session
+    from timbal.state.tracing.providers import platform
+
+    gate = asyncio.Semaphore(1)
     ctx = _context(parent_id="parent")
     key = Provider._recent_key(CONFIG, Provider._run_path(CONFIG, "parent"))
     _remember(key, _body(status={"code": "success"}, output={"value": 1}))
-    with (
-        patch.object(platform, "from_json", wraps=platform.from_json) as decode,
-        patch.object(pool.cache_reads, "acquire", wraps=pool.cache_reads.acquire) as acquire,
-    ):
-        assert await ctx.get_session() == {}
-        history = await ctx._get_parent_trace()
-        # A second queue wait would hold the whole parsed trace behind other conversations.
-        assert decode.call_count == acquire.await_count == 1
-        history["c1"].output["value"] = 2
-        assert (await ctx._get_parent_trace())["c1"].output == {"value": 1}
-        assert decode.call_count == acquire.await_count == 2
+    async with platform_http_session(share_trace_pool=True, cache_reads=gate):
+        with (
+            patch.object(platform, "from_json", wraps=platform.from_json) as decode,
+            patch.object(gate, "acquire", wraps=gate.acquire) as acquire,
+        ):
+            assert await ctx.get_session() == {}
+            history = await ctx._get_parent_trace()
+            # A second queue wait would hold the whole parsed trace behind other conversations.
+            assert decode.call_count == acquire.await_count == 1
+            history["c1"].output["value"] = 2
+            assert (await ctx._get_parent_trace())["c1"].output == {"value": 1}
+            assert decode.call_count == acquire.await_count == 2
 
 
 @pytest.mark.parametrize("change", ["new_save", "new_token", "expired", "next_tick"])
@@ -145,6 +167,17 @@ async def test_session_handoff_rechecks_the_current_snapshot(change, clock):
     assert trace["c1"].output == {"new_save": "new", "next_tick": "old"}.get(change, "remote")
     assert request.await_count == int(change in ("new_token", "expired"))
     assert decode.call_count == int(change in ("new_save", "next_tick"))
+
+
+async def test_reader_change_after_session_still_receives_the_context():
+    ctx = _context(parent_id="parent")
+    key = Provider._recent_key(CONFIG, Provider._run_path(CONFIG, "parent"))
+    _remember(key, _body(status={"code": "success"}, output="old"))
+    await ctx.get_session()
+    updated = Trace([{**RECORD, "output": "custom"}])
+    with patch.object(Provider, "get", AsyncMock(return_value=updated)) as get:
+        assert await ctx._get_parent_trace() is updated
+        get.assert_awaited_once_with(ctx)
 
 
 async def test_mutable_session_values_are_private_even_before_the_next_tick():

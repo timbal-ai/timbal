@@ -8,6 +8,7 @@ from ...types.message import Message
 from ...utils import transform_schema
 from .effort import normalize_responses_params
 from .prompt_cache import SystemPrompt, apply_openai_prompt_cache_key, openai_responses_instructions, system_prompt_text
+from .retry import _stream_factory
 
 if TYPE_CHECKING:
     from pydantic import BaseModel
@@ -221,13 +222,4 @@ def prepare_responses_request(
     if isinstance(responses_kwargs["input"], list):  # Native input also accepts a plain string.
         _drop_stale_loaded_tools(responses_kwargs["input"], _offered_names(responses_kwargs.get("tools") or []))
 
-    async def _create_stream():
-        res = await client.responses.create(extra_headers=extra_headers, **responses_kwargs)
-        try:
-            async for chunk in res:
-                yield chunk
-        finally:
-            if hasattr(res, "aclose"):
-                await res.aclose()
-
-    return _create_stream, "OpenAI Responses"
+    return _stream_factory(client.responses.create, extra_headers, responses_kwargs), "OpenAI Responses"

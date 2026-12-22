@@ -10,6 +10,7 @@ from functools import partial
 from types import SimpleNamespace
 from typing import Any
 
+import anyio
 import httpx
 from httpx_sse import EventSource, SSEError
 
@@ -124,14 +125,7 @@ class StreamingEndpoint:
                 async for message in messages:
                     if not message.data or message.event == "ping":
                         continue
-                    if finished and not self.read_after_finish:
-                        continue
-                    if message.data.strip() == "[DONE]" and self.read_after_finish:
-                        # A finish_reason may precede usage. [DONE] ends all events.
-                        # Give HTTPX one bounded chance to see EOF and reuse the socket.
-                        with suppress(TimeoutError, httpx.TransportError):
-                            async with asyncio.timeout(0.01):
-                                await anext(messages, None)
+                    if self.read_after_finish and message.data.strip() == "[DONE]":
                         finished = True
                         break
                     event = self._decoder.decode(message.data)
@@ -151,6 +145,14 @@ class StreamingEndpoint:
                     if event is not None:
                         emitted = True
                         yield event
+                    if terminal and not self.read_after_finish:
+                        break
+                if finished:
+                    # Bound the EOF wait but respect httpcore's AnyIO shield while
+                    # returning the socket. asyncio.timeout can interrupt that release.
+                    with anyio.move_on_after(0.01), suppress(httpx.TransportError):
+                        async for _ in messages:
+                            pass
                 if emitted and not finished:
                     raise RuntimeError("Provider stream ended without a terminal event")
                 if missing_type and not emitted:
@@ -223,19 +225,14 @@ class ProviderClient:
 
     @asynccontextmanager
     async def borrow(self) -> AsyncIterator[httpx.AsyncClient]:
-        # A prepared request can outlive cache eviction during a long file
-        # download or retry backoff. Give that attempt its own scoped pool.
-        if self.retired:
+        loop = asyncio.get_running_loop()
+        if self.loop is None:
+            self.loop = loop
+        # A prepared request may outlive eviction or move to another loop.
+        if self.retired or self.loop is not loop:
             async with self._new_http() as http:
                 yield http
             return
-        loop = asyncio.get_running_loop()
-        if self.loop is not loop:
-            self.loop = loop
-            self._replacement_gate = asyncio.Lock()
-            self._paced_starts = 0
-            for pool in self._pools:
-                pool.start_gate = asyncio.Lock()
 
         # Include queued borrowers in the load. At low concurrency the first
         # idle pool wins ties, so a warmup and the next request share a socket.
@@ -245,33 +242,11 @@ class ProviderClient:
             self._pools.append(pool)
         pool.users += 1
         try:
-            # Interrupted HTTP/1.1 streams generally need fresh sockets.
-            # While interruptions continue, spread their replacements across
-            # loop turns so connection setup doesn't starve cancel requests.
-            # Resume parallel starts after a success or one round of starts
-            # without another interruption. Neither gate waits on the network.
+            # Give httpcore two turns to claim a socket before it assigns
+            # the next request in this pool. Other pools start independently.
             await pool.start_gate.acquire()
-            try:
-                paced = self._paced_starts > 0
-                if paced:
-                    await self._replacement_gate.acquire()
-                    loop.call_soon(self._replacement_gate.release)
-                    self._paced_starts = max(0, self._paced_starts - 1)
-            finally:
-                # Give httpcore two turns to claim an assigned idle socket
-                # before the next request in this pool looks for one.
-                loop.call_soon(loop.call_soon, pool.start_gate.release)
-            try:
-                yield pool.http
-            except (asyncio.CancelledError, GeneratorExit):
-                # A stray cancellation during a busy, healthy burst should
-                # not slow its peers. Start pacing when demand drains, then
-                # renew it only if the replacement streams also abort.
-                if paced or self.users <= _MAX_POOLS:
-                    self._paced_starts = _MAX_POOLS
-                raise
-            else:
-                self._paced_starts = 0
+            loop.call_soon(loop.call_soon, pool.start_gate.release)
+            yield pool.http
         finally:
             pool.users -= 1
             if not pool.users:

@@ -14,6 +14,7 @@ from ...types.message import Message
 from ...utils import transform_schema
 from .auto import AUTO_PROVIDER, auto_metadata
 from .prompt_cache import SystemPrompt, apply_openai_prompt_cache_key, openai_chat_system_message
+from .retry import _stream_factory
 
 if TYPE_CHECKING:
     from pydantic import BaseModel
@@ -243,13 +244,6 @@ def prepare_chat_completions_request(
             existing = chat_completions_kwargs.get("metadata")
             chat_completions_kwargs["metadata"] = {**(existing if isinstance(existing, dict) else {}), **routing}
 
-    async def _create_stream():
-        res = await client.chat.completions.create(extra_headers=extra_headers, **chat_completions_kwargs)
-        try:
-            async for chunk in res:
-                yield chunk
-        finally:
-            if hasattr(res, "aclose"):
-                await res.aclose()
-
-    return _create_stream, f"{provider} Chat Completions"
+    return _stream_factory(
+        client.chat.completions.create, extra_headers, chat_completions_kwargs
+    ), f"{provider} Chat Completions"

@@ -32,6 +32,7 @@ class _Session:
         self.borrowers = 0
         self.retired = False
         self.share_trace_pool = share_trace_pool
+        self.cache_reads: asyncio.Semaphore | None = None
 
     def usable(self) -> bool:
         return not self.retired and self.loop is asyncio.get_running_loop() and self.pid == os.getpid()
@@ -60,9 +61,6 @@ class _ServerTraceSession(_Session):
     def __init__(self) -> None:
         super().__init__()
         self.pools: list[_TracePool] = []
-        # Spread synchronous parent-trace decoding across loop turns. The
-        # permit is returned on the next turn, independent of network I/O.
-        self.cache_reads = asyncio.Semaphore(24)
         self.idle_since = self.loop.time()
         self.verify: ssl.SSLContext | None = None
 
@@ -125,7 +123,7 @@ _SESSION: ContextVar[_Session | None] = ContextVar("timbal_platform_http_session
 
 
 @asynccontextmanager
-async def platform_http_session(*, share_trace_pool: bool = False):
+async def platform_http_session(*, share_trace_pool: bool = False, cache_reads: asyncio.Semaphore | None = None):
     """Reuse connections within one runner invocation, creating clients lazily.
 
     Nested scopes reuse their live parent. Retiring a scope does not wait for
@@ -138,6 +136,7 @@ async def platform_http_session(*, share_trace_pool: bool = False):
         yield
         return
     session = _Session(share_trace_pool=share_trace_pool)
+    session.cache_reads = cache_reads
     token = _SESSION.set(session)
     try:
         yield

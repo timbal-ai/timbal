@@ -27,6 +27,7 @@ from .tracing.providers import (
     TracingProvider,
     _TracingProviderUnset,
 )
+from .tracing.providers.platform import _ParentRead
 from .tracing.span import Span
 from .tracing.trace import Trace
 
@@ -44,7 +45,6 @@ _NO_QUESTIONS = MappingProxyType({})
 _NOTHING_WAITING: Mapping[tuple[str, str | None], tuple[str, str]] = MappingProxyType({})
 # Waits before reading the parent's trace again when the read failed (a locked database, a busy file).
 _PARENT_READ_RETRIES_S = (0.05, 0.2)
-_PLATFORM_GET = PlatformTracingProvider.get.__func__
 
 # call id -> the run context of every call whose stream has not ended (``Runnable._stream`` keeps it). An ambient
 # call id found here is a call still running, whatever run context is set by now: a run minted under it, or a
@@ -616,17 +616,9 @@ class RunContext(BaseModel):
         self.__dict__["_tracing_provider"] = InMemoryTracingProvider
 
     def _parent_lookup(self) -> Any:
-        """Consume the chat startup lookup once. Admission can change the parent or provider."""
+        """Consume the startup lookup once. Admission can change the parent or provider."""
         read = self.__dict__.pop("_startup_parent", None)
         return read if read is not None and read.matches(self) else self
-
-    async def _load_parent(self, lookup: Any, *, session: bool) -> Trace | None:
-        get = self._tracing_provider.get
-        # Only the built-in platform reader can verify snapshot identity. Custom
-        # providers and earlier runs still perform their own independent reads.
-        if lookup is self and getattr(get, "__func__", None) is _PLATFORM_GET:
-            return await self._tracing_provider._read_platform_trace(self, purpose="session" if session else "history")
-        return await get(lookup)
 
     async def _get_parent_trace(self, run_id: str | None = None) -> Trace | None:
         """Load the trace data for the parent run, or for ``run_id`` further up the chain.
@@ -648,7 +640,7 @@ class RunContext(BaseModel):
         if parent_id and self._tracing_provider is not None:
             lookup = self._parent_lookup() if parent_id == self.parent_id else _EarlierRunLookup(self, parent_id)
             try:
-                return await self._load_parent(lookup, session=False)
+                return await self._tracing_provider.get(lookup)
             except Exception as e:
                 _get_logger().error(
                     "Parent trace fetch failed. Continuing without it...",
@@ -761,7 +753,9 @@ class RunContext(BaseModel):
             if self.parent_id and self._tracing_provider is not None:
                 lookup = self._parent_lookup()
                 try:
-                    trace = await self._load_parent(lookup, session=True)
+                    if lookup is self and _ParentRead.supported(self._tracing_provider):
+                        lookup = _ParentRead(self)
+                    trace = await self._tracing_provider.get(lookup)
                 except Exception as e:
                     # Same degrade-to-empty as a missing trace below: the
                     # platform provider raises on a dangling/unreachable run
@@ -794,8 +788,10 @@ class RunContext(BaseModel):
                     self._session_data.update(root_span.session)
                 elif (
                     lookup is not self
+                    and lookup.matches(self)
                     and isinstance(root_span.status, dict)
                     and root_span.status.get("code") == "success"
+                    and not root_span.usage.get("suspends:required")
                 ):
                     # No mutable session values or pending cards are shared with the history reader.
                     self.__dict__["_startup_parent"] = lookup

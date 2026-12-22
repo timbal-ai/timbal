@@ -327,6 +327,8 @@ class JobStore:
         self._finished_ids: OrderedDict[str, float] = OrderedDict()
         self._retain_tasks = retain_tasks
         self._share_trace_pool = share_trace_pool
+        # Limit synchronous parent decodes per loop turn, even when idle sockets have been reaped.
+        self._cache_reads = asyncio.Semaphore(24) if share_trace_pool else None
         self._retention_secs = retention_secs
         self._max_events = max_events
         self._max_bytes = max_bytes
@@ -494,7 +496,7 @@ class JobStore:
         from ..platform._http_session import platform_http_session
 
         try:
-            async with platform_http_session(share_trace_pool=self._share_trace_pool):
+            async with platform_http_session(share_trace_pool=self._share_trace_pool, cache_reads=self._cache_reads):
                 async for event in runnable(**params):
                     job.append(encode_event(event) if encode_event is not None else event)
         finally:

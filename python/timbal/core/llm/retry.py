@@ -15,6 +15,21 @@ logger = structlog.get_logger("timbal.core.llm")
 MAX_RETRY_DELAY = 30.0
 
 
+def _stream_factory(create, headers, params):
+    """Open a fresh stream per attempt and close it even when the consumer stops early."""
+
+    async def stream():
+        response = await create(extra_headers=headers, **params)
+        try:
+            async for chunk in response:
+                yield chunk
+        finally:
+            if hasattr(response, "aclose"):
+                await response.aclose()
+
+    return stream
+
+
 class _IdleWatchdog:
     """Apply the idle timeout only while waiting for the next provider chunk."""
 

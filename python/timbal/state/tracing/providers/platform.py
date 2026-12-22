@@ -16,7 +16,7 @@ import time
 from collections import OrderedDict, deque
 from time import perf_counter_ns, time_ns
 from types import SimpleNamespace
-from typing import TYPE_CHECKING, ClassVar, Literal
+from typing import TYPE_CHECKING, ClassVar
 
 import structlog
 from pydantic_core import from_json
@@ -726,14 +726,16 @@ class PlatformTracingProvider(TracingProvider):
         cls._prune_recent(now, capacity, ttl)
 
     @classmethod
-    def _recall(cls, key: str, previous: tuple[_RecentEntry, Trace] | None = None) -> Trace | None:
+    def _recall(cls, key: str, read: _ParentRead | None = None) -> Trace | None:
         capacity, ttl = cls._recent_limits()
         cls._prune_recent(time.monotonic(), capacity, ttl)
         entry = PlatformTracingProvider._recent.get(key)
         if entry is None:
             return None
-        if previous is not None and previous[0] is entry:
-            return previous[1]
+        # Session inspection may hand its decode to history only while the
+        # exact acknowledged snapshot is still current, after pending saves.
+        if read is not None and read.snapshot is not None and read.snapshot[0] is entry:
+            return read.snapshot[1]
         _, body, encoding = entry
         if encoding == "gzip":
             body = gzip.decompress(body)
@@ -746,7 +748,11 @@ class PlatformTracingProvider(TracingProvider):
         except ValueError:
             # The standard decoder accepts deeper nesting than pydantic-core.
             stored = json.loads(body)
-        return Trace(stored["trace"], parent_id=stored.get("parent_id"))
+        trace = Trace(stored["trace"], parent_id=stored.get("parent_id"))
+        if read is not None and read.snapshot is None:
+            read.snapshot = (entry, trace)
+            asyncio.get_running_loop().call_soon(read.expire)
+        return trace
 
     @staticmethod
     def _host_caps(host: str, family: str = "", *, create: bool = True) -> _HostCaps:
@@ -932,31 +938,28 @@ class PlatformTracingProvider(TracingProvider):
 
     @classmethod
     @override
-    async def get(cls, run_context: RunContext) -> Trace | None:
+    async def get(cls, run_context: RunContext | _ParentRead) -> Trace | None:
         """See base class."""
-        return await cls._read_platform_trace(run_context)
-
-    @classmethod
-    async def _read_platform_trace(
-        cls, run_context: RunContext, *, purpose: Literal["session", "history"] | None = None
-    ) -> Trace | None:
         from ....platform.utils import _request
 
+        read = None
+        if isinstance(run_context, _ParentRead):
+            read = run_context
+            assert read.context is not None
+            run_context = read.context
         platform_config = cls._resolve_config(run_context)
         try:
             run_path = cls._run_path(platform_config, run_context.parent_id)
         except RunNotStored:
             return None  # _run_path does not know the run (a registry miss): not stored here, as a 404
         key = cls._recent_key(platform_config, run_path)
-        previous = run_context.__dict__.pop("_session_snapshot", None) if purpose == "history" else None
-        # Pace cache decodes before checking pending saves so readers see updates.
-        # The immediate history read already took a slot for its session decode.
-        # Queueing it twice would hold a full parsed trace behind other readers.
-        if previous is None and key in PlatformTracingProvider._recent:
-            pool = _SERVER_TRACE_POOLS.get(asyncio.get_running_loop())
-            if pool is not None:
-                await pool.cache_reads.acquire()
-                pool.loop.call_soon(pool.cache_reads.release)
+        if key in PlatformTracingProvider._recent and (read is None or read.snapshot is None):
+            from ....platform._http_session import _SESSION
+
+            session = _SESSION.get()
+            if session is not None and session.cache_reads is not None and session.usable():
+                await session.cache_reads.acquire()
+                session.loop.call_soon(session.cache_reads.release)
         saves = PlatformTracingProvider._saving.get(key)
         flight = PlatformTracingProvider._flights.get(key)
         waits = list(saves.pending.values()) if saves is not None else []
@@ -967,21 +970,8 @@ class PlatformTracingProvider(TracingProvider):
             # platform could answer 404, or an older snapshot. Only saves already asked for are awaited, so a
             # parent that keeps saving (background children) does not hold every read for the full bound.
             await asyncio.wait(waits, timeout=cls._save_wait_s)
-        entry = PlatformTracingProvider._recent.get(key)
-        recalled = cls._recall(key, previous)
+        recalled = cls._recall(key, read)
         if recalled is not None:
-            if purpose == "session" and recalled._root_call_id is not None:
-                root = recalled[recalled._root_call_id]
-                if (
-                    root.session is None
-                    and isinstance(root.status, dict)
-                    and root.status.get("code") == "success"
-                    and not root.usage.get("suspends:required")
-                ):
-                    # Session startup only inspected this trace. Hand it to the
-                    # immediately following history read, or release it next tick.
-                    run_context.__dict__["_session_snapshot"] = (entry, recalled)
-                    asyncio.get_running_loop().call_soon(run_context.__dict__.pop, "_session_snapshot", None)
             return recalled
         caps = cls._family_caps(platform_config, run_path)
         with _pooled(), _as_run(run_context):
@@ -1531,3 +1521,36 @@ if hasattr(os, "register_at_fork"):
 
 def _encode(payload) -> bytes:
     return json.dumps(payload, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode()
+
+
+_GET = PlatformTracingProvider.get.__func__
+
+
+class _ParentRead:
+    """One startup read, shared by session inspection and the next history lookup."""
+
+    __slots__ = ("context", "parent_id", "provider", "snapshot")
+
+    def __init__(self, context: RunContext):
+        self.context: RunContext | None = context
+        self.provider = context._tracing_provider
+        self.parent_id = context.parent_id
+        self.snapshot: tuple[_RecentEntry, Trace] | None = None
+
+    @staticmethod
+    def supported(provider: type[TracingProvider]) -> bool:
+        # Overridden readers must still receive the real RunContext on both reads.
+        return getattr(provider.get, "__func__", None) is _GET
+
+    def matches(self, context: RunContext) -> bool:
+        return (
+            self.snapshot is not None
+            and self.context is context
+            and self.provider is context._tracing_provider
+            and self.parent_id == context.parent_id
+            and self.supported(self.provider)
+        )
+
+    def expire(self) -> None:
+        self.snapshot = None
+        self.context = None
