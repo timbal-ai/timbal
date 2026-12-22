@@ -310,6 +310,7 @@ class JobStore:
         max_bytes: int | None = DEFAULT_MAX_BYTES,
         *,
         retain_tasks: bool = True,
+        share_trace_pool: bool = False,
     ) -> None:
         self._jobs: dict[str, Job] = {}
         # All jobs have the same retention window. Track them in completion
@@ -317,6 +318,7 @@ class JobStore:
         # Non-replayable jobs keep only this entry for the require_new check.
         self._finished_ids: OrderedDict[str, float] = OrderedDict()
         self._retain_tasks = retain_tasks
+        self._share_trace_pool = share_trace_pool
         self._retention_secs = retention_secs
         self._max_events = max_events
         self._max_bytes = max_bytes
@@ -431,7 +433,7 @@ class JobStore:
         from ..platform._http_session import platform_http_session
 
         try:
-            async with platform_http_session():
+            async with platform_http_session(share_trace_pool=self._share_trace_pool):
                 async for event in runnable(**params):
                     job.append(encode_event(event) if encode_event is not None else event)
         finally:

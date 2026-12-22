@@ -33,6 +33,7 @@ from .base import TracingProvider, _inputs_changed
 if TYPE_CHECKING:
     from collections.abc import Callable
 
+    from ....platform._http_session import _ServerTraceSession, _Session
     from ...config import PlatformConfig
     from ...context import RunContext
 
@@ -372,7 +373,9 @@ def _header_items(headers) -> dict[str, str]:
     return {str(name).lower(): value for name, value in items() if isinstance(value, str)}
 
 
-_TRACE_POOLS: dict[asyncio.AbstractEventLoop, object] = {}
+_TRACE_POOLS: dict[asyncio.AbstractEventLoop, _Session] = {}
+# A plain get() on the same loop must not determine how later server bursts are pooled.
+_SERVER_TRACE_POOLS: dict[asyncio.AbstractEventLoop, _ServerTraceSession] = {}
 
 
 @contextlib.contextmanager
@@ -396,22 +399,26 @@ def _as_run(run_context: RunContext):
 def _pooled():
     """Trace requests on this loop share one connection pool, so a save does not pay a TLS handshake each time.
 
-    Uses the platform HTTP session (no response cookies, per loop and process); a caller that already scoped
-    one keeps it. Closed at :meth:`PlatformTracingProvider.flush`; a loop that ends without one only leaves
-    idle keep-alive sockets for the GC.
+    Uses the platform HTTP session (no response cookies, per loop and process); an explicit caller scope
+    keeps its own pool. Server jobs opt into the loop pool for traces only.
+    The idle reaper and :meth:`PlatformTracingProvider.flush` close the pool.
     """
-    from ....platform._http_session import _SESSION, _Session
+    from ....platform._http_session import _SESSION, _ServerTraceSession, _Session
 
     current = _SESSION.get()
+    server = False
     if current is not None and current.usable():
-        yield
-        return
+        if not current.share_trace_pool:
+            yield
+            return
+        server = True
     loop = asyncio.get_running_loop()
-    for stale in [other for other in _TRACE_POOLS if other.is_closed()]:
-        del _TRACE_POOLS[stale]
-    session = _TRACE_POOLS.get(loop)
+    pools = _SERVER_TRACE_POOLS if server else _TRACE_POOLS
+    for stale in [other for other in pools if other.is_closed()]:
+        del pools[stale]
+    session = pools.get(loop)
     if session is None or not session.usable():
-        session = _TRACE_POOLS[loop] = _Session()
+        session = pools[loop] = _ServerTraceSession() if server else _Session()
     token = _SESSION.set(session)
     try:
         yield
@@ -419,11 +426,28 @@ def _pooled():
         _SESSION.reset(token)
 
 
-async def _close_pool() -> None:
-    session = _TRACE_POOLS.pop(asyncio.get_running_loop(), None)
-    if session is not None:
-        session.retired = True
+async def close_idle_trace_pool(idle_seconds: float) -> None:
+    """Retire an idle trace pool even when no further request comes to expire the sockets."""
+    loop = asyncio.get_running_loop()
+    session = _SERVER_TRACE_POOLS.get(loop)
+    if session is None or session.borrowers or loop.time() - session.idle_since < idle_seconds:
+        return
+    del _SERVER_TRACE_POOLS[loop]
+    session.retired = True
+    try:
         await session.close_if_idle()
+    except Exception as exc:
+        # A close failure must not stop reaping jobs and other clients.
+        logger.warning("trace_pool_close_failed", error_type=type(exc).__name__)
+
+
+async def _close_pool() -> None:
+    loop = asyncio.get_running_loop()
+    for pools in (_SERVER_TRACE_POOLS, _TRACE_POOLS):
+        session = pools.pop(loop, None)
+        if session is not None:
+            session.retired = True
+            await session.close_if_idle()
 
 
 SNAPSHOT_HEADER = "x-timbal-snapshot"

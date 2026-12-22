@@ -126,6 +126,7 @@ def _expired_events(run_id: str, after: int) -> JSONResponse:
 async def _reap_idle_resources(store: JobStore, stop: asyncio.Event) -> None:
     """Release replay logs and provider sockets even when a worker stops receiving traffic."""
     from ..core.llm.clients import close_idle_clients
+    from ..state.tracing.providers.platform import close_idle_trace_pool
 
     # Match the provider pool's five-second HTTPX keep-alive window.
     while not stop.is_set():
@@ -134,6 +135,7 @@ async def _reap_idle_resources(store: JobStore, stop: asyncio.Event) -> None:
         except TimeoutError:
             store.reap()
             await close_idle_clients(idle_seconds=5)
+            await close_idle_trace_pool(idle_seconds=5)
     await close_idle_clients(idle_seconds=0)
 
 
@@ -145,7 +147,8 @@ async def lifespan(
     logger.info("loading_runnable", import_spec=import_spec)
     runnable = import_spec.load()
     app.state.runnable = runnable
-    app.state.job_store = JobStore(retain_tasks=False)
+    # The lifespan flush owns the event loop's trace pool. Other platform calls stay scoped to the job.
+    app.state.job_store = JobStore(retain_tasks=False, share_trace_pool=True)
     app.state.voice_config = merge_voice_config(runnable)
     # Serverless voice boxes: serve one session, then exit (env read here at
     # server start — post-CRIU-restore — never at import time).

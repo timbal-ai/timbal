@@ -228,3 +228,104 @@ async def test_runners_reuse_connection_for_both_trace_writes(http, runner, caps
     assert all(r.method == "PATCH" for r in http.requests)
     assert len(http.clients) == 1
     assert http.clients[0].is_closed
+
+
+async def test_http_jobs_share_only_trace_connections(http):
+    from timbal.server.jobs import JobStore
+    from timbal.state.tracing.providers import platform
+
+    async def work(token):
+        set_run_context(context(token))
+        await _request("GET", "tool")
+        with platform._pooled():
+            await _request("PATCH", "trace")
+        await _request("GET", "other")
+        yield token
+
+    # An unscoped platform read on the same loop must not replace the server pool.
+    with platform._pooled():
+        await _request("GET", "before")
+    store = JobStore(share_trace_pool=True)
+    for token in ("alice", "bob"):
+        _, job = store.create_job(work, {"token": token})
+        await job.task
+        assert job.events == [(1, token)]
+    assert len(http.clients) == 4
+    plain, first, traces, second = http.clients
+    assert first.is_closed and second.is_closed
+    assert not traces.is_closed and not plain.is_closed
+    assert [r.headers["Authorization"] for r in http.requests[1:]] == ["Bearer alice"] * 3 + ["Bearer bob"] * 3
+    assert all("cookie" not in request.headers for request in http.requests)
+    await platform.close_idle_trace_pool(60)
+    assert not traces.is_closed
+    await platform.close_idle_trace_pool(0)
+    assert traces.is_closed and not plain.is_closed
+    await platform.PlatformTracingProvider.flush()
+    assert plain.is_closed
+
+
+async def test_concurrent_server_trace_requests_release_pools_after_flush(http):
+    from timbal.state.tracing.providers import platform
+
+    entered, finish = asyncio.Event(), asyncio.Event()
+
+    async def handle(request):
+        assert request.headers["Authorization"] == f"Bearer {request.url.path[1:]}"
+        if len(http.requests) == 128:
+            entered.set()
+        await finish.wait()
+        return httpx.Response(204)
+
+    async def save(i):
+        set_run_context(context(str(i)))
+        async with platform_http_session(share_trace_pool=True):
+            with platform._pooled():
+                await _request("PATCH", str(i))
+
+    http.handler = handle
+    tasks = [asyncio.create_task(save(i)) for i in range(128)]
+    try:
+        await asyncio.wait_for(entered.wait(), 5)
+        assert len(http.clients) == 8
+        await platform.close_idle_trace_pool(0)
+        session = platform._SERVER_TRACE_POOLS[asyncio.get_running_loop()]
+        assert session.borrowers == 128
+        for task in tasks[::2]:
+            task.cancel()
+        cancelled = await asyncio.gather(*tasks[::2], return_exceptions=True)
+        assert all(isinstance(exc, asyncio.CancelledError) for exc in cancelled)
+        assert session.borrowers == sum(pool.users for pool in session.pools) == 64
+        await platform.PlatformTracingProvider.flush()
+        assert session.retired and not any(client.is_closed for client in http.clients)
+    finally:
+        finish.set()
+        await asyncio.gather(*tasks, return_exceptions=True)
+    assert all(task.result() is None for task in tasks[1::2])
+    assert session.borrowers == 0 and not session.pools
+    assert all(client.is_closed for client in http.clients)
+    await save(129)
+    assert len(http.clients) == 9
+    await platform.close_idle_trace_pool(0)
+    assert http.clients[-1].is_closed
+
+
+async def test_cancel_before_server_trace_socket_assignment(http):
+    from timbal.state.tracing.providers import platform
+
+    async with platform_http_session(share_trace_pool=True):
+        with platform._pooled():
+            await _request("GET", "first")
+            session = platform._SERVER_TRACE_POOLS[asyncio.get_running_loop()]
+            pool = session.pools[0]
+            async with pool.start:
+                task = asyncio.create_task(_request("GET", "waiting"))
+                await asyncio.sleep(0)
+                assert session.borrowers == pool.users == 1
+                task.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await task
+            assert session.borrowers == pool.users == 0
+            await _request("GET", "last")
+    assert [r.url.path for r in http.requests] == ["/first", "/last"]
+    await platform.close_idle_trace_pool(0)
+    assert http.clients[0].is_closed
