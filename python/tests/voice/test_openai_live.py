@@ -2433,6 +2433,37 @@ class TestCallIntegration:
         assert not t.commands("session.thinking.append")
         assert s.delegations["d"]["spoken"] and not s.delegations["d"]["stale"]
 
+    @pytest.mark.parametrize(
+        "language, refusal, yes",
+        [("en", "I didn't say", "yes"), ("es", "No he dicho", "sí"), ("ca", "No he dit", "sí")],
+    )
+    @pytest.mark.parametrize("scenario", ["mixed question", "split refusal", "before prompt", "fresh answer"])
+    async def test_confirmation_requires_a_fresh_utterance(self, language, refusal, yes, scenario):
+        s = LiveSession(FakeLiveTransport([]), reply_language=language)
+        question = openai_live._TRANSFER_QUESTIONS[language]
+        async with asyncio.timeout(2):
+            try:
+                # The first fragment of the refusal may have arrived before
+                # we even asked. The last word alone sounds like consent.
+                if scenario == "before prompt":
+                    await s._dispatch(user(refusal, 1200, 1700))
+                start = len(s.fragments)
+                if scenario in {"mixed question", "fresh answer"}:
+                    await s._dispatch(agent_tx("One moment. " + question, 2000, 4000))
+                    await s._dispatch(user(yes, 2100, 2400))
+                    if scenario == "fresh answer":
+                        await s._dispatch(user(yes, 4300, 4600))
+                else:
+                    await s._dispatch(agent_tx(question, 2000, 4000))
+                    if scenario == "split refusal":
+                        await s._dispatch(user(refusal, 1800, 2300))
+                    await s._dispatch(user(" " + yes, 2400, 2700))
+                answer = s._transfer_answer(start, 1700)
+                assert (answer is True) == (scenario == "fresh answer")
+            finally:
+                await s._close_row("assistant")
+                await s._close_row("user")
+
     async def test_transfer_only_waits_for_new_speech_using_the_configured_row_timeout(self):
         s = LiveSession(FakeLiveTransport([]), row_gap_ms=800, row_close_slack_ms=1200)
         try:

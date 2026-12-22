@@ -2083,8 +2083,7 @@ class LiveSession:
     def _transfer_answer(self, start: int, floor_ms: int) -> bool | None:
         # A caller can answer over the last words of the question. Use the
         # question's start on the audio timeline, not fragment arrival order.
-        fragments = [f for f in self._fragments[start:] if f.start_ms >= floor_ms]
-        spoken = [f for f in fragments if f.role == "assistant"]
+        spoken = [f for f in self._fragments[start:] if f.role == "assistant" and f.start_ms >= floor_ms]
         if not spoken:
             return None
         # GPT-Live can paraphrase or skip an append. A "yes" to an unrelated
@@ -2097,13 +2096,26 @@ class LiveSession:
         question = ""
         for part in reversed(spoken[:end]):
             question = part.delta + question
-            sentence = _SENTENCE_END.split(question.strip())[-1]
+            sentences = _SENTENCE_END.split(question.strip())
+            sentence = sentences[-1]
             if _TRANSFER_QUESTION_TEXT.fullmatch(_normalize_spoken(sentence)):
-                question_start = part.start_ms
+                # If an announcement and the start of the question share a
+                # fragment, we don't have a timestamp for the first question
+                # word. Only the end of that fragment is a safe boundary.
+                boundary = part.end_ms if len(sentences) > 1 else part.start_ms
                 break
         else:
             return None
-        reply = "".join(f.delta for f in fragments if f.role == "user" and f.start_ms > question_start)
+        # Group caller speech *before* cutting at the question. Include the
+        # preceding gap even across the prompt snapshot, or the tail of
+        # "I didn't say" + " yes" can become a standalone affirmative.
+        caller = [
+            f
+            for f in self._fragments
+            if f.role == "user" and f.generation == self._generation and f.end_ms >= boundary - self.row_gap_ms
+        ]
+        caller.sort(key=lambda f: f.start_ms)
+        reply = " ".join(row.delta for row in self._timeline_rows(caller) if row.start_ms > boundary)
         if not reply.strip():
             return None
         if "?" in reply or reply.rstrip().endswith(("…", "...", "-", ",")):
