@@ -12,6 +12,7 @@ from typing import Any
 
 import httpx
 from httpx_sse import SSEError, aconnect_sse
+from pydantic_core import to_json
 
 from ...collectors.impl import ProviderEvent
 
@@ -39,6 +40,36 @@ class APIConnectionError(Exception):
 
 class APITimeoutError(APIConnectionError):
     pass
+
+
+def _plain_json(value: Any) -> bool:
+    # Only use the fast encoder for values with identical JSON on the wire.
+    # In particular, keep HTTPX's float formatting and non-finite value rejection.
+    kind = type(value)
+    if value is None or kind is str or kind is bool:
+        return True
+    if kind is int:
+        return value.bit_length() <= 63
+    if kind is dict:
+        return all(type(k) is str and _plain_json(v) for k, v in value.items())
+    if kind is list:
+        return all(_plain_json(v) for v in value)
+    return False
+
+
+def _request_body(http: httpx.AsyncClient, headers: dict[str, str], payload: dict[str, Any]) -> dict[str, Any]:
+    # Encoding large histories in one borrower can delay other borrowers between
+    # their socket expiry check and their first write. Keep HTTPX's normal path
+    # for custom types, cycles, deep nesting and invalid Unicode.
+    try:
+        if _plain_json(payload):
+            body = to_json(payload)
+            if "content-type" not in http.headers and not any(k.lower() == "content-type" for k in headers):
+                headers["Content-Type"] = "application/json"
+            return {"content": body}
+    except (ValueError, RecursionError):
+        pass
+    return {"json": payload}
 
 
 class StreamingEndpoint:
@@ -77,7 +108,15 @@ class StreamingEndpoint:
         try:
             async with (
                 self.client.borrow() as http,
-                aconnect_sse(http, "POST", self.path, json=payload, headers=headers, params=query, **options) as source,
+                aconnect_sse(
+                    http,
+                    "POST",
+                    self.path,
+                    headers=headers,
+                    params=query,
+                    **_request_body(http, headers, payload),
+                    **options,
+                ) as source,
             ):
                 response = source.response
                 if not response.is_success:
@@ -133,6 +172,10 @@ class StreamingEndpoint:
 # and keep enough idle sockets to reuse a full 128-stream burst.
 _MAX_POOLS = 8
 _GROW_AT = 4
+# A five-second peer starts its timer when it sends EOF. HTTPX starts later,
+# after the response is consumed, and socket assignment can precede the first
+# write by several loop turns. Leave a small margin without retrying a POST.
+_KEEPALIVE_EXPIRY = 4.97
 
 
 class _Pool:
@@ -159,7 +202,11 @@ class ProviderClient:
             timeout=httpx.Timeout(600, connect=5),
             # Load the default trust store once, even when a burst needs more pools.
             verify=verify if verify is not None else httpx.create_ssl_context(),
-            limits=httpx.Limits(max_connections=1000 // _MAX_POOLS, max_keepalive_connections=128 // _MAX_POOLS),
+            limits=httpx.Limits(
+                max_connections=1000 // _MAX_POOLS,
+                max_keepalive_connections=128 // _MAX_POOLS,
+                keepalive_expiry=_KEEPALIVE_EXPIRY,
+            ),
         )
         self._pools = [_Pool(self._new_http())]
         self.base_url = self.http.base_url

@@ -374,3 +374,99 @@ async def test_one_interrupted_stream_does_not_slow_a_busy_provider():
         assert client.users == 16
         assert client._paced_starts == 0
     assert client.users == 0
+
+
+async def test_idle_socket_margin_before_first_write(monkeypatch):
+    """Advance the HTTP/1.1 expiry clock without timing real sleeps or replaying a POST."""
+    from unittest.mock import AsyncMock
+
+    import httpcore
+    from httpcore._async import http11
+    from timbal.core.llm.openai_http import OpenAIClient
+
+    body = _sse_reply().content
+    reply = (
+        b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: "
+        + str(len(body)).encode()
+        + b"\r\n\r\n"
+        + body
+    )
+    backend = httpcore.AsyncMockBackend([reply, reply])
+    connect = AsyncMock(wraps=backend.connect_tcp)
+    clock = 0.0
+    monkeypatch.setattr(http11, "time", SimpleNamespace(monotonic=lambda: clock))
+    monkeypatch.setenv("NO_PROXY", "*")
+    client = OpenAIClient(api_key="test", default_headers={}, base_url="http://example.invalid/v1")
+    monkeypatch.setattr(client.http._transport._pool._network_backend, "connect_tcp", connect)
+    try:
+        # A request well inside the normal idle window should use the first socket.
+        # With 10 ms left the peer could close it before HTTPX writes the headers.
+        for gap, expected_connections in ((0, 1), (4.5, 1), (4.99, 2)):
+            clock += gap
+            events = await client.responses.create(stream=True)
+            assert [event.type async for event in events] == ["response.completed"]
+            assert connect.await_count == expected_connections
+    finally:
+        await client.close()
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        {
+            "input": [{"role": "user", "content": "á漢字 🌍" + "".join(chr(i) for i in range(128)) + "x" * 122880}],
+            "tools": [{"strict": True, "parameters": {"nullable": None, "limit": 2**50}}],
+        },
+        {"input": "x", "temperature": 1e-5, "n": 2**90},
+        {"input": ("one", "two"), "options": {2: False}},
+    ],
+)
+async def test_stream_body_matches_httpx_bytes_and_headers(wire, extra):
+    calls, replies = wire
+    replies.extend([_sse_reply(), _sse_reply()])
+    client, _ = _resolve_client("openai", _PROVIDERS["openai"], "local", None, proxy_context())
+    for headers in ({}, {"cOnTeNt-TyPe": "application/vnd.example+json"}):
+        events = await client.responses.create(stream=True, extra_body=extra, extra_headers=headers)
+        assert [event.type async for event in events] == ["response.completed"]
+        expected = httpx.Request("POST", "https://example.invalid", json={"stream": True, **extra}, headers=headers)
+        assert calls[-1].content == expected.content
+        for key in ("content-length", "content-type"):
+            assert calls[-1].headers.get_list(key) == expected.headers.get_list(key)
+
+
+@pytest.mark.parametrize(
+    ("value", "exc"),
+    [(float("nan"), ValueError), (float("inf"), ValueError), (b"binary", TypeError), ("\ud800", UnicodeEncodeError)],
+)
+async def test_invalid_provider_json_still_fails_before_network(wire, value, exc):
+    calls, _ = wire
+    client, _ = _resolve_client("openai", _PROVIDERS["openai"], "local", None, proxy_context())
+    events = await client.responses.create(stream=True, input=value)
+    with pytest.raises(exc):
+        await anext(events)
+    assert not calls and not client.users
+
+
+async def test_read_failure_before_first_event_does_not_replay_post(wire):
+    from timbal.core.llm.http_transport import APIConnectionError
+
+    calls, replies = wire
+    replies.extend([httpx.ReadError("idle peer closed"), _sse_reply()])
+    client, _ = _resolve_client("openai", _PROVIDERS["openai"], "local", None, proxy_context())
+    events = await client.responses.create(stream=True, input="x" * 122880)
+    with pytest.raises(APIConnectionError) as error:
+        await anext(events)
+    assert isinstance(error.value.__cause__, httpx.ReadError)
+    assert len(calls) == 1 and not client.users
+
+
+async def test_stream_body_respects_client_content_type_and_caller_headers(wire):
+    calls, replies = wire
+    replies.append(_sse_reply())
+    client, _ = _resolve_client("openai", _PROVIDERS["openai"], "local", None, proxy_context())
+    client.http.headers["Content-Type"] = "application/vnd.example+json"
+    headers = {"X-Test": "test"}
+    events = await client.responses.create(stream=True, input="test", extra_headers=headers)
+    assert [event.type async for event in events] == ["response.completed"]
+    assert calls[0].headers.get_list("content-type") == ["application/vnd.example+json"]
+    assert headers == {"X-Test": "test"}
