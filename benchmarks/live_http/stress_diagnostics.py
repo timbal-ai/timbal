@@ -408,7 +408,12 @@ async def provider(port, home, chunks):
     from stress_server import Upstream
 
     upstream = Upstream(chunks)
-    server = uvicorn.Server(uvicorn.Config(upstream, host="127.0.0.1", port=port, log_level="error", lifespan="off"))
+    tls = {}
+    if (home / "provider.pem").exists():
+        tls = {"ssl_certfile": str(home / "provider.pem"), "ssl_keyfile": str(home / "provider.key")}
+    server = uvicorn.Server(
+        uvicorn.Config(upstream, host="127.0.0.1", port=port, log_level="error", lifespan="off", **tls)
+    )
     task = asyncio.create_task(server.serve())
     while not server.started:
         if task.done():

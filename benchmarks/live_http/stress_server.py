@@ -141,6 +141,8 @@ async def worker(args, home, upstream):
             OPENAI_BASE_URL=upstream + "/v1",
             ANTHROPIC_BASE_URL=upstream,
         )
+        if upstream.startswith("https://"):
+            env["SSL_CERT_FILE"] = str(home / "ca-bundle.pem")
     elif args.route == "direct":
         for model in MODELS:
             env.update(credentials(model, args.env_file))

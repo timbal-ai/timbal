@@ -1,5 +1,9 @@
 # Timbal HTTP server with live providers
 
+See [provider initialization and streaming replay](PROVIDER_INIT.md) for
+the four-build comparison, verified HTTPS, 128 concurrent streams,
+first-text latency and worker memory.
+
 See [provider stream compatibility](PROVIDER_SHAPES.md) for paired SDK
 checks, parallel tool dispatch, truncation and the latest live HTTP runs.
 
