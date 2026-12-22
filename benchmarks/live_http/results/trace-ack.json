@@ -1,0 +1,2737 @@
+{
+  "baseline": "5ba01dee",
+  "previous": {
+    "pooled": {
+      "cancelled": 192,
+      "eof_p95_ms": 9777.6,
+      "ack_p95_ms": 9773.15,
+      "excluding_wave_eof_p95_ms": 3063.61
+    },
+    "slow_wave": {
+      "turn": 4,
+      "cancelled": 32,
+      "requests": 256,
+      "applied": 256,
+      "compressed_mib": 6.416,
+      "max_patch_ms": 6361.078,
+      "patch_p50_ms": 4673.045,
+      "response_204_p95_ms": 126.92,
+      "model_disconnect_p95_ms": 154.05,
+      "cancel_to_ack_p95_ms": 10384.01,
+      "cancel_to_eof_p95_ms": 10393.62,
+      "ack_to_eof_p50_ms": 4.44,
+      "ack_to_eof_p95_ms": 17.64,
+      "ack_to_eof_max_ms": 17.8,
+      "before_final_request_lower_bound_ms": {
+        "min": 1097.74,
+        "p50": 2909.99,
+        "p95": 4022.93
+      },
+      "peak_uploads": 128
+    }
+  },
+  "workload": {
+    "width": 128,
+    "turns": 8,
+    "cancel_turns": [
+      2,
+      4,
+      6
+    ],
+    "per_cancel_turn": 32,
+    "model_requests": 3072,
+    "tool_result_bytes": 12288
+  },
+  "trials": [
+    {
+      "name": "Base1",
+      "kind": "asgi",
+      "mode": "fifo",
+      "limit": 128,
+      "workers": [
+        "Base1"
+      ],
+      "peak_mib": 700.05,
+      "through_drain_s": 41.41,
+      "patches": 2607.0,
+      "cancels": 96,
+      "p95_ms": {
+        "first": 495.88,
+        "first_ack": 3455.01,
+        "success": 10210.41,
+        "wall": 10249.78,
+        "disconnect": 28.85,
+        "to_barrier": 39.68,
+        "previous": 3979.67,
+        "before_patch": 3981.19,
+        "queued": 0.01,
+        "request": 5603.06,
+        "saved": 9474.76,
+        "close": 2.98,
+        "eof": 9476.37
+      },
+      "conditions": {
+        "rate": 2.8,
+        "slow_rate": 0.6,
+        "slow_turn": 4,
+        "delay": 0.12,
+        "width": 128,
+        "turns": 8,
+        "mode": "fifo",
+        "limit": 128
+      },
+      "turn_four_sample_at_eof_p95_ms": {
+        "to_barrier": 2.011,
+        "previous": 4449.145,
+        "before_patch": 4450.821,
+        "queued": 0.002,
+        "request": 5498.486,
+        "saved": 9951.32,
+        "close": 1.661,
+        "eof": 9952.981
+      },
+      "checked": {
+        "cancelled": 96,
+        "success": 928
+      },
+      "turns": [
+        {
+          "turn": 1,
+          "mib": 4.602,
+          "patches": 384,
+          "duration_s": 2.103,
+          "p95_ms": {
+            "first": 187.78,
+            "first_ack": 1399.46,
+            "success": 2079.15,
+            "wall": 2079.15
+          }
+        },
+        {
+          "turn": 2,
+          "mib": 4.333,
+          "patches": 321,
+          "duration_s": 2.307,
+          "p95_ms": {
+            "first": 203.06,
+            "first_ack": 1035.63,
+            "success": 2270.54,
+            "wall": 2260.22,
+            "disconnect": 26.13,
+            "to_barrier": 32.16,
+            "previous": 229.22,
+            "before_patch": 230.21,
+            "queued": 0.0,
+            "request": 397.17,
+            "saved": 628.75,
+            "close": 1.15,
+            "eof": 629.38
+          }
+        },
+        {
+          "turn": 3,
+          "mib": 6.351,
+          "patches": 325,
+          "duration_s": 2.862,
+          "p95_ms": {
+            "first": 290.51,
+            "first_ack": 1318.11,
+            "success": 2805.1,
+            "wall": 2805.1
+          }
+        },
+        {
+          "turn": 4,
+          "mib": 7.191,
+          "patches": 283,
+          "duration_s": 12.514,
+          "p95_ms": {
+            "first": 323.62,
+            "first_ack": 5559.72,
+            "success": 12325.11,
+            "wall": 12238.42,
+            "disconnect": 62.45,
+            "to_barrier": 73.55,
+            "previous": 4449.15,
+            "before_patch": 4450.82,
+            "queued": 0.01,
+            "request": 5615.34,
+            "saved": 9951.32,
+            "close": 2.98,
+            "eof": 9952.98
+          }
+        },
+        {
+          "turn": 5,
+          "mib": 10.577,
+          "patches": 331,
+          "duration_s": 4.345,
+          "p95_ms": {
+            "first": 379.31,
+            "first_ack": 1902.43,
+            "success": 4264.07,
+            "wall": 4264.07
+          }
+        },
+        {
+          "turn": 6,
+          "mib": 12.273,
+          "patches": 323,
+          "duration_s": 4.969,
+          "p95_ms": {
+            "first": 451.9,
+            "first_ack": 2278.33,
+            "success": 4894.12,
+            "wall": 4867.22,
+            "disconnect": 30.12,
+            "to_barrier": 39.68,
+            "previous": 1060.59,
+            "before_patch": 1062.03,
+            "queued": 0.0,
+            "request": 1765.73,
+            "saved": 2721.79,
+            "close": 7.62,
+            "eof": 2722.72
+          }
+        },
+        {
+          "turn": 7,
+          "mib": 14.228,
+          "patches": 320,
+          "duration_s": 5.807,
+          "p95_ms": {
+            "first": 462.09,
+            "first_ack": 2595.48,
+            "success": 5610.61,
+            "wall": 5610.61
+          }
+        },
+        {
+          "turn": 8,
+          "mib": 16.266,
+          "patches": 320,
+          "duration_s": 6.505,
+          "p95_ms": {
+            "first": 528.99,
+            "first_ack": 2852.47,
+            "success": 6375.77,
+            "wall": 6375.77
+          }
+        }
+      ]
+    },
+    {
+      "name": "Prio2",
+      "kind": "asgi",
+      "mode": "priority",
+      "limit": 24,
+      "workers": [
+        "Prio2"
+      ],
+      "peak_mib": 720.25,
+      "through_drain_s": 42.14,
+      "patches": 2669.0,
+      "cancels": 96,
+      "p95_ms": {
+        "first": 537.62,
+        "first_ack": 4904.34,
+        "success": 10354.85,
+        "wall": 10131.12,
+        "disconnect": 34.13,
+        "to_barrier": 52.97,
+        "previous": 1602.57,
+        "before_patch": 1604.32,
+        "queued": 584.95,
+        "request": 1058.17,
+        "saved": 2882.53,
+        "close": 4.19,
+        "eof": 2886.94
+      },
+      "conditions": {
+        "rate": 2.8,
+        "slow_rate": 0.6,
+        "slow_turn": 4,
+        "delay": 0.12,
+        "width": 128,
+        "turns": 8,
+        "mode": "priority",
+        "limit": 24
+      },
+      "turn_four_sample_at_eof_p95_ms": {
+        "to_barrier": 0.63,
+        "previous": 1724.757,
+        "before_patch": 1729.657,
+        "queued": 215.453,
+        "request": 1058.31,
+        "saved": 3004.05,
+        "close": 1.229,
+        "eof": 3005.279
+      },
+      "checked": {
+        "cancelled": 96,
+        "success": 928
+      },
+      "turns": [
+        {
+          "turn": 1,
+          "mib": 4.347,
+          "patches": 384,
+          "duration_s": 2.802,
+          "p95_ms": {
+            "first": 185.29,
+            "first_ack": 1418.4,
+            "success": 2778.66,
+            "wall": 2778.66
+          }
+        },
+        {
+          "turn": 2,
+          "mib": 4.571,
+          "patches": 352,
+          "duration_s": 2.365,
+          "p95_ms": {
+            "first": 222.62,
+            "first_ack": 1271.67,
+            "success": 2328.1,
+            "wall": 2317.73,
+            "disconnect": 26.1,
+            "to_barrier": 36.31,
+            "previous": 130.13,
+            "before_patch": 130.93,
+            "queued": 124.41,
+            "request": 137.3,
+            "saved": 298.95,
+            "close": 1.29,
+            "eof": 300.0
+          }
+        },
+        {
+          "turn": 3,
+          "mib": 7.227,
+          "patches": 375,
+          "duration_s": 3.14,
+          "p95_ms": {
+            "first": 280.72,
+            "first_ack": 1320.88,
+            "success": 3081.5,
+            "wall": 3081.5
+          }
+        },
+        {
+          "turn": 4,
+          "mib": 7.123,
+          "patches": 280,
+          "duration_s": 12.391,
+          "p95_ms": {
+            "first": 313.99,
+            "first_ack": 6833.28,
+            "success": 12207.4,
+            "wall": 12119.83,
+            "disconnect": 32.0,
+            "to_barrier": 83.05,
+            "previous": 1724.76,
+            "before_patch": 1729.66,
+            "queued": 779.72,
+            "request": 1058.35,
+            "saved": 3004.05,
+            "close": 4.41,
+            "eof": 3005.28
+          }
+        },
+        {
+          "turn": 5,
+          "mib": 10.554,
+          "patches": 330,
+          "duration_s": 4.359,
+          "p95_ms": {
+            "first": 398.72,
+            "first_ack": 1925.32,
+            "success": 4276.61,
+            "wall": 4276.61
+          }
+        },
+        {
+          "turn": 6,
+          "mib": 11.712,
+          "patches": 308,
+          "duration_s": 4.78,
+          "p95_ms": {
+            "first": 472.71,
+            "first_ack": 2629.92,
+            "success": 4707.48,
+            "wall": 4690.46,
+            "disconnect": 40.74,
+            "to_barrier": 53.34,
+            "previous": 426.44,
+            "before_patch": 428.61,
+            "queued": 209.51,
+            "request": 335.0,
+            "saved": 780.59,
+            "close": 5.92,
+            "eof": 781.42
+          }
+        },
+        {
+          "turn": 7,
+          "mib": 14.228,
+          "patches": 320,
+          "duration_s": 5.756,
+          "p95_ms": {
+            "first": 492.78,
+            "first_ack": 2542.46,
+            "success": 5637.79,
+            "wall": 5637.79
+          }
+        },
+        {
+          "turn": 8,
+          "mib": 16.286,
+          "patches": 320,
+          "duration_s": 6.546,
+          "p95_ms": {
+            "first": 597.76,
+            "first_ack": 2887.72,
+            "success": 6419.94,
+            "wall": 6419.94
+          }
+        }
+      ]
+    },
+    {
+      "name": "Fifo2",
+      "kind": "asgi",
+      "mode": "fifo",
+      "limit": 24,
+      "workers": [
+        "Fifo2"
+      ],
+      "peak_mib": 660.19,
+      "through_drain_s": 42.34,
+      "patches": 2668.0,
+      "cancels": 96,
+      "p95_ms": {
+        "first": 499.3,
+        "first_ack": 3417.27,
+        "success": 10225.31,
+        "wall": 10267.8,
+        "disconnect": 63.55,
+        "to_barrier": 65.63,
+        "previous": 3948.74,
+        "before_patch": 3953.47,
+        "queued": 4515.95,
+        "request": 1059.12,
+        "saved": 9438.04,
+        "close": 3.98,
+        "eof": 9440.49
+      },
+      "conditions": {
+        "rate": 2.8,
+        "slow_rate": 0.6,
+        "slow_turn": 4,
+        "delay": 0.12,
+        "width": 128,
+        "turns": 8,
+        "mode": "fifo",
+        "limit": 24
+      },
+      "turn_four_sample_at_eof_p95_ms": {
+        "to_barrier": 0.901,
+        "previous": 4419.897,
+        "before_patch": 4422.517,
+        "queued": 4431.375,
+        "request": 1058.444,
+        "saved": 9913.237,
+        "close": 1.601,
+        "eof": 9914.838
+      },
+      "checked": {
+        "cancelled": 96,
+        "success": 928
+      },
+      "turns": [
+        {
+          "turn": 1,
+          "mib": 4.392,
+          "patches": 384,
+          "duration_s": 2.816,
+          "p95_ms": {
+            "first": 191.19,
+            "first_ack": 1438.3,
+            "success": 2787.04,
+            "wall": 2787.04
+          }
+        },
+        {
+          "turn": 2,
+          "mib": 4.599,
+          "patches": 352,
+          "duration_s": 2.327,
+          "p95_ms": {
+            "first": 201.1,
+            "first_ack": 1083.55,
+            "success": 2294.18,
+            "wall": 2284.58,
+            "disconnect": 27.69,
+            "to_barrier": 36.97,
+            "previous": 274.92,
+            "before_patch": 276.03,
+            "queued": 443.19,
+            "request": 132.82,
+            "saved": 851.67,
+            "close": 1.69,
+            "eof": 852.34
+          }
+        },
+        {
+          "turn": 3,
+          "mib": 7.032,
+          "patches": 365,
+          "duration_s": 3.066,
+          "p95_ms": {
+            "first": 280.97,
+            "first_ack": 1322.14,
+            "success": 3011.91,
+            "wall": 3011.91
+          }
+        },
+        {
+          "turn": 4,
+          "mib": 7.211,
+          "patches": 285,
+          "duration_s": 12.526,
+          "p95_ms": {
+            "first": 316.81,
+            "first_ack": 5485.08,
+            "success": 12343.25,
+            "wall": 12253.72,
+            "disconnect": 68.07,
+            "to_barrier": 71.8,
+            "previous": 4419.9,
+            "before_patch": 4422.52,
+            "queued": 4531.91,
+            "request": 1060.19,
+            "saved": 9913.24,
+            "close": 4.21,
+            "eof": 9914.84
+          }
+        },
+        {
+          "turn": 5,
+          "mib": 10.223,
+          "patches": 320,
+          "duration_s": 4.311,
+          "p95_ms": {
+            "first": 468.89,
+            "first_ack": 1995.26,
+            "success": 4223.18,
+            "wall": 4223.18
+          }
+        },
+        {
+          "turn": 6,
+          "mib": 12.173,
+          "patches": 322,
+          "duration_s": 4.942,
+          "p95_ms": {
+            "first": 465.33,
+            "first_ack": 2256.79,
+            "success": 4868.31,
+            "wall": 4841.83,
+            "disconnect": 63.55,
+            "to_barrier": 65.63,
+            "previous": 1069.8,
+            "before_patch": 1071.21,
+            "queued": 1439.22,
+            "request": 336.96,
+            "saved": 2751.47,
+            "close": 3.12,
+            "eof": 2752.15
+          }
+        },
+        {
+          "turn": 7,
+          "mib": 14.237,
+          "patches": 320,
+          "duration_s": 5.765,
+          "p95_ms": {
+            "first": 485.09,
+            "first_ack": 2552.52,
+            "success": 5650.21,
+            "wall": 5650.21
+          }
+        },
+        {
+          "turn": 8,
+          "mib": 16.299,
+          "patches": 320,
+          "duration_s": 6.582,
+          "p95_ms": {
+            "first": 581.09,
+            "first_ack": 2921.9,
+            "success": 6454.02,
+            "wall": 6454.02
+          }
+        }
+      ]
+    },
+    {
+      "name": "Safe1",
+      "kind": "asgi",
+      "mode": "protected",
+      "limit": 24,
+      "workers": [
+        "Safe1"
+      ],
+      "peak_mib": 703.09,
+      "through_drain_s": 42.11,
+      "patches": 2650.0,
+      "cancels": 96,
+      "p95_ms": {
+        "first": 500.46,
+        "first_ack": 3503.7,
+        "success": 10582.29,
+        "wall": 10360.16,
+        "disconnect": 28.22,
+        "to_barrier": 37.88,
+        "previous": 3888.3,
+        "before_patch": 3893.11,
+        "queued": 3781.43,
+        "request": 1057.89,
+        "saved": 5959.36,
+        "close": 3.4,
+        "eof": 5962.38
+      },
+      "conditions": {
+        "rate": 2.8,
+        "slow_rate": 0.6,
+        "slow_turn": 4,
+        "delay": 0.12,
+        "width": 128,
+        "turns": 8,
+        "mode": "protected",
+        "limit": 24
+      },
+      "turn_four_sample_at_eof_p95_ms": {
+        "to_barrier": 0.536,
+        "previous": 4587.142,
+        "before_patch": 4591.685,
+        "queued": 436.64,
+        "request": 1056.614,
+        "saved": 6085.474,
+        "close": 3.253,
+        "eof": 6088.727
+      },
+      "checked": {
+        "cancelled": 96,
+        "success": 928
+      },
+      "turns": [
+        {
+          "turn": 1,
+          "mib": 4.502,
+          "patches": 384,
+          "duration_s": 2.766,
+          "p95_ms": {
+            "first": 188.8,
+            "first_ack": 1365.87,
+            "success": 2743.13,
+            "wall": 2743.13
+          }
+        },
+        {
+          "turn": 2,
+          "mib": 4.578,
+          "patches": 349,
+          "duration_s": 2.297,
+          "p95_ms": {
+            "first": 204.93,
+            "first_ack": 906.58,
+            "success": 2253.24,
+            "wall": 2243.84,
+            "disconnect": 28.11,
+            "to_barrier": 37.88,
+            "previous": 88.52,
+            "before_patch": 89.61,
+            "queued": 174.8,
+            "request": 150.83,
+            "saved": 354.56,
+            "close": 0.96,
+            "eof": 355.04
+          }
+        },
+        {
+          "turn": 3,
+          "mib": 6.864,
+          "patches": 354,
+          "duration_s": 2.946,
+          "p95_ms": {
+            "first": 279.83,
+            "first_ack": 1275.63,
+            "success": 2887.04,
+            "wall": 2887.04
+          }
+        },
+        {
+          "turn": 4,
+          "mib": 7.256,
+          "patches": 284,
+          "duration_s": 12.622,
+          "p95_ms": {
+            "first": 322.43,
+            "first_ack": 5481.09,
+            "success": 12437.08,
+            "wall": 12348.88,
+            "disconnect": 29.92,
+            "to_barrier": 39.64,
+            "previous": 4587.14,
+            "before_patch": 4591.69,
+            "queued": 3881.83,
+            "request": 1059.03,
+            "saved": 6085.47,
+            "close": 3.75,
+            "eof": 6088.73
+          }
+        },
+        {
+          "turn": 5,
+          "mib": 10.685,
+          "patches": 335,
+          "duration_s": 4.38,
+          "p95_ms": {
+            "first": 369.9,
+            "first_ack": 1893.57,
+            "success": 4294.24,
+            "wall": 4294.24
+          }
+        },
+        {
+          "turn": 6,
+          "mib": 11.646,
+          "patches": 304,
+          "duration_s": 4.841,
+          "p95_ms": {
+            "first": 430.68,
+            "first_ack": 2300.12,
+            "success": 4768.23,
+            "wall": 4742.54,
+            "disconnect": 31.43,
+            "to_barrier": 37.83,
+            "previous": 1114.93,
+            "before_patch": 1117.01,
+            "queued": 1066.28,
+            "request": 335.19,
+            "saved": 1632.73,
+            "close": 1.19,
+            "eof": 1633.84
+          }
+        },
+        {
+          "turn": 7,
+          "mib": 14.237,
+          "patches": 320,
+          "duration_s": 5.762,
+          "p95_ms": {
+            "first": 464.46,
+            "first_ack": 2550.24,
+            "success": 5595.72,
+            "wall": 5595.72
+          }
+        },
+        {
+          "turn": 8,
+          "mib": 16.266,
+          "patches": 320,
+          "duration_s": 6.499,
+          "p95_ms": {
+            "first": 531.61,
+            "first_ack": 2841.03,
+            "success": 6372.4,
+            "wall": 6372.4
+          }
+        }
+      ]
+    },
+    {
+      "name": "Term1",
+      "kind": "asgi",
+      "mode": "terminal",
+      "limit": 24,
+      "workers": [
+        "Term1"
+      ],
+      "peak_mib": 717.98,
+      "through_drain_s": 41.59,
+      "patches": 2641.0,
+      "cancels": 96,
+      "p95_ms": {
+        "first": 511.37,
+        "first_ack": 3463.12,
+        "success": 10441.12,
+        "wall": 10221.99,
+        "disconnect": 70.59,
+        "to_barrier": 76.21,
+        "previous": 3882.87,
+        "before_patch": 3887.27,
+        "queued": 4827.06,
+        "request": 1057.0,
+        "saved": 7052.75,
+        "close": 3.83,
+        "eof": 7053.74
+      },
+      "conditions": {
+        "width": 128,
+        "turns": 8,
+        "rate": 2.8,
+        "slow_rate": 0.6,
+        "slow_turn": 4,
+        "delay": 0.12,
+        "limit": 24,
+        "mode": "terminal"
+      },
+      "turn_four_sample_at_eof_p95_ms": {
+        "to_barrier": 0.385,
+        "previous": 4313.648,
+        "before_patch": 4315.92,
+        "queued": 1822.965,
+        "request": 1053.25,
+        "saved": 7192.521,
+        "close": 0.824,
+        "eof": 7193.345
+      },
+      "checked": {
+        "cancelled": 96,
+        "success": 928
+      },
+      "turns": [
+        {
+          "turn": 1,
+          "mib": 4.459,
+          "patches": 384,
+          "duration_s": 2.429,
+          "p95_ms": {
+            "first": 188.95,
+            "first_ack": 1356.1,
+            "success": 2390.77,
+            "wall": 2390.77
+          }
+        },
+        {
+          "turn": 2,
+          "mib": 4.483,
+          "patches": 337,
+          "duration_s": 2.362,
+          "p95_ms": {
+            "first": 213.66,
+            "first_ack": 963.51,
+            "success": 2319.52,
+            "wall": 2309.45,
+            "disconnect": 32.19,
+            "to_barrier": 39.14,
+            "previous": 126.74,
+            "before_patch": 129.24,
+            "queued": 611.5,
+            "request": 128.88,
+            "saved": 773.05,
+            "close": 1.48,
+            "eof": 774.52
+          }
+        },
+        {
+          "turn": 3,
+          "mib": 7.271,
+          "patches": 377,
+          "duration_s": 3.098,
+          "p95_ms": {
+            "first": 291.18,
+            "first_ack": 1266.86,
+            "success": 3037.04,
+            "wall": 3037.04
+          }
+        },
+        {
+          "turn": 4,
+          "mib": 7.171,
+          "patches": 283,
+          "duration_s": 12.481,
+          "p95_ms": {
+            "first": 325.92,
+            "first_ack": 5403.09,
+            "success": 12295.53,
+            "wall": 12207.33,
+            "disconnect": 64.94,
+            "to_barrier": 72.94,
+            "previous": 4313.65,
+            "before_patch": 4315.92,
+            "queued": 4998.87,
+            "request": 1061.55,
+            "saved": 7192.52,
+            "close": 5.51,
+            "eof": 7193.35
+          }
+        },
+        {
+          "turn": 5,
+          "mib": 10.292,
+          "patches": 322,
+          "duration_s": 4.23,
+          "p95_ms": {
+            "first": 359.54,
+            "first_ack": 1891.45,
+            "success": 4141.01,
+            "wall": 4141.01
+          }
+        },
+        {
+          "turn": 6,
+          "mib": 11.66,
+          "patches": 306,
+          "duration_s": 4.793,
+          "p95_ms": {
+            "first": 436.43,
+            "first_ack": 2232.07,
+            "success": 4716.52,
+            "wall": 4690.89,
+            "disconnect": 74.98,
+            "to_barrier": 82.56,
+            "previous": 925.17,
+            "before_patch": 943.54,
+            "queued": 1651.68,
+            "request": 338.16,
+            "saved": 2157.51,
+            "close": 2.56,
+            "eof": 2158.92
+          }
+        },
+        {
+          "turn": 7,
+          "mib": 14.231,
+          "patches": 320,
+          "duration_s": 5.723,
+          "p95_ms": {
+            "first": 464.74,
+            "first_ack": 2517.08,
+            "success": 5614.64,
+            "wall": 5614.64
+          }
+        },
+        {
+          "turn": 8,
+          "mib": 15.926,
+          "patches": 312,
+          "duration_s": 6.474,
+          "p95_ms": {
+            "first": 638.44,
+            "first_ack": 2959.48,
+            "success": 6343.33,
+            "wall": 6343.33
+          }
+        }
+      ]
+    },
+    {
+      "name": "Base2",
+      "kind": "asgi",
+      "mode": "fifo",
+      "limit": 128,
+      "workers": [
+        "Base2"
+      ],
+      "peak_mib": 668.61,
+      "through_drain_s": 42.05,
+      "patches": 2724.0,
+      "cancels": 96,
+      "p95_ms": {
+        "first": 488.79,
+        "first_ack": 3454.43,
+        "success": 10211.36,
+        "wall": 10256.93,
+        "disconnect": 28.27,
+        "to_barrier": 36.41,
+        "previous": 4033.07,
+        "before_patch": 4036.63,
+        "queued": 0.01,
+        "request": 5548.52,
+        "saved": 9539.57,
+        "close": 3.8,
+        "eof": 9543.02
+      },
+      "conditions": {
+        "width": 128,
+        "turns": 8,
+        "rate": 2.8,
+        "slow_rate": 0.6,
+        "slow_turn": 4,
+        "delay": 0.12,
+        "limit": 128,
+        "mode": "fifo"
+      },
+      "turn_four_sample_at_eof_p95_ms": {
+        "to_barrier": 0.806,
+        "previous": 4497.095,
+        "before_patch": 4502.494,
+        "queued": 0.008,
+        "request": 5501.214,
+        "saved": 10004.523,
+        "close": 1.324,
+        "eof": 10005.847
+      },
+      "checked": {
+        "cancelled": 96,
+        "success": 928
+      },
+      "turns": [
+        {
+          "turn": 1,
+          "mib": 4.57,
+          "patches": 384,
+          "duration_s": 2.09,
+          "p95_ms": {
+            "first": 188.08,
+            "first_ack": 1388.93,
+            "success": 2066.54,
+            "wall": 2066.54
+          }
+        },
+        {
+          "turn": 2,
+          "mib": 4.502,
+          "patches": 340,
+          "duration_s": 2.299,
+          "p95_ms": {
+            "first": 203.41,
+            "first_ack": 976.75,
+            "success": 2260.87,
+            "wall": 2250.97,
+            "disconnect": 28.9,
+            "to_barrier": 36.45,
+            "previous": 190.89,
+            "before_patch": 192.17,
+            "queued": 0.0,
+            "request": 339.31,
+            "saved": 532.33,
+            "close": 1.23,
+            "eof": 532.79
+          }
+        },
+        {
+          "turn": 3,
+          "mib": 7.331,
+          "patches": 382,
+          "duration_s": 3.112,
+          "p95_ms": {
+            "first": 284.63,
+            "first_ack": 1239.76,
+            "success": 3056.27,
+            "wall": 3056.27
+          }
+        },
+        {
+          "turn": 4,
+          "mib": 7.197,
+          "patches": 284,
+          "duration_s": 12.522,
+          "p95_ms": {
+            "first": 317.65,
+            "first_ack": 5512.35,
+            "success": 12334.27,
+            "wall": 12245.68,
+            "disconnect": 65.23,
+            "to_barrier": 70.86,
+            "previous": 4497.1,
+            "before_patch": 4502.49,
+            "queued": 0.01,
+            "request": 5575.28,
+            "saved": 10004.52,
+            "close": 7.04,
+            "eof": 10005.85
+          }
+        },
+        {
+          "turn": 5,
+          "mib": 11.023,
+          "patches": 346,
+          "duration_s": 4.496,
+          "p95_ms": {
+            "first": 362.6,
+            "first_ack": 1879.52,
+            "success": 4407.38,
+            "wall": 4407.38
+          }
+        },
+        {
+          "turn": 6,
+          "mib": 13.06,
+          "patches": 348,
+          "duration_s": 5.255,
+          "p95_ms": {
+            "first": 446.49,
+            "first_ack": 2187.61,
+            "success": 5179.33,
+            "wall": 5160.34,
+            "disconnect": 26.5,
+            "to_barrier": 36.35,
+            "previous": 1034.84,
+            "before_patch": 1038.0,
+            "queued": 0.0,
+            "request": 1736.59,
+            "saved": 2731.2,
+            "close": 2.0,
+            "eof": 2732.11
+          }
+        },
+        {
+          "turn": 7,
+          "mib": 14.228,
+          "patches": 320,
+          "duration_s": 5.771,
+          "p95_ms": {
+            "first": 483.18,
+            "first_ack": 2557.11,
+            "success": 5591.58,
+            "wall": 5591.58
+          }
+        },
+        {
+          "turn": 8,
+          "mib": 16.26,
+          "patches": 320,
+          "duration_s": 6.503,
+          "p95_ms": {
+            "first": 522.34,
+            "first_ack": 2834.14,
+            "success": 6363.24,
+            "wall": 6363.24
+          }
+        }
+      ]
+    },
+    {
+      "name": "FastB",
+      "kind": "asgi",
+      "mode": "fifo",
+      "limit": 128,
+      "workers": [
+        "FastB"
+      ],
+      "peak_mib": 657.31,
+      "through_drain_s": 19.34,
+      "patches": 2708.0,
+      "cancels": 96,
+      "p95_ms": {
+        "first": 578.82,
+        "first_ack": 1601.36,
+        "success": 2884.97,
+        "wall": 2883.78,
+        "disconnect": 36.77,
+        "to_barrier": 48.53,
+        "previous": 125.18,
+        "before_patch": 128.44,
+        "queued": 0.0,
+        "request": 203.83,
+        "saved": 333.29,
+        "close": 3.75,
+        "eof": 333.87
+      },
+      "conditions": {
+        "width": 128,
+        "turns": 8,
+        "rate": 0.0,
+        "slow_rate": 0.6,
+        "slow_turn": 0,
+        "delay": 0.2,
+        "limit": 128,
+        "mode": "fifo"
+      },
+      "turn_four_sample_at_eof_p95_ms": {
+        "to_barrier": 0.51,
+        "previous": 129.364,
+        "before_patch": 131.245,
+        "queued": 0.003,
+        "request": 200.217,
+        "saved": 331.975,
+        "close": 0.425,
+        "eof": 332.4
+      },
+      "checked": {
+        "cancelled": 96,
+        "success": 928
+      },
+      "turns": [
+        {
+          "turn": 1,
+          "mib": 5.204,
+          "patches": 384,
+          "duration_s": 2.035,
+          "p95_ms": {
+            "first": 191.53,
+            "first_ack": 697.44,
+            "success": 2023.21,
+            "wall": 2023.21
+          }
+        },
+        {
+          "turn": 2,
+          "mib": 4.476,
+          "patches": 352,
+          "duration_s": 2.01,
+          "p95_ms": {
+            "first": 242.25,
+            "first_ack": 791.69,
+            "success": 1994.58,
+            "wall": 1989.17,
+            "disconnect": 25.82,
+            "to_barrier": 33.77,
+            "previous": 13.07,
+            "before_patch": 14.87,
+            "queued": 0.0,
+            "request": 201.85,
+            "saved": 245.87,
+            "close": 2.47,
+            "eof": 247.49
+          }
+        },
+        {
+          "turn": 3,
+          "mib": 7.257,
+          "patches": 378,
+          "duration_s": 2.195,
+          "p95_ms": {
+            "first": 276.63,
+            "first_ack": 1000.97,
+            "success": 2165.88,
+            "wall": 2165.88
+          }
+        },
+        {
+          "turn": 4,
+          "mib": 7.963,
+          "patches": 312,
+          "duration_s": 2.243,
+          "p95_ms": {
+            "first": 301.07,
+            "first_ack": 1128.31,
+            "success": 2230.94,
+            "wall": 2230.6,
+            "disconnect": 26.12,
+            "to_barrier": 31.58,
+            "previous": 129.36,
+            "before_patch": 131.25,
+            "queued": 0.0,
+            "request": 203.83,
+            "saved": 331.98,
+            "close": 4.14,
+            "eof": 332.4
+          }
+        },
+        {
+          "turn": 5,
+          "mib": 10.767,
+          "patches": 338,
+          "duration_s": 2.45,
+          "p95_ms": {
+            "first": 352.77,
+            "first_ack": 1264.17,
+            "success": 2439.44,
+            "wall": 2439.44
+          }
+        },
+        {
+          "turn": 6,
+          "mib": 11.582,
+          "patches": 304,
+          "duration_s": 2.557,
+          "p95_ms": {
+            "first": 418.83,
+            "first_ack": 1416.84,
+            "success": 2529.55,
+            "wall": 2524.49,
+            "disconnect": 84.36,
+            "to_barrier": 94.83,
+            "previous": 130.19,
+            "before_patch": 132.18,
+            "queued": 0.0,
+            "request": 211.05,
+            "saved": 348.21,
+            "close": 9.17,
+            "eof": 348.64
+          }
+        },
+        {
+          "turn": 7,
+          "mib": 14.238,
+          "patches": 320,
+          "duration_s": 2.9,
+          "p95_ms": {
+            "first": 590.39,
+            "first_ack": 1629.67,
+            "success": 2888.58,
+            "wall": 2888.58
+          }
+        },
+        {
+          "turn": 8,
+          "mib": 16.257,
+          "patches": 320,
+          "duration_s": 2.951,
+          "p95_ms": {
+            "first": 605.71,
+            "first_ack": 1723.04,
+            "success": 2938.54,
+            "wall": 2938.54
+          }
+        }
+      ]
+    },
+    {
+      "name": "FastS",
+      "kind": "asgi",
+      "mode": "protected",
+      "limit": 24,
+      "workers": [
+        "FastS"
+      ],
+      "peak_mib": 688.62,
+      "through_drain_s": 25.34,
+      "patches": 2713.0,
+      "cancels": 96,
+      "p95_ms": {
+        "first": 513.38,
+        "first_ack": 1507.44,
+        "success": 3325.78,
+        "wall": 3323.82,
+        "disconnect": 27.81,
+        "to_barrier": 36.75,
+        "previous": 109.7,
+        "before_patch": 116.18,
+        "queued": 267.43,
+        "request": 202.3,
+        "saved": 528.88,
+        "close": 2.4,
+        "eof": 529.59
+      },
+      "conditions": {
+        "width": 128,
+        "turns": 8,
+        "rate": 0.0,
+        "slow_rate": 0.6,
+        "slow_turn": 0,
+        "delay": 0.2,
+        "limit": 24,
+        "mode": "protected"
+      },
+      "turn_four_sample_at_eof_p95_ms": {
+        "to_barrier": 3.593,
+        "previous": 104.049,
+        "before_patch": 105.082,
+        "queued": 210.03,
+        "request": 200.283,
+        "saved": 518.988,
+        "close": 0.439,
+        "eof": 519.426
+      },
+      "checked": {
+        "cancelled": 96,
+        "success": 928
+      },
+      "turns": [
+        {
+          "turn": 1,
+          "mib": 4.835,
+          "patches": 384,
+          "duration_s": 3.03,
+          "p95_ms": {
+            "first": 184.86,
+            "first_ack": 674.4,
+            "success": 3020.94,
+            "wall": 3020.94
+          }
+        },
+        {
+          "turn": 2,
+          "mib": 4.494,
+          "patches": 352,
+          "duration_s": 2.785,
+          "p95_ms": {
+            "first": 242.81,
+            "first_ack": 810.04,
+            "success": 2747.89,
+            "wall": 2747.53,
+            "disconnect": 27.6,
+            "to_barrier": 36.67,
+            "previous": 32.92,
+            "before_patch": 35.16,
+            "queued": 184.79,
+            "request": 203.2,
+            "saved": 390.7,
+            "close": 3.39,
+            "eof": 391.82
+          }
+        },
+        {
+          "turn": 3,
+          "mib": 7.358,
+          "patches": 383,
+          "duration_s": 3.208,
+          "p95_ms": {
+            "first": 284.93,
+            "first_ack": 988.41,
+            "success": 3193.09,
+            "wall": 3193.09
+          }
+        },
+        {
+          "turn": 4,
+          "mib": 8.357,
+          "patches": 329,
+          "duration_s": 2.938,
+          "p95_ms": {
+            "first": 327.09,
+            "first_ack": 1155.83,
+            "success": 2924.81,
+            "wall": 2922.1,
+            "disconnect": 20.17,
+            "to_barrier": 27.52,
+            "previous": 109.7,
+            "before_patch": 116.18,
+            "queued": 238.98,
+            "request": 201.99,
+            "saved": 518.99,
+            "close": 1.82,
+            "eof": 519.43
+          }
+        },
+        {
+          "turn": 5,
+          "mib": 10.23,
+          "patches": 320,
+          "duration_s": 3.219,
+          "p95_ms": {
+            "first": 351.6,
+            "first_ack": 1228.61,
+            "success": 3204.56,
+            "wall": 3204.56
+          }
+        },
+        {
+          "turn": 6,
+          "mib": 11.583,
+          "patches": 304,
+          "duration_s": 2.988,
+          "p95_ms": {
+            "first": 371.54,
+            "first_ack": 1395.95,
+            "success": 2908.69,
+            "wall": 2908.63,
+            "disconnect": 35.53,
+            "to_barrier": 44.33,
+            "previous": 129.92,
+            "before_patch": 132.85,
+            "queued": 286.97,
+            "request": 201.71,
+            "saved": 568.73,
+            "close": 1.92,
+            "eof": 569.74
+          }
+        },
+        {
+          "turn": 7,
+          "mib": 14.267,
+          "patches": 321,
+          "duration_s": 3.53,
+          "p95_ms": {
+            "first": 475.69,
+            "first_ack": 1522.59,
+            "success": 3510.99,
+            "wall": 3510.99
+          }
+        },
+        {
+          "turn": 8,
+          "mib": 16.25,
+          "patches": 320,
+          "duration_s": 3.639,
+          "p95_ms": {
+            "first": 547.53,
+            "first_ack": 1654.41,
+            "success": 3606.2,
+            "wall": 3606.2
+          }
+        }
+      ]
+    },
+    {
+      "name": "FastD",
+      "kind": "asgi",
+      "mode": "adaptive",
+      "limit": 24,
+      "workers": [
+        "FastD"
+      ],
+      "peak_mib": 716.16,
+      "through_drain_s": 19.19,
+      "patches": 2729.0,
+      "cancels": 96,
+      "p95_ms": {
+        "first": 544.82,
+        "first_ack": 1478.27,
+        "success": 2810.5,
+        "wall": 2807.0,
+        "disconnect": 32.45,
+        "to_barrier": 39.51,
+        "previous": 113.29,
+        "before_patch": 115.42,
+        "queued": 0.01,
+        "request": 201.74,
+        "saved": 323.49,
+        "close": 1.95,
+        "eof": 325.5
+      },
+      "conditions": {
+        "width": 128,
+        "turns": 8,
+        "rate": 0.0,
+        "slow_rate": 0.6,
+        "slow_turn": 0,
+        "delay": 0.2,
+        "limit": 24,
+        "mode": "adaptive"
+      },
+      "turn_four_sample_at_eof_p95_ms": {
+        "to_barrier": 1.723,
+        "previous": 111.775,
+        "before_patch": 115.316,
+        "queued": 0.003,
+        "request": 200.318,
+        "saved": 317.36,
+        "close": 0.554,
+        "eof": 317.913
+      },
+      "checked": {
+        "cancelled": 96,
+        "success": 928
+      },
+      "turns": [
+        {
+          "turn": 1,
+          "mib": 5.353,
+          "patches": 384,
+          "duration_s": 1.96,
+          "p95_ms": {
+            "first": 181.35,
+            "first_ack": 700.81,
+            "success": 1906.98,
+            "wall": 1906.98
+          }
+        },
+        {
+          "turn": 2,
+          "mib": 4.577,
+          "patches": 352,
+          "duration_s": 2.015,
+          "p95_ms": {
+            "first": 231.89,
+            "first_ack": 836.12,
+            "success": 1996.61,
+            "wall": 1995.9,
+            "disconnect": 26.94,
+            "to_barrier": 35.91,
+            "previous": 59.79,
+            "before_patch": 61.81,
+            "queued": 0.01,
+            "request": 202.21,
+            "saved": 264.11,
+            "close": 1.95,
+            "eof": 264.88
+          }
+        },
+        {
+          "turn": 3,
+          "mib": 7.383,
+          "patches": 384,
+          "duration_s": 2.21,
+          "p95_ms": {
+            "first": 270.38,
+            "first_ack": 999.55,
+            "success": 2182.92,
+            "wall": 2182.92
+          }
+        },
+        {
+          "turn": 4,
+          "mib": 8.284,
+          "patches": 325,
+          "duration_s": 2.276,
+          "p95_ms": {
+            "first": 318.55,
+            "first_ack": 1126.41,
+            "success": 2257.07,
+            "wall": 2252.06,
+            "disconnect": 28.4,
+            "to_barrier": 39.04,
+            "previous": 113.29,
+            "before_patch": 115.42,
+            "queued": 0.0,
+            "request": 201.43,
+            "saved": 317.36,
+            "close": 1.22,
+            "eof": 317.91
+          }
+        },
+        {
+          "turn": 5,
+          "mib": 10.796,
+          "patches": 339,
+          "duration_s": 2.537,
+          "p95_ms": {
+            "first": 344.5,
+            "first_ack": 1200.25,
+            "success": 2521.05,
+            "wall": 2521.05
+          }
+        },
+        {
+          "turn": 6,
+          "mib": 11.57,
+          "patches": 304,
+          "duration_s": 2.579,
+          "p95_ms": {
+            "first": 434.97,
+            "first_ack": 1425.18,
+            "success": 2562.59,
+            "wall": 2559.97,
+            "disconnect": 81.54,
+            "to_barrier": 92.8,
+            "previous": 127.9,
+            "before_patch": 130.82,
+            "queued": 0.01,
+            "request": 202.04,
+            "saved": 338.74,
+            "close": 2.02,
+            "eof": 340.01
+          }
+        },
+        {
+          "turn": 7,
+          "mib": 14.283,
+          "patches": 321,
+          "duration_s": 2.708,
+          "p95_ms": {
+            "first": 469.59,
+            "first_ack": 1488.05,
+            "success": 2698.41,
+            "wall": 2698.41
+          }
+        },
+        {
+          "turn": 8,
+          "mib": 16.266,
+          "patches": 320,
+          "duration_s": 2.901,
+          "p95_ms": {
+            "first": 579.93,
+            "first_ack": 1675.95,
+            "success": 2887.9,
+            "wall": 2887.9
+          }
+        }
+      ]
+    },
+    {
+      "name": "Adapt1",
+      "kind": "asgi",
+      "mode": "adaptive",
+      "limit": 24,
+      "workers": [
+        "Adapt1"
+      ],
+      "peak_mib": 650.0,
+      "through_drain_s": 41.86,
+      "patches": 2673.0,
+      "cancels": 96,
+      "p95_ms": {
+        "first": 562.31,
+        "first_ack": 3448.24,
+        "success": 10468.77,
+        "wall": 10244.59,
+        "disconnect": 28.2,
+        "to_barrier": 40.03,
+        "previous": 3815.15,
+        "before_patch": 3818.92,
+        "queued": 3723.65,
+        "request": 1761.6,
+        "saved": 6143.72,
+        "close": 3.08,
+        "eof": 6146.73
+      },
+      "conditions": {
+        "width": 128,
+        "turns": 8,
+        "rate": 2.8,
+        "slow_rate": 0.6,
+        "slow_turn": 4,
+        "delay": 0.12,
+        "limit": 24,
+        "mode": "adaptive"
+      },
+      "turn_four_sample_at_eof_p95_ms": {
+        "to_barrier": 1.054,
+        "previous": 4399.479,
+        "before_patch": 4402.705,
+        "queued": 788.99,
+        "request": 1058.158,
+        "saved": 6250.907,
+        "close": 1.52,
+        "eof": 6252.427
+      },
+      "checked": {
+        "cancelled": 96,
+        "success": 928
+      },
+      "turns": [
+        {
+          "turn": 1,
+          "mib": 4.284,
+          "patches": 384,
+          "duration_s": 2.411,
+          "p95_ms": {
+            "first": 186.08,
+            "first_ack": 1278.46,
+            "success": 2388.14,
+            "wall": 2388.14
+          }
+        },
+        {
+          "turn": 2,
+          "mib": 4.557,
+          "patches": 349,
+          "duration_s": 2.308,
+          "p95_ms": {
+            "first": 218.94,
+            "first_ack": 915.9,
+            "success": 2266.19,
+            "wall": 2256.43,
+            "disconnect": 23.6,
+            "to_barrier": 30.3,
+            "previous": 110.39,
+            "before_patch": 111.42,
+            "queued": 0.0,
+            "request": 320.31,
+            "saved": 408.58,
+            "close": 1.68,
+            "eof": 409.06
+          }
+        },
+        {
+          "turn": 3,
+          "mib": 7.324,
+          "patches": 381,
+          "duration_s": 3.111,
+          "p95_ms": {
+            "first": 277.53,
+            "first_ack": 1253.92,
+            "success": 3048.45,
+            "wall": 3048.45
+          }
+        },
+        {
+          "turn": 4,
+          "mib": 7.19,
+          "patches": 284,
+          "duration_s": 12.511,
+          "p95_ms": {
+            "first": 318.42,
+            "first_ack": 5499.52,
+            "success": 12319.23,
+            "wall": 12230.52,
+            "disconnect": 72.37,
+            "to_barrier": 78.91,
+            "previous": 4399.48,
+            "before_patch": 4402.7,
+            "queued": 3976.91,
+            "request": 3601.54,
+            "saved": 6250.91,
+            "close": 3.27,
+            "eof": 6252.43
+          }
+        },
+        {
+          "turn": 5,
+          "mib": 10.543,
+          "patches": 330,
+          "duration_s": 4.333,
+          "p95_ms": {
+            "first": 372.31,
+            "first_ack": 1907.21,
+            "success": 4243.84,
+            "wall": 4243.84
+          }
+        },
+        {
+          "turn": 6,
+          "mib": 11.645,
+          "patches": 304,
+          "duration_s": 4.866,
+          "p95_ms": {
+            "first": 478.88,
+            "first_ack": 2450.9,
+            "success": 4795.48,
+            "wall": 4766.73,
+            "disconnect": 27.78,
+            "to_barrier": 40.01,
+            "previous": 1196.28,
+            "before_patch": 1198.12,
+            "queued": 1376.55,
+            "request": 1761.6,
+            "saved": 2182.55,
+            "close": 7.17,
+            "eof": 2183.32
+          }
+        },
+        {
+          "turn": 7,
+          "mib": 14.284,
+          "patches": 321,
+          "duration_s": 5.774,
+          "p95_ms": {
+            "first": 496.28,
+            "first_ack": 2561.38,
+            "success": 5667.69,
+            "wall": 5667.69
+          }
+        },
+        {
+          "turn": 8,
+          "mib": 16.267,
+          "patches": 320,
+          "duration_s": 6.549,
+          "p95_ms": {
+            "first": 606.97,
+            "first_ack": 2890.4,
+            "success": 6428.78,
+            "wall": 6428.78
+          }
+        }
+      ]
+    },
+    {
+      "name": "Adapt2",
+      "kind": "asgi",
+      "mode": "adaptive",
+      "limit": 24,
+      "workers": [
+        "Adapt2"
+      ],
+      "peak_mib": 633.98,
+      "through_drain_s": 42.2,
+      "patches": 2701.0,
+      "cancels": 96,
+      "p95_ms": {
+        "first": 563.8,
+        "first_ack": 3438.05,
+        "success": 10509.93,
+        "wall": 10290.09,
+        "disconnect": 66.11,
+        "to_barrier": 84.54,
+        "previous": 4007.61,
+        "before_patch": 4009.67,
+        "queued": 3784.39,
+        "request": 1057.14,
+        "saved": 6248.82,
+        "close": 8.05,
+        "eof": 6249.59
+      },
+      "conditions": {
+        "width": 128,
+        "turns": 8,
+        "rate": 2.8,
+        "slow_rate": 0.6,
+        "slow_turn": 4,
+        "delay": 0.12,
+        "limit": 24,
+        "mode": "adaptive"
+      },
+      "turn_four_sample_at_eof_p95_ms": {
+        "to_barrier": 0.452,
+        "previous": 4518.502,
+        "before_patch": 4522.084,
+        "queued": 784.782,
+        "request": 1057.225,
+        "saved": 6364.543,
+        "close": 1.24,
+        "eof": 6365.783
+      },
+      "checked": {
+        "cancelled": 96,
+        "success": 928
+      },
+      "turns": [
+        {
+          "turn": 1,
+          "mib": 4.464,
+          "patches": 384,
+          "duration_s": 2.538,
+          "p95_ms": {
+            "first": 192.32,
+            "first_ack": 1350.6,
+            "success": 2460.28,
+            "wall": 2460.28
+          }
+        },
+        {
+          "turn": 2,
+          "mib": 4.582,
+          "patches": 352,
+          "duration_s": 2.347,
+          "p95_ms": {
+            "first": 211.85,
+            "first_ack": 944.35,
+            "success": 2316.51,
+            "wall": 2306.21,
+            "disconnect": 24.14,
+            "to_barrier": 30.5,
+            "previous": 39.61,
+            "before_patch": 42.09,
+            "queued": 0.0,
+            "request": 347.91,
+            "saved": 379.64,
+            "close": 1.36,
+            "eof": 380.12
+          }
+        },
+        {
+          "turn": 3,
+          "mib": 7.214,
+          "patches": 374,
+          "duration_s": 3.066,
+          "p95_ms": {
+            "first": 285.78,
+            "first_ack": 1257.82,
+            "success": 3006.3,
+            "wall": 3006.3
+          }
+        },
+        {
+          "turn": 4,
+          "mib": 7.211,
+          "patches": 284,
+          "duration_s": 12.551,
+          "p95_ms": {
+            "first": 333.62,
+            "first_ack": 5543.06,
+            "success": 12363.79,
+            "wall": 12276.04,
+            "disconnect": 65.0,
+            "to_barrier": 70.88,
+            "previous": 4518.5,
+            "before_patch": 4522.08,
+            "queued": 4064.76,
+            "request": 3224.34,
+            "saved": 6364.54,
+            "close": 3.32,
+            "eof": 6365.78
+          }
+        },
+        {
+          "turn": 5,
+          "mib": 10.944,
+          "patches": 344,
+          "duration_s": 4.472,
+          "p95_ms": {
+            "first": 365.59,
+            "first_ack": 1880.75,
+            "success": 4381.12,
+            "wall": 4381.12
+          }
+        },
+        {
+          "turn": 6,
+          "mib": 12.222,
+          "patches": 323,
+          "duration_s": 4.964,
+          "p95_ms": {
+            "first": 485.83,
+            "first_ack": 2354.78,
+            "success": 4903.95,
+            "wall": 4879.54,
+            "disconnect": 81.59,
+            "to_barrier": 100.91,
+            "previous": 775.63,
+            "before_patch": 795.97,
+            "queued": 1264.18,
+            "request": 1000.22,
+            "saved": 1680.33,
+            "close": 13.66,
+            "eof": 1682.02
+          }
+        },
+        {
+          "turn": 7,
+          "mib": 14.231,
+          "patches": 320,
+          "duration_s": 5.749,
+          "p95_ms": {
+            "first": 495.49,
+            "first_ack": 2538.16,
+            "success": 5643.4,
+            "wall": 5643.4
+          }
+        },
+        {
+          "turn": 8,
+          "mib": 16.283,
+          "patches": 320,
+          "duration_s": 6.517,
+          "p95_ms": {
+            "first": 565.85,
+            "first_ack": 2859.39,
+            "success": 6399.74,
+            "wall": 6399.74
+          }
+        }
+      ]
+    },
+    {
+      "name": "Base3",
+      "kind": "asgi",
+      "mode": "fifo",
+      "limit": 128,
+      "workers": [
+        "Base3"
+      ],
+      "peak_mib": 694.2,
+      "through_drain_s": 41.98,
+      "patches": 2703.0,
+      "cancels": 96,
+      "p95_ms": {
+        "first": 572.11,
+        "first_ack": 3452.44,
+        "success": 10228.56,
+        "wall": 10270.33,
+        "disconnect": 31.2,
+        "to_barrier": 41.09,
+        "previous": 4115.31,
+        "before_patch": 4118.88,
+        "queued": 0.01,
+        "request": 5582.41,
+        "saved": 9590.7,
+        "close": 2.54,
+        "eof": 9592.11
+      },
+      "conditions": {
+        "width": 128,
+        "turns": 8,
+        "rate": 2.8,
+        "slow_rate": 0.6,
+        "slow_turn": 4,
+        "delay": 0.12,
+        "limit": 128,
+        "mode": "fifo"
+      },
+      "turn_four_sample_at_eof_p95_ms": {
+        "to_barrier": 0.52,
+        "previous": 4526.565,
+        "before_patch": 4531.343,
+        "queued": 0.008,
+        "request": 5481.649,
+        "saved": 10013.52,
+        "close": 1.265,
+        "eof": 10014.785
+      },
+      "checked": {
+        "cancelled": 96,
+        "success": 928
+      },
+      "turns": [
+        {
+          "turn": 1,
+          "mib": 4.572,
+          "patches": 384,
+          "duration_s": 2.089,
+          "p95_ms": {
+            "first": 189.3,
+            "first_ack": 1389.77,
+            "success": 2065.91,
+            "wall": 2065.91
+          }
+        },
+        {
+          "turn": 2,
+          "mib": 4.46,
+          "patches": 335,
+          "duration_s": 2.306,
+          "p95_ms": {
+            "first": 200.5,
+            "first_ack": 975.12,
+            "success": 2272.82,
+            "wall": 2260.61,
+            "disconnect": 27.3,
+            "to_barrier": 38.13,
+            "previous": 153.31,
+            "before_patch": 154.14,
+            "queued": 0.0,
+            "request": 356.16,
+            "saved": 510.69,
+            "close": 1.97,
+            "eof": 511.13
+          }
+        },
+        {
+          "turn": 3,
+          "mib": 7.272,
+          "patches": 378,
+          "duration_s": 3.1,
+          "p95_ms": {
+            "first": 291.22,
+            "first_ack": 1260.12,
+            "success": 3036.04,
+            "wall": 3036.04
+          }
+        },
+        {
+          "turn": 4,
+          "mib": 7.2,
+          "patches": 284,
+          "duration_s": 12.536,
+          "p95_ms": {
+            "first": 328.43,
+            "first_ack": 5546.99,
+            "success": 12348.46,
+            "wall": 12260.07,
+            "disconnect": 64.03,
+            "to_barrier": 69.88,
+            "previous": 4526.56,
+            "before_patch": 4531.34,
+            "queued": 0.01,
+            "request": 5595.7,
+            "saved": 10013.52,
+            "close": 2.28,
+            "eof": 10014.78
+          }
+        },
+        {
+          "turn": 5,
+          "mib": 10.83,
+          "patches": 340,
+          "duration_s": 4.424,
+          "p95_ms": {
+            "first": 362.66,
+            "first_ack": 1875.29,
+            "success": 4341.23,
+            "wall": 4341.23
+          }
+        },
+        {
+          "turn": 6,
+          "mib": 12.894,
+          "patches": 342,
+          "duration_s": 5.2,
+          "p95_ms": {
+            "first": 453.75,
+            "first_ack": 2261.29,
+            "success": 5127.12,
+            "wall": 5101.5,
+            "disconnect": 31.2,
+            "to_barrier": 44.27,
+            "previous": 1000.22,
+            "before_patch": 1011.18,
+            "queued": 0.01,
+            "request": 1747.41,
+            "saved": 2611.83,
+            "close": 3.21,
+            "eof": 2615.04
+          }
+        },
+        {
+          "turn": 7,
+          "mib": 14.227,
+          "patches": 320,
+          "duration_s": 5.751,
+          "p95_ms": {
+            "first": 478.42,
+            "first_ack": 2533.72,
+            "success": 5629.43,
+            "wall": 5629.43
+          }
+        },
+        {
+          "turn": 8,
+          "mib": 16.274,
+          "patches": 320,
+          "duration_s": 6.576,
+          "p95_ms": {
+            "first": 604.39,
+            "first_ack": 2918.14,
+            "success": 6446.67,
+            "wall": 6446.67
+          }
+        }
+      ]
+    },
+    {
+      "name": "FastD2",
+      "kind": "asgi",
+      "mode": "adaptive",
+      "limit": 24,
+      "workers": [
+        "FastD2"
+      ],
+      "peak_mib": 683.58,
+      "through_drain_s": 19.27,
+      "patches": 2697.0,
+      "cancels": 96,
+      "p95_ms": {
+        "first": 530.75,
+        "first_ack": 1476.8,
+        "success": 2820.16,
+        "wall": 2805.61,
+        "disconnect": 36.84,
+        "to_barrier": 44.35,
+        "previous": 120.04,
+        "before_patch": 122.81,
+        "queued": 0.01,
+        "request": 204.21,
+        "saved": 337.91,
+        "close": 3.66,
+        "eof": 338.89
+      },
+      "conditions": {
+        "width": 128,
+        "turns": 8,
+        "rate": 0.0,
+        "slow_rate": 0.6,
+        "slow_turn": 0,
+        "delay": 0.2,
+        "limit": 24,
+        "mode": "adaptive"
+      },
+      "turn_four_sample_at_eof_p95_ms": {
+        "to_barrier": 1.2,
+        "previous": 120.039,
+        "before_patch": 122.778,
+        "queued": 0.004,
+        "request": 200.379,
+        "saved": 324.362,
+        "close": 0.478,
+        "eof": 324.84
+      },
+      "checked": {
+        "cancelled": 96,
+        "success": 928
+      },
+      "turns": [
+        {
+          "turn": 1,
+          "mib": 4.502,
+          "patches": 384,
+          "duration_s": 2.002,
+          "p95_ms": {
+            "first": 221.12,
+            "first_ack": 722.61,
+            "success": 1988.91,
+            "wall": 1988.91
+          }
+        },
+        {
+          "turn": 2,
+          "mib": 4.545,
+          "patches": 352,
+          "duration_s": 2.096,
+          "p95_ms": {
+            "first": 205.27,
+            "first_ack": 792.63,
+            "success": 2085.28,
+            "wall": 2079.49,
+            "disconnect": 12.98,
+            "to_barrier": 18.31,
+            "previous": 7.54,
+            "before_patch": 8.8,
+            "queued": 0.01,
+            "request": 204.38,
+            "saved": 226.62,
+            "close": 3.92,
+            "eof": 228.09
+          }
+        },
+        {
+          "turn": 3,
+          "mib": 7.031,
+          "patches": 364,
+          "duration_s": 2.209,
+          "p95_ms": {
+            "first": 291.41,
+            "first_ack": 1021.43,
+            "success": 2198.0,
+            "wall": 2198.0
+          }
+        },
+        {
+          "turn": 4,
+          "mib": 8.362,
+          "patches": 330,
+          "duration_s": 2.309,
+          "p95_ms": {
+            "first": 326.42,
+            "first_ack": 1158.9,
+            "success": 2291.68,
+            "wall": 2284.22,
+            "disconnect": 22.85,
+            "to_barrier": 28.67,
+            "previous": 120.04,
+            "before_patch": 122.78,
+            "queued": 0.01,
+            "request": 201.59,
+            "saved": 324.36,
+            "close": 1.59,
+            "eof": 324.84
+          }
+        },
+        {
+          "turn": 5,
+          "mib": 10.296,
+          "patches": 322,
+          "duration_s": 2.455,
+          "p95_ms": {
+            "first": 378.12,
+            "first_ack": 1286.15,
+            "success": 2438.97,
+            "wall": 2438.97
+          }
+        },
+        {
+          "turn": 6,
+          "mib": 11.59,
+          "patches": 304,
+          "duration_s": 2.562,
+          "p95_ms": {
+            "first": 427.49,
+            "first_ack": 1409.01,
+            "success": 2544.81,
+            "wall": 2534.55,
+            "disconnect": 73.88,
+            "to_barrier": 83.29,
+            "previous": 142.08,
+            "before_patch": 144.96,
+            "queued": 0.01,
+            "request": 206.06,
+            "saved": 351.4,
+            "close": 3.1,
+            "eof": 351.84
+          }
+        },
+        {
+          "turn": 7,
+          "mib": 14.278,
+          "patches": 321,
+          "duration_s": 2.715,
+          "p95_ms": {
+            "first": 485.07,
+            "first_ack": 1486.19,
+            "success": 2692.87,
+            "wall": 2692.87
+          }
+        },
+        {
+          "turn": 8,
+          "mib": 16.271,
+          "patches": 320,
+          "duration_s": 2.925,
+          "p95_ms": {
+            "first": 575.05,
+            "first_ack": 1669.31,
+            "success": 2908.82,
+            "wall": 2908.82
+          }
+        }
+      ]
+    },
+    {
+      "name": "FastB2",
+      "kind": "asgi",
+      "mode": "fifo",
+      "limit": 128,
+      "workers": [
+        "FastB2"
+      ],
+      "peak_mib": 722.62,
+      "through_drain_s": 19.27,
+      "patches": 2725.0,
+      "cancels": 96,
+      "p95_ms": {
+        "first": 472.69,
+        "first_ack": 1502.27,
+        "success": 2776.98,
+        "wall": 2767.07,
+        "disconnect": 33.88,
+        "to_barrier": 43.88,
+        "previous": 118.68,
+        "before_patch": 122.5,
+        "queued": 0.01,
+        "request": 202.37,
+        "saved": 328.51,
+        "close": 2.88,
+        "eof": 329.06
+      },
+      "conditions": {
+        "width": 128,
+        "turns": 8,
+        "rate": 0.0,
+        "slow_rate": 0.6,
+        "slow_turn": 0,
+        "delay": 0.2,
+        "limit": 128,
+        "mode": "fifo"
+      },
+      "turn_four_sample_at_eof_p95_ms": {
+        "to_barrier": 0.55,
+        "previous": 114.181,
+        "before_patch": 116.532,
+        "queued": 0.003,
+        "request": 200.942,
+        "saved": 318.028,
+        "close": 0.513,
+        "eof": 318.542
+      },
+      "checked": {
+        "cancelled": 96,
+        "success": 928
+      },
+      "turns": [
+        {
+          "turn": 1,
+          "mib": 5.057,
+          "patches": 384,
+          "duration_s": 1.964,
+          "p95_ms": {
+            "first": 186.19,
+            "first_ack": 690.09,
+            "success": 1911.09,
+            "wall": 1911.09
+          }
+        },
+        {
+          "turn": 2,
+          "mib": 4.504,
+          "patches": 343,
+          "duration_s": 2.163,
+          "p95_ms": {
+            "first": 240.58,
+            "first_ack": 951.03,
+            "success": 2122.62,
+            "wall": 2119.33,
+            "disconnect": 19.0,
+            "to_barrier": 24.6,
+            "previous": 79.77,
+            "before_patch": 82.52,
+            "queued": 0.01,
+            "request": 203.26,
+            "saved": 287.8,
+            "close": 3.67,
+            "eof": 289.29
+          }
+        },
+        {
+          "turn": 3,
+          "mib": 7.07,
+          "patches": 367,
+          "duration_s": 2.221,
+          "p95_ms": {
+            "first": 287.88,
+            "first_ack": 1022.99,
+            "success": 2205.2,
+            "wall": 2205.2
+          }
+        },
+        {
+          "turn": 4,
+          "mib": 8.457,
+          "patches": 333,
+          "duration_s": 2.302,
+          "p95_ms": {
+            "first": 330.03,
+            "first_ack": 1156.42,
+            "success": 2280.84,
+            "wall": 2270.7,
+            "disconnect": 23.12,
+            "to_barrier": 28.92,
+            "previous": 112.62,
+            "before_patch": 116.53,
+            "queued": 0.01,
+            "request": 201.89,
+            "saved": 318.03,
+            "close": 2.35,
+            "eof": 318.54
+          }
+        },
+        {
+          "turn": 5,
+          "mib": 11.206,
+          "patches": 353,
+          "duration_s": 2.414,
+          "p95_ms": {
+            "first": 371.93,
+            "first_ack": 1231.01,
+            "success": 2400.28,
+            "wall": 2400.28
+          }
+        },
+        {
+          "turn": 6,
+          "mib": 11.602,
+          "patches": 304,
+          "duration_s": 2.548,
+          "p95_ms": {
+            "first": 416.41,
+            "first_ack": 1410.52,
+            "success": 2502.49,
+            "wall": 2502.09,
+            "disconnect": 38.75,
+            "to_barrier": 55.68,
+            "previous": 129.93,
+            "before_patch": 132.16,
+            "queued": 0.01,
+            "request": 201.4,
+            "saved": 351.43,
+            "close": 1.84,
+            "eof": 351.92
+          }
+        },
+        {
+          "turn": 7,
+          "mib": 14.273,
+          "patches": 321,
+          "duration_s": 2.737,
+          "p95_ms": {
+            "first": 485.11,
+            "first_ack": 1499.23,
+            "success": 2720.75,
+            "wall": 2720.75
+          }
+        },
+        {
+          "turn": 8,
+          "mib": 16.263,
+          "patches": 320,
+          "duration_s": 2.925,
+          "p95_ms": {
+            "first": 484.71,
+            "first_ack": 1647.61,
+            "success": 2857.71,
+            "wall": 2857.71
+          }
+        }
+      ]
+    }
+  ],
+  "groups": {
+    "slow_control": {
+      "overall": {
+        "workers": [
+          "Base1",
+          "Base2",
+          "Base3"
+        ],
+        "peak_mib": 687.62,
+        "through_drain_s": 41.81,
+        "patches": 2678.0,
+        "cancels": 288,
+        "p95_ms": {
+          "first": 521.11,
+          "first_ack": 3455.01,
+          "success": 10211.36,
+          "wall": 10270.33,
+          "disconnect": 28.9,
+          "to_barrier": 38.13,
+          "previous": 3979.67,
+          "before_patch": 3981.19,
+          "queued": 0.01,
+          "request": 5575.11,
+          "saved": 9474.76,
+          "close": 3.04,
+          "eof": 9476.37
+        }
+      },
+      "turn_four": {
+        "workers": [
+          "Base1",
+          "Base2",
+          "Base3"
+        ],
+        "peak_mib": 687.62,
+        "through_drain_s": 12.52,
+        "patches": 283.67,
+        "cancels": 96,
+        "p95_ms": {
+          "first": 324.31,
+          "first_ack": 5546.99,
+          "success": 12325.11,
+          "wall": 12245.68,
+          "disconnect": 62.57,
+          "to_barrier": 70.7,
+          "previous": 4497.1,
+          "before_patch": 4502.49,
+          "queued": 0.01,
+          "request": 5603.06,
+          "saved": 10004.52,
+          "close": 3.8,
+          "eof": 10005.85
+        }
+      }
+    },
+    "slow_adaptive": {
+      "overall": {
+        "workers": [
+          "Adapt1",
+          "Adapt2"
+        ],
+        "peak_mib": 641.99,
+        "through_drain_s": 42.03,
+        "patches": 2687.0,
+        "cancels": 192,
+        "p95_ms": {
+          "first": 563.67,
+          "first_ack": 3448.24,
+          "success": 10509.93,
+          "wall": 10288.58,
+          "disconnect": 62.43,
+          "to_barrier": 75.03,
+          "previous": 3884.62,
+          "before_patch": 3886.45,
+          "queued": 3723.65,
+          "request": 1725.87,
+          "saved": 6175.59,
+          "close": 4.45,
+          "eof": 6177.2
+        }
+      },
+      "turn_four": {
+        "workers": [
+          "Adapt1",
+          "Adapt2"
+        ],
+        "peak_mib": 641.99,
+        "through_drain_s": 12.53,
+        "patches": 284.0,
+        "cancels": 64,
+        "p95_ms": {
+          "first": 333.17,
+          "first_ack": 5543.06,
+          "success": 12319.89,
+          "wall": 12275.12,
+          "disconnect": 65.0,
+          "to_barrier": 72.49,
+          "previous": 4493.08,
+          "before_patch": 4496.16,
+          "queued": 3976.91,
+          "request": 3224.34,
+          "saved": 6297.93,
+          "close": 3.27,
+          "eof": 6299.25
+        }
+      }
+    },
+    "steady_control": {
+      "overall": {
+        "workers": [
+          "FastB",
+          "FastB2"
+        ],
+        "peak_mib": 689.96,
+        "through_drain_s": 19.31,
+        "patches": 2716.5,
+        "cancels": 192,
+        "p95_ms": {
+          "first": 561.34,
+          "first_ack": 1558.71,
+          "success": 2857.62,
+          "wall": 2856.26,
+          "disconnect": 33.88,
+          "to_barrier": 44.8,
+          "previous": 118.97,
+          "before_patch": 122.86,
+          "queued": 0.01,
+          "request": 202.49,
+          "saved": 329.79,
+          "close": 2.93,
+          "eof": 330.23
+        }
+      },
+      "turn_four": {
+        "workers": [
+          "FastB",
+          "FastB2"
+        ],
+        "peak_mib": 689.96,
+        "through_drain_s": 2.27,
+        "patches": 322.5,
+        "cancels": 64,
+        "p95_ms": {
+          "first": 329.87,
+          "first_ack": 1144.92,
+          "success": 2270.5,
+          "wall": 2249.36,
+          "disconnect": 24.88,
+          "to_barrier": 30.56,
+          "previous": 114.18,
+          "before_patch": 117.56,
+          "queued": 0.01,
+          "request": 202.23,
+          "saved": 318.71,
+          "close": 2.57,
+          "eof": 319.54
+        }
+      }
+    },
+    "steady_adaptive": {
+      "overall": {
+        "workers": [
+          "FastD",
+          "FastD2"
+        ],
+        "peak_mib": 699.87,
+        "through_drain_s": 19.23,
+        "patches": 2713.0,
+        "cancels": 192,
+        "p95_ms": {
+          "first": 540.78,
+          "first_ack": 1478.27,
+          "success": 2811.68,
+          "wall": 2806.46,
+          "disconnect": 36.38,
+          "to_barrier": 44.02,
+          "previous": 117.14,
+          "before_patch": 118.95,
+          "queued": 0.01,
+          "request": 202.75,
+          "saved": 331.17,
+          "close": 2.74,
+          "eof": 331.59
+        }
+      },
+      "turn_four": {
+        "workers": [
+          "FastD",
+          "FastD2"
+        ],
+        "peak_mib": 699.87,
+        "through_drain_s": 2.29,
+        "patches": 327.5,
+        "cancels": 64,
+        "p95_ms": {
+          "first": 325.57,
+          "first_ack": 1140.02,
+          "success": 2270.5,
+          "wall": 2264.83,
+          "disconnect": 27.03,
+          "to_barrier": 32.51,
+          "previous": 114.28,
+          "before_patch": 117.65,
+          "queued": 0.01,
+          "request": 201.44,
+          "saved": 320.0,
+          "close": 1.55,
+          "eof": 320.41
+        }
+      }
+    }
+  }
+}

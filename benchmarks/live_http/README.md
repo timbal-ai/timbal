@@ -1,5 +1,8 @@
 # Timbal HTTP server with live providers
 
+See [final trace acknowledgement](TRACE_ACK.md) for the 9.78-second
+cancellation tail, per-request timings and controlled upload scheduling tests.
+
 See [trace connection reuse](TRACE_REUSE.md) for individual socket expiry,
 quiet pool cleanup and cancellation timing with 128 concurrent conversations.
 
