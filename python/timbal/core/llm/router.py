@@ -14,7 +14,8 @@ from ...utils import create_model_from_handler
 from ..attachment_limit import bound_unfittable_attachments
 from ..runnable import Runnable
 from .chat_completions import prepare_chat_completions_request
-from .clients import _get_file_client, _resolve_client
+from .clients import _get_file_client
+from .clients import _resolve_client_async as _resolve_client
 from .effort import EffortAPI, EffortChange, map_reasoning_effort, requested_effort, served_model, without_effort
 from .messages import prepare_messages_request
 from .prompt_cache import PROMPT_CACHE_KEY_HEADER, SystemPrompt, session_prompt_cache_key
@@ -160,7 +161,7 @@ async def _llm_router(
         if run_context.platform_config.subject.project_id:
             request_headers["x-timbal-project-id"] = run_context.platform_config.subject.project_id
 
-    client, base_url = _resolve_client(provider, config, api_key, base_url, run_context)
+    client, base_url = await _resolve_client(provider, config, api_key, base_url, run_context)
 
     # Eagerly load all unloaded file content (async, concurrent) before
     # serialization.  This scan lives here — not inside to_*_input() — because:

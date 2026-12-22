@@ -1,6 +1,7 @@
 """OpenAI Responses and Chat Completions streaming."""
 
 import os
+import ssl
 from types import SimpleNamespace
 
 from ...collectors.impl.openai import OpenAIEvent
@@ -36,6 +37,7 @@ class OpenAIClient(ProviderClient):
         default_headers: dict[str, str],
         base_url: str | None = None,
         platform_proxy: bool = False,
+        verify: ssl.SSLContext | None = None,
     ):
         authorization = api_key if api_key.startswith("Bearer ") else f"Bearer {api_key}"
         headers = {"Authorization": authorization, **default_headers}
@@ -43,6 +45,8 @@ class OpenAIClient(ProviderClient):
             for env, name in (("OPENAI_ORG_ID", "OpenAI-Organization"), ("OPENAI_PROJECT_ID", "OpenAI-Project")):
                 if value := os.getenv(env):
                     headers[name] = value
-        super().__init__(api_key, base_url or os.getenv("OPENAI_BASE_URL") or "https://api.openai.com/v1", headers)
+        super().__init__(
+            api_key, base_url or os.getenv("OPENAI_BASE_URL") or "https://api.openai.com/v1", headers, verify=verify
+        )
         self.responses = _Responses(self, "responses", platform_proxy=platform_proxy)
         self.chat = SimpleNamespace(completions=_Chat(self, "chat/completions", platform_proxy=platform_proxy))

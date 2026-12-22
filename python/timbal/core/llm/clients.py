@@ -2,6 +2,7 @@
 
 import asyncio
 import os
+import ssl
 import time
 from types import SimpleNamespace
 from typing import Any
@@ -18,10 +19,11 @@ logger = structlog.get_logger("timbal.core.llm")
 # fresh TCP+TLS handshake on every LLM call (~200-300ms saved per request).
 # Per-request tracing headers (run_id, call_id) are passed via extra_headers
 # on each individual .create() call instead.
-# Concurrency-safe: all coroutines run on one thread in asyncio; the GIL
-# ensures check-and-assign is atomic (no await between the if and the write).
-# Values are OpenAIClient | AnthropicClient instances (both imported lazily).
-_CLIENT_CACHE: dict[tuple, Any] = {}
+# On a cold async lookup, recheck after awaiting trust loading. Pool creation
+# and insertion have no intervening await, so concurrent callers on the same
+# loop never open duplicate clients for a key.
+_ClientKey = tuple[type, str, str | None, str, bool]
+_CLIENT_CACHE: dict[_ClientKey, Any] = {}
 
 # Shared httpx client for async file loading. Reused across LLM calls to
 # preserve connection pools to file origins (CDNs, S3, etc.). Lazy-initialized
@@ -47,10 +49,20 @@ def _get_file_client() -> Any:
     return _FILE_CLIENT
 
 
-def _get_client(cls: type, api_key: str, base_url: str | None, provider: str, *, platform_proxy: bool = False) -> Any:
+def _get_client(
+    cls: type,
+    api_key: str,
+    base_url: str | None,
+    provider: str,
+    platform_proxy: bool = False,
+    *,
+    verify: ssl.SSLContext | None = None,
+) -> Any:
     cache_key = (cls, api_key, base_url, provider, platform_proxy)
     if cache_key not in _CLIENT_CACHE:
         kwargs: dict[str, Any] = {"api_key": api_key, "default_headers": {"x-provider": provider}}
+        if verify is not None:
+            kwargs["verify"] = verify
         if platform_proxy:
             kwargs["platform_proxy"] = True
         if base_url:
@@ -79,18 +91,14 @@ async def close_idle_clients(idle_seconds: float) -> None:
             logger.warning("llm_pool_close_failed", error_type=type(exc).__name__)
 
 
-def _resolve_client(
+def _client_key(
     provider: str,
     config: _ProviderConfig,
     api_key: str | None,
     base_url: str | None,
     run_context: Any,
-) -> tuple[Any, str | None]:
-    """Resolve API key, base URL, and return the appropriate client.
-
-    Returns:
-        (client, resolved_base_url) — base_url may have been updated for platform proxies.
-    """
+) -> tuple[_ClientKey, str | None]:
+    """Resolve provider credentials and routing before constructing a transport."""
     platform_proxy = False
     if not api_key and not config.platform_only:
         api_key = os.getenv(config.env_key)
@@ -119,12 +127,31 @@ def _resolve_client(
     if config.client_type == "anthropic":
         from .anthropic_http import AnthropicClient
 
-        return _get_client(AnthropicClient, api_key, base_url, "anthropic", platform_proxy=platform_proxy), base_url
+        return (AnthropicClient, api_key, base_url, "anthropic", platform_proxy), base_url
     from .openai_http import OpenAIClient
 
-    return _get_client(
-        OpenAIClient, api_key, base_url or config.default_base_url, provider, platform_proxy=platform_proxy
-    ), base_url
+    return (OpenAIClient, api_key, base_url or config.default_base_url, provider, platform_proxy), base_url
+
+
+def _resolve_client(
+    provider: str, config: _ProviderConfig, api_key: str | None, base_url: str | None, run_context: Any
+) -> tuple[Any, str | None]:
+    """Synchronous entry point retained for direct callers."""
+    key, resolved_url = _client_key(provider, config, api_key, base_url, run_context)
+    return _get_client(*key), resolved_url
+
+
+async def _resolve_client_async(
+    provider: str, config: _ProviderConfig, api_key: str | None, base_url: str | None, run_context: Any
+) -> tuple[Any, str | None]:
+    """Keep warm requests synchronous and load CA certificates off-loop on a miss."""
+    key, resolved_url = _client_key(provider, config, api_key, base_url, run_context)
+    client = _CLIENT_CACHE.get(key)
+    if client is None:
+        from .._http_trust import load_trust
+
+        client = _get_client(*key, verify=await load_trust())
+    return client, resolved_url
 
 
 async def warmup_llm_connection(model: str) -> None:
@@ -148,10 +175,10 @@ async def warmup_llm_connection(model: str) -> None:
     if config is None:
         return
     try:
-        # _resolve_client only reads run_context.platform_config; don't create
+        # _client_key only reads run_context.platform_config; don't create
         # a real RunContext here (warmup must not touch tracing state).
         ctx = SimpleNamespace(platform_config=None)
-        client, _ = _resolve_client(provider, config, None, None, ctx)
+        client, _ = await _resolve_client_async(provider, config, None, None, ctx)
         await asyncio.wait_for(client.models.list(), timeout=5.0)
         logger.debug("llm_connection_warmed", model=model)
     except Exception as e:

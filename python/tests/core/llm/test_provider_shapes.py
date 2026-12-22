@@ -18,9 +18,19 @@ CASES = max(3, int(os.getenv("TIMBAL_SHAPE_CASES", "3")))
 def decoder(request, monkeypatch):
     # Both clients see the same HTTP bytes via the wire fixture. SDKs are dev-only.
     if request.param == "sdk":
-        monkeypatch.setattr("timbal.core.llm.openai_http.OpenAIClient", pytest.importorskip("openai").AsyncOpenAI)
+
+        def with_transport(sdk):
+            def create(*, verify, **kwargs):
+                return sdk(http_client=httpx.AsyncClient(verify=verify), **kwargs)
+
+            return create
+
         monkeypatch.setattr(
-            "timbal.core.llm.anthropic_http.AnthropicClient", pytest.importorskip("anthropic").AsyncAnthropic
+            "timbal.core.llm.openai_http.OpenAIClient", with_transport(pytest.importorskip("openai").AsyncOpenAI)
+        )
+        monkeypatch.setattr(
+            "timbal.core.llm.anthropic_http.AnthropicClient",
+            with_transport(pytest.importorskip("anthropic").AsyncAnthropic),
         )
 
 

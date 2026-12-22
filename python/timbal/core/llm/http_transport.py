@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import ssl
 import time
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
@@ -147,7 +148,7 @@ class ProviderClient:
 
     models_path = "models"
 
-    def __init__(self, api_key: str, base_url: str, headers: dict[str, str]):
+    def __init__(self, api_key: str, base_url: str, headers: dict[str, str], *, verify: ssl.SSLContext | None = None):
         self.api_key = api_key
         self.loop = None
         self.retired = False
@@ -157,7 +158,7 @@ class ProviderClient:
             headers=headers,
             timeout=httpx.Timeout(600, connect=5),
             # Load the default trust store once, even when a burst needs more pools.
-            verify=httpx.create_ssl_context(),
+            verify=verify if verify is not None else httpx.create_ssl_context(),
             limits=httpx.Limits(max_connections=1000 // _MAX_POOLS, max_keepalive_connections=128 // _MAX_POOLS),
         )
         self._pools = [_Pool(self._new_http())]

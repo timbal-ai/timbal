@@ -6,9 +6,6 @@ to send DELETE. Both transports enter and exit the ClientSession in the same tas
 
 import asyncio
 import contextvars
-import os
-import ssl
-import weakref
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
@@ -21,13 +18,13 @@ from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 from mcp.client.streamable_http import streamable_http_client
 
+from ._http_trust import load_trust as _load_trust
 from .mcp_requests import (
     _end_with_callers,
     _fail_unanswered,
     _note_posts,
     _note_request_sent,
     _note_response_headers,
-    _read_abandoned,
     _Requests,
 )
 from .mcp_schemas import _keep_tool_results
@@ -177,23 +174,6 @@ def bound_teardown(scope: anyio.CancelScope | None, timeout: float | None = None
         grace = _DELETE_TIMEOUT_S if timeout is None else min(timeout, _DELETE_TIMEOUT_S)
         # A connection deadline can fire in a loop callback, outside an AnyIO task.
         scope.deadline = min(scope.deadline, asyncio.get_running_loop().time() + grace)
-
-
-# Loading a CA bundle blocks the loop, and parsing it simultaneously in many
-# threads is slower still. Share only overlapping loads with the same trust
-# settings. No client credentials, cookies or HTTP connections are shared.
-_TRUST_LOADS: weakref.WeakValueDictionary[tuple, asyncio.Future[ssl.SSLContext]] = weakref.WeakValueDictionary()
-
-
-async def _load_trust() -> ssl.SSLContext:
-    loop = asyncio.get_running_loop()
-    key = (weakref.ref(loop), os.getenv("SSL_CERT_FILE"), os.getenv("SSL_CERT_DIR"))
-    pending = _TRUST_LOADS.get(key)
-    if pending is None or pending.done():
-        pending = loop.run_in_executor(None, httpx.create_ssl_context)
-        _TRUST_LOADS[key] = pending
-        pending.add_done_callback(_read_abandoned)  # all openers may leave before a load fails
-    return await asyncio.shield(pending)
 
 
 @asynccontextmanager

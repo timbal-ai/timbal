@@ -353,7 +353,7 @@ class TestFallbackRouterIntegration:
                 http_client=httpx.AsyncClient(transport=httpx.MockTransport(respond)),
             ) as openai,
         ):
-            def resolve_client(provider, *_args):
+            async def resolve_client(provider, *_args):
                 return (anthropic if provider == "anthropic" else openai), None
 
             monkeypatch.setattr(router_module, "_resolve_client", resolve_client)

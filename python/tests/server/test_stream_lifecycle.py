@@ -150,3 +150,20 @@ async def test_prefix_sharing_preserves_original_limits_and_expires_with_last_su
     job.append("c" * 250 + "d")
     job.finish()
     assert [item async for item in job.follow(4)] == [(5, "c" * 251), (6, "c" * 250 + "d")]
+
+
+async def test_compact_replay_matches_full_log_across_repeated_eviction():
+    compact = Job(compact=True, max_bytes=2048, max_events=6)
+    reference = Job(max_bytes=2048, max_events=6)
+    prefix = "p" * 250
+    for i in range(256):
+        length = 70000 if i % 47 == 0 else (i * 13) % 320
+        value = prefix + "x" * length
+        compact.append(value)
+        reference.append(value)
+        assert compact._nbytes == reference._nbytes
+        assert compact.forgotten_through == reference.forgotten_through
+        assert compact.events == reference.events
+        assert compact.read(reference.forgotten_through, 3) == reference.read(reference.forgotten_through, 3)
+    compact.finish()
+    assert [row async for row in compact.follow(reference.forgotten_through)] == reference.events

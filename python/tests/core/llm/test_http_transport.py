@@ -5,6 +5,7 @@ from types import SimpleNamespace
 import httpx
 import pytest
 from timbal.core.llm import _PROVIDERS, _resolve_client, _retry_on_error
+from timbal.core.llm.clients import _resolve_client_async
 from timbal.state.config import PlatformConfig
 
 
@@ -31,7 +32,8 @@ async def test_platform_stream_without_content_type(provider, path, body, wire, 
     monkeypatch.delenv(cfg.env_key, raising=False)
     calls, replies = wire
     replies.append(httpx.Response(200, content=body))
-    client, _ = _resolve_client(provider, cfg, None, None, proxy_context())
+    client, url = await _resolve_client_async(provider, cfg, None, None, proxy_context())
+    assert _resolve_client(provider, cfg, None, None, proxy_context()) == (client, url)
     endpoint = client.chat.completions if path == "chat" else getattr(client, path)
     events = await endpoint.create(stream=True)
     assert len([item async for item in events]) == 1

@@ -1,5 +1,6 @@
 import asyncio
 import time
+from array import array
 from collections import OrderedDict
 from collections.abc import AsyncGenerator, Callable
 from typing import Any
@@ -86,7 +87,10 @@ class Job:
         self._prefix = ""
         self._last_suffix_seq = 0
         self._entries: list[Any] = []
-        self._sizes: list[int] = []
+        # Compact replay stores ASCII payload lengths, often just above
+        # Python's small-int cache. Keep one unboxed length per entry.
+        # A single oversized event is allowed, so use a 64-bit counter.
+        self._sizes: array[int] | list[int] = array("Q") if compact else []
         self._nbytes = 0
         self.forgotten_through = 0
         self.next_seq = 1
