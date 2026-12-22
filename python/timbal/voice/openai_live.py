@@ -1920,6 +1920,12 @@ class LiveSession:
         rec = self._delegations[delegation_id]
         stale_reason = self._stale_reason(rec)
         spoken = await self._deliver_result(delegation_id, text, stale_reason)
+        await self._record_delegation_result(delegation_id, text, error, stale_reason, spoken)
+
+    async def _record_delegation_result(
+        self, delegation_id: str, text: str, error: str | None, stale_reason: str | None, spoken: bool
+    ) -> None:
+        rec = self._delegations[delegation_id]
         rec.update(
             status="error" if error else "done",
             result=text,
@@ -2007,8 +2013,7 @@ class LiveSession:
             return "confirm"
         return "cancel" if newer else "transfer"
 
-    async def _confirm_transfer(self, asked: int) -> bool:
-        """Ask once on the current call. A timeout is never consent."""
+    async def _ask_transfer_confirmation(self) -> None:
         language = (self.reply_language or "").partition("-")[0]
         # A transfer may be a phone number or a SIP URI. Keep that routing
         # information out of the spoken question. In follow mode let the
@@ -2017,19 +2022,39 @@ class LiveSession:
             "Ask only the following question in the caller's language, using the matching wording: "
             + " / ".join(_TRANSFER_QUESTIONS.values())
         )
+        # This question responds to the new speech. It must be audible
+        # even if that speech made the backend's empty result stale.
+        # Resolve the original wire ID once, without retrying a prompt
+        # that belongs to this call on a replacement connection.
+        did, self._empty_before_leave = self._empty_before_leave, None
+        sent = False
+        try:
+            await self.transport.send(
+                {
+                    "type": "session.commentary.append",
+                    "delegation_id": self._wire_id(did) if did is not None else None,
+                    "content": question,
+                }
+            )
+            sent = True
+        finally:
+            if did is not None:
+                error = None if sent else "confirmation_failed"
+                await self._record_delegation_result(did, question, error, stale_reason=None, spoken=sent)
+
+    async def _confirm_transfer(self, asked: int) -> bool:
+        """Ask once on the current call. A timeout is never consent."""
         generation = self._generation
         start = len(self._fragments)
         floor_ms = max((f.end_ms for f in self._fragments if f.generation == generation), default=0)
+        # A question from earlier in the call can arrive late too. The
+        # active connection's clock starts over on every reconnect.
+        if self._generation_started_at is not None:
+            floor_ms = max(floor_ms, int((time.monotonic() - self._generation_started_at) * 1000))
         self._confirming_transfer = True
         try:
             async with asyncio.timeout(_TRANSFER_CONFIRM_SECS):
-                # If the tool returned no text, the question itself answers
-                # that delegation. Don't follow it with the empty-run fallback.
-                did, self._empty_before_leave = self._empty_before_leave, None
-                if did is not None:
-                    await self._finish_delegation(did, question, None)
-                else:
-                    await self.say(question)
+                await self._ask_transfer_confirmation()
                 while (
                     not self._closed
                     and self._transfer_to is not None
@@ -2056,9 +2081,8 @@ class LiveSession:
         return False
 
     def _transfer_answer(self, start: int, floor_ms: int) -> bool | None:
-        # Arrival order alone would accept a delayed "yes" from the original
-        # request. Require a spoken question and a reply after it on the same
-        # audio timeline. Neither a partial reply nor a correction is consent.
+        # A caller can answer over the last words of the question. Use the
+        # question's start on the audio timeline, not fragment arrival order.
         fragments = [f for f in self._fragments[start:] if f.start_ms >= floor_ms]
         spoken = [f for f in fragments if f.role == "assistant"]
         if not spoken:
@@ -2066,12 +2090,20 @@ class LiveSession:
         # GPT-Live can paraphrase or skip an append. A "yes" to an unrelated
         # question (or a second question) must never be treated as permission.
         end = next((i + 1 for i, f in enumerate(spoken) if "?" in f.delta), len(spoken))
-        question = "".join(f.delta for f in spoken[:end])
-        if not _TRANSFER_QUESTION_TEXT.fullmatch(_normalize_spoken(question)):
-            return None
         if any("?" in f.delta for f in spoken[end:]):
             return False
-        reply = "".join(f.delta for f in fragments if f.role == "user" and f.start_ms >= spoken[end - 1].end_ms)
+        # A delayed announcement tail can precede the question. Work back
+        # from its end until we recognize the spoken confirmation itself.
+        question = ""
+        for part in reversed(spoken[:end]):
+            question = part.delta + question
+            sentence = _SENTENCE_END.split(question.strip())[-1]
+            if _TRANSFER_QUESTION_TEXT.fullmatch(_normalize_spoken(sentence)):
+                question_start = part.start_ms
+                break
+        else:
+            return None
+        reply = "".join(f.delta for f in fragments if f.role == "user" and f.start_ms > question_start)
         if not reply.strip():
             return None
         if "?" in reply or reply.rstrip().endswith(("…", "...", "-", ",")):

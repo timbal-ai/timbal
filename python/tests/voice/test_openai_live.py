@@ -2257,6 +2257,8 @@ class TestCallIntegration:
             "reconnect",
             "cancelled waiter",
             "stale question",
+            "delayed old exchange",
+            "yes before question",
             "new request",
             "send failure",
             "closed",
@@ -2282,6 +2284,8 @@ class TestCallIntegration:
         async with asyncio.timeout(3):
             try:
                 await s._dispatch(user("Operator", 100, 500))
+                if scenario == "delayed old exchange":
+                    s._generation_started_at = time.monotonic() - 6
                 outcome = s.transfer_call("operator")
                 await s._dispatch(user("No, no", 550, 850))
                 s._user_fragment_at = time.monotonic() - 2
@@ -2307,6 +2311,10 @@ class TestCallIntegration:
                     if scenario == "stale question":
                         await s._dispatch(agent_tx(question, 0, 100))
                         await s._dispatch(user("Yes.", 110, 300))
+                    elif scenario == "yes before question":
+                        await s._dispatch(agent_tx("One moment.", 1000, 1800))
+                        await s._dispatch(agent_tx(question, 2500, 4100))
+                        await s._dispatch(user("Yes.", 1900, 2200))
                     else:
                         await s._dispatch(agent_tx(question, 2500, 4100))
                         if scenario == "second question":
@@ -2371,7 +2379,8 @@ class TestCallIntegration:
             ("No em", "Vols que et passi la trucada?", "Encara vols que et passi la trucada?", "Sí, si us plau"),
         ],
     )
-    async def test_confirmation_in_a_live_session(self, monkeypatch, prefix, question, spoken, answer):
+    @pytest.mark.parametrize("scenario", ["same row", "thinking", "drop", "late announcement", "overlap"])
+    async def test_confirmation_in_a_live_session(self, monkeypatch, prefix, question, spoken, answer, scenario):
         # Use the actual delegation and transcript reader, including an empty
         # tool response and a confirmation split across several wire events.
         outcomes = []
@@ -2385,21 +2394,32 @@ class TestCallIntegration:
             t.release()
             return ""
 
+        separate = scenario in {"thinking", "drop"}
+        start = 3650 if scenario == "overlap" else 4400
+        late = [agent_tx(" right away.", 1600, 2100)] if scenario == "late announcement" else []
         t = FakeLiveTransport(
             [
                 user("Operator", 100, 500),
                 delegation("d", 500),
                 "<hold>",
-                user(prefix, 550, 850),
+                user(prefix, 1050, 1450) if separate else user(prefix, 550, 850),
                 "<wait:commentary>",
+                *late,
                 agent_tx(spoken[:-1], 2500, 4000),
                 agent_tx("?", 4000, 4100),
-                user(answer, 4400, 5100),
+                user(answer, start, 5100),
             ],
             end_after=False,
         )
         agent = Agent(name="backend", model=TestModel(handler=handler))
-        s = LiveSession(t, agent, delegation_settle_ms=0, row_gap_ms=200, row_close_slack_ms=50)
+        s = LiveSession(
+            t,
+            agent,
+            delegation_settle_ms=0,
+            row_gap_ms=200,
+            row_close_slack_ms=50,
+            stale_policy="drop" if scenario == "drop" else "thinking",
+        )
         s.call_transferer = transferer
         async with asyncio.timeout(5):
             async for event in s.run(_mic()):
@@ -2410,6 +2430,8 @@ class TestCallIntegration:
         commands = t.commands("session.commentary.append")
         assert len(commands) == 1 and commands[0]["delegation_id"] == "d"
         assert question in commands[0]["content"] and openai_live._NO_ANSWER not in commands[0]["content"]
+        assert not t.commands("session.thinking.append")
+        assert s.delegations["d"]["spoken"] and not s.delegations["d"]["stale"]
 
     async def test_transfer_only_waits_for_new_speech_using_the_configured_row_timeout(self):
         s = LiveSession(FakeLiveTransport([]), row_gap_ms=800, row_close_slack_ms=1200)
