@@ -173,6 +173,9 @@ class Probe:
         encode = platform._encode
         compress = gzip.compress
         pack = platform._gzip
+        # Older workers expand before calling the compressor. Newer ones
+        # report the logical wire size separately from retained cache bytes.
+        wire_size = getattr(platform, "_wire_size", len)
         dump = Trace.model_dump
         save = RunContext._save_trace
         recall = Platform._recall.__func__
@@ -215,7 +218,7 @@ class Probe:
                 wire = await zstd(body)
                 self.c["zstd_ms"] += ms(start)
                 if wire is not None:
-                    self.c["body_bytes"] += len(body)
+                    self.c["body_bytes"] += wire_size(body)
                 return wire
 
             platform._history_snapshot = shared
@@ -230,7 +233,7 @@ class Probe:
 
         async def packed(body, *args):
             start = time.perf_counter()
-            self.c["body_bytes"] += len(body)
+            self.c["body_bytes"] += wire_size(body)
             wire = await pack(body, *args)
             self.c["gzip_ms"] += ms(start)
             return wire

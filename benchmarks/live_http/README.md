@@ -1,5 +1,8 @@
 # Timbal HTTP server with live providers
 
+See [synchronous work during streaming](SYNCHRONOUS_WORK.md) for parent
+trace decoding, upload preparation and latency with 128 concurrent conversations.
+
 See [upstream cancellation timing](CANCELLATION.md) for what delays a
 model disconnect, live trace measurements and a repeatable loopback test.
 

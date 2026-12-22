@@ -23,13 +23,17 @@ provider = PlatformTracingProvider.configured(deduplicate_history=True)
 serialized storage view of a single whole snapshot. A child message list qualifies
 when every entry is the same dumped object as the corresponding root memory entry.
 The encoder splits history at those boundaries and encodes each segment once. It
-keeps immutable bytes and views in the local cache. Different inputs remain
+keeps immutable bytes and prefix offsets in the local cache. Different inputs remain
 independent, including edits from redaction, steering, attachment processing
 and compaction. If a local placeholder conflicts with a value or key, the ordinary
 encoder takes over. The code finishes the snapshot before yielding to the event loop.
 
 The [platform provider](../../python/timbal/state/tracing/providers/platform.py)
-expands the original JSON for upload and for each independent local read.
+reconstructs the original JSON for upload. Large compressed uploads expand
+inside the compression thread. For large shared histories, cache reads parse
+the history once and copy the nested lists and dictionaries for each model
+input. Short histories still use the full JSON decoder. See the
+[synchronous work measurements](SYNCHRONOUS_WORK.md).
 The server sees no placeholder or cross-run reference. With the optional codec
 installed, endpoints advertising `Accept-Encoding: gzip, zstd` can receive a
 Zstandard frame. Explicit `compress=True` selects gzip and `compress=False`

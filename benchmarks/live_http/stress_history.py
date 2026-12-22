@@ -302,7 +302,8 @@ async def run_wave(args, turn, parents, proc, control, upstream, clients, cancel
         # Diagnostic only. Do not include priming in the wave's timed region.
         for reply in await asyncio.gather(*(canceller.get("/healthcheck") for _ in range(16))):
             reply.raise_for_status()
-    (await control.post("/__wave")).raise_for_status()
+    path = "/__wave?profile=true" if turn + 1 in args.profile_turn else "/__wave"
+    (await control.post(path)).raise_for_status()
     before = cpu()
     begin = time.monotonic()
     sample = asyncio.create_task(watch())
@@ -417,6 +418,8 @@ async def run_wave(args, turn, parents, proc, control, upstream, clients, cancel
         upstream=u,
         rss=rss,
     )
+    if turn + 1 in args.profile_turn:
+        wave["profile"] = m["profile"]
     if args.cancel_profile:
         wave.update(
             checkpoints=phases,
@@ -633,6 +636,13 @@ if __name__ == "__main__":
         "--cycles", type=int, default=1, help="Start fresh conversations on the same worker after each set of turns"
     )
     p.add_argument(
+        "--profile-turn",
+        type=int,
+        action="append",
+        default=[],
+        help="Profile a one-based worker wave with cProfile. Repeatable. Run separately from latency measurements.",
+    )
+    p.add_argument(
         "--cancel-profile",
         choices=["stages", "callbacks"],
         help="Time cancellation across processes, optionally sampling worker callbacks",
@@ -679,6 +689,8 @@ if __name__ == "__main__":
             p.error("Expected positive --cycles")
         if not (1 <= options.turns <= 16 and 1 <= options.width <= 65536 and options.size > 0):
             p.error("Expected 1–16 turns, 1–65536 conversations and positive tool result size")
+        if any(t < 1 or t > options.turns * options.cycles for t in options.profile_turn):
+            p.error("--profile-turn must identify a wave in this run")
         if options.live:
             platform_config()
         elif options.dedup and not options.trace_fixture:

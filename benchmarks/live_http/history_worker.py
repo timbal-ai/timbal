@@ -99,9 +99,16 @@ def monitor(app, probe):
 
         platform._history_snapshot = shared
 
+    profiler = None
+
     @app.post("/__wave")
-    async def wave():
-        nonlocal timer, peak
+    async def wave(profile: bool = False):
+        nonlocal timer, peak, profiler
+        if profile:
+            import cProfile
+
+            profiler = cProfile.Profile()
+            profiler.enable()
         if timer is not None:
             timer.cancel()
         lags.clear()
@@ -122,6 +129,27 @@ def monitor(app, probe):
 
     @app.post("/__measure")
     async def measure(ids: list[str]):
+        nonlocal profiler
+        profile = []
+        if profiler is not None:
+            profiler.disable()
+            # Function names and totals only. Keep arguments and machine paths out of the report.
+            for entry in sorted(profiler.getstats(), key=lambda item: -item.totaltime):
+                code = entry.code
+                if isinstance(code, str) or "/timbal/" not in code.co_filename.replace(os.sep, "/"):
+                    continue
+                profile.append(
+                    dict(
+                        file=os.path.basename(code.co_filename),
+                        function=code.co_qualname,
+                        calls=entry.callcount,
+                        cumulative_ms=round(entry.totaltime * 1000, 3),
+                        self_ms=round(entry.inlinetime * 1000, 3),
+                    )
+                )
+                if len(profile) == 100:
+                    break
+            profiler = None
         if timer is not None:
             timer.cancel()
         jobs = app.state.job_store._jobs
@@ -132,6 +160,7 @@ def monitor(app, probe):
             "finished": [jobs[k].finished_at for k in ids],
             "ack": [ack.get(k) for k in ids],
             **(sample(ids) if mode else {}),
+            **({"profile": profile} if profile else {}),
         }
 
     @app.get("/__replay")
