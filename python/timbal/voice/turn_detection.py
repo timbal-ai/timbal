@@ -1992,6 +1992,28 @@ class LocalAudioTurnDetector(HeuristicTurnDetector):
         return result[1]
 
     async def on_committed(self, text: str, state: TurnState) -> CommitDecision:
+        decision = await self._local_decision(text, state)
+        # A provider final can end inside a word while the caller is still
+        # speaking. Use the existing short hold as a floor, never shorten
+        # an audio hold or let a streaming score release this fragment.
+        if (
+            decision.action in (CommitAction.NEW_TURN, CommitAction.HOLD)
+            and not state.assistant_active
+            and re.search(r"[^\W\d_][-–—]\s*$", text)
+            and not _is_interrupt_command(text)
+        ):
+            minimum = min(self.text_incomplete_hold_timeout_secs, self.hold_timeout_secs)
+            if decision.action is CommitAction.HOLD and decision.hold_timeout_secs is None:
+                return decision  # The session owns this timer.
+            return CommitDecision(
+                action=CommitAction.HOLD,
+                text=decision.text or text,
+                reason="cut_off_word",
+                hold_timeout_secs=max(minimum, decision.hold_timeout_secs or 0.0),
+            )
+        return decision
+
+    async def _local_decision(self, text: str, state: TurnState) -> CommitDecision:
         decision = await super().on_committed(text, state)
         if decision.action is CommitAction.IGNORE:
             return decision

@@ -706,6 +706,80 @@ class TestDelegation:
         prompts = [e.prompt for e in events if isinstance(e, DelegationCreated)]
         assert "first" in prompts[0] and "first" not in prompts[1] and "second" in prompts[1]
 
+    @pytest.mark.parametrize(
+        "leak",
+        [
+            'check_slot{"day":"lundi"}\n\nIl reste une place.',
+            'Un momento.\ncheck_slot ({"day": "martes"})\nConfirmada.',
+            'functions.check_slot {"day":"dimarts"}\n\nJa està reservada.',
+        ],
+    )
+    async def test_unexecuted_tool_text_is_neither_spoken_nor_remembered(self, leak):
+        calls = []
+        seen = []
+
+        def check_slot(day: str) -> str:
+            calls.append(day)
+            return "full"
+
+        def reply(messages):
+            seen.append(len(messages))
+            return leak if len(seen) == 1 else "Which day?"
+
+        agent = Agent(name="backend", model=TestModel(handler=reply), tools=[check_slot])
+        script = [
+            user(" any openings?", 1000, 1200),
+            delegation("d1", 1200),
+            "<wait:commentary>",
+            user(" next week?", 5000, 5200),
+            delegation("d2", 5200),
+            "<wait:commentary>",
+            CLOSED,
+        ]
+        t = FakeLiveTransport(script)
+        events = await _collect(LiveSession(t, agent, delegation_settle_ms=0))
+        results = [e for e in events if isinstance(e, DelegationResult)]
+        assert [c["content"] for c in t.commands("session.commentary.append")] == [openai_live._NO_ANSWER, "Which day?"]
+        assert results[0].error == "unverified_tool_call"
+        assert results[0].text == openai_live._NO_ANSWER and results[0].run_id is not None
+        assert calls == [] and seen == [1, 1]
+
+    @pytest.mark.parametrize("reply", ["Which day?", "We close at six.", "The code is {B2}.", "Use check_slot later."])
+    async def test_plain_answer_with_tools_needs_no_lookup(self, reply):
+        def check_slot(day: str) -> str:
+            return day
+
+        agent = Agent(name="backend", model=TestModel(responses=[reply]), tools=[check_slot])
+        t = FakeLiveTransport([user(" help", 1000, 1200), delegation("d", 1200), "<wait:commentary>", CLOSED])
+        events = await _collect(LiveSession(t, agent, delegation_settle_ms=0))
+        result = next(e for e in events if isinstance(e, DelegationResult))
+        assert result.text == reply and result.error is None
+
+    async def test_leaked_followup_preserves_a_real_action_without_repeating_it(self):
+        from timbal.types.content import ToolUseContent
+        from timbal.types.message import Message
+
+        bookings = []
+
+        def reserve(day: str) -> str:
+            bookings.append(day)
+            return "Reserved"
+
+        native = Message(
+            role="assistant",
+            content=[ToolUseContent(id="c1", name="reserve", input={"day": "Monday"})],
+            stop_reason="tool_use",
+        )
+        model = TestModel(responses=[native, 'reserve{"day":"Thursday"}\nBoth reserved.'])
+        backend = Agent(name="calendar", model=model, tools=[reserve])
+        t = FakeLiveTransport([user(" book Monday", 1000, 1200), delegation("d", 1200), "<wait:commentary>", CLOSED])
+        session = LiveSession(t, backend, delegation_settle_ms=0)
+        events = await _collect(session)
+        result = next(e for e in events if isinstance(e, DelegationResult))
+        assert bookings == ["Monday"]
+        assert result.text == openai_live._NO_ANSWER and result.error == "unverified_tool_call"
+        assert session._last_run_context is not None and session._last_run_context.id == result.run_id
+
     async def test_an_agent_run_with_no_text_still_answers_the_delegation(self):
         """Seen on gpt-live-1.2: nothing appended, the voice model kept saying the lookup was taking a while."""
         agent = Agent(name="backend", model=TestModel(responses=[""]), tools=[])

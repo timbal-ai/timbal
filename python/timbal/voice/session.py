@@ -4738,12 +4738,15 @@ class VoiceSession:
         last = next((row.text for row in reversed(self._transcript[-2:]) if row.role == "user"), "")
         original = spoken_words(last)
         return (
-            len(original) == len(words)
-            and original[:-1] == words[:-1]
+            # A merged turn can have a longer transcript than its last caption.
+            # Require that complete caption as the exact suffix, not an arbitrary
+            # substring of what we heard.
+            len(original) >= len(words)
+            and original[-len(words) : -1] == words[:-1]
             and original[-1].isalpha()
             and original[-1] != words[-1]
             and original[-1].startswith(words[-1])
-            and original == spoken_words(self._caller.partial_text)
+            and original[-len(words) :] == spoken_words(self._caller.partial_text)
             and self._endpointer.speech_secs_in_window(window) == 0
         )
 
@@ -9441,16 +9444,21 @@ class VoiceSession:
         Both live in the dynamic suffix, so turn two's static prefix matches
         turn one.
         """
-        from .prompt import compose_voice_system_prompt
+        from .prompt import VOICE_TOOL_GUIDANCE, compose_voice_system_prompt
 
         note = None
         heard = self._greeting_heard_text()
         if heard and self._last_run_context is None:
             note = _already_greeted_note(heard)
         now = getattr(self, "_turn_prompt_now", None) or datetime.now(UTC)
+        notes = []
+        if self._performs_audio_tags():
+            notes.append(audio_tags_note(self._audio_tag_policy.tags))
+        if getattr(self.agent, "tools", None):
+            notes.append(VOICE_TOOL_GUIDANCE)
         return compose_voice_system_prompt(
             resolved,
-            voice_note=audio_tags_note(self._audio_tag_policy.tags) if self._performs_audio_tags() else None,
+            voice_note="\n\n".join(notes),
             call_context=self.call_context,
             call_context_keys=self.prompt_call_context_keys,
             now=now,

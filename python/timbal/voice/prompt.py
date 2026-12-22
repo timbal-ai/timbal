@@ -21,6 +21,14 @@ from ..core.llm.prompt_cache import SystemPrompt, voice_prompt
 
 __all__ = ["compose_voice_system_prompt", "voice_prompt"]
 
+VOICE_TOOL_GUIDANCE = (
+    "Speech recognition can garble a question or drop its punctuation. Answer the specific details the caller "
+    "asks about first, including each part of a multi-part question. If the request is incomplete or ambiguous, "
+    "ask for the missing detail. Use the tool interface for lookups and actions. Never write a tool call in the "
+    "reply or report a result you did not receive."
+)
+
+
 CALL_CONTEXT_VALUE_MAX_CHARS = 200
 """A call-context value longer than this is cut (with ``…``) before it reaches the prompt."""
 

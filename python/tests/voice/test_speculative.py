@@ -474,6 +474,30 @@ class TestSpeculativeSession:
             await _until(lambda: any(isinstance(e, SessionInterrupted) for e in drive.events))
         assert session.speculative_generations_discarded == 0
 
+    async def test_cut_off_commit_keeps_tools_behind_the_gate(self) -> None:
+        from timbal.voice.turn_detection import LocalAudioTurnDetector
+
+        calls = []
+
+        def availability() -> str:
+            calls.append("lookup")
+            return "full"
+
+        session, stt, _, model = _session([_tool_call("availability"), "Full."], tools=[availability])
+        session.turn_detector = LocalAudioTurnDetector(audio_eou=None)
+        async with _Drive(session, stt) as drive:
+            first = "Check next week. What about-"
+            await stt.inject(TranscriptEvent(type="eager", text=first))
+            await _until(lambda: model.call_count == 1)
+            await stt.inject(TranscriptEvent(type="committed", text=first))
+            await _until(lambda: session._caller.held_text == first)
+            assert calls == [] and not drive.audio()
+            await stt.inject(TranscriptEvent(type="partial", text="the morning"))
+            await stt.inject(TranscriptEvent(type="committed", text="The morning slots?"))
+            await _until(lambda: drive.audio())
+        assert calls == ["lookup"]
+        assert [x.text for x in session.transcript if x.role == "user"] == [first + " The morning slots?"]
+
     async def test_tools_wait_until_confirm(self) -> None:
         effects: list[str] = []
 

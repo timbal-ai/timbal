@@ -45,6 +45,26 @@ class TestPromptForTurn:
         prompt = session.prompt_for_turn("Be brief.")
         assert prompt.dynamic.splitlines()[0] == "Current date and time (UTC): 2026-11-04T09:40:00Z"
 
+    def test_tool_guidance_is_call_scoped_and_preserves_static_prompt(self):
+        from timbal.voice import LiveSession
+        from timbal.voice.prompt import VOICE_TOOL_GUIDANCE
+
+        def availability() -> str:
+            return "free"
+
+        backend = Agent(name="calendar", model=TestModel(responses=["Free."]), tools=[availability])
+        original = SystemPrompt(static="Keep it short.", dynamic="Use the local timezone.")
+        for session in (
+            VoiceSession(agent=backend, stt=MagicMock(), tts=MagicMock(), turn_detector="heuristic"),
+            LiveSession(MagicMock(), backend),
+        ):
+            prompt = session.prompt_for_turn(original)
+            assert prompt.static == original.static
+            assert prompt.dynamic.count(VOICE_TOOL_GUIDANCE) == 1
+            assert original.dynamic in prompt.dynamic
+        assert VOICE_TOOL_GUIDANCE not in _session().prompt_for_turn(original).dynamic
+        assert original.dynamic == "Use the local timezone."
+
     def test_call_context_is_not_in_the_prompt_by_default(self):
         session = _session(call_context={"from": "+1555", "crm_token": "sk-live-1"})
         session._turn_prompt_now = datetime(2026, 11, 4, 9, 40, tzinfo=UTC)

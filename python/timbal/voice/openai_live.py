@@ -90,7 +90,7 @@ from .events import (
 )
 from .language import normalize_language_tag, reply_language_instruction
 from .metrics import TurnMetrics, TurnMetricsEvent
-from .prompt import compose_voice_system_prompt
+from .prompt import VOICE_TOOL_GUIDANCE, compose_voice_system_prompt
 from .providers import AudioInputConfig, AudioOutputConfig
 from .session import VoiceSession
 from .turn_detection import (
@@ -217,6 +217,17 @@ LIVE_BACKEND_NOTE = (
     "This is a phone-style voice call. A voice model speaks to the caller and relays what you answer in its own "
     "words, so write for the ear: the facts in short plain sentences, no markdown, lists, links or emoji."
 )
+
+
+# A provider can put the function name and arguments into ordinary assistant
+# text. Even the prose following that header can be a made-up result.
+_TEXT_CALL = re.compile(r'(?<![\w.-])([\w.-]+)\s*(?:\(\s*)?\{\s*["}]')
+
+
+def _has_text_call(text: str, agent: Any) -> bool:
+    """Only treat a call-shaped block naming an actual capability as a leaked call."""
+    names = {getattr(tool, "name", None) for tool in getattr(agent, "tools", ()) or ()}
+    return any(m[1] in names or m[1].removeprefix("functions.") in names for m in _TEXT_CALL.finditer(text))
 
 
 def _wire_format(sample_rate: int, encoding: str) -> dict[str, Any]:
@@ -1894,7 +1905,7 @@ class LiveSession:
                 if self.on_delegation is not None:
                     text = (await self.on_delegation(self, delegation_id, prompt)) or ""
                 elif self.agent is not None:
-                    text, run_id = await self._run_agent(delegation_id, prompt)
+                    text, run_id, error = await self._run_agent(delegation_id, prompt)
                     # An on_delegation handler may have answered on its own.
                     if not text:
                         error, text = "empty", _NO_ANSWER
@@ -2278,7 +2289,7 @@ class LiveSession:
                     return False
         return False
 
-    async def _run_agent(self, delegation_id: str, prompt: str) -> tuple[str, str | None]:
+    async def _run_agent(self, delegation_id: str, prompt: str) -> tuple[str, str | None, str | None]:
         assert self.agent is not None
         # Own the run's context instead of reading it back from the ambient
         # var afterwards: on Python 3.11 ``asyncio.wait_for`` below runs each
@@ -2321,6 +2332,7 @@ class LiveSession:
         # tool's own start): the second sighting of a call already shown says nothing.
         shown_calls: set[str] = set()
         starts_owed: dict[str, int] = {}
+        leaked = False
         deadline = None if self.delegation_timeout_secs is None else time.monotonic() + self.delegation_timeout_secs
         try:
             while True:
@@ -2408,14 +2420,22 @@ class LiveSession:
                             if not hasattr(out, "model_dump_json")
                             else out.model_dump_json()
                         )
+            answer = (final_text if final_text is not None else text).strip()
+            leaked = _has_text_call(answer, self.agent)
+            if leaked:
+                # Never turn free text into an invocation or retry a possible side effect.
+                # Settle the request on the wire without handing the model the invented facts.
+                return _NO_ANSWER, run_id, "unverified_tool_call"
+            return answer, run_id, None
         finally:
             with contextlib.suppress(Exception):
                 await agen.aclose()
             with contextlib.suppress(ValueError):
                 CURRENT_VOICE_SESSION.reset(voice_token)
-            if ctx._trace:
+            # Do not teach the next delegation a fake call format. Keep the
+            # parent if a real tool may have acted, even on a bad final reply.
+            if ctx._trace and (not leaked or announced):
                 self._last_run_context = ctx
-        return (final_text if final_text is not None else text).strip(), run_id
 
     def effective_reply_language(self) -> str | None:
         """The tag the backend agent is told to answer in, or None (it follows the caller)."""
@@ -2432,7 +2452,11 @@ class LiveSession:
         """
         return compose_voice_system_prompt(
             resolved,
-            voice_note=LIVE_BACKEND_NOTE,
+            voice_note=(
+                LIVE_BACKEND_NOTE + "\n\n" + VOICE_TOOL_GUIDANCE
+                if getattr(self.agent, "tools", None)
+                else LIVE_BACKEND_NOTE
+            ),
             call_context=self.call_context,
             call_context_keys=self.prompt_call_context_keys,
             now=datetime.now(UTC),
