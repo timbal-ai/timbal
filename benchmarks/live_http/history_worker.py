@@ -50,6 +50,11 @@ def history_agent(provider, size):
 
 def monitor(app, probe):
     """Measure lag in the worker and stamp the last acknowledged save for each run."""
+    if os.getenv("STRESS_TRACE_SOCKET_PROFILE"):
+        from trace_socket_probe import install as profile_sockets
+
+        probe.sample_sockets = profile_sockets()
+
     if mode := os.getenv("STRESS_CANCEL_PROFILE"):
         from cancel_probe import install
 

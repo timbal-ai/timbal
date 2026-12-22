@@ -451,7 +451,11 @@ def _pooled():
         del pools[stale]
     session = pools.get(loop)
     if session is None or not session.usable():
-        session = pools[loop] = _ServerTraceSession() if server else _Session()
+        session = pools[loop] = (
+            _ServerTraceSession(socket_idle_s=_env_seconds("TIMBAL_TRACE_SOCKET_IDLE_SECS", 5.0))
+            if server
+            else _Session()
+        )
     token = _SESSION.set(session)
     try:
         yield
@@ -577,6 +581,10 @@ class PlatformTracingProvider(TracingProvider):
     cache. Either set to zero disables caching. The cache also holds at most
     64 MiB of serialized traces. Expired entries are removed on cache reads
     and writes; there is no background cleanup task.
+
+    The HTTP server reads ``TIMBAL_TRACE_SOCKET_IDLE_SECS`` (default 5) when creating its
+    shared trace session. It controls reuse of individual idle sockets during bursts.
+    Entire quiet pools are still eligible for cleanup after five seconds.
 
     Reading a run this process is still saving waits for those saves first,
     up to ``_save_wait_s`` (default 2 s), cache or no cache: until the PATCH

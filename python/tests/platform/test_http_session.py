@@ -25,7 +25,7 @@ def context(token="one", host="platform.test"):
 @pytest.fixture
 def http(monkeypatch):
     original_client = httpx.AsyncClient
-    state = SimpleNamespace(clients=[], requests=[], handler=None)
+    state = SimpleNamespace(clients=[], limits=[], requests=[], handler=None)
     original_context = get_run_context()
     set_run_context(context())
 
@@ -38,6 +38,7 @@ def http(monkeypatch):
     def create(**kwargs):
         client = original_client(transport=httpx.MockTransport(handle), **kwargs)
         state.clients.append(client)
+        state.limits.append(kwargs.get("limits"))
         return client
 
     monkeypatch.setattr(httpx, "AsyncClient", create)
@@ -230,7 +231,7 @@ async def test_runners_reuse_connection_for_both_trace_writes(http, runner, caps
     assert http.clients[0].is_closed
 
 
-async def test_http_jobs_share_only_trace_connections(http):
+async def test_http_jobs_share_only_trace_connections(http, monkeypatch):
     from timbal.server.jobs import JobStore
     from timbal.state.tracing.providers import platform
 
@@ -242,6 +243,7 @@ async def test_http_jobs_share_only_trace_connections(http):
         await _request("GET", "other")
         yield token
 
+    monkeypatch.setenv("TIMBAL_TRACE_SOCKET_IDLE_SECS", "15")
     # An unscoped platform read on the same loop must not replace the server pool.
     with platform._pooled():
         await _request("GET", "before")
@@ -252,6 +254,12 @@ async def test_http_jobs_share_only_trace_connections(http):
         assert job.events == [(1, token)]
     assert len(http.clients) == 4
     plain, first, traces, second = http.clients
+    assert http.limits == [
+        None,
+        None,
+        httpx.Limits(max_connections=16, max_keepalive_connections=16, keepalive_expiry=15),
+        None,
+    ]
     assert first.is_closed and second.is_closed
     assert not traces.is_closed and not plain.is_closed
     assert [r.headers["Authorization"] for r in http.requests[1:]] == ["Bearer alice"] * 3 + ["Bearer bob"] * 3
@@ -331,12 +339,39 @@ async def test_cancel_before_server_trace_socket_assignment(http):
     assert http.clients[0].is_closed
 
 
-async def test_quiet_trace_pools_close_while_one_request_stays_active(http):
+@pytest.mark.parametrize(
+    ("setting", "expected"),
+    [(None, 5), ("15", 15), ("0.5", 0.5), ("0", 0), ("-1", 5), ("inf", 5), ("nan", 5), ("bad", 5)],
+)
+async def test_server_trace_socket_idle_limit_is_per_session(http, monkeypatch, setting, expected):
+    from timbal.state.tracing.providers import platform
+
+    name = "TIMBAL_TRACE_SOCKET_IDLE_SECS"
+    if setting is None:
+        monkeypatch.delenv(name, raising=False)
+    else:
+        monkeypatch.setenv(name, setting)
+    async with platform_http_session(share_trace_pool=True):
+        with platform._pooled():
+            await _request("PATCH", "trace")
+        monkeypatch.setenv(name, "7")
+        with platform._pooled():
+            await _request("PATCH", "trace")
+        await platform.close_idle_trace_pool(0)
+        with platform._pooled():
+            await _request("PATCH", "trace")
+        await platform.close_idle_trace_pool(0)
+    assert [limits.keepalive_expiry for limits in http.limits] == [expected, 7]
+    assert all(client.is_closed for client in http.clients)
+
+
+async def test_quiet_trace_pools_close_while_one_request_stays_active(http, monkeypatch):
     from contextlib import AsyncExitStack
 
     from timbal.platform._http_session import request_client
     from timbal.state.tracing.providers import platform
 
+    monkeypatch.setenv("TIMBAL_TRACE_SOCKET_IDLE_SECS", "15")
     async with platform_http_session(share_trace_pool=True):
         with platform._pooled():
             async with request_client(httpx.Timeout(5)) as active:
@@ -344,7 +379,12 @@ async def test_quiet_trace_pools_close_while_one_request_stays_active(http):
                     for _ in range(8):
                         await stack.enter_async_context(request_client(httpx.Timeout(5)))
                 assert len(http.clients) == 2
-                await platform.close_idle_trace_pool(0)
+                session = platform._SERVER_TRACE_POOLS[asyncio.get_running_loop()]
+                await platform.close_idle_trace_pool(5)
+                assert not http.clients[1].is_closed
+                # The quiet sibling is eligible for cleanup before its socket deadline.
+                session.pools[1].idle_since -= 6
+                await platform.close_idle_trace_pool(5)
                 assert not active.is_closed and http.clients[1].is_closed
                 async with request_client(httpx.Timeout(5)) as another:
                     assert another is active

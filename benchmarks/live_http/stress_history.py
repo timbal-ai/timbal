@@ -5,6 +5,7 @@ import asyncio
 import contextlib
 import hashlib
 import json
+import math
 import os
 import re
 import sys
@@ -463,6 +464,8 @@ async def run_wave(args, turn, parents, proc, control, upstream, clients, cancel
     assert details["busy"] == details["inflight"] == details["running"] == 0
     assert not any(trace[k] for k in ("queued", "unsaved", "retries", "flights", "busy", "pending"))
     if args.live or args.trace_fixture:
+        if args.trace_socket_idle is not None:
+            assert trace["socket_idle_s"] == args.trace_socket_idle, "Worker did not apply --trace-socket-idle"
         assert trace["runs"] == width and all(m["ack"])
         assert all(r.get("cancel_saved", 0) >= 0 for r in results)
         counts = trace["counts"]
@@ -563,6 +566,8 @@ async def run(args):
         retention=None,
         tracing="platform" if args.live or args.trace_fixture else "memory",
         trace_fixture=args.trace_fixture,
+        trace_socket_profile=args.trace_socket_profile,
+        trace_socket_idle=args.trace_socket_idle,
         history_bytes=args.size,
         dedup=args.dedup,
         pace_buffered_saves=args.pace_buffered_saves,
@@ -621,6 +626,8 @@ async def run(args):
                 live=args.live,
                 trace_fixture=args.trace_fixture,
                 cancel_profile=args.cancel_profile,
+                trace_socket_profile=args.trace_socket_profile,
+                trace_socket_idle=args.trace_socket_idle,
                 warm_cancel=args.warm_cancel,
                 fresh_cancel=args.fresh_cancel,
                 pace_buffered_saves=args.pace_buffered_saves,
@@ -670,6 +677,12 @@ if __name__ == "__main__":
         action="store_true",
         help="Prime cancel-client sockets before timed waves to isolate connection setup",
     )
+    p.add_argument(
+        "--trace-socket-profile",
+        action="store_true",
+        help="Count HTTP/1.1 trace reuse and retirement in httpcore 1.0.9",
+    )
+    p.add_argument("--trace-socket-idle", type=float, help="Override TIMBAL_TRACE_SOCKET_IDLE_SECS for this worker")
     p.add_argument("--target", type=Path)
     p.add_argument("--width", type=int, default=128)
     p.add_argument("--turns", type=int, default=5)
@@ -704,6 +717,14 @@ if __name__ == "__main__":
             p.error("Expected --target containing the SDK-free timbal installation")
         if options.live and not os.getenv("TIMBAL_APP_ID"):
             p.error("Set the test TIMBAL_APP_ID")
+        if options.trace_socket_idle is not None and (
+            not math.isfinite(options.trace_socket_idle) or options.trace_socket_idle < 0
+        ):
+            p.error("--trace-socket-idle requires a finite, non-negative number of seconds")
+        if (options.trace_socket_profile or options.trace_socket_idle is not None) and not (
+            options.live or options.trace_fixture
+        ):
+            p.error("Trace socket options require --live or --trace-fixture")
         if options.pace_buffered_saves and not options.dedup:
             p.error("--pace-buffered-saves requires --dedup")
         if options.cycles < 1:

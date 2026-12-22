@@ -1,5 +1,8 @@
 # Timbal HTTP server with live providers
 
+See [trace connection reuse](TRACE_REUSE.md) for individual socket expiry,
+quiet pool cleanup and cancellation timing with 128 concurrent conversations.
+
 See [cancellation dispatch](CANCEL_DISPATCH.md) for timings on new
 and reused sockets and the effect of scheduling buffered trace writes.
 

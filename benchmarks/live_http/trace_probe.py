@@ -102,6 +102,7 @@ class TraceProbe:
             retries=len(Platform._retries),
             unsaved=len(Platform._unsaved),
             flights=len(Platform._flights),
+            socket_idle_s=getattr(session, "socket_idle_s", None),
             connections=len(connections),
             busy=sum(not conn.is_idle() for conn in connections),
             pending=self.pending,
@@ -110,6 +111,8 @@ class TraceProbe:
             counts=dict(self.counts),
             patch_ms=self.ms,
         )
+        if hasattr(self, "sample_sockets"):
+            sample["sockets"] = self.sample_sockets()
         self.runs.clear()
         self.counts.clear()
         self.ms = []

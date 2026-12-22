@@ -57,8 +57,9 @@ class _ServerTraceSession(_Session):
     _GROW_AT = 8
     _CONNECTIONS_PER_POOL = 16
 
-    def __init__(self) -> None:
+    def __init__(self, *, socket_idle_s: float) -> None:
         super().__init__()
+        self.socket_idle_s = socket_idle_s
         # Space out bursts of buffered snapshot preparation. Permits return on
         # the next loop turn, independently of the connection and response.
         self.preparations = asyncio.Semaphore(4)
@@ -73,7 +74,11 @@ class _ServerTraceSession(_Session):
             verify=verify,
             cookies=CookieJar(policy=_NoResponseCookies()),
             limits=httpx.Limits(
-                max_connections=self._CONNECTIONS_PER_POOL, max_keepalive_connections=self._CONNECTIONS_PER_POOL
+                max_connections=self._CONNECTIONS_PER_POOL,
+                max_keepalive_connections=self._CONNECTIONS_PER_POOL,
+                # Keep spare sockets across uneven bursts of trace writes. The
+                # server still reaps entire quiet pools after five idle seconds.
+                keepalive_expiry=self.socket_idle_s,
             ),
         )
         pool = _TracePool(client)

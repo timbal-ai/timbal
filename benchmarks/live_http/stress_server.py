@@ -117,6 +117,10 @@ async def worker(args, home, upstream):
             env["STRESS_CANCEL_PROFILE"] = args.cancel_profile
         if getattr(args, "pace_buffered_saves", False):
             env["STRESS_PACE_BUFFERED"] = "1"
+        if getattr(args, "trace_socket_profile", False):
+            env["STRESS_TRACE_SOCKET_PROFILE"] = "1"
+        if getattr(args, "trace_socket_idle", None) is not None:
+            env["TIMBAL_TRACE_SOCKET_IDLE_SECS"] = str(args.trace_socket_idle)
         env["STRESS_HISTORY_BYTES"] = str(size)
         env["STRESS_DEDUP"] = str(int(args.dedup))
     if args.diagnose:
