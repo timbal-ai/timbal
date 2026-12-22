@@ -25,9 +25,15 @@ def _plain_json(value: Any) -> bool:
     if kind is int:
         return value.bit_length() <= 63
     if kind is dict:
-        return all(type(k) is str and _plain_json(v) for k, v in value.items())
+        for key, item in value.items():
+            if type(key) is not str or not _plain_json(item):
+                return False
+        return True
     if kind is list:
-        return all(_plain_json(v) for v in value)
+        for item in value:
+            if not _plain_json(item):
+                return False
+        return True
     return False
 
 

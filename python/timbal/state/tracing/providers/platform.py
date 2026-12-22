@@ -294,24 +294,35 @@ _CAPS_LOCK = threading.Lock()
 _GZIP_INLINE_MAX = 256 * 1024
 
 
-async def _gzip(body: bytes, level: int) -> bytes:
-    """Large bodies compress off the event loop: a whole multi-MB trace would block it (a voice turn)
-    for tens of ms. ``body`` is already encoded, so nothing changes under the thread."""
-    if len(body) <= _GZIP_INLINE_MAX:
-        return gzip.compress(body, compresslevel=level)
-    return await asyncio.to_thread(gzip.compress, body, level)
+def _wire_size(body: bytes | HistorySnapshot) -> int:
+    return body.wire_size if isinstance(body, HistorySnapshot) else len(body)
 
 
-async def _zstd(body: bytes) -> bytes | None:
-    """Match repeated JSON across large model inputs when the optional codec is installed."""
+def _expand(body: bytes | HistorySnapshot) -> bytes:
+    return body.expand() if isinstance(body, HistorySnapshot) else body
+
+
+async def _compress(body: bytes | HistorySnapshot, compress: Callable[[bytes], bytes]) -> bytes:
+    """Only expand shared bytes when the compressor can consume them.
+
+    Large immutable snapshots wait in the thread queue in their compact form.
+    No expanded copy survives the compression step or waits for the PATCH.
+    """
+    if _wire_size(body) <= _GZIP_INLINE_MAX:
+        return compress(_expand(body))
+    return await asyncio.to_thread(lambda: compress(_expand(body)))
+
+
+async def _gzip(body: bytes | HistorySnapshot, level: int) -> bytes:
+    return await _compress(body, functools.partial(gzip.compress, compresslevel=level))
+
+
+async def _zstd(body: bytes | HistorySnapshot) -> bytes | None:
     try:
         from zstandard import ZstdCompressor
     except ImportError:
         return None
-    compress = ZstdCompressor(level=3).compress
-    if len(body) <= _GZIP_INLINE_MAX:
-        return compress(body)
-    return await asyncio.to_thread(compress, body)
+    return await _compress(body, ZstdCompressor(level=3).compress)
 
 
 class _HostCaps:
@@ -752,7 +763,7 @@ class PlatformTracingProvider(TracingProvider):
             return None
         # Parsed afresh each time, so a reader can never change what the next one sees.
         body = entry[1]
-        stored = json.loads(body.expand() if isinstance(body, HistorySnapshot) else body)
+        stored = body.decode() if isinstance(body, HistorySnapshot) else json.loads(body)
         return Trace(stored["trace"], parent_id=stored.get("parent_id"))
 
     @staticmethod
@@ -1267,8 +1278,7 @@ class PlatformTracingProvider(TracingProvider):
             if shared is None:
                 body = cache_body = _encode(payload)
             else:
-                body = shared.expand()
-                cache_body = shared
+                body = cache_body = shared
             sent = {}
         saves = PlatformTracingProvider._saving.setdefault(key, _Saves())
         saves.pending[snapshot] = asyncio.get_running_loop().create_future()
@@ -1300,7 +1310,7 @@ class PlatformTracingProvider(TracingProvider):
                 headers["Content-Encoding"] = "gzip"
                 wire = await _gzip(body, cls.gzip_level)
             else:
-                wire = body
+                wire = _expand(body)
             with _pooled(), _as_run(run_context):
                 res = await _request(
                     method="PATCH",
@@ -1320,7 +1330,7 @@ class PlatformTracingProvider(TracingProvider):
                 oversized[key] = None
                 while len(oversized) > _DELTA_RUNS_MAX:
                     oversized.popitem(last=False)
-                logger.warning("platform_trace_too_large", run_id=run_context.id, bytes=len(body))
+                logger.warning("platform_trace_too_large", run_id=run_context.id, bytes=_wire_size(body))
                 await cls._save(run_context, plain=plain, resend=resend)
                 return
             if zstd and getattr(e, "status_code", None) in (400, 415, 422):

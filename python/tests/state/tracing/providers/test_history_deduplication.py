@@ -4,6 +4,7 @@ import gzip
 import json
 import random
 import sys
+import threading
 from copy import deepcopy
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -52,7 +53,9 @@ def test_mixed_shared_and_detached_inputs_are_byte_exact():
         packed = snapshot(p, _encode)
         assert _encode(p) == expected
         if packed is not None:
+            assert packed.wire_size == len(expected)
             assert packed.expand() == expected
+            assert _encode(packed.decode()) == expected
 
 
 def test_out_of_order_repeated_prefixes_are_byte_exact_and_frozen():
@@ -65,6 +68,7 @@ def test_out_of_order_repeated_prefixes_are_byte_exact_and_frozen():
     p["trace"][1]["input"]["messages"].clear()
     p["trace"][0]["memory"].append({"role": "assistant"})
     assert result.expand() == expected
+    assert _encode(result.decode()) == expected
 
 
 @pytest.mark.parametrize(
@@ -250,3 +254,61 @@ def test_history_encoding_preserves_the_standard_encoder_fallbacks():
         assert compact_json_bytes(data) is None
         with pytest.raises(ValueError):
             _encode(data)
+
+
+def test_cache_decode_restores_independent_nested_prefixes_without_expanding():
+    p = payload()
+    p["trace"][0]["memory"][1]["content"][0]["input"]["nested"] = [{"negative": -0.0, "integer": 2**80}]
+    packed = snapshot(p, _encode)
+    assert packed is not None
+    expected = _encode(p)
+    with patch.object(HistorySnapshot, "expand", side_effect=AssertionError("reparsed repeated messages")):
+        decoded = packed.decode()
+        assert _encode(decoded) == expected
+        root, first, shorter, repeated, full = decoded["trace"]
+        first["input"]["messages"][1]["content"][0]["input"]["nested"][0].clear()
+        shorter["input"]["messages"][0]["content"].clear()
+        root["memory"][1]["content"].clear()
+        assert repeated["input"]["messages"][1]["content"][0]["input"]["nested"][0]["integer"] == 2**80
+        assert full["input"]["messages"][0]["content"]
+        assert _encode(packed.decode()) == expected
+
+
+def test_cache_decode_can_fall_back_to_the_complete_json():
+    p = payload()
+    packed = snapshot(p, _encode)
+    assert packed is not None
+    with patch("timbal.state.tracing.providers._history._copy_json", side_effect=RecursionError):
+        assert _encode(packed.decode()) == _encode(p)
+    p["trace"][0]["memory"][0]["content"] = ["tiny"]
+    with patch("timbal.state.tracing.providers._history._copy_json", side_effect=AssertionError("small history")):
+        assert _encode(snapshot(p, _encode).decode()) == _encode(p)
+
+
+@pytest.mark.parametrize("codec", ["gzip", "zstd"])
+async def test_large_shared_body_expands_in_the_compression_thread(provider, monkeypatch, codec):
+    from timbal.state.tracing.providers.platform import _GZIP_INLINE_MAX
+
+    decompress = gzip.decompress if codec == "gzip" else pytest.importorskip("zstandard").ZstdDecompressor().decompress
+    ctx = context(provider)
+    ctx._trace["r"].memory[0]["content"][0]["text"] = "x" * 100_000
+    expected = _encode(dict(parent_id=None, trace=ctx._trace.model_dump()))
+    main_thread = threading.get_ident()
+    threads = []
+    expand = HistorySnapshot.expand
+
+    def observe(body):
+        assert len(body) < _GZIP_INLINE_MAX < body.wire_size == len(expected)
+        threads.append(threading.get_ident())
+        return expand(body)
+
+    async def request(headers, content, **_kwargs):
+        assert headers["Content-Encoding"] == codec
+        assert decompress(content) == expected
+        return accepted(headers)
+
+    monkeypatch.setattr(HistorySnapshot, "expand", observe)
+    provider._host_caps("history.test").learn({"accept-encoding": codec})
+    with patch("timbal.platform.utils._request", request):
+        await provider._store(ctx)
+    assert len(threads) == 1 and threads[0] != main_thread
