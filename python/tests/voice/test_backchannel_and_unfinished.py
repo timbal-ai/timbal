@@ -296,6 +296,30 @@ class TestHoldUnfinished:
         return ProviderTurnDetector(hold_unfinished_secs=1.2)
 
     @pytest.mark.parametrize(
+        ("first", "next_text", "expected"),
+        [
+            ("Busca mi reser-", "Busca mi reserva.", "Busca mi reserva."),
+            ("Mira el tren. Quan—", "surt?", "Mira el tren. Quan— surt?"),
+            ("Check the opening-", "Check the opening hours.", "Check the opening hours."),
+        ],
+    )
+    async def test_explicit_cutoff_joins_the_next_commit_by_default(self, first, next_text, expected) -> None:
+        detector = ProviderTurnDetector()
+        held = await detector.on_committed(first, _state())
+        assert held.action is CommitAction.HOLD
+        assert held.hold_timeout_secs == LocalAudioTurnDetector.TEXT_INCOMPLETE_HOLD_TIMEOUT_SECS
+        merged = await detector.on_committed(next_text, _state(holding=True, active_user_text=held.text))
+        assert merged.action is CommitAction.NEW_TURN
+        assert merged.text == expected
+
+    async def test_cutoff_keeps_explicit_timeout_and_allows_interrupts(self) -> None:
+        detector = ProviderTurnDetector(hold_unfinished_secs=2.5)
+        decision = await detector.on_committed("Look up the sched-", _state())
+        assert decision.action is CommitAction.HOLD and decision.hold_timeout_secs == 2.5
+        for text, state in [("Look up the sched-", _playing()), ("Stop-", _state()), ("Check A-12.", _state())]:
+            assert (await detector.on_committed(text, state)).action is CommitAction.NEW_TURN
+
+    @pytest.mark.parametrize(
         "text",
         ["…es que", "es que", "Necesito, eh,", "because", "because.", "I need it because"],
     )

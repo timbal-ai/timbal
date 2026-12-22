@@ -182,6 +182,7 @@ from .turn_detection import (
     ProviderTurnDetector,
     TurnDetector,
     TurnState,
+    _ends_in_cut_off_word,
     _ends_unfinished,
     _is_pure_backchannel,
     _is_same_user_utterance_refinement,
@@ -1883,9 +1884,8 @@ class VoiceSession:
             bytes_per_second=self._output_bytes_per_second,
         )
         # Default HOLD timeout when a detector returns CommitAction.HOLD without
-        # a per-decision override. Heuristic never HOLDs. Provider HOLDs only
-        # when hold_unfinished_secs is set (and then puts the timeout on the
-        # decision). Local / lexical hold on their own.
+        # a per-decision override. Provider cutoff and unfinished holds put
+        # their timeout on the decision. Local / lexical hold on their own.
         self.hold_timeout_secs = hold_timeout_secs
         # Opt-in. Off → commits and Flux eager behave exactly as before.
         self.entity_patience = bool(entity_patience)
@@ -5183,12 +5183,15 @@ class VoiceSession:
         """
         pending = self._eager_unconfirmed
         # A final can add a cutoff mark without changing a word. Retract
-        # the eager turn and let the local detector decide on that final
+        # the eager turn and let the detector decide on that final
         # before any tool waiting on the prediction is released.
         if (
             pending
             and _same_spoken_words(pending, text)
-            and not (isinstance(self.turn_detector, LocalAudioTurnDetector) and self.turn_detector.cut_off_word(text))
+            and not (
+                isinstance(self.turn_detector, (ProviderTurnDetector, LocalAudioTurnDetector))
+                and _ends_in_cut_off_word(text)
+            )
         ):
             self._eager_unconfirmed = None
             self._settle_eager_gate(confirm=True)

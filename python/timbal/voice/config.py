@@ -1251,8 +1251,10 @@ class VoiceConfig(BaseModel):
     hold_unfinished_secs: float | None = Field(default=None, gt=0, allow_inf_nan=False)
     """With provider turn detection, wait this long when a commit ends on a
     trailing conjunction, preposition, determiner, or filler, then merge the
-    follow-up. None leaves those commits as turns. Ignored for other detectors.
-    Server-side only."""
+    follow-up. None leaves those commits as turns. An explicit word cutoff
+    (a letter followed by a trailing dash) waits this long or, when unset,
+    1.2 seconds. Interrupt commands and speech over playback bypass the wait.
+    Ignored for other detectors. Server-side only."""
     turn_detector: Any = None
     """Mode name, ``TurnDetector`` instance, or zero-arg factory.
     ``None`` (unset) resolves to ``"provider"`` on an STT with native

@@ -993,23 +993,24 @@ class TestEagerTurnHoldsTools:
         await asyncio.wait_for(session._current_turn_task, 3.0)
         assert ran == ["friday"]
 
-    @pytest.mark.parametrize("streaming", [False, True])
+    @pytest.mark.parametrize("mode", ["server", "local", "local_streaming"])
     @pytest.mark.parametrize("eager", ["Cancel my booking.", "Cancel my booking-"])
     async def test_cut_off_final_does_not_confirm_eager_tool(
-        self, monkeypatch: pytest.MonkeyPatch, eager: str, streaming: bool
+        self, monkeypatch: pytest.MonkeyPatch, eager: str, mode: str
     ) -> None:
-        from timbal.voice.turn_detection import LocalAudioTurnDetector, StreamingAudioTurnDetector
+        from timbal.voice.turn_detection import LocalAudioTurnDetector, ProviderTurnDetector, StreamingAudioTurnDetector
 
         from .test_streaming_turn import FakeStreamModel
 
         ran: list[str] = []
         session = self._session(monkeypatch, ran)
-        detector = (
-            StreamingAudioTurnDetector(audio_eou=FakeStreamModel(0.99))
-            if streaming
-            else LocalAudioTurnDetector(audio_eou=_FixedAudio(0.99))
-        )
-        session.turn_detector = detector
+        # Flux uses the provider detector on the server. Direct sessions can use either local detector.
+        assert isinstance(session.turn_detector, ProviderTurnDetector)
+        if mode == "local":
+            session.turn_detector = LocalAudioTurnDetector(audio_eou=_FixedAudio(0.99))
+        elif mode == "local_streaming":
+            session.turn_detector = StreamingAudioTurnDetector(audio_eou=FakeStreamModel(0.99))
+        detector = session.turn_detector
         await detector.start(session.audio_input)
         try:
             final = "Cancel my booking-"

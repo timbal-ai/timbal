@@ -1123,6 +1123,14 @@ def _is_interrupt_command(text: str) -> bool:
     return _normalize_spoken(text) in _INTERRUPT_COMMANDS
 
 
+_CUT_OFF_HOLD_SECS = 1.2
+
+
+def _ends_in_cut_off_word(text: str) -> bool:
+    """A provider cutoff mark carries meaning even when the words match an earlier prediction."""
+    return bool(re.search(r"[^\W\d_][-–—]\s*$", text)) and not _is_interrupt_command(text)
+
+
 def _is_si_pero(text: str) -> bool:
     """Acknowledgement that already continues ("sí, pero…", "sí, espera")."""
     words = _normalize_spoken(text).split()
@@ -1318,7 +1326,12 @@ def _merge_cumulative(held: str, new: str) -> str:
     """Held fragment plus the follow-up, without doubling a cumulative transcript."""
     held_norm = _normalize_spoken(held)
     new_norm = _normalize_spoken(new)
-    if held_norm and (new_norm == held_norm or new_norm.startswith(held_norm + " ")):
+    # A cumulative revision may finish the clipped word itself ("reser-" → "reserva").
+    if held_norm and (
+        new_norm == held_norm
+        or new_norm.startswith(held_norm + " ")
+        or (_ends_in_cut_off_word(held) and new_norm.startswith(held_norm))
+    ):
         return new.strip()
     return _join_held(held, new)
 
@@ -1533,7 +1546,8 @@ class ProviderTurnDetector(TurnDetector):
     obvious noise/garbage (and assistant echo while speaking) — no heuristic
     continuation merging that fights the provider.
 
-    ``hold_unfinished_secs`` (default off) HOLDs a commit that ends on a
+    An explicit mid-word cutoff waits briefly for the rest of the word.
+    ``hold_unfinished_secs`` (default off) additionally HOLDs a commit that ends on a
     trailing EN/ES conjunction, preposition, determiner, or filler and merges
     the follow-up. It does not fire while the assistant is speaking: a HOLD
     during playback is deferred and would swallow "sí, pero…". A resumed
@@ -1570,15 +1584,26 @@ class ProviderTurnDetector(TurnDetector):
         Returns None when the commit should keep the caller's normal action
         (a new turn, or a resumed merge decided by another knob).
         """
-        if self.hold_unfinished_secs is None:
+        held = state.active_user_text if state.holding else ""
+        # Flux can commit a clipped word even when its eager prediction
+        # looked complete. Keep it together with its continuation, including
+        # cumulative revisions, without enabling lexical holds by default.
+        if not state.assistant_active and not state.audio_playing and _ends_in_cut_off_word(text):
+            return CommitDecision(
+                action=CommitAction.HOLD,
+                text=_merge_cumulative(held, text) if held else text,
+                reason="cut_off_word",
+                hold_timeout_secs=self.hold_unfinished_secs or _CUT_OFF_HOLD_SECS,
+            )
+        if self.hold_unfinished_secs is None and not (held and _ends_in_cut_off_word(held)):
             return None
-        if state.holding and state.active_user_text:
-            merged = _merge_cumulative(state.active_user_text, text)
+        if held:
+            merged = _merge_cumulative(held, text)
             # Re-HOLD during playback would defer the interrupt. A follow-up
             # that arrives over the assistant starts the merged turn now.
             if state.assistant_active or state.audio_playing:
                 return CommitDecision(action=CommitAction.NEW_TURN, text=merged, reason="unfinished_merge")
-            if _ends_unfinished(merged) and not _is_interrupt_command(text):
+            if self.hold_unfinished_secs is not None and _ends_unfinished(merged) and not _is_interrupt_command(text):
                 return CommitDecision(
                     action=CommitAction.HOLD,
                     text=merged,
@@ -1815,7 +1840,7 @@ class LocalAudioTurnDetector(HeuristicTurnDetector):
     # HOLD so a continuation ("…tell me a story") can merge. Neutral (0.60)
     # must NOT trigger this, or every unpunctuated complete fires a hold.
     TEXT_INCOMPLETE_TIER_THRESHOLD = 0.4
-    TEXT_INCOMPLETE_HOLD_TIMEOUT_SECS = 1.2
+    TEXT_INCOMPLETE_HOLD_TIMEOUT_SECS = _CUT_OFF_HOLD_SECS
     # The model consumes the last 8s of *speech*; the EOU backend trims the
     # trailing silence (STT commit debounce, hold pauses) before scoring, so
     # buffer extra raw PCM to keep a full 8s of signal after the trim.
@@ -1991,11 +2016,6 @@ class LocalAudioTurnDetector(HeuristicTurnDetector):
             self._endpoint_score = (model, result)
         return result[1]
 
-    @staticmethod
-    def cut_off_word(text: str) -> bool:
-        """A provider cutoff mark carries meaning even when the words match an earlier prediction."""
-        return bool(re.search(r"[^\W\d_][-–—]\s*$", text)) and not _is_interrupt_command(text)
-
     async def on_committed(self, text: str, state: TurnState) -> CommitDecision:
         decision = await self._local_decision(text, state)
         # A provider final can end inside a word while the caller is still
@@ -2004,7 +2024,7 @@ class LocalAudioTurnDetector(HeuristicTurnDetector):
         if (
             decision.action in (CommitAction.NEW_TURN, CommitAction.HOLD)
             and not state.assistant_active
-            and self.cut_off_word(text)
+            and _ends_in_cut_off_word(text)
         ):
             minimum = min(self.text_incomplete_hold_timeout_secs, self.hold_timeout_secs)
             if decision.action is CommitAction.HOLD and decision.hold_timeout_secs is None:
