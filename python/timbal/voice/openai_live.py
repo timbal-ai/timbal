@@ -93,7 +93,13 @@ from .metrics import TurnMetrics, TurnMetricsEvent
 from .prompt import compose_voice_system_prompt
 from .providers import AudioInputConfig, AudioOutputConfig
 from .session import VoiceSession
-from .turn_detection import _LEADING_INTERRUPT, _is_interrupt_command
+from .turn_detection import (
+    _LEADING_INTERRUPT,
+    _ends_unfinished,
+    _is_interrupt_command,
+    _normalize_spoken,
+    _reads_unfinished,
+)
 
 if TYPE_CHECKING:
     from ..core.agent import Agent
@@ -144,6 +150,30 @@ _TRANSFER_OBJECTION = re.compile(
 )
 _TRANSFER_DECLINE = re.compile(
     r"\bno(?:[ ,]+no)*(?:[ ,]+(?:thanks?|thank you|gracias|gràcies|please|por favor|si us plau))?$"
+)
+# These fragments can lead into either a withdrawal or a qualification.
+# A repeated "no" without final punctuation can still become "no, no robot".
+_TRANSFER_PREFIX = re.compile(
+    r"\bno(?:[ ,]+no)+[ ,…-]*$|"
+    r"\bno (?:m'|(?:me|em|ho|lo|ens|nos|quiero|vull)\b)|"
+    r"\b(?:(?:i|we) (?:don'?t|do not)(?: want)?|(?:don'?t|do not) want|not)[ ,.¡¿…-]*$"
+)
+_TRANSFER_QUESTIONS = {
+    "en": "Do you still want me to transfer your call?",
+    "es": "¿Quieres que te pase la llamada?",
+    "ca": "Vols que et passi la trucada?",
+}
+_TRANSFER_CONFIRM_SECS = 15.0
+# The voice may rephrase the question. Match only positive, destination-free
+# questions: "Should I cancel the transfer?" would invert a yes.
+_TRANSFER_QUESTION_TEXT = re.compile(
+    r"(?:(?:(?:do you (?:still )?want|would you (?:still )?like) me to|should i) "
+    r"(?:transfer (?:you|your call)|put you through)|"
+    r"(?:(?:aun|todavia) )?quieres que te (?:pase|transfiera)(?: la llamada)?|"
+    r"(?:encara )?vols que et (?:passi|transfereixi)(?: la trucada)?)"
+)
+_TRANSFER_YES = re.compile(
+    r"(?:yes(?: please| go ahead| transfer me)?|go ahead|si(?: por favor| si us plau| sisplau| endavant)?|endavant)"
 )
 
 
@@ -872,6 +902,7 @@ class LiveSession:
         self._leave_after: int | None = None
         self._empty_before_leave: str | None = None
         self._transfer_to: str | None = None
+        self._confirming_transfer = False
         self._transfer_outcome: asyncio.Future[str] | None = None
         self._transfer_deadline: asyncio.Timeout | None = None
         self._taps = 0
@@ -1239,6 +1270,10 @@ class LiveSession:
         call stays with the agent), ``"cancelled"`` (the caller asked for
         something else first) or ``"closed"``. Raises ``RuntimeError`` on a
         call that cannot be transferred and ``ValueError`` for an empty ``to``.
+
+        If the caller trails off during the announcement, ask once before
+        dialing. Only a fresh affirmative for this destination can proceed.
+        No answer, a changed target or an unclear reply cancels the transfer.
         """
         target = to.strip() if isinstance(to, str) else ""
         if not target:
@@ -1255,6 +1290,13 @@ class LiveSession:
                 "TWILIO_AUTH_TOKEN with the account SID)."
             )
         if self._transfer_outcome is not None and not self._transfer_outcome.done():
+            if self._transfer_deadline is not None and target != self._transfer_to:
+                raise RuntimeError("The transfer has already been dispatched to a different destination.")
+            if self._confirming_transfer and target != self._transfer_to:
+                # Never reuse consent for a different number, even if the
+                # target is changed back before the next transcript arrives.
+                self._transfer_to = None
+                return self._transfer_outcome
             self._transfer_to = target
             return self._transfer_outcome
         if self._end_call_task is not None and not self._end_call_task.done():
@@ -1334,9 +1376,10 @@ class LiveSession:
                 # The caller can object without the model delegating again. A
                 # transfer is a side effect, independent of the stale reply policy.
                 assert transfer_request is not None
-                if self._transfer_interrupted(transfer_request):
-                    logger.info("call_transfer_cancelled", reason="caller_spoke", pipeline="live")
-                    settle("cancelled")
+                decision = self._transfer_decision(transfer_request)
+                if decision == "cancel" or (decision == "confirm" and not await self._confirm_transfer(asked)):
+                    logger.info("call_transfer_cancelled", reason=decision, pipeline="live")
+                    settle("closed" if self._closed else "cancelled")
                     return
                 transferer, to = self.call_transferer, self._transfer_to
                 try:
@@ -1926,12 +1969,13 @@ class LiveSession:
         cut = request.get("prompt_frag_idx", request["created_frag_idx"])
         return any(f.role == "user" for f in self._fragments[cut:])
 
-    def _transfer_interrupted(self, request: dict[str, Any]) -> bool:
+    def _transfer_decision(self, request: dict[str, Any]) -> Literal["transfer", "cancel", "confirm"]:
+        if self._generation != request["generation"] or (self._prepared and not self._connected.is_set()):
+            return "cancel"
         # A holding phrase or announcement can overlap the caller's original
         # sentence. Only the caller's own timeline establishes a new utterance.
         boundary = self._new_speech_start(request)
-        if self._substantive_speech(boundary):
-            return True
+        newer = self._substantive_speech(boundary)
         # A short interruption ("Stop!", "Espera, ...") needn't wait for a
         # full pause. Match complete clauses, not individual ASR fragments.
         cut = request.get("prompt_frag_idx", request["created_frag_idx"])
@@ -1943,20 +1987,96 @@ class LiveSession:
             for f in self._fragments[cut:boundary]
             if f.role == "user" and (not isinstance(offset, int) or f.start_ms >= offset)
         )
-        tail = " ".join(tail.casefold().replace("’", "'").split())
+        tail = " ".join((newer or tail).casefold().replace("’", "'").split())
+        if not tail or _BACKCHANNEL.fullmatch(tail):
+            return "transfer"
+        ambiguous = _TRANSFER_PREFIX.search(tail) is not None
         for sentence in re.split(r"[.!?…]+", tail):
             sentence = sentence.strip(" ,¡¿")
             if not sentence:
                 continue
             # A leading "no," can introduce a correction. Read what follows
             # before deciding whether the caller actually declined the transfer.
-            if _is_transfer_decline(sentence) or _is_interrupt_command(sentence):
-                return True
+            if _is_interrupt_command(sentence) or (_is_transfer_decline(sentence) and not ambiguous):
+                return "cancel"
             if _LEADING_INTERRUPT.match(sentence):
-                return True
+                return "cancel"
             if any(_TRANSFER_OBJECTION.fullmatch(part.strip()) for part in sentence.split(",")):
-                return True
+                return "cancel"
+        if ambiguous or tail.endswith(("…", "...", "-")) or _ends_unfinished(tail) or _reads_unfinished(tail):
+            return "confirm"
+        return "cancel" if newer else "transfer"
+
+    async def _confirm_transfer(self, asked: int) -> bool:
+        """Ask once on the current call. A timeout is never consent."""
+        language = (self.reply_language or "").partition("-")[0]
+        # A transfer may be a phone number or a SIP URI. Keep that routing
+        # information out of the spoken question. In follow mode let the
+        # voice layer choose the caller's language.
+        question = _TRANSFER_QUESTIONS.get(language) or (
+            "Ask only the following question in the caller's language, using the matching wording: "
+            + " / ".join(_TRANSFER_QUESTIONS.values())
+        )
+        generation = self._generation
+        start = len(self._fragments)
+        floor_ms = max((f.end_ms for f in self._fragments if f.generation == generation), default=0)
+        self._confirming_transfer = True
+        try:
+            async with asyncio.timeout(_TRANSFER_CONFIRM_SECS):
+                # If the tool returned no text, the question itself answers
+                # that delegation. Don't follow it with the empty-run fallback.
+                did, self._empty_before_leave = self._empty_before_leave, None
+                if did is not None:
+                    await self._finish_delegation(did, question, None)
+                else:
+                    await self.say(question)
+                while (
+                    not self._closed
+                    and self._transfer_to is not None
+                    and self._transfer_outcome is not None
+                    and not self._transfer_outcome.done()
+                    and len(self._delegations) == asked
+                    and self._generation == generation
+                    and (not self._prepared or self._connected.is_set())
+                ):
+                    if (
+                        self._user_fragment_at is not None
+                        and time.monotonic() - self._user_fragment_at >= self._row_quiet_secs
+                    ):
+                        answer = self._transfer_answer(start, floor_ms)
+                        if answer is not None:
+                            return answer
+                    await asyncio.sleep(0.05)
+        except TimeoutError:
+            return False
+        except Exception as exc:
+            logger.warning("call_transfer_confirmation_failed", error_type=type(exc).__name__)
+        finally:
+            self._confirming_transfer = False
         return False
+
+    def _transfer_answer(self, start: int, floor_ms: int) -> bool | None:
+        # Arrival order alone would accept a delayed "yes" from the original
+        # request. Require a spoken question and a reply after it on the same
+        # audio timeline. Neither a partial reply nor a correction is consent.
+        fragments = [f for f in self._fragments[start:] if f.start_ms >= floor_ms]
+        spoken = [f for f in fragments if f.role == "assistant"]
+        if not spoken:
+            return None
+        # GPT-Live can paraphrase or skip an append. A "yes" to an unrelated
+        # question (or a second question) must never be treated as permission.
+        end = next((i + 1 for i, f in enumerate(spoken) if "?" in f.delta), len(spoken))
+        question = "".join(f.delta for f in spoken[:end])
+        if not _TRANSFER_QUESTION_TEXT.fullmatch(_normalize_spoken(question)):
+            return None
+        if any("?" in f.delta for f in spoken[end:]):
+            return False
+        reply = "".join(f.delta for f in fragments if f.role == "user" and f.start_ms >= spoken[end - 1].end_ms)
+        if not reply.strip():
+            return None
+        if "?" in reply or reply.rstrip().endswith(("…", "...", "-", ",")):
+            return False
+        return _TRANSFER_YES.fullmatch(_normalize_spoken(reply)) is not None
 
     def delegation_context(self, delegation_id: str) -> str:
         """Adjacent caller speech for a prompt builder when two requests share a row."""

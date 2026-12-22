@@ -2097,6 +2097,7 @@ class TestCallIntegration:
         ],
     )
     async def test_caller_can_object_without_another_delegation(self, monkeypatch, response, start, expected):
+        monkeypatch.setattr(openai_live, "_TRANSFER_CONFIRM_SECS", 0.1)
         dialled = []
 
         async def transferer(to):
@@ -2131,6 +2132,11 @@ class TestCallIntegration:
                     await s.close()
         assert outcome.result() == expected
         assert dialled == (["operator"] if expected == "transferred" else [])
+
+        # A complete refusal, destination or automation qualifier needs no
+        # follow-up. Only the unfinished repeated "no" prompts in this table.
+        questions = [e for e in t.commands("session.commentary.append") if e["delegation_id"] is None]
+        assert len(questions) == int(response in {"No, no", "No no"})
 
     @pytest.mark.parametrize(
         "prefix, tail, expected",
@@ -2174,6 +2180,237 @@ class TestCallIntegration:
                 await s._close_row("assistant")
                 await s._close_row("user")
 
+    @pytest.mark.parametrize(
+        "language, prefix, question, yes, no, correction",
+        [
+            (
+                "en-US",
+                "No, no",
+                "Do you still want me to transfer your call?",
+                "Yes, please.",
+                "No.",
+                "Yes, but to sales",
+            ),
+            (
+                "es-ES",
+                "No me",
+                "¿Quieres que te pase la llamada?",
+                "Sí, por favor.",
+                "No, gracias.",
+                "Sí, pero a ventas",
+            ),
+            ("ca-ES", "No em", "Vols que et passi la trucada?", "Sí, si us plau.", "No, gràcies.", "Sí, però a vendes"),
+        ],
+    )
+    @pytest.mark.parametrize("reply", ["yes", "no", "correction", "silence"])
+    async def test_conditional_transfer_confirmation(
+        self, monkeypatch, language, prefix, question, yes, no, correction, reply
+    ):
+        monkeypatch.setattr(openai_live, "_GOODBYE_START_SECS", 0)
+        if reply == "silence":
+            monkeypatch.setattr(openai_live, "_TRANSFER_CONFIRM_SECS", 0.1)
+        dialled = []
+
+        async def transferer(to):
+            dialled.append(to)
+
+        t = FakeLiveTransport([])
+        s = LiveSession(t, reply_language=language)
+        s.call_transferer = transferer
+        async with asyncio.timeout(3):
+            try:
+                await s._dispatch(user("Operator", 100, 500))
+                outcome = s.transfer_call("sip:private@example.invalid")
+                await s._dispatch(user(prefix, 550, 850))
+                # Simulate the missing word arriving beyond the row timer.
+                s._user_fragment_at = time.monotonic() - 1.6
+                await asyncio.sleep(0)
+                assert not outcome.done() and not dialled
+                await t._commentary.wait()
+                assert [e["content"] for e in t.commands("session.commentary.append")] == [question]
+                await s._dispatch(agent_tx(question, 2500, 4100))
+                # Late consent from before the question must never dial, even on silence.
+                await s._dispatch(user(yes, 900, 1200))
+                s._user_fragment_at = time.monotonic() - 2
+                if reply != "silence":
+                    answer = {"yes": yes, "no": no, "correction": correction}[reply]
+                    await s._dispatch(user(answer, 4400, 5100))
+                    s._user_fragment_at = time.monotonic() - 2
+                assert await outcome == ("transferred" if reply == "yes" else "cancelled")
+                assert dialled == (["sip:private@example.invalid"] if reply == "yes" else [])
+                assert s.closed == (reply == "yes")
+                assert len(t.commands("session.commentary.append")) == 1
+            finally:
+                await s.close()
+                await s._close_row("assistant")
+                await s._close_row("user")
+
+    @pytest.mark.parametrize(
+        "scenario",
+        [
+            "changed destination",
+            "unrelated question",
+            "inverted question",
+            "second question",
+            "unfinished answer",
+            "questioning answer",
+            "reconnect",
+            "cancelled waiter",
+            "stale question",
+            "new request",
+            "send failure",
+            "closed",
+        ],
+    )
+    async def test_confirmation_cannot_authorize_another_transfer(self, monkeypatch, scenario):
+        monkeypatch.setattr(openai_live, "_GOODBYE_START_SECS", 0)
+        monkeypatch.setattr(openai_live, "_TRANSFER_CONFIRM_SECS", 0.3)
+        dialled = []
+
+        async def transferer(to):
+            dialled.append(to)
+
+        t = FakeLiveTransport([])
+        if scenario == "send failure":
+
+            async def fail(_event):
+                raise OSError("disconnected")
+
+            monkeypatch.setattr(t, "send", fail)
+        s = LiveSession(t, reply_language="en", delegation_settle_ms=0)
+        s.call_transferer = transferer
+        async with asyncio.timeout(3):
+            try:
+                await s._dispatch(user("Operator", 100, 500))
+                outcome = s.transfer_call("operator")
+                await s._dispatch(user("No, no", 550, 850))
+                s._user_fragment_at = time.monotonic() - 2
+                if scenario != "send failure":
+                    await t._commentary.wait()
+                    assert s.transfer_call("operator") is outcome
+                    question = t.commands("session.commentary.append")[0]["content"]
+                    if scenario == "changed destination":
+                        assert s.transfer_call("sales") is outcome
+                        assert s.transfer_call("operator") is outcome
+                    elif scenario == "unrelated question":
+                        question = "Are you still there?"
+                    elif scenario == "inverted question":
+                        question = "Should I cancel the transfer?"
+                    elif scenario == "reconnect":
+                        s._generation += 1
+                    elif scenario == "cancelled waiter":
+                        outcome.cancel()
+                    elif scenario == "new request":
+                        await s._dispatch(delegation("new", 2200))
+                    elif scenario == "closed":
+                        await s.close()
+                    if scenario == "stale question":
+                        await s._dispatch(agent_tx(question, 0, 100))
+                        await s._dispatch(user("Yes.", 110, 300))
+                    else:
+                        await s._dispatch(agent_tx(question, 2500, 4100))
+                        if scenario == "second question":
+                            await s._dispatch(agent_tx(" Are you there?", 4110, 4300))
+                        answer = {"unfinished answer": "Yes…", "questioning answer": "Yes?"}.get(scenario, "Yes.")
+                        await s._dispatch(user(answer, 4400, 5100))
+                    s._user_fragment_at = time.monotonic() - 2
+                await s._end_call_task
+                if not outcome.cancelled():
+                    assert outcome.result() == ("closed" if scenario == "closed" else "cancelled")
+                assert not dialled
+                assert s.closed == (scenario == "closed")
+            finally:
+                await s.close()
+                await s._close_row("assistant")
+                await s._close_row("user")
+
+    @pytest.mark.parametrize(
+        "language, prefix, yes, tail",
+        [
+            ("en", "I was wondering if", "Yes", ", but don't transfer me"),
+            ("es", "No me lo", "Sí", ", pero no me pases"),
+            ("ca", "No em", "Sí", ", però no em passis"),
+        ],
+    )
+    async def test_confirmation_waits_for_the_whole_answer(self, monkeypatch, language, prefix, yes, tail):
+        monkeypatch.setattr(openai_live, "_GOODBYE_START_SECS", 0)
+        dialled = []
+
+        async def transferer(to):
+            dialled.append(to)
+
+        t = FakeLiveTransport([])
+        s = LiveSession(t, reply_language=language)
+        s.call_transferer = transferer
+        async with asyncio.timeout(3):
+            try:
+                await s._dispatch(user("Operator", 100, 500))
+                outcome = s.transfer_call("operator")
+                await s._dispatch(user(prefix, 550, 850))
+                s._user_fragment_at = time.monotonic() - 2
+                await t._commentary.wait()
+                question = t.commands("session.commentary.append")[0]["content"]
+                await s._dispatch(agent_tx(question[:-1], 2500, 4090))
+                await s._dispatch(agent_tx("?", 4090, 4100))
+                await s._dispatch(user(yes, 4400, 4700))
+                assert not outcome.done() and not dialled
+                await s._dispatch(user(tail, 4700, 5300))
+                s._user_fragment_at = time.monotonic() - 2
+                assert await outcome == "cancelled"
+                assert not s.closed and not dialled
+            finally:
+                await s.close()
+                await s._close_row("assistant")
+                await s._close_row("user")
+
+    @pytest.mark.parametrize(
+        "prefix, question, spoken, answer",
+        [
+            ("No, no", "Do you still want me to transfer your call?", "Should I put you through?", "Yes, please"),
+            ("No me", "¿Quieres que te pase la llamada?", "¿Aún quieres que te transfiera?", "Sí, por favor"),
+            ("No em", "Vols que et passi la trucada?", "Encara vols que et passi la trucada?", "Sí, si us plau"),
+        ],
+    )
+    async def test_confirmation_in_a_live_session(self, monkeypatch, prefix, question, spoken, answer):
+        # Use the actual delegation and transcript reader, including an empty
+        # tool response and a confirmation split across several wire events.
+        outcomes = []
+        dialled = []
+
+        async def transferer(to):
+            dialled.append(to)
+
+        def handler(_messages):
+            outcomes.append(s.transfer_call("operator"))
+            t.release()
+            return ""
+
+        t = FakeLiveTransport(
+            [
+                user("Operator", 100, 500),
+                delegation("d", 500),
+                "<hold>",
+                user(prefix, 550, 850),
+                "<wait:commentary>",
+                agent_tx(spoken[:-1], 2500, 4000),
+                agent_tx("?", 4000, 4100),
+                user(answer, 4400, 5100),
+            ],
+            end_after=False,
+        )
+        agent = Agent(name="backend", model=TestModel(handler=handler))
+        s = LiveSession(t, agent, delegation_settle_ms=0, row_gap_ms=200, row_close_slack_ms=50)
+        s.call_transferer = transferer
+        async with asyncio.timeout(5):
+            async for event in s.run(_mic()):
+                if isinstance(event, TranscriptPartial) and prefix in event.text:
+                    monkeypatch.setattr(openai_live, "_GOODBYE_START_SECS", 0)
+        assert [outcome.result() for outcome in outcomes] == ["transferred"]
+        assert dialled == ["operator"]
+        commands = t.commands("session.commentary.append")
+        assert len(commands) == 1 and commands[0]["delegation_id"] == "d"
+        assert question in commands[0]["content"] and openai_live._NO_ANSWER not in commands[0]["content"]
+
     async def test_transfer_only_waits_for_new_speech_using_the_configured_row_timeout(self):
         s = LiveSession(FakeLiveTransport([]), row_gap_ms=800, row_close_slack_ms=1200)
         try:
@@ -2216,7 +2453,7 @@ class TestCallIntegration:
                 try:
                     await s._dispatch(agent_tx("One moment", 1250, 1700))
                     await s._dispatch(user(text, start, start + 500))
-                    assert s._transfer_interrupted(request) is expected
+                    assert (s._transfer_decision(request) == "cancel") is expected
                 finally:
                     await s._close_row("assistant")
                     await s._close_row("user")
