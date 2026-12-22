@@ -30,7 +30,7 @@ import fractions
 import json
 import time
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal
 
@@ -60,125 +60,156 @@ class RecordingResult:
     duration_secs: float
 
 
+@dataclass
+class _Side:
+    """One person's audio on the call's timeline. Positions are bytes from its start."""
+
+    #: Audio in its place, not written yet. It ends at ``end``; what comes next is not decided.
+    placed: bytearray = field(default_factory=bytearray)
+    end: int = 0
+    #: What came since and is still in doubt, in stretches without a break, and where each began if it was not late.
+    held: list[bytearray] = field(default_factory=list)
+    began: list[int] = field(default_factory=list)
+    held_bytes: int = 0
+    heard_at: int = 0
+    #: How late it was running before what came was in doubt: small losses nobody waited for. Late audio only makes
+    #: up for the rest.
+    behind: int = 0
+    #: Nothing came for so long that it is given up on, for now.
+    gone: bool = False
+    #: The least that was missing, and when: since then it has not caught up any further.
+    least_missing: int = 0
+    steady_from: int = 0
+    catching_up: bool = False
+
+
 class LiveSides:
     """The live audio of two people, written side by side as they spoke.
 
-    Audio of the same moment does not arrive at the same moment. When one side falls behind, what it has not sent is
-    either late, and comes in a burst, or was never there (the line dropped, the person is gone). Which one is known
-    only afterwards, and it decides where that side's next audio goes. So both sides are held until it is: a recording
-    can wait. Nothing is dropped either way.
-
-    The side that is not behind is live, so its audio is the time: what the other one sends is held with when it came.
+    Each side is put on the time of the call by itself, whatever the other one does. After a break, what comes is
+    either late, in a burst that makes up for it, or live, because the rest was never sent (the line dropped, the
+    person was gone). Which one is known only afterwards. Until then it is held, and with it what the other side said
+    meanwhile: a recording can wait. Nothing is dropped either way.
     """
 
-    #: A side further behind than this is waited for. Less is the network's ordinary unevenness.
+    #: Audio that comes later than this after what came before it is in doubt. Less is the network's unevenness.
     LAG_SECS = 0.4
-    #: A side that talks this long without a break and without catching up never sent what is missing.
+    #: Coming for this long without a break and without catching up: it is live, and what is missing was never sent.
     STEADY_SECS = 1.0
-    #: The most a side is waited for.
-    WAIT_SECS = 10.0
+    #: How long a side that sends nothing holds up the other.
+    GONE_SECS = 10.0
+    #: The most that is held of a side that never stops catching up.
+    MOST_HELD_SECS = 60.0
 
-    def __init__(self, sample_rate: int, write: Callable[[bytes, bytes], None]) -> None:
+    def __init__(
+        self,
+        sample_rate: int,
+        write: Callable[[bytes, bytes], None],
+        *,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
         self._write = write
-        self._lag, self._steady, self._wait = (
-            int(sample_rate * secs) * 2 for secs in (self.LAG_SECS, self.STEADY_SECS, self.WAIT_SECS)
+        self._clock = clock
+        self._bytes_per_sec = sample_rate * 2
+        self._lag, self._steady, self._gone, self._most_held = (
+            int(secs * self._bytes_per_sec)
+            for secs in (self.LAG_SECS, self.STEADY_SECS, self.GONE_SECS, self.MOST_HELD_SECS)
         )
-        self._sides = (bytearray(), bytearray())
-        #: The side waited for, or None: then whatever both sides have is written at once.
-        self._behind: int | None = None
-        # What it sent since, in stretches without a break: where each began on the other side's queue, by when it came.
-        self._held: list[tuple[int, bytearray]] = []
-        # The least it was missing, and when that was: since then it has not caught up any further.
-        self._least_missing = 0
-        self._steady_from = 0
+        self._began = clock()
+        # Nobody has said anything later than now. Audio that says otherwise (it comes faster than real time, or
+        # was given up on and came after all) moves now, for both sides.
+        self._ahead = 0
+        self._sides = (_Side(), _Side())
 
     @property
     def waiting_bytes(self) -> int:
         """Audio of either side not written yet."""
-        return sum(map(len, self._sides)) + sum(len(audio) for _, audio in self._held)
+        return sum(len(side.placed) + side.held_bytes for side in self._sides)
 
     def add(self, side: int, chunk: bytes) -> None:
-        """``side``: 0 for the caller, 1 for the person."""
-        if side != self._behind:
-            self._sides[side].extend(chunk)
+        """``side``: 0 for the caller, 1 for the person. ``chunk``: whole samples, as they come."""
+        now = self._now()
+        it = self._sides[side]
+        if it.held or it.gone or now - it.end - len(chunk) > self._lag:
+            self._hold(it, chunk, now)
         else:
-            self._hold(chunk)
-        if self._behind is None:
-            self._write_both()
-            first, second = map(len, self._sides)
-            if abs(first - second) > self._lag:
-                self._behind = 0 if first < second else 1
-            return
-        now = len(self._sides[1 - self._behind])
-        if self._missing() <= self._lag // 2:
-            # It was only late: what it sent goes on from where it was.
-            self._sides[self._behind].extend(b"".join(audio for _, audio in self._held))
-            self._decided()
-        elif now >= self._wait or (side == self._behind and now - self._steady_from >= self._steady):
-            # Judged as the side behind is heard, when both have sent the same moment.
-            self._place_held()
+            self._place(it, chunk)
+            it.behind = max(0, now - it.end)
+        it.heard_at = max(now, it.end)
+        self._give_up_on(self._sides[1 - side], now)
+        self._write_placed()
 
     def finish(self) -> None:
         """No more audio. What is held is written, over silence where the other side has none."""
-        if self._behind is not None:
-            self._place_held()
-        self._write_both()
-        for side, rest in enumerate(self._sides):
-            self._write_over_silence(side, len(rest))
+        for side in self._sides:
+            self._place_held(side, late=side.catching_up)
+        end = max(side.end for side in self._sides)
+        for side in self._sides:
+            self._pad(side, end)
+        self._write_placed()
 
-    def _missing(self) -> int:
-        """How much less the side waited for has sent. Below zero once it is ahead."""
-        assert self._behind is not None
-        return len(self._sides[1 - self._behind]) - sum(len(audio) for _, audio in self._held)
+    def _now(self) -> int:
+        """Where on the timeline this moment is."""
+        now = int((self._clock() - self._began) * self._bytes_per_sec) + self._ahead
+        return now - now % 2
 
-    def _hold(self, chunk: bytes) -> None:
-        """Keep what the side behind sent. It said it just now, unless it turns out to be late."""
-        assert self._behind is not None
-        now = len(self._sides[1 - self._behind])
-        began = max(0, now - len(chunk))
-        fresh = not self._held or began - (self._held[-1][0] + len(self._held[-1][1])) > self._lag
+    def _place(self, it: _Side, audio: bytes | bytearray) -> None:
+        it.placed.extend(audio)
+        it.end += len(audio)
+        self._ahead += max(0, it.end - self._now())
+
+    def _pad(self, it: _Side, until: int) -> None:
+        if until > it.end:
+            it.placed.extend(b"\x00" * (until - it.end))
+            it.end = until
+
+    def _hold(self, it: _Side, chunk: bytes, now: int) -> None:
+        """Keep ``chunk`` until it is known whether it is late or was said just now."""
+        before = it.began[-1] + len(it.held[-1]) if it.held else it.end
+        fresh = not it.held or now - len(chunk) - before > self._lag
         if fresh:
-            self._held.append((began, bytearray()))
-        self._held[-1][1].extend(chunk)
-        missing = self._missing()
-        if fresh or missing < self._least_missing - self._lag // 8:
-            # A break, or some of it was late: more may be on its way.
-            self._least_missing, self._steady_from = missing, began
+            it.held.append(bytearray())
+            it.began.append(max(before, now - len(chunk)))
+        it.held[-1].extend(chunk)
+        it.held_bytes += len(chunk)
+        # It was all said by now: a burst ends here, whatever part of it was late.
+        floor = it.began[-2] + len(it.held[-2]) if len(it.held) > 1 else it.end
+        it.began[-1] = max(floor, min(it.began[-1], now - len(it.held[-1])))
+        missing = now - it.end - it.held_bytes
+        if missing <= min(it.behind, self._lag) + self._lag // 4:
+            self._place_held(it, late=True)
+        elif fresh or missing < it.least_missing - self._lag // 8:
+            # A break, or it is catching up: more may be on its way.
+            it.least_missing, it.steady_from, it.catching_up = missing, now - len(chunk), not fresh
+        elif now - it.steady_from >= self._steady or it.held_bytes >= self._most_held:
+            self._place_held(it, late=False)
 
-    def _place_held(self) -> None:
-        """What the side behind never sent is silence, and each stretch it did send goes where it came."""
-        assert self._behind is not None
-        placed = self._sides[self._behind]
-        for began, audio in self._held:
-            placed.extend(b"\x00" * max(0, began - began % 2 - len(placed)))
-            placed.extend(audio)
-        after = len(self._sides[1 - self._behind]) - len(placed)
-        if after > self._lag:
-            # It stopped again since, or was not heard at all.
-            placed.extend(b"\x00" * after)
-        self._decided()
+    def _place_held(self, it: _Side, *, late: bool) -> None:
+        """``late``: it all goes on from what came before. If not, each stretch goes where it came."""
+        held = list(zip(it.began, it.held, strict=True))
+        it.held, it.began, it.held_bytes, it.gone, it.catching_up = [], [], 0, False, False
+        if not late:
+            it.behind = 0
+        for began, audio in held:
+            if not late:
+                self._pad(it, began)
+            self._place(it, audio)
 
-    def _decided(self) -> None:
-        self._behind = None
-        self._held.clear()
-        self._write_both()
+    def _give_up_on(self, it: _Side, now: int) -> None:
+        """A side that has sent nothing for long is silent up to now, or nearly: it may be about to speak."""
+        if now - it.heard_at < self._gone:
+            return
+        self._place_held(it, late=it.catching_up)
+        self._pad(it, now - self._lag)
+        it.gone = True
 
-    def _take(self, side: int, size: int) -> bytes:
-        taken = bytes(self._sides[side][:size])
-        del self._sides[side][:size]
-        return taken
-
-    def _write_both(self) -> None:
-        size = min(map(len, self._sides))
-        size -= size % 2
+    def _write_placed(self) -> None:
+        size = min(len(side.placed) for side in self._sides)
         if size:
-            self._write(self._take(0, size), self._take(1, size))
-
-    def _write_over_silence(self, side: int, size: int) -> None:
-        size -= size % 2
-        if size > 0:
-            audio, silence = self._take(side, size), b"\x00" * size
-            self._write(*((audio, silence) if side == 0 else (silence, audio)))
+            caller, person = (bytes(side.placed[:size]) for side in self._sides)
+            for side in self._sides:
+                del side.placed[:size]
+            self._write(caller, person)
 
 
 class CallRecorder:
@@ -225,6 +256,7 @@ class CallRecorder:
         self._samples_written = 0
         # The caller and the person who took the agent's side (``start_person``).
         self._live: LiveSides | None = None
+        self._person_rem = b""
         self._closed = False
         self._failed = False
         self._result: RecordingResult | None = None
@@ -325,7 +357,10 @@ class CallRecorder:
             return
         self._agent_bytes += len(chunk)
         if self._live is not None:
-            self._live.add(1, chunk)
+            chunk = self._person_rem + chunk
+            usable = len(chunk) - (len(chunk) % 2)
+            self._person_rem = chunk[usable:]
+            self._live.add(1, chunk[:usable])
             return
         self._agent_pending.extend(chunk)
 
