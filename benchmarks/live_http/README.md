@@ -2,6 +2,8 @@
 
 See [final trace acknowledgement](TRACE_ACK.md) for the 9.78-second
 cancellation tail, per-request timings and controlled upload scheduling tests.
+The [first-token retest](TRACE_ACK.md#first-token-retest) compares live
+trace timings and checks whether adaptive queuing can delay the first text.
 
 See [trace connection reuse](TRACE_REUSE.md) for individual socket expiry,
 quiet pool cleanup and cancellation timing with 128 concurrent conversations.

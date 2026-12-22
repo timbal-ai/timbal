@@ -228,7 +228,8 @@ async def stream(client, canceller, run, model, parent, stop, replay, profile):
             if not text:
                 continue
             if not parts:
-                t["first"] = time.monotonic() - start
+                t["first_at"] = time.monotonic()
+                t["first"] = t["first_at"] - start
             parts.append(text)
             if text == run and "answer" not in t:
                 t["answer"] = time.monotonic() - start
@@ -402,7 +403,7 @@ async def run_wave(args, turn, parents, proc, control, upstream, clients, cancel
     if args.cancel_profile:
         keys += ["write", "dispatch", "unwind", "disconnect", "gc"]
     if args.ack_mode:
-        from ack_probe import intervals
+        from ack_probe import first_text_overlap, intervals
 
         for i, r in enumerate(results):
             stop = m["finished"][i] - r["cancel_finished"] if targets[i] else None
@@ -450,6 +451,10 @@ async def run_wave(args, turn, parents, proc, control, upstream, clients, cancel
     )
     if turn + 1 in args.profile_turn:
         wave["profile"] = m["profile"]
+    if args.ack_mode:
+        wave["overlap"] = first_text_overlap(
+            results, [steps for _, steps in m["ack_steps"]], ready="ready", sent="start"
+        )
     if args.cancel_profile:
         wave.update(
             checkpoints=phases,

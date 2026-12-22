@@ -3,7 +3,7 @@
 import asyncio
 from types import SimpleNamespace
 
-from ack_probe import Window
+from ack_probe import Window, first_text_overlap
 
 
 def context(status):
@@ -11,7 +11,29 @@ def context(status):
     return SimpleNamespace(root_span=lambda: root)
 
 
+def check_overlap():
+    firsts = [{"first_at": 1.0}, {"first_at": 2.0}]
+    # Exactly 500 ms never qualifies. A prior queue wait must not count.
+    fast = [{"ready": 0.1, "start": 2.0, "ack": 2.5}, {"ready": 2.6}]
+    assert first_text_overlap(firsts, [fast], ready="ready", sent="start") == {
+        "eligible": 0,
+        "firsts_after_eligible": 0,
+        "margin_ms": None,
+    }
+    # The earliest eligible request may belong to a different stream.
+    early = [{"ready": 0.1, "start": 0.2, "ack": 1.4}, {"ready": 1.5}]
+    late = [{"ready": 0.1, "start": 0.2, "ack": 2.1}, {"ready": 2.25}]
+    assert first_text_overlap(firsts, [late, early], ready="ready", sent="start") == {
+        "eligible": 2,
+        "firsts_after_eligible": 1,
+        "margin_ms": -500.0,
+    }
+    assert first_text_overlap(firsts, [late], ready="ready", sent="start")["margin_ms"] == 250.0
+
+
 async def check():
+    check_overlap()
+
     async def write(label, ctx, *, first=False):
         async with window.slot(ctx, first):
             order.append(label)

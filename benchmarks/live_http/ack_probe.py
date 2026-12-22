@@ -4,6 +4,9 @@ import asyncio
 import contextlib
 import time
 from collections import defaultdict
+from itertools import pairwise
+
+ADAPTIVE_THRESHOLD_S = 0.5
 
 
 class Window:
@@ -21,7 +24,7 @@ class Window:
         if self.mode == "adaptive":
             # Use only the previous completed HTTP request. Time in this queue
             # must not turn a fast peer into a slow peer for the next snapshot.
-            bypass = first or previous_s <= 0.5
+            bypass = first or previous_s <= ADAPTIVE_THRESHOLD_S
         if self.mode == "terminal" and not bypass:
             # Keep every intermediate checkpoint out of the wait queue.
             root = ctx.root_span()
@@ -131,7 +134,7 @@ def intervals(record, begin, end, stop):
         <= final["ack"]
         <= end
     )
-    assert all(prev["ack"] <= cur["ready"] for prev, cur in zip(logs, logs[1:], strict=False))
+    assert all(prev["ack"] <= cur["ready"] for prev, cur in pairwise(logs))
     values = dict(first_ack=logs[0]["ack"] - begin, terminal=final["ack"] - barrier)
     if stop is not None:
         assert stop <= barrier
@@ -147,3 +150,22 @@ def intervals(record, begin, end, stop):
         )
         assert abs(sum(v for k, v in values.items() if k not in ("first_ack", "terminal")) - (end - stop)) < 1e-5
     return values
+
+
+def first_text_overlap(results, histories, *, ready, sent):
+    """Bound when the adaptive policy can delay any request, ignoring occupancy."""
+    eligible = [
+        cur[ready]
+        for logs in histories
+        for prev, cur in pairwise(logs)
+        if prev["ack"] - prev[sent] > ADAPTIVE_THRESHOLD_S
+    ]
+    firsts = [r["first_at"] for r in results]
+    if not eligible:
+        return {"eligible": 0, "firsts_after_eligible": 0, "margin_ms": None}
+    earliest = min(eligible)
+    return {
+        "eligible": len(eligible),
+        "firsts_after_eligible": sum(t >= earliest for t in firsts),
+        "margin_ms": round((earliest - max(firsts)) * 1000, 3),
+    }

@@ -14,7 +14,7 @@ from uuid import uuid4
 
 import httpx
 import psutil
-from ack_probe import Window
+from ack_probe import Window, first_text_overlap
 from history_worker import history_agent
 from stress_history import MODELS, Fixture, stream
 
@@ -265,6 +265,7 @@ async def run(opts, folder):
                 mib=round(sum(x["size"] for k in ids for x in sink.history[k]) / 2**20, 3),
                 p95_ms={k: p95(v) for k, v in times.items()},
             )
+            row["overlap"] = first_text_overlap(results, [sink.history[k] for k in ids], ready="start", sent="sent")
             print(row, flush=True)  # noqa: T201
             row["samples_ms"] = {k: [round(1000 * v, 3) for v in vs] for k, vs in times.items()}
             groups.append(row)

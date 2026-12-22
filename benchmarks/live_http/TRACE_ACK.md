@@ -6,6 +6,9 @@ disconnect were fast. The stream stayed open while the server stored the
 cancelled state. Closing it before that acknowledgement would change what
 the client can infer about persistence.
 
+See the [first-token retest](#first-token-retest) for the later live worker
+and six matched pairs with simulated storage.
+
 ## The 9.78-second result
 
 The two paced workers with 15-second trace reuse had 192 cancellations.
@@ -131,13 +134,130 @@ runs could starve other queued writes. A production scheduler would
 need bounded waiting and coverage for retries, sustained load and
 shutdown under contention.
 
-## Limits of this comparison
+## First-token retest
 
-The original 9.78-second observation came from the live platform.
-The new scheduling comparisons used simulated storage. A separate
-16-conversation loopback smoke test checked the HTTP timing hooks and
-replay. Approval timed out before the new live pair could start.
-No additional platform runs were written by these experiments.
+**P2 — Keep the adaptive scheduler experimental.** Six matched pairs
+did not reproduce a consistent 43 ms first-token regression. The average
+difference was +2 ms. The new live worker had a slower first-token tail
+and faster closure of cancelled streams than the historical controls.
+All first tokens arrived before the queue could delay an upload in the
+same turn. Earlier turns could still affect the next one through memory
+retention, connection reuse or garbage collection.
+
+### Real platform
+
+The new worker ran 128 conversations for eight turns with live platform
+trace writes and deterministic OpenAI and Anthropic streams on loopback.
+It used a separate Uvicorn process, production retention of 300 seconds,
+12 KiB tool outputs, history deduplication, buffered upload pacing, a
+15-second trace socket timeout and fresh cancellation connections.
+
+The two control workers are the earlier 15-second paced trials from
+[trace connection reuse](TRACE_REUSE.md#real-platform). They used the
+same workload and trace settings, without the new acknowledgement probe.
+Automatic approval timed out before the fresh control launched. The
+historical comparison cannot separate scheduler effects from worker,
+network or instrumentation differences. Only the adaptive worker wrote
+new platform traces.
+
+Each column covers 1,024 jobs, 3,072 model requests and 96 cancellations.
+First text is the first nonempty text delta observed by the HTTP client.
+The first answer arrives after the two tools. Times are in milliseconds
+unless marked otherwise.
+
+| Metric | Earlier control 1 | Earlier control 2 | Adaptive |
+| --- | ---: | ---: | ---: |
+| First text p50 | 390 | 396 | 432 |
+| First text p95 | 616 | 576 | 752 |
+| First text p99 | 667 | 610 | 786 |
+| First text p95, turns 1–7 only | 580 | 542 | 559 |
+| First text p95, turn 8 | 648 | 617 | 790 |
+| First answer p95 | 1,779 | 1,755 | 2,019 |
+| Cancel to model disconnect p95 | 152 | 150 | 163 |
+| Cancel to final acknowledgement p95 | 9,940 | 3,069 | 1,985 |
+| Cancel to EOF p95 | 9,948 | 3,070 | 1,987 |
+| Worker peak RSS (MiB) | 602 | 624 | 616 |
+| RSS after 12 idle seconds (MiB) | 569 | 621 | 590 |
+| Trace connections opened | 128 | 128 | 110 |
+| Trace socket reuse | 95.05% | 95.25% | 95.84% |
+| Model TCP peers | 334 | 253 | 229 |
+| Total through drain (s) | 48.67 | 39.34 | 36.24 |
+
+All 52 adaptive observations at or above the overall first-text p95 were
+on turn eight. The first seven turns are shown only as a sensitivity check.
+The primary comparison retains all eight. During the eighth turn, the
+largest worker timer delay was 309 ms, against 181 and 162 ms in the two
+controls. The driver peaked at 31 ms in the adaptive run. The worker's
+longest full collection on that turn took 73 ms. The timer series places
+the 309 ms delay early in the turn, roughly 195–505 ms after the wave
+timer started. Its cause is unresolved. The estimate sums the worker's
+10 ms timer intervals and recorded delays.
+
+For each wave the probe compares the last first-text timestamp to the
+earliest time **any** request could be held back by adaptive admission.
+A follow-up only qualifies when its preceding PATCH took more than
+500 ms from dispatch to acknowledgement. Ignoring current occupancy
+gives a lower bound on when queuing can begin. All 1,024 first texts arrived
+before that point. The smallest margin was 844 ms across eight waves,
+and it was 1,423 ms in turn eight. Each wave drains before the next
+starts. This rules out direct blocking by the admission queue for
+these requests. It does not cover continuously overlapping arrivals.
+
+The platform applied all 2,644 PATCHes. All 96 cancellations waited for
+their final acknowledgement. Replay matched 81,728 events across 2,880
+pages for all 1,024 jobs. Independent readback after shutdown checked all
+96 cancelled traces and 26 successful ones for terminal state, both tool
+spans, three model calls and history markers. No trace or model sockets
+remained after the idle window.
+
+### Matched slow-storage repeats
+
+To retest the earlier 43 ms difference, six pairs of fresh processes
+ran the original slow fixture one worker at a time. Three pairs ran
+control first and three ran adaptive first. Each worker ran all eight
+turns. A partial control interrupted on its first turn was replaced
+before the first pair. The table shows first-text times in milliseconds.
+Each change subtracts the control p95 from the adaptive p95.
+
+| Pair | Order | Control p95 | Adaptive p95 | Change |
+| --- | --- | ---: | ---: | ---: |
+| 1 | Control first | 598.2 | 593.8 | -4.5 |
+| 2 | Adaptive first | 539.3 | 511.2 | -28.1 |
+| 3 | Adaptive first | 481.6 | 493.9 | +12.2 |
+| 4 | Control first | 514.2 | 511.2 | -2.9 |
+| 5 | Control first | 523.0 | 503.7 | -19.4 |
+| 6 | Adaptive first | 499.1 | 554.0 | +54.9 |
+
+The average paired difference was +2.0 ms. An approximate 95% paired
+t interval for the mean difference was -28.8 to +32.9 ms. The six pairs are
+the units of comparison. Requests in a turn share one event loop, and
+a single slow wave can move the pooled p95. The interval assumes
+independent, roughly normal paired differences. Six pairs give limited
+precision and cannot establish equivalent performance.
+
+| Pooled requests | Control | Adaptive |
+| --- | ---: | ---: |
+| First text p50 (ms) | 336.0 | 328.4 |
+| First text p95 (ms) | 522.7 | 528.6 |
+| First text p99 (ms) | 598.6 | 594.9 |
+| Model disconnect p95 (ms) | 32.3 | 31.8 |
+| Cancel to EOF p95 (s) | 9.40 | 6.15 |
+| Successful EOF p95 (s) | 10.25 | 10.50 |
+| Mean worker peak RSS (MiB) | 703.2 | 692.4 |
+
+Omitting each pair in turn moved the pooled first-text p95 difference
+between -3.7 and +15.8 ms. Every worker reached 128 simultaneous model
+streams. All 12,288 final snapshots passed the content and ordering
+checks, including 1,152 cancellations. Across all six adaptive trials,
+all 6,144 streams delivered their first text before any upload could
+queue in that wave. The simulation includes the driver and model
+fixtures in the same process, so its absolute timings and RSS are
+specific to that harness.
+
+The [retest results](results/trace-first-text.json) include per-turn
+platform data and per-pair results. To reproduce the matched repeats,
+run only the first slow fixture command below in the listed order,
+with one fresh output path per process.
 
 ## How the experiment works
 
