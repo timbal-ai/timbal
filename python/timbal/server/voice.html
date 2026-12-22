@@ -141,7 +141,8 @@
     min-width: 0;
     word-break: break-word;
   }
-  .panel select {
+  .panel select,
+  .live-voice-slot select {
     width: 100%;
     min-width: 0;
     font: inherit;
@@ -154,7 +155,8 @@
     outline: none;
     cursor: pointer;
   }
-  .panel select:focus {
+  .panel select:focus,
+  .live-voice-slot select:focus {
     border-color: var(--primary);
     box-shadow: 0 0 0 3px rgba(0,0,0,.07);
   }
@@ -170,9 +172,11 @@
     accent-color: var(--primary);
     cursor: pointer;
   }
+  .live-voice-slot input,
   .panel input[type="text"],
   .panel input[type="password"],
-  .panel input[type="number"] {
+  .panel input[type="number"],
+  .panel textarea {
     width: 100%;
     min-width: 0;
     font: inherit;
@@ -184,15 +188,19 @@
     padding: 0.5rem 0.65rem;
     outline: none;
   }
+  .panel textarea { resize: vertical; min-height: 4.5rem; line-height: 1.35; }
+  .live-voice-slot input:focus,
   .panel input[type="text"]:focus,
   .panel input[type="password"]:focus,
-  .panel input[type="number"]:focus {
+  .panel input[type="number"]:focus,
+  .panel textarea:focus {
     border-color: var(--primary);
     box-shadow: 0 0 0 3px rgba(0,0,0,.07);
   }
   .panel input[type="text"]:disabled,
   .panel input[type="password"]:disabled,
-  .panel input[type="number"]:disabled {
+  .panel input[type="number"]:disabled,
+  .panel textarea:disabled {
     color: var(--text-muted);
     background: var(--bg);
     border-color: var(--border);
@@ -253,7 +261,7 @@
     .shell { max-height: none; height: auto; }
     .layout { flex-direction: column; overflow: visible; }
     .panel { flex: none; width: auto; overflow: visible; }
-    .card { order: -1; min-height: 60dvh; }
+    .layout .card { order: -1; min-height: 60dvh; }
     .panel-note { margin-top: 0; }
   }
   /* The session panel's natural height overflows a laptop screen, and a
@@ -475,6 +483,7 @@
   .msg.status {
     margin: 0.35rem auto 0.65rem;
     max-width: 90%;
+    overflow-wrap: anywhere;
     text-align: center;
     color: var(--text-muted);
     font-size: 0.75rem;
@@ -484,6 +493,7 @@
     background: rgba(0, 0, 0, 0.03);
     border: 1px solid var(--border);
   }
+  .msg.status a { color: var(--primary); font-style: normal; }
 
   .msg { margin-bottom: 0.65rem; max-width: 90%; }
   .msg.user {
@@ -570,6 +580,23 @@
     align-items: flex-start;
     justify-content: space-between;
     gap: 0.65rem;
+  }
+  .live-voice-slot:empty { display: none; }
+  .live-voice-slot {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    gap: 0.5rem;
+    flex: 1 1 10rem;
+    min-width: 0;
+  }
+  .live-voice-slot select { height: 2.5rem; }
+  .foot-row--top:has(#live-voice-select) {
+    flex-wrap: wrap;
+    align-items: flex-end;
+  }
+  .foot-row--top:has(#live-voice-select) .foot-status {
+    flex-basis: 100%;
+    overflow-wrap: anywhere;
   }
   .foot-status {
     display: flex;
@@ -778,7 +805,7 @@
 
     <main id="card" class="card">
       <div class="transcript-wrap">
-        <div id="voice-empty">
+        <div id="voice-empty" hidden>
           <p class="empty-title">Listening</p>
           <p class="empty-sub">Speak normally. Transcripts, tool calls, and replies show up here.</p>
         </div>
@@ -793,6 +820,7 @@
               <span id="foot-status-detail" class="foot-status-detail">Connecting…</span>
             </div>
           </div>
+          <div class="live-voice-slot"></div>
           <div class="foot-actions">
             <button type="button" id="btn-reconnect" class="primary">Reload page</button>
             <button type="button" id="btn-session" class="btn-session" data-mode="start" aria-label="Start session" title="Start a new voice session">
@@ -809,7 +837,7 @@
       <div class="mic-row">
         <label class="field">
           <span class="field-label">Microphone</span>
-          <select id="mic-select" aria-label="Microphone"><option value="">Loading devices…</option></select>
+          <select id="mic-select" aria-label="Microphone"><option value="">Default microphone</option></select>
         </label>
         <div id="mic-viz" class="mic-viz" aria-hidden="true">
           <div class="mic-bar"></div><div class="mic-bar"></div><div class="mic-bar"></div><div class="mic-bar"></div><div class="mic-bar"></div>
@@ -840,6 +868,14 @@
                 <option value="browser">Browser</option>
                 <option value="rnnoise">RNNoise</option>
                 <option value="off">Off</option>
+              </select>
+            </label>
+            <label class="field">
+              <span class="field-label">Pipeline</span>
+              <select id="pipeline-select" aria-label="Voice pipeline" title="Cascaded: STT → Agent → TTS. GPT-Live: OpenAI full-duplex voice model, your Agent answers its delegations (needs OPENAI_API_KEY on the server). Applied on the next Start.">
+                <option value="">Server default</option>
+                <option value="cascaded">Cascaded (STT → Agent → TTS)</option>
+                <option value="live">GPT-Live (full duplex)</option>
               </select>
             </label>
             <label class="field">
@@ -883,7 +919,7 @@
             <label class="field">
               <span class="field-label">Language</span>
               <input type="text" id="language-input" aria-label="Language" placeholder="auto" data-vc="language"
-                     title="ISO code passed to STT and TTS (en, es, ar…). Empty = server default; the agent's default is provider auto-detect.">
+                     title="ISO code passed to STT and TTS (en, es, ar…). Empty = server default; the agent's default is provider auto-detect. GPT-Live has its own Language picker below.">
             </label>
             <label class="field">
               <span class="field-label">Voice ID</span>
@@ -891,6 +927,177 @@
                      title="Provider voice id for TTS (OpenAI: coral, alloy, marin, cedar…). For Deepgram, enter a full Aura voice model id and leave TTS model at Server default. Applied on the next Start.">
             </label>
           </div>
+        </section>
+        <section class="panel-section" id="live-section" aria-label="GPT-Live">
+          <h3 class="panel-section-title">GPT-Live</h3>
+          <div class="panel-grid">
+            <label class="field field-wide">
+              <span class="field-label" id="live-voice-label">GPT-Live voice</span>
+              <!-- API names: https://developers.openai.com/api/reference/resources/live/methods/create/
+                   Accents: https://developers.openai.com/api/docs/guides/live-conversations#voice-options -->
+              <select id="live-voice-select" aria-label="GPT-Live voice"
+                      title="audio.output.voice — fixed for the session (change = next Start). A voice carries an accent: pick one that matches the language (Spanish from Spain: Senda / Lino). The language itself is set by the prompt, not the voice.">
+                <option value="">Server default</option>
+                <optgroup label="Spanish · Spain">
+                  <option value="senda">Senda · feminine</option>
+                  <option value="lino">Lino · masculine</option>
+                </optgroup>
+                <optgroup label="Spanish · Mexico">
+                  <option value="luciernaga">Luciérnaga · feminine</option>
+                  <option value="destello">Destello · masculine</option>
+                </optgroup>
+                <optgroup label="Spanish · Argentina">
+                  <option value="calandria">Calandria · feminine</option>
+                  <option value="compas">Compás · masculine</option>
+                  <option value="hornero">Hornero · masculine</option>
+                </optgroup>
+                <optgroup label="English · North American">
+                  <option value="gleam">Gleam · feminine</option>
+                  <option value="meridian">Meridian · masculine</option>
+                </optgroup>
+                <optgroup label="English · Southern U.S.">
+                  <option value="delta">Delta · feminine</option>
+                  <option value="cinder">Cinder · masculine</option>
+                </optgroup>
+                <optgroup label="English · British">
+                  <option value="halo">Halo · feminine</option>
+                  <option value="vesper">Vesper · masculine</option>
+                </optgroup>
+                <optgroup label="English · Irish">
+                  <option value="willow">Willow · feminine</option>
+                  <option value="stone">Stone · masculine</option>
+                </optgroup>
+                <optgroup label="English · Australian">
+                  <option value="pearl">Pearl · feminine</option>
+                  <option value="quartz">Quartz · feminine</option>
+                  <option value="ripple">Ripple · masculine</option>
+                </optgroup>
+                <optgroup label="English · Filipino">
+                  <option value="beacon">Beacon · masculine</option>
+                </optgroup>
+                <optgroup label="English · Indian">
+                  <option value="aabha">Aabha · feminine</option>
+                </optgroup>
+                <optgroup label="Arabic · Egyptian">
+                  <option value="yomna">Yomna · feminine</option>
+                  <option value="nader">Nader · masculine</option>
+                </optgroup>
+                <optgroup label="French">
+                  <option value="brise">Brise · feminine</option>
+                  <option value="sillage">Sillage · masculine</option>
+                </optgroup>
+                <optgroup label="German">
+                  <option value="nuri">Nuri · feminine</option>
+                  <option value="juni">Juni · feminine</option>
+                  <option value="flitz">Flitz · masculine</option>
+                </optgroup>
+                <optgroup label="Hindi">
+                  <option value="nira">Nira · feminine</option>
+                </optgroup>
+                <optgroup label="Japanese">
+                  <option value="harema">Harema · feminine</option>
+                  <option value="shida">Shida · masculine</option>
+                </optgroup>
+                <optgroup label="Korean">
+                  <option value="noeul">Noeul · feminine</option>
+                  <option value="sandeul">Sandeul · masculine</option>
+                </optgroup>
+                <optgroup label="Mandarin Chinese">
+                  <option value="bailin">Bailin · feminine</option>
+                  <option value="tanyang">Tanyang · masculine</option>
+                </optgroup>
+                <optgroup label="Portuguese · Brazilian">
+                  <option value="bossa">Bossa · feminine</option>
+                  <option value="tempo">Tempo · masculine</option>
+                </optgroup>
+                <optgroup label="Turkish">
+                  <option value="yaz">Yaz · feminine</option>
+                  <option value="orkun">Orkun · masculine</option>
+                </optgroup>
+                <optgroup label="General">
+                  <option value="marin">Marin</option>
+                  <option value="cedar">Cedar</option>
+                  <option value="alloy">Alloy</option>
+                  <option value="ash">Ash</option>
+                  <option value="ballad">Ballad</option>
+                  <option value="coral">Coral</option>
+                  <option value="echo">Echo</option>
+                  <option value="sage">Sage</option>
+                  <option value="shimmer">Shimmer</option>
+                  <option value="verse">Verse</option>
+                </optgroup>
+                <option value="custom">Custom voice…</option>
+              </select>
+            </label>
+            <label class="field">
+              <span class="field-label">Language</span>
+              <select id="live-language-select" aria-label="GPT-Live language"
+                      title="Becomes a prompt rule ('Speak Spanish unless the user asks to switch', plus the variety for a regional pick) and the opener is spoken in it — GPT-Live has no language parameter. Auto = the model follows the caller.">
+                <option value="">Server default</option>
+                <option value="follow">Auto (follow the caller)</option>
+                <option value="en">English</option>
+                <option value="en-US">English · United States</option>
+                <option value="en-GB">English · United Kingdom</option>
+                <option value="es">Spanish</option>
+                <option value="es-ES">Spanish · Spain</option>
+                <option value="es-MX">Spanish · Mexico</option>
+                <option value="es-AR">Spanish · Argentina</option>
+                <option value="es-419">Spanish · Latin America</option>
+                <option value="pt-BR">Portuguese · Brazil</option>
+                <option value="pt-PT">Portuguese · Portugal</option>
+                <option value="ca">Catalan</option>
+                <option value="pt">Portuguese</option>
+                <option value="fr">French</option>
+                <option value="de">German</option>
+                <option value="it">Italian</option>
+                <option value="nl">Dutch</option>
+                <option value="pl">Polish</option>
+                <option value="sv">Swedish</option>
+                <option value="da">Danish</option>
+                <option value="no">Norwegian</option>
+                <option value="fi">Finnish</option>
+                <option value="el">Greek</option>
+                <option value="cs">Czech</option>
+                <option value="ro">Romanian</option>
+                <option value="hu">Hungarian</option>
+                <option value="tr">Turkish</option>
+                <option value="ru">Russian</option>
+                <option value="uk">Ukrainian</option>
+                <option value="ar">Arabic</option>
+                <option value="he">Hebrew</option>
+                <option value="hi">Hindi</option>
+                <option value="id">Indonesian</option>
+                <option value="tl">Filipino</option>
+                <option value="vi">Vietnamese</option>
+                <option value="th">Thai</option>
+                <option value="ja">Japanese</option>
+                <option value="ko">Korean</option>
+                <option value="zh">Chinese</option>
+              </select>
+            </label>
+            <label class="field">
+              <span class="field-label">Reply timing</span>
+              <select id="live-eagerness-select" aria-label="GPT-Live speech eagerness" data-vc="live_speech_eagerness"
+                      title="session.speech_eagerness — how readily the model starts a reply in a pause. Low gives the caller more time to finish a thought; High answers sooner and may cut in on a pause. Fixed for the session.">
+                <option value="">Server default (medium)</option>
+                <option value="low">Low · patient</option>
+                <option value="medium">Medium</option>
+                <option value="high">High · quick</option>
+              </select>
+            </label>
+            <label class="field field-wide" id="live-voice-custom-field" hidden>
+              <span class="field-label">Custom voice</span>
+              <input type="text" id="live-voice-custom-input" aria-label="Custom GPT-Live voice" placeholder="saved voice id (voice_…)"
+                     title="A voice saved in your OpenAI organization, by its id (voice_…): sent as audio.output.voice {id}. Anything else is sent verbatim as a name. A voice this API key can't use fails the session start — the error shows in the transcript.">
+            </label>
+            <label class="field field-wide">
+              <span class="field-label">Voice-model instructions</span>
+              <textarea id="live-instructions-input" rows="4" aria-label="GPT-Live instructions" data-vc="live_instructions"
+                        placeholder="Server default: role, backchannel / interruption policy, and a delegation policy listing your agent's tools."
+                        title="session.instructions for the voice model (≤16k tokens): personality, pace, backchannels, when to delegate. Keep procedures in the Agent's own system prompt — this is the mouth, the Agent is the brain. Write it in the language you want spoken. Replaces the server default; the Language rule is appended either way."></textarea>
+            </label>
+          </div>
+          <p class="panel-note" id="live-hint">GPT-Live has no speed, temperature or language parameter — pace and language are prompt rules, and the accent comes from the voice. Voice, reply timing and instructions are fixed at session start; the opener goes with it. On the WebSocket transport a GPT-Live session captures and plays at 24 kHz (its native rate) with the browser's noise suppression.</p>
         </section>
         <section class="panel-section" aria-label="Turn taking">
           <h3 class="panel-section-title">Turn taking</h3>
@@ -1162,6 +1369,13 @@
 <script type="application/json" id="timbal-voice-runnable-meta">__TIMBAL_VOICE_RUNNABLE_META_JSON__</script>
 <script>
 const SAMPLE_RATE = 16000;
+// GPT-Live's native rate. The WebSocket transport sends what the context
+// captures and plays at the same rate, so a live session at 16 kHz sounds dull.
+const LIVE_SAMPLE_RATE = 24000;
+/** Capture rate for the next session: 24 kHz when GPT-Live is picked, else 16 kHz. */
+function captureRate() {
+  return nextCallIsLive() ? LIVE_SAMPLE_RATE : SAMPLE_RATE;
+}
 // Flux wants ~80ms frames; Nova/Scribe are fine at the same cadence.
 const CHUNK_MS = 80;
 
@@ -1202,11 +1416,10 @@ tdSelect.onchange = () => {
 };
 
 // --- Voice-config overrides -------------------------------------------------
-// Every control below maps onto a VoiceConfig key the server lets a client
-// set (CLIENT_SETTABLE_VOICE_FIELDS). They are sent in the session hello and
-// applied on the next Start; '' / empty always means "defer to the server's
-// voice_config", never "clear it" — the one exception is the explicit 'off'
-// option on nested blocks, which sends '' so the server drops its default.
+// These controls map onto VoiceConfig keys the server lets a client set.
+// They are sent in the session hello and applied on the next Start.
+// Empty means "defer to the server's voice_config", never "clear it" — except
+// for the explicit 'off' option on nested blocks, which sends '' to clear it.
 
 /** Restore an input/select from localStorage under `key` and save it on every change (`onChange` runs after each save). */
 function persist(el, key, onChange) {
@@ -1436,6 +1649,7 @@ function declaredLabel(v) {
 }
 function applyDeclaredVoiceConfig(vc) {
   declaredVoiceConfig = vc && typeof vc === 'object' ? { ...vc } : null;
+  syncPipelineFields();
   // A bare string is the agent's shorthand for {text: …}; '' declares silence.
   for (const k of ['greeting', 'outbound_greeting']) {
     if (declaredVoiceConfig && typeof declaredVoiceConfig[k] === 'string') {
@@ -1546,6 +1760,79 @@ transportSelect.onchange = () => {
   syncNsForTransport();
 };
 syncNsForTransport();
+
+const pipelineSelect = document.getElementById('pipeline-select');
+const PIPELINE_STORAGE_KEY = 'timbal-voice-pipeline';
+pipelineSelect.value = localStorage.getItem(PIPELINE_STORAGE_KEY) || '';
+function nextCallIsLive() {
+  return (pipelineSelect.value || declaredVoiceConfig?.pipeline) === 'live';
+}
+// What the *server* said it built (session_started.pipeline). The dropdown is
+// only a request: "Server default" resolves to whatever the agent's
+// voice_config says, and live falls back to cascaded on an unsupported audio
+// format. Transcript/caption behaviour must follow the answer, not the ask.
+let sessionPipeline = null;
+function isLivePipeline() {
+  return sessionPipeline === null ? nextCallIsLive() : sessionPipeline === 'live';
+}
+/** GPT-Live owns STT, TTS and turn-taking: grey out the cascaded-only knobs,
+ *  and the GPT-Live knobs when the cascaded pipeline is selected. */
+function syncPipelineFields() {
+  const live = nextCallIsLive();
+  // Keep one picker (including its saved selection and custom ID) across pipeline and target changes.
+  const host = document.querySelector(live ? '.live-voice-slot' : '#live-section .panel-grid');
+  const voiceField = liveVoiceSelect.closest('.field');
+  if (voiceField.parentElement !== host) host.prepend(voiceField, liveVoiceCustomField);
+  const voice = declaredVoiceConfig?.live_voice;
+  const label = typeof voice === 'string' && voice.startsWith('voice_') ? 'saved voice' : voice;
+  liveVoiceSelect.options[0].textContent = label ? `Server default · ${label}` : 'Server default';
+  const language = declaredVoiceConfig?.reply_language || declaredVoiceConfig?.language;
+  liveLanguageSelect.options[0].textContent = language ? `Server default · ${language}` : 'Server default';
+  for (const id of ['stt-select', 'stt-model-input', 'td-select', 'tts-select', 'tts-model-select', 'vad-select', 'voice-input',
+                    'language-input', 'stt-extra-input', 'tts-extra-input', 'turn-timeout', 'turn-fallback-select', 'turn-fallback-text']) {
+    const el = document.getElementById(id);
+    if (!el) continue;
+    el.disabled = live || (id === 'tts-model-select' && el.options.length === 1)
+      || (id === 'turn-fallback-text' && turnFallbackSelect.value !== 'custom');
+    const field = el.closest('.field');
+    if (field) field.style.opacity = live ? '0.45' : '';
+  }
+  // "Server default" pipeline is cascaded unless the agent's voice_config
+  // says otherwise — only an explicit cascaded pick greys GPT-Live out.
+  const cascaded = pipelineSelect.value === 'cascaded';
+  for (const id of ['live-voice-select', 'live-voice-custom-input', 'live-language-select', 'live-eagerness-select', 'live-instructions-input']) {
+    const el = document.getElementById(id);
+    el.disabled = cascaded;
+    const field = el.closest('.field');
+    if (field) field.style.opacity = cascaded ? '0.45' : '';
+  }
+  const fillerSection = document.getElementById('filler-select')?.closest('.panel-section');
+  if (fillerSection) fillerSection.style.opacity = live ? '0.45' : '';
+}
+const liveVoiceSelect = document.getElementById('live-voice-select');
+const liveVoiceCustomInput = document.getElementById('live-voice-custom-input');
+const liveVoiceCustomField = document.getElementById('live-voice-custom-field');
+const liveLanguageSelect = document.getElementById('live-language-select');
+const liveInstructionsInput = document.getElementById('live-instructions-input');
+const liveEagernessSelect = document.getElementById('live-eagerness-select');
+function syncLiveVoiceCustom() {
+  liveVoiceCustomField.hidden = liveVoiceSelect.value !== 'custom';
+}
+persist(liveVoiceSelect, 'timbal-voice-live-voice', syncLiveVoiceCustom);
+persist(liveVoiceCustomInput, 'timbal-voice-live-voice-custom');
+persist(liveLanguageSelect, 'timbal-voice-live-language');
+persist(liveEagernessSelect, 'timbal-voice-live-eagerness');
+persist(liveInstructionsInput, 'timbal-voice-live-instructions');
+syncLiveVoiceCustom();
+/** The voice name that goes on the wire, or '' for the server default. */
+function liveVoiceValue() {
+  if (liveVoiceSelect.value === 'custom') return liveVoiceCustomInput.value.trim();
+  return liveVoiceSelect.value;
+}
+pipelineSelect.onchange = () => {
+  localStorage.setItem(PIPELINE_STORAGE_KEY, pipelineSelect.value);
+  syncPipelineFields();
+};
 
 const sttSelect = document.getElementById('stt-select');
 const STT_STORAGE_KEY = 'timbal-voice-stt-provider';
@@ -1733,6 +2020,7 @@ async function buildWsConnect() {
   return {
     url: `${wsBase}/${path}?rev=${encodeURIComponent(v.rev)}&ticket=${encodeURIComponent(ticket)}`,
     protocols: ['timbal.v1'],
+    runsUrl: studioRunsUrl(v),
   };
 }
 
@@ -1891,6 +2179,7 @@ async function startThinkingSound() {
 
 function setSessionButton(mode) {
   const start = mode === 'start';
+  document.getElementById('live-voice-label').textContent = start ? 'GPT-Live voice' : 'GPT-Live voice · next call';
   btnSession.dataset.mode = start ? 'start' : 'stop';
   btnSession.disabled = false;
   btnSession.setAttribute('aria-label', start ? 'Start session' : 'End session');
@@ -1958,6 +2247,8 @@ function applyMeta(meta) {
 }
 
 let ws, audioCtx, micStream, worklet, analyser, currentSource, meterRAF;
+let lkMicTrack = null;
+let lkTrackNs = null; // livekit-client `Track` namespace, set once the module is imported
 /** WebRTC transport state: the peer connection and the element playing the server's TTS track. */
 let pc = null, remoteAudioEl = null, lkRoom = null;
 let lkTranscriptChunks = null;
@@ -2081,6 +2372,28 @@ function log(cls, text) {
   transcriptEl.scrollTop = transcriptEl.scrollHeight;
   updateEmptyState();
   return d;
+}
+
+// Capture the dialed project, never the editable form or a link supplied by
+// the agent. A local/custom target may not store traces in Timbal Studio.
+let sessionRunsUrl = null;
+function studioRunsUrl(platform) {
+  if (!platform) return null;
+  const { api, org, project } = platform;
+  const origin = api === 'https://api.timbal.ai' ? 'https://app.timbal.ai'
+    : api === 'https://api.dev.timbal.ai' ? 'https://sandbox.timbal.ai' : null;
+  if (!origin || !org || !project) return null;
+  return `${origin}/org/${encodeURIComponent(org)}/project/${encodeURIComponent(project)}/studio/runs`;
+}
+
+function replaceLastUserText(text) {
+  const users = transcriptEl.querySelectorAll('.msg.user');
+  const last = users[users.length - 1];
+  if (!last) return false;
+  last.textContent = text;
+  transcriptEl.scrollTop = transcriptEl.scrollHeight;
+  updateEmptyState();
+  return true;
 }
 
 let partialEl = null;
@@ -2260,11 +2573,19 @@ async function startMic(deviceId) {
   if (currentSource) { currentSource.disconnect(); currentSource = null; }
   if (worklet) { worklet.disconnect(); worklet = null; }
   if (analyser) { analyser.disconnect(); analyser = null; }
+  // The published clone is left running: a mid-session mic change swaps it
+  // on the sender first (micSelect.onchange), then stops it. Stopping it here
+  // would leave LiveKit/WebRTC publishing an ended track = silence upstream.
+  const prevLkMicTrack = lkMicTrack;
+  lkMicTrack = null;
   if (micStream) { micStream.getTracks().forEach(t => t.stop()); micStream = null; }
 
   // WebRTC ships the raw getUserMedia track; RNNoise lives in the worklet
   // and would be silently bypassed — force the browser suppressor instead.
-  const nsMode = isRtcLikeTransport() ? 'browser' : nsSelect.value;
+  // GPT-Live over WebSocket too: the RNNoise graph only produces 16 kHz, and
+  // a live session runs at 24 kHz.
+  const liveCapture = captureRate() === LIVE_SAMPLE_RATE;
+  const nsMode = isRtcLikeTransport() || (liveCapture && nsSelect.value === 'rnnoise') ? 'browser' : nsSelect.value;
   let useRnnoise = nsMode === 'rnnoise';
   if (useRnnoise && rnnoiseAssets === null) {
     try {
@@ -2286,21 +2607,26 @@ async function startMic(deviceId) {
       // mode or as the fallback when RNNoise assets failed to load.
       noiseSuppression: nsMode === 'browser' || (nsMode === 'rnnoise' && !useRnnoise),
       autoGainControl: true,
-      sampleRate: useRnnoise ? RNNOISE_RATE : SAMPLE_RATE,
+      sampleRate: useRnnoise ? RNNOISE_RATE : captureRate(),
       ...(deviceId ? { deviceId: { exact: deviceId } } : {}),
     }
   };
   micStream = await navigator.mediaDevices.getUserMedia(constraints);
+  // Clone before the original hits the Web Audio graph. Chrome mutes a
+  // MediaStreamTrack for WebRTC if that same track is already a MediaStreamSource.
+  if (isRtcLikeTransport()) {
+    lkMicTrack = micStream.getAudioTracks()[0].clone();
+  }
 
   if (!audioCtx) {
-    audioCtx = new AudioContext({ sampleRate: useRnnoise ? RNNOISE_RATE : SAMPLE_RATE });
+    audioCtx = new AudioContext({ sampleRate: useRnnoise ? RNNOISE_RATE : captureRate() });
     if (useRnnoise && Math.round(audioCtx.sampleRate) !== RNNOISE_RATE) {
       // Decimating a non-48k context by 3 would yield a wire rate the STT
       // provider rejects (e.g. 44100/3 = 14700). Rebuild the plain graph and
       // restore the browser suppressor for this session.
       console.warn(`RNNoise needs a 48 kHz AudioContext; got ${audioCtx.sampleRate} — falling back to browser noise suppression.`);
       await audioCtx.close();
-      audioCtx = new AudioContext({ sampleRate: SAMPLE_RATE });
+      audioCtx = new AudioContext({ sampleRate: captureRate() });
       useRnnoise = false;
       try { await micStream.getAudioTracks()[0].applyConstraints({ noiseSuppression: true }); } catch (_) {}
     }
@@ -2361,15 +2687,25 @@ async function startMic(deviceId) {
   } catch (_) { /* autoplay policy may block until user gesture */ }
 
   await populateDevices();
+  return prevLkMicTrack;
 }
 
 micSelect.onchange = () => {
   if (ws && ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({type: 'mic_change'}));
-  void startMic(micSelect.value).then(() => {
-    // On WebRTC the pc holds the (now stopped) old track — swap in the new one.
-    const track = micStream?.getAudioTracks()[0];
-    const sender = pc?.getSenders?.().find((s) => s.track?.kind === 'audio');
-    if (sender && track) void sender.replaceTrack(track);
+  void startMic(micSelect.value).then(async (prev) => {
+    // The transport still holds the previous track — swap in the new one
+    // before stopping it, on whichever peer is live. Before this, LiveKit
+    // kept publishing the stopped track: opener audible, then silence upstream.
+    const track = lkMicTrack || micStream?.getAudioTracks()[0];
+    try {
+      const sender = pc?.getSenders?.().find((s) => s.track?.kind === 'audio');
+      if (sender && track) await sender.replaceTrack(track);
+      const lkTrack = lkTrackNs && lkRoom?.localParticipant?.getTrackPublication?.(lkTrackNs.Source.Microphone)?.track;
+      if (lkTrack && track) await lkTrack.replaceTrack(track, true);
+    } catch (err) {
+      console.warn('mic swap on the live transport failed', err);
+    }
+    if (prev) { try { prev.stop(); } catch (_) {} }
   });
 };
 
@@ -2444,11 +2780,12 @@ async function endSession({ userInitiated = false, silent = false } = {}) {
   lkTranscriptChunks = null;
   lkChunks = {};
   if (remoteAudioEl) {
-    try { remoteAudioEl.pause(); remoteAudioEl.srcObject = null; } catch (_) {}
+    try { remoteAudioEl.pause(); remoteAudioEl.srcObject = null; remoteAudioEl.remove(); } catch (_) {}
     remoteAudioEl = null;
   }
   if (worklet) { try { worklet.disconnect(); } catch (_) {} worklet = null; }
   if (currentSource) { try { currentSource.disconnect(); } catch (_) {} currentSource = null; }
+  if (lkMicTrack) { try { lkMicTrack.stop(); } catch (_) {} lkMicTrack = null; }
   if (micStream) { micStream.getTracks().forEach(t => t.stop()); micStream = null; }
   if (audioCtx) {
     try { await audioCtx.close(); } catch (_) {}
@@ -2473,6 +2810,11 @@ async function startSession() {
   sessionBusy = true;
   btnSession.disabled = true;
   try {
+    // Unlock autoplay on the click, before spawn/warmup burns the gesture.
+    try {
+      const beep = new Audio('data:audio/wav;base64,UklGRiQAAABXQVZFZm10IBAAAAABAAEAESsAACJWAAACABAAZGF0YQAAAAA=');
+      await beep.play();
+    } catch (_) {}
     // Always a fresh session: tear down mic/WS/graph, then open a new one.
     await endSession({ userInitiated: false, silent: true });
     userEndedSession = false;
@@ -2498,13 +2840,28 @@ btnSession.onclick = () => {
 /** Config keys shared by the WS hello and the RTC offer body. */
 function sessionConfigPayload() {
   const cfg = {};
+  if (pipelineSelect.value) cfg.pipeline = pipelineSelect.value;
   if (tdSelect.value) cfg.turn_detector = tdSelect.value;
   if (sttSelect.value) cfg.stt_provider = sttSelect.value;
   if (ttsSelect.value) cfg.tts_provider = ttsSelect.value;
   if (ttsModelSelect.value) cfg.tts_model = ttsModelSelect.value;
   if (sttModelInput.value.trim()) cfg.stt_model = sttModelInput.value.trim();
-  if (languageInput.value.trim()) cfg.language = languageInput.value.trim();
+  const language = languageInput.value.trim();
+  if (language && !nextCallIsLive()) {
+    // Without target metadata the server may still choose live. Don't let a
+    // saved STT hint pin its replies when the live picker says "Server default".
+    if (pipelineSelect.value || declaredVoiceConfig?.pipeline) cfg.language = language;
+    else cfg.cascaded_language = language;
+  }
   if (voiceInput.value.trim()) cfg.voice = voiceInput.value.trim();
+  if (pipelineSelect.value !== 'cascaded') {
+    // Even an explicit live request may fall back to cascaded. Only the live
+    // pipeline should see this reply policy (a language tag or "follow").
+    if (liveLanguageSelect.value) cfg.live_language = liveLanguageSelect.value;
+    if (liveVoiceValue()) cfg.live_voice = liveVoiceValue();
+    if (liveEagernessSelect.value) cfg.live_speech_eagerness = liveEagernessSelect.value;
+    if (liveInstructionsInput.value.trim()) cfg.live_instructions = liveInstructionsInput.value.trim();
+  }
   const sttExtra = jsonObjectOrNull(sttExtraInput);
   if (sttExtra) cfg.stt_extra = sttExtra;
   const ttsExtra = jsonObjectOrNull(ttsExtraInput);
@@ -2552,7 +2909,8 @@ function sessionConfigPayload() {
 }
 
 /** Fresh-session UI/playback state, shared by both transports. */
-function resetSessionUi() {
+function resetSessionUi(runsUrl = null) {
+  sessionRunsUrl = runsUrl;
   transcriptEl.innerHTML = '';
   window._assistantEl = null;
   window._lastAssistantEl = null;
@@ -2565,6 +2923,7 @@ function resetSessionUi() {
   suppressAssistantAudio = false;
   stopAssistantAudio();
   sessionReady = false;
+  sessionPipeline = null; // back to the dropdown until session_started answers
 }
 
 async function start() {
@@ -2591,15 +2950,18 @@ async function start() {
   const preferred = pickPreferredMic(mics);
   const activeId = micStream?.getAudioTracks()[0]?.getSettings().deviceId;
   if (preferred && preferred !== activeId) {
-    await startMic(preferred);
+    // Nothing published yet — the first clone can just go.
+    const prev = await startMic(preferred);
+    if (prev) { try { prev.stop(); } catch (_) {} }
     if (gen !== startGen) return;
     await populateDevices();
   }
 
   if (transportSelect.value === 'livekit') {
     let dial;
-    if (targetMode() === 'platform') {
-      dial = await mintPlatformLivekitDial();
+    const pv = targetMode() === 'platform' ? platformValues() : null;
+    if (pv) {
+      dial = await mintPlatformLivekitDial(pv);
       if (gen !== startGen) return;
     } else {
       dial = spawned?.livekit;
@@ -2607,7 +2969,7 @@ async function start() {
         throw new Error('Launcher did not return a LiveKit dial (url/token). Put LIVEKIT_API_KEY / LIVEKIT_API_SECRET / TIMBAL_LIVEKIT_URL in the .env next to where you launched the playground (or the agent .env).');
       }
     }
-    await startLivekit(gen, dial);
+    await startLivekit(gen, dial, studioRunsUrl(pv));
     return;
   }
 
@@ -2655,7 +3017,7 @@ async function start() {
     const sr = rnnoiseCtxActive ? Math.round(ctxRate / 3) : ctxRate;
     sessionSampleRate = sr;
     ws.send(JSON.stringify({ sample_rate: sr, ...sessionConfigPayload() }));
-    resetSessionUi();
+    resetSessionUi(dial.runsUrl);
     setConn('live', 'Starting…', 'Loading STT / turn models (first session can take a few seconds)…');
     if (playbackAckTimer) clearInterval(playbackAckTimer);
     playbackAckTimer = setInterval(() => sendPlaybackAck(false), PLAYBACK_ACK_INTERVAL_MS);
@@ -2733,11 +3095,15 @@ function handleServerMessage(msg) {
   switch (msg.type) {
       case 'session_started':
         sessionReady = true;
+        sessionPipeline = msg.pipeline || 'cascaded';
         serverAmbient = msg.ambient || null;
         void applyAmbience();
         {
           const bits = [];
           if (msg.direction) bits.push(msg.direction === 'outbound' ? 'outbound call' : 'inbound call');
+          if (msg.pipeline === 'live') {
+            bits.push(`${msg.live_model || 'GPT-Live'} · voice ${msg.live_voice || '?'}${msg.language ? ` · ${msg.language}` : ''} · backend`);
+          }
           if (msg.model) bits.push(msg.model);
           if (msg.stt_provider) bits.push(`STT ${msg.stt_provider}${msg.stt_model ? `/${msg.stt_model}` : ''}`);
           if (msg.tts_provider) bits.push(`TTS ${msg.tts_provider}`);
@@ -2750,12 +3116,43 @@ function handleServerMessage(msg) {
         updateEmptyState();
         break;
       case 'transcript_partial':
-        setPartial(msg.text);
+        if (msg.replace && replaceLastUserText(msg.text)) setPartial(null);
+        else setPartial(msg.text);
         break;
       case 'agent_status':
         setStatus(msg.text || '');
-        void startThinkingSound(); // a tool is running — mask the dead air
+        // A tool is running — mask the dead air. Not on GPT-Live: the voice
+        // model keeps talking while the backend works, and reconnect notices
+        // ("Reconnecting…") are not tool calls.
+        if (!isLivePipeline()) void startThinkingSound();
         break;
+      case 'delegation_created':
+        // GPT-Live handed work to the Agent. The wire event has no task text;
+        // the prompt shows what the backend was told (transcript-derived).
+        log('status', `→ backend (${msg.delegation_id})`);
+        console.info('delegation prompt', msg.prompt);
+        break;
+      case 'delegation_result': {
+        // "spoken" means sent to the voice model, which may paraphrase it.
+        const delivery = msg.spoken ? 'sent to voice' : 'quiet';
+        const tag = msg.error ? 'error' : msg.stale ? `stale · ${delivery}` : delivery;
+        // A delegation can span several spoken turns. Link its own result.
+        const row = log('status', `← backend (${msg.delegation_id}) [${tag}] ${msg.text}`);
+        if (msg.run_id && sessionRunsUrl) {
+          const link = document.createElement('a');
+          link.href = `${sessionRunsUrl}?run=${encodeURIComponent(msg.run_id)}`;
+          link.target = '_blank';
+          link.rel = 'noopener noreferrer';
+          link.textContent = `View run ${msg.run_id} ↗`;
+          row.textContent += ' · ';
+          row.appendChild(link);
+        } else if (msg.run_id) {
+          row.textContent += ` · Run ${msg.run_id}`;
+        }
+        transcriptEl.scrollTop = transcriptEl.scrollHeight;
+        setStatus(null);
+        break;
+      }
       case 'agent_interaction':
       case 'agent_approval': {
         // The run is parked waiting for us, so it is not working: drop the
@@ -2788,27 +3185,34 @@ function handleServerMessage(msg) {
         // CONTINUE rewrite arrives after this commit's predecessor already
         // sealed — without sealing here, an empty heard_text interrupt can
         // wipe the *previous* completed reply (still in _turnBubbles).
-        window._turnBubbles = [];
-        window._replyDone = true;
-        window._assistantEl = null;
-        window._sawUserCommit = true;
-        if (msg.replace) {
-          const users = transcriptEl.querySelectorAll('.msg.user');
-          const last = users[users.length - 1];
-          if (last) {
-            last.textContent = msg.text;
-            transcriptEl.scrollTop = transcriptEl.scrollHeight;
-            updateEmptyState();
-            break;
-          }
+        // Not on GPT-Live: full duplex, the user talking does not end the
+        // assistant's row — the server sends agent_text_done when it does.
+        // Sealing here split one reply across bubbles around every "mm-hm".
+        if (!isLivePipeline()) {
+          window._turnBubbles = [];
+          window._replyDone = true;
+          window._assistantEl = null;
         }
+        window._sawUserCommit = true;
+        if (msg.replace && replaceLastUserText(msg.text)) break;
         log('user', msg.text);
         break;
       case 'agent_text_delta':
-        setPartial(null);
+        // GPT-Live: speakers overlap, the caller's live caption must survive
+        // the assistant's fragments (it is re-set by their next fragment).
+        if (!isLivePipeline()) setPartial(null);
         setStatus(null);
         stopThinkingSound();
         suppressAssistantAudio = false;
+        if (msg.continues && !window._assistantEl && window._lastAssistantEl && window._lastAssistantEl.isConnected) {
+          // Tail of a row that already got its agent_text_done (late
+          // fragment) — grow that bubble; another agent_text_done follows.
+          window._assistantEl = window._lastAssistantEl;
+          window._replyDone = false;
+          if (!(window._turnBubbles || []).includes(window._assistantEl)) {
+            window._turnBubbles = [window._assistantEl];
+          }
+        }
         // First delta after a finished reply starts a new turn's bubble set.
         if (window._replyDone) { window._turnBubbles = []; window._replyDone = false; }
         if (!window._assistantEl) {
@@ -2892,8 +3296,7 @@ const LIVEKIT_EVENTS_TOPIC = 'timbal.events';
  * the body-discriminated `POST voice/rtc`; preview is `POST voice/preview` —
  * both answer `{transport, url, token, room, identity}` after the box joined.
  */
-async function mintPlatformLivekitDial() {
-  const pv = platformValues();
+async function mintPlatformLivekitDial(pv) {
   validatePlatform(pv);
   const isPreview = pv.endpoint === 'preview';
   setConn('connecting', 'Connecting', isPreview
@@ -2922,9 +3325,10 @@ async function mintPlatformLivekitDial() {
   return dial;
 }
 
-async function startLivekit(gen, dial) {
+async function startLivekit(gen, dial, runsUrl) {
   setConn('connecting', 'Connecting', `Joining LiveKit room ${dial.room}…`);
   const { Room, RoomEvent, Track } = await import(LIVEKIT_CLIENT_ESM);
+  lkTrackNs = Track;
   if (gen !== startGen) return;
   const room = new Room();
   lkRoom = room;
@@ -2981,10 +3385,24 @@ async function startLivekit(gen, dial) {
   room.on(RoomEvent.TrackSubscribed, (track) => {
     if (gen !== startGen) return;
     if (track.kind !== Track.Kind.Audio) return;
-    remoteAudioEl = remoteAudioEl || new Audio();
+    try { remoteAudioEl?.remove(); } catch (_) {}
+    remoteAudioEl = track.attach();
     remoteAudioEl.autoplay = true;
-    remoteAudioEl.srcObject = new MediaStream([track.mediaStreamTrack]);
-    remoteAudioEl.play?.().catch(() => { /* autoplay policy — resumes on gesture */ });
+    remoteAudioEl.setAttribute('playsinline', '');
+    // display:none / detached Audio() are autoplay-blocked — keep it in the
+    // layout, just off-screen.
+    remoteAudioEl.style.cssText = 'position:fixed;left:-9999px;width:1px;height:1px;';
+    document.body.appendChild(remoteAudioEl);
+    remoteAudioEl.play?.().catch(() => {});
+  });
+  room.on(RoomEvent.AudioPlaybackStatusChanged, () => {
+    if (gen !== startGen || room.canPlaybackAudio) return;
+    setConn('live', 'Click to hear', 'Browser blocked audio — click this page once.');
+    const unlock = async () => {
+      document.removeEventListener('click', unlock, true);
+      try { await room.startAudio(); } catch (_) {}
+    };
+    document.addEventListener('click', unlock, true);
   });
 
   room.on(RoomEvent.Disconnected, () => {
@@ -3016,6 +3434,7 @@ async function startLivekit(gen, dial) {
   room.on(RoomEvent.ParticipantConnected, () => sendHello());
 
   await room.connect(dial.url, dial.token);
+  try { await room.startAudio(); } catch (_) {}
   if (gen !== startGen) {
     try { await room.disconnect(); } catch (_) {}
     if (lkRoom === room) lkRoom = null;
@@ -3025,19 +3444,21 @@ async function startLivekit(gen, dial) {
   // canPublishSources:["microphone"] (platform preview) reject that with
   // "failed to publish track, insufficient permissions" — join already
   // succeeded; this is not the browser mic prompt.
-  await room.localParticipant.publishTrack(micStream.getAudioTracks()[0], {
+  const pubTrack = lkMicTrack || micStream.getAudioTracks()[0];
+  await room.localParticipant.publishTrack(pubTrack, {
     source: Track.Source.Microphone,
   });
   if (gen !== startGen) return;
   sessionSampleRate = sr;
   sendHello();
-  resetSessionUi();
+  resetSessionUi(runsUrl);
   setConn('live', 'Starting…', 'Loading STT / turn models (first session can take a few seconds)…');
   updateEmptyState();
 }
 
 async function startRtc(gen) {
-  const isPlatform = targetMode() === 'platform';
+  const mode = targetMode();
+  const isPlatform = mode === 'platform';
   // One snapshot for the whole dial: the ICE-gathering wait below yields for
   // seconds, and form edits during it must not mix endpoint/rev/token between
   // reads — changes apply on the next Start.
@@ -3061,7 +3482,7 @@ async function startRtc(gen) {
   // Raw mic track (browser AEC/NS applied via getUserMedia constraints). The
   // worklet graph from startMic keeps driving the level meter; its PCM output
   // goes nowhere because micAudioToWs stays false on this transport.
-  pc.addTrack(micStream.getAudioTracks()[0], micStream);
+  pc.addTrack(lkMicTrack || micStream.getAudioTracks()[0], micStream);
 
   // The server binds to whatever channel the offer carries — creating it
   // here puts the SCTP m-line in the offer.
@@ -3120,7 +3541,7 @@ async function startRtc(gen) {
 
   let rtcUrl = '/voice/rtc';
   const rtcHeaders = { 'Content-Type': 'application/json' };
-  if (targetMode() === 'local') {
+  if (mode === 'local') {
     rtcUrl = localBase() + '/voice/rtc';
   } else if (isPlatform) {
     // Same signaling contract on both endpoints — preview just sources the
@@ -3159,7 +3580,7 @@ async function startRtc(gen) {
   if (gen !== startGen) return;
   await conn.setRemoteDescription(answer);
 
-  resetSessionUi();
+  resetSessionUi(studioRunsUrl(pv));
   setConn('live', 'Starting…', 'Loading STT / turn models (first session can take a few seconds)…');
   updateEmptyState();
 }
@@ -3424,7 +3845,10 @@ async function initStandalone() {
 applyMeta(EMBEDDED ? META : null);
 setSessionButton('start');
 cardEl.classList.add('card--inactive');
-if (EMBEDDED) {
+if (EMBEDDED && nextCallIsLive()) {
+  // GPT-Live fixes the voice at startup. Let the caller choose before opening the microphone.
+  setConn('ended', 'Ready', 'Choose a voice, then press Start.');
+} else if (EMBEDDED) {
   setConn('connecting', 'Getting ready', 'Microphone and server connection…');
   // Auto-start on load — no idle play click. Start remains after Stop for a new session.
   void startSession();

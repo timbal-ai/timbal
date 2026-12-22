@@ -156,6 +156,39 @@ def _setup_env(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, *, responses: li
 
 
 class TestVoiceRtcRoundTrip:
+    @pytest.mark.parametrize(("encoding", "rate"), [("unsupported", 16_000), ("pcm_s16le", 24_000)])
+    async def test_tracks_follow_the_resolved_pipeline(self, monkeypatch, tmp_path, encoding, rate):
+        from unittest.mock import Mock
+
+        from timbal.voice import SessionEnded, VoiceSession, webrtc
+        from timbal.voice.openai_live import LiveSession
+
+        _setup_env(monkeypatch, tmp_path)
+        monkeypatch.setenv("ELEVENLABS_API_KEY", "k")
+        sessions = []
+
+        async def run(session, _audio_in):
+            sessions.append(session)
+            yield SessionEnded()
+
+        monkeypatch.setattr(VoiceSession, "run", run)
+        monkeypatch.setattr(LiveSession, "run", run)
+        downlink = Mock(wraps=webrtc.PcmQueueTrack)
+        mic = Mock(wraps=webrtc.track_to_pcm)
+        monkeypatch.setattr(webrtc, "PcmQueueTrack", downlink)
+        monkeypatch.setattr(webrtc, "track_to_pcm", mic)
+        config = {"pipeline": "live", "sample_rate": 16_000, "encoding": encoding, "turn_detector": "heuristic"}
+        with TestClient(create_app()) as client:
+            await _rtc_call(client, config=config)
+
+        (session,) = sessions
+        assert downlink.call_args.kwargs["sample_rate"] == session.audio_output.sample_rate == rate
+        assert mic.call_args.kwargs["sample_rate"] == session.audio_input.sample_rate == rate
+        if encoding == "unsupported":
+            assert isinstance(session, VoiceSession) and isinstance(session.playback, webrtc.PacedPlaybackTracker)
+        else:
+            assert isinstance(session, LiveSession) and not session.drop_silence
+
     async def test_full_call_over_webrtc(self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
         _setup_env(monkeypatch, tmp_path, responses=["Hi there!"])
         monkeypatch.setattr(

@@ -993,6 +993,43 @@ class TestEagerTurnHoldsTools:
         await asyncio.wait_for(session._current_turn_task, 3.0)
         assert ran == ["friday"]
 
+    @pytest.mark.parametrize("mode", ["server", "local", "local_streaming"])
+    @pytest.mark.parametrize("eager", ["Cancel my booking.", "Cancel my booking-"])
+    async def test_cut_off_final_does_not_confirm_eager_tool(
+        self, monkeypatch: pytest.MonkeyPatch, eager: str, mode: str
+    ) -> None:
+        from timbal.voice.turn_detection import LocalAudioTurnDetector, ProviderTurnDetector, StreamingAudioTurnDetector
+
+        from .test_streaming_turn import FakeStreamModel
+
+        ran: list[str] = []
+        session = self._session(monkeypatch, ran)
+        # Flux uses the provider detector on the server. Direct sessions can use either local detector.
+        assert isinstance(session.turn_detector, ProviderTurnDetector)
+        if mode == "local":
+            session.turn_detector = LocalAudioTurnDetector(audio_eou=_FixedAudio(0.99))
+        elif mode == "local_streaming":
+            session.turn_detector = StreamingAudioTurnDetector(audio_eou=FakeStreamModel(0.99))
+        detector = session.turn_detector
+        await detector.start(session.audio_input)
+        try:
+            final = "Cancel my booking-"
+            if eager == final:
+                await session._handle_provider_prediction(TranscriptEvent(type="eager", text=eager, confidence=0.9))
+            else:
+                # The tool is already waiting when the final adds the cutoff.
+                await self._eager_turn_at_its_tool(session)
+            await session._handle_provider_commit(final)
+            assert session._caller.held_text == final
+            assert session._eager_gate is None and not ran
+            detector.push_audio(b"\x00\x01" * 16000)
+            await session._handle_provider_commit("for Monday, please.")
+            await asyncio.wait_for(session._current_turn_task, 3.0)
+            assert ran == []
+            assert [e.text for e in session.transcript if e.role == "user"] == [final + " for Monday, please."]
+        finally:
+            await detector.close()
+
     async def test_a_longer_end_of_turn_cancels_the_held_tool(self, monkeypatch: pytest.MonkeyPatch) -> None:
         ran: list[str] = []
         session = self._session(monkeypatch, ran)
@@ -1043,6 +1080,20 @@ class TestEagerGateOwnership:
         session, _ = build_voice_session(agent, VoiceConfig(predict_during_speech=True), {})
         _stub_tts(session)
         return session
+
+    @pytest.mark.parametrize("tail", ["booking.", "-ing."])
+    async def test_only_a_final_can_rewrite_the_held_stem(self, monkeypatch: pytest.MonkeyPatch, tail: str) -> None:
+        ran: list[str] = []
+        session = self._session(monkeypatch, ran)
+        await session._handle_provider_commit("Cancel my book-")
+        await session._handle_provider_prediction(TranscriptEvent(type="eager", text=tail, confidence=0.9))
+        assert session._caller.held_text == "Cancel my book-"
+        assert session._current_turn_task is None and not ran
+        await session._handle_provider_prediction(TranscriptEvent(type="resumed", text="", confidence=0.1))
+        await session._handle_provider_commit(tail)
+        await asyncio.wait_for(session._current_turn_task, 3.0)
+        assert [e.text for e in session.transcript if e.role == "user"] == ["Cancel my booking."]
+        assert ran == ["friday"]
 
     async def test_a_turn_merged_with_a_held_fragment_is_confirmed_by_end_of_turn(
         self, monkeypatch: pytest.MonkeyPatch

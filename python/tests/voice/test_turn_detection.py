@@ -36,6 +36,8 @@ from timbal.voice.turn_detection import (
     resolve_turn_detector,
 )
 
+from .test_session import MockSTT, MockTTS
+
 
 class TestContentlessSingleToken:
     """A lone function word is a fragment; a lone "No." is an answer.
@@ -148,8 +150,6 @@ class TestTrailingCorrectionMarker:
             "What is your return policy?",
         ):
             assert not _ends_with_correction_marker(text), text
-
-from .test_session import MockSTT, MockTTS
 
 
 class TestUnvoicedHallucination:
@@ -838,6 +838,65 @@ class TestLocalAudioTurnDetector:
         decision = await det.on_committed("Tell me a story", _state())
         assert decision.action is CommitAction.NEW_TURN
         await det.close()
+
+    @pytest.mark.parametrize(
+        ("first", "rest"),
+        [
+            ("Check both slots. When does-", "the later one start?"),
+            ("Busca mi reserva. ¿A qué-", "hora sale?"),
+            ("Consulta la reserva. Qui la-", "va fer i quan?"),
+            ("Vérifiez le trajet. Quelle est—", "la correspondance ?"),
+        ],
+    )
+    async def test_cut_off_commit_waits_for_the_rest(self, first: str, rest: str) -> None:
+        det = LocalAudioTurnDetector(audio_eou=_FixedAudioEou(0.99), fallback_text_eou=_FixedTextEou(0.99))
+        await det.start(type("C", (), {"sample_rate": 16000})())
+        try:
+            det.push_audio(b"\x00\x01" * 8000)
+            held = await det.on_committed(first, _state())
+            assert held.action is CommitAction.HOLD
+            assert held.hold_timeout_secs == det.text_incomplete_hold_timeout_secs
+            merged = await det.on_committed(rest, _state(holding=True, active_user_text=held.text))
+            assert merged.action is CommitAction.NEW_TURN
+            assert first in merged.text and rest in merged.text
+        finally:
+            await det.close()
+
+    async def test_cutoff_keeps_short_words_and_repairs_a_restarted_stem(self) -> None:
+        det = LocalAudioTurnDetector(audio_eou=_FixedAudioEou(0.99), fallback_text_eou=_FixedTextEou(0.99))
+        await det.start(type("C", (), {"sample_rate": 16000})())
+        try:
+            det.push_audio(b"\x00\x01" * 8000)
+            more = await det.on_committed("the", _state(holding=True, active_user_text="Could you check-"))
+            assert more.action is CommitAction.HOLD and more.text == "Could you check- the"
+            merged = await det.on_committed("schedule?", _state(holding=True, active_user_text=more.text))
+            assert merged.text == "Could you check- the schedule?"
+            fixed = await det.on_committed("delivery time?", _state(holding=True, active_user_text="What's the deli-"))
+            assert fixed.text == "What's the delivery time?"
+        finally:
+            await det.close()
+
+    @pytest.mark.parametrize("text", ["Stop-", "Check the round-trip fare.", "Is A-12 available?", "Can I book it?"])
+    async def test_complete_or_interrupting_commit_is_not_cut_off(self, text: str) -> None:
+        det = LocalAudioTurnDetector(audio_eou=_FixedAudioEou(0.99), fallback_text_eou=_FixedTextEou(0.99))
+        await det.start(type("C", (), {"sample_rate": 16000})())
+        try:
+            det.push_audio(b"\x00\x01" * 8000)
+            assert (await det.on_committed(text, _state())).action is CommitAction.NEW_TURN
+        finally:
+            await det.close()
+
+    async def test_cut_off_commit_keeps_a_longer_audio_hold(self) -> None:
+        det = LocalAudioTurnDetector(audio_eou=_FixedAudioEou(0.1), fallback_text_eou=_FixedTextEou(0.1))
+        await det.start(type("C", (), {"sample_rate": 16000})())
+        try:
+            det.push_audio(b"\x00\x01" * 8000)
+            held = await det.on_committed("Could you explain how long-", _state())
+            assert held.action is CommitAction.HOLD
+            assert held.hold_timeout_secs == det.hold_timeout_secs
+            assert not held.release_on_audio_eou
+        finally:
+            await det.close()
 
     async def test_trailing_correction_holds_despite_both_signals_complete(self) -> None:
         """`banking_correction` and `medical_self_correction`, marked on five and four

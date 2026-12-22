@@ -369,6 +369,55 @@ def _deliver_hello(room: _FakeRoom, hello: dict) -> None:
     room.handlers["data_received"](SimpleNamespace(data=_json.dumps(hello).encode()))
 
 
+class TestPacedAudio:
+    @pytest.mark.parametrize(
+        ("encoding", "rate", "frame_ms"), [("unsupported", 16_000, None), ("pcm_s16le", 24_000, 100)]
+    )
+    async def test_tracks_follow_the_resolved_pipeline(self, driver_env, monkeypatch, encoding, rate, frame_ms):
+        from timbal.voice import AudioOutput, VoiceSession
+        from timbal.voice.livekit import LkPacedSource
+        from timbal.voice.openai_live import LiveSession
+
+        room, _guard, _log, app = driver_env
+        sources, streams, sessions = [], [], []
+
+        async def start(source):
+            sources.append(source)
+
+        async def stream(_track, **kwargs):
+            streams.append(kwargs)
+            yield SimpleNamespace(frame=SimpleNamespace(data=b"\0\0"))
+
+        async def run(session, audio_in):
+            sessions.append(session)
+            yield AudioOutput(data=await anext(audio_in))
+
+        rtc = sys.modules["livekit"].rtc
+        rtc.LocalAudioTrack = SimpleNamespace(create_audio_track=lambda _name, source: source)
+        rtc.TrackPublishOptions = lambda **kwargs: kwargs
+        rtc.TrackSource = SimpleNamespace(SOURCE_MICROPHONE=1)
+        rtc.AudioStream = stream
+        monkeypatch.setenv("ELEVENLABS_API_KEY", "k")
+        monkeypatch.setattr(LkPacedSource, "start", start)
+        monkeypatch.setattr(VoiceSession, "run", run)
+        monkeypatch.setattr(LiveSession, "run", run)
+        task = asyncio.create_task(_run_livekit_session(app))
+        await asyncio.wait_for(room.connected.wait(), timeout=2.0)
+        config = {"pipeline": "live", "sample_rate": 16_000, "encoding": encoding, "turn_detector": "heuristic"}
+        _deliver_hello(room, config)
+        _subscribe_caller(room)
+        await asyncio.wait_for(task, timeout=5.0)
+
+        (session,), (source,), (mic,) = sessions, sources, streams
+        assert source.sample_rate == session.audio_output.sample_rate == rate
+        assert mic["sample_rate"] == session.audio_input.sample_rate == rate
+        assert mic.get("frame_size_ms") == frame_ms
+        if frame_ms is None:
+            assert isinstance(session, VoiceSession) and session.playback is source.tracker
+        else:
+            assert isinstance(session, LiveSession) and not session.drop_silence
+
+
 class TestGuardLifetimeAroundSessionBuild:
     async def test_build_failure_after_media_exits_via_finish(
         self,
@@ -719,10 +768,12 @@ class TestSipRuntime:
         done, _ = await asyncio.wait({task}, timeout=1.0)
         assert task in done
 
+    @pytest.mark.parametrize("publish_fails", [False, True])
     async def test_sip_session_is_listening_before_the_track_is_published(
         self,
         driver_env: tuple[_FakeRoom, _FakeGuard, _LogRecorder, object],
         monkeypatch: pytest.MonkeyPatch,
+        publish_fails: bool,
     ) -> None:
         """Our published track is what makes livekit-sip send the 200 OK, so
         for a phone "answered" must mean STT/TTS are already connected."""
@@ -730,6 +781,7 @@ class TestSipRuntime:
         order: list[str] = []
 
         class _Session:
+            audio_output = SimpleNamespace(sample_rate=16_000)
             recording_meta: dict | None = None
             session_id = "s"
             closed = False
@@ -754,6 +806,8 @@ class TestSipRuntime:
 
         async def _publish(*args: object, **kwargs: object) -> None:
             order.append("publish")
+            if publish_fails:
+                raise RuntimeError("track refused")
             await original_publish(*args, **kwargs)
 
         room.local_participant.publish_track = _publish  # type: ignore[method-assign]
@@ -768,6 +822,11 @@ class TestSipRuntime:
         await asyncio.wait_for(room.connected.wait(), timeout=1.0)
         await asyncio.sleep(0)
         _subscribe_caller(room, identity="+34111", kind="PARTICIPANT_KIND_SIP")
+        if publish_fails:
+            with pytest.raises(RuntimeError, match="track refused"):
+                await asyncio.wait_for(task, timeout=2.0)
+            assert order == ["prepare", "publish", "close"]
+            return
         for _ in range(50):
             if "publish" in order:
                 break
@@ -844,6 +903,7 @@ class TestSipRuntime:
         published: list[object] = []
 
         class _Session:
+            audio_output = SimpleNamespace(sample_rate=16_000)
             recording_meta: dict | None = None
             closed = False
 
@@ -1659,6 +1719,7 @@ class TestNotifyFromTheRoom:
         room.local_participant.publish_data = capture
 
         class _Session:
+            audio_output = SimpleNamespace(sample_rate=16_000)
             recording_meta: dict | None = None
             session_id = "s"
             closed = False

@@ -252,11 +252,13 @@ All downlink messages are **text JSON** with a **`type`** field.
 | `type`                  | Fields        | Meaning |
 |-------------------------|---------------|--------|
 | `session_started`       | `session_id`, `playback_acks`, `stt_provider`, `stt_model`, `model`, `turn_detector`, `vad_endpointing` | Voice session is live; safe to show “listening”. `session_id` keys the session's [call recording](#call-recording) files and any platform-side conversation record. `playback_acks: "recommended"` advertises the [playback ack](#playback-acks-client--server) protocol. `stt_provider` is the config id actually in effect (`elevenlabs` / `deepgram-flux` / `deepgram-nova`), not the Python class name. `turn_detector` is the class name of the detector actually in effect (e.g. `LocalAudioTurnDetector`). `vad_endpointing` is a bool: whether the local [VAD endpointing](#config-overrides) fast path actually armed for this session (not merely what was requested). |
-| `transcript_partial`    | `text`        | Live STT (may change). |
-| `transcript_committed`  | `text`        | Final user transcript for the utterance. |
+| `transcript_partial`    | `text`, optional `replace` | Live caller caption. When GPT-Live extends an earlier utterance, each partial with `replace: true` contains the full updated text for the last caller row. |
+| `transcript_committed`  | `text`, optional `replace` | Final caller text. With `replace: true`, update the last caller row in place. Empty replacement text retracts that row. |
 | `event_turn_started`    | `task_ids`, `event_ids`, `keys`, `urgent` | The agent took a turn of its own for posted events (`notify`) or announced background results, not for something the caller said. Sent before that turn's text and audio. `urgent` is `true` when an `announce: "interrupt"` item cut in. |
-| `agent_text_delta`      | `text`        | Streaming assistant text (captions / UI). |
-| `agent_text_done`       | `text`        | Assistant text for the segment completed. |
+| `agent_text_delta`      | `text`, optional `continues` | Streaming assistant text. With `continues: true`, append to the last completed assistant row. |
+| `agent_text_done`       | `text`, `run_id` | Full assistant text for the completed segment. GPT-Live speech has no per-segment run ID. |
+| `delegation_created`    | `delegation_id`, `prompt` | GPT-Live requested work from the backend agent. |
+| `delegation_result`     | `delegation_id`, `text`, `run_id`, `error`, `stale`, `spoken` | Match the result to its request by delegation ID. Use the run ID, when present, for the backend trace. |
 | `audio`                 | `data` (base64) | TTS audio: PCM s16le at merged `sample_rate`. Decode and play via Web Audio or equivalent. |
 | `metrics`               | `metrics`     | Per-turn latency metrics, sent once per turn after `agent_text_done` (also for interrupted turns). See [Turn metrics](#turn-metrics). |
 | `interrupted`           | `heard_text`  | Interrupt / barge-in; stop playback, then send a final playback ack. `heard_text` is the assistant text the user actually heard (use it to fix displayed captions); `null` when unknown, `""` when nothing was played. |

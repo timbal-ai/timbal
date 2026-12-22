@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import contextlib
 import json
 import os
 import time
@@ -45,6 +46,7 @@ from ..voice.config import (
     greeting_for_direction,
     omit_empty_voice_blocks,
 )
+from ..voice.prompt import LIVE_TOOL_LIMIT, live_tool_line
 from .capacity import acquire_session_slot, release_session_slot
 
 logger = structlog.get_logger("timbal.server.voice")
@@ -323,6 +325,12 @@ def merge_voice_config(runnable: Any) -> VoiceConfig:
 # model picker; trim this set in deployments where the client is untrusted.
 CLIENT_SETTABLE_VOICE_FIELDS = frozenset(
     {
+        "pipeline",
+        "live_voice",
+        "live_speech_eagerness",
+        # The voice model's conversational prompt (≤16k tokens server-side).
+        # Same trust level as ``model``: the playground edits it live.
+        "live_instructions",
         "stt_provider",
         "stt_model",
         "tts_provider",
@@ -359,9 +367,10 @@ CLIENT_SETTABLE_VOICE_FIELDS = frozenset(
     }
 )
 
-#: Hello keys the transport reads directly — not ``VoiceConfig`` fields, so
-#: they must not be logged as "ignored" by the override merge.
-_HELLO_TRANSPORT_KEYS = frozenset({"turn_detector", "call_context", "parent_id", "direction"})
+#: Transport keys and pipeline-specific aliases, not ``VoiceConfig`` fields.
+_HELLO_ONLY_KEYS = frozenset(
+    {"turn_detector", "call_context", "parent_id", "direction", "live_language", "cascaded_language"}
+)
 
 
 def client_call_direction(config: dict[str, Any]) -> str | None:
@@ -543,6 +552,13 @@ def _drop_invalid_client_transcription(server: VoiceConfig, updates: dict[str, A
         else:
             updates["language"] = tag
 
+    if updates.get("pipeline", server.pipeline) == "live":
+        # GPT-Live has no transcriber: ``language`` is only the prompt rule
+        # ("Speak <Language> …"), so any well-formed tag stands. Checking it
+        # against Flux's list dropped a hello of ``ca`` (or ``es-ES`` on a
+        # model that wants ``es``) that the voice model speaks perfectly well.
+        return
+
     if server.keyterms and ("stt_provider" in updates or "stt_model" in updates):
         # A provider-only switch can leave a foreign model id. Check the actual
         # adapter and model (e.g. Nova-3 for a switch from Flux to deepgram-nova).
@@ -604,6 +620,18 @@ def merge_client_voice_overrides(server_defaults: VoiceConfig, client: dict[str,
     updates = omit_empty_voice_blocks(
         {k: v for k, v in client.items() if k in CLIENT_SETTABLE_VOICE_FIELDS and v is not None}
     )
+    # Resolve the playground's pickers before the usual language validation.
+    # A fallback re-merges the original hello as cascaded, without the live
+    # reply pin (or "follow"). Direct clients can still use the unscoped keys.
+    if updates.get("pipeline", server_defaults.pipeline) == "live":
+        picker, language_field = "live_language", "reply_language"
+    else:
+        picker, language_field = "cascaded_language", "language"
+    if language_field in CLIENT_SETTABLE_VOICE_FIELDS and client.get(picker) is not None:
+        updates[language_field] = client[picker]
+    if "live_instructions" in updates and not isinstance(updates["live_instructions"], str):
+        logger.info("voice_client_live_instructions_invalid")
+        del updates["live_instructions"]
     if "tool_beat_secs" in updates:
         # model_copy below deliberately skips validation. Telephony parameters
         # arrive as strings; accept numeric strings but retain the operator's
@@ -653,13 +681,10 @@ def merge_client_voice_overrides(server_defaults: VoiceConfig, client: dict[str,
             # Studio's unselected picker may send "". A blank/malformed
             # override must not erase a working Agent/operator voice.
             updates.pop("voice")
-    # ``turn_detector``, ``call_context``, ``parent_id`` and ``direction`` are
-    # read straight off the hello by the transport, not through VoiceConfig —
-    # reporting them as ignored would be a lie in both directions.
     ignored = sorted(
         k
         for k, v in client.items()
-        if v is not None and k not in CLIENT_SETTABLE_VOICE_FIELDS and k not in _HELLO_TRANSPORT_KEYS
+        if v is not None and k not in CLIENT_SETTABLE_VOICE_FIELDS and k not in _HELLO_ONLY_KEYS
     )
     if ignored:
         logger.info("voice_client_config_ignored", keys=ignored)
@@ -977,8 +1002,16 @@ async def warmup_voice_stack(voice_config: VoiceConfig, *, livekit: bool | None 
     def _import_stack() -> bool:
         import importlib
 
-        importlib.import_module("timbal.voice.elevenlabs")
-        importlib.import_module("timbal.voice.deepgram")
+        live = voice_config.pipeline == "live"
+        if live:
+            # GPT-Live owns ears, mouth and turn-taking: the session needs the
+            # transport and its socket library, not the STT / TTS adapters.
+            importlib.import_module("timbal.voice.openai_live")
+            with contextlib.suppress(ImportError):
+                importlib.import_module("websockets.asyncio.client")
+        else:
+            importlib.import_module("timbal.voice.elevenlabs")
+            importlib.import_module("timbal.voice.deepgram")
         if livekit:
             try:
                 importlib.import_module("livekit.rtc")
@@ -991,7 +1024,7 @@ async def warmup_voice_stack(voice_config: VoiceConfig, *, livekit: bool | None 
         # The detector-choice probe can itself import onnxruntime/transformers
         # (default turn_detector resolution) — must stay in this executor, off
         # the event loop and under the caller's except.
-        if not voice_onnx_warmup_intended(voice_config):
+        if live or not voice_onnx_warmup_intended(voice_config):
             return False
         try:
             importlib.import_module("timbal.voice.smart_turn")
@@ -1008,7 +1041,9 @@ async def warmup_voice_stack(voice_config: VoiceConfig, *, livekit: bool | None 
         return
 
     if not load_onnx:
-        logger.info("voice_warmup_skip_onnx", reason="provider_eou")
+        logger.info(
+            "voice_warmup_skip_onnx", reason="live_pipeline" if voice_config.pipeline == "live" else "provider_eou"
+        )
         return
 
     try:
@@ -1175,6 +1210,7 @@ def build_voice_session(
     client_config: dict[str, Any],
     *,
     playback_tracker: Any = None,
+    paced: bool = False,
     call_context: dict[str, Any] | None = None,
     parent_run_id: str | None = None,
 ) -> tuple[Any, dict[str, Any]]:
@@ -1183,7 +1219,9 @@ def build_voice_session(
     Transport-agnostic: the WebSocket handler and the WebRTC route both call
     this with their own client config dict. ``playback_tracker`` lets a paced
     transport substitute its own position source for the default
-    client-acked estimate. ``call_context`` is per-call identity (``rep_id``,
+    client-acked estimate. Use ``paced=True`` when the tracker needs the
+    resolved session rate and will be attached before playback starts.
+    ``call_context`` is per-call identity (``rep_id``,
     ``from``, …) that a callable ``system_prompt`` reads off the session bag —
     deliberately separate from ``client_config``, which is voice knobs only.
     ``parent_run_id`` is the run this call continues (text → voice): session
@@ -1203,6 +1241,28 @@ def build_voice_session(
     from ..voice.turn_detection import ProviderTurnDetector, resolve_turn_detector
 
     merged = merge_client_voice_overrides(defaults, client_config)
+
+    if merged.pipeline == "live":
+        try:
+            return _build_live_session(
+                runnable,
+                defaults,
+                merged,
+                client_config,
+                call_context=call_context,
+                parent_run_id=parent_run_id,
+                paced=paced or playback_tracker is not None,
+            )
+        except ValueError as e:
+            # Unsupported audio format for GPT-Live (PCM is 16/24 kHz only): fall
+            # back to the cascaded pipeline rather than a socket that never speaks.
+            logger.warning("voice_live_unavailable", error=str(e), hint="falling back to cascaded pipeline")
+            # Merge again as cascaded: the live merge skipped the transcriber
+            # checks on ``language``, which this pipeline needs.
+            merged = merge_client_voice_overrides(
+                defaults.model_copy(update={"pipeline": "cascaded"}),
+                {k: v for k, v in client_config.items() if k != "pipeline"},
+            )
 
     stt_provider = merged.stt_provider
     stt_model_requested = merged.stt_model
@@ -1469,42 +1529,10 @@ def build_voice_session(
     if merged.reply_language is not None:
         session_kwargs["reply_language"] = merged.reply_language
 
-    # Call recording is read from *server* config only — env (per session,
-    # CRIU-safe) under ``runnable.voice_config["recording"]`` (user keys win).
-    # ``recording`` is not in CLIENT_SETTABLE_VOICE_FIELDS: a browser must not
-    # be able to switch recording on or off.
-    user_recording = defaults.recording
-    recording_data = {
-        **_recording_config_from_env(),
-        **(user_recording.model_dump(include=user_recording.model_fields_set) if user_recording else {}),
-    }
-    if recording_data.get("dir"):
-        try:
-            from uuid_extensions import uuid7
-
-            from ..voice.recording import CallRecorder
-
-            recording_cfg = RecordingConfig(**recording_data)
-            on_saved = recording_cfg.on_saved
-            if on_saved is None and os.environ.get("TIMBAL_VOICE_RECORDING_UPLOAD") == "platform":
-                from .recording_upload import platform_recording_upload_hook
-
-                on_saved = platform_recording_upload_hook()
-            session_id = uuid7(as_type="hex")
-            session_kwargs["session_id"] = session_id
-            session_kwargs["recorder"] = CallRecorder(
-                Path(recording_cfg.dir) / f"{session_id}.mp3",
-                sample_rate=int(merged.sample_rate),
-                layout=recording_cfg.layout,
-                bitrate_kbps=recording_cfg.bitrate_kbps,
-                on_saved=on_saved,
-                meta={k: v for env_key, k in _RECORDING_IDENTITY_ENV if (v := os.environ.get(env_key))} or None,
-            )
-        except ImportError:
-            logger.warning("voice_recording_unavailable", hint="call recording requires timbal[voice] (av + numpy)")
-        except Exception as e:
-            # A misconfigured recorder must not take voice down with it.
-            logger.error("voice_recording_setup_failed", error=str(e), exc_info=True)
+    recorder_id, recorder = _build_recorder(defaults, sample_rate=int(merged.sample_rate))
+    if recorder is not None:
+        session_kwargs["session_id"] = recorder_id
+        session_kwargs["recorder"] = recorder
 
     session = VoiceSession(
         agent=runnable,
@@ -1537,6 +1565,367 @@ def build_voice_session(
     return session, meta
 
 
+# Language codes the playground / STT config use → names for the prompt rule.
+# GPT-Live has no language parameter: the docs' recipe is a prompt line, and
+# an opener append that states the language explicitly.
+_LANGUAGE_NAMES = {
+    "en": "English",
+    "es": "Spanish",
+    "ca": "Catalan",
+    "fr": "French",
+    "de": "German",
+    "it": "Italian",
+    "pt": "Portuguese",
+    "nl": "Dutch",
+    "pl": "Polish",
+    "sv": "Swedish",
+    "da": "Danish",
+    "no": "Norwegian",
+    "fi": "Finnish",
+    "ru": "Russian",
+    "uk": "Ukrainian",
+    "tr": "Turkish",
+    "ar": "Arabic",
+    "he": "Hebrew",
+    "hi": "Hindi",
+    "ja": "Japanese",
+    "ko": "Korean",
+    "zh": "Chinese",
+    "el": "Greek",
+    "cs": "Czech",
+    "ro": "Romanian",
+    "hu": "Hungarian",
+    "id": "Indonesian",
+    "vi": "Vietnamese",
+    "th": "Thai",
+    "tl": "Filipino",
+}
+
+
+# Region subtags worth a line of their own. GPT-Live picks an accent from the
+# voice and from how its instructions read, so "Speak Spanish" alone gives a
+# Latin American accent on most voices: the variety has to be named.
+_LANGUAGE_VARIANTS = {
+    ("es", "es"): "Spain (Castilian Spanish)",
+    ("es", "mx"): "Mexico (Mexican Spanish)",
+    ("es", "ar"): "Argentina (Rioplatense Spanish)",
+    ("es", "co"): "Colombia (Colombian Spanish)",
+    ("es", "cl"): "Chile (Chilean Spanish)",
+    ("es", "us"): "the United States (US Spanish)",
+    ("es", "419"): "Latin America (neutral Latin American Spanish)",
+    ("en", "us"): "the United States (American English)",
+    ("en", "gb"): "the United Kingdom (British English)",
+    ("en", "au"): "Australia (Australian English)",
+    ("en", "ie"): "Ireland (Irish English)",
+    ("en", "in"): "India (Indian English)",
+    ("en", "ca"): "Canada (Canadian English)",
+    ("pt", "br"): "Brazil (Brazilian Portuguese)",
+    ("pt", "pt"): "Portugal (European Portuguese)",
+    ("fr", "fr"): "France (Metropolitan French)",
+    ("fr", "ca"): "Canada (Québec French)",
+    ("fr", "be"): "Belgium (Belgian French)",
+    ("de", "at"): "Austria (Austrian German)",
+    ("de", "ch"): "Switzerland (Swiss Standard German)",
+    ("nl", "be"): "Belgium (Flemish)",
+    ("zh", "cn"): "Mainland China (Mandarin)",
+    ("zh", "tw"): "Taiwan (Taiwanese Mandarin)",
+    ("ar", "eg"): "Egypt (Egyptian Arabic)",
+    ("ar", "sa"): "Saudi Arabia (Saudi Arabic)",
+}
+
+
+def live_language_name(code: str | None) -> str | None:
+    """``"es"`` / ``"es-ES"`` → ``"Spanish"``; an unknown code is used verbatim; ``None``/auto → None."""
+    if not code:
+        return None
+    c = code.strip()
+    if not c or c.lower() in ("auto", "multi", "follow"):
+        return None
+    from ..voice.language import _LANGUAGE_NAMES as reply_names
+
+    key = c.lower().replace("_", "-").split("-")[0]
+    return _LANGUAGE_NAMES.get(key) or reply_names.get(key, c)
+
+
+def live_language_variant(code: str | None) -> str | None:
+    """``"es-ES"`` → ``"Spain (Castilian Spanish)"``; no region, or one not listed → None."""
+    parts = (code or "").strip().lower().replace("_", "-").split("-")
+    if len(parts) < 2:
+        return None
+    # The region is the last 2-letter or 3-digit subtag ("zh-Hans-CN" → "cn").
+    region = next(
+        (p for p in reversed(parts[1:]) if (len(p) == 2 and p.isalpha()) or (len(p) == 3 and p.isdigit())), ""
+    )
+    return _LANGUAGE_VARIANTS.get((parts[0], region))
+
+
+def live_language_tag(merged: VoiceConfig) -> str | None:
+    """The tag the voice model is told to speak, by the rule every pipeline uses.
+
+    ``reply_language`` wins over ``language`` (:func:`resolve_reply_language`):
+    a tag pins it, ``"follow"`` leaves the model to match the caller. A
+    ``reply_language`` that does not parse is ignored here, as the hello's is.
+    """
+    from ..voice.language import resolve_reply_language
+
+    try:
+        return resolve_reply_language(merged.reply_language, merged.language)
+    except (TypeError, ValueError):
+        return resolve_reply_language(None, merged.language)
+
+
+def live_language_rule(code: str | None) -> str | None:
+    """The prompt sentence(s) that pin language and variety, or None when unset."""
+    lang = live_language_name(code)
+    if not lang:
+        return None
+    rule = f"Speak {lang} unless the user asks to switch."
+    variant = live_language_variant(code)
+    if variant:
+        rule += f" Use the accent, vocabulary and expressions of {variant}, never another variety."
+    return rule
+
+
+def _build_recorder(defaults: VoiceConfig, *, sample_rate: int) -> tuple[str | None, Any]:
+    """``(session_id, CallRecorder)`` from server recording config, or ``(None, None)``.
+
+    Call recording is read from *server* config only — env (per session,
+    CRIU-safe) under ``runnable.voice_config["recording"]`` (user keys win).
+    ``recording`` is not in CLIENT_SETTABLE_VOICE_FIELDS: a browser must not
+    be able to switch recording on or off. The uuid7 minted here is the
+    session's identity: file stem, manifest ``session_id`` and the platform
+    upload path all derive from it. Shared by the cascaded and live builders.
+    """
+    user_recording = defaults.recording
+    recording_data = {
+        **_recording_config_from_env(),
+        **(user_recording.model_dump(include=user_recording.model_fields_set) if user_recording else {}),
+    }
+    if not recording_data.get("dir"):
+        return None, None
+    try:
+        from uuid_extensions import uuid7
+
+        from ..voice.recording import CallRecorder
+
+        recording_cfg = RecordingConfig(**recording_data)
+        on_saved = recording_cfg.on_saved
+        if on_saved is None and os.environ.get("TIMBAL_VOICE_RECORDING_UPLOAD") == "platform":
+            from .recording_upload import platform_recording_upload_hook
+
+            on_saved = platform_recording_upload_hook()
+        session_id = uuid7(as_type="hex")
+        recorder = CallRecorder(
+            Path(recording_cfg.dir) / f"{session_id}.mp3",
+            sample_rate=sample_rate,
+            layout=recording_cfg.layout,
+            bitrate_kbps=recording_cfg.bitrate_kbps,
+            on_saved=on_saved,
+            meta={k: v for env_key, k in _RECORDING_IDENTITY_ENV if (v := os.environ.get(env_key))} or None,
+        )
+        return session_id, recorder
+    except ImportError:
+        logger.warning("voice_recording_unavailable", hint="call recording requires timbal[voice] (av + numpy)")
+    except Exception as e:
+        # A misconfigured recorder must not take voice down with it.
+        logger.error("voice_recording_setup_failed", error=str(e), exc_info=True)
+    return None, None
+
+
+def default_live_instructions(runnable: Any, *, max_tools: int = LIVE_TOOL_LIMIT) -> str:
+    """The recommended GPT-Live prompt skeleton, with the delegation policy built from the Agent's tools.
+
+    Follows OpenAI's structure (role → backchannel policy → interruption policy →
+    delegation policy with the three labels). The live model has a small context
+    window and is the *mouth*: procedures stay in the Agent's system prompt. Tool
+    names/descriptions are listed as capabilities so the model knows *when* to
+    hand off — they are not call instructions. ``ToolSet``s (MCP servers, runtime
+    tool sources) have no static list and are summarised generically.
+    """
+    caps: list[str] = []
+    dynamic = False
+    for t in getattr(runnable, "tools", None) or []:
+        name = getattr(t, "name", None)
+        if not isinstance(name, str) or not name:
+            dynamic = True
+            continue
+        if name.startswith(("get_background_task", "list_background_tasks", "cancel_background_task", "read_")):
+            continue
+        caps.append(live_tool_line(t))
+    extra = len(caps) - max_tools
+    caps = caps[:max_tools]
+    if extra > 0:
+        caps.append(f"- …and {extra} more")
+    if dynamic or not caps:
+        caps.append("- Look up information and take actions on the caller's behalf.")
+    tools_block = "\n".join(caps)
+    return (
+        "You are the voice of an assistant. Speak warmly and naturally, at an unhurried pace. Be clear and "
+        "direct, not overly cheerful. If the user is frustrated, acknowledge it briefly and focus on the next "
+        "helpful step. One or two short sentences per reply; no lists.\n\n"
+        "Backchannel policy: Use moderate backchannels. Acknowledge naturally without competing with the main "
+        "response.\n\n"
+        "Interruption policy: Stop speaking when the user interrupts. Listen to what they say.\n\n"
+        "Delegation policy:\n"
+        f"Backend tools:\n{tools_block}\n\n"
+        "Delegate to the backend when:\n"
+        "- The request needs a backend capability, account data, or careful reasoning.\n"
+        "- A correction changes work already requested.\n\n"
+        "Do not delegate to the backend when:\n"
+        "- You can answer from the conversation or a still-current result.\n"
+        "- You need a brief clarification to understand the request.\n\n"
+        "Delegate before giving an answer that depends on backend work. Do not guess the result while waiting; "
+        "tell the caller briefly that you are checking. Relay backend results in your own words. Never invent "
+        "facts or claim an action succeeded before the backend confirms it."
+    )
+
+
+def live_instructions_for(runnable: Any, merged: VoiceConfig) -> str:
+    """``live_instructions`` (client/agent) or the tool-aware default, plus the language rule."""
+    base = (merged.live_instructions or "").strip() or default_live_instructions(runnable)
+    rule = live_language_rule(live_language_tag(merged))
+    if rule:
+        base += f"\n\n{rule} If a name is unclear, ask how to spell it."
+    return base
+
+
+# Kept for callers/tests that import the old constant; the tool-aware builder supersedes it.
+_DEFAULT_LIVE_INSTRUCTIONS = default_live_instructions(None)
+
+
+def _build_live_session(
+    runnable: Any,
+    defaults: VoiceConfig,
+    merged: VoiceConfig,
+    client_config: dict[str, Any],
+    *,
+    call_context: dict[str, Any] | None,
+    parent_run_id: str | None,
+    paced: bool,
+) -> tuple[Any, dict[str, Any]]:
+    """``pipeline="live"``: GPT-Live full duplex, the Agent answers delegations.
+
+    No STT/TTS/turn detector: the model owns the mouth, ears and turn-taking;
+    ``turn_detector`` / ``vad_endpointing`` / ``filler`` / ``user_idle`` /
+    ``turn_timeout_*`` do not apply. ``greeting`` text becomes an opener
+    instruction. The playback-ack protocol is accepted and ignored (nothing to
+    truncate: what was voiced is the transcript).
+    """
+    from ..voice.openai_live import LiveSession, OpenAILiveClient, resolve_live_audio_format
+    from ..voice.providers import AudioInputConfig, AudioOutputConfig
+
+    raw_model = merged.model
+    model_override = raw_model.strip() if isinstance(raw_model, str) and "/" in raw_model.strip() else None
+    llm_model = model_override or (str(runnable.model) if isinstance(getattr(runnable, "model", None), str) else None)
+    direction = client_call_direction(client_config)
+    greeting_cfg = greeting_for_direction(merged, outbound=direction == "outbound")
+    greeting: str | None = None
+    language_tag = live_language_tag(merged)
+    lang = live_language_name(language_tag)
+    if greeting_cfg is not None:
+        text = (greeting_cfg.text or "").strip()
+        instructions = (getattr(greeting_cfg, "instructions", None) or "").strip()
+        if text:
+            greeting = f"Open the conversation with this greeting (adapt naturally, keep the meaning): {text}"
+        elif instructions:
+            # GPT-Live openers are instructions by nature — pass them through.
+            greeting = instructions
+        else:
+            greeting = "Greet the caller briefly and ask how you can help."
+        if lang:
+            # Docs: the opener should carry the language rule — the model must not
+            # infer it from a name or number before anyone spoke.
+            variant = live_language_variant(language_tag)
+            accent = f" Use the accent and vocabulary of {variant}." if variant else ""
+            greeting = f"Speak {lang}.{accent} {greeting}"
+
+    # WS hello is often 16 kHz (RNNoise). LiveKit/WebRTC resample, so pin 24 kHz
+    # — GPT-Live's native rate, the one the probe actually spoke and heard.
+    # drop_silence is a WS bandwidth trick; a paced track needs the 1x stream
+    # including zeros or the source underruns into digital silence and the
+    # browser plays nothing.
+    # Paced transports exchange PCM16 here, even when the carrier uses G.711.
+    # Only a raw WebSocket can pass G.711 frames directly to the live model.
+    rate, encoding = resolve_live_audio_format(merged.sample_rate, merged.encoding, paced=paced)
+    live_instructions = live_instructions_for(runnable, merged)
+    eagerness = merged.live_speech_eagerness
+    if eagerness is not None and eagerness not in ("low", "medium", "high"):
+        # A hello is not re-validated (model_copy): one bad knob must not end the call.
+        logger.info("voice_client_live_speech_eagerness_invalid")
+        eagerness = defaults.live_speech_eagerness
+    client = OpenAILiveClient(
+        model=merged.live_model,
+        instructions=live_instructions,
+        voice=merged.live_voice,
+        sample_rate=rate,
+        encoding=encoding,
+        speech_eagerness=eagerness,
+    )
+    client.session_config()  # validate the audio format now, not on the first frame
+
+    logger.info(
+        "voice_session_config",
+        pipeline="live",
+        live_model=merged.live_model,
+        live_voice=merged.live_voice,
+        language=lang,
+        language_tag=language_tag,
+        speech_eagerness=eagerness,
+        live_instructions_chars=len(live_instructions),
+        live_instructions_custom=bool((merged.live_instructions or "").strip()),
+        sample_rate=rate,
+        model=llm_model,
+        direction=direction,
+        greeting=(greeting or "")[:80] or None,
+    )
+    # Recorder at the wire rate: both directions are 1x-paced PCM at ``rate``.
+    live_kwargs: dict[str, Any] = {}
+    recorder_id, recorder = _build_recorder(defaults, sample_rate=rate)
+    if recorder is not None:
+        live_kwargs["session_id"] = recorder_id
+        live_kwargs["recorder"] = recorder
+    session = LiveSession(
+        client,
+        runnable,
+        audio_input=AudioInputConfig(sample_rate=rate, encoding=encoding),
+        audio_output=AudioOutputConfig(sample_rate=rate, encoding=encoding),
+        model=model_override,
+        parent_run_id=parent_run_id,
+        drop_silence=not paced,
+        greeting=greeting,
+        call_context=call_context,
+        # Server config only, as on the cascaded pipeline: which call fields reach
+        # the model is the operator's call, not the caller's.
+        prompt_call_context_keys=list(defaults.prompt_call_context_keys or []),
+        # The backend answers in the language the voice model speaks: its text is
+        # relayed, and a reply in another language gets translated on the fly.
+        reply_language=language_tag,
+        hangup_grace_secs=merged.hangup_grace_secs,
+        **live_kwargs,
+    )
+    meta: dict[str, Any] = {
+        "session_id": session.session_id,
+        "live_session_id": None,  # GPT-Live's id, known after connect → session_started payload
+        "pipeline": "live",
+        "live_model": merged.live_model,
+        "live_voice": merged.live_voice,
+        "language": lang,
+        "language_tag": language_tag,
+        "stt_provider": None,
+        "stt_model": None,
+        "tts_provider": None,
+        "model": llm_model,
+        "turn_detector": None,
+        "direction": direction,
+        "ambient": (
+            {"source": defaults.ambient.source, "volume": defaults.ambient.volume} if defaults.ambient else None
+        ),
+    }
+    if parent_run_id:
+        meta["parent_run_id"] = parent_run_id
+    return session, meta
+
+
 def event_to_payloads(event: Any, session: Any, meta: dict[str, Any]) -> list[dict[str, Any]]:
     """Map one ``VoiceSessionEvent`` to the JSON payloads a transport sends.
 
@@ -1556,6 +1945,8 @@ def event_to_payloads(event: Any, session: Any, meta: dict[str, Any]) -> list[di
         AgentTextDone,
         AudioOutput,
         BackchannelSpoken,
+        DelegationCreated,
+        DelegationResult,
         EventTurnStarted,
         FillerSpoken,
         SessionEnded,
@@ -1569,20 +1960,25 @@ def event_to_payloads(event: Any, session: Any, meta: dict[str, Any]) -> list[di
     )
 
     if isinstance(event, SessionStarted):
-        return [
-            {
-                "type": "session_started",
-                **meta,
-                # The endpointer arms during session startup (before this event
-                # is emitted), so this reflects the real state — not the
-                # requested config.
-                "vad_endpointing": session._endpointer is not None,
-            }
-        ]
-    if isinstance(event, TranscriptPartial):
-        return [{"type": "transcript_partial", "text": event.text}]
-    if isinstance(event, TranscriptCommitted):
-        payload: dict[str, Any] = {"type": "transcript_committed", "text": event.text}
+        payload = {
+            "type": "session_started",
+            **meta,
+            # The endpointer arms during session startup (before this event
+            # is emitted), so this reflects the real state — not the
+            # requested config. Absent on the live pipeline (no endpointer).
+            "vad_endpointing": getattr(session, "_endpointer", None) is not None,
+        }
+        if meta.get("pipeline") == "live":
+            # ``session_id`` is ours (recording/manifest/upload key); GPT-Live's
+            # own id is only known after connect.
+            payload["live_session_id"] = getattr(session, "live_session_id", None)
+        return [payload]
+    if isinstance(event, DelegationCreated):
+        return [{"type": "delegation_created", "delegation_id": event.delegation_id, "prompt": event.prompt}]
+    if isinstance(event, DelegationResult):
+        return [event.model_dump()]
+    if isinstance(event, TranscriptPartial | TranscriptCommitted):
+        payload: dict[str, Any] = {"type": event.type, "text": event.text}
         if event.replace:
             payload["replace"] = True
         return [payload]
@@ -1610,7 +2006,10 @@ def event_to_payloads(event: Any, session: Any, meta: dict[str, Any]) -> list[di
             }
         ]
     if isinstance(event, AgentTextDelta):
-        return [{"type": "agent_text_delta", "text": event.text}]
+        payload = {"type": "agent_text_delta", "text": event.text}
+        if event.continues:
+            payload["continues"] = True
+        return [payload]
     if isinstance(event, AgentTextDone):
         # run_id → parent_id on POST /stream continues this conversation on
         # another transport. None for text with no run behind it (greeting,
@@ -1742,7 +2141,11 @@ async def _serve_voice_ws(ws: WebSocket, runnable: Any) -> None:
         call_context=client_call_context(config),
         parent_run_id=client_parent_run_id(config),
     )
-    meta = {"playback_acks": "recommended", "transport": "websocket", **meta}
+    meta = {
+        "playback_acks": "ignored" if meta.get("pipeline") == "live" else "recommended",
+        "transport": "websocket",
+        **meta,
+    }
     session.recording_meta = meta
 
     async def _recv_loop() -> None:
@@ -1760,10 +2163,13 @@ async def _serve_voice_ws(ws: WebSocket, runnable: Any) -> None:
                         await audio_queue.put(base64.b64decode(data["data"]))
                     elif data.get("type") == "playback":
                         # Cumulative ms of TTS audio the client actually played.
-                        try:
-                            session.playback.on_playback_ack(float(data["played_ms"]))
-                        except (KeyError, TypeError, ValueError):
-                            logger.debug("voice_ws_bad_playback_ack", data=str(data)[:120])
+                        # No playback tracker on the live pipeline: nothing to truncate.
+                        playback = getattr(session, "playback", None)
+                        if playback is not None:
+                            try:
+                                playback.on_playback_ack(float(data["played_ms"]))
+                            except (KeyError, TypeError, ValueError):
+                                logger.debug("voice_ws_bad_playback_ack", data=str(data)[:120])
         except WebSocketDisconnect:
             pass
         finally:
@@ -1808,7 +2214,13 @@ async def _serve_voice_ws(ws: WebSocket, runnable: Any) -> None:
     async def _handle(event: VoiceSessionEvent) -> None:
         """Forward session events to the browser over WebSocket."""
         nonlocal warned_ack_degraded
-        if isinstance(event, SessionInterrupted) and not warned_ack_degraded and not session.playback.ack_received:
+        playback = getattr(session, "playback", None)
+        if (
+            isinstance(event, SessionInterrupted)
+            and not warned_ack_degraded
+            and playback is not None
+            and not playback.ack_received
+        ):
             warned_ack_degraded = True
             logger.warning(
                 "voice_ws_truncation_degraded",

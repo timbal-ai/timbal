@@ -177,10 +177,12 @@ from .turn_detection import (
     MAX_UNVOICED_COMMIT_WORDS,
     CommitAction,
     CommitDecision,
+    LocalAudioTurnDetector,
     PartialDecision,
     ProviderTurnDetector,
     TurnDetector,
     TurnState,
+    _ends_in_cut_off_word,
     _ends_unfinished,
     _is_pure_backchannel,
     _is_same_user_utterance_refinement,
@@ -1882,9 +1884,8 @@ class VoiceSession:
             bytes_per_second=self._output_bytes_per_second,
         )
         # Default HOLD timeout when a detector returns CommitAction.HOLD without
-        # a per-decision override. Heuristic never HOLDs. Provider HOLDs only
-        # when hold_unfinished_secs is set (and then puts the timeout on the
-        # decision). Local / lexical hold on their own.
+        # a per-decision override. Provider cutoff and unfinished holds put
+        # their timeout on the decision. Local / lexical hold on their own.
         self.hold_timeout_secs = hold_timeout_secs
         # Opt-in. Off → commits and Flux eager behave exactly as before.
         self.entity_patience = bool(entity_patience)
@@ -4738,12 +4739,15 @@ class VoiceSession:
         last = next((row.text for row in reversed(self._transcript[-2:]) if row.role == "user"), "")
         original = spoken_words(last)
         return (
-            len(original) == len(words)
-            and original[:-1] == words[:-1]
+            # A merged turn can have a longer transcript than its last caption.
+            # Require that complete caption as the exact suffix, not an arbitrary
+            # substring of what we heard.
+            len(original) >= len(words)
+            and original[-len(words) : -1] == words[:-1]
             and original[-1].isalpha()
             and original[-1] != words[-1]
             and original[-1].startswith(words[-1])
-            and original == spoken_words(self._caller.partial_text)
+            and original[-len(words) :] == spoken_words(self._caller.partial_text)
             and self._endpointer.speech_secs_in_window(window) == 0
         )
 
@@ -5052,6 +5056,13 @@ class VoiceSession:
                 text_preview=text[:80],
             )
             return
+        held = self._caller.held_text
+        if held and _ends_in_cut_off_word(held):
+            # Completing a clipped word can replace the stem, or absorb
+            # the prediction into it. Neither leaves a separate span that
+            # TurnResumed can safely retract or the eager tool gate can own.
+            self._arm_hold(held, self._caller.hold_timeout or self.hold_timeout_secs, segment=self._caller.held_segment)
+            return
         from .predictive_eou import AUDIO_COMPLETE
 
         p_audio = await self._audio_vote()
@@ -5178,7 +5189,17 @@ class VoiceSession:
         cannot swallow it.
         """
         pending = self._eager_unconfirmed
-        if pending and _same_spoken_words(pending, text):
+        # A final can add a cutoff mark without changing a word. Retract
+        # the eager turn and let the detector decide on that final
+        # before any tool waiting on the prediction is released.
+        if (
+            pending
+            and _same_spoken_words(pending, text)
+            and not (
+                isinstance(self.turn_detector, (ProviderTurnDetector, LocalAudioTurnDetector))
+                and _ends_in_cut_off_word(text)
+            )
+        ):
             self._eager_unconfirmed = None
             self._settle_eager_gate(confirm=True)
             logger.info("flux_eager_confirmed", text_preview=text[:80])
@@ -9441,16 +9462,21 @@ class VoiceSession:
         Both live in the dynamic suffix, so turn two's static prefix matches
         turn one.
         """
-        from .prompt import compose_voice_system_prompt
+        from .prompt import VOICE_TOOL_GUIDANCE, compose_voice_system_prompt
 
         note = None
         heard = self._greeting_heard_text()
         if heard and self._last_run_context is None:
             note = _already_greeted_note(heard)
         now = getattr(self, "_turn_prompt_now", None) or datetime.now(UTC)
+        notes = []
+        if self._performs_audio_tags():
+            notes.append(audio_tags_note(self._audio_tag_policy.tags))
+        if getattr(self.agent, "tools", None):
+            notes.append(VOICE_TOOL_GUIDANCE)
         return compose_voice_system_prompt(
             resolved,
-            voice_note=audio_tags_note(self._audio_tag_policy.tags) if self._performs_audio_tags() else None,
+            voice_note="\n\n".join(notes),
             call_context=self.call_context,
             call_context_keys=self.prompt_call_context_keys,
             now=now,

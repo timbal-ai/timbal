@@ -1129,6 +1129,41 @@ class VoiceConfig(BaseModel):
         # in model_fields_set (which would disable the outbound fallback).
         return omit_empty_voice_blocks(value) if isinstance(value, dict) else value
 
+    pipeline: Literal["cascaded", "live"] = "cascaded"
+    """``"cascaded"``: STT → Agent → TTS (:class:`~timbal.voice.VoiceSession`).
+    ``"live"``: OpenAI GPT-Live full-duplex voice with the Agent as the
+    delegation backend (:class:`~timbal.voice.openai_live.LiveSession`) — STT,
+    TTS and turn-detection settings are ignored; requires ``OPENAI_API_KEY``."""
+    live_model: str = "gpt-live-1.2"
+    """GPT-Live model: ``gpt-live-1.2`` (default) or ``gpt-live-1.1``."""
+    live_voice: str = "marin"
+    """GPT-Live ``audio.output.voice``, fixed for the session (default: ``marin``).
+    The playground groups the built-in voices by accent. For example, Spanish
+    has ``senda``/``lino`` (Spain), ``luciernaga``/``destello`` (Mexico) and
+    ``calandria``/``compas``/``hornero`` (Argentina). See OpenAI's
+    `voice options <https://developers.openai.com/api/docs/guides/live-conversations#voice-options>`_.
+    A voice saved in the OpenAI organization (made from a
+    description with ``POST /v1/audio/voices``, or from a recording) goes by
+    its id, ``voice_…``; OpenAI recommends repeating its description in
+    ``live_instructions``. A voice carries an accent, so pick one that matches
+    ``language``: the *language* itself is a prompt rule (``language`` below).
+    Separate from ``voice`` (TTS voice id)."""
+    live_speech_eagerness: Literal["low", "medium", "high"] | None = None
+    """GPT-Live ``speech_eagerness``, fixed for the session: how readily the
+    model starts a reply in a pause. ``low`` gives the caller more time to
+    finish a thought, ``high`` answers sooner and may cut in on a pause. None
+    leaves the service default (``medium``)."""
+    live_instructions: str | None = None
+    """``session.instructions`` for the *voice* model (≤16k tokens): role,
+    pace, backchannel / interruption policy, when to delegate. None → the
+    recommended skeleton with a delegation policy built from the Agent's
+    tools (:func:`timbal.server.voice.default_live_instructions`). ``language``
+    (or ``reply_language``) appends "Speak <Language> unless the user asks to
+    switch" either way, and a regional tag names the variety too (``es-ES`` →
+    the accent and vocabulary of Spain): GPT-Live takes its accent from the
+    voice and from how the instructions read, and has no language, speed or
+    temperature parameter. Write the instructions in the language the model
+    should speak. The Agent keeps its own full system prompt."""
     stt_provider: str = "deepgram"
     """Deepgram Flux (``DEEPGRAM_API_KEY``), which owns end-of-turn detection.
     Without that key a session falls back to ElevenLabs Scribe. Also supports
@@ -1216,8 +1251,10 @@ class VoiceConfig(BaseModel):
     hold_unfinished_secs: float | None = Field(default=None, gt=0, allow_inf_nan=False)
     """With provider turn detection, wait this long when a commit ends on a
     trailing conjunction, preposition, determiner, or filler, then merge the
-    follow-up. None leaves those commits as turns. Ignored for other detectors.
-    Server-side only."""
+    follow-up. None leaves those commits as turns. An explicit word cutoff
+    (a letter followed by a trailing dash) waits this long or, when unset,
+    1.2 seconds. Interrupt commands and speech over playback bypass the wait.
+    Ignored for other detectors. Server-side only."""
     turn_detector: Any = None
     """Mode name, ``TurnDetector`` instance, or zero-arg factory.
     ``None`` (unset) resolves to ``"provider"`` on an STT with native

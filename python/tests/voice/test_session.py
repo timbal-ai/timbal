@@ -3185,6 +3185,24 @@ class TestStalePartialSweeper:
         assert (session._caller.partial_at <= session._caller.settled_at) is skip
         assert session._caller.partial_text == (words if skip else late)
 
+    @pytest.mark.parametrize(
+        ("caption", "speech", "skip"),
+        [
+            ("The bus to P", 0.0, True),
+            ("The bus to P", 0.032, False),
+            ("The bus to P", None, False),
+            ("The bus to London", 0.0, False),
+            ("bus to P", 0.0, False),
+        ],
+    )
+    def test_clipped_replay_of_last_caption_after_merged_commit(self, caption, speech, skip):
+        session, _, _ = _make_session()
+        _arm_vad(session, _FakeEndpointer(speech))
+        session._caller.partial_text = "The bus to Paris?"
+        session._caller.taken_at = session._caller.settled_at = time.monotonic() - 0.5
+        session._transcript.append(TranscriptEntry(role="user", text="Could you check. The bus to Paris?"))
+        assert session._is_clipped_replay(caption) is skip
+
     @pytest.mark.parametrize("reason", ["disabled", "shared_tick", "old", "other_commit", "new_partial", "hold"])
     def test_clipped_replay_needs_reliable_evidence_from_the_same_turn(self, reason: str) -> None:
         session, _, _ = _make_session()

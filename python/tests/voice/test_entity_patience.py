@@ -195,6 +195,23 @@ def _new(text: str, reason: str = "provider") -> CommitDecision:
 
 
 class TestApplyEntityPatience:
+    @pytest.mark.parametrize(
+        ("held", "final", "expected", "action"),
+        [
+            ("What's the deli-", "What's the delivery time?", "What's the delivery time?", CommitAction.NEW_TURN),
+            ("Busca mi reser-", "reserva de hoy.", "Busca mi reserva de hoy.", CommitAction.NEW_TURN),
+            ("Canvia la reser-", "-va de demà.", "Canvia la reserva de demà.", CommitAction.NEW_TURN),
+            ("My num-", "My number is 415 555", "My number is 415 555", CommitAction.HOLD),
+        ],
+    )
+    async def test_detector_repair_is_not_prefixed_again(self, held, final, expected, action) -> None:
+        state = _state(holding=True, active_user_text=held)
+        decision = await ProviderTurnDetector().on_committed(final, state)
+        assert decision.text == expected
+        result = apply_entity_patience(decision, final, state, enabled=True, hold_secs=2.5)
+        assert result.text == expected
+        assert result.action is action
+
     def test_off_is_unchanged(self) -> None:
         decision = _new("my number is 415 555")
         assert apply_entity_patience(decision, decision.text, _state(), enabled=False, hold_secs=2.5) is decision

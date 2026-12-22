@@ -41,6 +41,8 @@ from .turn_detection import (
     CommitAction,
     CommitDecision,
     TurnState,
+    _ends_in_cut_off_word,
+    _is_cumulative,
     _join_held,
     _normalize_spoken,
 )
@@ -592,6 +594,10 @@ def repeats_held(held: str, partial: str) -> bool:
 
 
 def _contains_held(held: str, piece: str) -> bool:
+    # A detector can finish the stem ("deli-" → "delivery") and remove
+    # the dash. Only relax the exact prefix check for an explicit cutoff.
+    if _ends_in_cut_off_word(held) and _is_cumulative(held, piece):
+        return True
     h = " ".join(held.split())
     p = " ".join(piece.split())
     return bool(h) and (p == h or p.startswith(h + " "))
