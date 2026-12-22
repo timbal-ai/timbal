@@ -733,6 +733,7 @@ async def _run_livekit_session(
     # the call is theirs (``_start_listening``), and is kept by identity because their line joins before that.
     other_tracks: dict[str, asyncio.Queue[Any]] = {}
     listened_identity: str | None = None
+    listened_call_ended = False
     # The loop keeps only weak references to its tasks, and the agent's last turn can take a while.
     listening_tasks: set[asyncio.Task[None]] = set()
 
@@ -860,7 +861,7 @@ async def _run_livekit_session(
             call_control_token=dial.call_control_token,
         )
 
-    def _on_sub(track: Any, pub: Any, participant: Any) -> None:
+    def _on_sub(track: Any, _pub: Any, participant: Any) -> None:
         if session_aborted.is_set():
             return
         _note_caller(participant)
@@ -888,13 +889,15 @@ async def _run_livekit_session(
             return None
         return sess.close()
 
-    async def _start_listening(identity: str) -> None:
+    def _start_listening(identity: str) -> None:
         """A person a bridge dialed in has the call now: stay, silent, and listen to both of them.
 
         The attribute is the answer the platform waits for. Without it the agent is taken out of the room, so every
         way of not listening ends there: nothing here may set it early, or make up for not setting it.
         """
         nonlocal listened_identity
+        if listened_identity is not None or session_aborted.is_set():
+            return
         sess = session_holder.get("s")
         if sess is None or not hasattr(sess, "listen"):
             logger.warning("voice_livekit_cannot_listen", reason="no_session" if sess is None else "pipeline")
@@ -909,22 +912,39 @@ async def _run_livekit_session(
                 async for chunk in audio_stream_to_pcm(stream):
                     yield chunk
 
+        # A participant can leave in the very next room callback, before any task runs.
+        # Register both sides now. Only the network acknowledgement needs to wait.
         try:
             sess.listen(_person_pcm())
-            listened_identity = identity
-            await room.local_participant.set_attributes({AGENT_MODE_ATTRIBUTE: AGENT_MODE_LISTENING})
         except Exception as e:  # noqa: BLE001 - the platform takes the agent out
             logger.error("voice_livekit_listen_failed", error=str(e), exc_info=True)
             return
-        logger.info("voice_livekit_listening", identity=identity)
+        if not sess.listening:
+            return
+        listened_identity = identity
+
+        async def confirm() -> None:
+            if listened_call_ended or session_aborted.is_set() or sess.closed:
+                return
+            try:
+                await room.local_participant.set_attributes({AGENT_MODE_ATTRIBUTE: AGENT_MODE_LISTENING})
+            except Exception as e:  # noqa: BLE001 - the platform takes the agent out
+                logger.error("voice_livekit_listen_failed", error=str(e), exc_info=True)
+                return
+            logger.info("voice_livekit_listening", identity=identity)
+
+        _spawn_listening(confirm(), "voice-livekit-listen")
 
     def _listened_call_over(ended_by: str | None) -> bool:
         """The call the session listens to is over. False when it was not listening to one."""
+        nonlocal listened_call_ended
         sess = session_holder.get("s")
         if not getattr(sess, "listening", False):
             return False
         # The first one to leave ended it. What follows is the platform closing the room, and changes nothing.
-        _spawn_listening(sess.finish_listening(ended_by=ended_by), "voice-livekit-listened-call-over")
+        if not listened_call_ended:
+            listened_call_ended = True
+            _spawn_listening(sess.finish_listening(ended_by=ended_by), "voice-livekit-listened-call-over")
         return True
 
     def _on_participant_disconnected(participant: Any) -> None:
@@ -1000,7 +1020,7 @@ async def _run_livekit_session(
             # Only the server can send without a participant: nobody in the room can silence the agent.
             identity = str(data.get("participant_identity") or "")
             if identity and identity != caller_identity:
-                _spawn_listening(_start_listening(identity), "voice-livekit-listen")
+                _start_listening(identity)
             else:
                 logger.warning("voice_livekit_rejected_listen_control")
             return

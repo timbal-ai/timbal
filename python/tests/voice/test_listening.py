@@ -17,10 +17,20 @@ import numpy as np
 import pytest
 from timbal import Agent
 from timbal.core.test_model import TestModel
+from timbal.state.background import MAX_SESSION_EVENT_CHARS
 from timbal.types.content import ToolUseContent
 from timbal.types.message import Message
-from timbal.voice import AgentTextDone, AudioOutput, SessionEnded, SessionStarted, TranscriptEvent, VoiceSession
-from timbal.voice.listening import MAX_NOTE_CHARS, ended_note
+from timbal.voice import (
+    AgentTextDone,
+    AudioOutput,
+    FillerConfig,
+    FillerSpoken,
+    SessionEnded,
+    SessionStarted,
+    TranscriptEvent,
+    VoiceSession,
+)
+from timbal.voice.listening import ended_note
 from timbal.voice.providers import AudioInputConfig
 from timbal.voice.recording import CallRecorder, LiveSides
 
@@ -150,6 +160,43 @@ async def test_the_turn_that_bridged_goes_on_and_nobody_hears_it() -> None:
     assert ("assistant", "Nobody hears this.") not in call.said
 
 
+@pytest.mark.parametrize("already_synthesizing", [False, True])
+async def test_handover_stops_the_bridge_filler(already_synthesizing: bool) -> None:
+    call = Call()
+    session = call.session
+    phrase = "Still dialing."
+    session.filler = FillerConfig(phrases=[phrase], delay_secs=0 if already_synthesizing else 0.1)
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    async def synthesize(text: str) -> AsyncIterator[bytes]:
+        call.tts.asked.append(text)
+        started.set()
+        await asyncio.wait_for(release.wait(), timeout=2)
+        yield CHUNK
+
+    call.tts.synthesize = synthesize
+
+    async def drive() -> None:
+        await call.stt.inject(committed(REQUEST))
+        await _until(lambda: session._turn_filler_task is not None)
+        filler = session._turn_filler_task
+        if already_synthesizing:
+            await asyncio.wait_for(started.wait(), timeout=2)
+        session.listen(call._drain(call.person_audio))
+        release.set()
+        await _until(filler.done)
+        call.answered.set()
+        await _until(lambda: session._current_turn_task.done())
+        await session.close()
+
+    events = await call.run(drive)
+    assert call.tts.asked == ([phrase] if already_synthesizing else [])
+    assert not any(isinstance(event, AudioOutput | FillerSpoken) for event in events)
+    assert call.said == [("user", REQUEST)]
+    assert call.ran == ["bridge_call", "save_note handed over"]
+
+
 async def test_both_sides_are_transcribed_and_open_no_turn() -> None:
     call = Call()
 
@@ -259,6 +306,44 @@ async def test_the_agent_is_told_how_it_ended_and_gets_a_last_turn(ended_by: str
     assert isinstance(events[-1], SessionEnded)
     meta = call.session.recording_meta
     assert meta["ended_by"] == ended_by and meta["operator_talk_ms"] >= 0 and meta["operator_from_ms"] >= 0
+
+
+async def test_long_call_delivers_the_last_turn_and_preserves_the_full_transcript() -> None:
+    call = Call(person_stt=None)
+    lines = [f"line {i} " + "x" * 100 for i in range(50)]
+
+    async def drive() -> None:
+        await call.hand_over()
+        for line in lines:
+            await call.stt.inject(committed(line))
+        await _until(lambda: len(call.said) == len(lines) + 1)
+        await call.session.finish_listening(ended_by="caller")
+
+    await call.run(drive)
+    assert call.ran.count("file_call") == 1
+    [note] = call.notes
+    assert "The caller hung up." in note and "earlier part left out" in note
+    assert lines[-1] in note and lines[0] not in note
+    assert call.said[1:] == [("user", line) for line in lines]
+
+
+async def test_final_without_partial_after_caller_commit_is_kept_without_operator_stt() -> None:
+    call = Call(person_stt=None)
+    words = "Keep my appointment."
+
+    async def drive() -> None:
+        await call.hand_over()
+        call.mic.put_nowait(CHUNK)
+        ending = asyncio.create_task(call.session.finish_listening(ended_by="operator"))
+        # The provider answers after the audio pump has returned, with no preceding partial.
+        await _until(call.session._listened_mic_task.done)
+        await call.stt.inject(committed(words))
+        await call.stt.finish()
+        await asyncio.wait_for(ending, timeout=4)
+
+    await call.run(drive)
+    assert ("user", words) in call.said
+    assert len(call.notes) == 1 and f"caller: {words}" in call.notes[0]
 
 
 async def test_a_last_turn_that_hangs_does_not_keep_the_session() -> None:
@@ -496,6 +581,61 @@ async def test_the_agent_cannot_hang_up_on_two_people_talking() -> None:
     await call.run(drive)
 
 
+async def test_handover_disarms_a_pending_hangup() -> None:
+    call = Call(person_stt=None)
+    session = call.session
+
+    async def drive() -> None:
+        await call.stt.inject(committed(REQUEST))
+        await _until(lambda: session._current_turn_task is not None)
+        session.end_call(grace_secs=0.2)
+        hangup = session._end_call_task
+        session.listen(call._drain(call.person_audio))
+        call.answered.set()
+        await _until(hangup.done)
+        await session.finish_listening(ended_by="operator")
+
+    await call.run(drive)
+    assert call.ran == ["bridge_call", "save_note handed over", "file_call"]
+
+
+async def test_handover_during_hangup_grace_prevents_commit() -> None:
+    call = Call()
+    session = call.session
+    session.hangup_grace_secs = 10
+    session._hangup_farewell_text = "Goodbye."
+    results = []
+
+    async def drive() -> None:
+        hangup = asyncio.create_task(session.commit_hangup())
+        await _until(lambda: session._hangup_commits == 1)
+        session.listen(call._drain(call.person_audio))
+        results.append(await asyncio.wait_for(hangup, timeout=2))
+        await session.close()
+
+    await call.run(drive)
+    assert results == [False]
+    assert not session._hangup_committed
+
+
+async def test_listening_cannot_report_a_successful_hangup() -> None:
+    call = Call()
+    session = call.session
+    results = []
+
+    async def drive() -> None:
+        await call.hand_over()
+        event = await session.notify("Open a ticket")
+        await asyncio.wait_for(event.settled(), timeout=3)
+        await _until(lambda: session._current_turn_task.done())
+        results.append(await asyncio.wait_for(session.commit_hangup(), timeout=3))
+        await session.close()
+
+    await call.run(drive)
+    assert results == [False]
+    assert call.tts.asked == []
+
+
 async def test_the_recording_has_the_caller_left_and_the_person_right(tmp_path: Path) -> None:
     import av
 
@@ -641,6 +781,23 @@ def test_cutting_the_agent_off_does_not_cut_the_person(tmp_path: Path) -> None:
 def test_a_long_conversation_keeps_its_end() -> None:
     said = [("caller", f"line {i} " + "x" * 90) for i in range(1000)]
     note = ended_note(ended_by=None, talked_secs=61.4, said=said)
-    assert len(note) < MAX_NOTE_CHARS + 1000
+    assert len(note) <= MAX_SESSION_EVENT_CHARS
     assert "line 999 " in note and "line 1 " not in note and "earlier part left out" in note
     assert "61 seconds" in note and "not known who hung up" in note
+
+
+def test_exact_fit_keeps_even_a_short_first_line() -> None:
+    said = [("caller", "ok"), ("operator", "done")]
+    room = MAX_SESSION_EVENT_CHARS - len(ended_note(ended_by="caller", talked_secs=2, said=said))
+    said[-1] = ("operator", "x" * room + "done")
+    note = ended_note(ended_by="caller", talked_secs=2, said=said)
+    assert len(note) == MAX_SESSION_EVENT_CHARS
+    assert "caller: ok" in note and "earlier part left out" not in note
+
+
+def test_oversized_last_line_keeps_its_speaker_and_tail() -> None:
+    text = "x" * (MAX_SESSION_EVENT_CHARS * 2) + " appointment confirmed"
+    note = ended_note(ended_by="operator", talked_secs=123, said=[("operator", text)])
+    assert len(note) <= MAX_SESSION_EVENT_CHARS
+    assert "earlier part left out" in note and "operator: " in note and "appointment confirmed" in note
+    assert "</conversation>" in note

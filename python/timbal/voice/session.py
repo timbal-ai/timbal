@@ -147,7 +147,15 @@ from .language import (
     resolve_reply_language,
     with_reply_language,
 )
-from .listening import DRAIN_SECS, LISTENING, SETTLE_SECS, PersonListener, TranscriberFeed, ended_note
+from .listening import (
+    DRAIN_SECS,
+    LISTENING,
+    SETTLE_SECS,
+    PersonListener,
+    TranscriberFeed,
+    ended_note,
+    wait_for_last_words,
+)
 from .metrics import TurnMetrics, TurnMetricsEvent
 from .mic_activity import MicActivity
 from .playback import BufferedPlaybackTracker, PlaybackTracker, map_played_bytes_to_text
@@ -2233,8 +2241,7 @@ class VoiceSession:
         self._person: PersonListener | None = None
         self._listening_since: float | None = None
         self._listening_ends = False
-        #: The caller has words their transcriber has not settled yet, while the session listens.
-        self._listened_partial = False
+        self._caller_transcribed = asyncio.Event()
         # The caller's audio to their transcriber while the session listens, and the task that pushes it.
         self._listened_mic: TranscriberFeed | None = None
         self._listened_mic_task: asyncio.Task[None] | None = None
@@ -2731,6 +2738,11 @@ class VoiceSession:
             self._merge_deferred_user_text(held)
         self._keep_deferred_transcript()
         self._hand_over(LISTENING)
+        # A goodbye or filler armed while the bridge was ringing no longer belongs to this call.
+        self._stop_end_call()
+        self._settle_hangup_open()
+        self._hangup_committed = False
+        self._block_hangup_filler()
         self._listening_since = time.time()
         if self.started_at is not None:
             from_ms = round((self._listening_since - self.started_at) * 1000)
@@ -2824,9 +2836,7 @@ class VoiceSession:
         if self._listened_mic is not None and self._listened_mic_task is not None:
             self._listened_mic.end()
             await asyncio.wait({self._listened_mic_task})
-        deadline = time.monotonic() + 1.0
-        while self._listened_partial and time.monotonic() < deadline:
-            await asyncio.sleep(0.05)
+        await wait_for_last_words(self._caller_transcribed)
 
     def end_call(self, *, grace_secs: float | None = None) -> None:
         """Hang up once what the agent is saying has been heard.
@@ -3142,7 +3152,7 @@ class VoiceSession:
         The two-phase wait is "play the goodbye, then the quiet window". A tool
         call with no preceding text has nothing to play, so the session says it.
         """
-        if self._closed or self._hangup_farewell_text:
+        if self._closed or self.listening or self._hangup_farewell_text:
             return
         phrase = _hangup_farewell_phrase(self._own_line_language())
         self._hangup_farewell_text = phrase
@@ -3150,6 +3160,8 @@ class VoiceSession:
         logger.info("hangup_farewell", phrase=phrase)
         await self._emit(AgentTextDelta(text=phrase))
         await self._speak(phrase)
+        if self.listening:
+            return
         if not any(entry.role == "assistant" and entry.text == phrase for entry in self._transcript):
             self._transcript.append(TranscriptEntry(role="assistant", text=phrase))
 
@@ -3188,7 +3200,7 @@ class VoiceSession:
         Await this from the hangup tool *before* treating the hangup as done.
         The tool's own side effects belong after a True result.
         """
-        if self._closed:
+        if self._closed or self.listening:
             return False
         # Even a refused attempt lets a later clear goodbye end the call.
         self._hangup_attempted = True
@@ -3261,7 +3273,7 @@ class VoiceSession:
         """``commit_hangup`` once the caller's words end the call: the farewell, the window, the teardown."""
         baseline = self._caller.settled_at
         await self._ensure_hangup_farewell()
-        if self._closed:
+        if self._closed or self.listening:
             return False
         grace = self.hangup_grace_secs
         if grace <= 0:
@@ -3275,7 +3287,7 @@ class VoiceSession:
         give_up = time.monotonic() + self.END_CALL_MAX_WAIT_SECS
         # Whether a goodbye has gone out before the window: audio this turn, or seen pending below.
         goodbye_heard = self._turn_first_audio_at is not None or self._hangup_audio_pending()
-        while not self._closed and self._hangup_audio_pending():
+        while not self._closed and not self.listening and self._hangup_audio_pending():
             if self._caller_retracted_since(baseline):
                 self._mark_hangup_retracted()
                 logger.info("end_call_cancelled", reason="caller_spoke", phase="before_commit")
@@ -3284,7 +3296,7 @@ class VoiceSession:
                 break
             await asyncio.sleep(0.05)
         deadline = time.monotonic() + grace
-        while not self._closed and time.monotonic() < deadline:
+        while not self._closed and not self.listening and time.monotonic() < deadline:
             if self._caller_retracted_since(baseline):
                 self._mark_hangup_retracted()
                 logger.info("end_call_cancelled", reason="caller_spoke", phase="grace")
@@ -3296,10 +3308,11 @@ class VoiceSession:
                 deadline = time.monotonic() + grace
                 deadline = min(deadline, give_up)
             await asyncio.sleep(0.05)
-        if self._closed or self._caller_retracted_since(baseline):
-            if not self._closed:
-                self._mark_hangup_retracted()
-                logger.info("end_call_cancelled", reason="caller_spoke", phase="grace")
+        if self._closed or self.listening:
+            return False
+        if self._caller_retracted_since(baseline):
+            self._mark_hangup_retracted()
+            logger.info("end_call_cancelled", reason="caller_spoke", phase="grace")
             return False
         self._hangup_committed = True
         if goodbye_heard:
@@ -5374,7 +5387,8 @@ class VoiceSession:
         try:
             async for event in self.stt.events():
                 if self.listening:
-                    self._note_listened(event)
+                    if event.type == "committed" and (text := event.text.strip()):
+                        self._transcript.append(TranscriptEntry(role="user", text=text))
                     continue
                 if event.type == "partial" and self._is_clipped_replay(event.text):
                     logger.debug("stt_partial_clipped_replay")
@@ -5495,6 +5509,7 @@ class VoiceSession:
             await self._emit(SessionError(message=f"STT error: {e}"))
         if self.listening:
             # The caller's words stop here. The recording, and the person's words, do not.
+            self._caller_transcribed.set()
             logger.warning("listening_caller_transcriber_ended")
             return
         # STT stream ended (exhausted, error, or connection lost).
@@ -5516,15 +5531,6 @@ class VoiceSession:
         if self._resumed_tail is not None:
             await self._speech.wait_for(self._speech.tail)
         await self.close()
-
-    def _note_listened(self, event: TranscriptEvent) -> None:
-        """The caller's words while a person has the call: kept, never answered."""
-        text = event.text.strip()
-        if event.type == "partial":
-            self._listened_partial = bool(text)
-        elif event.type == "committed" and text:
-            self._listened_partial = False
-            self._transcript.append(TranscriptEntry(role="user", text=text))
 
     def _turn_state(self) -> TurnState:
         """Snapshot of session state for :class:`TurnDetector` decisions."""
@@ -7956,7 +7962,7 @@ class VoiceSession:
         self._turn_filler_audio_baseline = 0
         self._soft_audio_baseline = 0
         self._soft_segments_baseline = 0
-        self._hangup_filler_blocked = False
+        self._hangup_filler_blocked = self.listening
         self._turn_call_ending = asyncio.Event()
         self._turn_beat_cut = None
         self._hangup_farewell_text = ""
@@ -8057,7 +8063,7 @@ class VoiceSession:
                 ):
                     reply.retry_blocked = True
 
-                if arm_think_filler:
+                if arm_think_filler and not self.listening:
                     arm_think_filler = False
                     self._turn_filler_task = asyncio.create_task(self._filler_flow())
                 reply.phase = "awaiting_agent_event"
@@ -9029,7 +9035,11 @@ class VoiceSession:
         self._turn_filler_text = f"{self._turn_filler_text} {phrase}".strip()
         logger.info("filler_speak", phrase=phrase, tool=tool_name, **_trace_debug_fields())
         await self._speak(phrase, filler=True)
-        if self._cancel_turn.is_set() or ((task := asyncio.current_task()) is not None and task.cancelling()):
+        if (
+            self.listening
+            or self._cancel_turn.is_set()
+            or ((task := asyncio.current_task()) is not None and task.cancelling())
+        ):
             return
         # Everything below commits only after synthesis finishes: a turn
         # cancelled mid-speak must not count a filler that never reached the

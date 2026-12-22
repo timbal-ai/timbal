@@ -30,6 +30,7 @@ class _Session:
         self.listening = False
         self.heard: list[bytes] = []
         self.finished: list[str | None] = []
+        self.ended = asyncio.Event()
         self.running = asyncio.Event()
 
     def listen(self, audio: Any) -> None:
@@ -43,6 +44,7 @@ class _Session:
 
     async def finish_listening(self, *, ended_by: str | None = None) -> None:
         self.finished.append(ended_by)
+        self.ended.set()
 
     async def prepare(self) -> None: ...
 
@@ -165,6 +167,16 @@ async def test_who_leaves_first_ended_it(call: _Call) -> None:
     await _settle()
     assert call.session.finished[0] == "operator"
     assert not call.session.closed, "the agent has a last turn"
+
+
+@pytest.mark.parametrize("who", ["operator", "caller"])
+async def test_hangup_in_the_same_tick_as_listen(call: _Call, who: str) -> None:
+    call.joins(call.operator, b"operator")
+    call.told_to_listen()
+    call.leaves(getattr(call, who))
+    await asyncio.wait_for(call.session.ended.wait(), timeout=1)
+    assert call.session.finished == [who]
+    assert call.attributes == []
 
 
 async def test_the_caller_hanging_up_ends_it(call: _Call) -> None:
