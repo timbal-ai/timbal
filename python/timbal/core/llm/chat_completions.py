@@ -225,6 +225,7 @@ def prepare_chat_completions_request(
     # tools instead of letting dict.update clobber the generated list.
     provider_params = dict(provider_params)
     extra_tools = provider_params.pop("tools", None)
+    extra_headers = {**(provider_params.pop("extra_headers", None) or {}), **request_headers}
     # Pop the session key before update so Groq (no key; automatic prefix cache
     # on GPT-OSS only) never receives prompt_cache_key.
     apply_openai_prompt_cache_key(provider, chat_completions_kwargs, provider_params)
@@ -243,8 +244,12 @@ def prepare_chat_completions_request(
             chat_completions_kwargs["metadata"] = {**(existing if isinstance(existing, dict) else {}), **routing}
 
     async def _create_stream():
-        res = await client.chat.completions.create(extra_headers=request_headers, **chat_completions_kwargs)
-        async for chunk in res:
-            yield chunk
+        res = await client.chat.completions.create(extra_headers=extra_headers, **chat_completions_kwargs)
+        try:
+            async for chunk in res:
+                yield chunk
+        finally:
+            if hasattr(res, "aclose"):
+                await res.aclose()
 
     return _create_stream, f"{provider} Chat Completions"

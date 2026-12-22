@@ -4,7 +4,7 @@ import json
 import os
 from datetime import UTC, datetime
 from typing import get_args
-from unittest.mock import MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
 import pytest
@@ -621,7 +621,7 @@ async def test_catalog_models_serialize_pinned_sections(model_id, openai_api, mo
         sdk = AsyncAnthropic if provider == "anthropic" else AsyncOpenAI
         base_url = "https://test.invalid" if provider == "anthropic" else "https://test.invalid/v1"
         client = sdk(api_key="test-key", base_url=base_url, http_client=http)
-        monkeypatch.setattr("timbal.core.llm.router._resolve_client", lambda *_: (client, None))
+        monkeypatch.setattr("timbal.core.llm.router._resolve_client", AsyncMock(return_value=(client, None)))
         async for _ in _llm_router(
             model=model_id, system_prompt=prompt, messages=[Message.validate("Hi")], max_tokens=64
         ):

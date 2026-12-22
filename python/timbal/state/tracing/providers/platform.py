@@ -33,6 +33,7 @@ from .base import TracingProvider, _inputs_changed
 if TYPE_CHECKING:
     from collections.abc import Callable
 
+    from ....platform._http_session import _ServerTraceSession, _Session
     from ...config import PlatformConfig
     from ...context import RunContext
 
@@ -288,24 +289,34 @@ _CAPS_FAMILIES_MAX = 1024
 # Saves and reads run on event loops in more than one thread (a worker per thread, the flush at exit): the
 # capability cache is read, filled, refreshed and evicted under this lock.
 _CAPS_LOCK = threading.Lock()
-_GZIP_INLINE_MAX = 256 * 1024
+_COMPRESS_INLINE_MAX = 256 * 1024
 
 
-async def _gzip(body: bytes) -> bytes:
-    """Large bodies compress off the event loop: a whole multi-MB trace would block it (a voice turn)
-    for tens of ms. ``body`` is already encoded, so nothing changes under the thread."""
-    if len(body) <= _GZIP_INLINE_MAX:
-        return gzip.compress(body, compresslevel=5)
-    return await asyncio.to_thread(gzip.compress, body, 5)
+def _compress_sync(body: bytes, encoding: str) -> bytes:
+    if encoding == "zstd":
+        from zstandard import ZstdCompressor
+
+        # Keep a right-sized allocation for the cache, as for completed replay blocks.
+        return memoryview(ZstdCompressor(level=3).compress(body)).tobytes()
+    return gzip.compress(body, 5)
+
+
+async def _compress(body: bytes, encoding: str) -> bytes:
+    """Create and release the compressor on the worker for large traces."""
+    if len(body) <= _COMPRESS_INLINE_MAX:
+        return _compress_sync(body, encoding)
+    return await asyncio.to_thread(_compress_sync, body, encoding)
 
 
 class _HostCaps:
     """What a platform host advertised it accepts (learned from its responses), and what it turned down."""
 
-    __slots__ = ("delta", "delta_rejected", "gzip", "gzip_rejected", "select_resume")
+    __slots__ = ("delta", "delta_rejected", "gzip", "gzip_rejected", "select_resume", "zstd", "zstd_rejected")
 
     def __init__(self) -> None:
         self.gzip = False
+        self.zstd = False
+        self.zstd_rejected = False
         self.delta = False
         # A rejection outlives later advertisements (a proxy may pass the header but not the body) and
         # overrides a forced format, so one bad host never drops saves.
@@ -315,8 +326,12 @@ class _HostCaps:
 
     def learn(self, headers) -> None:
         found = _header_items(headers)
-        if "gzip" in found.get("accept-encoding", "").lower():
-            self.gzip = True
+        encodings = found.get("accept-encoding", "").lower().split(",")
+        for item in encodings:
+            if item.strip() == "gzip":
+                self.gzip = True
+            elif item.strip() == "zstd":
+                self.zstd = True
         if DELTA_MEDIA_TYPE in found.get("accept-patch", "").lower():
             self.delta = True
         if "resume" in found.get(SELECT_HEADER, "").lower():
@@ -331,7 +346,7 @@ class RunPath(str):
 
     ``family`` names the endpoint and is a prefix of the path, so a declaration is tied to the route it
     declares, e.g. ``RunPath(f"orgs/{org}/chat/runs/{run_id}", family=f"orgs/{org}/chat/runs")``. What that
-    endpoint advertised (gzip, span deltas, ``select=resume``) and refused is then learned once for all its
+    endpoint advertised (compression, span deltas, ``select=resume``) and refused is then learned once for all its
     runs. A plain string declares nothing: that run's destination keeps its own, which is always right (one
     destination is one endpoint) and costs relearning per run, including one refused save per run for a format
     the endpoint advertises (or is forced) and then refuses. Whoever computes the path declares it: a subclass
@@ -372,7 +387,9 @@ def _header_items(headers) -> dict[str, str]:
     return {str(name).lower(): value for name, value in items() if isinstance(value, str)}
 
 
-_TRACE_POOLS: dict[asyncio.AbstractEventLoop, object] = {}
+_TRACE_POOLS: dict[asyncio.AbstractEventLoop, _Session] = {}
+# A plain get() on the same loop must not determine how later server bursts are pooled.
+_SERVER_TRACE_POOLS: dict[asyncio.AbstractEventLoop, _ServerTraceSession] = {}
 
 
 @contextlib.contextmanager
@@ -396,22 +413,26 @@ def _as_run(run_context: RunContext):
 def _pooled():
     """Trace requests on this loop share one connection pool, so a save does not pay a TLS handshake each time.
 
-    Uses the platform HTTP session (no response cookies, per loop and process); a caller that already scoped
-    one keeps it. Closed at :meth:`PlatformTracingProvider.flush`; a loop that ends without one only leaves
-    idle keep-alive sockets for the GC.
+    Uses the platform HTTP session (no response cookies, per loop and process); an explicit caller scope
+    keeps its own pool. Server jobs opt into the loop pool for traces only.
+    The idle reaper and :meth:`PlatformTracingProvider.flush` close the pool.
     """
-    from ....platform._http_session import _SESSION, _Session
+    from ....platform._http_session import _SESSION, _ServerTraceSession, _Session
 
     current = _SESSION.get()
+    server = False
     if current is not None and current.usable():
-        yield
-        return
+        if not current.share_trace_pool:
+            yield
+            return
+        server = True
     loop = asyncio.get_running_loop()
-    for stale in [other for other in _TRACE_POOLS if other.is_closed()]:
-        del _TRACE_POOLS[stale]
-    session = _TRACE_POOLS.get(loop)
+    pools = _SERVER_TRACE_POOLS if server else _TRACE_POOLS
+    for stale in [other for other in pools if other.is_closed()]:
+        del pools[stale]
+    session = pools.get(loop)
     if session is None or not session.usable():
-        session = _TRACE_POOLS[loop] = _Session()
+        session = pools[loop] = _ServerTraceSession() if server else _Session()
     token = _SESSION.set(session)
     try:
         yield
@@ -419,11 +440,30 @@ def _pooled():
         _SESSION.reset(token)
 
 
-async def _close_pool() -> None:
-    session = _TRACE_POOLS.pop(asyncio.get_running_loop(), None)
-    if session is not None:
+async def close_idle_trace_pool(idle_seconds: float) -> None:
+    """Retire an idle trace pool even when no further request comes to expire the sockets."""
+    loop = asyncio.get_running_loop()
+    session = _SERVER_TRACE_POOLS.get(loop)
+    if session is None:
+        return
+    cutoff = loop.time() - idle_seconds
+    if not session.borrowers and session.idle_since <= cutoff:
+        del _SERVER_TRACE_POOLS[loop]
         session.retired = True
-        await session.close_if_idle()
+    try:
+        await session.close_idle_pools(cutoff)
+    except Exception as exc:
+        # A close failure must not stop reaping jobs and other clients.
+        logger.warning("trace_pool_close_failed", error_type=type(exc).__name__)
+
+
+async def _close_pool() -> None:
+    loop = asyncio.get_running_loop()
+    for pools in (_SERVER_TRACE_POOLS, _TRACE_POOLS):
+        session = pools.pop(loop, None)
+        if session is not None:
+            session.retired = True
+            await session.close_if_idle()
 
 
 SNAPSHOT_HEADER = "x-timbal-snapshot"
@@ -550,9 +590,8 @@ class PlatformTracingProvider(TracingProvider):
     than what a later save sent."""
 
     compress: bool | None = None
-    """Gzip each PATCH body (``Content-Encoding: gzip``). ``None``: when ``TIMBAL_TRACE_GZIP`` is set, or
-    once the endpoint advertised it (``Accept-Encoding: gzip`` on a response, RFC 7694; for an app's runs, the
-    host)."""
+    """True forces gzip, False sends plain JSON. By default honor TIMBAL_TRACE_GZIP,
+    then prefer Zstandard when installed and advertised by the endpoint, then negotiated gzip."""
 
     deltas: bool | None = None
     """Send span deltas instead of whole traces (``Content-Type: application/vnd.timbal.trace-delta+json``):
@@ -576,8 +615,8 @@ class PlatformTracingProvider(TracingProvider):
     # run key -> its keep-alive timer, while the run is in flight and has saved at least once.
     _keepalives: ClassVar[OrderedDict[str, _KeepAlive]] = OrderedDict()
 
-    # run key -> (monotonic time of the last successful save, the exact PATCH body sent)
-    _recent: ClassVar[OrderedDict[str, tuple[float, bytes]]] = OrderedDict()
+    # run key -> (monotonic save time, self-contained snapshot, content encoding)
+    _recent: ClassVar[OrderedDict[str, tuple[float, bytes, str | None]]] = OrderedDict()
     # Snapshots are numbered as they are taken (_next_snapshot): saves of one run overlap (parallel
     # tools, background children) and their PATCHes can finish in any order.
     # run key -> the run's saves in flight. Kept apart from _recent so eviction cannot lose it, and dropped
@@ -651,18 +690,18 @@ class PlatformTracingProvider(TracingProvider):
     @classmethod
     def _prune_recent(cls, now: float, capacity: int, ttl: float) -> None:
         recent = PlatformTracingProvider._recent
-        size = sum(len(body) for _, body in recent.values())
+        size = sum(len(body) for _, body, _ in recent.values())
         # Entries are ordered by their last successful save, oldest first.
         # Purge expired entries even when the requested key is absent.
         while recent:
-            saved_at, body = next(iter(recent.values()))
+            saved_at, body, _ = next(iter(recent.values()))
             if len(recent) <= capacity and size <= cls._recent_max_bytes and now - saved_at < ttl:
                 break
             recent.popitem(last=False)
             size -= len(body)
 
     @classmethod
-    def _remember(cls, key: str, snapshot: int, body: bytes | None) -> None:
+    def _remember(cls, key: str, snapshot: int, body: bytes | None, encoding: str | None = None) -> None:
         """Settle a finished save of ``snapshot``; ``body`` is None when the save failed."""
         capacity, ttl = cls._recent_limits()
         now = time.monotonic()
@@ -681,7 +720,7 @@ class PlatformTracingProvider(TracingProvider):
             # Popped even when the body is not kept: the platform may hold this snapshot now.
             recent.pop(key, None)
             if body is not None and len(body) <= cls._recent_max_bytes:
-                recent[key] = (now, body)
+                recent[key] = (now, body, encoding)
         cls._prune_recent(now, capacity, ttl)
 
     @classmethod
@@ -692,7 +731,14 @@ class PlatformTracingProvider(TracingProvider):
         if entry is None:
             return None
         # Parsed afresh each time, so a reader can never change what the next one sees.
-        stored = json.loads(entry[1])
+        _, body, encoding = entry
+        if encoding == "gzip":
+            body = gzip.decompress(body)
+        elif encoding == "zstd":
+            from zstandard import ZstdDecompressor
+
+            body = ZstdDecompressor().decompress(body)
+        stored = json.loads(body)
         return Trace(stored["trace"], parent_id=stored.get("parent_id"))
 
     @staticmethod
@@ -766,14 +812,18 @@ class PlatformTracingProvider(TracingProvider):
         return cls._host_caps(platform_config.host, family, create=create)
 
     @classmethod
-    def _compressing(cls, caps: _HostCaps) -> bool:
-        if caps.gzip_rejected:
-            return False
-        if cls.compress is not None:
-            return cls.compress
-        if os.environ.get("TIMBAL_TRACE_GZIP", "").strip().lower() in ("1", "true", "yes"):
-            return True
-        return caps.gzip
+    def _encoding(cls, caps: _HostCaps, allow_zstd: bool) -> str | None:
+        if cls.compress is False:
+            return None
+        force_gzip = cls.compress is True or os.getenv("TIMBAL_TRACE_GZIP", "").strip().lower() in ("1", "true", "yes")
+        if not force_gzip and allow_zstd and caps.zstd and not caps.zstd_rejected:
+            from importlib.util import find_spec
+
+            if find_spec("zstandard") is not None:
+                return "zstd"
+        if not caps.gzip_rejected and (force_gzip or caps.gzip):
+            return "gzip"
+        return None
 
     @classmethod
     def _sending_deltas(cls, caps: _HostCaps) -> bool:
@@ -1176,7 +1226,9 @@ class PlatformTracingProvider(TracingProvider):
         return platform_config, run_path, cls._recent_key(platform_config, run_path)
 
     @classmethod
-    async def _save(cls, run_context: RunContext, *, plain: bool = False, resend: bool = True) -> None:
+    async def _save(
+        cls, run_context: RunContext, *, plain: bool = False, resend: bool = True, allow_zstd: bool = True
+    ) -> None:
         """One PATCH. ``plain``: whole and uncompressed whatever the host advertised. ``resend``: send it
         again, numbered above, if the platform kept a newer snapshot this process did not write."""
         from ....errors import PlatformError
@@ -1213,11 +1265,11 @@ class PlatformTracingProvider(TracingProvider):
             # across processes, retries and stalls.
             "X-Timbal-Snapshot": str(snapshot),
         }
-        compressed = not plain and cls._compressing(caps)
-        if compressed:
-            headers["Content-Encoding"] = "gzip"
+        encoding = None if plain else cls._encoding(caps, allow_zstd)
+        if encoding:
+            headers["Content-Encoding"] = encoding
         try:
-            wire = await _gzip(body) if compressed else body
+            wire = await _compress(body, encoding) if encoding else body
             with _pooled(), _as_run(run_context):
                 res = await _request(
                     method="PATCH",
@@ -1238,22 +1290,27 @@ class PlatformTracingProvider(TracingProvider):
                 while len(oversized) > _DELTA_RUNS_MAX:
                     oversized.popitem(last=False)
                 logger.warning("platform_trace_too_large", run_id=run_context.id, bytes=len(body))
-                await cls._save(run_context, plain=plain, resend=resend)
+                await cls._save(run_context, plain=plain, resend=resend, allow_zstd=allow_zstd)
                 return
-            if not (delta or compressed) or getattr(e, "status_code", None) not in (400, 415, 422):
+            if not (delta or encoding) or getattr(e, "status_code", None) not in (400, 415, 422):
                 raise
+            if encoding == "zstd":
+                # Only remember a refusal if the same save succeeded without Zstandard.
+                await cls._save(run_context, resend=resend, allow_zstd=False)
+                caps.zstd_rejected = True
+                return
             # Today's server answers a gzip body with 400 (its JSON extractor cannot parse it), a server
             # with the layer with 415. The same save whole and uncompressed tells a rejected format from
             # a bad save: only when that one lands is the format off for this endpoint, starting now.
             await cls._save(run_context, plain=True, resend=resend)
             caps.delta_rejected = caps.delta_rejected or delta
-            caps.gzip_rejected = caps.gzip_rejected or compressed
+            caps.gzip_rejected = caps.gzip_rejected or encoding == "gzip"
             logger.warning(
                 "platform_trace_format_rejected",
                 host=platform_config.host,
                 status=e.status_code,
                 deltas=delta,
-                gzip=compressed,
+                gzip=encoding == "gzip",
                 **cls._family_log(run_path),
             )
             return
@@ -1291,7 +1348,7 @@ class PlatformTracingProvider(TracingProvider):
                 logger.warning("platform_trace_save_superseded", run_id=run_context.id, stored=int(stored))
                 return
             logger.info("platform_trace_save_stale", run_id=run_context.id, sent=snapshot, stored=int(stored))
-            await cls._save(run_context, plain=plain, resend=False)
+            await cls._save(run_context, plain=plain, resend=False, allow_zstd=allow_zstd)
             return
         if sent:
             cls._delta_run(key).acked.update(sent)
@@ -1300,7 +1357,11 @@ class PlatformTracingProvider(TracingProvider):
         elif not delta and key in PlatformTracingProvider._delta_runs:
             # A whole trace replaces the platform's span rows: what they acknowledged is gone.
             PlatformTracingProvider._delta_runs[key].acked.clear()
-        cls._remember(key, snapshot, cache_body)
+        # A full upload can be reused as-is. A delta needs its independently assembled snapshot.
+        if delta:
+            cls._remember(key, snapshot, cache_body)
+        else:
+            cls._remember(key, snapshot, wire, encoding)
 
     @classmethod
     def _delta_body(

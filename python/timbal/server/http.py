@@ -28,7 +28,7 @@ from ..logs import setup_logging
 from ..state import RunContext, set_run_context
 from ..state.tracing.providers import TRACING_UNSET
 from ..utils import ImportSpec, is_port_in_use, json_response_carries
-from .jobs import DEFAULT_READ_LIMIT, JobStore, RunIdInUse
+from .jobs import DEFAULT_READ_LIMIT, Job, JobStore, RunIdInUse
 from .voice import merge_voice_config
 
 logger = structlog.get_logger("timbal.server.http")
@@ -37,6 +37,39 @@ logger = structlog.get_logger("timbal.server.http")
 # `/events` endpoints. Long enough to be worth holding open, short enough to
 # stay under the usual proxy idle timeouts.
 MAX_WAIT_MS = 30_000
+
+
+async def _event_streamer(job_id: str, job: Job) -> AsyncGenerator[str, None]:
+    # `id:` carries the seq so a client reading the stream always knows
+    # the cursor to reconnect with, without having to look inside the
+    # payload. Reconnection itself goes through
+    # `GET /runs/{run_id}/events?after=`: this route is a POST, so it is
+    # not reachable by `EventSource` and nothing here consumes
+    # `Last-Event-ID`.
+    last_seen = 0
+    async for seq, event in job.follow():
+        last_seen = seq
+        yield f"id: {seq}\ndata: {event}\n\n"
+
+    if last_seen < job.last_seq:
+        # A reader the log outran (backpressure on a long run) has been
+        # cut off mid-stream. Ending the response here is byte-identical
+        # to a run that finished cleanly — the exact lie `expired`
+        # exists to catch — so say so before closing.
+        notice = json.dumps(
+            {
+                "run_id": job_id,
+                "next_cursor": last_seen,
+                "done": True,
+                "expired": True,
+            }
+        )
+        yield f"event: expired\ndata: {notice}\n\n"
+
+
+def _stream_payload(event: Any) -> str:
+    # ASCII JSON keeps the wire format and makes len(payload) its byte count.
+    return json.dumps(event.model_dump(mode="json"))
 
 
 def _expired_events(run_id: str, after: int) -> JSONResponse:
@@ -53,6 +86,22 @@ def _expired_events(run_id: str, after: int) -> JSONResponse:
     )
 
 
+async def _reap_idle_resources(store: JobStore, stop: asyncio.Event) -> None:
+    """Release replay logs and provider sockets even when a worker stops receiving traffic."""
+    from ..core.llm.clients import close_idle_clients
+    from ..state.tracing.providers.platform import close_idle_trace_pool
+
+    # Match the provider pool's five-second HTTPX keep-alive window.
+    while not stop.is_set():
+        try:
+            await asyncio.wait_for(stop.wait(), timeout=5)
+        except TimeoutError:
+            store.reap()
+            await close_idle_clients(idle_seconds=5)
+            await close_idle_trace_pool(idle_seconds=5)
+    await close_idle_clients(idle_seconds=0)
+
+
 @asynccontextmanager
 async def lifespan(
     app: FastAPI,
@@ -61,7 +110,8 @@ async def lifespan(
     logger.info("loading_runnable", import_spec=import_spec)
     runnable = import_spec.load()
     app.state.runnable = runnable
-    app.state.job_store = JobStore()
+    # The lifespan flush owns the event loop's trace pool. Other platform calls stay scoped to the job.
+    app.state.job_store = JobStore(retain_tasks=False, share_trace_pool=True)
     app.state.voice_config = merge_voice_config(runnable)
     # Serverless voice boxes: serve one session, then exit (env read here at
     # server start — post-CRIU-restore — never at import time).
@@ -95,12 +145,20 @@ async def lifespan(
     # Durable chat sessions with work waiting (a queued message, a turn the last process died in) go on now.
     from .chat import restore_chat_sessions
 
+    stop_reaper = asyncio.Event()
+    reaper = asyncio.create_task(_reap_idle_resources(app.state.job_store, stop_reaper))
+    packer = asyncio.create_task(app.state.job_store.pack_finished())
     try:
         # Inside the try: whatever fails here, what startup already began (the voice warmup, the LiveKit
         # driver) is stopped below, not left running in a server that never came up.
         await restore_chat_sessions(app)
         yield
     finally:
+        stop_reaper.set()
+        packer.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await packer
+        await reaper
         from .chat import close_chat_sessions
 
         await close_chat_sessions(app)
@@ -285,7 +343,12 @@ def create_app() -> FastAPI:
         """
         try:
             return app.state.job_store.create_job(
-                app.state.runnable, req_data, job_id=run_id, replayable=replayable, require_new=require_new
+                app.state.runnable,
+                req_data,
+                job_id=run_id,
+                replayable=replayable,
+                require_new=require_new,
+                encode_event=_stream_payload if replayable else None,
             )
         except RunIdInUse as e:
             state = "a finished run (context.require_new)" if e.finished else "a running run"
@@ -387,35 +450,8 @@ def create_app() -> FastAPI:
 
         job_id, job = _create_job(run_id, req_data, require_new=require_new)
 
-        async def event_streamer() -> AsyncGenerator[str, None]:
-            # `id:` carries the seq so a client reading the stream always knows
-            # the cursor to reconnect with, without having to look inside the
-            # payload. Reconnection itself goes through
-            # `GET /runs/{run_id}/events?after=`: this route is a POST, so it is
-            # not reachable by `EventSource` and nothing here consumes
-            # `Last-Event-ID`.
-            last_seen = 0
-            async for seq, event in job.follow():
-                last_seen = seq
-                yield f"id: {seq}\ndata: {json.dumps(event.model_dump(mode='json'))}\n\n"
-
-            if last_seen < job.last_seq:
-                # A reader the log outran (backpressure on a long run) has been
-                # cut off mid-stream. Ending the response here is byte-identical
-                # to a run that finished cleanly — the exact lie `expired`
-                # exists to catch — so say so before closing.
-                notice = json.dumps(
-                    {
-                        "run_id": job_id,
-                        "next_cursor": last_seen,
-                        "done": True,
-                        "expired": True,
-                    }
-                )
-                yield f"event: expired\ndata: {notice}\n\n"
-
         return StreamingResponse(
-            event_streamer(), media_type="text/event-stream", headers=_policy_headers(run_context)
+            _event_streamer(job_id, job), media_type="text/event-stream", headers=_policy_headers(run_context)
         )
 
     @app.get("/runs/{run_id}/events")
@@ -461,7 +497,7 @@ def create_app() -> FastAPI:
             status_code=200,
             content={
                 "run_id": run_id,
-                "events": [{"seq": seq, "data": event.model_dump(mode="json")} for seq, event in events],
+                "events": [{"seq": seq, "data": json.loads(event)} for seq, event in events],
                 "next_cursor": next_cursor,
                 "done": done,
                 "expired": False,

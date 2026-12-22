@@ -26,7 +26,7 @@ import anyio
 import httpx
 import pytest
 import structlog
-from timbal.core import mcp_schemas
+from timbal.core import mcp_schemas, mcp_transport
 from timbal.core.mcp import MCPServer
 from timbal.core.mcp_requests import _note_posts
 from timbal.core.test_model import TestModel
@@ -163,6 +163,74 @@ async def _ping(client: MCPServer):
 
 
 class TestHttpResilience:
+    async def test_only_overlapping_trust_loads_share_work(self, monkeypatch):
+        create_context = httpx.create_ssl_context
+        release = threading.Event()
+        calls = []
+
+        def load():
+            calls.append(threading.get_ident())
+            assert release.wait(5)
+            return create_context()
+
+        monkeypatch.setattr(httpx, "create_ssl_context", load)
+        first = asyncio.create_task(mcp_transport._load_trust())
+        second = asyncio.create_task(mcp_transport._load_trust())
+        try:
+            await asyncio.sleep(0)  # both openers have joined the pending load
+            first.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await first
+        finally:
+            release.set()
+        shared = await second
+        assert len(calls) == 1
+        assert shared.verify_mode and shared.check_hostname
+        assert await mcp_transport._load_trust() is not shared
+        assert len(calls) == 2
+
+    async def test_cancel_during_trust_store_load_then_connect(self, monkeypatch, http_server):
+        loop = asyncio.get_running_loop()
+        started = asyncio.Event()
+        release = threading.Event()
+        create_context = httpx.create_ssl_context
+        owner = threading.get_ident()
+
+        def slow_context():
+            assert threading.get_ident() != owner
+            loop.call_soon_threadsafe(started.set)
+            assert release.wait(5)
+            return create_context()
+
+        client = MCPServer(transport="http", url=http_server.url)
+        try:
+            with monkeypatch.context() as patch:
+                patch.setattr(httpx, "create_ssl_context", slow_context)
+                opening = asyncio.create_task(client.resolve())
+                try:
+                    await asyncio.wait_for(started.wait(), 2)
+                    opening.cancel()
+                    with pytest.raises(asyncio.CancelledError):
+                        await asyncio.wait_for(opening, 2)
+                    assert client._owner_task is None and client._session is None
+                finally:
+                    release.set()
+                    await asyncio.gather(opening, return_exceptions=True)
+            assert (await _ping(client)).output == "pong"
+        finally:
+            await client.close()
+
+    async def test_http_client_respects_trust_store_override(self, monkeypatch, http_server, tmp_path):
+        client = MCPServer(transport="http", url=http_server.url)
+        try:
+            with monkeypatch.context() as patch:
+                patch.setenv("SSL_CERT_FILE", str(tmp_path / "missing-ca.pem"))
+                with pytest.raises(ConnectionError, match="FileNotFoundError"):
+                    await client.resolve()
+            assert (await _ping(client)).output == "pong"
+        finally:
+            await client.close()
+
     async def test_dead_server_mid_call_fails_fast_then_reconnects(self, http_server):
         client = MCPServer(transport="http", url=http_server.url)
         try:
@@ -333,6 +401,8 @@ class _CutStreamHandler(BaseHTTPRequestHandler):
     - ``cut in an event``: the stream ends inside an event, after its ``id`` line: no event was dispatched;
     - ``answer``, ``gzip answer``, ``bare cr answer``: the answer, as the last bytes of the stream (gzip-encoded, or
       with bare CR line endings, which the SDK's parser dispatches only at the end of the stream);
+    - ``keepalive``, ``stalled end``, ``broken end``, ``extra event``: an answer on a persistent connection with a
+      complete or missing terminator, malformed framing or more data;
     - ``string id answer``: the answer, its id echoed as a string (``"1"`` for ``1``), which the SDK matches;
     - ``json reset`` / ``json garbage``: a JSON answer cut short (fewer bytes than its ``Content-Length``) / not JSON;
     - ``html``: a ``200`` whose body is ``text/html``, no answer the SDK can read;
@@ -446,6 +516,10 @@ class _CutStreamHandler(BaseHTTPRequestHandler):
             return
         body = json.loads(self.rfile.read(int(self.headers.get("Content-Length") or 0)) or b"{}")
         method, server = body.get("method"), self.server
+        if method == "notifications/initialized":
+            server.notification_port = self.client_address[1]
+        elif method == "tools/list":
+            server.list_port = self.client_address[1]
         if method == "initialize":
             server.inits += 1
             self.session_header = f"s{server.inits}" if server.mode.startswith("restarted") else None
@@ -501,6 +575,29 @@ class _CutStreamHandler(BaseHTTPRequestHandler):
         if method not in server.cut or (method == "tools/list" and server.calls.count("tools/list") > 1):
             return self._json({"jsonrpc": "2.0", "id": body["id"], "result": {"tools": []}})
         server.request_id, mode = body["id"], server.mode
+        if mode in ("keepalive", "stalled end", "broken end", "extra event"):
+            server.ports.append(self.client_address[1])
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Transfer-Encoding", "chunked")
+            self.end_headers()
+            payload = self._answer(body["id"])
+            end = {
+                "keepalive": b"0\r\n\r\n",
+                "broken end": b"bad-chunk\r\n",
+                "stalled end": b"",
+                "extra event": b"4\r\n: \n\n\r\n",
+            }[mode]
+            self.wfile.write(b"%x\r\n%s\r\n" % (len(payload), payload) + end)
+            if mode != "keepalive":
+                self.close_connection = True
+                self.connection.settimeout(5)
+                try:
+                    if not self.connection.recv(1):
+                        server.cut_done.set()
+                except ConnectionResetError:
+                    server.cut_done.set()
+            return
         if mode == "html":
             page = b"<html>gateway error</html>"
             self.send_response(200)
@@ -553,6 +650,7 @@ def _cut_stream_server(mode, cut=("tools/call",)):
     server = ThreadingHTTPServer(("127.0.0.1", 0), _CutStreamHandler)
     server.mode, server.cut, server.calls, server.request_id = mode, cut, [], None
     server.names, server.inits, server.cut_done = [], 0, threading.Event()
+    server.ports = []
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     try:
@@ -592,6 +690,67 @@ class TestResponseStreamEnds:
     of waiting its whole ``timeout`` (600 s by default) for an answer nothing will send (#292). The SDK's own client
     waits too: it reads the stream, finds no answer, and returns without failing the request. Decided once the SDK
     is done with the stream (and with resuming it), so a request whose answer did come is never failed."""
+
+    @pytest.mark.parametrize("answered", [False, True])
+    async def test_cancellation_during_eof_probe_still_closes_the_body(self, monkeypatch, answered):
+        from timbal.core import mcp_requests
+
+        reading = asyncio.Event()
+        closed = asyncio.Event()
+
+        class Body(httpx.AsyncByteStream):
+            async def __aiter__(self):
+                yield b"event"
+                reading.set()
+                await asyncio.Event().wait()
+
+            async def aclose(self):
+                closed.set()
+
+        monkeypatch.setattr(mcp_requests, "_SSE_EOF_TIMEOUT_S", 30)
+        writer = mcp_requests._Answered(None, 1)
+        stream = mcp_requests._EventStreamBody(Body(), writer)
+        assert await anext(aiter(stream)) == b"event"
+        writer.answered = answered
+        if answered:
+            closing = asyncio.create_task(stream.aclose())
+            await asyncio.wait_for(reading.wait(), 2)
+            closing.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await closing
+        else:
+            await asyncio.wait_for(stream.aclose(), 2)
+            assert not reading.is_set()
+        assert closed.is_set()
+
+    async def test_complete_sse_posts_reuse_the_http_connection(self):
+        with _cut_stream_server("keepalive") as (server, url):
+            client = MCPServer(transport="http", url=url)
+            try:
+                await client.resolve()
+                # Even the empty 202 acknowledgement should leave its socket usable.
+                assert server.notification_port == server.list_port
+                for _ in range(4):
+                    assert (await _call(client)).content[0].text == "answered"
+                assert len(server.ports) == 4 and len(set(server.ports)) == 1
+            finally:
+                await client.close()
+
+    @pytest.mark.parametrize("mode", ["stalled end", "broken end", "extra event"])
+    async def test_unfinished_body_after_an_answer_discards_only_its_socket(self, mode):
+        with _cut_stream_server(mode) as (server, url):
+            client = MCPServer(transport="http", url=url)
+            try:
+                await client.resolve()
+                session = client._session
+                assert (await _call(client)).content[0].text == "answered"
+                await until(server.cut_done.is_set, 2)
+                server.mode = "keepalive"
+                assert (await _call(client)).content[0].text == "answered"
+                assert client._session is session
+                assert len(server.ports) == 2 and server.ports[0] != server.ports[1]
+            finally:
+                await client.close()
 
     @pytest.mark.parametrize(
         "mode", ["eof", "reset", "cut in an event", "event id", "resume cut", "json reset", "json garbage", "html"]

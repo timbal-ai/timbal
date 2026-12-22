@@ -193,7 +193,11 @@ def prepare_messages_request(
                 },
             }
         res = await client.messages.create(extra_headers=extra_headers, **anthropic_kwargs)
-        async for chunk in res:
-            yield chunk
+        try:
+            async for chunk in res:
+                yield chunk
+        finally:
+            if hasattr(res, "aclose"):
+                await res.aclose()
 
     return _create_stream, "Anthropic"

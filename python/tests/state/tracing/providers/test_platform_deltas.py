@@ -8,6 +8,7 @@ decompression, `Accept-Encoding` / `Accept-Patch` advertisement, span upserts or
 import asyncio
 import gzip
 import json
+import threading
 import time
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -1264,14 +1265,15 @@ class TestTransientFailures:
         assert [s["seq"] for s in server.patches[-1]["body"]["spans"]] == [1]
 
     async def test_large_bodies_compress_off_the_event_loop(self, monkeypatch):
-        offloaded = []
-        original = asyncio.to_thread
+        loop_thread = threading.get_ident()
+        compression_threads = []
+        original = gzip.compress
 
-        async def spy(func, *args, **kwargs):
-            offloaded.append(func)
-            return await original(func, *args, **kwargs)
+        def spy(*args, **kwargs):
+            compression_threads.append(threading.get_ident())
+            return original(*args, **kwargs)
 
-        monkeypatch.setattr(asyncio, "to_thread", spy)
+        monkeypatch.setattr(gzip, "compress", spy)
         server = FakePlatform()
         PlatformTracingProvider._host_caps(CONFIG.host).gzip = True
         _, provider = tool_loop(1)
@@ -1280,7 +1282,7 @@ class TestTransientFailures:
         ctx._trace["r"].metadata["blob"] = blob
         with patch("timbal.platform.utils._request", server.request):
             await provider._store(ctx)
-        assert offloaded == [gzip.compress]
+        assert len(compression_threads) == 1 and compression_threads[0] != loop_thread
         assert server.patches[-1]["gzip"] and server.runs[ctx.id]["trace"][0]["metadata"]["blob"] == blob
 
     async def test_an_owed_save_pushed_out_of_the_bound_is_logged(self, monkeypatch):

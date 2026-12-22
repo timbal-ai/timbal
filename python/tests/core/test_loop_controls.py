@@ -2,6 +2,7 @@
 
 import asyncio
 import time
+from unittest.mock import AsyncMock
 
 import pytest
 from timbal import Agent, Tool
@@ -421,7 +422,7 @@ class TestIdleWatchdog:
     async def test_router_passes_it_through(self, monkeypatch):
         factory, _ = scripted_stream([1.0])
         monkeypatch.setattr(router_module, "prepare_messages_request", lambda **_: (factory, "fake"))
-        monkeypatch.setattr(router_module, "_resolve_client", lambda *_a, **_k: (None, None))
+        monkeypatch.setattr(router_module, "_resolve_client", AsyncMock(return_value=(None, None)))
         context()
         with pytest.raises(ModelStreamStalled):
             await collect(

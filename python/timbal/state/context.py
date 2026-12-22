@@ -64,8 +64,7 @@ _ABANDONED_CALLS_MAX = 4096
 
 
 def _note_abandoned_call(call_id: str, run_context: "RunContext") -> None:
-    driver = run_context.__dict__.get("_driver")
-    _ABANDONED_CALLS[call_id] = weakref.ref(driver) if driver is not None else None
+    _ABANDONED_CALLS[call_id] = run_context.__dict__.get("_driver")
     if len(_ABANDONED_CALLS) > _ABANDONED_CALLS_MAX:
         del _ABANDONED_CALLS[next(iter(_ABANDONED_CALLS))]
 
@@ -80,7 +79,8 @@ def _left_behind(call_id: str) -> bool:
     if driver is None:
         return False  # who was consuming it is not known: not shown to be a leftover
     try:
-        return driver() is asyncio.current_task()
+        task = driver()
+        return task is not None and task is asyncio.current_task()
     except RuntimeError:  # no running loop here (a thread): not the consumer's task
         return False
 
@@ -388,7 +388,7 @@ class RunContext(BaseModel):
     #       or step body, forked or on a context the handler built and set; a background
     #       child), or that has ended (a task it left running), unless the id is only what a
     #       stream left mid-way left in its consumer's task (``_left_behind``, by ``_driver``:
-    #       the task consuming this run, noted when its root starts). The run is None when it
+    #       a weak reference to the consuming task, noted when the root starts). The run is None when it
     #       cannot be told. The
     #       way up the call chain across runs: an approval reviewer follows it to the agent the
     #       person talks to, since this run's own root agent got its prompt from that call's
