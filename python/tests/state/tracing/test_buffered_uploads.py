@@ -394,6 +394,73 @@ async def until(condition, timeout: float = 2.0) -> None:
         await asyncio.sleep(0.005)
 
 
+async def test_initial_delay_combines_bursts_without_delaying_acting_tools_or_the_end():
+    storage = make_storage().configured(
+        durability="buffered", initial_flush_delay_s=60.0, flush_interval_s=60.0, store_before_acting=True
+    )
+    checkpoints = []
+
+    async def lookup(query: str) -> str:
+        # Give the background drain time to start both before and after each checkpoint.
+        await asyncio.sleep(0.01)
+        checkpoints.append(list(storage.stored))
+        return query
+
+    original = get_run_context()
+    try:
+        set_run_context(RunContext(tracing_provider=storage))
+        agent = Agent(
+            name="worker",
+            model=TestModel(responses=tool_rounds(2, 1)),
+            tools=[Tool(name="lookup", handler=lookup, read_only=False)],
+            tracing_provider=storage,
+        )
+        output = await asyncio.wait_for(agent(prompt="go").collect(), timeout=2.0)
+    finally:
+        set_run_context(original)
+
+    assert output.status.code == "success"
+    assert checkpoints == [storage.stored[:1], storage.stored[:2]]
+    assert storage.stored == [
+        {"spans": 2, "finished": False},
+        {"spans": 4, "finished": False},
+        {"spans": 6, "finished": True},
+    ]
+    assert uploads.pending_runs() == []
+
+
+@pytest.mark.parametrize("limit", ["initial_flush_delay_s", "flush_interval_s", "max_lag_s"])
+async def test_initial_delay_bounded_by_first_change_interval_and_lag(limit):
+    options = dict(initial_flush_delay_s=60.0, flush_interval_s=60.0, max_lag_s=60.0)
+    options[limit] = 0.03
+    storage = make_storage().configured(durability="buffered", **options)
+    ctx = await finished_run(storage)
+    ctx._live_background += 1
+    storage.stored.clear()
+    storage.store_tasks.clear()
+    await ctx._save_trace()
+    await asyncio.sleep(0)
+    assert not storage.store_tasks
+    await until(lambda: len(storage.stored) == 1)
+    assert storage.store_tasks[-1].endswith("_drain")
+    await ctx._save_trace(barrier=True)
+    assert not uploads.pending_runs()
+
+
+async def test_shutdown_flush_bypasses_the_initial_delay():
+    storage = make_storage().configured(durability="buffered", initial_flush_delay_s=60.0, flush_interval_s=60.0)
+    ctx = await finished_run(storage)
+    ctx._live_background += 1
+    storage.stored.clear()
+    await ctx._save_trace()
+    await asyncio.sleep(0)
+    await ctx._save_trace()
+    assert not storage.stored
+    await uploads.flush_all(timeout=1.0)
+    assert len(storage.stored) == 1
+    assert not uploads.pending_runs()
+
+
 async def test_a_save_during_a_barrier_write_is_stored_after_it():
     """One write per run at a time: a background save while a barrier writes lands after it, never under it."""
     state = {"version": 0, "delays": []}

@@ -355,6 +355,12 @@ class TracingProvider(ABC):
     """Buffered mode: the least time between the starts of two background saves of one run. ``None`` reads
     ``TIMBAL_TRACE_FLUSH_INTERVAL_MS``, else 0.5 s."""
 
+    initial_flush_delay_s: float = 0.0
+    """Buffered mode: optionally wait this long after the first unsaved change before starting a
+    background upload. Short bursts can then be covered by the next barrier (including a tool
+    checkpoint), which never waits for the timer. Applies again when a barrier has drained the run.
+    Capped by the flush interval and max lag. Defaults to immediate to preserve crash visibility."""
+
     max_lag_s: float | None = None
     """Buffered mode: how old a run's oldest unsaved change may get before its saves are awaited again
     (uploads failing or falling behind). ``None`` reads ``TIMBAL_TRACE_MAX_LAG_S``, else 30 s."""

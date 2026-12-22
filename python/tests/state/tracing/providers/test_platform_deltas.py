@@ -212,6 +212,42 @@ def same_trace(stored, local, server):
 
 
 class TestNegotiation:
+    @pytest.mark.parametrize("level", [None, False, -1, 10, 2.5, "1"])
+    def test_invalid_gzip_level_rejected_at_configuration(self, level):
+        with pytest.raises(ValueError, match="gzip_level"):
+            PlatformTracingProvider.configured(gzip_level=level)
+
+    @pytest.mark.parametrize("size", [1024, 512 * 1024])
+    async def test_level_only_changes_compression_after_negotiation(self, size, monkeypatch):
+        server = FakePlatform(deltas=False)
+        _, provider = tool_loop(1)
+        fast = provider.configured(gzip_level=1)
+        levels = []
+        compress = gzip.compress
+
+        def observe(data, compresslevel):
+            levels.append(compresslevel)
+            return compress(data, compresslevel=compresslevel)
+
+        monkeypatch.setattr(gzip, "compress", observe)
+        ctx = RunContext(tracing_provider=fast)
+        blob = "x" * size
+        ctx._trace["r"] = {
+            "call_id": "r",
+            "path": "a",
+            "parent_call_id": None,
+            "t0": 0,
+            "t1": 1,
+            "metadata": {"blob": blob},
+        }
+        with patch("timbal.platform.utils._request", server.request):
+            await fast._store(ctx)
+            await fast._store(ctx)
+            await provider._store(ctx)
+        assert [p["gzip"] for p in server.patches] == [False, True, True]
+        assert levels == [1, 5]
+        assert all(p["body"]["trace"][0]["metadata"]["blob"] == blob for p in server.patches)
+
     async def test_without_advertisement_saves_are_whole_and_plain(self):
         server = FakePlatform(advertise=False)
         agent, provider = tool_loop(3)

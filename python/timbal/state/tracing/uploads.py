@@ -457,6 +457,14 @@ async def _upload_while_pending(run: _RunUploads) -> None:
     loop = asyncio.get_running_loop()
     key = _key(run.context)
     interval = _flush_interval(run.provider)
+    # A short burst can finish at a barrier before we need a background snapshot.
+    # Anchor the delay to the first unsaved change so a busy run cannot extend it.
+    if run.started_at == float("-inf") and run.unsent_since is not None and not run.failures:
+        delay = getattr(run.provider, "initial_flush_delay_s", 0.0)
+        if delay > 0:
+            wait = run.unsent_since + min(delay, interval, _max_lag(run.provider)) - loop.time()
+            if wait > 0:
+                await asyncio.sleep(wait)
     while run.pending:
         backoff = min(MAX_BACKOFF_S, interval * (2**run.failures)) if run.failures else interval
         wait = run.started_at + backoff - loop.time()

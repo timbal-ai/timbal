@@ -292,12 +292,12 @@ _CAPS_LOCK = threading.Lock()
 _GZIP_INLINE_MAX = 256 * 1024
 
 
-async def _gzip(body: bytes) -> bytes:
+async def _gzip(body: bytes, level: int) -> bytes:
     """Large bodies compress off the event loop: a whole multi-MB trace would block it (a voice turn)
     for tens of ms. ``body`` is already encoded, so nothing changes under the thread."""
     if len(body) <= _GZIP_INLINE_MAX:
-        return gzip.compress(body, compresslevel=5)
-    return await asyncio.to_thread(gzip.compress, body, 5)
+        return gzip.compress(body, compresslevel=level)
+    return await asyncio.to_thread(gzip.compress, body, level)
 
 
 class _HostCaps:
@@ -580,6 +580,10 @@ class PlatformTracingProvider(TracingProvider):
     once the endpoint advertised it (``Accept-Encoding: gzip`` on a response, RFC 7694; for an app's runs, the
     host)."""
 
+    gzip_level: int = 5
+    """Compression level for gzipped snapshots, from 0 to 9. Lower levels favor CPU time over
+    upload size. This setting leaves the endpoint negotiation and plain JSON fallback unchanged."""
+
     deltas: bool | None = None
     """Send span deltas instead of whole traces (``Content-Type: application/vnd.timbal.trace-delta+json``):
     a save carries the finished spans the platform has not acknowledged and a root header; the run's end
@@ -636,6 +640,11 @@ class PlatformTracingProvider(TracingProvider):
     # Another process may write the same run later (an approval resumed
     # elsewhere); past this, the platform's copy is the one to trust.
     _recent_ttl_s: ClassVar[float] = 300.0
+
+    def __init_subclass__(cls, **kwargs) -> None:
+        super().__init_subclass__(**kwargs)
+        if type(cls.gzip_level) is not int or not 0 <= cls.gzip_level <= 9:
+            raise ValueError("gzip_level must be an integer from 0 to 9")
 
     @classmethod
     def _run_path(cls, platform_config: PlatformConfig, run_id: str) -> str:
@@ -1243,7 +1252,7 @@ class PlatformTracingProvider(TracingProvider):
         if compressed:
             headers["Content-Encoding"] = "gzip"
         try:
-            wire = await _gzip(body) if compressed else body
+            wire = await _gzip(body, cls.gzip_level) if compressed else body
             with _pooled(), _as_run(run_context):
                 res = await _request(
                     method="PATCH",
