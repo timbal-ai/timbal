@@ -650,6 +650,25 @@ def test_audio_that_catches_up_for_longer_than_is_held_stays_where_it_was_said(m
     assert call.most_waiting < 13 * 32_000
 
 
+@pytest.mark.parametrize("most_held", [1.0, 2.0, 60.0])
+@pytest.mark.parametrize("then", ["goes on", "is live, the rest lost", "is live for a moment, the rest lost"])
+def test_a_break_while_catching_up_moves_nothing(monkeypatch: pytest.MonkeyPatch, then: str, most_held: float) -> None:
+    monkeypatch.setattr(LiveSides, "MOST_HELD_SECS", most_held)
+    # Six seconds stuck. A second and a half of making up for it, two packets for each said, and then a break.
+    caller: Arrivals = {}
+    waiting: list[int] = []
+    for step in range(1500):
+        waiting.append(step)
+        if 100 <= step < 400 or 475 <= step < 535:
+            continue
+        if step >= 535 and then != "goes on":
+            waiting = [step] if step < 560 or "moment" not in then else []
+        caller[step], waiting = waiting[:2], waiting[2:]
+    call = Timeline(caller, _arrivals(1500))
+    assert call.heard(CALLER) == [step for at in sorted(caller) for step in caller[at]]
+    assert (call.moved(CALLER), call.moved(PERSON)) == (0, 0)
+
+
 def test_someone_who_drops_for_good_while_catching_up_is_where_they_said_it() -> None:
     caller = _arrivals(600, (range(100, 400), "slow"))
     call = Timeline({step: said for step, said in caller.items() if step < 500}, _arrivals(1600))

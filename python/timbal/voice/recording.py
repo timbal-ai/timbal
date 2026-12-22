@@ -167,6 +167,11 @@ class LiveSides:
         """Keep ``chunk`` until it is known whether it is late or was said just now."""
         before = it.began[-1] + len(it.held[-1]) if it.held else it.end
         fresh = not it.held or now - len(chunk) - before > self._lag
+        if fresh and it.catching_up:
+            # What came before this break was late: it was making up for what is missing. What comes now is a
+            # question of its own.
+            self._place_held(it, late=True)
+            before = it.end
         if fresh:
             it.held.append(bytearray())
             it.began.append(max(before, now - len(chunk)))
