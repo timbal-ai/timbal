@@ -62,6 +62,9 @@ class SessionEnded(VoiceSessionEvent):
 class TranscriptPartial(VoiceSessionEvent):
     type: Literal["transcript_partial"] = "transcript_partial"
     text: str
+    # GPT-Live can reopen a committed row. Each partial then contains the
+    # full revised text of that row until TranscriptCommitted(replace=True).
+    replace: bool = False
 
 
 class TranscriptCommitted(VoiceSessionEvent):

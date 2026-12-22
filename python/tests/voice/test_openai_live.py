@@ -387,12 +387,17 @@ class TestAudioAndTranscripts:
         script = [
             user(" I live in", 1000, 1400),
             agent_tx(" Nice", 2000, 2200),  # commits "I live in"
-            user(" Barcelona", 1400, 1800),  # contiguous with the closed row
-            0.3,
+            user(" Barce", 1400, 1600),  # contiguous with the closed row
+            user("lona", 1600, 1800),
             CLOSED,
         ]
         s = LiveSession(FakeLiveTransport(script), row_gap_ms=800, row_close_slack_ms=100)
         events = await _collect(s)
+        assert [(e.text, e.replace) for e in events if isinstance(e, TranscriptPartial)] == [
+            ("I live in", False),
+            ("I live in Barce", True),
+            ("I live in Barcelona", True),
+        ]
         committed = [(e.text, e.replace) for e in events if isinstance(e, TranscriptCommitted)]
         assert committed == [("I live in", False), ("I live in Barcelona", True)]
         assert [(e.role, e.text) for e in s.transcript if e.role == "user"] == [("user", "I live in Barcelona")]

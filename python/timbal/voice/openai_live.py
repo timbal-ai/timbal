@@ -1726,7 +1726,7 @@ class LiveSession:
             row.add(frag)
         self._arm_row_timer(role)
         if role == "user":
-            await self._emit(TranscriptPartial(text=_tidy_row_text(row.text)))
+            await self._emit(TranscriptPartial(text=_tidy_row_text(row.text), replace=row.entry is not None))
         else:
             await self._emit(AgentTextDelta(text=delta, continues=reopened))
 

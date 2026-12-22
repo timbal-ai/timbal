@@ -4,7 +4,14 @@ import pytest
 from timbal import Agent
 from timbal.core.test_model import TestModel
 from timbal.server.voice import CLIENT_SETTABLE_VOICE_FIELDS, build_voice_session, event_to_payloads
-from timbal.voice import DelegationCreated, DelegationResult, SessionStarted, VoiceConfig, VoiceSession
+from timbal.voice import (
+    DelegationCreated,
+    DelegationResult,
+    SessionStarted,
+    TranscriptPartial,
+    VoiceConfig,
+    VoiceSession,
+)
 from timbal.voice.openai_live import LiveSession, OpenAILiveClient
 
 
@@ -222,6 +229,13 @@ class TestPayloads:
         assert payload["pipeline"] == "live" and payload["live_session_id"] == "live_abc"
         # Ours: the recording / manifest / platform-session key, known before connect.
         assert payload["session_id"] == session.session_id and len(session.session_id) == 32
+
+    def test_partial_marks_only_a_reopened_caller_row(self, monkeypatch):
+        session, meta = self._session(monkeypatch)
+        (partial,) = event_to_payloads(TranscriptPartial(text="I live in"), session, meta)
+        assert partial == {"type": "transcript_partial", "text": "I live in"}
+        (update,) = event_to_payloads(TranscriptPartial(text="I live in Barcelona", replace=True), session, meta)
+        assert update == {"type": "transcript_partial", "text": "I live in Barcelona", "replace": True}
 
     def test_delegation_events_are_forwarded(self, monkeypatch):
         session, meta = self._session(monkeypatch)

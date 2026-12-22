@@ -483,6 +483,7 @@
   .msg.status {
     margin: 0.35rem auto 0.65rem;
     max-width: 90%;
+    overflow-wrap: anywhere;
     text-align: center;
     color: var(--text-muted);
     font-size: 0.75rem;
@@ -492,6 +493,7 @@
     background: rgba(0, 0, 0, 0.03);
     border: 1px solid var(--border);
   }
+  .msg.status a { color: var(--primary); font-style: normal; }
 
   .msg { margin-bottom: 0.65rem; max-width: 90%; }
   .msg.user {
@@ -2018,6 +2020,7 @@ async function buildWsConnect() {
   return {
     url: `${wsBase}/${path}?rev=${encodeURIComponent(v.rev)}&ticket=${encodeURIComponent(ticket)}`,
     protocols: ['timbal.v1'],
+    runsUrl: studioRunsUrl(v),
   };
 }
 
@@ -2369,6 +2372,28 @@ function log(cls, text) {
   transcriptEl.scrollTop = transcriptEl.scrollHeight;
   updateEmptyState();
   return d;
+}
+
+// Capture the dialed project, never the editable form or a link supplied by
+// the agent. A local/custom target may not store traces in Timbal Studio.
+let sessionRunsUrl = null;
+function studioRunsUrl(platform) {
+  if (!platform) return null;
+  const { api, org, project } = platform;
+  const origin = api === 'https://api.timbal.ai' ? 'https://app.timbal.ai'
+    : api === 'https://api.dev.timbal.ai' ? 'https://sandbox.timbal.ai' : null;
+  if (!origin || !org || !project) return null;
+  return `${origin}/org/${encodeURIComponent(org)}/project/${encodeURIComponent(project)}/studio/runs`;
+}
+
+function replaceLastUserText(text) {
+  const users = transcriptEl.querySelectorAll('.msg.user');
+  const last = users[users.length - 1];
+  if (!last) return false;
+  last.textContent = text;
+  transcriptEl.scrollTop = transcriptEl.scrollHeight;
+  updateEmptyState();
+  return true;
 }
 
 let partialEl = null;
@@ -2884,7 +2909,8 @@ function sessionConfigPayload() {
 }
 
 /** Fresh-session UI/playback state, shared by both transports. */
-function resetSessionUi() {
+function resetSessionUi(runsUrl = null) {
+  sessionRunsUrl = runsUrl;
   transcriptEl.innerHTML = '';
   window._assistantEl = null;
   window._lastAssistantEl = null;
@@ -2933,8 +2959,9 @@ async function start() {
 
   if (transportSelect.value === 'livekit') {
     let dial;
-    if (targetMode() === 'platform') {
-      dial = await mintPlatformLivekitDial();
+    const pv = targetMode() === 'platform' ? platformValues() : null;
+    if (pv) {
+      dial = await mintPlatformLivekitDial(pv);
       if (gen !== startGen) return;
     } else {
       dial = spawned?.livekit;
@@ -2942,7 +2969,7 @@ async function start() {
         throw new Error('Launcher did not return a LiveKit dial (url/token). Put LIVEKIT_API_KEY / LIVEKIT_API_SECRET / TIMBAL_LIVEKIT_URL in the .env next to where you launched the playground (or the agent .env).');
       }
     }
-    await startLivekit(gen, dial);
+    await startLivekit(gen, dial, studioRunsUrl(pv));
     return;
   }
 
@@ -2990,7 +3017,7 @@ async function start() {
     const sr = rnnoiseCtxActive ? Math.round(ctxRate / 3) : ctxRate;
     sessionSampleRate = sr;
     ws.send(JSON.stringify({ sample_rate: sr, ...sessionConfigPayload() }));
-    resetSessionUi();
+    resetSessionUi(dial.runsUrl);
     setConn('live', 'Starting…', 'Loading STT / turn models (first session can take a few seconds)…');
     if (playbackAckTimer) clearInterval(playbackAckTimer);
     playbackAckTimer = setInterval(() => sendPlaybackAck(false), PLAYBACK_ACK_INTERVAL_MS);
@@ -3089,7 +3116,8 @@ function handleServerMessage(msg) {
         updateEmptyState();
         break;
       case 'transcript_partial':
-        setPartial(msg.text);
+        if (msg.replace && replaceLastUserText(msg.text)) setPartial(null);
+        else setPartial(msg.text);
         break;
       case 'agent_status':
         setStatus(msg.text || '');
@@ -3105,8 +3133,23 @@ function handleServerMessage(msg) {
         console.info('delegation prompt', msg.prompt);
         break;
       case 'delegation_result': {
-        const tag = msg.error ? 'error' : msg.stale ? (msg.spoken ? 'stale' : 'stale → quiet') : 'spoken';
-        log('status', `← backend [${tag}]: ${msg.text}${msg.run_id ? `  (run ${msg.run_id})` : ''}`);
+        // "spoken" means sent to the voice model, which may paraphrase it.
+        const delivery = msg.spoken ? 'sent to voice' : 'quiet';
+        const tag = msg.error ? 'error' : msg.stale ? `stale · ${delivery}` : delivery;
+        // A delegation can span several spoken turns. Link its own result.
+        const row = log('status', `← backend (${msg.delegation_id}) [${tag}] ${msg.text}`);
+        if (msg.run_id && sessionRunsUrl) {
+          const link = document.createElement('a');
+          link.href = `${sessionRunsUrl}?run=${encodeURIComponent(msg.run_id)}`;
+          link.target = '_blank';
+          link.rel = 'noopener noreferrer';
+          link.textContent = `View run ${msg.run_id} ↗`;
+          row.textContent += ' · ';
+          row.appendChild(link);
+        } else if (msg.run_id) {
+          row.textContent += ` · Run ${msg.run_id}`;
+        }
+        transcriptEl.scrollTop = transcriptEl.scrollHeight;
         setStatus(null);
         break;
       }
@@ -3151,16 +3194,7 @@ function handleServerMessage(msg) {
           window._assistantEl = null;
         }
         window._sawUserCommit = true;
-        if (msg.replace) {
-          const users = transcriptEl.querySelectorAll('.msg.user');
-          const last = users[users.length - 1];
-          if (last) {
-            last.textContent = msg.text;
-            transcriptEl.scrollTop = transcriptEl.scrollHeight;
-            updateEmptyState();
-            break;
-          }
-        }
+        if (msg.replace && replaceLastUserText(msg.text)) break;
         log('user', msg.text);
         break;
       case 'agent_text_delta':
@@ -3262,8 +3296,7 @@ const LIVEKIT_EVENTS_TOPIC = 'timbal.events';
  * the body-discriminated `POST voice/rtc`; preview is `POST voice/preview` —
  * both answer `{transport, url, token, room, identity}` after the box joined.
  */
-async function mintPlatformLivekitDial() {
-  const pv = platformValues();
+async function mintPlatformLivekitDial(pv) {
   validatePlatform(pv);
   const isPreview = pv.endpoint === 'preview';
   setConn('connecting', 'Connecting', isPreview
@@ -3292,7 +3325,7 @@ async function mintPlatformLivekitDial() {
   return dial;
 }
 
-async function startLivekit(gen, dial) {
+async function startLivekit(gen, dial, runsUrl) {
   setConn('connecting', 'Connecting', `Joining LiveKit room ${dial.room}…`);
   const { Room, RoomEvent, Track } = await import(LIVEKIT_CLIENT_ESM);
   lkTrackNs = Track;
@@ -3418,13 +3451,14 @@ async function startLivekit(gen, dial) {
   if (gen !== startGen) return;
   sessionSampleRate = sr;
   sendHello();
-  resetSessionUi();
+  resetSessionUi(runsUrl);
   setConn('live', 'Starting…', 'Loading STT / turn models (first session can take a few seconds)…');
   updateEmptyState();
 }
 
 async function startRtc(gen) {
-  const isPlatform = targetMode() === 'platform';
+  const mode = targetMode();
+  const isPlatform = mode === 'platform';
   // One snapshot for the whole dial: the ICE-gathering wait below yields for
   // seconds, and form edits during it must not mix endpoint/rev/token between
   // reads — changes apply on the next Start.
@@ -3507,7 +3541,7 @@ async function startRtc(gen) {
 
   let rtcUrl = '/voice/rtc';
   const rtcHeaders = { 'Content-Type': 'application/json' };
-  if (targetMode() === 'local') {
+  if (mode === 'local') {
     rtcUrl = localBase() + '/voice/rtc';
   } else if (isPlatform) {
     // Same signaling contract on both endpoints — preview just sources the
@@ -3546,7 +3580,7 @@ async function startRtc(gen) {
   if (gen !== startGen) return;
   await conn.setRemoteDescription(answer);
 
-  resetSessionUi();
+  resetSessionUi(studioRunsUrl(pv));
   setConn('live', 'Starting…', 'Loading STT / turn models (first session can take a few seconds)…');
   updateEmptyState();
 }

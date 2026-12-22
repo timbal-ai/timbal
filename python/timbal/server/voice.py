@@ -1977,10 +1977,8 @@ def event_to_payloads(event: Any, session: Any, meta: dict[str, Any]) -> list[di
         return [{"type": "delegation_created", "delegation_id": event.delegation_id, "prompt": event.prompt}]
     if isinstance(event, DelegationResult):
         return [event.model_dump()]
-    if isinstance(event, TranscriptPartial):
-        return [{"type": "transcript_partial", "text": event.text}]
-    if isinstance(event, TranscriptCommitted):
-        payload: dict[str, Any] = {"type": "transcript_committed", "text": event.text}
+    if isinstance(event, TranscriptPartial | TranscriptCommitted):
+        payload: dict[str, Any] = {"type": event.type, "text": event.text}
         if event.replace:
             payload["replace"] = True
         return [payload]
