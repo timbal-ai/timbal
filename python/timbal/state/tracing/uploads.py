@@ -470,6 +470,13 @@ async def _upload_while_pending(run: _RunUploads) -> None:
         wait = run.started_at + backoff - loop.time()
         if wait > 0:
             await asyncio.sleep(wait)
+        # Yield before taking the write lock. A barrier can still store the
+        # latest state and retire this drain while it waits. Retries have
+        # already waited out their backoff.
+        if run.pending and not run.failures and not run.writers:
+            prepare = getattr(run.provider, "_before_buffered_save", None)
+            if prepare is not None:
+                await prepare()
         if _RUNS.get(key) is not run:
             return
         async with run.lock:

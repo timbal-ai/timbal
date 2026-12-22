@@ -1,8 +1,12 @@
 """Trace saves share one connection pool per event loop (one TLS handshake, not one per save)."""
 
+import asyncio
+
 import httpx
 import pytest
 from timbal.platform import _http_session
+from timbal.state import RunContext
+from timbal.state.tracing import uploads
 from timbal.state.tracing.providers import platform as platform_module
 from timbal.state.tracing.providers.platform import PlatformTracingProvider
 
@@ -62,3 +66,111 @@ async def test_a_caller_scoped_session_is_kept(clients):
         scoped = _http_session._SESSION.get()
         assert len(made) == 1 and scoped.client is made[0]
     assert platform_module._TRACE_POOLS == {}  # the trace pool was not used
+
+
+async def test_history_preparations_return_capacity_on_the_next_turn():
+    provider = PlatformTracingProvider.configured(deduplicate_history=True)
+    loop = asyncio.get_running_loop()
+    try:
+        async with _http_session.platform_http_session(share_trace_pool=True):
+            with platform_module._pooled():
+                permits = platform_module._SERVER_TRACE_POOLS[loop].preparations
+            for _ in range(4):
+                await provider._before_buffered_save()
+            assert permits.locked()
+            await asyncio.sleep(0)
+            assert not permits.locked()
+            # No network requests are needed to admit the rest.
+            await asyncio.wait_for(asyncio.gather(*(provider._before_buffered_save() for _ in range(128))), 2)
+    finally:
+        await provider.flush()
+
+
+@pytest.mark.parametrize("shutdown", [False, True])
+async def test_barrier_can_overtake_a_queued_history_preparation(monkeypatch, shutdown):
+    pending = asyncio.Event()
+    stored = []
+
+    class Blocked(asyncio.Semaphore):
+        async def acquire(self):
+            pending.set()
+            return await super().acquire()
+
+    class Provider(PlatformTracingProvider):
+        durability = "buffered"
+        deduplicate_history = True
+
+        @classmethod
+        async def put(cls, run_context):
+            stored.append(run_context.root_span().t1)
+
+    ctx = RunContext(tracing_provider=Provider)
+    ctx._trace["r"] = {"call_id": "r", "path": "a", "t0": 0, "parent_call_id": None}
+    loop = asyncio.get_running_loop()
+    try:
+        async with _http_session.platform_http_session(share_trace_pool=True):
+            with platform_module._pooled():
+                session = platform_module._SERVER_TRACE_POOLS[loop]
+            monkeypatch.setattr(session, "preparations", Blocked(0))
+            assert uploads.schedule(ctx)
+            await asyncio.wait_for(pending.wait(), 2)
+            assert not stored
+            ctx.root_span().t1 = 1
+            if shutdown:
+                await uploads.flush_all(timeout=2)
+            else:
+                await asyncio.wait_for(ctx._save_trace(barrier=True), 2)
+            await asyncio.sleep(0)
+            assert stored == [1]
+            assert not uploads.tracked(ctx)
+    finally:
+        await Provider.flush()
+
+
+async def test_history_preparation_does_not_delay_a_retry(monkeypatch):
+    attempted = asyncio.Event()
+    calls = []
+
+    class Provider(PlatformTracingProvider):
+        durability = "buffered"
+        deduplicate_history = True
+        flush_interval_s = 0
+
+        @classmethod
+        async def put(cls, run_context):
+            calls.append(run_context.id)
+            if len(calls) == 1:
+                monkeypatch.setattr(session, "preparations", asyncio.Semaphore(0))
+                raise RuntimeError("try again")
+            attempted.set()
+
+    ctx = RunContext(tracing_provider=Provider)
+    ctx._trace["r"] = {"call_id": "r", "path": "a", "t0": 0, "parent_call_id": None}
+    try:
+        async with _http_session.platform_http_session(share_trace_pool=True):
+            with platform_module._pooled():
+                session = platform_module._SERVER_TRACE_POOLS[asyncio.get_running_loop()]
+            assert uploads.schedule(ctx)
+            await asyncio.wait_for(attempted.wait(), 2)
+            assert calls == [ctx.id, ctx.id]
+    finally:
+        await uploads.flush_all(timeout=2)
+
+
+async def test_history_preparation_is_local_to_opted_in_server_jobs(monkeypatch):
+    class Unexpected:
+        async def acquire(self):
+            pytest.fail("unrelated caller used the server preparation queue")
+
+    provider = PlatformTracingProvider.configured(deduplicate_history=True)
+    try:
+        async with _http_session.platform_http_session(share_trace_pool=True):
+            with platform_module._pooled():
+                session = platform_module._SERVER_TRACE_POOLS[asyncio.get_running_loop()]
+            monkeypatch.setattr(session, "preparations", Unexpected())
+            await PlatformTracingProvider._before_buffered_save()
+        async with _http_session.platform_http_session():
+            await provider._before_buffered_save()
+        await provider._before_buffered_save()
+    finally:
+        await provider.flush()

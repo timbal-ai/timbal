@@ -59,6 +59,9 @@ class _ServerTraceSession(_Session):
 
     def __init__(self) -> None:
         super().__init__()
+        # Space out bursts of buffered snapshot preparation. Permits return on
+        # the next loop turn, independently of the connection and response.
+        self.preparations = asyncio.Semaphore(4)
         self.pools: list[_TracePool] = []
         self.idle_since = self.loop.time()
         self.verify: ssl.SSLContext | None = None

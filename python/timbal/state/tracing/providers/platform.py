@@ -1082,6 +1082,22 @@ class PlatformTracingProvider(TracingProvider):
         task.add_done_callback(_keepalive_done)
 
     @classmethod
+    async def _before_buffered_save(cls) -> None:
+        """Give incoming requests a turn between bursts of synchronous history encoding."""
+        if not cls.deduplicate_history or PlatformTracingProvider._closing:
+            return
+        from ....platform._http_session import _SESSION
+
+        scope = _SESSION.get()
+        if scope is None or not scope.share_trace_pool or not scope.usable():
+            return
+        loop = asyncio.get_running_loop()
+        pool = _SERVER_TRACE_POOLS.get(loop)
+        if pool is not None and pool.usable():
+            await pool.preparations.acquire()
+            loop.call_soon(pool.preparations.release)
+
+    @classmethod
     def _send_in(cls, flight: _Flight, now: float) -> float:
         """Seconds until the next round may go out (0: now; inf: only once something changes)."""
         # A second PATCH only for the run's end, and only past a stalled one: mid-run rounds are superseded
