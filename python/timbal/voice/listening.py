@@ -31,6 +31,13 @@ _BACKLOG_SECS = 10.0
 _TAIL_SILENCE_SECS = 0.8
 #: How long the last words get to arrive once the audio is over.
 _LAST_WORDS_SECS = 1.5
+#: After a hang-up, how long audio that was already on its way is still taken. Whoever did not hang up stays connected
+#: until the room is closed, so their audio does not end by itself.
+DRAIN_SECS = 0.3
+#: Settling both sides' last words, all of it: a transcriber that stalls must not keep the call from being saved.
+SETTLE_SECS = 5.0
+#: Closing the person's transcriber.
+_CLOSE_SECS = 3.0
 
 #: The most of the conversation the agent's last turn is given, in characters.
 MAX_NOTE_CHARS = 24_000
@@ -74,17 +81,26 @@ class PersonListener:
         self._backlog_max = int(_BACKLOG_SECS * config.sample_rate * 2)
         self._skipped = 0
         self._tasks: list[asyncio.Task[None]] = []
+        self._forwarding: asyncio.Task[None] | None = None
         self._transcribed = asyncio.Event()
 
     def start(self) -> None:
-        self._tasks.append(asyncio.create_task(self._forward(), name="voice-listen-audio"))
+        self._forwarding = asyncio.create_task(self._forward(), name="voice-listen-audio")
+        self._tasks.append(self._forwarding)
         if self._stt is not None:
             self._tasks.append(asyncio.create_task(self._transcribe(self._stt), name="voice-listen-stt"))
         else:
             self._transcribed.set()
 
     async def finish(self) -> None:
-        """The person's audio is over: wait for their last words, then let go of everything."""
+        """The call is over: take the audio on its way, wait for the last words, then let go of everything.
+
+        Audio stops before the end marker goes in, so whatever was recorded was also given to the transcriber.
+        """
+        if self._forwarding is not None:
+            await asyncio.wait({self._forwarding}, timeout=DRAIN_SECS)
+            self._forwarding.cancel()
+            await asyncio.wait({self._forwarding})
         self._chunks.put_nowait(None)
         with contextlib.suppress(TimeoutError):
             async with asyncio.timeout(_LAST_WORDS_SECS):
@@ -134,7 +150,8 @@ class PersonListener:
                 reader.cancel()
                 await asyncio.gather(reader, return_exceptions=True)
             with contextlib.suppress(Exception):
-                await stt.close()
+                async with asyncio.timeout(_CLOSE_SECS):
+                    await stt.close()
             if self._on_usage is not None:
                 stt.remove_usage_listener(self._on_usage)
 

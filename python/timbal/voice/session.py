@@ -147,7 +147,7 @@ from .language import (
     resolve_reply_language,
     with_reply_language,
 )
-from .listening import LISTENING, PersonListener, ended_note, settle_transcriber
+from .listening import DRAIN_SECS, LISTENING, SETTLE_SECS, PersonListener, ended_note, settle_transcriber
 from .metrics import TurnMetrics, TurnMetricsEvent
 from .mic_activity import MicActivity
 from .playback import BufferedPlaybackTracker, PlaybackTracker, map_played_bytes_to_text
@@ -2235,6 +2235,9 @@ class VoiceSession:
         self._listening_ends = False
         #: The caller has words their transcriber has not settled yet, while the session listens.
         self._listened_partial = False
+        # One push at a time to the caller's transcriber while the session listens, and none once their audio is over.
+        self._listened_mic = asyncio.Lock()
+        self._listened_mic_over = False
         # The ready-made lines said this call, each once, by when it was last
         # said (oldest first), so the next turn picks one said long ago.
         self._filler_phrases_said: list[str] = []
@@ -2770,10 +2773,14 @@ class VoiceSession:
         since = self._listening_since or time.time()
         talked_secs = max(0.0, time.time() - since)
         try:
-            await asyncio.gather(
-                self._person.finish() if self._person is not None else asyncio.sleep(0),
-                self._settle_caller_words(),
-            )
+            try:
+                async with asyncio.timeout(SETTLE_SECS):
+                    await asyncio.gather(
+                        self._person.finish() if self._person is not None else asyncio.sleep(0),
+                        self._settle_caller_words(),
+                    )
+            except TimeoutError:
+                logger.warning("listening_last_words_timeout", timeout_secs=SETTLE_SECS)
             said = [
                 ("caller" if entry.role == "user" else "operator", entry.text)
                 for entry in self._transcript
@@ -2798,8 +2805,14 @@ class VoiceSession:
             await self.close()
 
     async def _settle_caller_words(self) -> None:
-        """The caller's last words: their transcriber may only settle them on a pause it will not hear."""
-        await settle_transcriber(self.stt, self.audio_input)
+        """The caller's last words: their transcriber may only settle them on a pause it will not hear.
+
+        They may still be on the line, when the person hung up first: their audio stops going in before the pause does.
+        """
+        await asyncio.sleep(DRAIN_SECS)
+        async with self._listened_mic:
+            self._listened_mic_over = True
+            await settle_transcriber(self.stt, self.audio_input)
         deadline = time.monotonic() + 1.0
         while self._listened_partial and time.monotonic() < deadline:
             await asyncio.sleep(0.05)
@@ -4824,7 +4837,9 @@ class VoiceSession:
                     self._recorder.add_mic(chunk)
                 if self.listening:
                     # No turns to detect: only the words.
-                    await self.stt.push_audio(chunk)
+                    async with self._listened_mic:
+                        if not self._listened_mic_over:
+                            await self.stt.push_audio(chunk)
                     continue
                 self.turn_detector.push_audio(chunk)
                 if self._mic_activity is not None:

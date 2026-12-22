@@ -325,6 +325,134 @@ async def test_the_caller_losing_their_transcriber_does_not_end_the_listening() 
     await call.run(drive)
 
 
+class RecordingSTT(DelayedMockSTT):
+    """What it was sent, in order. ``overlaps``: a push that began before the last one ended."""
+
+    def __init__(self, *, stalls: bool = False, stalls_closing: bool = False) -> None:
+        super().__init__()
+        self.pushed: list[bytes] = []
+        self.overlaps = 0
+        self.stalls, self.stalls_closing = stalls, stalls_closing
+        self._pushing = False
+
+    async def push_audio(self, chunk: bytes) -> None:
+        self.overlaps += self._pushing
+        self._pushing = True
+        try:
+            if self.stalls:
+                await asyncio.sleep(60)
+            await asyncio.sleep(0.002)
+            self.pushed.append(chunk)
+        finally:
+            self._pushing = False
+
+    async def close(self) -> None:
+        if self.stalls_closing:
+            await asyncio.sleep(60)
+        await super().close()
+
+
+def _speech_after_silence(pushed: list[bytes]) -> list[bytes]:
+    first = next((i for i, chunk in enumerate(pushed) if not any(chunk)), len(pushed))
+    return [chunk for chunk in pushed[first:] if any(chunk)]
+
+
+@pytest.mark.parametrize("still_there", ["caller", "operator"])
+async def test_whoever_is_still_on_the_line_is_not_mixed_into_the_ending(still_there: str) -> None:
+    # The other one hung up. This one's audio goes on until the platform closes the room.
+    call = Call()
+    call.stt, call.person_stt = RecordingSTT(), RecordingSTT()
+    call.session.stt = call.stt
+    recorded: list[bytes] = []
+    call.session._record_person = recorded.append  # type: ignore[method-assign]
+    line = call.mic if still_there == "caller" else call.person_audio
+    talking = True
+
+    async def talk() -> None:
+        while talking:
+            line.put_nowait(CHUNK)
+            await asyncio.sleep(0.005)
+
+    async def drive() -> None:
+        nonlocal talking
+        await call.hand_over()
+        speaker = asyncio.create_task(talk())
+        await asyncio.sleep(0.1)
+        await call.session.finish_listening(ended_by="operator" if still_there == "caller" else "caller")
+        talking = False
+        await speaker
+
+    await call.run(drive)
+    stt = call.stt if still_there == "caller" else call.person_stt
+    assert sum(chunk == CHUNK for chunk in stt.pushed) > 10
+    assert _speech_after_silence(stt.pushed) == []
+    assert stt.overlaps == 0
+    if still_there == "operator":
+        assert recorded == [chunk for chunk in stt.pushed if any(chunk)], "recorded and transcribed alike"
+
+
+async def test_audio_on_its_way_at_the_hang_up_is_still_taken() -> None:
+    call = Call()
+    call.person_stt = RecordingSTT()
+    last = b"\x07\x00" * 320
+
+    async def drive() -> None:
+        await call.hand_over()
+        ending = asyncio.create_task(call.session.finish_listening(ended_by="operator"))
+        await asyncio.sleep(0.05)
+        call.person_audio.put_nowait(last)
+        await ending
+
+    await call.run(drive)
+    assert call.person_stt.pushed[0] == last and _speech_after_silence(call.person_stt.pushed) == []
+
+
+@pytest.mark.parametrize("stuck", ["caller", "person", "person closing"])
+async def test_a_transcriber_that_stalls_at_the_end_does_not_lose_the_recording(
+    stuck: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("timbal.voice.session.SETTLE_SECS", 0.8)
+    monkeypatch.setattr("timbal.voice.listening._LAST_WORDS_SECS", 0.3)
+    monkeypatch.setattr("timbal.voice.listening._CLOSE_SECS", 0.3)
+    recorder = CallRecorder(tmp_path / "call.mp3", layout="split")
+    call = Call(recorder=recorder)
+    if stuck == "caller":
+        call.stt = call.session.stt = RecordingSTT(stalls=True)
+    else:
+        call.person_stt = RecordingSTT(stalls=stuck == "person", stalls_closing=stuck == "person closing")
+
+    async def drive() -> None:
+        await call.hand_over()
+        for _ in range(10):
+            call.mic.put_nowait(CHUNK)
+            call.person_audio.put_nowait(CHUNK)
+        await asyncio.sleep(0.1)
+        loop = asyncio.get_running_loop()
+        began = loop.time()
+        await call.session.finish_listening(ended_by="caller")
+        assert loop.time() - began < 6
+
+    await call.run(drive)
+    assert call.ran[-1] == "file_call", "the agent still has its last turn"
+    assert (tmp_path / "call.json").exists() and (tmp_path / "call.mp3").stat().st_size > 0
+
+
+async def test_a_session_closed_while_it_listens_does_not_wait_on_a_stuck_transcriber(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The platform took the agent out: no last turn, and no overall limit on the ending either.
+    monkeypatch.setattr("timbal.voice.listening._CLOSE_SECS", 0.3)
+    call = Call(recorder=CallRecorder(tmp_path / "call.mp3", layout="split"))
+    call.person_stt = RecordingSTT(stalls_closing=True)
+
+    async def drive() -> None:
+        await call.hand_over()
+        await call.session.close()
+
+    await call.run(drive)
+    assert (tmp_path / "call.json").exists()
+
+
 async def test_the_agent_cannot_hang_up_on_two_people_talking() -> None:
     call = Call()
 
