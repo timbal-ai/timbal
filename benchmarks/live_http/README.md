@@ -1,5 +1,9 @@
 # Timbal HTTP server with live providers
 
+See [production tracing](PRODUCTION_TRACING.md) for first text, completion,
+throughput and worker RSS at 128 concurrent streams with tracing off,
+in memory and writing to the real platform.
+
 See [provider initialization and streaming replay](PROVIDER_INIT.md) for
 the four-build comparison, verified HTTPS, 128 concurrent streams,
 first-text latency and worker memory.

@@ -11,7 +11,13 @@ from timbal import Agent
 from timbal.core.llm import clients
 from timbal.server.http import create_app
 
-agent = Agent(name="probe", model="openai/gpt-4.1-mini", max_tokens=192, tracing_provider=None)
+tracing = os.getenv("STRESS_TRACING")
+provider = None
+if tracing:
+    from trace_probe import TraceProbe, select_provider
+
+    provider = select_provider(tracing)
+agent = Agent(name="probe", model="openai/gpt-4.1-mini", max_tokens=192, tracing_provider=provider)
 
 
 def serve():
@@ -19,6 +25,8 @@ def serve():
         raise RuntimeError("Run in an isolated installation without provider SDKs")
     os.environ["TIMBAL_RUNNABLE"] = f"{Path(__file__).resolve()}::agent"
     app = create_app()
+
+    probe = TraceProbe(tracing) if tracing else None
 
     @app.get("/__stress")
     async def stats():
@@ -33,6 +41,7 @@ def serve():
         ]
         connections = [conn for pool in pools for conn in pool.connections]
         return {
+            **({"trace": probe.sample()} if probe else {}),
             "retention_s": store._retention_secs,
             "max_events": store._max_events,
             "max_bytes": store._max_bytes,

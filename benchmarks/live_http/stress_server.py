@@ -141,6 +141,14 @@ async def worker(args, home, upstream):
             OPENAI_BASE_URL=upstream + "/v1",
             ANTHROPIC_BASE_URL=upstream,
         )
+        if mode := getattr(args, "tracing", None):
+            env["STRESS_TRACING"] = mode
+            if mode == "platform":
+                # Only this arm gets the selected profile. Model traffic stays on loopback.
+                env["HOME"] = os.environ["HOME"]
+                for key in ("TIMBAL_API_KEY", "TIMBAL_API_HOST", "TIMBAL_ORG_ID", "TIMBAL_APP_ID", "TIMBAL_PROFILE"):
+                    if key in os.environ:
+                        env[key] = os.environ[key]
         if upstream.startswith("https://"):
             env["SSL_CERT_FILE"] = str(home / "ca-bundle.pem")
     elif args.route == "direct":
@@ -177,6 +185,9 @@ async def worker(args, home, upstream):
 
 async def request(client, model, mode, args, pool, barrier):
     run_id = uuid4().hex
+    tracing = getattr(args, "tracing", None)
+    if tracing:
+        args.run_ids.append(run_id)
     expected = run_id + " ok" * args.chunks if args.route == "local" else "TIMBAL OK"
     prompt = "Reply with exactly TIMBAL OK and nothing else."
     if mode == "cancel":
@@ -189,7 +200,7 @@ async def request(client, model, mode, args, pool, barrier):
         start_ns = time.monotonic_ns()
     start = time.perf_counter()
     parts = []
-    first = cancel_ms = None
+    first = cancel_ms = last_text = None
     if mode == "run":
         response = await client.post("/run", json=body)
         response.raise_for_status()
@@ -210,6 +221,8 @@ async def request(client, model, mode, args, pool, barrier):
                 if not text:
                     continue
                 parts.append(text)
+                if tracing and len(parts) == args.chunks + 1:
+                    last_text = elapsed(start)
                 if first is None:
                     first = elapsed(start)
                     if args.trace_pool:
@@ -253,7 +266,11 @@ async def request(client, model, mode, args, pool, barrier):
         assert "".join(parts).strip() == expected
     assert event["run_id"] == run_id and any(k.startswith(model + ":output") for k in event["usage"])
     check_output(event, expected, True)
-    return elapsed(start), first, None
+    duration = elapsed(start)
+    if tracing:
+        assert last_text is not None
+        args.tails.append(round(duration - last_text, 3))
+    return duration, first, None
 
 
 async def exercise(args, process, port, control):
