@@ -48,7 +48,9 @@ logger = structlog.get_logger("timbal.voice.recording")
 
 # libmp3lame's fixed frame size; used until the codec context reports one.
 _MP3_FRAME_SAMPLES = 1152
-#: See ``CallRecorder._person_lag_bytes``.
+#: A person's audio (``CallRecorder.start_person``) waits for the caller's of the same moment. What never stopped
+#: waiting over this long, and is more than this much, waits for audio that is not coming.
+_PERSON_WAIT_SECS = 5.0
 _PERSON_LAG_SECS = 0.4
 
 
@@ -103,8 +105,11 @@ class CallRecorder:
         self._mic_bytes = 0
         self._agent_bytes = 0
         self._samples_written = 0
-        # A person took the agent's side (``start_person``): live audio, which must not fall behind the clock.
+        # A person took the agent's side (``start_person``). The least of their audio that was waiting at any moment
+        # since the last check, and how much of it has come since (it is live, so that is time).
         self._person_live = False
+        self._person_waiting = 0
+        self._person_since_check = 0
         self._closed = False
         self._failed = False
         self._result: RecordingResult | None = None
@@ -192,6 +197,7 @@ class CallRecorder:
         self._mic_bytes += len(data)
         agent = bytes(self._agent_pending[: len(data)])
         del self._agent_pending[: len(agent)]
+        self._person_waiting = min(self._person_waiting, len(self._agent_pending))
         if len(agent) < len(data):
             agent += b"\x00" * (len(data) - len(agent))
         self._write(data, agent)
@@ -202,14 +208,25 @@ class CallRecorder:
             return
         self._agent_bytes += len(chunk)
         self._agent_pending.extend(chunk)
-        if self._person_live and len(self._agent_pending) > self._person_lag_bytes:
-            # The caller's audio paused or is over, or its clock is slower. The person's then carries the clock, over a
-            # silent caller: left queued it would drift further and further behind, and none of it is dropped.
-            excess = len(self._agent_pending) - self._person_lag_bytes // 2
-            excess -= excess % 2
-            person = bytes(self._agent_pending[:excess])
-            del self._agent_pending[:excess]
-            self._write(b"\x00" * excess, person)
+        if self._person_live:
+            self._person_since_check += len(chunk)
+            if self._person_since_check >= int(self._sample_rate * _PERSON_WAIT_SECS) * 2:
+                self._write_person_over_silence()
+
+    def _write_person_over_silence(self) -> None:
+        """Catch up with a person whose audio waits for a caller who sent none.
+
+        Late caller audio comes in a burst and empties the queue: it is written beside what was said meanwhile, and
+        never gets here. A caller who paused, or is gone, leaves a queue that does not empty. That much is written
+        over a silent caller, or the person would stay that far behind for the rest of the call.
+        """
+        waiting = self._person_waiting - self._person_waiting % 2
+        if waiting > int(self._sample_rate * _PERSON_LAG_SECS) * 2:
+            person = bytes(self._agent_pending[:waiting])
+            del self._agent_pending[:waiting]
+            self._write(b"\x00" * waiting, person)
+        self._person_waiting = len(self._agent_pending)
+        self._person_since_check = 0
 
     def start_person(self) -> None:
         """A person takes the agent's side of the recording: ``add_agent`` is now their voice, live.
@@ -218,11 +235,6 @@ class CallRecorder:
         """
         self._agent_pending.clear()
         self._person_live = True
-
-    @property
-    def _person_lag_bytes(self) -> int:
-        """How far a person's audio may queue behind the caller's before it is written without it: 400 ms."""
-        return int(self._sample_rate * _PERSON_LAG_SECS) * 2
 
     def drop_agent_tail(self, nbytes: int) -> int:
         """Barge-in: drop the last ``nbytes`` of queued agent audio (unheard).

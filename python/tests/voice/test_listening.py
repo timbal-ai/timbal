@@ -532,19 +532,69 @@ async def test_the_recording_has_the_caller_left_and_the_person_right(tmp_path: 
     assert manifest["meta"]["operator_from_ms"] >= 0
 
 
-def test_a_person_never_falls_far_behind_the_caller_and_loses_nothing(tmp_path: Path) -> None:
-    recorder = CallRecorder(tmp_path / "call.mp3", layout="split")
-    recorder.add_agent(CHUNK * 100)
-    recorder.start_person()
-    assert recorder.agent_pending_bytes == 0, "what the agent had left to say was not heard"
-    recorder.add_mic(CHUNK * 10)
-    # The caller's audio stops, or is over; the person goes on for two seconds.
-    for _ in range(100):
-        recorder.add_agent(CHUNK)
-    waiting = recorder.agent_pending_bytes
-    assert waiting <= 0.4 * recorder.sample_rate * 2
-    assert recorder.duration_secs * recorder.sample_rate * 2 + waiting == 110 * len(CHUNK)
-    recorder.close()
+class Timeline:
+    """A recorder told what each side said when, in 20 ms steps, and what it wrote: (caller, person)."""
+
+    def __init__(self, tmp_path: Path) -> None:
+        self.recorder = CallRecorder(tmp_path / "call.mp3", layout="split")
+        self.recorder.add_agent(CHUNK * 100)
+        self.recorder.start_person()
+        assert self.recorder.agent_pending_bytes == 0, "what the agent had left to say was not heard"
+        self.caller, self.person = b"", b""
+        write = self.recorder._write
+
+        def note(caller: bytes, person: bytes) -> None:
+            self.caller += caller
+            self.person += person
+            write(caller, person)
+
+        self.recorder._write = note  # type: ignore[method-assign]
+
+    @staticmethod
+    def said(step: int) -> bytes:
+        return (step % 30_000 + 1).to_bytes(2, "little") * 320
+
+    def steps(self, side: bytes) -> list[int]:
+        """The step heard in each 20 ms written, 0 for silence."""
+        return [int.from_bytes(side[i : i + 2], "little") for i in range(0, len(side), 640)]
+
+
+def test_late_caller_audio_goes_beside_what_was_said_at_the_time(tmp_path: Path) -> None:
+    call = Timeline(tmp_path)
+    late: list[bytes] = []
+    for step in range(500):
+        call.recorder.add_agent(call.said(step))
+        late.append(call.said(step))
+        # Two seconds of it are stuck on the way, and then come at once.
+        if not 100 <= step < 200:
+            for chunk in late:
+                call.recorder.add_mic(chunk)
+            late.clear()
+    assert call.steps(call.caller) == call.steps(call.person) == list(range(1, 501))
+    call.recorder.close()
+
+
+def test_a_caller_who_pauses_loses_nobodys_words_and_the_two_meet_again(tmp_path: Path) -> None:
+    call = Timeline(tmp_path)
+    for step in range(1500):
+        call.recorder.add_agent(call.said(step))
+        if not 100 <= step < 250:
+            call.recorder.add_mic(call.said(step))
+    said = [step for step in call.steps(call.caller) if step]
+    assert said == [*range(1, 101), *range(251, 1501)]
+    assert call.steps(call.person) == list(range(1, 1501)), "in the time it took"
+    assert call.steps(call.caller)[-500:] == call.steps(call.person)[-500:]
+    call.recorder.close()
+
+
+def test_a_caller_who_is_gone_does_not_hold_back_the_person(tmp_path: Path) -> None:
+    call = Timeline(tmp_path)
+    call.recorder.add_mic(call.said(0))
+    for step in range(3000):
+        call.recorder.add_agent(call.said(step))
+        assert call.recorder.agent_pending_bytes <= 2 * 5.1 * call.recorder.sample_rate * 2
+    call.recorder.close()
+    assert [step for step in call.steps(call.person) if step] == list(range(1, 3001))
 
 
 def test_cutting_the_agent_off_does_not_cut_the_person(tmp_path: Path) -> None:
