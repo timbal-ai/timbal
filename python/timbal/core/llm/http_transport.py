@@ -171,8 +171,8 @@ _MAX_POOLS = 8
 _GROW_AT = 4
 # A five-second peer starts its timer when it sends EOF. HTTPX starts later,
 # after the response is consumed, and socket assignment can precede the first
-# write by several loop turns. Leave a small margin without retrying a POST.
-_KEEPALIVE_EXPIRY = 4.97
+# write by several loop turns. Allow 250 ms for that delay without retrying a POST.
+_KEEPALIVE_EXPIRY = 4.75
 
 
 class _Pool:

@@ -423,7 +423,7 @@ async def test_idle_socket_margin_before_first_write(monkeypatch, chat):
         + b"\r\n\r\n"
         + body
     )
-    backend = httpcore.AsyncMockBackend([reply, reply])
+    backend = httpcore.AsyncMockBackend([reply] * 4)
     connect = AsyncMock(wraps=backend.connect_tcp)
     clock = 0.0
     monkeypatch.setattr(http11, "time", SimpleNamespace(monotonic=lambda: clock))
@@ -431,9 +431,8 @@ async def test_idle_socket_margin_before_first_write(monkeypatch, chat):
     client = OpenAIClient(api_key="test", default_headers={}, base_url="http://example.invalid/v1")
     monkeypatch.setattr(client.http._transport._pool._network_backend, "connect_tcp", connect)
     try:
-        # A request well inside the normal idle window should use the first socket.
-        # With 10 ms left the peer could close it before HTTPX writes the headers.
-        for gap, expected_connections in ((0, 1), (4.5, 1), (4.99, 2)):
+        # Reuse warm sockets until the last 250 ms of the peer's five-second window.
+        for gap, expected_connections in ((0, 1), (4.5, 1), (4.74, 1), (4.76, 2)):
             clock += gap
             endpoint = client.chat.completions if chat else client.responses
             events = await endpoint.create(stream=True)
