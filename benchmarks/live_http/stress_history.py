@@ -142,12 +142,12 @@ class Fixture:
 
 
 @contextlib.asynccontextmanager
-async def fixture(home, keepalive):
+async def fixture(home, keepalive, *, script=__file__):
     port = free_port()
     proc = await asyncio.create_subprocess_exec(
         sys.executable,
         "-SB",
-        str(Path(__file__).resolve()),
+        str(Path(script).resolve()),
         "--fixture",
         str(port),
         "--fixture-keepalive",

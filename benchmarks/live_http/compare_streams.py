@@ -19,7 +19,7 @@ from stress_server import MODELS, free_port, request, worker
 WIDTH = 128
 
 
-async def run_worker(target, home, upstream, keys, chunks, waves):
+async def run_worker(target, home, upstream, keys, chunks, waves, *, samples=False):
     opts = SimpleNamespace(
         target=target, route="local", diagnose=False, trace_pool=False, retention=None, chunks=chunks
     )
@@ -68,6 +68,8 @@ async def run_worker(target, home, upstream, keys, chunks, waves):
                     after=sample_end,
                 )
             )
+            if samples:
+                batches[-1]["first_samples_ms"] = first
         return baseline, batches
 
 
@@ -99,7 +101,7 @@ def setup_tls(home):
     (home / "ca-bundle.pem").write_bytes(Path(certifi.where()).read_bytes() + b"\n" + cert.read_bytes())
 
 
-async def trial(target, keys, chunks, waves, tls):
+async def trial(target, keys, chunks, waves, tls, *, samples=False):
     with tempfile.TemporaryDirectory() as tmp:
         home = Path(tmp)
         scheme = "https" if tls else "http"
@@ -107,7 +109,9 @@ async def trial(target, keys, chunks, waves, tls):
             setup_tls(home)
         port = free_port()
         async with separate_process("provider", port, home, chunks):
-            baseline, batches = await run_worker(target, home, f"{scheme}://127.0.0.1:{port}", keys, chunks, waves)
+            baseline, batches = await run_worker(
+                target, home, f"{scheme}://127.0.0.1:{port}", keys, chunks, waves, samples=samples
+            )
         upstream = json.loads((home / "provider.json").read_text())
     assert upstream["started"] == WIDTH * waves and upstream["interrupted"] == upstream["active"] == 0
     assert upstream["peak"] == upstream["connections"] == WIDTH, upstream
@@ -120,6 +124,7 @@ async def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("targets", nargs="+", type=Path)
     parser.add_argument("--tls", action="store_true", help="Use verified provider HTTPS on loopback (requires OpenSSL)")
+    parser.add_argument("--samples", action="store_true", help="Include individual first-text timings in the JSONL")
     parser.add_argument("--rounds", type=int, default=4)
     parser.add_argument("--waves", type=int, default=5)
     parser.add_argument("--chunks", type=int, default=128)
@@ -132,7 +137,7 @@ async def main():
         for i in range(args.rounds):
             for keys in args.keys:
                 for target in args.targets if i % 2 == 0 else reversed(args.targets):
-                    row = await trial(target, keys, args.chunks, args.waves, args.tls)
+                    row = await trial(target, keys, args.chunks, args.waves, args.tls, samples=args.samples)
                     print(json.dumps(dict(round=i + 1, **row)), file=out, flush=True)
                     batches = row["batches"]
                     first = [b["first_ms"]["p95"] for b in batches]

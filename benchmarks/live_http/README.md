@@ -1,5 +1,8 @@
 # Timbal HTTP server with live providers
 
+See [HTTPX connection reuse near expiry](HTTP_REUSE.md) for the five-second
+idle race, first text and 128-way connection reuse with retries disabled.
+
 See [128 concurrent multi-turn conversations](HISTORY_STRESS.md) for worker
 memory, first text, event-loop lag and cancellation timing with live trace writes.
 
