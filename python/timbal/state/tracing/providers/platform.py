@@ -16,9 +16,10 @@ import time
 from collections import OrderedDict, deque
 from time import perf_counter_ns, time_ns
 from types import SimpleNamespace
-from typing import TYPE_CHECKING, ClassVar
+from typing import TYPE_CHECKING, ClassVar, Literal
 
 import structlog
+from pydantic_core import from_json
 
 # `override` was introduced in Python 3.12; use `typing_extensions` for compatibility with older versions
 try:
@@ -38,6 +39,7 @@ if TYPE_CHECKING:
     from ...context import RunContext
 
 logger = structlog.get_logger(__name__)
+_RecentEntry = tuple[float, bytes, str | None]
 
 
 @functools.lru_cache(maxsize=16)
@@ -616,7 +618,7 @@ class PlatformTracingProvider(TracingProvider):
     _keepalives: ClassVar[OrderedDict[str, _KeepAlive]] = OrderedDict()
 
     # run key -> (monotonic save time, self-contained snapshot, content encoding)
-    _recent: ClassVar[OrderedDict[str, tuple[float, bytes, str | None]]] = OrderedDict()
+    _recent: ClassVar[OrderedDict[str, _RecentEntry]] = OrderedDict()
     # Snapshots are numbered as they are taken (_next_snapshot): saves of one run overlap (parallel
     # tools, background children) and their PATCHes can finish in any order.
     # run key -> the run's saves in flight. Kept apart from _recent so eviction cannot lose it, and dropped
@@ -724,13 +726,14 @@ class PlatformTracingProvider(TracingProvider):
         cls._prune_recent(now, capacity, ttl)
 
     @classmethod
-    def _recall(cls, key: str) -> Trace | None:
+    def _recall(cls, key: str, previous: tuple[_RecentEntry, Trace] | None = None) -> Trace | None:
         capacity, ttl = cls._recent_limits()
         cls._prune_recent(time.monotonic(), capacity, ttl)
         entry = PlatformTracingProvider._recent.get(key)
         if entry is None:
             return None
-        # Parsed afresh each time, so a reader can never change what the next one sees.
+        if previous is not None and previous[0] is entry:
+            return previous[1]
         _, body, encoding = entry
         if encoding == "gzip":
             body = gzip.decompress(body)
@@ -738,7 +741,11 @@ class PlatformTracingProvider(TracingProvider):
             from zstandard import ZstdDecompressor
 
             body = ZstdDecompressor().decompress(body)
-        stored = json.loads(body)
+        try:
+            stored = from_json(body, cache_strings="keys")
+        except ValueError:
+            # The standard decoder accepts deeper nesting than pydantic-core.
+            stored = json.loads(body)
         return Trace(stored["trace"], parent_id=stored.get("parent_id"))
 
     @staticmethod
@@ -927,6 +934,12 @@ class PlatformTracingProvider(TracingProvider):
     @override
     async def get(cls, run_context: RunContext) -> Trace | None:
         """See base class."""
+        return await cls._read_platform_trace(run_context)
+
+    @classmethod
+    async def _read_platform_trace(
+        cls, run_context: RunContext, *, purpose: Literal["session", "history"] | None = None
+    ) -> Trace | None:
         from ....platform.utils import _request
 
         platform_config = cls._resolve_config(run_context)
@@ -935,6 +948,15 @@ class PlatformTracingProvider(TracingProvider):
         except RunNotStored:
             return None  # _run_path does not know the run (a registry miss): not stored here, as a 404
         key = cls._recent_key(platform_config, run_path)
+        previous = run_context.__dict__.pop("_session_snapshot", None) if purpose == "history" else None
+        # A burst of cache hits can block a provider socket between selection
+        # and its first write. Yield before looking up pending saves so a
+        # queued reader still observes a newer snapshot.
+        if key in PlatformTracingProvider._recent:
+            pool = _SERVER_TRACE_POOLS.get(asyncio.get_running_loop())
+            if pool is not None:
+                await pool.cache_reads.acquire()
+                pool.loop.call_soon(pool.cache_reads.release)
         saves = PlatformTracingProvider._saving.get(key)
         flight = PlatformTracingProvider._flights.get(key)
         waits = list(saves.pending.values()) if saves is not None else []
@@ -945,8 +967,21 @@ class PlatformTracingProvider(TracingProvider):
             # platform could answer 404, or an older snapshot. Only saves already asked for are awaited, so a
             # parent that keeps saving (background children) does not hold every read for the full bound.
             await asyncio.wait(waits, timeout=cls._save_wait_s)
-        recalled = cls._recall(key)
+        entry = PlatformTracingProvider._recent.get(key)
+        recalled = cls._recall(key, previous)
         if recalled is not None:
+            if purpose == "session" and recalled._root_call_id is not None:
+                root = recalled[recalled._root_call_id]
+                if (
+                    root.session is None
+                    and isinstance(root.status, dict)
+                    and root.status.get("code") == "success"
+                    and not root.usage.get("suspends:required")
+                ):
+                    # Session startup only inspected this trace. Hand it to the
+                    # immediately following history read, or release it next tick.
+                    run_context.__dict__["_session_snapshot"] = (entry, recalled)
+                    asyncio.get_running_loop().call_soon(run_context.__dict__.pop, "_session_snapshot", None)
             return recalled
         caps = cls._family_caps(platform_config, run_path)
         with _pooled(), _as_run(run_context):

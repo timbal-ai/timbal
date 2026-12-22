@@ -66,6 +66,118 @@ def _remember(key: str, body: bytes) -> None:
     Provider._remember(key, _next_snapshot(), body)
 
 
+@pytest.mark.parametrize("depth", [0, 250])
+def test_cached_trace_preserves_json_values_and_deep_tool_inputs(depth):
+    value = {"text": "東京 🚀", "id": 2**100, "temperature": 0.12345678901234568}
+    for _ in range(depth):
+        value = [value]
+    _remember("tool", _body(input=value))
+    assert Provider._recall("tool")["c1"].input == value
+
+
+async def test_cached_reads_yield_and_recheck_the_snapshot_after_waiting(monkeypatch):
+    from timbal.platform._http_session import _ServerTraceSession
+    from timbal.state.tracing.providers import platform
+
+    pool = _ServerTraceSession()
+    pool.cache_reads = asyncio.Semaphore(1)
+    monkeypatch.setitem(platform._SERVER_TRACE_POOLS, asyncio.get_running_loop(), pool)
+    key = Provider._recent_key(CONFIG, Provider._run_path(CONFIG, "parent"))
+    _remember(key, _body(output="first"))
+    readers = [asyncio.create_task(Provider.get(_context(parent_id="parent"))) for _ in range(3)]
+    await asyncio.sleep(0)
+    assert [task.done() for task in readers] == [True, False, False]
+    readers[1].cancel()
+    _remember(key, _body(output="updated"))
+    first, cancelled, last = await asyncio.wait_for(asyncio.gather(*readers, return_exceptions=True), 2)
+    assert first["c1"].output == "first"
+    assert isinstance(cancelled, asyncio.CancelledError)
+    assert last["c1"].output == "updated"
+    assert not pool.cache_reads.locked()
+
+
+async def test_only_the_immediate_history_read_can_reuse_a_session_decode():
+    from timbal.state.tracing.providers import platform
+
+    ctx = _context(parent_id="parent")
+    key = Provider._recent_key(CONFIG, Provider._run_path(CONFIG, "parent"))
+    _remember(key, _body(status={"code": "success"}, output={"value": 1}))
+    with patch.object(platform, "from_json", wraps=platform.from_json) as decode:
+        assert await ctx.get_session() == {}
+        history = await ctx._get_parent_trace()
+        assert decode.call_count == 1
+        history["c1"].output["value"] = 2
+        assert (await ctx._get_parent_trace())["c1"].output == {"value": 1}
+        assert decode.call_count == 2
+
+
+@pytest.mark.parametrize("change", ["new_save", "new_token", "expired", "next_tick"])
+async def test_session_handoff_rechecks_the_current_snapshot(change, clock):
+    from timbal.state.tracing.providers import platform
+
+    ctx = _context(parent_id="parent")
+    key = Provider._recent_key(CONFIG, Provider._run_path(CONFIG, "parent"))
+    _remember(key, _body(status={"code": "success"}, output="old"))
+    await ctx.get_session()
+    if change == "new_save":
+        _remember(key, _body(output="new"))
+    elif change == "new_token":
+        ctx.platform_config = CONFIG.model_copy(
+            update={"auth": PlatformAuth(type=PlatformAuthType.BEARER, token="other")}
+        )
+    elif change == "expired":
+        clock[0] += PlatformTracingProvider._recent_ttl_s
+    else:
+        await asyncio.sleep(0)
+    reply = _ok({"trace": [{**RECORD, "output": "remote"}]})
+    with (
+        patch("timbal.platform.utils._request", AsyncMock(return_value=reply)) as request,
+        patch.object(platform, "from_json", wraps=platform.from_json) as decode,
+    ):
+        trace = await ctx._get_parent_trace()
+    assert trace["c1"].output == {"new_save": "new", "next_tick": "old"}.get(change, "remote")
+    assert request.await_count == int(change in ("new_token", "expired"))
+    assert decode.call_count == int(change in ("new_save", "next_tick"))
+
+
+async def test_mutable_session_values_are_private_even_before_the_next_tick():
+    ctx = _context(parent_id="parent")
+    key = Provider._recent_key(CONFIG, Provider._run_path(CONFIG, "parent"))
+    _remember(key, _body(status={"code": "success"}, session={"items": [1]}))
+    session = await ctx.get_session()
+    session["items"].append(2)
+    assert (await ctx._get_parent_trace())["c1"].session == {"items": [1]}
+
+
+@pytest.mark.parametrize(
+    "fields",
+    [
+        {"status": {"code": "cancelled"}},
+        {"status": {"code": "success"}, "usage": {"suspends:required": 1}},
+    ],
+)
+async def test_paused_or_cancelled_parents_are_read_independently(fields):
+    from timbal.state.tracing.providers import platform
+
+    ctx = _context(parent_id="parent")
+    key = Provider._recent_key(CONFIG, Provider._run_path(CONFIG, "parent"))
+    _remember(key, _body(**fields))
+    with patch.object(platform, "from_json", wraps=platform.from_json) as decode:
+        await ctx.get_session()
+        assert await ctx._get_parent_trace() is not None
+    assert decode.call_count == 2
+
+
+async def test_custom_reader_sees_both_lookups():
+    ctx = _context(parent_id="parent")
+    session = Trace([{**RECORD, "status": {"code": "success"}}])
+    history = Trace([{**RECORD, "output": "custom"}])
+    with patch.object(Provider, "get", AsyncMock(side_effect=[session, history])) as get:
+        await ctx.get_session()
+        assert await ctx._get_parent_trace() is history
+    assert get.await_count == 2
+
+
 async def _store(run_id: str, request: AsyncMock) -> None:
     stored = _context(run_id=run_id)
     stored._trace["c1"] = dict(RECORD)

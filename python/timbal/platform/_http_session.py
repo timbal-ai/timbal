@@ -60,6 +60,9 @@ class _ServerTraceSession(_Session):
     def __init__(self) -> None:
         super().__init__()
         self.pools: list[_TracePool] = []
+        # Spread synchronous parent-trace decoding across loop turns. The
+        # permit is returned on the next turn, independent of network I/O.
+        self.cache_reads = asyncio.Semaphore(24)
         self.idle_since = self.loop.time()
         self.verify: ssl.SSLContext | None = None
 
