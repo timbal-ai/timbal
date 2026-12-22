@@ -112,6 +112,9 @@ async def worker(args, home, upstream):
         "PYTHONPATH": str(args.target.resolve()),
         "STRESS_PORT": str(port),
     }
+    if size := getattr(args, "history_bytes", 0):
+        env["STRESS_HISTORY_BYTES"] = str(size)
+        env["STRESS_DEDUP"] = str(int(args.dedup))
     if args.diagnose:
         env["PYTHONPATH"] += os.pathsep + str(WORKER.parent)
         env["STRESS_DIAGNOSTICS"] = "1"

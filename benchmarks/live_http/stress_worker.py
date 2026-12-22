@@ -17,7 +17,12 @@ if tracing:
     from trace_probe import TraceProbe, select_provider
 
     provider = select_provider(tracing)
-agent = Agent(name="probe", model="openai/gpt-4.1-mini", max_tokens=192, tracing_provider=provider)
+if size := os.environ.get("STRESS_HISTORY_BYTES"):
+    from history_worker import history_agent, monitor
+
+    agent = history_agent(provider, int(size))
+else:
+    agent = Agent(name="probe", model="openai/gpt-4.1-mini", max_tokens=192, tracing_provider=provider)
 
 
 def serve():
@@ -27,6 +32,9 @@ def serve():
     app = create_app()
 
     probe = TraceProbe(tracing) if tracing else None
+
+    if size:
+        monitor(app, probe)
 
     @app.get("/__stress")
     async def stats():

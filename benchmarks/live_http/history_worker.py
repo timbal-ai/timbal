@@ -1,0 +1,111 @@
+"""Loopback worker hooks for the multi-turn HTTP stress test."""
+
+import asyncio
+import os
+import random
+import time
+
+import httpx
+from timbal import Agent, Tool
+from timbal.state import get_run_context
+from timbal.state.tracing.providers import platform
+
+
+def history_agent(provider, size):
+    if os.environ["STRESS_DEDUP"] == "1":
+        if not hasattr(provider, "deduplicate_history"):
+            raise RuntimeError("Missing support for deduplicate_history")
+        provider = provider.configured(deduplicate_history=True)
+
+    def report(seed):
+        rng = random.Random(seed)
+        return "".join(
+            f"{rng.getrandbits(96):024x} | region-{rng.randrange(16):02} | shipped {rng.randrange(500)} items | amount {rng.randrange(1000000) / 100:.2f} USD | verified\n"
+            for _ in range(size // 64 + 1)
+        )[:size]
+
+    reports = [report(i) for i in range(32)]
+
+    async def lookup(index: int) -> str:
+        # Keep each conversation distinguishable even when two users read the same report.
+        run_id = get_run_context().id
+        await asyncio.sleep(0.01)
+        return f"ledger-{run_id[-4:]}-{index:02d} " + reports[index]
+
+    return Agent(
+        name="history_stress",
+        model="openai/gpt-4.1-mini",
+        max_tokens=512,
+        tools=[Tool(name="lookup", handler=lookup, read_only=True)],
+        tracing_provider=provider,
+        max_iter=4,
+    )
+
+
+def monitor(app, probe):
+    """Measure lag in the worker and stamp the last acknowledged save for each run."""
+    request = httpx.AsyncClient.request
+    ack = {}
+    lags = []
+    timer = None
+    peak = 0
+
+    def tick(planned):
+        nonlocal timer
+        now = time.monotonic()
+        lags.append(max(0, now - planned))
+        timer = asyncio.get_running_loop().call_later(0.01, tick, now + 0.01)
+
+    async def timed(client, method, url, **kwargs):
+        response = await request(client, method, url, **kwargs)
+        if method == "PATCH":
+            counts = probe.counts
+            counts["zstd"] += int(kwargs["headers"].get("Content-Encoding") == "zstd")
+            if response.headers.get("x-timbal-snapshot-applied") == "true":
+                ack[response.request.url.path.rsplit("/", 1)[-1]] = time.monotonic()
+                counts["applied"] += 1
+        if method == "GET" and "/runs/" in response.request.url.path:
+            probe.counts["parent_get"] += 1
+        return response
+
+    httpx.AsyncClient.request = timed
+    if hasattr(platform, "_history_snapshot"):
+        snapshot = platform._history_snapshot
+
+        def shared(*args):
+            result = snapshot(*args)
+            probe.counts["shared"] += int(result is not None)
+            return result
+
+        platform._history_snapshot = shared
+
+    @app.post("/__wave")
+    async def wave():
+        nonlocal timer, peak
+        if timer is not None:
+            timer.cancel()
+        lags.clear()
+        ack.clear()
+        peak = 0
+        timer = asyncio.get_running_loop().call_later(0.01, tick, time.monotonic() + 0.01)
+        return True
+
+    @app.get("/__progress")
+    async def progress():
+        nonlocal peak
+        jobs = app.state.job_store._jobs
+        running = sum(not job.done for job in jobs.values())
+        peak = max(peak, running)
+        return {"active": running, "uploads": probe.pending, "unsaved": len(platform.PlatformTracingProvider._unsaved)}
+
+    @app.post("/__measure")
+    async def measure(ids: list[str]):
+        if timer is not None:
+            timer.cancel()
+        jobs = app.state.job_store._jobs
+        return {
+            "lag": [round(x * 1000, 3) for x in lags],
+            "peak": peak,
+            "finished": [jobs[k].finished_at for k in ids],
+            "ack": [ack.get(k) for k in ids],
+        }

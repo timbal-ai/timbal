@@ -1,5 +1,8 @@
 # Timbal HTTP server with live providers
 
+See [128 concurrent multi-turn conversations](HISTORY_STRESS.md) for worker
+memory, first text, event-loop lag and cancellation timing with live trace writes.
+
 See [lossless history sharing](HISTORY_DEDUP.md) for smaller cached traces,
 optional Zstandard uploads and interrupted tool recovery across SDK versions.
 
