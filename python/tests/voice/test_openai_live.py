@@ -2097,7 +2097,6 @@ class TestCallIntegration:
         ],
     )
     async def test_caller_can_object_without_another_delegation(self, monkeypatch, response, start, expected):
-        monkeypatch.setattr(openai_live, "_SETTLE_QUIET_SECS", 0)
         dialled = []
 
         async def transferer(to):
@@ -2124,7 +2123,8 @@ class TestCallIntegration:
         async with asyncio.timeout(5):
             async for event in s.run(_mic()):
                 if isinstance(event, TranscriptPartial) and response in event.text:
-                    # The objection arrives during the announcement, before the dial.
+                    # The complete objection arrived during the announcement.
+                    s._user_fragment_at = time.monotonic() - 2
                     monkeypatch.setattr(openai_live, "_GOODBYE_START_SECS", 0)
                     assert await outcome == expected
                     assert s.closed == (expected == "transferred")
@@ -2142,7 +2142,8 @@ class TestCallIntegration:
             ("No em", " passis amb vendes", "cancelled"),
         ],
     )
-    async def test_transfer_waits_for_caller_fragments(self, monkeypatch, prefix, tail, expected):
+    @pytest.mark.parametrize("agent_closes_row", [False, True])
+    async def test_transfer_waits_for_caller_fragments(self, monkeypatch, prefix, tail, expected, agent_closes_row):
         monkeypatch.setattr(openai_live, "_GOODBYE_START_SECS", 0)
         dialled = []
 
@@ -2156,19 +2157,39 @@ class TestCallIntegration:
                 await s._dispatch(user("A person", 100, 500))
                 outcome = s.transfer_call("operator")
                 await s._dispatch(user(prefix, 550, 850))
-                # Let the dial task run while all it knows is the prefix.
+                if agent_closes_row:
+                    await s._dispatch(agent_tx("One moment", 900, 1600))
+                    assert s._rows["user"] is None
+                # The prefix has outlived prompt settling but the same caller
+                # row can still be extended, even after the agent started.
+                s._user_fragment_at = time.monotonic() - 0.65
                 await asyncio.sleep(0)
                 assert not outcome.done() and not dialled
                 await s._dispatch(user(tail, 850, 1300))
+                s._user_fragment_at = time.monotonic() - 2
                 assert await outcome == expected
                 assert dialled == (["operator"] if expected == "transferred" else [])
             finally:
                 await s.close()
+                await s._close_row("assistant")
                 await s._close_row("user")
+
+    async def test_transfer_only_waits_for_new_speech_using_the_configured_row_timeout(self):
+        s = LiveSession(FakeLiveTransport([]), row_gap_ms=800, row_close_slack_ms=1200)
+        try:
+            await s._dispatch(user("A person", 100, 500))
+            request = {"created_frag_idx": 0, "prompt_frag_idx": 1}
+            assert not s._transfer_speech_pending(request, s._user_fragment_at)
+            await s._dispatch(user("No, no", 550, 850))
+            assert s._transfer_speech_pending(request, s._user_fragment_at + 1.75)
+            await s._dispatch(user(" robot", 850, 1300))
+            assert s._transfer_speech_pending(request, s._user_fragment_at + 1.75)
+            assert not s._transfer_speech_pending(request, s._user_fragment_at + 2.01)
+        finally:
+            await s._close_row("user")
 
     async def test_transfer_deadline_during_caller_speech_keeps_call(self, monkeypatch):
         monkeypatch.setattr(openai_live, "_GOODBYE_MAX_SECS", 0)
-        monkeypatch.setattr(openai_live, "_SETTLE_QUIET_SECS", 60)
 
         async def transferer(_to):
             pytest.fail("The caller was still speaking at the deadline")

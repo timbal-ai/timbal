@@ -1314,14 +1314,7 @@ class LiveSession:
                     settle("cancelled")
                     return
                 now = time.monotonic()
-                # The announcement may end in the middle of a caller delta
-                # sequence ("No, no" + " robot"). Wait for the same quiet
-                # interval as prompt assembly before deciding either way.
-                caller_active = (
-                    transfer is not None
-                    and self._user_fragment_at is not None
-                    and now - self._user_fragment_at < _SETTLE_QUIET_SECS
-                )
+                caller_active = transfer_request is not None and self._transfer_speech_pending(transfer_request, now)
                 if now - handed_at >= _GOODBYE_MAX_SECS:
                     if caller_active:
                         settle("cancelled")
@@ -1683,6 +1676,10 @@ class LiveSession:
         else:
             await self._emit(AgentTextDelta(text=delta, continues=reopened))
 
+    @property
+    def _row_quiet_secs(self) -> float:
+        return (self.row_gap_ms + self.row_close_slack_ms) / 1000
+
     def _arm_row_timer(self, role: str) -> None:
         h = self._row_timers[role]
         if h is not None:
@@ -1694,9 +1691,7 @@ class LiveSession:
             if self._row_timers[role] is timer:
                 await self._close_row(role)
 
-        timer = asyncio.get_running_loop().call_later(
-            (self.row_gap_ms + self.row_close_slack_ms) / 1000, lambda: asyncio.create_task(expire())
-        )
+        timer = asyncio.get_running_loop().call_later(self._row_quiet_secs, lambda: asyncio.create_task(expire()))
         self._row_timers[role] = timer
 
     async def _close_row(self, role: str) -> None:
@@ -1921,6 +1916,15 @@ class LiveSession:
         speech = "".join(f.delta for f in self._fragments[start:] if f.role == "user")
         text = re.sub(r"\s+", " ", speech).strip()
         return text if text and not _BACKCHANNEL.fullmatch(text.lower()) else None
+
+    def _transfer_speech_pending(self, request: dict[str, Any], now: float) -> bool:
+        # Prompt settling favours speed. Before dialing, give new caller text
+        # the full row timeout, even if the announcement already closed that
+        # row. A late fragment can reopen it ("No, no" + " robot").
+        if self._user_fragment_at is None or now - self._user_fragment_at >= self._row_quiet_secs:
+            return False
+        cut = request.get("prompt_frag_idx", request["created_frag_idx"])
+        return any(f.role == "user" for f in self._fragments[cut:])
 
     def _transfer_interrupted(self, request: dict[str, Any]) -> bool:
         # A holding phrase or announcement can overlap the caller's original
