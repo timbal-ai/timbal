@@ -5,6 +5,7 @@ import weakref
 from array import array
 from collections import OrderedDict
 from collections.abc import AsyncGenerator, Callable
+from importlib.util import find_spec
 from typing import Any
 
 from uuid_extensions import uuid7
@@ -442,6 +443,10 @@ class JobStore:
 
     async def pack_finished(self) -> None:
         """One consumer per HTTP lifespan. Excess work stays readable in plain form."""
+        # Standard-library DEFLATE competed with first text under sustained load.
+        # Leave the original log untouched on installs without the optional codec.
+        if find_spec("zstandard") is None:
+            return
         queue = self._pack_queue = asyncio.Queue(maxsize=1024)
         try:
             while True:

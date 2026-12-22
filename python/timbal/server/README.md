@@ -39,7 +39,7 @@ Runs execute on their own task, decoupled from the HTTP response. When a client 
 
 Finished runs stay readable for a retention window (default 5 minutes, `JobStore(retention_secs=…)`) so a client that dropped right at the end can still collect the tail.
 
-After a stream finishes, a background worker can compress its retained JSON in independently readable blocks. Live readers keep their current page. The retention window, cursors and eviction limits still use the original events and byte counts. The worker uses Zstandard when installed (`timbal[zstd]`) and otherwise uses Python's `zlib`. Small logs, logs over 32 MiB, and jobs that finish while the compression queue is full stay readable in their original form. See the [replay memory benchmark](../../../benchmarks/live_http/REPLAY_MEMORY.md).
+After a stream finishes, a background worker can compress its retained JSON in independently readable blocks. Live readers keep their current page. The retention window, cursors and eviction limits still use the original events and byte counts. Install `timbal[server,zstd]` to enable this automatically. Without Zstandard, the server keeps the original uncompressed log. Small logs, logs over 32 MiB, and jobs that finish while the compression queue is full stay readable in their original form. See the [replay memory benchmark](../../../benchmarks/live_http/REPLAY_MEMORY.md).
 
 Only `/stream` keeps a replayable log. A `/run` is read to completion by the one request that started it and nothing can reconnect to it, so its events are dropped as they are consumed rather than held — otherwise every non-streaming request would pin a whole run's deltas in memory for five minutes after answering. `/runs/{run_id}/events` reports `expired: true` for a `/run`.
 

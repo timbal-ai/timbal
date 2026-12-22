@@ -13,6 +13,7 @@ from timbal.server.jobs import JobStore
 
 @pytest.fixture
 async def store():
+    pytest.importorskip("zstandard")
     store = JobStore(max_events=7)
     task = asyncio.create_task(store.pack_finished())
     await asyncio.sleep(0)
@@ -30,10 +31,19 @@ async def stream(rows):
         yield row
 
 
-@pytest.mark.parametrize("fallback", [True, False])
-async def test_lossless_after_trim_across_blocks(store, monkeypatch, fallback):
-    if fallback:
-        monkeypatch.setitem(sys.modules, "zstandard", None)
+async def test_no_optional_codec_keeps_the_original_log(monkeypatch):
+    monkeypatch.setitem(sys.modules, "zstandard", None)
+    store = JobStore()
+    await asyncio.wait_for(store.pack_finished(), 2)
+    assert store._pack_queue is None
+    rows = ["a" * 40000, "last"]
+    _, job = store.create_job(stream, {"rows": rows}, encode_event=str)
+    await job.task
+    assert job._packed is None
+    assert job.read(0) == (list(enumerate(rows, 1)), 2, True, False)
+
+
+async def test_lossless_after_trim_across_blocks(store, monkeypatch):
     monkeypatch.setattr(_replay, "BLOCK_BYTES", 16 * 1024)
     rows = [json.dumps({"history": "abcdefgh" * 1500, "message": f"{i}🎵\n"}) for i in range(6)]
     rows.extend(["", "a" * 32_000, "last"])
@@ -134,6 +144,7 @@ async def test_failure_retains_payload_and_worker_recovers(store, monkeypatch):
 
 
 def test_skip_non_http_and_unprofitable_logs():
+    pytest.importorskip("zstandard")
     assert _replay.pack([]) is None
     assert _replay.pack(["a"]) is None
     assert _replay.pack(["🎵" * 40000]) is None
@@ -171,18 +182,19 @@ async def test_skip_non_replayable_and_unencoded_jobs(store):
 
 
 def test_page_decodes_only_its_blocks(monkeypatch):
+    pytest.importorskip("zstandard")
     monkeypatch.setattr(_replay, "BLOCK_EVENTS", 2)
     entries = [str(n) * 5000 for n in range(10)]
     packed = _replay.pack(entries)
     assert len(packed.blocks) == 5
-    decode = packed.decode
+    decode = _replay._decompress
     seen = []
 
     def record(block):
         seen.append(block)
         return decode(block)
 
-    packed.decode = record
+    monkeypatch.setattr(_replay, "_decompress", record)
     assert packed.read(5, 2) == entries[5:7]
     assert seen == packed.blocks[2:4]
     assert packed.read(10, 1) == []
