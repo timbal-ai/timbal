@@ -590,6 +590,62 @@ def test_audio_that_never_came_is_silence_where_it_was_missing(behind: int, gap:
     ]
 
 
+def _apart(call: Timeline) -> set[int]:
+    """How many steps apart the two were who were written side by side."""
+    return {abs(caller - person) for caller, person in call.written if caller >= 0 and person >= 0}
+
+
+@pytest.mark.parametrize("behind", [0, 1], ids=["caller", "person"])
+def test_a_burst_that_comes_after_a_lone_packet_is_still_late_audio(behind: int) -> None:
+    call = Timeline()
+    for step in range(600):
+        call.sides.add(1 - behind, _said(step))
+        # Nothing from 100 on but one packet at 160, and the rest of it all at 260.
+        arrived = [100] if step == 160 else range(101, 261) if step == 260 else [] if 100 <= step < 260 else [step]
+        for late in arrived:
+            call.sides.add(behind, _said(late))
+    call.sides.finish()
+    assert call.written == [(step, step) for step in range(600)]
+
+
+@pytest.mark.parametrize("back", [range(200, 225), range(300, 340)], ids=["then gone for good", "at the very end"])
+@pytest.mark.parametrize("behind", [0, 1], ids=["caller", "person"])
+def test_what_someone_says_who_comes_back_briefly_is_beside_what_was_said_then(behind: int, back: range) -> None:
+    call = Timeline()
+    for step in range(340 if back.stop == 340 else 600):
+        call.sides.add(1 - behind, _said(step))
+        if step < 100 or step in back:
+            call.sides.add(behind, _said(step))
+    call.sides.finish()
+    assert _apart(call) == {0}
+    assert [pair[behind] for pair in call.written if pair[behind] >= 0] == [*range(100), *back]
+
+
+def test_a_side_that_is_always_late_is_set_apart_once() -> None:
+    # Nothing says how late it is, so it stays that much apart. It does not move again, and the call gets no longer.
+    call = Timeline()
+    for step in range(3000):
+        call.sides.add(1, _said(step))
+        if step >= 50:
+            call.sides.add(0, _said(step - 50))
+    call.sides.finish()
+    assert len(call.written) == 3000 and _apart(call) == {50}
+
+
+def test_audio_that_catches_up_slowly_is_late_all_the_same() -> None:
+    call = Timeline()
+    waiting: list[int] = []
+    for step in range(900):
+        call.sides.add(1, _said(step))
+        waiting.append(step)
+        # Two seconds stuck, made up over the next four: three packets for every two.
+        for _ in range(0 if 100 <= step < 200 else 1 + step % 2):
+            if waiting:
+                call.sides.add(0, _said(waiting.pop(0)))
+    call.sides.finish()
+    assert call.written == [(step, step) for step in range(900)]
+
+
 def test_small_gaps_do_not_add_up() -> None:
     # 100 ms lost every second. None is worth waiting for, and together they would put a side seconds behind.
     call = Timeline()
@@ -609,7 +665,7 @@ def test_someone_who_is_gone_does_not_hold_back_the_other() -> None:
     call.sides.add(0, _said(0))
     for step in range(3000):
         call.sides.add(1, _said(step))
-        assert call.sides.waiting_bytes <= 5.1 * 32_000
+        assert call.sides.waiting_bytes <= 10.1 * 32_000
     call.sides.finish()
     assert [person for _, person in call.written] == list(range(3000))
 
