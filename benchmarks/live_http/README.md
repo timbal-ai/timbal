@@ -1,5 +1,8 @@
 # Timbal HTTP server with live providers
 
+See [lossless history sharing](HISTORY_DEDUP.md) for smaller cached traces,
+optional Zstandard uploads and interrupted tool recovery across SDK versions.
+
 See [multi-turn agent tracing](MULTI_TURN.md) for large histories, repeated
 tool calls, platform checkpoints, gzip costs and uncached parent reads.
 

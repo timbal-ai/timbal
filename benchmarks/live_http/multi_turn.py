@@ -190,6 +190,38 @@ class Probe:
             self.c["json_bytes"] += len(body)
             return body
 
+        if hasattr(platform, "_history_snapshot"):
+            snapshot = platform._history_snapshot
+            expand = platform.HistorySnapshot.expand
+            zstd = platform._zstd
+
+            def shared(payload, _encoder):
+                start = time.perf_counter()
+                result = snapshot(payload, encode)
+                self.c["prefix_ms"] += ms(start)
+                if result is not None:
+                    self.c["shared"] += 1
+                    self.c["json_bytes"] += len(result)
+                return result
+
+            def expanded(history):
+                start = time.perf_counter()
+                result = expand(history)
+                self.c["expand_ms"] += ms(start)
+                return result
+
+            async def packed_zstd(body):
+                start = time.perf_counter()
+                wire = await zstd(body)
+                self.c["zstd_ms"] += ms(start)
+                if wire is not None:
+                    self.c["body_bytes"] += len(body)
+                return wire
+
+            platform._history_snapshot = shared
+            platform.HistorySnapshot.expand = expanded
+            platform._zstd = packed_zstd
+
         def compressed(*args, **kwargs):
             start = time.thread_time()
             data = compress(*args, **kwargs)
@@ -198,6 +230,7 @@ class Probe:
 
         async def packed(body, *args):
             start = time.perf_counter()
+            self.c["body_bytes"] += len(body)
             wire = await pack(body, *args)
             self.c["gzip_ms"] += ms(start)
             return wire
@@ -208,6 +241,8 @@ class Probe:
             self.c[method.lower() + "_ms"] += ms(start)
             self.c[method.lower()] += 1
             if method == "GET":
+                if res.is_success and "select" not in res.request.url.params:
+                    self.full_reads.add(res.request.url.path.rsplit("/", 1)[-1])
                 self.c["get_decoded_bytes"] += len(res.content)
                 self.c["resume_get"] += int(res.request.url.params.get("select") == "resume")
             if method == "PATCH":
@@ -215,7 +250,11 @@ class Probe:
                 self.c["wire_bytes"] += len(kwargs["content"])
                 self.c["last_bytes"] = len(kwargs["content"])
                 self.c["deltas"] += int(headers["Content-Type"] == platform.DELTA_MEDIA_TYPE)
-                self.c["gzip"] += int(headers.get("Content-Encoding") == "gzip")
+                encoding = headers.get("Content-Encoding")
+                self.c["gzip"] += int(encoding == "gzip")
+                self.c["zstd"] += int(encoding == "zstd")
+                if not encoding:
+                    self.c["body_bytes"] += len(kwargs["content"])
                 self.c["ack"] += int(
                     res.is_success
                     and res.headers.get("x-timbal-snapshot") == headers["X-Timbal-Snapshot"]
@@ -250,6 +289,7 @@ class Probe:
 
     def reset(self):
         self.c = Counter()
+        self.full_reads = set()
 
 
 def fingerprint(trace):
@@ -296,6 +336,12 @@ async def main(args):
         provider = Memory if args.mode == "memory" else None
     if args.mode.startswith("batch") and not hasattr(Platform, "initial_flush_delay_s"):
         raise RuntimeError("This build predates initial_flush_delay_s")
+    if args.dedup:
+        if not hasattr(Platform, "deduplicate_history"):
+            raise RuntimeError("This worker needs support for deduplicate_history")
+        provider = provider.configured(deduplicate_history=True)
+        if args.dedup == "codec":
+            platform._history_snapshot = lambda *_: None  # isolate transport alone
     proc = psutil.Process()
     probe = Probe()
     check = []
@@ -350,11 +396,12 @@ async def main(args):
             got = await provider.get_strict(reader)
             assert got is not None and fingerprint(got) == expected, "trace mismatch"
     if live:
-        assert probe.c["get"] == len(check)
+        assert probe.full_reads == {run for run, _ in check}, "missing full platform read"
         outstanding = await Platform.flush()
         assert not outstanding
     result = dict(
         mode=args.mode,
+        dedup=args.dedup,
         compact=args.compact,
         evict=args.evict,
         reuse=args.reuse,
@@ -376,6 +423,7 @@ if __name__ == "__main__":
     parser.add_argument(
         "mode", choices=["off", "memory", "platform", "plain", "checkpoint", "end", "batch", "batch-checkpoint"]
     )
+    parser.add_argument("--dedup", choices=("both", "codec"), help="Enable history sharing or isolate the transport")
     parser.add_argument("--turns", type=int, default=8)
     parser.add_argument("--steps", type=int, default=6)
     parser.add_argument("--size", type=int, default=8192)
@@ -399,6 +447,8 @@ if __name__ == "__main__":
         parser.error("Level, parent eviction and one-read mode need platform tracing")
     if args.mode == "plain" and args.level is not None:
         parser.error("Plain uploads have no gzip level")
+    if args.dedup and (args.compact or args.mode in ("memory", "off") or args.level is not None):
+        parser.error("Use --dedup with the full platform trace and default compression settings")
     if args.output.exists() or not args.output.parent.is_dir():
         parser.error("Choose a new file in an existing output directory")
     asyncio.run(main(args))
