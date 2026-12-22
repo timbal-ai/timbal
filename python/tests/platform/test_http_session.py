@@ -329,3 +329,24 @@ async def test_cancel_before_server_trace_socket_assignment(http):
     assert [r.url.path for r in http.requests] == ["/first", "/last"]
     await platform.close_idle_trace_pool(0)
     assert http.clients[0].is_closed
+
+
+async def test_quiet_trace_pools_close_while_one_request_stays_active(http):
+    from contextlib import AsyncExitStack
+
+    from timbal.platform._http_session import request_client
+    from timbal.state.tracing.providers import platform
+
+    async with platform_http_session(share_trace_pool=True):
+        with platform._pooled():
+            async with request_client(httpx.Timeout(5)) as active:
+                async with AsyncExitStack() as stack:
+                    for _ in range(8):
+                        await stack.enter_async_context(request_client(httpx.Timeout(5)))
+                assert len(http.clients) == 2
+                await platform.close_idle_trace_pool(0)
+                assert not active.is_closed and http.clients[1].is_closed
+                async with request_client(httpx.Timeout(5)) as another:
+                    assert another is active
+            await platform.close_idle_trace_pool(0)
+            assert active.is_closed

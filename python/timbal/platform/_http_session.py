@@ -46,6 +46,7 @@ class _TracePool:
     def __init__(self, client: httpx.AsyncClient):
         self.client = client
         self.users = 0
+        self.idle_since = 0.0
         self.start = asyncio.Lock()
 
 
@@ -96,16 +97,25 @@ class _ServerTraceSession(_Session):
                 yield pool.client
             finally:
                 pool.users -= 1
+                if not pool.users:
+                    pool.idle_since = self.loop.time()
         finally:
             self.borrowers -= 1
             if not self.borrowers:
                 self.idle_since = self.loop.time()
                 await self.close_if_idle()
 
+    async def close_idle_pools(self, cutoff: float) -> None:
+        # A steady trickle may only use the first pool after a burst. Remove
+        # idle siblings before awaiting close so no new borrower sees them.
+        stale = [p for p in self.pools if not p.users and p.idle_since <= cutoff]
+        if stale:
+            self.pools = [p for p in self.pools if p not in stale]
+            await asyncio.gather(*(p.client.aclose() for p in stale))
+
     async def close_if_idle(self) -> None:
-        if self.retired and not self.borrowers and self.pools:
-            pools, self.pools = self.pools, []
-            await asyncio.gather(*(pool.client.aclose() for pool in pools))
+        if self.retired and not self.borrowers:
+            await self.close_idle_pools(float("inf"))
 
 
 _SESSION: ContextVar[_Session | None] = ContextVar("timbal_platform_http_session", default=None)

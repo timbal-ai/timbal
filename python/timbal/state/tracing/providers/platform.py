@@ -430,12 +430,14 @@ async def close_idle_trace_pool(idle_seconds: float) -> None:
     """Retire an idle trace pool even when no further request comes to expire the sockets."""
     loop = asyncio.get_running_loop()
     session = _SERVER_TRACE_POOLS.get(loop)
-    if session is None or session.borrowers or loop.time() - session.idle_since < idle_seconds:
+    if session is None:
         return
-    del _SERVER_TRACE_POOLS[loop]
-    session.retired = True
+    cutoff = loop.time() - idle_seconds
+    if not session.borrowers and session.idle_since <= cutoff:
+        del _SERVER_TRACE_POOLS[loop]
+        session.retired = True
     try:
-        await session.close_if_idle()
+        await session.close_idle_pools(cutoff)
     except Exception as exc:
         # A close failure must not stop reaping jobs and other clients.
         logger.warning("trace_pool_close_failed", error_type=type(exc).__name__)
