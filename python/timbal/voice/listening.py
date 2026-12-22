@@ -26,7 +26,7 @@ logger = structlog.get_logger("timbal.voice.listening")
 #: How the session's handover reads while it listens.
 LISTENING = "listening"
 
-#: Audio kept while the transcriber connects or lags. Past it the oldest is not transcribed (it is recorded).
+#: Audio kept while the transcriber connects or lags. While listening, excess audio is only recorded.
 _BACKLOG_SECS = 10.0
 #: Silence pushed at the end, for the transcribers that only settle a sentence once they hear a pause.
 _TAIL_SILENCE_SECS = 0.8
@@ -73,16 +73,39 @@ class TranscriberFeed:
         self._backlog = 0
         self._backlog_max = int(_BACKLOG_SECS * config.sample_rate * 2)
         self._behind = False
+        self._space: asyncio.Event | None = asyncio.Event()
+        self._stopped = False
         self.ended = False
 
+    def release_backpressure(self) -> None:
+        """Release a caller blocked on a full queue. Neither side waits on STT after handover."""
+        if self._space is not None:
+            self._space.set()
+            self._space = None
+
+    async def feed_caller(self, chunk: bytes) -> None:
+        """While the agent still answers, keep backpressure at the limit instead of dropping speech."""
+        while not self.ended and not self._stopped:
+            if self._space is None:
+                self.feed(chunk)
+                return
+            if not self._backlog or self._backlog + len(chunk) <= self._backlog_max:
+                self._enqueue(chunk)
+                return
+            self._space.clear()
+            await self._space.wait()
+
     def feed(self, chunk: bytes) -> None:
-        if self.ended:
+        if self.ended or self._stopped:
             return
         if self._backlog + len(chunk) > self._backlog_max:
             if not self._behind:
                 logger.warning("listening_transcriber_behind", backlog_secs=_BACKLOG_SECS)
             self._behind = True
             return
+        self._enqueue(chunk)
+
+    def _enqueue(self, chunk: bytes) -> None:
         self._backlog += len(chunk)
         self._chunks.put_nowait(chunk)
 
@@ -90,14 +113,23 @@ class TranscriberFeed:
         """No more audio. What was fed is still pushed, and then the last words are asked for."""
         if not self.ended:
             self.ended = True
+            self.release_backpressure()
             self._chunks.put_nowait(None)
 
-    async def pump(self) -> None:
+    async def pump(self, *, before_push: Callable[[bytes], None] | None = None) -> None:
         """Push until :meth:`end`, then settle. The one place that pushes to the transcriber."""
-        while (chunk := await self._chunks.get()) is not None:
-            self._backlog -= len(chunk)
-            await self._stt.push_audio(chunk)
-        await settle_transcriber(self._stt, self._config)
+        try:
+            while (chunk := await self._chunks.get()) is not None:
+                self._backlog -= len(chunk)
+                if self._space is not None:
+                    self._space.set()
+                if before_push is not None:
+                    before_push(chunk)
+                await self._stt.push_audio(chunk)
+            await settle_transcriber(self._stt, self._config)
+        finally:
+            self._stopped = True
+            self.release_backpressure()
 
 
 class PersonListener:

@@ -2242,9 +2242,9 @@ class VoiceSession:
         self._listening_since: float | None = None
         self._listening_ends = False
         self._caller_transcribed = asyncio.Event()
-        # The caller's audio to their transcriber while the session listens, and the task that pushes it.
-        self._listened_mic: TranscriberFeed | None = None
-        self._listened_mic_task: asyncio.Task[None] | None = None
+        # Recorded calls use the same caller feed before and after the handover.
+        self._mic_feed: TranscriberFeed | None = None
+        self._mic_feed_task: asyncio.Task[None] | None = None
         # The ready-made lines said this call, each once, by when it was last
         # said (oldest first), so the next turn picks one said long ago.
         self._filler_phrases_said: list[str] = []
@@ -2764,10 +2764,7 @@ class VoiceSession:
             on_usage=self._event_queue.put_nowait,
         )
         self._person.start()
-        self._listened_mic = TranscriberFeed(self.stt, self.audio_input)
-        self._listened_mic_task = self._spawn_session_task(
-            self._transcribe_listened_mic(self._listened_mic), name="voice-listen-mic"
-        )
+        self._start_mic_feed().release_backpressure()
         self._watch_for_event_turns()
         logger.info("voice_listening", transcribed=stt is not None)
 
@@ -2821,11 +2818,21 @@ class VoiceSession:
         finally:
             await self.close()
 
-    async def _transcribe_listened_mic(self, feed: TranscriberFeed) -> None:
+    def _start_mic_feed(self) -> TranscriberFeed:
+        if self._mic_feed is None:
+            self._mic_feed = TranscriberFeed(self.stt, self.audio_input)
+            self._mic_feed_task = self._spawn_session_task(self._transcribe_mic(self._mic_feed), name="voice-mic-stt")
+        return self._mic_feed
+
+    async def _transcribe_mic(self, feed: TranscriberFeed) -> None:
         try:
-            await feed.pump()
+            await feed.pump(before_push=self._detect_caller_audio)
         except Exception as e:  # noqa: BLE001 - the recording, and the person's words, go on
-            logger.error("listening_caller_transcriber_failed", error=str(e), exc_info=True)
+            if self.listening:
+                logger.error("listening_caller_transcriber_failed", error=str(e), exc_info=True)
+            else:
+                logger.error("audio_forward_error", error=str(e), exc_info=True)
+                await self._emit(SessionError(message=f"Audio input error: {e}"))
 
     async def _settle_caller_words(self) -> None:
         """The caller's last words: their transcriber may only settle them on a pause it will not hear.
@@ -2833,9 +2840,9 @@ class VoiceSession:
         They may still be on the line, when the person hung up first: their audio ends here, before that pause.
         """
         await asyncio.sleep(DRAIN_SECS)
-        if self._listened_mic is not None and self._listened_mic_task is not None:
-            self._listened_mic.end()
-            await asyncio.wait({self._listened_mic_task})
+        if self._mic_feed is not None and self._mic_feed_task is not None:
+            self._mic_feed.end()
+            await asyncio.wait({self._mic_feed_task})
         await wait_for_last_words(self._caller_transcribed)
 
     def end_call(self, *, grace_secs: float | None = None) -> None:
@@ -4854,37 +4861,44 @@ class VoiceSession:
 
     async def _forward_audio(self, audio_in: AsyncIterable[bytes]) -> None:
         try:
+            # Capture before waiting on STT. Otherwise a blocked push can leave pre-handover
+            # frames in the transport until the recorder has switched to the operator.
+            if self._recorder is not None:
+                self._start_mic_feed()
             async for chunk in audio_in:
                 if self._record_audio:
                     self._input_audio_chunks.append(chunk)
-                if self._listened_mic is not None and self._listened_mic.ended:
+                if self._mic_feed is not None and self._mic_feed.ended:
                     # The person hung up, and the caller stays until the room is closed. The call is over.
-                    continue
-                if not chunk:
-                    # A new stream of the caller's: only a recording of two people has to know.
-                    if self._recorder is not None:
-                        self._recorder.add_mic(chunk)
                     continue
                 if self._recorder is not None:
                     self._recorder.add_mic(chunk)
-                if self._listened_mic is not None:
-                    # No turns to detect: only the words.
-                    self._listened_mic.feed(chunk)
+                if not chunk:
+                    # A stream marker is for the recording alone.
                     continue
-                self.turn_detector.push_audio(chunk)
-                if self._mic_activity is not None:
-                    # Mic audio under the agent's own voice is not timed: without
-                    # echo cancellation it is the agent, not the caller.
-                    self._mic_activity.push(chunk, count=not self.playback.is_playing)
-                self._push_predict_pcm(chunk)
-                if self._endpointer is not None:
-                    self._endpointer.push(chunk)
-                await self.stt.push_audio(chunk)
+                if self._mic_feed is None:
+                    self._detect_caller_audio(chunk)
+                    await self.stt.push_audio(chunk)
+                else:
+                    await self._mic_feed.feed_caller(chunk)
         except asyncio.CancelledError:
             pass
         except Exception as e:
             logger.error("audio_forward_error", error=str(e), exc_info=True)
             await self._emit(SessionError(message=f"Audio input error: {e}"))
+
+    def _detect_caller_audio(self, chunk: bytes) -> None:
+        """Keep turn detection in step with STT, even if capture is ahead of it."""
+        if self.listening:
+            return
+        self.turn_detector.push_audio(chunk)
+        if self._mic_activity is not None:
+            # Mic audio under the agent's own voice is not timed: without
+            # echo cancellation it is the agent, not the caller.
+            self._mic_activity.push(chunk, count=not self.playback.is_playing)
+        self._push_predict_pcm(chunk)
+        if self._endpointer is not None:
+            self._endpointer.push(chunk)
 
     def _is_clipped_replay(self, text: str) -> bool:
         """A late caption rolled back the last word of the turn we just took.
@@ -10737,10 +10751,11 @@ class VoiceSession:
             cleanup.push_async_callback(self.turn_detector.close)
             if self._person is not None:
                 cleanup.push_async_callback(self._person.aclose)
-            if self._listened_mic_task is not None:
-                self._listened_mic_task.cancel()
             cleanup.push_async_callback(self.tts.close)
             cleanup.push_async_callback(self.stt.close)
+            if self._mic_feed_task is not None:
+                self._mic_feed_task.cancel()
+                cleanup.push_async_callback(reap, self._mic_feed_task)
             cleanup.push_async_callback(self._cancel_current_turn)
             cleanup.push_async_callback(self._speech.abort_stream)
             await self._stop_session_tasks()
