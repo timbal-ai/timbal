@@ -121,7 +121,7 @@ _SENTENCE_END = re.compile(r"(?<=[.!?…])\s+")
 _BACKCHANNEL = re.compile(
     r"(?:(?:ok(?:ay)?|k|yes|yeah|yep|yup|sure|right|alright|fine|great|good|cool|thanks?|thank you|please|"
     r"go ahead|got it|i see|mm+-?hm+|mhm+|uh-?huh|hm+|mm+|oh|ah|aha|wow|nice|perfect|exactly|"
-    r"hello|hi|hey|vale|sí|si|claro|bueno|bien|gracias|d'accord|oui|ja|okey)"
+    r"hello|hi|hey|vale|sí|si|claro|bueno|bien|gracias|d'acord|d'accord|oui|ja|okey)"
     r"[.,!?…]*\s*){1,4}"
 )
 # Same-turn objections must be complete clauses. In particular, "don't want
@@ -142,7 +142,19 @@ _TRANSFER_OBJECTION = re.compile(
     r"\b.*"
     r")(?: please| por favor| si us plau)?"
 )
-_TRANSFER_DECLINE = re.compile(r"(?:^|, *)no(?:,? (?:thanks?|thank you|gracias|gràcies|please|por favor|si us plau))?$")
+_TRANSFER_DECLINE = re.compile(
+    r"\bno(?:[ ,]+no)*(?:[ ,]+(?:thanks?|thank you|gracias|gràcies|please|por favor|si us plau))?$"
+)
+
+
+def _is_transfer_decline(sentence: str) -> bool:
+    """A final 'no' can follow an acknowledgement even when ASR omits the comma."""
+    decline = _TRANSFER_DECLINE.search(sentence)
+    if decline is None:
+        return False
+    # "Okay no" is a refusal. "Tell them I said no" is part of the request.
+    prefix = sentence[: decline.start()].rpartition(",")[2].strip()
+    return not prefix or _BACKCHANNEL.fullmatch(prefix) is not None
 
 
 # A caller's transcript that stays this quiet is a finished sentence (see ``_settle_request``).
@@ -1302,10 +1314,24 @@ class LiveSession:
                     settle("cancelled")
                     return
                 now = time.monotonic()
-                spoke = self._speech_at is not None and self._speech_at >= handed_at
-                if spoke and now - self._speech_at >= _GOODBYE_QUIET_SECS + grace:  # type: ignore[operator]
+                # The announcement may end in the middle of a caller delta
+                # sequence ("No, no" + " robot"). Wait for the same quiet
+                # interval as prompt assembly before deciding either way.
+                caller_active = (
+                    transfer is not None
+                    and self._user_fragment_at is not None
+                    and now - self._user_fragment_at < _SETTLE_QUIET_SECS
+                )
+                if now - handed_at >= _GOODBYE_MAX_SECS:
+                    if caller_active:
+                        settle("cancelled")
+                        return
                     break
-                if (not spoke and now - handed_at >= _GOODBYE_START_SECS) or now - handed_at >= _GOODBYE_MAX_SECS:
+                if self._speech_at is not None and self._speech_at >= handed_at:
+                    finished = now - self._speech_at >= _GOODBYE_QUIET_SECS + grace
+                else:
+                    finished = now - handed_at >= _GOODBYE_START_SECS
+                if finished and not caller_active:
                     break
                 await asyncio.sleep(0.05)
             if self._closed:
@@ -1920,7 +1946,7 @@ class LiveSession:
                 continue
             # A leading "no," can introduce a correction. Read what follows
             # before deciding whether the caller actually declined the transfer.
-            if _TRANSFER_DECLINE.search(sentence) or _is_interrupt_command(sentence):
+            if _is_transfer_decline(sentence) or _is_interrupt_command(sentence):
                 return True
             if _LEADING_INTERRUPT.match(sentence):
                 return True

@@ -2062,6 +2062,13 @@ class TestCallIntegration:
             ("Okay, no", 600, "cancelled"),
             ("Vale, no gracias", 600, "cancelled"),
             ("D'acord, no, gràcies", 600, "cancelled"),
+            ("No no", 600, "cancelled"),
+            ("Okay no", 600, "cancelled"),
+            ("Vale no gracias", 600, "cancelled"),
+            ("D'acord no gràcies", 600, "cancelled"),
+            ("No no robot", 600, "transferred"),
+            ("Okay no automated line", 600, "transferred"),
+            ("Tell them I said no", 600, "transferred"),
             ("Don't transfer the call", 600, "cancelled"),
             ("Don't transfer us", 600, "cancelled"),
             ("Don't connect the call", 600, "cancelled"),
@@ -2090,6 +2097,7 @@ class TestCallIntegration:
         ],
     )
     async def test_caller_can_object_without_another_delegation(self, monkeypatch, response, start, expected):
+        monkeypatch.setattr(openai_live, "_SETTLE_QUIET_SECS", 0)
         dialled = []
 
         async def transferer(to):
@@ -2123,6 +2131,59 @@ class TestCallIntegration:
                     await s.close()
         assert outcome.result() == expected
         assert dialled == (["operator"] if expected == "transferred" else [])
+
+    @pytest.mark.parametrize(
+        "prefix, tail, expected",
+        [
+            ("No, no", " robot", "transferred"),
+            ("No, no", " please transfer me", "transferred"),
+            ("No, no", " thanks", "cancelled"),
+            ("No me", " pases con ventas", "cancelled"),
+            ("No em", " passis amb vendes", "cancelled"),
+        ],
+    )
+    async def test_transfer_waits_for_caller_fragments(self, monkeypatch, prefix, tail, expected):
+        monkeypatch.setattr(openai_live, "_GOODBYE_START_SECS", 0)
+        dialled = []
+
+        async def transferer(to):
+            dialled.append(to)
+
+        s = LiveSession(FakeLiveTransport([]))
+        s.call_transferer = transferer
+        async with asyncio.timeout(3):
+            try:
+                await s._dispatch(user("A person", 100, 500))
+                outcome = s.transfer_call("operator")
+                await s._dispatch(user(prefix, 550, 850))
+                # Let the dial task run while all it knows is the prefix.
+                await asyncio.sleep(0)
+                assert not outcome.done() and not dialled
+                await s._dispatch(user(tail, 850, 1300))
+                assert await outcome == expected
+                assert dialled == (["operator"] if expected == "transferred" else [])
+            finally:
+                await s.close()
+                await s._close_row("user")
+
+    async def test_transfer_deadline_during_caller_speech_keeps_call(self, monkeypatch):
+        monkeypatch.setattr(openai_live, "_GOODBYE_MAX_SECS", 0)
+        monkeypatch.setattr(openai_live, "_SETTLE_QUIET_SECS", 60)
+
+        async def transferer(_to):
+            pytest.fail("The caller was still speaking at the deadline")
+
+        s = LiveSession(FakeLiveTransport([]))
+        s.call_transferer = transferer
+        try:
+            await s._dispatch(user("A person", 100, 500))
+            outcome = s.transfer_call("operator")
+            await s._dispatch(user("I", 550, 650))
+            assert await asyncio.wait_for(outcome, 2) == "cancelled"
+            assert not s.closed
+        finally:
+            await s.close()
+            await s._close_row("user")
 
     @pytest.mark.parametrize("text", ["Cancel it", "Stop that", "Please cancel it", "No thanks"])
     async def test_transfer_distinguishes_delayed_request_from_withdrawal(self, text):
