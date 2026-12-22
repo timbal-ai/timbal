@@ -1,5 +1,8 @@
 # Timbal HTTP server with live providers
 
+See [cancellation dispatch](CANCEL_DISPATCH.md) for timings on new
+and reused sockets and the effect of scheduling buffered trace writes.
+
 See [synchronous work during streaming](SYNCHRONOUS_WORK.md) for parent
 trace decoding, upload preparation and latency with 128 concurrent conversations.
 

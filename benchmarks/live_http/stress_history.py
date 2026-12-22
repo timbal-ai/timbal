@@ -377,10 +377,18 @@ async def run_wave(args, turn, parents, proc, control, upstream, clients, cancel
                     if overlap > 0:
                         activity[source] += round(overlap * 1000, 3)
                 received = m["received"][i]
+                made = m["connected"][i]
+                if args.cancel_profile == "dispatch":
+                    assert made and received and made <= received <= handler, (
+                        "Missing Uvicorn connection or request timestamp"
+                    )
+                if args.fresh_cancel:
+                    assert new_connection
                 phases.append(
                     dict(
                         fresh=new_connection,
                         before_finish=end < min(m["finished"]),
+                        made_ms=round((made - sent) * 1000, 3) if made and new_connection else None,
                         read_ms=round((received - sent) * 1000, 3) if received else None,
                         slow=dict(activity),
                     )
@@ -557,6 +565,7 @@ async def run(args):
         trace_fixture=args.trace_fixture,
         history_bytes=args.size,
         dedup=args.dedup,
+        pace_buffered_saves=args.pace_buffered_saves,
         cancel_profile=args.cancel_profile,
     )
     args.interrupted = 0
@@ -575,8 +584,9 @@ async def run(args):
                 )
                 for _ in range(min(args.width, 16))
             ]
+            options = {"limits": httpx.Limits(max_keepalive_connections=0)} if args.fresh_cancel else {}
             canceller = await stack.enter_async_context(
-                httpx.AsyncClient(base_url=control.base_url, trust_env=False, timeout=90)
+                httpx.AsyncClient(base_url=control.base_url, trust_env=False, timeout=90, **options)
             )
             (await control.get("/__stress")).raise_for_status()
             baseline = round(proc.memory_info().rss / 2**20, 2)
@@ -612,6 +622,8 @@ async def run(args):
                 trace_fixture=args.trace_fixture,
                 cancel_profile=args.cancel_profile,
                 warm_cancel=args.warm_cancel,
+                fresh_cancel=args.fresh_cancel,
+                pace_buffered_saves=args.pace_buffered_saves,
                 start_mib=baseline,
                 waves=waves,
                 idle=idle,
@@ -644,10 +656,16 @@ if __name__ == "__main__":
     )
     p.add_argument(
         "--cancel-profile",
-        choices=["stages", "callbacks"],
+        choices=["stages", "dispatch", "callbacks"],
         help="Time cancellation across processes, optionally sampling worker callbacks",
     )
-    p.add_argument(
+    sockets = p.add_mutually_exclusive_group()
+    sockets.add_argument(
+        "--fresh-cancel",
+        action="store_true",
+        help="Disable keep-alive only on the driver client that sends cancellations",
+    )
+    sockets.add_argument(
         "--warm-cancel",
         action="store_true",
         help="Prime cancel-client sockets before timed waves to isolate connection setup",
@@ -658,6 +676,7 @@ if __name__ == "__main__":
     p.add_argument("--size", type=int, default=12288)
     p.add_argument("--output", type=Path)
     p.add_argument("--dedup", action="store_true")
+    p.add_argument("--pace-buffered-saves", action="store_true", help="Opt into background trace pacing with --dedup")
     tracing = p.add_mutually_exclusive_group()
     tracing.add_argument(
         "--trace-fixture",
@@ -685,6 +704,8 @@ if __name__ == "__main__":
             p.error("Expected --target containing the SDK-free timbal installation")
         if options.live and not os.getenv("TIMBAL_APP_ID"):
             p.error("Set the test TIMBAL_APP_ID")
+        if options.pace_buffered_saves and not options.dedup:
+            p.error("--pace-buffered-saves requires --dedup")
         if options.cycles < 1:
             p.error("Expected positive --cycles")
         if not (1 <= options.turns <= 16 and 1 <= options.width <= 65536 and options.size > 0):

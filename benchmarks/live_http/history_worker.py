@@ -18,6 +18,10 @@ def history_agent(provider, size):
         if not hasattr(provider, "deduplicate_history"):
             raise RuntimeError("Missing support for deduplicate_history")
         provider = provider.configured(deduplicate_history=True)
+        if os.getenv("STRESS_PACE_BUFFERED"):
+            if not hasattr(provider, "pace_buffered_saves"):
+                raise RuntimeError("Missing support for pace_buffered_saves")
+            provider = provider.configured(pace_buffered_saves=True)
 
     def report(seed):
         rng = random.Random(seed)

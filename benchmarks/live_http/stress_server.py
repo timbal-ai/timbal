@@ -115,6 +115,8 @@ async def worker(args, home, upstream):
     if size := getattr(args, "history_bytes", 0):
         if getattr(args, "cancel_profile", False):
             env["STRESS_CANCEL_PROFILE"] = args.cancel_profile
+        if getattr(args, "pace_buffered_saves", False):
+            env["STRESS_PACE_BUFFERED"] = "1"
         env["STRESS_HISTORY_BYTES"] = str(size)
         env["STRESS_DEDUP"] = str(int(args.dedup))
     if args.diagnose:

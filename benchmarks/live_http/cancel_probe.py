@@ -6,14 +6,21 @@ import time
 import httpx
 
 
-def _profile_callbacks():
+def _profile_dispatch(*, callbacks):
     """Benchmark only. Record long callbacks without retaining frames or task arguments."""
-    from uvicorn.protocols.http.h11_impl import H11Protocol
+    from uvicorn.protocols.http.auto import AutoHTTPProtocol
 
     received = {}
+    connected = {}
+    make = AutoHTTPProtocol.connection_made
+
+    def made(protocol, transport):
+        protocol._probe_connected = time.monotonic()
+        return make(protocol, transport)
+
     slow = []
     original = asyncio.Handle._run
-    original_receive = H11Protocol.data_received
+    original_receive = AutoHTTPProtocol.data_received
 
     def recv(protocol, data):
         # Only the synthetic 32-character run ID from the loopback driver.
@@ -21,6 +28,7 @@ def _profile_callbacks():
         if data.startswith(prefix):
             key = data[len(prefix) : len(prefix) + 32].decode("ascii", "ignore")
             received[key] = time.monotonic()
+            connected[key] = protocol._probe_connected
         return original_receive(protocol, data)
 
     def timed(handle):
@@ -34,9 +42,11 @@ def _profile_callbacks():
             name = getattr(f, "__qualname__", "other")
             slow.append((begin, end, name))
 
-    H11Protocol.data_received = recv
-    asyncio.Handle._run = timed
-    return received, slow
+    AutoHTTPProtocol.connection_made = made
+    AutoHTTPProtocol.data_received = recv
+    if callbacks:
+        asyncio.Handle._run = timed
+    return received, connected, slow
 
 
 def install(mode):
@@ -51,7 +61,9 @@ def install(mode):
     streams = {}
     pauses = []
     gc_start = 0
-    received, slow = _profile_callbacks() if mode == "callbacks" else ({}, [])
+    received, connected, slow = (
+        _profile_dispatch(callbacks=mode == "callbacks") if mode in ("dispatch", "callbacks") else ({}, {}, [])
+    )
     cancel = JobStore.cancel_job
     send = httpx.AsyncHTTPTransport.handle_async_request
     close = AnyIOStream.aclose
@@ -91,6 +103,7 @@ def install(mode):
         pauses.clear()
         slow.clear()
         received.clear()
+        connected.clear()
         dispatch.clear()
         closing.clear()
         streams.clear()
@@ -101,6 +114,7 @@ def install(mode):
             "closing": [closing.get(k) for k in ids],
             "gc": pauses.copy(),
             "slow": slow.copy(),
+            "connected": [connected.get(k) for k in ids],
             "received": [received.get(k) for k in ids],
         }
 
