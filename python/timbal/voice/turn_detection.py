@@ -117,8 +117,8 @@ class CommitAction(StrEnum):
     HOLD = "hold"
     """Incomplete utterance — don't start the agent yet; wait for more speech
     or the session's hold timeout (Pipecat/LiveKit endpointing pattern).
-    Heuristic never emits this. Provider emits it only when
-    ``hold_unfinished_secs`` is set. Local and lexical opt in on their own."""
+    Provider holds an explicit cutoff or a configured unfinished phrase.
+    Local and lexical opt in on their own."""
 
 
 class CommitDecision(BaseModel):
@@ -1340,18 +1340,20 @@ def _ends_unfinished(text: str) -> bool:
     return not _tail_closes_phrase(words, stripped)
 
 
-def _merge_cumulative(held: str, new: str) -> str:
-    """Held fragment plus the follow-up, without doubling a cumulative transcript."""
+def _is_cumulative(held: str, new: str) -> bool:
+    """Does the transcript already include the held words, possibly completing a clipped stem?"""
     held_norm = _normalize_spoken(held)
     new_norm = _normalize_spoken(new)
-    # A cumulative revision may finish the clipped word itself ("reser-" → "reserva").
-    if held_norm and (
+    return bool(held_norm) and (
         new_norm == held_norm
         or new_norm.startswith(held_norm + " ")
         or (_ends_in_cut_off_word(held) and new_norm.startswith(held_norm))
-    ):
-        return new.strip()
-    return _join_held(held, new)
+    )
+
+
+def _merge_cumulative(held: str, new: str) -> str:
+    """Held fragment plus the follow-up, without doubling a cumulative transcript."""
+    return new.strip() if _is_cumulative(held, new) else _join_held(held, new)
 
 
 def _validate_positive_seconds(name: str, value: float) -> float:
