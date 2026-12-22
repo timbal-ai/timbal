@@ -113,6 +113,8 @@ async def worker(args, home, upstream):
         "STRESS_PORT": str(port),
     }
     if size := getattr(args, "history_bytes", 0):
+        if getattr(args, "cancel_profile", False):
+            env["STRESS_CANCEL_PROFILE"] = args.cancel_profile
         env["STRESS_HISTORY_BYTES"] = str(size)
         env["STRESS_DEDUP"] = str(int(args.dedup))
     if args.diagnose:
@@ -146,7 +148,16 @@ async def worker(args, home, upstream):
         )
         if mode := getattr(args, "tracing", None):
             env["STRESS_TRACING"] = mode
-            if mode == "platform":
+            if mode == "platform" and getattr(args, "trace_fixture", False):
+                assert upstream.startswith("http://127.0.0.1:")
+                env.update(
+                    TIMBAL_API_HOST="trace.invalid",
+                    TIMBAL_API_KEY="test",
+                    TIMBAL_ORG_ID="1",
+                    TIMBAL_APP_ID="1",
+                    STRESS_TRACE_FIXTURE=upstream,
+                )
+            elif mode == "platform":
                 # Only this arm gets the selected profile. Model traffic stays on loopback.
                 env["HOME"] = os.environ["HOME"]
                 for key in ("TIMBAL_API_KEY", "TIMBAL_API_HOST", "TIMBAL_ORG_ID", "TIMBAL_APP_ID", "TIMBAL_PROFILE"):

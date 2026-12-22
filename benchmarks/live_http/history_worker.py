@@ -46,6 +46,24 @@ def history_agent(provider, size):
 
 def monitor(app, probe):
     """Measure lag in the worker and stamp the last acknowledged save for each run."""
+    if mode := os.getenv("STRESS_CANCEL_PROFILE"):
+        from cancel_probe import install
+
+        reset, sample = install(mode)
+
+    if endpoint := os.getenv("STRESS_TRACE_FIXTURE"):
+        from timbal.platform import utils
+
+        # The worker has a temporary HOME and a synthetic platform identity.
+        # Only synthetic PATCHes go to the local acknowledgement fixture.
+        assert endpoint.startswith("http://127.0.0.1:")
+
+        def resolve(service, path, headers, platform_config):
+            assert service is None and platform_config.host == "trace.invalid"
+            return endpoint + "/benchmark/" + path, headers
+
+        utils._resolve_url_and_headers = resolve
+
     request = httpx.AsyncClient.request
     ack = {}
     lags = []
@@ -88,6 +106,8 @@ def monitor(app, probe):
             timer.cancel()
         lags.clear()
         ack.clear()
+        if mode:
+            reset()
         peak = 0
         timer = asyncio.get_running_loop().call_later(0.01, tick, time.monotonic() + 0.01)
         return True
@@ -111,6 +131,7 @@ def monitor(app, probe):
             "packed": sum(getattr(job, "_packed", None) is not None for job in jobs.values()),
             "finished": [jobs[k].finished_at for k in ids],
             "ack": [ack.get(k) for k in ids],
+            **(sample(ids) if mode else {}),
         }
 
     @app.get("/__replay")

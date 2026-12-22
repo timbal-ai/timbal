@@ -19,7 +19,7 @@ import httpx
 import uvicorn
 from httpx_sse import aconnect_sse
 from starlette.requests import Request
-from starlette.responses import JSONResponse, StreamingResponse
+from starlette.responses import JSONResponse, Response, StreamingResponse
 from stress_diagnostics import summarize
 from stress_server import MODELS, frames, free_port, worker
 
@@ -97,6 +97,18 @@ class Fixture:
                     peers=len(self.peers),
                 )
             )(scope, receive, send)
+        if req.url.path.startswith("/benchmark/"):
+            # Exercise the real snapshot, compression and HTTP pool on loopback.
+            # Parents must fit the worker cache. There is no remote storage here.
+            assert req.method == "PATCH", "Trace fixture does not implement uncached parent reads"
+            await req.body()
+            await asyncio.sleep(0.20)
+            headers = {
+                "x-timbal-snapshot": req.headers["x-timbal-snapshot"],
+                "x-timbal-snapshot-applied": "true",
+                "accept-encoding": "gzip, zstd",
+            }
+            return await Response(status_code=204, headers=headers)(scope, receive, send)
         self.peers.add(scope["client"])
         raw = await req.body()
         run = req.headers["x-timbal-run-id"]
@@ -172,7 +184,7 @@ async def fixture(home, keepalive, *, script=__file__):
             await asyncio.wait_for(proc.wait(), 10)
 
 
-async def stream(client, canceller, run, model, parent, stop, replay):
+async def stream(client, canceller, run, model, parent, stop, replay, profile):
     checksum = hashlib.sha256() if replay is not None else None
     parts = []
     cursor = 0
@@ -186,6 +198,13 @@ async def stream(client, canceller, run, model, parent, stop, replay):
     }
     start = time.monotonic()
     t = {}
+
+    async def sent(name, _info):
+        if name == "connection.connect_tcp.started":
+            t["connect"] = True
+        if name == "http11.send_request_headers.started":
+            t["sent"] = time.monotonic()
+
     async with aconnect_sse(client, "POST", "/stream", json=body) as source:
         source.response.raise_for_status()
         async for message in source.aiter_sse():
@@ -214,7 +233,7 @@ async def stream(client, canceller, run, model, parent, stop, replay):
                 t["answer"] = time.monotonic() - start
                 if stop:
                     t["cancel_at"] = time.monotonic()
-                    cancel = await canceller.post("/cancel/" + run)
+                    cancel = await canceller.post("/cancel/" + run, extensions={"trace": sent} if profile else None)
                     t["cancel_204"] = time.monotonic() - t["cancel_at"]
                     assert cancel.status_code == 204
     t["wall"] = time.monotonic() - start
@@ -264,8 +283,10 @@ async def run_wave(args, turn, parents, proc, control, upstream, clients, cancel
             await asyncio.sleep(0.025)
             driver_lag.append(max(0, time.monotonic() - start - 0.025))
 
+    stopping = False
+
     async def monitor():
-        while True:
+        while not stopping:
             start = time.monotonic()
             r = await control.get("/healthcheck")
             assert r.status_code == 204
@@ -277,6 +298,10 @@ async def run_wave(args, turn, parents, proc, control, upstream, clients, cancel
         usage = proc.cpu_times()
         return usage.system + usage.user
 
+    if args.warm_cancel and any(targets):
+        # Diagnostic only. Do not include priming in the wave's timed region.
+        for reply in await asyncio.gather(*(canceller.get("/healthcheck") for _ in range(16))):
+            reply.raise_for_status()
     (await control.post("/__wave")).raise_for_status()
     before = cpu()
     begin = time.monotonic()
@@ -285,7 +310,16 @@ async def run_wave(args, turn, parents, proc, control, upstream, clients, cancel
     try:
         results = await asyncio.gather(
             *(
-                stream(clients[i % len(clients)], canceller, run, MODELS[i % 2], parents[i], targets[i], args.replay)
+                stream(
+                    clients[i % len(clients)],
+                    canceller,
+                    run,
+                    MODELS[i % 2],
+                    parents[i],
+                    targets[i],
+                    args.replay,
+                    args.cancel_profile,
+                )
                 for i, run in enumerate(ids)
             ),
             return_exceptions=True,
@@ -297,6 +331,9 @@ async def run_wave(args, turn, parents, proc, control, upstream, clients, cancel
         drained = time.monotonic() - begin
         used = cpu() - before
     finally:
+        # Cancellation during HTTP client cleanup can be consumed before
+        # monitor reaches its next sleep. Always stop at the loop boundary.
+        stopping = True
         sample.cancel()
         probe.cancel()
         for task in (sample, probe):
@@ -316,14 +353,44 @@ async def run_wave(args, turn, parents, proc, control, upstream, clients, cancel
             f"Turn {turn + 1}: {failures}, {trace['counts']}, models={u['models']}, bad history={u['bad']}"
         )
     closed = u.pop("closed")
+    phases = []
     for i, r in enumerate(results):
         if targets[i]:
             stamp = r.pop("cancel_at")
-            r["cancel_upstream"] = closed[ids[i]] - stamp
+            end = closed[ids[i]]
+            if args.cancel_profile:
+                sent = r.pop("sent")
+                handler = m["dispatch"][i]
+                close = m["closing"][i]
+                assert handler is not None and close is not None, "Missing worker socket or job timestamp"
+                assert stamp <= sent <= handler <= close <= end, (stamp, sent, handler, close, end)
+                r["write"] = sent - stamp
+                r["dispatch"] = handler - sent
+                r["unwind"] = close - handler
+                r["disconnect"] = end - close
+                r["gc"] = sum(max(0, min(end, b) - max(stamp, a)) for a, b in m["gc"])
+                new_connection = bool(r.pop("connect", False))
+                activity = Counter()
+                for a, b, source in m["slow"]:
+                    overlap = min(end, b) - max(stamp, a)
+                    if overlap > 0:
+                        activity[source] += round(overlap * 1000, 3)
+                received = m["received"][i]
+                phases.append(
+                    dict(
+                        fresh=new_connection,
+                        before_finish=end < min(m["finished"]),
+                        read_ms=round((received - sent) * 1000, 3) if received else None,
+                        slow=dict(activity),
+                    )
+                )
+            r["cancel_upstream"] = end - stamp
             r["cancel_finished"] = m["finished"][i] - stamp
             if m["ack"][i] is not None:
                 r["cancel_saved"] = m["ack"][i] - stamp
     keys = ["first", "answer", "wall", "cancel_204", "cancel_eof", "cancel_upstream", "cancel_finished", "cancel_saved"]
+    if args.cancel_profile:
+        keys += ["write", "dispatch", "unwind", "disconnect", "gc"]
     per = {k: ms([r[k] for r in results if k in r]) for k in keys}
     lags = m["lag"]
     wave = dict(
@@ -350,6 +417,13 @@ async def run_wave(args, turn, parents, proc, control, upstream, clients, cancel
         upstream=u,
         rss=rss,
     )
+    if args.cancel_profile:
+        wave.update(
+            checkpoints=phases,
+            before_first_finish=sum(p["before_finish"] for p in phases),
+            fresh_tcp=sum(p["fresh"] for p in phases),
+            full_gc_ms=[round((b - a) * 1000, 3) for a, b in m["gc"]],
+        )
     wave["samples_ms"] = {k: [round(r[k] * 1000, 3) for r in results if k in r] for k in keys}
     wave["samples_ms"].update(
         lag=lags, health=[round(x * 1000, 3) for x in health], driver=[round(x * 1000, 3) for x in driver_lag]
@@ -377,7 +451,7 @@ async def run_wave(args, turn, parents, proc, control, upstream, clients, cancel
     args.interrupted = len(closed)
     assert details["busy"] == details["inflight"] == details["running"] == 0
     assert not any(trace[k] for k in ("queued", "unsaved", "retries", "flights", "busy", "pending"))
-    if args.live:
+    if args.live or args.trace_fixture:
         assert trace["runs"] == width and all(m["ack"])
         assert all(r.get("cancel_saved", 0) >= 0 for r in results)
         counts = trace["counts"]
@@ -476,9 +550,11 @@ async def run(args):
         route="local",
         diagnose=False,
         retention=None,
-        tracing="platform" if args.live else "memory",
+        tracing="platform" if args.live or args.trace_fixture else "memory",
+        trace_fixture=args.trace_fixture,
         history_bytes=args.size,
         dedup=args.dedup,
+        cancel_profile=args.cancel_profile,
     )
     args.interrupted = 0
     waves = []
@@ -530,6 +606,9 @@ async def run(args):
                 size=args.size,
                 dedup=args.dedup,
                 live=args.live,
+                trace_fixture=args.trace_fixture,
+                cancel_profile=args.cancel_profile,
+                warm_cancel=args.warm_cancel,
                 start_mib=baseline,
                 waves=waves,
                 idle=idle,
@@ -553,13 +632,29 @@ if __name__ == "__main__":
     p.add_argument(
         "--cycles", type=int, default=1, help="Start fresh conversations on the same worker after each set of turns"
     )
+    p.add_argument(
+        "--cancel-profile",
+        choices=["stages", "callbacks"],
+        help="Time cancellation across processes, optionally sampling worker callbacks",
+    )
+    p.add_argument(
+        "--warm-cancel",
+        action="store_true",
+        help="Prime cancel-client sockets before timed waves to isolate connection setup",
+    )
     p.add_argument("--target", type=Path)
     p.add_argument("--width", type=int, default=128)
     p.add_argument("--turns", type=int, default=5)
     p.add_argument("--size", type=int, default=12288)
     p.add_argument("--output", type=Path)
     p.add_argument("--dedup", action="store_true")
-    p.add_argument("--live", action="store_true", help="Write persistent traces to the selected platform app")
+    tracing = p.add_mutually_exclusive_group()
+    tracing.add_argument(
+        "--trace-fixture",
+        action="store_true",
+        help="Acknowledge PATCHes on loopback with 200 ms delay. Requires cache hits for all parent reads.",
+    )
+    tracing.add_argument("--live", action="store_true", help="Write persistent traces to the selected platform app")
     p.add_argument("--idle", type=float, default=12)
     p.add_argument("--fixture-keepalive", type=int, default=5, help="Loopback model server idle timeout in seconds")
     p.add_argument("--fixture", type=int, help=argparse.SUPPRESS)
@@ -586,6 +681,6 @@ if __name__ == "__main__":
             p.error("Expected 1–16 turns, 1–65536 conversations and positive tool result size")
         if options.live:
             platform_config()
-        elif options.dedup:
-            p.error("--dedup requires --live")
+        elif options.dedup and not options.trace_fixture:
+            p.error("--dedup requires --live or --trace-fixture")
         asyncio.run(run(options))

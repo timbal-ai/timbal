@@ -1,5 +1,8 @@
 # Timbal HTTP server with live providers
 
+See [upstream cancellation timing](CANCELLATION.md) for what delays a
+model disconnect, live trace measurements and a repeatable loopback test.
+
 See [stream replay memory](REPLAY_MEMORY.md) for retained payload, worker RSS,
 first text and full replay checks across 128 concurrent conversations.
 
