@@ -642,6 +642,14 @@ def test_a_burst_that_is_only_part_of_what_is_missing_goes_right_before_what_fol
     assert call.written[CALLER] == [-1 if step in _lost(stalls) else step for step in range(1200)]
 
 
+def test_audio_that_catches_up_for_longer_than_is_held_stays_where_it_was_said(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Written in parts, as it was said, long before it is made up for.
+    monkeypatch.setattr(LiveSides, "MOST_HELD_SECS", 2.0)
+    call = Timeline(_arrivals(1500, (range(100, 500), "slow")), _arrivals(1500))
+    assert call.written == (list(range(1500)), list(range(1500)))
+    assert call.most_waiting < 13 * 32_000
+
+
 def test_someone_who_drops_for_good_while_catching_up_is_where_they_said_it() -> None:
     caller = _arrivals(600, (range(100, 400), "slow"))
     call = Timeline({step: said for step, said in caller.items() if step < 500}, _arrivals(1600))

@@ -142,7 +142,7 @@ class LiveSides:
     def finish(self) -> None:
         """No more audio. What is held is written, over silence where the other side has none."""
         for side in self._sides:
-            self._place_held(side, late=side.catching_up)
+            self._place_undecided(side)
         end = max(side.end for side in self._sides)
         for side in self._sides:
             self._pad(side, end)
@@ -178,11 +178,18 @@ class LiveSides:
         missing = now - it.end - it.held_bytes
         if missing <= min(it.behind, self._lag) + self._lag // 4:
             self._place_held(it, late=True)
-        elif fresh or missing < it.least_missing - self._lag // 8:
+            return
+        if fresh or missing < it.least_missing - self._lag // 8:
             # A break, or it is catching up: more may be on its way.
             it.least_missing, it.steady_from, it.catching_up = missing, now - len(chunk), not fresh
-        elif now - it.steady_from >= self._steady or it.held_bytes >= self._most_held:
+        elif now - it.steady_from >= self._steady:
             self._place_held(it, late=False)
+        if it.held_bytes >= self._most_held:
+            self._place_undecided(it)
+
+    def _place_undecided(self, it: _Side) -> None:
+        """There is no waiting to see. Audio that was making up for what is missing is late."""
+        self._place_held(it, late=it.catching_up)
 
     def _place_held(self, it: _Side, *, late: bool) -> None:
         """``late``: it all goes on from what came before. If not, each stretch goes where it came."""
@@ -199,7 +206,7 @@ class LiveSides:
         """A side that has sent nothing for long is silent up to now, or nearly: it may be about to speak."""
         if now - it.heard_at < self._gone:
             return
-        self._place_held(it, late=it.catching_up)
+        self._place_undecided(it)
         self._pad(it, now - self._lag)
         it.gone = True
 
