@@ -1,5 +1,8 @@
 # Timbal HTTP server with live providers
 
+See [multi-turn agent tracing](MULTI_TURN.md) for large histories, repeated
+tool calls, platform checkpoints, gzip costs and uncached parent reads.
+
 See [production tracing](PRODUCTION_TRACING.md) for first text, completion,
 throughput and worker RSS at 128 concurrent streams with tracing off,
 in memory and writing to the real platform.
