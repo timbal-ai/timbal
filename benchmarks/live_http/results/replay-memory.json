@@ -1,0 +1,3655 @@
+{
+  "control": "c40660cc",
+  "candidate": "ad7371ef",
+  "final": "9ae315c8",
+  "width": 128,
+  "turns_per_cycle": 8,
+  "tool_bytes": 12288,
+  "provider_keepalive_s": 30,
+  "retention_s": 300,
+  "arm_key": {
+    "liveA/localA": "Control with Zstandard installed",
+    "liveB/localB": "Completed replay with Zstandard",
+    "localF": "Initial zlib experiment, not shipped",
+    "slimA": "Control without Zstandard",
+    "slimB": "zlib with cached lookup, not shipped",
+    "finalA": "Final version without Zstandard",
+    "finalB": "Final version with Zstandard"
+  },
+  "tracing": {
+    "live": "platform, deduplicate_history=True",
+    "local/slim/final": "in memory"
+  },
+  "units": {
+    "first": "time to first text, ms",
+    "answer": "first text after tools, ms",
+    "lag": "worker event-loop lag, ms",
+    "cancel95": "cancel to EOF p95, ms",
+    "upstream95": "cancel to provider close p95, ms",
+    "ttft50": "first text p50, ms",
+    "ttft95": "first text p95, ms",
+    "p95read": "per-job verification p95, ms",
+    "peak": "sampled peak RSS MiB",
+    "end": "end of turn eight RSS MiB",
+    "idle": "idle RSS MiB",
+    "stored": "retained payload MiB",
+    "objects": "estimated replay buffers and containers MiB",
+    "cpu": "worker CPU s",
+    "wall": "sum of wave drain times s",
+    "read_s": "verification wall s",
+    "replay": "byte fields logical, stored and objects are in bytes"
+  },
+  "groups": {
+    "liveA": {
+      "runs": [
+        "liveA"
+      ],
+      "percentiles_ms": {
+        "first": {
+          "p50": 478.65,
+          "p95": 815.446,
+          "p99": 826.142
+        },
+        "answer": {
+          "p50": 1554.739,
+          "p95": 2166.456,
+          "p99": 2229.728
+        },
+        "lag": {
+          "p50": 1.021,
+          "p95": 24.808,
+          "p99": 70.398
+        },
+        "health": {
+          "p50": 2.04,
+          "p95": 43.864,
+          "p99": 115.367
+        },
+        "wall": {
+          "p50": 4375.965,
+          "p95": 7493.793,
+          "p99": 9144.81
+        },
+        "cancel_204": {
+          "p50": 28.843,
+          "p95": 103.011,
+          "p99": 140.62
+        },
+        "cancel_upstream": {
+          "p50": 49.907,
+          "p95": 120.394,
+          "p99": 171.555
+        },
+        "cancel_eof": {
+          "p50": 2406.666,
+          "p95": 4006.165,
+          "p99": 4317.964
+        }
+      },
+      "mean_per_run": {
+        "peak": 972.17,
+        "end": 972.17,
+        "idle": 871.58,
+        "stored": 348.78,
+        "objects": 353.47,
+        "cpu": 24.91,
+        "wall": 43.63,
+        "peers": 342,
+        "read_s": 3.42,
+        "p95read": 82.43
+      },
+      "turns_per_s": 23.47
+    },
+    "liveB": {
+      "runs": [
+        "liveB"
+      ],
+      "percentiles_ms": {
+        "first": {
+          "p50": 457.346,
+          "p95": 746.127,
+          "p99": 772.886
+        },
+        "answer": {
+          "p50": 1524.856,
+          "p95": 1974.789,
+          "p99": 2074.13
+        },
+        "lag": {
+          "p50": 1.02,
+          "p95": 25.02,
+          "p99": 75.341
+        },
+        "health": {
+          "p50": 1.729,
+          "p95": 47.555,
+          "p99": 105.511
+        },
+        "wall": {
+          "p50": 4298.823,
+          "p95": 7553.707,
+          "p99": 8135.701
+        },
+        "cancel_204": {
+          "p50": 29.671,
+          "p95": 140.287,
+          "p99": 246.127
+        },
+        "cancel_upstream": {
+          "p50": 48.376,
+          "p95": 191.288,
+          "p99": 285.557
+        },
+        "cancel_eof": {
+          "p50": 2181.476,
+          "p95": 3686.349,
+          "p99": 3921.634
+        }
+      },
+      "mean_per_run": {
+        "peak": 802.34,
+        "end": 713.05,
+        "idle": 671.62,
+        "stored": 29.59,
+        "objects": 30.7,
+        "cpu": 24.39,
+        "wall": 40.62,
+        "peers": 333,
+        "read_s": 3.63,
+        "p95read": 83.96
+      },
+      "turns_per_s": 25.21
+    },
+    "localA": {
+      "runs": [
+        "localA1",
+        "localA2"
+      ],
+      "percentiles_ms": {
+        "first": {
+          "p50": 280.525,
+          "p95": 370.888,
+          "p99": 413.322
+        },
+        "answer": {
+          "p50": 1013.289,
+          "p95": 1368.57,
+          "p99": 1476.13
+        },
+        "lag": {
+          "p50": 2.639,
+          "p95": 26.863,
+          "p99": 65.617
+        },
+        "health": {
+          "p50": 2.487,
+          "p95": 50.866,
+          "p99": 87.418
+        },
+        "wall": {
+          "p50": 2000.854,
+          "p95": 2428.428,
+          "p99": 2563.791
+        },
+        "cancel_204": {
+          "p50": 12.407,
+          "p95": 65.205,
+          "p99": 77.656
+        },
+        "cancel_upstream": {
+          "p50": 19.744,
+          "p95": 89.273,
+          "p99": 113.182
+        },
+        "cancel_eof": {
+          "p50": 27.336,
+          "p95": 116.386,
+          "p99": 147.252
+        }
+      },
+      "mean_per_run": {
+        "peak": 632.1,
+        "end": 581.85,
+        "idle": 552.99,
+        "stored": 348.78,
+        "objects": 353.47,
+        "cpu": 14.71,
+        "wall": 17.99,
+        "peers": 224,
+        "read_s": 4.18,
+        "p95read": 90.14
+      },
+      "turns_per_s": 56.93
+    },
+    "localB": {
+      "runs": [
+        "localB1",
+        "localB2"
+      ],
+      "percentiles_ms": {
+        "first": {
+          "p50": 283.191,
+          "p95": 358.435,
+          "p99": 444.446
+        },
+        "answer": {
+          "p50": 1073.031,
+          "p95": 1336.859,
+          "p99": 1440.11
+        },
+        "lag": {
+          "p50": 3.378,
+          "p95": 31.276,
+          "p99": 67.355
+        },
+        "health": {
+          "p50": 3.678,
+          "p95": 52.678,
+          "p99": 92.787
+        },
+        "wall": {
+          "p50": 2039.544,
+          "p95": 2426.707,
+          "p99": 2499.987
+        },
+        "cancel_204": {
+          "p50": 18.028,
+          "p95": 58.013,
+          "p99": 86.978
+        },
+        "cancel_upstream": {
+          "p50": 30.227,
+          "p95": 95.216,
+          "p99": 128.08
+        },
+        "cancel_eof": {
+          "p50": 41.324,
+          "p95": 125.588,
+          "p99": 152.473
+        }
+      },
+      "mean_per_run": {
+        "peak": 334.35,
+        "end": 333.21,
+        "idle": 333.18,
+        "stored": 29.59,
+        "objects": 30.7,
+        "cpu": 15.43,
+        "wall": 18.35,
+        "peers": 224,
+        "read_s": 4.3,
+        "p95read": 91.22
+      },
+      "turns_per_s": 55.8
+    },
+    "localF": {
+      "runs": [
+        "localF1",
+        "localF2"
+      ],
+      "percentiles_ms": {
+        "first": {
+          "p50": 288.549,
+          "p95": 495.741,
+          "p99": 596.72
+        },
+        "answer": {
+          "p50": 991.414,
+          "p95": 1399.514,
+          "p99": 1540.391
+        },
+        "lag": {
+          "p50": 3.13,
+          "p95": 27.259,
+          "p99": 67.681
+        },
+        "health": {
+          "p50": 3.035,
+          "p95": 46.922,
+          "p99": 91.871
+        },
+        "wall": {
+          "p50": 1986.64,
+          "p95": 2456.607,
+          "p99": 2620.235
+        },
+        "cancel_204": {
+          "p50": 16.102,
+          "p95": 49.052,
+          "p99": 85.033
+        },
+        "cancel_upstream": {
+          "p50": 26.719,
+          "p95": 78.192,
+          "p99": 108.537
+        },
+        "cancel_eof": {
+          "p50": 37.911,
+          "p95": 106.062,
+          "p99": 129.966
+        }
+      },
+      "mean_per_run": {
+        "peak": 409.4,
+        "end": 409.41,
+        "idle": 409.87,
+        "stored": 106.41,
+        "objects": 107.84,
+        "cpu": 17.0,
+        "wall": 18.08,
+        "peers": 224,
+        "read_s": 4.27,
+        "p95read": 90.55
+      },
+      "turns_per_s": 56.63
+    },
+    "slimA": {
+      "runs": [
+        "slimA1",
+        "slimA2"
+      ],
+      "percentiles_ms": {
+        "first": {
+          "p50": 282.978,
+          "p95": 347.845,
+          "p99": 377.011
+        },
+        "answer": {
+          "p50": 1026.509,
+          "p95": 1340.434,
+          "p99": 1404.968
+        },
+        "lag": {
+          "p50": 2.72,
+          "p95": 27.442,
+          "p99": 63.16
+        },
+        "health": {
+          "p50": 2.307,
+          "p95": 45.397,
+          "p99": 88.864
+        },
+        "wall": {
+          "p50": 2005.311,
+          "p95": 2404.177,
+          "p99": 2514.163
+        },
+        "cancel_204": {
+          "p50": 13.561,
+          "p95": 55.77,
+          "p99": 72.422
+        },
+        "cancel_upstream": {
+          "p50": 21.802,
+          "p95": 78.126,
+          "p99": 102.232
+        },
+        "cancel_eof": {
+          "p50": 31.183,
+          "p95": 108.376,
+          "p99": 132.8
+        }
+      },
+      "mean_per_run": {
+        "peak": 631.08,
+        "end": 631.39,
+        "idle": 629.84,
+        "stored": 348.78,
+        "objects": 353.47,
+        "cpu": 14.57,
+        "wall": 17.92,
+        "peers": 224,
+        "read_s": 4.06,
+        "p95read": 86.03
+      },
+      "turns_per_s": 57.15
+    },
+    "slimB": {
+      "runs": [
+        "slimB1",
+        "slimB2"
+      ],
+      "percentiles_ms": {
+        "first": {
+          "p50": 299.455,
+          "p95": 450.018,
+          "p99": 547.369
+        },
+        "answer": {
+          "p50": 1055.564,
+          "p95": 1538.045,
+          "p99": 1760.657
+        },
+        "lag": {
+          "p50": 4.417,
+          "p95": 34.741,
+          "p99": 76.021
+        },
+        "health": {
+          "p50": 4.5,
+          "p95": 60.384,
+          "p99": 102.008
+        },
+        "wall": {
+          "p50": 2041.839,
+          "p95": 2610.922,
+          "p99": 2802.434
+        },
+        "cancel_204": {
+          "p50": 13.683,
+          "p95": 55.496,
+          "p99": 79.243
+        },
+        "cancel_upstream": {
+          "p50": 22.562,
+          "p95": 77.148,
+          "p99": 100.896
+        },
+        "cancel_eof": {
+          "p50": 31.442,
+          "p95": 100.771,
+          "p99": 157.426
+        }
+      },
+      "mean_per_run": {
+        "peak": 384.12,
+        "end": 383.68,
+        "idle": 383.07,
+        "stored": 106.41,
+        "objects": 107.84,
+        "cpu": 17.69,
+        "wall": 18.71,
+        "peers": 224,
+        "read_s": 4.25,
+        "p95read": 90.06
+      },
+      "turns_per_s": 54.74
+    },
+    "finalA": {
+      "runs": [
+        "finalA"
+      ],
+      "percentiles_ms": {
+        "first": {
+          "p50": 305.765,
+          "p95": 449.092,
+          "p99": 522.052
+        },
+        "answer": {
+          "p50": 1046.884,
+          "p95": 2181.663,
+          "p99": 2345.6
+        },
+        "lag": {
+          "p50": 3.357,
+          "p95": 31.532,
+          "p99": 106.88
+        },
+        "health": {
+          "p50": 3.338,
+          "p95": 52.867,
+          "p99": 124.607
+        },
+        "wall": {
+          "p50": 2012.282,
+          "p95": 3200.635,
+          "p99": 3434.493
+        },
+        "cancel_204": {
+          "p50": 10.926,
+          "p95": 55.053,
+          "p99": 102.797
+        },
+        "cancel_upstream": {
+          "p50": 18.449,
+          "p95": 80.68,
+          "p99": 136.025
+        },
+        "cancel_eof": {
+          "p50": 26.498,
+          "p95": 105.161,
+          "p99": 167.956
+        }
+      },
+      "mean_per_run": {
+        "peak": 737.19,
+        "end": 717.16,
+        "idle": 716.83,
+        "stored": 697.57,
+        "objects": 706.94,
+        "cpu": 30.26,
+        "wall": 37.77,
+        "peers": 320,
+        "read_s": 7.48,
+        "p95read": 84.13
+      },
+      "turns_per_s": 54.22
+    },
+    "finalB": {
+      "runs": [
+        "finalB"
+      ],
+      "percentiles_ms": {
+        "first": {
+          "p50": 275.994,
+          "p95": 422.134,
+          "p99": 560.924
+        },
+        "answer": {
+          "p50": 996.091,
+          "p95": 1368.047,
+          "p99": 1428.441
+        },
+        "lag": {
+          "p50": 2.743,
+          "p95": 27.971,
+          "p99": 67.393
+        },
+        "health": {
+          "p50": 2.655,
+          "p95": 51.402,
+          "p99": 99.782
+        },
+        "wall": {
+          "p50": 1977.182,
+          "p95": 2416.027,
+          "p99": 2489.526
+        },
+        "cancel_204": {
+          "p50": 14.328,
+          "p95": 52.036,
+          "p99": 61.771
+        },
+        "cancel_upstream": {
+          "p50": 22.929,
+          "p95": 79.039,
+          "p99": 107.45
+        },
+        "cancel_eof": {
+          "p50": 33.996,
+          "p95": 106.3,
+          "p99": 157.475
+        }
+      },
+      "mean_per_run": {
+        "peak": 439.56,
+        "end": 438.56,
+        "idle": 438.56,
+        "stored": 59.18,
+        "objects": 61.38,
+        "cpu": 30.07,
+        "wall": 35.82,
+        "peers": 320,
+        "read_s": 7.49,
+        "p95read": 87.5
+      },
+      "turns_per_s": 57.18
+    }
+  },
+  "runs": [
+    {
+      "arm": "liveA",
+      "turns": 1024,
+      "cancelled": 96,
+      "start_mib": 98.78,
+      "metrics": {
+        "ttft50": 478.65,
+        "ttft95": 815.45,
+        "answer95": 2166.46,
+        "lag95": 24.81,
+        "cancel95": 4006.16,
+        "upstream95": 120.39,
+        "health95": 43.86,
+        "cpu": 24.91,
+        "wall": 43.63,
+        "peak": 972.17,
+        "end": 972.17,
+        "idle": 871.58,
+        "stored": 348.78,
+        "objects": 353.47,
+        "read_s": 3.42,
+        "p95read": 82.43,
+        "jobs": 128,
+        "up": 128,
+        "peers": 342
+      },
+      "replay": {
+        "jobs": 1024,
+        "logical": 366314144,
+        "events": 81728,
+        "stored": 365724320,
+        "objects": 370637792,
+        "rss_mib": 873.48,
+        "verification": {
+          "jobs": 1024,
+          "pages": 2880,
+          "events": 81728,
+          "seconds": 3.421,
+          "per_job_ms": {
+            "p50": 52.531,
+            "p95": 82.426,
+            "p100": 92.036
+          }
+        }
+      },
+      "peers": 342,
+      "upstream": {
+        "models": 3072,
+        "runs": 1024,
+        "bad": 0,
+        "active": 0,
+        "peak": 128,
+        "finished": 2976,
+        "peers": 342
+      },
+      "post_idle": {
+        "running": 0,
+        "inflight": 0,
+        "busy": 0,
+        "idle": 0,
+        "clients": 0,
+        "rss_mib": 871.58
+      },
+      "traces": {
+        "applied_patches": 3052,
+        "verified": {
+          "success": 26,
+          "cancelled": 96
+        },
+        "idle_connections": 0,
+        "parent_gets": 0,
+        "zstd_patches": 2924
+      },
+      "waves": [
+        {
+          "turn": 1,
+          "rss_mib": 192.88,
+          "peak_mib": 192.88,
+          "packed": 0,
+          "jobs": 128,
+          "peers": 128,
+          "idle": 128,
+          "ttft_ms": {
+            "p50": 308.247,
+            "p95": 323.623,
+            "p100": 324.302
+          },
+          "lag_p95_ms": 30.613
+        },
+        {
+          "turn": 2,
+          "rss_mib": 287.03,
+          "peak_mib": 286.98,
+          "packed": 0,
+          "jobs": 128,
+          "peers": 132,
+          "idle": 100,
+          "ttft_ms": {
+            "p50": 304.884,
+            "p95": 366.591,
+            "p100": 366.804
+          },
+          "lag_p95_ms": 28.214
+        },
+        {
+          "turn": 3,
+          "rss_mib": 400.81,
+          "peak_mib": 400.8,
+          "packed": 0,
+          "jobs": 128,
+          "peers": 160,
+          "idle": 128,
+          "ttft_ms": {
+            "p50": 396.051,
+            "p95": 469.932,
+            "p100": 484.739
+          },
+          "lag_p95_ms": 31.151
+        },
+        {
+          "turn": 4,
+          "rss_mib": 501.02,
+          "peak_mib": 501.02,
+          "packed": 0,
+          "jobs": 128,
+          "peers": 163,
+          "idle": 99,
+          "ttft_ms": {
+            "p50": 454.711,
+            "p95": 551.448,
+            "p100": 553.637
+          },
+          "lag_p95_ms": 27.009
+        },
+        {
+          "turn": 5,
+          "rss_mib": 641.8,
+          "peak_mib": 641.8,
+          "packed": 0,
+          "jobs": 128,
+          "peers": 192,
+          "idle": 128,
+          "ttft_ms": {
+            "p50": 530.409,
+            "p95": 561.212,
+            "p100": 571.556
+          },
+          "lag_p95_ms": 27.832
+        },
+        {
+          "turn": 6,
+          "rss_mib": 715.72,
+          "peak_mib": 740.39,
+          "packed": 0,
+          "jobs": 128,
+          "peers": 195,
+          "idle": 99,
+          "ttft_ms": {
+            "p50": 565.926,
+            "p95": 652.135,
+            "p100": 653.093
+          },
+          "lag_p95_ms": 17.245
+        },
+        {
+          "turn": 7,
+          "rss_mib": 810.97,
+          "peak_mib": 810.97,
+          "packed": 0,
+          "jobs": 128,
+          "peers": 230,
+          "idle": 128,
+          "ttft_ms": {
+            "p50": 689.137,
+            "p95": 765.758,
+            "p100": 778.41
+          },
+          "lag_p95_ms": 17.234
+        },
+        {
+          "turn": 8,
+          "rss_mib": 972.17,
+          "peak_mib": 972.17,
+          "packed": 0,
+          "jobs": 128,
+          "peers": 342,
+          "idle": 128,
+          "ttft_ms": {
+            "p50": 811.254,
+            "p95": 827.052,
+            "p100": 828.618
+          },
+          "lag_p95_ms": 15.933
+        }
+      ],
+      "cycles": 1,
+      "idle_seconds": 12.0
+    },
+    {
+      "arm": "liveB",
+      "turns": 1024,
+      "cancelled": 96,
+      "start_mib": 97.36,
+      "metrics": {
+        "ttft50": 457.35,
+        "ttft95": 746.13,
+        "answer95": 1974.79,
+        "lag95": 25.02,
+        "cancel95": 3686.35,
+        "upstream95": 191.29,
+        "health95": 47.55,
+        "cpu": 24.39,
+        "wall": 40.62,
+        "peak": 802.34,
+        "end": 713.05,
+        "idle": 671.62,
+        "stored": 29.59,
+        "objects": 30.7,
+        "read_s": 3.63,
+        "p95read": 83.96,
+        "jobs": 128,
+        "up": 128,
+        "peers": 333
+      },
+      "replay": {
+        "jobs": 1024,
+        "logical": 366314235,
+        "events": 81728,
+        "stored": 31029143,
+        "objects": 32190359,
+        "packed": 1024,
+        "blocks": 1024,
+        "rss_mib": 671.64,
+        "verification": {
+          "jobs": 1024,
+          "pages": 2880,
+          "events": 81728,
+          "seconds": 3.632,
+          "per_job_ms": {
+            "p50": 55.42,
+            "p95": 83.959,
+            "p100": 101.085
+          }
+        }
+      },
+      "peers": 333,
+      "upstream": {
+        "models": 3072,
+        "runs": 1024,
+        "bad": 0,
+        "active": 0,
+        "peak": 128,
+        "finished": 2976,
+        "peers": 333
+      },
+      "post_idle": {
+        "running": 0,
+        "inflight": 0,
+        "busy": 0,
+        "idle": 0,
+        "clients": 0,
+        "rss_mib": 671.62
+      },
+      "traces": {
+        "applied_patches": 3060,
+        "verified": {
+          "success": 26,
+          "cancelled": 96
+        },
+        "idle_connections": 0,
+        "parent_gets": 0,
+        "zstd_patches": 2932
+      },
+      "waves": [
+        {
+          "turn": 1,
+          "rss_mib": 185.44,
+          "peak_mib": 185.31,
+          "packed": 128,
+          "jobs": 128,
+          "peers": 128,
+          "idle": 128,
+          "ttft_ms": {
+            "p50": 308.844,
+            "p95": 326.415,
+            "p100": 326.861
+          },
+          "lag_p95_ms": 24.902
+        },
+        {
+          "turn": 2,
+          "rss_mib": 258.41,
+          "peak_mib": 258.05,
+          "packed": 256,
+          "jobs": 128,
+          "peers": 131,
+          "idle": 99,
+          "ttft_ms": {
+            "p50": 285.695,
+            "p95": 324.474,
+            "p100": 324.971
+          },
+          "lag_p95_ms": 30.089
+        },
+        {
+          "turn": 3,
+          "rss_mib": 378.77,
+          "peak_mib": 379.66,
+          "packed": 384,
+          "jobs": 128,
+          "peers": 160,
+          "idle": 128,
+          "ttft_ms": {
+            "p50": 425.399,
+            "p95": 465.732,
+            "p100": 469.32
+          },
+          "lag_p95_ms": 32.112
+        },
+        {
+          "turn": 4,
+          "rss_mib": 449.31,
+          "peak_mib": 450.31,
+          "packed": 512,
+          "jobs": 128,
+          "peers": 163,
+          "idle": 99,
+          "ttft_ms": {
+            "p50": 412.409,
+            "p95": 456.781,
+            "p100": 457.259
+          },
+          "lag_p95_ms": 28.611
+        },
+        {
+          "turn": 5,
+          "rss_mib": 542.52,
+          "peak_mib": 542.52,
+          "packed": 640,
+          "jobs": 128,
+          "peers": 192,
+          "idle": 128,
+          "ttft_ms": {
+            "p50": 541.853,
+            "p95": 599.98,
+            "p100": 604.741
+          },
+          "lag_p95_ms": 27.73
+        },
+        {
+          "turn": 6,
+          "rss_mib": 594.98,
+          "peak_mib": 594.98,
+          "packed": 768,
+          "jobs": 128,
+          "peers": 196,
+          "idle": 100,
+          "ttft_ms": {
+            "p50": 620.519,
+            "p95": 697.41,
+            "p100": 697.987
+          },
+          "lag_p95_ms": 24.005
+        },
+        {
+          "turn": 7,
+          "rss_mib": 729.44,
+          "peak_mib": 730.44,
+          "packed": 896,
+          "jobs": 128,
+          "peers": 228,
+          "idle": 128,
+          "ttft_ms": {
+            "p50": 683.653,
+            "p95": 782.895,
+            "p100": 792.6
+          },
+          "lag_p95_ms": 18.178
+        },
+        {
+          "turn": 8,
+          "rss_mib": 713.05,
+          "peak_mib": 802.34,
+          "packed": 1024,
+          "jobs": 128,
+          "peers": 333,
+          "idle": 128,
+          "ttft_ms": {
+            "p50": 711.794,
+            "p95": 758.635,
+            "p100": 759.447
+          },
+          "lag_p95_ms": 16.746
+        }
+      ],
+      "cycles": 1,
+      "idle_seconds": 12.0
+    },
+    {
+      "arm": "localA1",
+      "turns": 1024,
+      "cancelled": 96,
+      "start_mib": 100.27,
+      "metrics": {
+        "ttft50": 280.1,
+        "ttft95": 367.84,
+        "answer95": 1321.84,
+        "lag95": 26.3,
+        "cancel95": 96.01,
+        "upstream95": 72.56,
+        "health95": 47.52,
+        "cpu": 14.59,
+        "wall": 17.95,
+        "peak": 634.97,
+        "end": 634.97,
+        "idle": 634.97,
+        "stored": 348.78,
+        "objects": 353.47,
+        "read_s": 4.07,
+        "p95read": 85.46,
+        "jobs": 128,
+        "up": 128,
+        "peers": 224
+      },
+      "replay": {
+        "jobs": 1024,
+        "logical": 366314948,
+        "events": 81728,
+        "stored": 365725124,
+        "objects": 370638596,
+        "rss_mib": 634.97,
+        "verification": {
+          "jobs": 1024,
+          "pages": 2880,
+          "events": 81728,
+          "seconds": 4.072,
+          "per_job_ms": {
+            "p50": 66.946,
+            "p95": 85.464,
+            "p100": 112.231
+          }
+        }
+      },
+      "peers": 224,
+      "upstream": {
+        "models": 3072,
+        "runs": 1024,
+        "bad": 0,
+        "active": 0,
+        "peak": 128,
+        "finished": 2976,
+        "peers": 224
+      },
+      "post_idle": {
+        "running": 0,
+        "inflight": 0,
+        "busy": 0,
+        "idle": 128,
+        "clients": 2,
+        "rss_mib": 634.97
+      },
+      "traces": {
+        "applied_patches": 0,
+        "verified": {},
+        "idle_connections": 0,
+        "parent_gets": 0,
+        "zstd_patches": 0
+      },
+      "waves": [
+        {
+          "turn": 1,
+          "rss_mib": 143.94,
+          "peak_mib": 143.7,
+          "packed": 0,
+          "jobs": 128,
+          "peers": 128,
+          "idle": 128,
+          "ttft_ms": {
+            "p50": 292.598,
+            "p95": 307.374,
+            "p100": 307.79
+          },
+          "lag_p95_ms": 16.972
+        },
+        {
+          "turn": 2,
+          "rss_mib": 179.12,
+          "peak_mib": 179.11,
+          "packed": 0,
+          "jobs": 128,
+          "peers": 130,
+          "idle": 98,
+          "ttft_ms": {
+            "p50": 190.044,
+            "p95": 232.875,
+            "p100": 235.672
+          },
+          "lag_p95_ms": 15.307
+        },
+        {
+          "turn": 3,
+          "rss_mib": 233.17,
+          "peak_mib": 232.97,
+          "packed": 0,
+          "jobs": 128,
+          "peers": 160,
+          "idle": 128,
+          "ttft_ms": {
+            "p50": 205.806,
+            "p95": 258.524,
+            "p100": 259.419
+          },
+          "lag_p95_ms": 24.162
+        },
+        {
+          "turn": 4,
+          "rss_mib": 302.14,
+          "peak_mib": 301.38,
+          "packed": 0,
+          "jobs": 128,
+          "peers": 164,
+          "idle": 100,
+          "ttft_ms": {
+            "p50": 262.242,
+            "p95": 300.799,
+            "p100": 302.367
+          },
+          "lag_p95_ms": 23.391
+        },
+        {
+          "turn": 5,
+          "rss_mib": 363.17,
+          "peak_mib": 363.03,
+          "packed": 0,
+          "jobs": 128,
+          "peers": 192,
+          "idle": 128,
+          "ttft_ms": {
+            "p50": 297.486,
+            "p95": 375.228,
+            "p100": 376.63
+          },
+          "lag_p95_ms": 41.952
+        },
+        {
+          "turn": 6,
+          "rss_mib": 461.92,
+          "peak_mib": 461.7,
+          "packed": 0,
+          "jobs": 128,
+          "peers": 197,
+          "idle": 101,
+          "ttft_ms": {
+            "p50": 255.082,
+            "p95": 381.112,
+            "p100": 382.56
+          },
+          "lag_p95_ms": 27.178
+        },
+        {
+          "turn": 7,
+          "rss_mib": 537.39,
+          "peak_mib": 537.39,
+          "packed": 0,
+          "jobs": 128,
+          "peers": 224,
+          "idle": 128,
+          "ttft_ms": {
+            "p50": 288.128,
+            "p95": 352.569,
+            "p100": 353.864
+          },
+          "lag_p95_ms": 49.21
+        },
+        {
+          "turn": 8,
+          "rss_mib": 634.97,
+          "peak_mib": 634.97,
+          "packed": 0,
+          "jobs": 128,
+          "peers": 224,
+          "idle": 128,
+          "ttft_ms": {
+            "p50": 337.193,
+            "p95": 386.505,
+            "p100": 387.9
+          },
+          "lag_p95_ms": 46.539
+        }
+      ],
+      "cycles": 1,
+      "idle_seconds": 2.0
+    },
+    {
+      "arm": "localB1",
+      "turns": 1024,
+      "cancelled": 96,
+      "start_mib": 98.91,
+      "metrics": {
+        "ttft50": 295.85,
+        "ttft95": 357.79,
+        "answer95": 1318.74,
+        "lag95": 30.3,
+        "cancel95": 114.92,
+        "upstream95": 81.17,
+        "health95": 51.47,
+        "cpu": 15.21,
+        "wall": 18.06,
+        "peak": 357.59,
+        "end": 357.59,
+        "idle": 357.59,
+        "stored": 29.59,
+        "objects": 30.7,
+        "read_s": 4.31,
+        "p95read": 94.41,
+        "jobs": 128,
+        "up": 128,
+        "peers": 224
+      },
+      "replay": {
+        "jobs": 1024,
+        "logical": 366314768,
+        "events": 81728,
+        "stored": 31027100,
+        "objects": 32188316,
+        "packed": 1024,
+        "blocks": 1024,
+        "rss_mib": 357.59,
+        "verification": {
+          "jobs": 1024,
+          "pages": 2880,
+          "events": 81728,
+          "seconds": 4.307,
+          "per_job_ms": {
+            "p50": 73.922,
+            "p95": 94.41,
+            "p100": 108.615
+          }
+        }
+      },
+      "peers": 224,
+      "upstream": {
+        "models": 3072,
+        "runs": 1024,
+        "bad": 0,
+        "active": 0,
+        "peak": 128,
+        "finished": 2976,
+        "peers": 224
+      },
+      "post_idle": {
+        "running": 0,
+        "inflight": 0,
+        "busy": 0,
+        "idle": 128,
+        "clients": 2,
+        "rss_mib": 357.59
+      },
+      "traces": {
+        "applied_patches": 0,
+        "verified": {},
+        "idle_connections": 0,
+        "parent_gets": 0,
+        "zstd_patches": 0
+      },
+      "waves": [
+        {
+          "turn": 1,
+          "rss_mib": 139.84,
+          "peak_mib": 140.78,
+          "packed": 128,
+          "jobs": 128,
+          "peers": 128,
+          "idle": 128,
+          "ttft_ms": {
+            "p50": 313.022,
+            "p95": 328.178,
+            "p100": 328.919
+          },
+          "lag_p95_ms": 22.858
+        },
+        {
+          "turn": 2,
+          "rss_mib": 165.03,
+          "peak_mib": 164.98,
+          "packed": 256,
+          "jobs": 128,
+          "peers": 133,
+          "idle": 101,
+          "ttft_ms": {
+            "p50": 283.275,
+            "p95": 346.965,
+            "p100": 348.053
+          },
+          "lag_p95_ms": 17.272
+        },
+        {
+          "turn": 3,
+          "rss_mib": 196.44,
+          "peak_mib": 197.34,
+          "packed": 384,
+          "jobs": 128,
+          "peers": 160,
+          "idle": 128,
+          "ttft_ms": {
+            "p50": 211.605,
+            "p95": 264.689,
+            "p100": 267.216
+          },
+          "lag_p95_ms": 20.896
+        },
+        {
+          "turn": 4,
+          "rss_mib": 227.55,
+          "peak_mib": 227.55,
+          "packed": 512,
+          "jobs": 128,
+          "peers": 164,
+          "idle": 100,
+          "ttft_ms": {
+            "p50": 261.744,
+            "p95": 305.11,
+            "p100": 305.393
+          },
+          "lag_p95_ms": 23.823
+        },
+        {
+          "turn": 5,
+          "rss_mib": 240.06,
+          "peak_mib": 241.06,
+          "packed": 640,
+          "jobs": 128,
+          "peers": 192,
+          "idle": 128,
+          "ttft_ms": {
+            "p50": 264.577,
+            "p95": 334.234,
+            "p100": 335.068
+          },
+          "lag_p95_ms": 37.972
+        },
+        {
+          "turn": 6,
+          "rss_mib": 287.91,
+          "peak_mib": 287.91,
+          "packed": 768,
+          "jobs": 128,
+          "peers": 194,
+          "idle": 98,
+          "ttft_ms": {
+            "p50": 300.441,
+            "p95": 458.902,
+            "p100": 460.956
+          },
+          "lag_p95_ms": 33.163
+        },
+        {
+          "turn": 7,
+          "rss_mib": 302.73,
+          "peak_mib": 302.73,
+          "packed": 896,
+          "jobs": 128,
+          "peers": 224,
+          "idle": 128,
+          "ttft_ms": {
+            "p50": 291.419,
+            "p95": 349.942,
+            "p100": 354.392
+          },
+          "lag_p95_ms": 43.87
+        },
+        {
+          "turn": 8,
+          "rss_mib": 357.59,
+          "peak_mib": 357.59,
+          "packed": 1024,
+          "jobs": 128,
+          "peers": 224,
+          "idle": 128,
+          "ttft_ms": {
+            "p50": 305.851,
+            "p95": 358.355,
+            "p100": 359.981
+          },
+          "lag_p95_ms": 41.275
+        }
+      ],
+      "cycles": 1,
+      "idle_seconds": 2.0
+    },
+    {
+      "arm": "localF1",
+      "turns": 1024,
+      "cancelled": 96,
+      "start_mib": 98.17,
+      "metrics": {
+        "ttft50": 291.47,
+        "ttft95": 540.57,
+        "answer95": 1489.5,
+        "lag95": 27.99,
+        "cancel95": 95.3,
+        "upstream95": 59.96,
+        "health95": 45.79,
+        "cpu": 17.24,
+        "wall": 18.3,
+        "peak": 410.42,
+        "end": 410.44,
+        "idle": 410.83,
+        "stored": 106.41,
+        "objects": 107.83,
+        "read_s": 4.13,
+        "p95read": 87.5,
+        "jobs": 128,
+        "up": 128,
+        "peers": 224
+      },
+      "replay": {
+        "jobs": 1024,
+        "logical": 366314798,
+        "events": 81728,
+        "stored": 111574449,
+        "objects": 113071761,
+        "packed": 1024,
+        "blocks": 5728,
+        "rss_mib": 410.83,
+        "verification": {
+          "jobs": 1024,
+          "pages": 2880,
+          "events": 81728,
+          "seconds": 4.129,
+          "per_job_ms": {
+            "p50": 68.338,
+            "p95": 87.502,
+            "p100": 101.967
+          }
+        }
+      },
+      "peers": 224,
+      "upstream": {
+        "models": 3072,
+        "runs": 1024,
+        "bad": 0,
+        "active": 0,
+        "peak": 128,
+        "finished": 2976,
+        "peers": 224
+      },
+      "post_idle": {
+        "running": 0,
+        "inflight": 0,
+        "busy": 0,
+        "idle": 128,
+        "clients": 2,
+        "rss_mib": 410.83
+      },
+      "traces": {
+        "applied_patches": 0,
+        "verified": {},
+        "idle_connections": 0,
+        "parent_gets": 0,
+        "zstd_patches": 0
+      },
+      "waves": [
+        {
+          "turn": 1,
+          "rss_mib": 139.55,
+          "peak_mib": 140.47,
+          "packed": 128,
+          "jobs": 128,
+          "peers": 128,
+          "idle": 128,
+          "ttft_ms": {
+            "p50": 315.252,
+            "p95": 335.144,
+            "p100": 335.622
+          },
+          "lag_p95_ms": 16.416
+        },
+        {
+          "turn": 2,
+          "rss_mib": 167.05,
+          "peak_mib": 166.81,
+          "packed": 256,
+          "jobs": 128,
+          "peers": 131,
+          "idle": 99,
+          "ttft_ms": {
+            "p50": 208.263,
+            "p95": 259.843,
+            "p100": 260.804
+          },
+          "lag_p95_ms": 17.614
+        },
+        {
+          "turn": 3,
+          "rss_mib": 208.44,
+          "peak_mib": 208.22,
+          "packed": 343,
+          "jobs": 128,
+          "peers": 160,
+          "idle": 128,
+          "ttft_ms": {
+            "p50": 232.819,
+            "p95": 261.459,
+            "p100": 267.333
+          },
+          "lag_p95_ms": 20.782
+        },
+        {
+          "turn": 4,
+          "rss_mib": 236.39,
+          "peak_mib": 236.36,
+          "packed": 511,
+          "jobs": 128,
+          "peers": 164,
+          "idle": 100,
+          "ttft_ms": {
+            "p50": 255.793,
+            "p95": 293.591,
+            "p100": 295.108
+          },
+          "lag_p95_ms": 19.148
+        },
+        {
+          "turn": 5,
+          "rss_mib": 251.5,
+          "peak_mib": 251.44,
+          "packed": 580,
+          "jobs": 128,
+          "peers": 192,
+          "idle": 128,
+          "ttft_ms": {
+            "p50": 253.188,
+            "p95": 298.575,
+            "p100": 299.206
+          },
+          "lag_p95_ms": 33.472
+        },
+        {
+          "turn": 6,
+          "rss_mib": 318.67,
+          "peak_mib": 318.64,
+          "packed": 756,
+          "jobs": 128,
+          "peers": 197,
+          "idle": 101,
+          "ttft_ms": {
+            "p50": 397.244,
+            "p95": 668.607,
+            "p100": 704.432
+          },
+          "lag_p95_ms": 39.087
+        },
+        {
+          "turn": 7,
+          "rss_mib": 353.98,
+          "peak_mib": 353.95,
+          "packed": 821,
+          "jobs": 128,
+          "peers": 224,
+          "idle": 128,
+          "ttft_ms": {
+            "p50": 327.78,
+            "p95": 408.911,
+            "p100": 419.131
+          },
+          "lag_p95_ms": 45.88
+        },
+        {
+          "turn": 8,
+          "rss_mib": 410.44,
+          "peak_mib": 410.42,
+          "packed": 983,
+          "jobs": 128,
+          "peers": 224,
+          "idle": 128,
+          "ttft_ms": {
+            "p50": 446.042,
+            "p95": 564.558,
+            "p100": 565.181
+          },
+          "lag_p95_ms": 57.705
+        }
+      ],
+      "cycles": 1,
+      "idle_seconds": 2.0
+    },
+    {
+      "arm": "localF2",
+      "turns": 1024,
+      "cancelled": 96,
+      "start_mib": 98.38,
+      "metrics": {
+        "ttft50": 286.79,
+        "ttft95": 374.19,
+        "answer95": 1370.35,
+        "lag95": 27.0,
+        "cancel95": 112.19,
+        "upstream95": 80.67,
+        "health95": 47.98,
+        "cpu": 16.75,
+        "wall": 17.87,
+        "peak": 408.38,
+        "end": 408.39,
+        "idle": 408.91,
+        "stored": 106.41,
+        "objects": 107.84,
+        "read_s": 4.42,
+        "p95read": 93.6,
+        "jobs": 128,
+        "up": 128,
+        "peers": 224
+      },
+      "replay": {
+        "jobs": 1024,
+        "logical": 366314911,
+        "events": 81728,
+        "stored": 111580860,
+        "objects": 113078172,
+        "packed": 1024,
+        "blocks": 5728,
+        "rss_mib": 408.91,
+        "verification": {
+          "jobs": 1024,
+          "pages": 2880,
+          "events": 81728,
+          "seconds": 4.418,
+          "per_job_ms": {
+            "p50": 72.877,
+            "p95": 93.602,
+            "p100": 111.997
+          }
+        }
+      },
+      "peers": 224,
+      "upstream": {
+        "models": 3072,
+        "runs": 1024,
+        "bad": 0,
+        "active": 0,
+        "peak": 128,
+        "finished": 2976,
+        "peers": 224
+      },
+      "post_idle": {
+        "running": 0,
+        "inflight": 0,
+        "busy": 0,
+        "idle": 128,
+        "clients": 2,
+        "rss_mib": 408.91
+      },
+      "traces": {
+        "applied_patches": 0,
+        "verified": {},
+        "idle_connections": 0,
+        "parent_gets": 0,
+        "zstd_patches": 0
+      },
+      "waves": [
+        {
+          "turn": 1,
+          "rss_mib": 140.33,
+          "peak_mib": 141.16,
+          "packed": 128,
+          "jobs": 128,
+          "peers": 128,
+          "idle": 128,
+          "ttft_ms": {
+            "p50": 317.932,
+            "p95": 336.473,
+            "p100": 336.951
+          },
+          "lag_p95_ms": 16.81
+        },
+        {
+          "turn": 2,
+          "rss_mib": 167.31,
+          "peak_mib": 166.92,
+          "packed": 254,
+          "jobs": 128,
+          "peers": 131,
+          "idle": 99,
+          "ttft_ms": {
+            "p50": 207.253,
+            "p95": 256.8,
+            "p100": 260.122
+          },
+          "lag_p95_ms": 19.044
+        },
+        {
+          "turn": 3,
+          "rss_mib": 206.64,
+          "peak_mib": 206.27,
+          "packed": 349,
+          "jobs": 128,
+          "peers": 160,
+          "idle": 128,
+          "ttft_ms": {
+            "p50": 222.679,
+            "p95": 270.138,
+            "p100": 271.767
+          },
+          "lag_p95_ms": 20.378
+        },
+        {
+          "turn": 4,
+          "rss_mib": 233.61,
+          "peak_mib": 233.59,
+          "packed": 512,
+          "jobs": 128,
+          "peers": 164,
+          "idle": 100,
+          "ttft_ms": {
+            "p50": 264.665,
+            "p95": 307.107,
+            "p100": 307.591
+          },
+          "lag_p95_ms": 21.525
+        },
+        {
+          "turn": 5,
+          "rss_mib": 252.58,
+          "peak_mib": 252.08,
+          "packed": 575,
+          "jobs": 128,
+          "peers": 192,
+          "idle": 128,
+          "ttft_ms": {
+            "p50": 265.593,
+            "p95": 312.897,
+            "p100": 314.896
+          },
+          "lag_p95_ms": 35.6
+        },
+        {
+          "turn": 6,
+          "rss_mib": 314.28,
+          "peak_mib": 314.25,
+          "packed": 744,
+          "jobs": 128,
+          "peers": 197,
+          "idle": 101,
+          "ttft_ms": {
+            "p50": 301.34,
+            "p95": 375.175,
+            "p100": 381.774
+          },
+          "lag_p95_ms": 30.4
+        },
+        {
+          "turn": 7,
+          "rss_mib": 352.94,
+          "peak_mib": 352.92,
+          "packed": 838,
+          "jobs": 128,
+          "peers": 224,
+          "idle": 128,
+          "ttft_ms": {
+            "p50": 308.269,
+            "p95": 393.555,
+            "p100": 401.119
+          },
+          "lag_p95_ms": 35.659
+        },
+        {
+          "turn": 8,
+          "rss_mib": 408.39,
+          "peak_mib": 408.38,
+          "packed": 961,
+          "jobs": 128,
+          "peers": 224,
+          "idle": 128,
+          "ttft_ms": {
+            "p50": 334.364,
+            "p95": 402.123,
+            "p100": 430.273
+          },
+          "lag_p95_ms": 50.479
+        }
+      ],
+      "cycles": 1,
+      "idle_seconds": 2.0
+    },
+    {
+      "arm": "localB2",
+      "turns": 1024,
+      "cancelled": 96,
+      "start_mib": 97.83,
+      "metrics": {
+        "ttft50": 268.06,
+        "ttft95": 359.39,
+        "answer95": 1374.66,
+        "lag95": 31.98,
+        "cancel95": 149.56,
+        "upstream95": 105.47,
+        "health95": 52.68,
+        "cpu": 15.66,
+        "wall": 18.64,
+        "peak": 311.11,
+        "end": 308.84,
+        "idle": 308.77,
+        "stored": 29.59,
+        "objects": 30.69,
+        "read_s": 4.3,
+        "p95read": 88.04,
+        "jobs": 128,
+        "up": 128,
+        "peers": 224
+      },
+      "replay": {
+        "jobs": 1024,
+        "logical": 366314716,
+        "events": 81728,
+        "stored": 31024593,
+        "objects": 32185809,
+        "packed": 1024,
+        "blocks": 1024,
+        "rss_mib": 308.77,
+        "verification": {
+          "jobs": 1024,
+          "pages": 2880,
+          "events": 81728,
+          "seconds": 4.296,
+          "per_job_ms": {
+            "p50": 69.666,
+            "p95": 88.039,
+            "p100": 111.619
+          }
+        }
+      },
+      "peers": 224,
+      "upstream": {
+        "models": 3072,
+        "runs": 1024,
+        "bad": 0,
+        "active": 0,
+        "peak": 128,
+        "finished": 2976,
+        "peers": 224
+      },
+      "post_idle": {
+        "running": 0,
+        "inflight": 0,
+        "busy": 0,
+        "idle": 128,
+        "clients": 2,
+        "rss_mib": 308.77
+      },
+      "traces": {
+        "applied_patches": 0,
+        "verified": {},
+        "idle_connections": 0,
+        "parent_gets": 0,
+        "zstd_patches": 0
+      },
+      "waves": [
+        {
+          "turn": 1,
+          "rss_mib": 138.58,
+          "peak_mib": 139.56,
+          "packed": 128,
+          "jobs": 128,
+          "peers": 128,
+          "idle": 128,
+          "ttft_ms": {
+            "p50": 318.562,
+            "p95": 341.687,
+            "p100": 342.21
+          },
+          "lag_p95_ms": 30.96
+        },
+        {
+          "turn": 2,
+          "rss_mib": 166.83,
+          "peak_mib": 166.81,
+          "packed": 256,
+          "jobs": 128,
+          "peers": 131,
+          "idle": 99,
+          "ttft_ms": {
+            "p50": 201.031,
+            "p95": 251.6,
+            "p100": 254.423
+          },
+          "lag_p95_ms": 23.674
+        },
+        {
+          "turn": 3,
+          "rss_mib": 205.95,
+          "peak_mib": 205.62,
+          "packed": 384,
+          "jobs": 128,
+          "peers": 160,
+          "idle": 128,
+          "ttft_ms": {
+            "p50": 232.697,
+            "p95": 279.018,
+            "p100": 281.573
+          },
+          "lag_p95_ms": 36.696
+        },
+        {
+          "turn": 4,
+          "rss_mib": 236.27,
+          "peak_mib": 236.27,
+          "packed": 512,
+          "jobs": 128,
+          "peers": 164,
+          "idle": 100,
+          "ttft_ms": {
+            "p50": 271.769,
+            "p95": 309.464,
+            "p100": 311.962
+          },
+          "lag_p95_ms": 28.032
+        },
+        {
+          "turn": 5,
+          "rss_mib": 243.64,
+          "peak_mib": 244.64,
+          "packed": 640,
+          "jobs": 128,
+          "peers": 192,
+          "idle": 128,
+          "ttft_ms": {
+            "p50": 221.774,
+            "p95": 278.664,
+            "p100": 286.196
+          },
+          "lag_p95_ms": 27.55
+        },
+        {
+          "turn": 6,
+          "rss_mib": 282.48,
+          "peak_mib": 283.48,
+          "packed": 768,
+          "jobs": 128,
+          "peers": 196,
+          "idle": 100,
+          "ttft_ms": {
+            "p50": 293.687,
+            "p95": 349.699,
+            "p100": 351.44
+          },
+          "lag_p95_ms": 36.961
+        },
+        {
+          "turn": 7,
+          "rss_mib": 311.11,
+          "peak_mib": 311.11,
+          "packed": 896,
+          "jobs": 128,
+          "peers": 224,
+          "idle": 128,
+          "ttft_ms": {
+            "p50": 243.896,
+            "p95": 306.146,
+            "p100": 306.743
+          },
+          "lag_p95_ms": 41.289
+        },
+        {
+          "turn": 8,
+          "rss_mib": 308.84,
+          "peak_mib": 311.11,
+          "packed": 1024,
+          "jobs": 128,
+          "peers": 224,
+          "idle": 128,
+          "ttft_ms": {
+            "p50": 337.026,
+            "p95": 395.246,
+            "p100": 396.345
+          },
+          "lag_p95_ms": 38.335
+        }
+      ],
+      "cycles": 1,
+      "idle_seconds": 2.0
+    },
+    {
+      "arm": "localA2",
+      "turns": 1024,
+      "cancelled": 96,
+      "start_mib": 98.95,
+      "metrics": {
+        "ttft50": 284.65,
+        "ttft95": 377.11,
+        "answer95": 1429.77,
+        "lag95": 27.18,
+        "cancel95": 120.23,
+        "upstream95": 90.92,
+        "health95": 51.36,
+        "cpu": 14.83,
+        "wall": 18.03,
+        "peak": 629.23,
+        "end": 528.72,
+        "idle": 471.0,
+        "stored": 348.78,
+        "objects": 353.47,
+        "read_s": 4.3,
+        "p95read": 94.81,
+        "jobs": 128,
+        "up": 128,
+        "peers": 224
+      },
+      "replay": {
+        "jobs": 1024,
+        "logical": 366314874,
+        "events": 81728,
+        "stored": 365725050,
+        "objects": 370638522,
+        "rss_mib": 471.0,
+        "verification": {
+          "jobs": 1024,
+          "pages": 2880,
+          "events": 81728,
+          "seconds": 4.297,
+          "per_job_ms": {
+            "p50": 70.111,
+            "p95": 94.808,
+            "p100": 109.384
+          }
+        }
+      },
+      "peers": 224,
+      "upstream": {
+        "models": 3072,
+        "runs": 1024,
+        "bad": 0,
+        "active": 0,
+        "peak": 128,
+        "finished": 2976,
+        "peers": 224
+      },
+      "post_idle": {
+        "running": 0,
+        "inflight": 0,
+        "busy": 0,
+        "idle": 128,
+        "clients": 2,
+        "rss_mib": 471.0
+      },
+      "traces": {
+        "applied_patches": 0,
+        "verified": {},
+        "idle_connections": 0,
+        "parent_gets": 0,
+        "zstd_patches": 0
+      },
+      "waves": [
+        {
+          "turn": 1,
+          "rss_mib": 142.41,
+          "peak_mib": 142.27,
+          "packed": 0,
+          "jobs": 128,
+          "peers": 128,
+          "idle": 128,
+          "ttft_ms": {
+            "p50": 301.603,
+            "p95": 317.563,
+            "p100": 318.119
+          },
+          "lag_p95_ms": 17.439
+        },
+        {
+          "turn": 2,
+          "rss_mib": 179.34,
+          "peak_mib": 178.59,
+          "packed": 0,
+          "jobs": 128,
+          "peers": 130,
+          "idle": 98,
+          "ttft_ms": {
+            "p50": 206.742,
+            "p95": 257.963,
+            "p100": 259.0
+          },
+          "lag_p95_ms": 18.546
+        },
+        {
+          "turn": 3,
+          "rss_mib": 235.36,
+          "peak_mib": 234.84,
+          "packed": 0,
+          "jobs": 128,
+          "peers": 160,
+          "idle": 128,
+          "ttft_ms": {
+            "p50": 208.534,
+            "p95": 259.498,
+            "p100": 262.125
+          },
+          "lag_p95_ms": 22.176
+        },
+        {
+          "turn": 4,
+          "rss_mib": 301.53,
+          "peak_mib": 301.38,
+          "packed": 0,
+          "jobs": 128,
+          "peers": 164,
+          "idle": 100,
+          "ttft_ms": {
+            "p50": 265.442,
+            "p95": 307.666,
+            "p100": 308.264
+          },
+          "lag_p95_ms": 23.796
+        },
+        {
+          "turn": 5,
+          "rss_mib": 361.56,
+          "peak_mib": 361.42,
+          "packed": 0,
+          "jobs": 128,
+          "peers": 192,
+          "idle": 128,
+          "ttft_ms": {
+            "p50": 261.606,
+            "p95": 310.99,
+            "p100": 312.586
+          },
+          "lag_p95_ms": 37.27
+        },
+        {
+          "turn": 6,
+          "rss_mib": 458.41,
+          "peak_mib": 457.62,
+          "packed": 0,
+          "jobs": 128,
+          "peers": 198,
+          "idle": 102,
+          "ttft_ms": {
+            "p50": 304.307,
+            "p95": 370.069,
+            "p100": 370.99
+          },
+          "lag_p95_ms": 31.377
+        },
+        {
+          "turn": 7,
+          "rss_mib": 536.98,
+          "peak_mib": 535.78,
+          "packed": 0,
+          "jobs": 128,
+          "peers": 224,
+          "idle": 128,
+          "ttft_ms": {
+            "p50": 294.859,
+            "p95": 337.676,
+            "p100": 339.465
+          },
+          "lag_p95_ms": 44.15
+        },
+        {
+          "turn": 8,
+          "rss_mib": 528.72,
+          "peak_mib": 629.23,
+          "packed": 0,
+          "jobs": 128,
+          "peers": 224,
+          "idle": 128,
+          "ttft_ms": {
+            "p50": 346.016,
+            "p95": 423.632,
+            "p100": 427.37
+          },
+          "lag_p95_ms": 46.502
+        }
+      ],
+      "cycles": 1,
+      "idle_seconds": 2.0
+    },
+    {
+      "arm": "slimA1",
+      "turns": 1024,
+      "cancelled": 96,
+      "start_mib": 98.62,
+      "metrics": {
+        "ttft50": 281.44,
+        "ttft95": 342.91,
+        "answer95": 1320.92,
+        "lag95": 28.25,
+        "cancel95": 117.42,
+        "upstream95": 85.51,
+        "health95": 45.4,
+        "cpu": 14.67,
+        "wall": 18.07,
+        "peak": 630.3,
+        "end": 630.92,
+        "idle": 627.81,
+        "stored": 348.78,
+        "objects": 353.47,
+        "read_s": 4.07,
+        "p95read": 83.92,
+        "jobs": 128,
+        "up": 128,
+        "peers": 224
+      },
+      "replay": {
+        "jobs": 1024,
+        "logical": 366314916,
+        "events": 81728,
+        "stored": 365725092,
+        "objects": 370638564,
+        "rss_mib": 627.81,
+        "verification": {
+          "jobs": 1024,
+          "pages": 2880,
+          "events": 81728,
+          "seconds": 4.069,
+          "per_job_ms": {
+            "p50": 66.709,
+            "p95": 83.915,
+            "p100": 92.913
+          }
+        }
+      },
+      "peers": 224,
+      "upstream": {
+        "models": 3072,
+        "runs": 1024,
+        "bad": 0,
+        "active": 0,
+        "peak": 128,
+        "finished": 2976,
+        "peers": 224
+      },
+      "post_idle": {
+        "running": 0,
+        "inflight": 0,
+        "busy": 0,
+        "idle": 128,
+        "clients": 2,
+        "rss_mib": 627.81
+      },
+      "traces": {
+        "applied_patches": 0,
+        "verified": {},
+        "idle_connections": 0,
+        "parent_gets": 0,
+        "zstd_patches": 0
+      },
+      "waves": [
+        {
+          "turn": 1,
+          "rss_mib": 142.34,
+          "peak_mib": 142.08,
+          "packed": 0,
+          "jobs": 128,
+          "peers": 128,
+          "idle": 128,
+          "ttft_ms": {
+            "p50": 319.197,
+            "p95": 334.41,
+            "p100": 334.79
+          },
+          "lag_p95_ms": 18.765
+        },
+        {
+          "turn": 2,
+          "rss_mib": 179.03,
+          "peak_mib": 178.86,
+          "packed": 0,
+          "jobs": 128,
+          "peers": 131,
+          "idle": 99,
+          "ttft_ms": {
+            "p50": 205.521,
+            "p95": 259.584,
+            "p100": 260.684
+          },
+          "lag_p95_ms": 24.202
+        },
+        {
+          "turn": 3,
+          "rss_mib": 238.97,
+          "peak_mib": 238.89,
+          "packed": 0,
+          "jobs": 128,
+          "peers": 160,
+          "idle": 128,
+          "ttft_ms": {
+            "p50": 208.664,
+            "p95": 264.802,
+            "p100": 269.23
+          },
+          "lag_p95_ms": 24.082
+        },
+        {
+          "turn": 4,
+          "rss_mib": 301.86,
+          "peak_mib": 301.84,
+          "packed": 0,
+          "jobs": 128,
+          "peers": 164,
+          "idle": 100,
+          "ttft_ms": {
+            "p50": 260.948,
+            "p95": 298.955,
+            "p100": 301.26
+          },
+          "lag_p95_ms": 23.078
+        },
+        {
+          "turn": 5,
+          "rss_mib": 362.27,
+          "peak_mib": 360.42,
+          "packed": 0,
+          "jobs": 128,
+          "peers": 192,
+          "idle": 128,
+          "ttft_ms": {
+            "p50": 250.631,
+            "p95": 294.709,
+            "p100": 298.189
+          },
+          "lag_p95_ms": 33.976
+        },
+        {
+          "turn": 6,
+          "rss_mib": 458.41,
+          "peak_mib": 457.8,
+          "packed": 0,
+          "jobs": 128,
+          "peers": 199,
+          "idle": 103,
+          "ttft_ms": {
+            "p50": 288.679,
+            "p95": 347.194,
+            "p100": 347.845
+          },
+          "lag_p95_ms": 29.526
+        },
+        {
+          "turn": 7,
+          "rss_mib": 538.75,
+          "peak_mib": 538.73,
+          "packed": 0,
+          "jobs": 128,
+          "peers": 224,
+          "idle": 128,
+          "ttft_ms": {
+            "p50": 296.145,
+            "p95": 336.089,
+            "p100": 337.562
+          },
+          "lag_p95_ms": 49.403
+        },
+        {
+          "turn": 8,
+          "rss_mib": 630.92,
+          "peak_mib": 630.3,
+          "packed": 0,
+          "jobs": 128,
+          "peers": 224,
+          "idle": 128,
+          "ttft_ms": {
+            "p50": 310.792,
+            "p95": 375.365,
+            "p100": 381.54
+          },
+          "lag_p95_ms": 43.632
+        }
+      ],
+      "cycles": 1,
+      "idle_seconds": 2.0
+    },
+    {
+      "arm": "slimB1",
+      "turns": 1024,
+      "cancelled": 96,
+      "start_mib": 98.09,
+      "metrics": {
+        "ttft50": 294.06,
+        "ttft95": 425.01,
+        "answer95": 1684.05,
+        "lag95": 35.16,
+        "cancel95": 117.21,
+        "upstream95": 97.68,
+        "health95": 66.52,
+        "cpu": 17.64,
+        "wall": 18.66,
+        "peak": 401.64,
+        "end": 400.7,
+        "idle": 399.03,
+        "stored": 106.41,
+        "objects": 107.84,
+        "read_s": 4.39,
+        "p95read": 92.79,
+        "jobs": 128,
+        "up": 128,
+        "peers": 224
+      },
+      "replay": {
+        "jobs": 1024,
+        "logical": 366314755,
+        "events": 81728,
+        "stored": 111579701,
+        "objects": 113077013,
+        "packed": 1024,
+        "blocks": 5728,
+        "rss_mib": 399.03,
+        "verification": {
+          "jobs": 1024,
+          "pages": 2880,
+          "events": 81728,
+          "seconds": 4.394,
+          "per_job_ms": {
+            "p50": 69.732,
+            "p95": 92.786,
+            "p100": 115.85
+          }
+        }
+      },
+      "peers": 224,
+      "upstream": {
+        "models": 3072,
+        "runs": 1024,
+        "bad": 0,
+        "active": 0,
+        "peak": 128,
+        "finished": 2976,
+        "peers": 224
+      },
+      "post_idle": {
+        "running": 0,
+        "inflight": 0,
+        "busy": 0,
+        "idle": 128,
+        "clients": 2,
+        "rss_mib": 399.03
+      },
+      "traces": {
+        "applied_patches": 0,
+        "verified": {},
+        "idle_connections": 0,
+        "parent_gets": 0,
+        "zstd_patches": 0
+      },
+      "waves": [
+        {
+          "turn": 1,
+          "rss_mib": 137.97,
+          "peak_mib": 139.81,
+          "packed": 128,
+          "jobs": 128,
+          "peers": 128,
+          "idle": 128,
+          "ttft_ms": {
+            "p50": 301.72,
+            "p95": 318.322,
+            "p100": 319.056
+          },
+          "lag_p95_ms": 16.193
+        },
+        {
+          "turn": 2,
+          "rss_mib": 167.17,
+          "peak_mib": 166.98,
+          "packed": 252,
+          "jobs": 128,
+          "peers": 131,
+          "idle": 99,
+          "ttft_ms": {
+            "p50": 200.127,
+            "p95": 243.136,
+            "p100": 244.093
+          },
+          "lag_p95_ms": 19.227
+        },
+        {
+          "turn": 3,
+          "rss_mib": 208.94,
+          "peak_mib": 208.83,
+          "packed": 313,
+          "jobs": 128,
+          "peers": 160,
+          "idle": 128,
+          "ttft_ms": {
+            "p50": 209.718,
+            "p95": 261.97,
+            "p100": 263.528
+          },
+          "lag_p95_ms": 24.333
+        },
+        {
+          "turn": 4,
+          "rss_mib": 232.66,
+          "peak_mib": 232.64,
+          "packed": 511,
+          "jobs": 128,
+          "peers": 165,
+          "idle": 101,
+          "ttft_ms": {
+            "p50": 283.45,
+            "p95": 345.672,
+            "p100": 347.701
+          },
+          "lag_p95_ms": 31.943
+        },
+        {
+          "turn": 5,
+          "rss_mib": 258.95,
+          "peak_mib": 258.72,
+          "packed": 591,
+          "jobs": 128,
+          "peers": 192,
+          "idle": 128,
+          "ttft_ms": {
+            "p50": 338.276,
+            "p95": 489.725,
+            "p100": 492.767
+          },
+          "lag_p95_ms": 40.01
+        },
+        {
+          "turn": 6,
+          "rss_mib": 322.94,
+          "peak_mib": 322.86,
+          "packed": 740,
+          "jobs": 128,
+          "peers": 198,
+          "idle": 102,
+          "ttft_ms": {
+            "p50": 314.798,
+            "p95": 394.085,
+            "p100": 397.504
+          },
+          "lag_p95_ms": 47.349
+        },
+        {
+          "turn": 7,
+          "rss_mib": 360.73,
+          "peak_mib": 360.72,
+          "packed": 825,
+          "jobs": 128,
+          "peers": 224,
+          "idle": 128,
+          "ttft_ms": {
+            "p50": 249.209,
+            "p95": 308.256,
+            "p100": 309.134
+          },
+          "lag_p95_ms": 47.409
+        },
+        {
+          "turn": 8,
+          "rss_mib": 400.7,
+          "peak_mib": 401.64,
+          "packed": 970,
+          "jobs": 128,
+          "peers": 224,
+          "idle": 128,
+          "ttft_ms": {
+            "p50": 355.496,
+            "p95": 444.558,
+            "p100": 451.742
+          },
+          "lag_p95_ms": 73.268
+        }
+      ],
+      "cycles": 1,
+      "idle_seconds": 2.0
+    },
+    {
+      "arm": "slimB2",
+      "turns": 1024,
+      "cancelled": 96,
+      "start_mib": 97.94,
+      "metrics": {
+        "ttft50": 306.13,
+        "ttft95": 468.63,
+        "answer95": 1473.64,
+        "lag95": 34.46,
+        "cancel95": 98.5,
+        "upstream95": 68.97,
+        "health95": 54.8,
+        "cpu": 17.73,
+        "wall": 18.75,
+        "peak": 366.61,
+        "end": 366.66,
+        "idle": 367.12,
+        "stored": 106.41,
+        "objects": 107.84,
+        "read_s": 4.11,
+        "p95read": 87.32,
+        "jobs": 128,
+        "up": 128,
+        "peers": 224
+      },
+      "replay": {
+        "jobs": 1024,
+        "logical": 366314890,
+        "events": 81728,
+        "stored": 111581811,
+        "objects": 113079123,
+        "packed": 1024,
+        "blocks": 5728,
+        "rss_mib": 367.16,
+        "verification": {
+          "jobs": 1024,
+          "pages": 2880,
+          "events": 81728,
+          "seconds": 4.105,
+          "per_job_ms": {
+            "p50": 66.209,
+            "p95": 87.324,
+            "p100": 104.877
+          }
+        }
+      },
+      "peers": 224,
+      "upstream": {
+        "models": 3072,
+        "runs": 1024,
+        "bad": 0,
+        "active": 0,
+        "peak": 128,
+        "finished": 2976,
+        "peers": 224
+      },
+      "post_idle": {
+        "running": 0,
+        "inflight": 0,
+        "busy": 0,
+        "idle": 128,
+        "clients": 2,
+        "rss_mib": 367.12
+      },
+      "traces": {
+        "applied_patches": 0,
+        "verified": {},
+        "idle_connections": 0,
+        "parent_gets": 0,
+        "zstd_patches": 0
+      },
+      "waves": [
+        {
+          "turn": 1,
+          "rss_mib": 138.69,
+          "peak_mib": 139.47,
+          "packed": 128,
+          "jobs": 128,
+          "peers": 128,
+          "idle": 128,
+          "ttft_ms": {
+            "p50": 323.589,
+            "p95": 340.673,
+            "p100": 341.395
+          },
+          "lag_p95_ms": 15.341
+        },
+        {
+          "turn": 2,
+          "rss_mib": 168.75,
+          "peak_mib": 168.69,
+          "packed": 256,
+          "jobs": 128,
+          "peers": 133,
+          "idle": 101,
+          "ttft_ms": {
+            "p50": 207.596,
+            "p95": 259.636,
+            "p100": 261.231
+          },
+          "lag_p95_ms": 18.867
+        },
+        {
+          "turn": 3,
+          "rss_mib": 202.3,
+          "peak_mib": 201.84,
+          "packed": 341,
+          "jobs": 128,
+          "peers": 160,
+          "idle": 128,
+          "ttft_ms": {
+            "p50": 228.246,
+            "p95": 279.614,
+            "p100": 290.753
+          },
+          "lag_p95_ms": 22.854
+        },
+        {
+          "turn": 4,
+          "rss_mib": 230.83,
+          "peak_mib": 230.73,
+          "packed": 512,
+          "jobs": 128,
+          "peers": 165,
+          "idle": 101,
+          "ttft_ms": {
+            "p50": 287.191,
+            "p95": 343.391,
+            "p100": 355.122
+          },
+          "lag_p95_ms": 25.753
+        },
+        {
+          "turn": 5,
+          "rss_mib": 252.41,
+          "peak_mib": 252.2,
+          "packed": 611,
+          "jobs": 128,
+          "peers": 192,
+          "idle": 128,
+          "ttft_ms": {
+            "p50": 304.583,
+            "p95": 363.524,
+            "p100": 364.728
+          },
+          "lag_p95_ms": 43.578
+        },
+        {
+          "turn": 6,
+          "rss_mib": 282.27,
+          "peak_mib": 282.22,
+          "packed": 733,
+          "jobs": 128,
+          "peers": 194,
+          "idle": 98,
+          "ttft_ms": {
+            "p50": 402.845,
+            "p95": 596.533,
+            "p100": 598.367
+          },
+          "lag_p95_ms": 39.998
+        },
+        {
+          "turn": 7,
+          "rss_mib": 286.53,
+          "peak_mib": 323.23,
+          "packed": 814,
+          "jobs": 128,
+          "peers": 224,
+          "idle": 128,
+          "ttft_ms": {
+            "p50": 319.035,
+            "p95": 387.327,
+            "p100": 390.304
+          },
+          "lag_p95_ms": 56.66
+        },
+        {
+          "turn": 8,
+          "rss_mib": 366.66,
+          "peak_mib": 366.61,
+          "packed": 967,
+          "jobs": 128,
+          "peers": 224,
+          "idle": 128,
+          "ttft_ms": {
+            "p50": 382.203,
+            "p95": 495.016,
+            "p100": 496.009
+          },
+          "lag_p95_ms": 67.323
+        }
+      ],
+      "cycles": 1,
+      "idle_seconds": 2.0
+    },
+    {
+      "arm": "slimA2",
+      "turns": 1024,
+      "cancelled": 96,
+      "start_mib": 99.0,
+      "metrics": {
+        "ttft50": 287.87,
+        "ttft95": 353.62,
+        "answer95": 1362.73,
+        "lag95": 26.84,
+        "cancel95": 100.76,
+        "upstream95": 71.24,
+        "health95": 44.38,
+        "cpu": 14.47,
+        "wall": 17.77,
+        "peak": 631.86,
+        "end": 631.86,
+        "idle": 631.86,
+        "stored": 348.78,
+        "objects": 353.47,
+        "read_s": 4.05,
+        "p95read": 88.14,
+        "jobs": 128,
+        "up": 128,
+        "peers": 224
+      },
+      "replay": {
+        "jobs": 1024,
+        "logical": 366314865,
+        "events": 81728,
+        "stored": 365725041,
+        "objects": 370638513,
+        "rss_mib": 631.86,
+        "verification": {
+          "jobs": 1024,
+          "pages": 2880,
+          "events": 81728,
+          "seconds": 4.048,
+          "per_job_ms": {
+            "p50": 64.348,
+            "p95": 88.136,
+            "p100": 98.868
+          }
+        }
+      },
+      "peers": 224,
+      "upstream": {
+        "models": 3072,
+        "runs": 1024,
+        "bad": 0,
+        "active": 0,
+        "peak": 128,
+        "finished": 2976,
+        "peers": 224
+      },
+      "post_idle": {
+        "running": 0,
+        "inflight": 0,
+        "busy": 0,
+        "idle": 128,
+        "clients": 2,
+        "rss_mib": 631.86
+      },
+      "traces": {
+        "applied_patches": 0,
+        "verified": {},
+        "idle_connections": 0,
+        "parent_gets": 0,
+        "zstd_patches": 0
+      },
+      "waves": [
+        {
+          "turn": 1,
+          "rss_mib": 143.36,
+          "peak_mib": 143.16,
+          "packed": 0,
+          "jobs": 128,
+          "peers": 128,
+          "idle": 128,
+          "ttft_ms": {
+            "p50": 311.26,
+            "p95": 328.301,
+            "p100": 328.921
+          },
+          "lag_p95_ms": 19.732
+        },
+        {
+          "turn": 2,
+          "rss_mib": 180.09,
+          "peak_mib": 179.62,
+          "packed": 0,
+          "jobs": 128,
+          "peers": 130,
+          "idle": 98,
+          "ttft_ms": {
+            "p50": 189.813,
+            "p95": 235.642,
+            "p100": 236.431
+          },
+          "lag_p95_ms": 15.925
+        },
+        {
+          "turn": 3,
+          "rss_mib": 234.25,
+          "peak_mib": 233.73,
+          "packed": 0,
+          "jobs": 128,
+          "peers": 160,
+          "idle": 128,
+          "ttft_ms": {
+            "p50": 222.269,
+            "p95": 252.504,
+            "p100": 254.635
+          },
+          "lag_p95_ms": 18.417
+        },
+        {
+          "turn": 4,
+          "rss_mib": 301.36,
+          "peak_mib": 300.98,
+          "packed": 0,
+          "jobs": 128,
+          "peers": 165,
+          "idle": 101,
+          "ttft_ms": {
+            "p50": 271.295,
+            "p95": 319.049,
+            "p100": 320.453
+          },
+          "lag_p95_ms": 22.996
+        },
+        {
+          "turn": 5,
+          "rss_mib": 353.94,
+          "peak_mib": 352.19,
+          "packed": 0,
+          "jobs": 128,
+          "peers": 192,
+          "idle": 128,
+          "ttft_ms": {
+            "p50": 269.764,
+            "p95": 329.069,
+            "p100": 337.457
+          },
+          "lag_p95_ms": 31.163
+        },
+        {
+          "turn": 6,
+          "rss_mib": 464.38,
+          "peak_mib": 464.23,
+          "packed": 0,
+          "jobs": 128,
+          "peers": 193,
+          "idle": 97,
+          "ttft_ms": {
+            "p50": 289.717,
+            "p95": 313.073,
+            "p100": 313.936
+          },
+          "lag_p95_ms": 30.805
+        },
+        {
+          "turn": 7,
+          "rss_mib": 534.17,
+          "peak_mib": 532.05,
+          "packed": 0,
+          "jobs": 128,
+          "peers": 224,
+          "idle": 128,
+          "ttft_ms": {
+            "p50": 296.168,
+            "p95": 370.373,
+            "p100": 375.879
+          },
+          "lag_p95_ms": 42.835
+        },
+        {
+          "turn": 8,
+          "rss_mib": 631.86,
+          "peak_mib": 631.86,
+          "packed": 0,
+          "jobs": 128,
+          "peers": 224,
+          "idle": 128,
+          "ttft_ms": {
+            "p50": 326.873,
+            "p95": 379.422,
+            "p100": 389.464
+          },
+          "lag_p95_ms": 52.171
+        }
+      ],
+      "cycles": 1,
+      "idle_seconds": 2.0
+    },
+    {
+      "arm": "finalA",
+      "turns": 2048,
+      "cancelled": 192,
+      "start_mib": 98.0,
+      "metrics": {
+        "ttft50": 305.76,
+        "ttft95": 449.09,
+        "answer95": 2181.66,
+        "lag95": 31.53,
+        "cancel95": 105.16,
+        "upstream95": 80.68,
+        "health95": 52.87,
+        "cpu": 30.26,
+        "wall": 37.77,
+        "peak": 737.19,
+        "end": 717.16,
+        "idle": 716.83,
+        "stored": 697.57,
+        "objects": 706.94,
+        "read_s": 7.48,
+        "p95read": 84.13,
+        "jobs": 128,
+        "up": 128,
+        "peers": 320
+      },
+      "replay": {
+        "jobs": 2048,
+        "logical": 732629832,
+        "events": 163456,
+        "stored": 731450184,
+        "objects": 741277128,
+        "rss_mib": 716.84,
+        "verification": {
+          "jobs": 2048,
+          "pages": 5760,
+          "events": 163456,
+          "seconds": 7.476,
+          "per_job_ms": {
+            "p50": 60.123,
+            "p95": 84.129,
+            "p100": 103.997
+          }
+        }
+      },
+      "peers": 320,
+      "upstream": {
+        "models": 6144,
+        "runs": 2048,
+        "bad": 0,
+        "active": 0,
+        "peak": 128,
+        "finished": 5952,
+        "peers": 320
+      },
+      "post_idle": {
+        "running": 0,
+        "inflight": 0,
+        "busy": 0,
+        "idle": 128,
+        "clients": 2,
+        "rss_mib": 716.83
+      },
+      "traces": {
+        "applied_patches": 0,
+        "verified": {},
+        "idle_connections": 0,
+        "parent_gets": 0,
+        "zstd_patches": 0
+      },
+      "waves": [
+        {
+          "turn": 1,
+          "rss_mib": 141.58,
+          "peak_mib": 141.58,
+          "packed": 0,
+          "jobs": 128,
+          "peers": 128,
+          "idle": 128,
+          "ttft_ms": {
+            "p50": 321.459,
+            "p95": 337.449,
+            "p100": 337.79
+          },
+          "lag_p95_ms": 16.407
+        },
+        {
+          "turn": 2,
+          "rss_mib": 179.55,
+          "peak_mib": 179.27,
+          "packed": 0,
+          "jobs": 128,
+          "peers": 129,
+          "idle": 97,
+          "ttft_ms": {
+            "p50": 236.469,
+            "p95": 278.593,
+            "p100": 287.551
+          },
+          "lag_p95_ms": 25.709
+        },
+        {
+          "turn": 3,
+          "rss_mib": 241.86,
+          "peak_mib": 241.55,
+          "packed": 0,
+          "jobs": 128,
+          "peers": 160,
+          "idle": 128,
+          "ttft_ms": {
+            "p50": 196.188,
+            "p95": 291.147,
+            "p100": 297.061
+          },
+          "lag_p95_ms": 22.687
+        },
+        {
+          "turn": 4,
+          "rss_mib": 290.69,
+          "peak_mib": 290.69,
+          "packed": 0,
+          "jobs": 128,
+          "peers": 164,
+          "idle": 100,
+          "ttft_ms": {
+            "p50": 262.46,
+            "p95": 315.751,
+            "p100": 317.026
+          },
+          "lag_p95_ms": 25.729
+        },
+        {
+          "turn": 5,
+          "rss_mib": 350.41,
+          "peak_mib": 360.11,
+          "packed": 0,
+          "jobs": 128,
+          "peers": 192,
+          "idle": 128,
+          "ttft_ms": {
+            "p50": 295.727,
+            "p95": 423.115,
+            "p100": 425.34
+          },
+          "lag_p95_ms": 37.034
+        },
+        {
+          "turn": 6,
+          "rss_mib": 406.62,
+          "peak_mib": 406.28,
+          "packed": 0,
+          "jobs": 128,
+          "peers": 199,
+          "idle": 103,
+          "ttft_ms": {
+            "p50": 326.182,
+            "p95": 394.45,
+            "p100": 405.019
+          },
+          "lag_p95_ms": 42.207
+        },
+        {
+          "turn": 7,
+          "rss_mib": 407.67,
+          "peak_mib": 408.19,
+          "packed": 0,
+          "jobs": 128,
+          "peers": 224,
+          "idle": 128,
+          "ttft_ms": {
+            "p50": 311.053,
+            "p95": 405.54,
+            "p100": 411.116
+          },
+          "lag_p95_ms": 114.808
+        },
+        {
+          "turn": 8,
+          "rss_mib": 508.12,
+          "peak_mib": 507.27,
+          "packed": 0,
+          "jobs": 128,
+          "peers": 224,
+          "idle": 128,
+          "ttft_ms": {
+            "p50": 448.237,
+            "p95": 554.762,
+            "p100": 557.009
+          },
+          "lag_p95_ms": 66.891
+        },
+        {
+          "turn": 9,
+          "rss_mib": 531.86,
+          "peak_mib": 531.77,
+          "packed": 0,
+          "jobs": 128,
+          "peers": 224,
+          "idle": 128,
+          "ttft_ms": {
+            "p50": 292.721,
+            "p95": 306.889,
+            "p100": 307.71
+          },
+          "lag_p95_ms": 16.7
+        },
+        {
+          "turn": 10,
+          "rss_mib": 529.91,
+          "peak_mib": 545.14,
+          "packed": 0,
+          "jobs": 128,
+          "peers": 231,
+          "idle": 103,
+          "ttft_ms": {
+            "p50": 315.491,
+            "p95": 402.395,
+            "p100": 406.527
+          },
+          "lag_p95_ms": 27.429
+        },
+        {
+          "turn": 11,
+          "rss_mib": 506.47,
+          "peak_mib": 529.91,
+          "packed": 0,
+          "jobs": 128,
+          "peers": 256,
+          "idle": 128,
+          "ttft_ms": {
+            "p50": 408.83,
+            "p95": 490.617,
+            "p100": 502.173
+          },
+          "lag_p95_ms": 38.814
+        },
+        {
+          "turn": 12,
+          "rss_mib": 515.28,
+          "peak_mib": 556.14,
+          "packed": 0,
+          "jobs": 128,
+          "peers": 258,
+          "idle": 98,
+          "ttft_ms": {
+            "p50": 216.06,
+            "p95": 248.674,
+            "p100": 249.674
+          },
+          "lag_p95_ms": 22.163
+        },
+        {
+          "turn": 13,
+          "rss_mib": 592.22,
+          "peak_mib": 590.52,
+          "packed": 0,
+          "jobs": 128,
+          "peers": 288,
+          "idle": 128,
+          "ttft_ms": {
+            "p50": 313.969,
+            "p95": 414.725,
+            "p100": 415.895
+          },
+          "lag_p95_ms": 24.899
+        },
+        {
+          "turn": 14,
+          "rss_mib": 621.2,
+          "peak_mib": 621.17,
+          "packed": 0,
+          "jobs": 128,
+          "peers": 288,
+          "idle": 96,
+          "ttft_ms": {
+            "p50": 340.929,
+            "p95": 392.719,
+            "p100": 393.87
+          },
+          "lag_p95_ms": 40.85
+        },
+        {
+          "turn": 15,
+          "rss_mib": 693.05,
+          "peak_mib": 695.77,
+          "packed": 0,
+          "jobs": 128,
+          "peers": 320,
+          "idle": 128,
+          "ttft_ms": {
+            "p50": 370.814,
+            "p95": 432.802,
+            "p100": 445.373
+          },
+          "lag_p95_ms": 43.958
+        },
+        {
+          "turn": 16,
+          "rss_mib": 717.16,
+          "peak_mib": 737.19,
+          "packed": 0,
+          "jobs": 128,
+          "peers": 320,
+          "idle": 128,
+          "ttft_ms": {
+            "p50": 262.14,
+            "p95": 460.513,
+            "p100": 462.646
+          },
+          "lag_p95_ms": 76.374
+        }
+      ],
+      "cycles": 2,
+      "idle_seconds": 2.0
+    },
+    {
+      "arm": "finalB",
+      "turns": 2048,
+      "cancelled": 192,
+      "start_mib": 96.62,
+      "metrics": {
+        "ttft50": 275.99,
+        "ttft95": 422.13,
+        "answer95": 1368.05,
+        "lag95": 27.97,
+        "cancel95": 106.3,
+        "upstream95": 79.04,
+        "health95": 51.4,
+        "cpu": 30.07,
+        "wall": 35.82,
+        "peak": 439.56,
+        "end": 438.56,
+        "idle": 438.56,
+        "stored": 59.18,
+        "objects": 61.38,
+        "read_s": 7.49,
+        "p95read": 87.5,
+        "jobs": 128,
+        "up": 128,
+        "peers": 320
+      },
+      "replay": {
+        "jobs": 2048,
+        "logical": 732629820,
+        "events": 163456,
+        "stored": 62050734,
+        "objects": 64356782,
+        "packed": 2048,
+        "blocks": 2048,
+        "rss_mib": 438.56,
+        "verification": {
+          "jobs": 2048,
+          "pages": 5760,
+          "events": 163456,
+          "seconds": 7.485,
+          "per_job_ms": {
+            "p50": 59.665,
+            "p95": 87.501,
+            "p100": 100.323
+          }
+        }
+      },
+      "peers": 320,
+      "upstream": {
+        "models": 6144,
+        "runs": 2048,
+        "bad": 0,
+        "active": 0,
+        "peak": 128,
+        "finished": 5952,
+        "peers": 320
+      },
+      "post_idle": {
+        "running": 0,
+        "inflight": 0,
+        "busy": 0,
+        "idle": 128,
+        "clients": 2,
+        "rss_mib": 438.56
+      },
+      "traces": {
+        "applied_patches": 0,
+        "verified": {},
+        "idle_connections": 0,
+        "parent_gets": 0,
+        "zstd_patches": 0
+      },
+      "waves": [
+        {
+          "turn": 1,
+          "rss_mib": 137.86,
+          "peak_mib": 138.83,
+          "packed": 128,
+          "jobs": 128,
+          "peers": 128,
+          "idle": 128,
+          "ttft_ms": {
+            "p50": 309.859,
+            "p95": 325.052,
+            "p100": 325.729
+          },
+          "lag_p95_ms": 15.386
+        },
+        {
+          "turn": 2,
+          "rss_mib": 165.27,
+          "peak_mib": 166.25,
+          "packed": 256,
+          "jobs": 128,
+          "peers": 130,
+          "idle": 98,
+          "ttft_ms": {
+            "p50": 186.601,
+            "p95": 228.132,
+            "p100": 229.407
+          },
+          "lag_p95_ms": 19.64
+        },
+        {
+          "turn": 3,
+          "rss_mib": 203.05,
+          "peak_mib": 203.72,
+          "packed": 384,
+          "jobs": 128,
+          "peers": 160,
+          "idle": 128,
+          "ttft_ms": {
+            "p50": 216.214,
+            "p95": 248.71,
+            "p100": 251.892
+          },
+          "lag_p95_ms": 17.734
+        },
+        {
+          "turn": 4,
+          "rss_mib": 227.28,
+          "peak_mib": 228.28,
+          "packed": 512,
+          "jobs": 128,
+          "peers": 163,
+          "idle": 99,
+          "ttft_ms": {
+            "p50": 244.997,
+            "p95": 282.931,
+            "p100": 285.508
+          },
+          "lag_p95_ms": 22.576
+        },
+        {
+          "turn": 5,
+          "rss_mib": 240.12,
+          "peak_mib": 242.12,
+          "packed": 640,
+          "jobs": 128,
+          "peers": 192,
+          "idle": 128,
+          "ttft_ms": {
+            "p50": 241.576,
+            "p95": 281.492,
+            "p100": 287.412
+          },
+          "lag_p95_ms": 31.665
+        },
+        {
+          "turn": 6,
+          "rss_mib": 284.27,
+          "peak_mib": 284.27,
+          "packed": 768,
+          "jobs": 128,
+          "peers": 196,
+          "idle": 100,
+          "ttft_ms": {
+            "p50": 311.757,
+            "p95": 382.482,
+            "p100": 384.25
+          },
+          "lag_p95_ms": 31.227
+        },
+        {
+          "turn": 7,
+          "rss_mib": 298.11,
+          "peak_mib": 299.11,
+          "packed": 896,
+          "jobs": 128,
+          "peers": 224,
+          "idle": 128,
+          "ttft_ms": {
+            "p50": 231.089,
+            "p95": 286.961,
+            "p100": 287.489
+          },
+          "lag_p95_ms": 38.486
+        },
+        {
+          "turn": 8,
+          "rss_mib": 329.23,
+          "peak_mib": 330.23,
+          "packed": 1024,
+          "jobs": 128,
+          "peers": 224,
+          "idle": 128,
+          "ttft_ms": {
+            "p50": 302.888,
+            "p95": 374.004,
+            "p100": 378.159
+          },
+          "lag_p95_ms": 49.333
+        },
+        {
+          "turn": 9,
+          "rss_mib": 337.95,
+          "peak_mib": 338.91,
+          "packed": 1152,
+          "jobs": 128,
+          "peers": 224,
+          "idle": 128,
+          "ttft_ms": {
+            "p50": 235.94,
+            "p95": 298.365,
+            "p100": 315.849
+          },
+          "lag_p95_ms": 13.693
+        },
+        {
+          "turn": 10,
+          "rss_mib": 346.03,
+          "peak_mib": 346.03,
+          "packed": 1280,
+          "jobs": 128,
+          "peers": 228,
+          "idle": 100,
+          "ttft_ms": {
+            "p50": 297.339,
+            "p95": 366.064,
+            "p100": 366.448
+          },
+          "lag_p95_ms": 13.916
+        },
+        {
+          "turn": 11,
+          "rss_mib": 357.05,
+          "peak_mib": 357.98,
+          "packed": 1408,
+          "jobs": 128,
+          "peers": 256,
+          "idle": 128,
+          "ttft_ms": {
+            "p50": 292.338,
+            "p95": 368.394,
+            "p100": 373.871
+          },
+          "lag_p95_ms": 25.566
+        },
+        {
+          "turn": 12,
+          "rss_mib": 363.66,
+          "peak_mib": 363.66,
+          "packed": 1536,
+          "jobs": 128,
+          "peers": 257,
+          "idle": 97,
+          "ttft_ms": {
+            "p50": 211.876,
+            "p95": 253.77,
+            "p100": 256.057
+          },
+          "lag_p95_ms": 25.523
+        },
+        {
+          "turn": 13,
+          "rss_mib": 374.44,
+          "peak_mib": 374.44,
+          "packed": 1664,
+          "jobs": 128,
+          "peers": 288,
+          "idle": 128,
+          "ttft_ms": {
+            "p50": 356.874,
+            "p95": 634.966,
+            "p100": 637.862
+          },
+          "lag_p95_ms": 28.916
+        },
+        {
+          "turn": 14,
+          "rss_mib": 379.2,
+          "peak_mib": 380.2,
+          "packed": 1792,
+          "jobs": 128,
+          "peers": 289,
+          "idle": 97,
+          "ttft_ms": {
+            "p50": 338.19,
+            "p95": 373.071,
+            "p100": 373.853
+          },
+          "lag_p95_ms": 32.814
+        },
+        {
+          "turn": 15,
+          "rss_mib": 424.36,
+          "peak_mib": 424.36,
+          "packed": 1920,
+          "jobs": 128,
+          "peers": 320,
+          "idle": 128,
+          "ttft_ms": {
+            "p50": 369.803,
+            "p95": 472.755,
+            "p100": 491.487
+          },
+          "lag_p95_ms": 52.082
+        },
+        {
+          "turn": 16,
+          "rss_mib": 438.56,
+          "peak_mib": 439.56,
+          "packed": 2048,
+          "jobs": 128,
+          "peers": 320,
+          "idle": 128,
+          "ttft_ms": {
+            "p50": 258.659,
+            "p95": 312.863,
+            "p100": 313.919
+          },
+          "lag_p95_ms": 38.807
+        }
+      ],
+      "cycles": 2,
+      "idle_seconds": 2.0
+    }
+  ],
+  "tls": [
+    {
+      "target": "base",
+      "keys_per_provider": 1,
+      "stats": {
+        "started": 384,
+        "active": 0,
+        "peak": 128,
+        "interrupted": 0,
+        "chunks": 256,
+        "connections": 128
+      },
+      "reconnected": 48,
+      "after_wave_idle": [
+        128,
+        128,
+        128
+      ],
+      "first_ms": [
+        {
+          "p50": 316.334,
+          "p95": 358.988,
+          "p100": 360.946
+        },
+        {
+          "p50": 205.753,
+          "p95": 357.627,
+          "p100": 358.78
+        },
+        {
+          "p50": 221.303,
+          "p95": 375.468,
+          "p100": 408.108
+        }
+      ]
+    },
+    {
+      "target": "candidate",
+      "keys_per_provider": 1,
+      "stats": {
+        "started": 384,
+        "active": 0,
+        "peak": 128,
+        "interrupted": 0,
+        "chunks": 256,
+        "connections": 128
+      },
+      "reconnected": 48,
+      "after_wave_idle": [
+        128,
+        128,
+        128
+      ],
+      "first_ms": [
+        {
+          "p50": 323.52,
+          "p95": 360.034,
+          "p100": 361.13
+        },
+        {
+          "p50": 194.887,
+          "p95": 356.403,
+          "p100": 358.616
+        },
+        {
+          "p50": 220.178,
+          "p95": 337.232,
+          "p100": 389.373
+        }
+      ]
+    }
+  ]
+}

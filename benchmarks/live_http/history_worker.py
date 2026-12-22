@@ -3,7 +3,9 @@
 import asyncio
 import os
 import random
+import sys
 import time
+from collections import Counter
 
 import httpx
 from timbal import Agent, Tool
@@ -106,6 +108,35 @@ def monitor(app, probe):
         return {
             "lag": [round(x * 1000, 3) for x in lags],
             "peak": peak,
+            "packed": sum(getattr(job, "_packed", None) is not None for job in jobs.values()),
             "finished": [jobs[k].finished_at for k in ids],
             "ack": [ack.get(k) for k in ids],
         }
+
+    @app.get("/__replay")
+    async def storage():
+        """Measure retained payload and container bytes only after timing."""
+        jobs = app.state.job_store._jobs
+        q = getattr(app.state.job_store, "_pack_queue", None)
+        if q is not None:
+            await asyncio.wait_for(q.join(), 30)
+        sizes = Counter()
+        for job in jobs.values():
+            sizes["jobs"] += 1
+            sizes["logical"] += job._nbytes
+            sizes["events"] += len(job._sizes)
+            sizes["stored"] += len(job._prefix)
+            sizes["objects"] += sys.getsizeof(job._sizes) + sys.getsizeof(job._entries)
+            if job._prefix:
+                sizes["objects"] += sys.getsizeof(job._prefix)
+            packed = getattr(job, "_packed", None)
+            if packed is None:
+                sizes["stored"] += sum(map(len, job._entries))
+                sizes["objects"] += sum(map(sys.getsizeof, job._entries))
+            else:
+                sizes["packed"] += 1
+                sizes["blocks"] += len(packed.blocks)
+                sizes["stored"] += sum(map(len, packed.blocks))
+                sizes["objects"] += sum(map(sys.getsizeof, (packed, packed.blocks, packed.ends)))
+                sizes["objects"] += sum(map(sys.getsizeof, packed.blocks)) + sum(map(sys.getsizeof, packed.ends))
+        return sizes

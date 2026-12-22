@@ -3,6 +3,7 @@
 import argparse
 import asyncio
 import contextlib
+import hashlib
 import json
 import os
 import re
@@ -171,7 +172,8 @@ async def fixture(home, keepalive, *, script=__file__):
             await asyncio.wait_for(proc.wait(), 10)
 
 
-async def stream(client, canceller, run, model, parent, stop):
+async def stream(client, canceller, run, model, parent, stop, replay):
+    checksum = hashlib.sha256() if replay is not None else None
     parts = []
     cursor = 0
     event = {}
@@ -188,6 +190,9 @@ async def stream(client, canceller, run, model, parent, stop):
         source.response.raise_for_status()
         async for message in source.aiter_sse():
             cursor += 1
+            if checksum is not None:
+                checksum.update(message.data.encode("ascii"))
+                checksum.update(b"\n")
             event = message.json()
             assert int(message.id) == cursor and event["run_id"] == run
             if error := event.get("error"):
@@ -226,6 +231,8 @@ async def stream(client, canceller, run, model, parent, stop):
     else:
         assert event["type"] == "OUTPUT" and event["status"]["code"] == "success"
         assert "".join(parts) == "Starting." + run + " ok" * 64, (len(parts), sum(map(len, parts)))
+    if checksum is not None:
+        replay[run] = (cursor, checksum.digest())
     return t
 
 
@@ -235,12 +242,13 @@ def ms(values):
 
 async def run_wave(args, turn, parents, proc, control, upstream, clients, canceller):
     width = len(parents)
+    step = turn % args.turns
     # Only interrupt even-numbered turns that have a subsequent resumption.
     # Split cancellations equally across providers and keep the same users each time.
-    interrupt = turn % 2 == 1 and turn + 1 < args.turns
+    interrupt = step % 2 == 1 and step + 1 < args.turns
     targets = [interrupt and i % 8 in (0, 3) for i in range(width)]
     # The fixture recovers the zero-based turn, cancellation flag and user from this suffix.
-    ids = [uuid4().hex[:-7] + f"{turn:02x}{int(stop)}{i:04x}" for i, stop in enumerate(targets)]
+    ids = [uuid4().hex[:-7] + f"{step:02x}{int(stop)}{i:04x}" for i, stop in enumerate(targets)]
     rss = []
     health = []
     outstanding = []
@@ -277,7 +285,7 @@ async def run_wave(args, turn, parents, proc, control, upstream, clients, cancel
     try:
         results = await asyncio.gather(
             *(
-                stream(clients[i % len(clients)], canceller, run, MODELS[i % 2], parents[i], targets[i])
+                stream(clients[i % len(clients)], canceller, run, MODELS[i % 2], parents[i], targets[i], args.replay)
                 for i, run in enumerate(ids)
             ),
             return_exceptions=True,
@@ -335,6 +343,7 @@ async def run_wave(args, turn, parents, proc, control, upstream, clients, cancel
         health_ms=ms(health),
         times_ms=per,
         peak_jobs=m["peak"],
+        packed_jobs=m["packed"],
         peak_uploads=max((r["uploads"] for r in outstanding), default=0),
         worker=details,
         trace=trace,
@@ -416,7 +425,52 @@ async def verify(samples):
     return results
 
 
+async def check_pages(replay, clients):
+    """Check all event payloads, page boundaries and cursors after memory sampling."""
+    elapsed = []
+    pages = []
+    start = time.monotonic()
+
+    async def reader(client, items):
+        for run, (expected, digest) in items:
+            checksum = hashlib.sha256()
+            cursor = 0
+            before = time.monotonic()
+            while True:
+                result = (
+                    (await client.get(f"/runs/{run}/events", params={"after": cursor, "limit": 31}))
+                    .raise_for_status()
+                    .json()
+                )
+                assert not result["expired"] and result["run_id"] == run
+                rows = result["events"]
+                assert len(rows) == min(31, expected - cursor)
+                pages.append(len(rows))
+                for row in rows:
+                    cursor += 1
+                    assert row["seq"] == cursor
+                    checksum.update(json.dumps(row["data"]).encode("ascii"))
+                    checksum.update(b"\n")
+                assert result["next_cursor"] == cursor
+                assert result["done"] == (cursor == expected)
+                if result["done"]:
+                    break
+            assert cursor == expected and checksum.digest() == digest
+            elapsed.append(time.monotonic() - before)
+
+    items = list(replay.items())
+    await asyncio.gather(*(reader(c, items[i :: len(clients)]) for i, c in enumerate(clients)))
+    return dict(
+        jobs=len(items),
+        pages=len(pages),
+        events=sum(pages),
+        seconds=round(time.monotonic() - start, 3),
+        per_job_ms=ms(elapsed),
+    )
+
+
 async def run(args):
+    args.replay = {} if args.check_replay else None
     opts = SimpleNamespace(
         target=args.target,
         route="local",
@@ -447,21 +501,32 @@ async def run(args):
             )
             (await control.get("/__stress")).raise_for_status()
             baseline = round(proc.memory_info().rss / 2**20, 2)
-            parents = [None] * args.width
-            for t in range(args.turns):
+            for t in range(args.turns * args.cycles):
+                if t % args.turns == 0:
+                    parents = [None] * args.width
                 parents, wave = await run_wave(args, t, parents, proc, control, upstream, clients, canceller)
                 waves.append(wave)
                 for i in range(args.width):
                     if i < 4 or parents[i][-5] == "1":
-                        picks.append((t, parents[i], parents[i][-5] == "1"))
+                        picks.append((t % args.turns, parents[i], parents[i][-5] == "1"))
             await asyncio.sleep(args.idle)
             idle = (await control.get("/__stress")).raise_for_status().json()
             idle["rss_mib"] = round(proc.memory_info().rss / 2**20, 2)
+            if args.check_replay:
+                storage = (await control.get("/__replay")).raise_for_status().json()
+                storage["rss_mib"] = round(proc.memory_info().rss / 2**20, 2)
+                assert storage["jobs"] == len(args.replay) == args.turns * args.cycles * args.width
+                assert storage["logical"] == idle["replay_bytes"]
+                storage["verification"] = await check_pages(args.replay, clients)
+                assert storage["verification"]["events"] == storage["events"]
+                idle["replay_storage"] = storage
+                print("replay", storage, flush=True)  # noqa: T201
     checks = await verify(picks) if args.live else {}
     args.output.write_text(
         json.dumps(
             dict(
                 width=args.width,
+                cycles=args.cycles,
                 size=args.size,
                 dedup=args.dedup,
                 live=args.live,
@@ -480,6 +545,14 @@ async def run(args):
 
 if __name__ == "__main__":
     p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument(
+        "--check-replay",
+        action="store_true",
+        help="Measure retained replay storage and compare every page to the SSE stream after idle",
+    )
+    p.add_argument(
+        "--cycles", type=int, default=1, help="Start fresh conversations on the same worker after each set of turns"
+    )
     p.add_argument("--target", type=Path)
     p.add_argument("--width", type=int, default=128)
     p.add_argument("--turns", type=int, default=5)
@@ -507,6 +580,8 @@ if __name__ == "__main__":
             p.error("Expected --target containing the SDK-free timbal installation")
         if options.live and not os.getenv("TIMBAL_APP_ID"):
             p.error("Set the test TIMBAL_APP_ID")
+        if options.cycles < 1:
+            p.error("Expected positive --cycles")
         if not (1 <= options.turns <= 16 and 1 <= options.width <= 65536 and options.size > 0):
             p.error("Expected 1–16 turns, 1–65536 conversations and positive tool result size")
         if options.live:

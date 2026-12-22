@@ -1,5 +1,8 @@
 # Timbal HTTP server with live providers
 
+See [stream replay memory](REPLAY_MEMORY.md) for retained payload, worker RSS,
+first text and full replay checks across 128 concurrent conversations.
+
 See [HTTPX connection reuse near expiry](HTTP_REUSE.md) for the five-second
 idle race, first text and 128-way connection reuse with retries disabled.
 
