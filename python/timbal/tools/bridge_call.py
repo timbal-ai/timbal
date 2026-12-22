@@ -30,6 +30,11 @@ The tool's result tells the model what happened (:data:`OUTCOMES`). After
 ``bridged``, ``call_ended`` or ``unresolved`` the agent must say nothing more:
 the voice session recognizes the tool by its name (:data:`BRIDGE_TOOL_NAME`)
 and stops the agent itself, even where it only sees the agent's events.
+
+With ``stay_listening=True`` the agent stays in the call after ``bridged``,
+unheard: the call is recorded and transcribed to its end, the agent can go on
+using its tools, and it gets a last turn with how the call ended and what was
+said. Tell the people it dials that they are recorded.
 """
 
 from __future__ import annotations
@@ -74,6 +79,13 @@ OUTCOMES: dict[str, str] = {
         "Passing the caller to a person is not available on this call. The caller is still with you: help another way."
     ),
 }
+
+
+#: What ``bridged`` means when the agent stayed (``BridgeCall(stay_listening=True)``).
+BRIDGED_LISTENING = (
+    "The caller is now talking to {who}. You are still in the call, listening: nobody can hear you or read what you "
+    "write. Do now what does not need the end of the call, with your tools. You will be told when it ends."
+)
 
 
 def handover_status(output: Any) -> str | None:
@@ -140,6 +152,8 @@ async def _ask_platform(control: CallControl, body: dict[str, Any], timeout_secs
             outcome["sip_status_code"] = answer["sip_status_code"]
         if isinstance(answer.get("detail"), str):
             outcome["detail"] = answer["detail"]
+        if answer.get("agent") in ("listening", "left"):
+            outcome["agent"] = answer["agent"]
         return outcome
     if not 400 <= response.status_code < 500:
         # Only a refusal rules out a dial. A 202 may still be ringing and a 204 gives no final outcome.
@@ -161,9 +175,18 @@ class BridgeCall(Tool):
     ``destinations`` maps the names the model may choose from to :class:`BridgeDestination` settings (or dicts of
     them). On any call but a phone call whose audio the platform runs, the tool answers ``unavailable`` without a
     request.
+
+    ``stay_listening`` keeps the agent in the call after the handover, silent (see the module docstring). Where the
+    platform cannot, the call is handed over all the same and the agent leaves: the result's ``agent`` says which.
     """
 
-    def __init__(self, destinations: Mapping[str, BridgeDestination | Mapping[str, Any]], **kwargs: Any) -> None:
+    def __init__(
+        self,
+        destinations: Mapping[str, BridgeDestination | Mapping[str, Any]],
+        *,
+        stay_listening: bool = False,
+        **kwargs: Any,
+    ) -> None:
         if not destinations:
             raise ValueError("BridgeCall needs at least one destination")
         resolved = {
@@ -193,6 +216,8 @@ class BridgeCall(Tool):
                 body: dict[str, Any] = {"to": target.to, "ringing_timeout_secs": target.ringing_timeout_secs}
                 if target.trunk_id is not None:
                     body["trunk_id"] = target.trunk_id
+                if stay_listening:
+                    body["agent"] = "listen"
                 outcome = await _ask_platform(control, body, target.ringing_timeout_secs + SETTLE_SECS)
             who = (target.description if target is not None else None) or destination
             logger.info(
@@ -202,7 +227,9 @@ class BridgeCall(Tool):
                 sip_status_code=outcome.get("sip_status_code"),
                 reason=reason,
             )
-            return {**outcome, "destination": destination, "message": OUTCOMES[outcome["status"]].format(who=who)}
+            stayed = outcome["status"] == "bridged" and outcome.get("agent") == "listening"
+            message = BRIDGED_LISTENING if stayed else OUTCOMES[outcome["status"]]
+            return {**outcome, "destination": destination, "message": message.format(who=who)}
 
         # The model chooses among the configured names, never a number of its own.
         _bridge_call.__annotations__ = {

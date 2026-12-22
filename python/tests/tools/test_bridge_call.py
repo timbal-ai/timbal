@@ -174,6 +174,41 @@ class TestWhatEachAnswerBecomes:
         assert (await _bridge("operator"))["status"] == "failed"
 
 
+class TestStayingToListen:
+    @staticmethod
+    async def _bridge(**kwargs: Any) -> dict[str, Any]:
+        set_run_context(RunContext(call_control=CONTROL))
+        try:
+            return await BridgeCall(destinations={"operator": {"to": "100"}}, **kwargs).handler(destination="operator")
+        finally:
+            set_run_context(None)
+
+    async def test_it_is_asked_for_only_when_configured(self, platform: dict[str, Any]) -> None:
+        await self._bridge()
+        await self._bridge(stay_listening=True)
+        without, with_it = (json.loads(request.content) for request in platform["requests"])
+        assert "agent" not in without
+        assert with_it == {**without, "agent": "listen"}
+
+    async def test_the_model_is_told_it_is_still_there(self, platform: dict[str, Any]) -> None:
+        platform["reply"] = (200, {"status": "bridged", "agent": "listening"})
+        result = await self._bridge(stay_listening=True)
+        assert result["agent"] == "listening"
+        assert "still in the call" in result["message"]
+
+    @pytest.mark.parametrize("agent", ["left", None, 7])
+    async def test_a_platform_that_took_it_out_or_does_not_say_means_it_left(
+        self, platform: dict[str, Any], agent: Any
+    ) -> None:
+        platform["reply"] = (200, {"status": "bridged", "agent": agent})
+        result = await self._bridge(stay_listening=True)
+        assert "no longer in the call" in result["message"]
+
+    async def test_a_call_that_was_not_handed_over_reads_as_ever(self, platform: dict[str, Any]) -> None:
+        platform["reply"] = (200, {"status": "no_answer", "agent": "listening"})
+        assert "still with you" in (await self._bridge(stay_listening=True))["message"]
+
+
 def test_the_outcomes_after_which_the_agent_says_nothing_more() -> None:
     assert {status for status in module.OUTCOMES if handover_status({"status": status})} == {
         "bridged",

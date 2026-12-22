@@ -48,6 +48,8 @@ logger = structlog.get_logger("timbal.voice.recording")
 
 # libmp3lame's fixed frame size; used until the codec context reports one.
 _MP3_FRAME_SAMPLES = 1152
+#: See ``CallRecorder._person_lag_bytes``.
+_PERSON_LAG_SECS = 0.4
 
 
 @dataclass
@@ -101,6 +103,8 @@ class CallRecorder:
         self._mic_bytes = 0
         self._agent_bytes = 0
         self._samples_written = 0
+        # A person took the agent's side (``start_person``): live audio, which must not fall behind the clock.
+        self._person_live = False
         self._closed = False
         self._failed = False
         self._result: RecordingResult | None = None
@@ -198,6 +202,24 @@ class CallRecorder:
             return
         self._agent_bytes += len(chunk)
         self._agent_pending.extend(chunk)
+        if self._person_live and len(self._agent_pending) > self._person_lag_bytes:
+            # The caller's audio paused, or its clock is slower. Keep the newest, or their answers would drift
+            # further and further behind the questions.
+            excess = len(self._agent_pending) - self._person_lag_bytes // 2
+            del self._agent_pending[: excess - excess % 2]
+
+    def start_person(self) -> None:
+        """A person takes the agent's side of the recording: ``add_agent`` is now their voice, live.
+
+        What the agent still had queued was not heard and is dropped.
+        """
+        self._agent_pending.clear()
+        self._person_live = True
+
+    @property
+    def _person_lag_bytes(self) -> int:
+        """How far a person's audio may queue behind the caller's before it is trimmed: 400 ms."""
+        return int(self._sample_rate * _PERSON_LAG_SECS) * 2
 
     def drop_agent_tail(self, nbytes: int) -> int:
         """Barge-in: drop the last ``nbytes`` of queued agent audio (unheard).

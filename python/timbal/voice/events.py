@@ -17,7 +17,8 @@ class TranscriptEntry(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    role: Literal["user", "assistant"]
+    role: Literal["user", "assistant", "operator"]
+    """``operator``: the person the agent handed the call to, while it listened (``VoiceSession.listen``)."""
     text: str
     timestamp: float = Field(default_factory=time.time)
     filler: bool = False
