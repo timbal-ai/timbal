@@ -395,7 +395,7 @@ does not make concurrent calls queue for a lookup."""
 
 
 class _SyncDnsPool(concurrent.futures.ThreadPoolExecutor):
-    """The executor of every :func:`_request_sync` helper loop: at most ``max_workers`` threads, none idle.
+    """Daemon executor for synchronous requests and trace recovery at exit. No idle threads.
 
     The loops using it do not own it, so closing one neither stops it nor waits
     for it (``shutdown`` does nothing). A thread is started when there is work
@@ -489,9 +489,9 @@ if hasattr(os, "register_at_fork"):
 
 
 def _sync_helper_loop() -> asyncio.AbstractEventLoop:
-    """A stdlib event loop for one :func:`_request_sync` call, whatever loop policy the process installed."""
+    """A fresh stdlib loop that can close without waiting on DNS or trace compression."""
     loop = asyncio.ProactorEventLoop() if sys.platform == "win32" else asyncio.SelectorEventLoop()
-    loop.set_default_executor(_sync_dns)  # the loop's only use of an executor is getaddrinfo
+    loop.set_default_executor(_sync_dns)
     return loop
 
 

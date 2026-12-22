@@ -380,6 +380,47 @@ class _AgentTurn:
     send_name: str | None = None
     cut_record: dict | None = None  # The current partial answer, until steering settles it.
 
+    def model_system_prompt(self) -> str | SystemPrompt | None:
+        """Apply the media host's reply policy to this request, after any prompt refresh."""
+        prompt = self.system_prompt
+        # A local VoiceSession already composed the prompt.
+        if CURRENT_VOICE_SESSION.get() is not None:
+            return prompt
+        if getattr(self.run_context, "modality", None) != "voice":
+            return prompt
+        # A caller's call_context can contain a business field named reply_language.
+        # Only the media host's separate, per-turn setting controls the reply.
+        raw_policy = getattr(self.run_context, "voice_reply_language", None)
+        if raw_policy is None:
+            return prompt
+
+        # The host speaks a root agent's replies or a workflow's agent steps.
+        # A workflow called as a tool also has steps, so check the whole path.
+        if self.span.parent_call_id is not None:
+            from .workflow import Workflow
+
+            span = self.span
+            while span.parent_call_id is not None:
+                parent = self.run_context.parent_of(span)
+                if parent is None or not isinstance(parent.runnable, Workflow):
+                    return prompt
+                if parent.runnable._steps.get(span.runnable.name) is not span.runnable:
+                    return prompt
+                span = parent
+
+        from ..voice.language import parse_reply_language, with_reply_language
+
+        try:
+            policy = parse_reply_language(raw_policy)
+        except (TypeError, ValueError):
+            return prompt
+        if policy is None:
+            return prompt
+        language = None if policy == "follow" else policy
+        if isinstance(prompt, SystemPrompt):
+            return prompt.model_copy(update={"dynamic": with_reply_language(prompt.dynamic, language)})
+        return with_reply_language(prompt, language)
+
     async def select_tools(
         self, agent: "Agent", i: int, withhold: bool, paused: dict | None, builtins: BuiltinTools | None
     ) -> tuple[dict[str, Tool], list[Tool], list[str] | None, Collection[str] | None]:
@@ -2062,7 +2103,7 @@ If the file is relevant for the user query, USE the `read_skill` tool to get its
         stream = self._llm._stream(
             model=turn.llm_model,
             messages=messages,
-            system_prompt=turn.system_prompt,
+            system_prompt=turn.model_system_prompt(),
             tools=tools,
             output_model=self.output_model,
             **({"deferred_tools": deferred_tools} if deferred_tools else {}),

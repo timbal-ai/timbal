@@ -1002,7 +1002,8 @@ class TestShutdownFlush:
         assert seen == [("PATCH", CONFIG.host), ("GET", CONFIG.host)]
         assert get_run_context() is None  # restored after each request
 
-    def test_a_script_whose_loop_ended_mid_save_still_lands_at_exit(self, tmp_path):
+    @pytest.mark.parametrize("case", ["cancelled", "worker", "stalled_dns"])
+    def test_script_exit_retries_unsaved_traces_within_the_flush_deadline(self, tmp_path, case):
         import subprocess
         import sys
 
@@ -1010,7 +1011,7 @@ class TestShutdownFlush:
         script = tmp_path / "script.py"
         script.write_text(
             f"""
-import asyncio, json
+import asyncio, atexit, json, os, threading
 from types import SimpleNamespace
 from unittest.mock import patch
 from timbal.state.config import PlatformAuth, PlatformAuthType, PlatformConfig, PlatformSubject
@@ -1019,32 +1020,74 @@ from timbal.state.tracing.providers.platform import PlatformTracingProvider
 
 CONFIG = PlatformConfig(host="api.exit.test", auth=PlatformAuth(type=PlatformAuthType.BEARER, token="t"),
                         subject=PlatformSubject(org_id="1", app_id="2"))
-calls = []
+started = {{}}
+worker_started = threading.Event()
+
+if {case!r} == "stalled_dns":
+    os.environ["TIMBAL_TRACE_FLUSH_TIMEOUT_SECS"] = "0.2"
+    release = threading.Event()
+    atexit.register(release.set)  # runs after the provider's flush
+
+    def stalled_dns(*args, **kwargs):
+        print("lookup started", flush=True)
+        if not release.wait(5):
+            print("flush waited for DNS", flush=True)
+        return []
+
+    patch("socket.getaddrinfo", stalled_dns).start()
 
 async def request(method, path, content=None, **_):
-    calls.append(1)
-    if len(calls) == 1:
-        await asyncio.Event().wait()  # the first PATCH hangs; asyncio.run cancels it on the way out
+    name = json.loads(content)["trace"][0]["path"]
+    if name == "worker":
+        worker_started.set()
+        if threading.current_thread() is not threading.main_thread():
+            threading.main_thread().join(timeout=5)  # finish our own PATCH after the main thread exits
+    elif not started[name].is_set():
+        started[name].set()
+        await asyncio.Event().wait()  # asyncio.run cancels this PATCH on the way out
+    else:
+        # A fresh HTTPS connection needs the executor for hostname resolution, even at shutdown.
+        await asyncio.get_running_loop().getaddrinfo("localhost", 443)
     with open({str(log)!r}, "a") as f:
         f.write(content.decode() + "\\n")
     return SimpleNamespace(raise_for_status=lambda: None, headers={{}}, json=lambda: {{}})
 
 patch("timbal.platform.utils._request", request).start()
-provider = PlatformTracingProvider.configured(platform_config=CONFIG)
+provider = PlatformTracingProvider.configured(platform_config=CONFIG, durability="buffered")
 
-async def main():
+async def save(name):
     ctx = RunContext(tracing_provider=provider)
     ctx.platform_config = CONFIG
-    ctx._trace["r"] = {{"call_id": "r", "path": "a", "t0": 0, "t1": 1, "parent_call_id": None}}
-    asyncio.create_task(provider._store(ctx))
-    await asyncio.sleep(0.05)
+    ctx._trace["r"] = {{"call_id": "r", "path": name, "t0": 0, "t1": 1, "parent_call_id": None}}
+    await provider._store(ctx)
 
-asyncio.run(main())
+async def interrupted(name):
+    started[name] = asyncio.Event()
+    asyncio.create_task(save(name))
+    await started[name].wait()
+
+async def worker():
+    await save("worker")
+    await interrupted("late")  # a new run first saved after the main thread exited
+
+asyncio.run(interrupted("main"))
+if {case!r} == "worker":
+    threading.Thread(target=asyncio.run, args=(worker(),)).start()
+    assert worker_started.wait(timeout=5)
 """
         )
-        subprocess.run([sys.executable, str(script)], check=True, timeout=30)
-        lines = log.read_text().splitlines()
-        assert len(lines) == 1 and json.loads(lines[0])["trace"][0]["t1"] == 1
+        result = subprocess.run([sys.executable, str(script)], check=True, timeout=30, capture_output=True, text=True)
+        output = result.stdout + result.stderr
+        if case == "stalled_dns":
+            assert "lookup started" in output
+            assert "platform_trace_flush_incomplete" in output
+            assert "flush waited for DNS" not in output
+            assert not log.exists()
+            return
+        assert "platform_trace_flush_incomplete" not in output
+        roots = [json.loads(line)["trace"][0] for line in log.read_text().splitlines()]
+        assert sorted(root["path"] for root in roots) == (["late", "main", "worker"] if case == "worker" else ["main"])
+        assert all(root["t1"] == 1 for root in roots)
 
     def test_patch_reads_are_bounded_unless_configured(self, monkeypatch):
         monkeypatch.delenv("TIMBAL_HTTP_READ_TIMEOUT", raising=False)

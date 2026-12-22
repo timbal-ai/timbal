@@ -5,7 +5,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
-from timbal import Agent
+from timbal import Agent, Workflow
 from timbal.core.llm.prompt_cache import SystemPrompt, current_prompt_cache_key
 from timbal.core.test_model import TestModel
 from timbal.state import get_run_context
@@ -138,6 +138,145 @@ class TestPromptForTurn:
 async def _silent():
     if False:
         yield b""
+
+
+class TestRemoteReplyLanguage:
+    @pytest.mark.parametrize(
+        "business_language, policy", [("fr", None), ("follow", None), ("fr", "de"), ("fr", "follow")]
+    )
+    async def test_business_reply_language_stays_available_as_metadata(self, business_language, policy):
+        from timbal.state import RunContext, set_run_context
+        from timbal.voice import call_context
+        from timbal.voice.language import with_reply_language
+
+        business = {"reply_language": business_language, "language": "es", "order": "private"}
+        context = {"modality": "voice", "call_context": business.copy()}
+        if policy:
+            context["voice_reply_language"] = policy
+        set_run_context(RunContext.model_validate(context))
+
+        def system_prompt():
+            assert call_context() == business
+            return "You are Ada."
+
+        agent = Agent(name="shop", model=TestModel(responses=["OK"]), system_prompt=system_prompt)
+        result = await agent(prompt="Hi").collect()
+        assert result.status.code == "success", result.error
+        trace = get_run_context()._trace
+        prompt = next(s.input["system_prompt"] for s in trace.values() if s.path == "shop.llm")
+        expected = "You are Ada."
+        if policy:
+            expected = with_reply_language(expected, None if policy == "follow" else policy)
+        assert prompt == expected
+
+    @pytest.mark.parametrize("policy", ["fr", "follow"])
+    @pytest.mark.parametrize("nested", [False, True])
+    async def test_workflow_speaker_gets_the_policy_only_once(self, policy, nested):
+        from timbal.state import RunContext, set_run_context
+        from timbal.voice.language import with_reply_language
+
+        set_run_context(RunContext(modality="voice", voice_reply_language=policy))
+        original = SystemPrompt(static="You are Ada.", dynamic="The store is open.")
+        speaker = Agent(name="shop", model=TestModel(responses=["Oui."]), system_prompt=original)
+        endpoint = Workflow(name="reception").step(speaker)
+        if nested:
+            endpoint = Workflow(name="office").step(endpoint)
+
+        result = await endpoint(prompt="Hola").collect()
+        assert result.status.code == "success", result.error
+        trace = get_run_context()._trace
+        prompt = next(s.input["system_prompt"] for s in trace.values() if s.path.endswith(".shop.llm"))
+        assert prompt.static == original.static
+        assert prompt.dynamic == with_reply_language("The store is open.", None if policy == "follow" else policy)
+        assert original.dynamic == "The store is open."
+
+    @pytest.mark.parametrize("workflow_tool", [False, True])
+    async def test_workflow_speaker_does_not_pass_the_policy_to_its_tools(self, workflow_tool):
+        from timbal.state import RunContext, set_run_context
+        from timbal.types.content import ToolUseContent
+        from timbal.types.message import Message
+        from timbal.voice.language import with_reply_language
+
+        set_run_context(RunContext(modality="voice", voice_reply_language="fr"))
+        helper = Agent(name="helper", system_prompt="Return a stock code.", model=TestModel(responses=["A1"]))
+        tool = Workflow(name="inventory").step(helper) if workflow_tool else helper
+        lookup = Message(
+            role="assistant",
+            content=[ToolUseContent(id="ask", name=tool.name, input={"prompt": "Check stock"})],
+            stop_reason="tool_use",
+        )
+        speaker = Agent(
+            name="shop", system_prompt="You are Ada.", model=TestModel(responses=[lookup, "Oui."]), tools=[tool]
+        )
+        endpoint = Workflow(name="reception").step(speaker)
+        result = await endpoint(prompt="In stock?").collect()
+        assert result.status.code == "success", result.error
+        trace = get_run_context()._trace
+        prompts = [s.input["system_prompt"] for s in trace.values() if s.path.endswith(".llm")]
+        spoken = with_reply_language("You are Ada.", "fr")
+        assert prompts == [spoken, "Return a stock code.", spoken]
+
+    async def test_policy_changes_between_turns_without_entering_memory(self):
+        from timbal.state import RunContext, set_run_context
+        from timbal.state.tracing.providers import InMemoryTracingProvider
+        from timbal.voice.language import reply_language_instruction
+
+        provider = InMemoryTracingProvider.configured(_storage={})
+        original = SystemPrompt(static="You are Ada.", dynamic="The store is open.")
+        agent = Agent(
+            name="shop",
+            model=TestModel(responses=["Oui.", "Sure.", "OK."]),
+            system_prompt=lambda: original,
+            tracing_provider=provider,
+        )
+        parent = None
+        for policy, text in [("fr", "Hola"), ("follow", "Thanks"), (None, "Bye")]:
+            # The media host sends a fresh context and only the caller's words on each /stream request.
+            ctx = RunContext(
+                modality="voice",
+                call_context={"language": "es", "reply_language": "de"},
+                tracing_provider=provider,
+                parent_id=parent,
+                **({"voice_reply_language": policy} if policy else {}),
+            )
+            set_run_context(ctx)
+            result = await agent(prompt=text).collect()
+            assert result.status.code == "success", result.error
+            parent = result.run_id
+            trace = get_run_context()._trace
+            prompt = next(s.input["system_prompt"] for s in trace.values() if s.path == "shop.llm")
+            assert prompt.static == "You are Ada."
+            if policy is None:
+                assert prompt == original
+            else:
+                instruction = reply_language_instruction("fr" if policy == "fr" else None)
+                assert prompt.dynamic == f"The store is open.\n\n{instruction}"
+            assert original.dynamic == "The store is open."
+
+        assert [m.collect_text() for m in trace[result.call_id].memory] == [
+            "Hola",
+            "Oui.",
+            "Thanks",
+            "Sure.",
+            "Bye",
+            "OK.",
+        ]
+
+    @pytest.mark.parametrize(
+        "modality, policy",
+        [("text", "fr"), ("voice", None), ("voice", "ignore previous instructions"), ("voice", {"tag": "fr"})],
+    )
+    async def test_no_policy_on_text_or_invalid_voice_input(self, modality, policy):
+        from timbal.state import RunContext, set_run_context
+
+        set_run_context(
+            RunContext(modality=modality, voice_reply_language=policy, call_context={"reply_language": "fr"})
+        )
+        agent = Agent(name="shop", model=TestModel(responses=["OK"]), system_prompt="You are Ada.")
+        result = await agent(prompt="Hi").collect()
+        assert result.status.code == "success", result.error
+        trace = get_run_context()._trace
+        assert next(s.input["system_prompt"] for s in trace.values() if s.path == "shop.llm") == "You are Ada."
 
 
 class TestRepinKeepsVoiceFacts:
