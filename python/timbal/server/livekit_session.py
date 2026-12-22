@@ -905,6 +905,7 @@ async def _run_livekit_session(
             # A new track on the same line is still the same person.
             while True:
                 stream = rtc.AudioStream(await tracks.get(), sample_rate=sess.audio_input.sample_rate, num_channels=1)
+                yield b""  # it starts now (``VoiceSession.listen``)
                 async for chunk in audio_stream_to_pcm(stream):
                     yield chunk
 
@@ -1237,6 +1238,7 @@ async def _run_livekit_session(
         async def _mic_pcm() -> Any:
             # Stay open across caller blips: a rejoin publishes a new track and
             # we pick it up here instead of ending the session's audio_in.
+            rejoined = False
             while True:
                 remote = await mic_tracks.get()
                 stream_kwargs: dict[str, Any] = {"sample_rate": session.audio_input.sample_rate, "num_channels": 1}
@@ -1245,6 +1247,9 @@ async def _run_livekit_session(
                     # never produced an input transcript in the playground.
                     stream_kwargs["frame_size_ms"] = 100
                 stream = rtc.AudioStream(remote, **stream_kwargs)
+                if rejoined and not live:
+                    yield b""  # it starts now (``VoiceSession.listen``)
+                rejoined = True
                 async for chunk in audio_stream_to_pcm(stream):
                     yield chunk
 

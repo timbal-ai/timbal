@@ -156,7 +156,7 @@ class PersonListener:
         try:
             async for chunk in self._audio:
                 self._on_audio(chunk)
-                if self._feed is not None and not self._transcribed.is_set():
+                if chunk and self._feed is not None and not self._transcribed.is_set():
                     self._feed.feed(chunk)
         except Exception as e:  # noqa: BLE001 - the call goes on without this side
             logger.error("listening_audio_failed", error=str(e), exc_info=True)

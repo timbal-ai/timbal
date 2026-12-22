@@ -30,7 +30,7 @@ import fractions
 import json
 import time
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
 
@@ -60,46 +60,17 @@ class RecordingResult:
     duration_secs: float
 
 
-@dataclass
-class _Side:
-    """One person's audio on the call's timeline. Positions are bytes from its start."""
-
-    #: Audio in its place, not written yet. It ends at ``end``; what comes next is not decided.
-    placed: bytearray = field(default_factory=bytearray)
-    end: int = 0
-    #: What came since and is still in doubt, in stretches without a break, and where each began if it was not late.
-    held: list[bytearray] = field(default_factory=list)
-    began: list[int] = field(default_factory=list)
-    held_bytes: int = 0
-    heard_at: int = 0
-    #: How late it was running before what came was in doubt: small losses nobody waited for. Late audio only makes
-    #: up for the rest.
-    behind: int = 0
-    #: Nothing came for so long that it is given up on, for now.
-    gone: bool = False
-    #: The least that was missing, and when: since then it has not caught up any further.
-    least_missing: int = 0
-    steady_from: int = 0
-    catching_up: bool = False
-
-
 class LiveSides:
     """The live audio of two people, written side by side as they spoke.
 
-    Each side is put on the time of the call by itself, whatever the other one does. After a break, what comes is
-    either late, in a burst that makes up for it, or live, because the rest was never sent (the line dropped, the
-    person was gone). Which one is known only afterwards. Until then it is held, and with it what the other side said
-    meanwhile: a recording can wait. Nothing is dropped either way.
+    A stream of a call's audio has no holes: what the network loses is filled with silence before it gets here. It can
+    only come late, when this process was held up, and then all of it does. So a stream is written one chunk after the
+    other, and each side waits for the other's audio of the same moment. Where a stream starts is the one thing that
+    is not in the audio, and whoever starts it says so (:meth:`begin`).
     """
 
-    #: Audio that comes later than this after what came before it is in doubt. Less is the network's unevenness.
-    LAG_SECS = 0.4
-    #: Coming for this long without a break and without catching up: it is live, and what is missing was never sent.
-    STEADY_SECS = 1.0
-    #: How long a side that sends nothing holds up the other.
-    GONE_SECS = 10.0
-    #: The most that is held of a side that never stops catching up.
-    MOST_HELD_SECS = 60.0
+    #: How long one side's audio waits for the other's. Past it there is no stream there.
+    HOLD_SECS = 10.0
 
     def __init__(
         self,
@@ -110,117 +81,47 @@ class LiveSides:
     ) -> None:
         self._write = write
         self._clock = clock
-        self._bytes_per_sec = sample_rate * 2
-        self._lag, self._steady, self._gone, self._most_held = (
-            int(secs * self._bytes_per_sec)
-            for secs in (self.LAG_SECS, self.STEADY_SECS, self.GONE_SECS, self.MOST_HELD_SECS)
-        )
+        self._sample_rate = sample_rate
+        self._hold = int(sample_rate * self.HOLD_SECS) * 2
         self._began = clock()
-        # Nobody has said anything later than now. Audio that says otherwise (it comes faster than real time, or
-        # was given up on and came after all) moves now, for both sides.
-        self._ahead = 0
-        self._sides = (_Side(), _Side())
+        self._waiting = (bytearray(), bytearray())
+        # Where on the call each side's audio ends, in bytes.
+        self._ends = [0, 0]
 
     @property
     def waiting_bytes(self) -> int:
-        """Audio of either side not written yet."""
-        return sum(len(side.placed) + side.held_bytes for side in self._sides)
+        """Audio not written yet."""
+        return sum(map(len, self._waiting))
+
+    def begin(self, side: int) -> None:
+        """A stream of ``side`` (0 the caller, 1 the person) starts now. Until now there was nothing to hear."""
+        self._pad(side, int((self._clock() - self._began) * self._sample_rate) * 2)
 
     def add(self, side: int, chunk: bytes) -> None:
-        """``side``: 0 for the caller, 1 for the person. ``chunk``: whole samples, as they come."""
-        now = self._now()
-        it = self._sides[side]
-        if it.held or it.gone or now - it.end - len(chunk) > self._lag:
-            self._hold(it, chunk, now)
-        else:
-            self._place(it, chunk)
-            it.behind = max(0, now - it.end)
-        it.heard_at = max(now, it.end)
-        self._give_up_on(self._sides[1 - side], now)
-        self._write_placed()
+        """``chunk``: whole samples."""
+        self._waiting[side].extend(chunk)
+        self._ends[side] += len(chunk)
+        self._pad(1 - side, self._ends[side] - self._hold)
+        self._write_both()
 
     def finish(self) -> None:
-        """No more audio. What is held is written, over silence where the other side has none."""
-        for side in self._sides:
-            self._place_undecided(side)
-        end = max(side.end for side in self._sides)
-        for side in self._sides:
-            self._pad(side, end)
-        self._write_placed()
+        """No more audio. What is left is written, over silence where the other side has none."""
+        for side in (0, 1):
+            self._pad(side, max(self._ends))
+        self._write_both()
 
-    def _now(self) -> int:
-        """Where on the timeline this moment is."""
-        now = int((self._clock() - self._began) * self._bytes_per_sec) + self._ahead
-        return now - now % 2
+    def _pad(self, side: int, until: int) -> None:
+        missing = until - self._ends[side]
+        if missing > 0:
+            self._waiting[side].extend(b"\x00" * missing)
+            self._ends[side] = until
 
-    def _place(self, it: _Side, audio: bytes | bytearray) -> None:
-        it.placed.extend(audio)
-        it.end += len(audio)
-        self._ahead += max(0, it.end - self._now())
-
-    def _pad(self, it: _Side, until: int) -> None:
-        if until > it.end:
-            it.placed.extend(b"\x00" * (until - it.end))
-            it.end = until
-
-    def _hold(self, it: _Side, chunk: bytes, now: int) -> None:
-        """Keep ``chunk`` until it is known whether it is late or was said just now."""
-        before = it.began[-1] + len(it.held[-1]) if it.held else it.end
-        fresh = not it.held or now - len(chunk) - before > self._lag
-        if fresh and it.catching_up:
-            # What came before this break was late: it was making up for what is missing. What comes now is a
-            # question of its own.
-            self._place_held(it, late=True)
-            before = it.end
-        if fresh:
-            it.held.append(bytearray())
-            it.began.append(max(before, now - len(chunk)))
-        it.held[-1].extend(chunk)
-        it.held_bytes += len(chunk)
-        # It was all said by now: a burst ends here, whatever part of it was late.
-        floor = it.began[-2] + len(it.held[-2]) if len(it.held) > 1 else it.end
-        it.began[-1] = max(floor, min(it.began[-1], now - len(it.held[-1])))
-        missing = now - it.end - it.held_bytes
-        if missing <= min(it.behind, self._lag) + self._lag // 4:
-            self._place_held(it, late=True)
-            return
-        if fresh or missing < it.least_missing - self._lag // 8:
-            # A break, or it is catching up: more may be on its way.
-            it.least_missing, it.steady_from, it.catching_up = missing, now - len(chunk), not fresh
-        elif now - it.steady_from >= self._steady:
-            self._place_held(it, late=False)
-        if it.held_bytes >= self._most_held:
-            self._place_undecided(it)
-
-    def _place_undecided(self, it: _Side) -> None:
-        """There is no waiting to see. Audio that was making up for what is missing is late."""
-        self._place_held(it, late=it.catching_up)
-
-    def _place_held(self, it: _Side, *, late: bool) -> None:
-        """``late``: it all goes on from what came before. If not, each stretch goes where it came."""
-        held = list(zip(it.began, it.held, strict=True))
-        it.held, it.began, it.held_bytes, it.gone, it.catching_up = [], [], 0, False, False
-        if not late:
-            it.behind = 0
-        for began, audio in held:
-            if not late:
-                self._pad(it, began)
-            self._place(it, audio)
-
-    def _give_up_on(self, it: _Side, now: int) -> None:
-        """A side that has sent nothing for long is silent up to now, or nearly: it may be about to speak."""
-        if now - it.heard_at < self._gone:
-            return
-        self._place_undecided(it)
-        self._pad(it, now - self._lag)
-        it.gone = True
-
-    def _write_placed(self) -> None:
-        size = min(len(side.placed) for side in self._sides)
+    def _write_both(self) -> None:
+        size = min(map(len, self._waiting))
         if size:
-            caller, person = (bytes(side.placed[:size]) for side in self._sides)
-            for side in self._sides:
-                del side.placed[:size]
+            caller, person = (bytes(side[:size]) for side in self._waiting)
+            for side in self._waiting:
+                del side[:size]
             self._write(caller, person)
 
 
@@ -344,8 +245,15 @@ class CallRecorder:
     # -- Feed points -----------------------------------------------------------
 
     def add_mic(self, chunk: bytes) -> None:
-        """Caller audio: advances the call clock and drains the agent queue."""
-        if self._closed or self._failed or not chunk:
+        """Caller audio: advances the call clock and drains the agent queue.
+
+        Next to a person (:meth:`start_person`), an empty chunk says that a new stream starts now.
+        """
+        if self._closed or self._failed:
+            return
+        if not chunk:
+            if self._live is not None:
+                self._live.begin(0)
             return
         data = self._mic_rem + chunk
         usable = len(data) - (len(data) % 2)
@@ -364,8 +272,15 @@ class CallRecorder:
         self._write(data, agent)
 
     def add_agent(self, chunk: bytes) -> None:
-        """Agent TTS PCM: queued, drained in real time by the mic clock."""
-        if self._closed or self._failed or not chunk:
+        """Agent TTS PCM: queued, drained in real time by the mic clock.
+
+        After :meth:`start_person`, the person's audio. An empty chunk then says that a new stream starts now.
+        """
+        if self._closed or self._failed:
+            return
+        if not chunk:
+            if self._live is not None:
+                self._live.begin(1)
             return
         self._agent_bytes += len(chunk)
         if self._live is not None:

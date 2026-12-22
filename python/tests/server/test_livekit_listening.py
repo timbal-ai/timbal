@@ -132,7 +132,7 @@ async def test_it_listens_to_the_person_whose_line_had_already_joined(call: _Cal
 
     call.told_to_listen()
     await _settle()
-    assert call.session.heard == [b"operator"]
+    assert call.session.heard == [b"", b"operator"], "a stream, and what is in it"
     assert call.attributes == [{"timbal.agent_mode": "listening"}]
 
 
@@ -142,7 +142,7 @@ async def test_a_line_whose_audio_comes_late_or_again_is_still_theirs(call: _Cal
     call.joins(call.operator, b"one")
     call.joins(call.operator, b"two")
     await _settle()
-    assert call.session.heard == [b"one", b"two"]
+    assert call.session.heard == [b"", b"one", b"", b"two"], "two streams"
 
 
 @pytest.mark.parametrize(

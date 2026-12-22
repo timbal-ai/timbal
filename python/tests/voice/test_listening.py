@@ -534,248 +534,87 @@ async def test_the_recording_has_the_caller_left_and_the_person_right(tmp_path: 
 
 
 STEP = 640  # 20 ms at 16 kHz
+CALLER, PERSON = 0, 1
 
 
 def _said(step: int) -> bytes:
     return (step + 1).to_bytes(2, "little") * (STEP // 2)
 
 
-CALLER, PERSON = 0, 1
-Arrivals = dict[int, list[int]]  # at which step what was said arrives, by the step it was said in
-
-
-def _arrivals(steps: int, *stalls: tuple[range, str]) -> Arrivals:
-    """Someone talking all the time, and what becomes of what they say during each stall.
-
-    ``lost``; ``late``: at once after it; ``half``: the first half lost, the rest late; ``slow``: late, two packets for
-    each that is said, until it is made up for.
-    """
-    arrivals: Arrivals = {step: [step] for step in range(steps)}
-    for stall, how in stalls:
-        said = [step for step in stall for step in arrivals.pop(step, [])]
-        if how == "half":
-            said = said[len(said) // 2 :]
-        at = stall.stop
-        while how != "lost" and said and at < steps:
-            said += arrivals.pop(at, [])
-            now = 2 if how == "slow" else len(said)
-            arrivals[at], said = said[:now], said[now:]
-            at += 1
-    return arrivals
-
-
-def _lost(stalls: list[tuple[range, str]]) -> set[int]:
-    return {
-        step
-        for stall, how in stalls
-        for step in (
-            stall if how == "lost" else stall[: len(stall) - len(stall[len(stall) // 2 :])] if how == "half" else []
-        )
-    }
-
-
 class Timeline:
-    """What :class:`LiveSides` wrote of a call, 20 ms a step: ``written[side][n]`` was said in that step (-1: silence)."""
+    """Two people's streams, 20 ms a step. ``written[side][n]`` was said in that step (-1: silence).
 
-    def __init__(self, caller: Arrivals, person: Arrivals, *, jitter: random.Random | None = None) -> None:
-        self._audio = (bytearray(), bytearray())
-        self.most_waiting = 0
+    ``streams``: the steps each of a side's streams lasts. ``held_up``: steps during which this process does nothing,
+    and what comes meanwhile waits outside. That is all that happens to a stream on its way here: measured on LiveKit
+    with a sender that stopped, a server that froze and a receiver that did.
+    """
+
+    def __init__(self, caller: list[range], person: list[range], *, held_up: list[range] = []) -> None:  # noqa: B006
+        audio = (bytearray(), bytearray())
         now = 0.0
-        sides = LiveSides(16_000, self._write, clock=lambda: now)
-        for step in range(max(*caller, *person) + 1):
-            for side, arrivals in ((PERSON, person), (CALLER, caller)):
-                now = (step + 1) * 0.02 + (jitter.random() * 0.015 if jitter else 0.0)
-                for said in arrivals.get(step, []):
-                    sides.add(side, _said(said))
+
+        def write(*sides: bytes) -> None:
+            assert len(sides[0]) == len(sides[1])
+            for written, more in zip(audio, sides, strict=True):
+                written.extend(more)
+
+        sides = LiveSides(16_000, write, clock=lambda: now)
+        self.most_waiting = 0
+        outside: list[tuple[int, int]] = []
+        for step in range(max(stream.stop for stream in [*caller, *person])):
+            for side, streams in ((PERSON, person), (CALLER, caller)):
+                now = step * 0.02
+                if any(stream.start == step for stream in streams):
+                    sides.begin(side)
+                if any(step in stream for stream in streams):
+                    outside.append((side, step))
+            if any(step in stall for stall in held_up):
+                continue
+            for side, said in outside:
+                sides.add(side, _said(said))
+            outside.clear()
             self.most_waiting = max(self.most_waiting, sides.waiting_bytes)
+        for side, said in outside:
+            sides.add(side, _said(said))
         sides.finish()
         assert sides.waiting_bytes == 0
-        self.written = tuple(
-            # The middle of each step: where something was written is then right to half a step.
-            [int.from_bytes(audio[i : i + 2], "little") - 1 for i in range(STEP // 2, len(audio), STEP)]
-            for audio in self._audio
-        )
-
-    def _write(self, *sides: bytes) -> None:
-        assert len(sides[0]) == len(sides[1])
-        for audio, more in zip(self._audio, sides, strict=True):
-            audio.extend(more)
-
-    def heard(self, side: int) -> list[int]:
-        return [step for step in self.written[side] if step >= 0]
-
-    def moved(self, side: int) -> int:
-        """The most steps anything this side said was written away from when it was said."""
-        return max((abs(at - said) for at, said in enumerate(self.written[side]) if said >= 0), default=0)
+        self.written = [
+            [int.from_bytes(side[at : at + 2], "little") - 1 for at in range(0, len(side), STEP)] for side in audio
+        ]
 
 
-STALLS = [5, 30, 60, 150, 240, 480]  # from 100 ms to almost ten seconds
-
-
-@pytest.mark.parametrize("stall", STALLS)
-@pytest.mark.parametrize("side", [CALLER, PERSON], ids=["caller", "person"])
-def test_late_audio_goes_where_it_was_said(side: int, stall: int) -> None:
-    sides = [_arrivals(1000), _arrivals(1000)]
-    sides[side] = _arrivals(1000, (range(100, 100 + stall), "late"))
-    call = Timeline(*sides)
-    assert call.written == (list(range(1000)), list(range(1000)))
-
-
-@pytest.mark.parametrize("stall", [*STALLS[1:], 1200])
-@pytest.mark.parametrize("side", [CALLER, PERSON], ids=["caller", "person"])
-def test_audio_that_never_came_is_silence_where_it_is_missing(side: int, stall: int) -> None:
-    # What is said after the gap is beside what the other one said then, not beside what they said during it: in a
-    # mixed recording that would be two people talking over each other who never did.
-    gap = range(100, 100 + stall)
-    sides = [_arrivals(1500), _arrivals(1500)]
-    sides[side] = _arrivals(1500, (gap, "lost"))
-    call = Timeline(*sides)
-    assert call.written[side] == [-1 if step in gap else step for step in range(1500)]
-    assert call.written[1 - side] == list(range(1500))
-
-
-@pytest.mark.parametrize("stall", STALLS[1:])
-def test_a_burst_that_is_only_part_of_what_is_missing_goes_right_before_what_follows(stall: int) -> None:
-    # It cannot have been said after it came.
-    stalls = [(range(100, 100 + stall), "half")]
-    call = Timeline(_arrivals(1200, *stalls), _arrivals(1200))
-    assert call.written[CALLER] == [-1 if step in _lost(stalls) else step for step in range(1200)]
-
-
-def test_audio_that_catches_up_for_longer_than_is_held_stays_where_it_was_said(monkeypatch: pytest.MonkeyPatch) -> None:
-    # Written in parts, as it was said, long before it is made up for.
-    monkeypatch.setattr(LiveSides, "MOST_HELD_SECS", 2.0)
-    call = Timeline(_arrivals(1500, (range(100, 500), "slow")), _arrivals(1500))
-    assert call.written == (list(range(1500)), list(range(1500)))
-    assert call.most_waiting < 13 * 32_000
-
-
-@pytest.mark.parametrize("most_held", [1.0, 2.0, 60.0])
-@pytest.mark.parametrize("then", ["goes on", "is live, the rest lost", "is live for a moment, the rest lost"])
-def test_a_break_while_catching_up_moves_nothing(monkeypatch: pytest.MonkeyPatch, then: str, most_held: float) -> None:
-    monkeypatch.setattr(LiveSides, "MOST_HELD_SECS", most_held)
-    # Six seconds stuck. A second and a half of making up for it, two packets for each said, and then a break.
-    caller: Arrivals = {}
-    waiting: list[int] = []
-    for step in range(1500):
-        waiting.append(step)
-        if 100 <= step < 400 or 475 <= step < 535:
-            continue
-        if step >= 535 and then != "goes on":
-            waiting = [step] if step < 560 or "moment" not in then else []
-        caller[step], waiting = waiting[:2], waiting[2:]
-    call = Timeline(caller, _arrivals(1500))
-    assert call.heard(CALLER) == [step for at in sorted(caller) for step in caller[at]]
-    assert (call.moved(CALLER), call.moved(PERSON)) == (0, 0)
-
-
-def test_someone_who_drops_for_good_while_catching_up_is_where_they_said_it() -> None:
-    caller = _arrivals(600, (range(100, 400), "slow"))
-    call = Timeline({step: said for step, said in caller.items() if step < 500}, _arrivals(1600))
-    heard = call.heard(CALLER)
-    assert heard == list(range(len(heard))) and len(heard) > 250
-    assert (call.moved(CALLER), call.moved(PERSON)) == (0, 0)
-
-
-def test_a_call_that_ends_while_someone_catches_up_has_it_all_in_its_place() -> None:
-    call = Timeline(_arrivals(1000, (range(400, 750), "slow")), _arrivals(1000))
-    heard = call.heard(CALLER)
-    assert heard == list(range(len(heard))) and len(heard) > 800
-    assert (call.moved(CALLER), call.moved(PERSON)) == (0, 0)
-
-
-@pytest.mark.parametrize("other", ["late", "lost", "half", "slow"])
-@pytest.mark.parametrize("how", ["late", "lost", "half", "slow"])
-def test_what_one_side_goes_through_does_not_move_the_other(how: str, other: str) -> None:
-    # The two stall at overlapping times, each in its own way.
-    caller = _arrivals(900, (range(100, 200), how))
-    person = _arrivals(900, (range(150, 330), other))
-    call = Timeline(caller, person)
-    assert (call.moved(CALLER), call.moved(PERSON)) == (0, 0)
-
-
-def test_when_everything_stops_and_comes_at_once_it_is_all_in_its_place() -> None:
-    # The process itself was held up: both sides wait outside, and neither is a clock for the other.
-    stall = (range(200, 350), "late")
-    call = Timeline(_arrivals(800, stall), _arrivals(800, stall))
-    assert call.written == (list(range(800)), list(range(800)))
-
-
-def test_a_burst_that_comes_after_a_lone_packet_is_still_late_audio() -> None:
-    caller = _arrivals(600, (range(100, 260), "late"))
-    caller[160] = [caller[260].pop(0)]
-    assert Timeline(caller, _arrivals(600)).written[CALLER] == list(range(600))
-
-
-@pytest.mark.parametrize("end", [340, 1200], ids=["as the call ends", "and is gone for good"])
-def test_what_someone_says_who_comes_back_briefly_is_where_they_said_it(end: int) -> None:
-    caller = _arrivals(end, (range(100, 300), "lost"), (range(340, end), "lost"))
-    call = Timeline(caller, _arrivals(end))
-    assert call.heard(CALLER) == [*range(100), *range(300, 340)] and call.moved(CALLER) == 0
-
-
-@pytest.mark.parametrize("stuck", [100, 450])
-def test_audio_that_catches_up_slowly_is_late_however_long_it_takes(stuck: int) -> None:
-    # Three packets for every two that are said, until it is made up for: up to eighteen seconds after nine.
-    caller: Arrivals = {}
-    waiting: list[int] = []
-    for step in range(2500):
-        waiting.append(step)
-        sent = 0 if 100 <= step < 100 + stuck else 1 + step % 2
-        caller[step] = [waiting.pop(0) for _ in range(min(sent, len(waiting)))]
-    call = Timeline(caller, _arrivals(2500))
-    assert call.written[CALLER] == list(range(2500))
-
-
-def test_a_side_that_is_always_late_is_that_much_off_and_no_more() -> None:
-    # Nothing in the audio says how late it is. It does not move again, and the call gets no longer.
-    caller = {step + 50: [step] for step in range(3000)}
-    call = Timeline(caller, _arrivals(3050))
-    assert {at - said for at, said in enumerate(call.written[CALLER]) if said >= 0} == {50}
-    assert len(call.written[CALLER]) == 3050
-
-
-def test_small_gaps_do_not_add_up() -> None:
-    # 100 ms lost every second. None is worth waiting for, and together they would put a side seconds behind.
-    lost = [(range(step, step + 5), "lost") for step in range(45, 3000, 50)]
-    call = Timeline(_arrivals(3000, *lost), _arrivals(3000))
-    assert call.moved(CALLER) <= 25 and call.moved(PERSON) == 0
-
-
-def test_someone_who_is_gone_does_not_hold_back_the_other() -> None:
-    call = Timeline(_arrivals(3000, (range(1, 3000), "lost")), _arrivals(3000))
-    assert call.written[PERSON] == list(range(3000))
-    assert call.most_waiting <= 10.5 * 32_000
-
-
-def test_what_comes_after_it_was_given_up_on_is_kept_and_the_two_stay_together() -> None:
-    # Twelve seconds late: longer than anyone waits. There is no place left for it, so the call gets longer.
-    call = Timeline(_arrivals(2000, (range(100, 700), "late")), _arrivals(2000))
-    assert call.heard(CALLER) == list(range(2000)) and call.heard(PERSON) == list(range(2000))
-    together = [abs(a - b) for a, b in zip(*call.written, strict=True) if a >= 1000 and b >= 1000]
-    assert max(together) <= 25
-
-
-@pytest.mark.parametrize("seed", range(150))
-def test_whatever_happens_to_a_call_what_was_said_is_near_when_it_was_said(seed: int) -> None:
+@pytest.mark.parametrize("seed", range(40))
+def test_everything_is_written_when_it_was_said(seed: int) -> None:
+    # Lines that drop and come back, on either side, and a process that is held up at any time.
     rng = random.Random(seed)
-    steps = 2500
 
-    def side() -> tuple[Arrivals, set[int]]:
-        stalls, at = [], rng.randint(20, 300)
-        while at < steps - 1000:
-            stall, how = range(at, at + rng.randint(1, 450)), rng.choice(["late", "lost", "half", "slow"])
-            stalls.append((stall, how))
-            # Long enough to tell one from the next. They overlap the other side's at random.
-            at = stall.stop + (len(stall) if how == "slow" else 0) + rng.randint(130, 600)
-        return _arrivals(steps, *stalls), _lost(stalls)
+    def some(most: int, apart: int) -> list[range]:
+        spans, at = [], rng.randint(0, 100)
+        while at < 2000:
+            spans.append(range(at, min(2000, at + rng.randint(1, most))))
+            at = spans[-1].stop + rng.randint(1, apart)
+        return spans
 
-    (caller, caller_lost), (person, person_lost) = side(), side()
-    call = Timeline(caller, person, jitter=rng)
-    for which, lost in ((CALLER, caller_lost), (PERSON, person_lost)):
-        assert call.heard(which) == [step for step in range(steps) if step not in lost]
-        assert call.moved(which) <= 25, "half a second"
-    assert abs(len(call.written[CALLER]) - steps) <= 25
+    # A stream cannot be started while the process is held up.
+    held_up = some(400, 300)
+    starts = {step for stall in held_up for step in stall}
+    caller, person = ([s for s in some(900, 400) if s.start not in starts] for _ in range(2))
+    caller, person = caller or [range(2000)], person or [range(2000)]
+    call = Timeline(caller, person, held_up=held_up)
+    end = max(stream.stop for stream in [*caller, *person])
+    for side, streams in ((CALLER, caller), (PERSON, person)):
+        said = {step for stream in streams for step in stream}
+        assert call.written[side] == [step if step in said else -1 for step in range(end)]
+
+
+@pytest.mark.parametrize("gone", [CALLER, PERSON], ids=["caller", "person"])
+def test_a_side_with_no_stream_does_not_hold_back_the_other(gone: int) -> None:
+    streams = [[range(3000)], [range(3000)]]
+    streams[gone] = [range(50), range(2900, 3000)]
+    call = Timeline(*streams)
+    assert call.written[1 - gone] == list(range(3000))
+    assert call.written[gone] == [step if step < 50 or step >= 2900 else -1 for step in range(3000)]
+    assert call.most_waiting <= 10.1 * 32_000
 
 
 def test_the_recorder_writes_what_the_agent_had_left_to_say_for_nobody(tmp_path: Path) -> None:

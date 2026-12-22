@@ -2708,7 +2708,8 @@ class VoiceSession:
     def listen(self, audio: AsyncIterable[bytes]) -> None:
         """Stay in a call that was handed to a person, silent, until :meth:`finish_listening`.
 
-        ``audio`` is that person's voice, PCM16 mono at ``audio_input.sample_rate``. From here on the agent is not
+        ``audio`` is that person's voice, PCM16 mono at ``audio_input.sample_rate``, without holes. An empty chunk
+        says that a new stream starts there, after nothing was heard: it keeps the recording in time. From here on the agent is not
         heard and nobody's words open a turn: what the caller and the person say is recorded and transcribed
         (``user`` and ``operator``). The turn that handed the call over goes on as text, tools included, and
         :meth:`notify` still starts one.
@@ -4845,6 +4846,11 @@ class VoiceSession:
                     self._input_audio_chunks.append(chunk)
                 if self._listened_mic is not None and self._listened_mic.ended:
                     # The person hung up, and the caller stays until the room is closed. The call is over.
+                    continue
+                if not chunk:
+                    # A new stream of the caller's: only a recording of two people has to know.
+                    if self._recorder is not None:
+                        self._recorder.add_mic(chunk)
                     continue
                 if self._recorder is not None:
                     self._recorder.add_mic(chunk)
