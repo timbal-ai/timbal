@@ -314,6 +314,10 @@ async def _compress(body: bytes | HistorySnapshot, compress: Callable[[bytes], b
 
 
 async def _gzip(body: bytes | HistorySnapshot, level: int) -> bytes:
+    if isinstance(body, bytes):
+        if len(body) <= _GZIP_INLINE_MAX:
+            return gzip.compress(body, compresslevel=level)
+        return await asyncio.to_thread(gzip.compress, body, level)
     return await _compress(body, functools.partial(gzip.compress, compresslevel=level))
 
 
