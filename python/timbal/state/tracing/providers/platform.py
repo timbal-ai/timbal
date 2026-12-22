@@ -949,10 +949,10 @@ class PlatformTracingProvider(TracingProvider):
             return None  # _run_path does not know the run (a registry miss): not stored here, as a 404
         key = cls._recent_key(platform_config, run_path)
         previous = run_context.__dict__.pop("_session_snapshot", None) if purpose == "history" else None
-        # A burst of cache hits can block a provider socket between selection
-        # and its first write. Yield before looking up pending saves so a
-        # queued reader still observes a newer snapshot.
-        if key in PlatformTracingProvider._recent:
+        # Pace cache decodes before checking pending saves so readers see updates.
+        # The immediate history read already took a slot for its session decode.
+        # Queueing it twice would hold a full parsed trace behind other readers.
+        if previous is None and key in PlatformTracingProvider._recent:
             pool = _SERVER_TRACE_POOLS.get(asyncio.get_running_loop())
             if pool is not None:
                 await pool.cache_reads.acquire()
@@ -1288,7 +1288,7 @@ class PlatformTracingProvider(TracingProvider):
             payload = {"parent_id": run_context.parent_id, "trace": _shrink(trace) if shrink else trace}
             if rev is not None:
                 payload["rev"] = rev
-            body = cache_body = _encode(payload)
+            body = _encode(payload)
             sent = {}
         saves = PlatformTracingProvider._saving.setdefault(key, _Saves())
         saves.pending[snapshot] = asyncio.get_running_loop().create_future()
@@ -1303,15 +1303,19 @@ class PlatformTracingProvider(TracingProvider):
         encoding = None if plain else cls._encoding(caps, allow_zstd)
         if encoding:
             headers["Content-Encoding"] = encoding
+        body_size = len(body)
         try:
-            wire = await _compress(body, encoding) if encoding else body
+            if encoding:
+                # The full-trace cache uses the wire bytes. Release the plain JSON
+                # before waiting for a connection and the platform acknowledgement.
+                body = await _compress(body, encoding)
             with _pooled(), _as_run(run_context):
                 res = await _request(
                     method="PATCH",
                     path=run_path,
                     platform_config=platform_config,
                     headers=headers,
-                    content=wire,
+                    content=body,
                     timeout=cls._patch_timeout(),
                 )
             res.raise_for_status()
@@ -1324,7 +1328,7 @@ class PlatformTracingProvider(TracingProvider):
                 oversized[key] = None
                 while len(oversized) > _DELTA_RUNS_MAX:
                     oversized.popitem(last=False)
-                logger.warning("platform_trace_too_large", run_id=run_context.id, bytes=len(body))
+                logger.warning("platform_trace_too_large", run_id=run_context.id, bytes=body_size)
                 await cls._save(run_context, plain=plain, resend=resend, allow_zstd=allow_zstd)
                 return
             if not (delta or encoding) or getattr(e, "status_code", None) not in (400, 415, 422):
@@ -1396,7 +1400,7 @@ class PlatformTracingProvider(TracingProvider):
         if delta:
             cls._remember(key, snapshot, cache_body)
         else:
-            cls._remember(key, snapshot, wire, encoding)
+            cls._remember(key, snapshot, body, encoding)
 
     @classmethod
     def _delta_body(

@@ -96,19 +96,26 @@ async def test_cached_reads_yield_and_recheck_the_snapshot_after_waiting(monkeyp
     assert not pool.cache_reads.locked()
 
 
-async def test_only_the_immediate_history_read_can_reuse_a_session_decode():
+async def test_only_the_immediate_history_read_can_reuse_a_session_decode(monkeypatch):
+    from timbal.platform._http_session import _ServerTraceSession
     from timbal.state.tracing.providers import platform
 
+    pool = _ServerTraceSession()
+    monkeypatch.setitem(platform._SERVER_TRACE_POOLS, asyncio.get_running_loop(), pool)
     ctx = _context(parent_id="parent")
     key = Provider._recent_key(CONFIG, Provider._run_path(CONFIG, "parent"))
     _remember(key, _body(status={"code": "success"}, output={"value": 1}))
-    with patch.object(platform, "from_json", wraps=platform.from_json) as decode:
+    with (
+        patch.object(platform, "from_json", wraps=platform.from_json) as decode,
+        patch.object(pool.cache_reads, "acquire", wraps=pool.cache_reads.acquire) as acquire,
+    ):
         assert await ctx.get_session() == {}
         history = await ctx._get_parent_trace()
-        assert decode.call_count == 1
+        # A second queue wait would hold the whole parsed trace behind other conversations.
+        assert decode.call_count == acquire.await_count == 1
         history["c1"].output["value"] = 2
         assert (await ctx._get_parent_trace())["c1"].output == {"value": 1}
-        assert decode.call_count == 2
+        assert decode.call_count == acquire.await_count == 2
 
 
 @pytest.mark.parametrize("change", ["new_save", "new_token", "expired", "next_tick"])

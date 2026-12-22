@@ -10,6 +10,7 @@ import gzip
 import json
 import threading
 import time
+import weakref
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -1263,6 +1264,31 @@ class TestTransientFailures:
         with patch("timbal.platform.utils._request", server.request):
             await provider._store(ctx)
         assert [s["seq"] for s in server.patches[-1]["body"]["spans"]] == [1]
+
+    async def test_compressed_upload_releases_plain_json_before_the_request(self, monkeypatch):
+        server = FakePlatform()
+        PlatformTracingProvider._host_caps(CONFIG.host).gzip = True
+        _, provider = tool_loop(1)
+        ctx = self.context(provider)
+        encode = platform_module._encode
+        original = None
+
+        def track(payload):
+            nonlocal original
+            # A memoryview is a weak-referenceable buffer, unlike bytes.
+            body = memoryview(encode(payload))
+            original = weakref.ref(body)
+            return body
+
+        async def request(**kwargs):
+            assert original is not None and original() is None
+            return await server.request(**kwargs)
+
+        monkeypatch.setattr(platform_module, "_encode", track)
+        monkeypatch.setattr("timbal.platform.utils._request", request)
+        await provider._store(ctx)
+        assert server.patches[-1]["gzip"]
+        assert provider._recall(provider._target(ctx)[2]).model_dump() == ctx._trace.model_dump()
 
     async def test_large_bodies_compress_off_the_event_loop(self, monkeypatch):
         loop_thread = threading.get_ident()
