@@ -69,7 +69,7 @@ async def test_a_caller_scoped_session_is_kept(clients):
 
 
 async def test_history_preparations_return_capacity_on_the_next_turn():
-    provider = PlatformTracingProvider.configured(deduplicate_history=True)
+    provider = PlatformTracingProvider.configured(deduplicate_history=True, pace_buffered_saves=True)
     loop = asyncio.get_running_loop()
     try:
         async with _http_session.platform_http_session(share_trace_pool=True):
@@ -99,6 +99,7 @@ async def test_barrier_can_overtake_a_queued_history_preparation(monkeypatch, sh
     class Provider(PlatformTracingProvider):
         durability = "buffered"
         deduplicate_history = True
+        pace_buffered_saves = True
 
         @classmethod
         async def put(cls, run_context):
@@ -134,6 +135,7 @@ async def test_history_preparation_does_not_delay_a_retry(monkeypatch):
     class Provider(PlatformTracingProvider):
         durability = "buffered"
         deduplicate_history = True
+        pace_buffered_saves = True
         flush_interval_s = 0
 
         @classmethod
@@ -162,13 +164,15 @@ async def test_history_preparation_is_local_to_opted_in_server_jobs(monkeypatch)
         async def acquire(self):
             pytest.fail("unrelated caller used the server preparation queue")
 
-    provider = PlatformTracingProvider.configured(deduplicate_history=True)
+    provider = PlatformTracingProvider.configured(deduplicate_history=True, pace_buffered_saves=True)
     try:
         async with _http_session.platform_http_session(share_trace_pool=True):
             with platform_module._pooled():
                 session = platform_module._SERVER_TRACE_POOLS[asyncio.get_running_loop()]
             monkeypatch.setattr(session, "preparations", Unexpected())
             await PlatformTracingProvider._before_buffered_save()
+            await PlatformTracingProvider.configured(deduplicate_history=True)._before_buffered_save()
+            await PlatformTracingProvider.configured(pace_buffered_saves=True)._before_buffered_save()
         async with _http_session.platform_http_session():
             await provider._before_buffered_save()
         await provider._before_buffered_save()

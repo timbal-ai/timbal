@@ -619,6 +619,12 @@ class PlatformTracingProvider(TracingProvider):
     prefer Zstandard for uploads to endpoints advertising it, unless compress is explicitly set.
     No change to platform storage, decompressed size limits, or when checkpoints are taken."""
 
+    pace_buffered_saves: bool = False
+    """Experimental. With deduplicate_history=True in the HTTP server, spread bursts of buffered
+    trace preparation across event loop turns. Explicit barriers bypass this queue. A pending
+    intermediate checkpoint can land later or be covered by the final save. This may increase trace
+    connection churn and idle memory under load."""
+
     gzip_level: int = 5
     """Compression level for gzipped snapshots, from 0 to 9. Lower levels favor CPU time over
     upload size. This setting leaves the endpoint negotiation and plain JSON fallback unchanged."""
@@ -1084,7 +1090,7 @@ class PlatformTracingProvider(TracingProvider):
     @classmethod
     async def _before_buffered_save(cls) -> None:
         """Give incoming requests a turn between bursts of synchronous history encoding."""
-        if not cls.deduplicate_history or PlatformTracingProvider._closing:
+        if not cls.pace_buffered_saves or not cls.deduplicate_history or PlatformTracingProvider._closing:
             return
         from ....platform._http_session import _SESSION
 
