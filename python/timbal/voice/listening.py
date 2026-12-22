@@ -54,6 +54,47 @@ async def settle_transcriber(stt: SpeechToText, config: AudioInputConfig) -> Non
         logger.debug("listening_settle_failed", error=str(e))
 
 
+class TranscriberFeed:
+    """One side's audio on its way to its transcriber, through a queue.
+
+    The transcriber may take its time with a push. Audio that has arrived is not left waiting for it to be read, so
+    none of it is missed when the call ends, and pushes never overlap.
+    """
+
+    def __init__(self, stt: SpeechToText, config: AudioInputConfig) -> None:
+        self._stt = stt
+        self._config = config
+        self._chunks: asyncio.Queue[bytes | None] = asyncio.Queue()
+        self._backlog = 0
+        self._backlog_max = int(_BACKLOG_SECS * config.sample_rate * 2)
+        self._behind = False
+        self.ended = False
+
+    def feed(self, chunk: bytes) -> None:
+        if self.ended:
+            return
+        if self._backlog + len(chunk) > self._backlog_max:
+            if not self._behind:
+                logger.warning("listening_transcriber_behind", backlog_secs=_BACKLOG_SECS)
+            self._behind = True
+            return
+        self._backlog += len(chunk)
+        self._chunks.put_nowait(chunk)
+
+    def end(self) -> None:
+        """No more audio. What was fed is still pushed, and then the last words are asked for."""
+        if not self.ended:
+            self.ended = True
+            self._chunks.put_nowait(None)
+
+    async def pump(self) -> None:
+        """Push until :meth:`end`, then settle. The one place that pushes to the transcriber."""
+        while (chunk := await self._chunks.get()) is not None:
+            self._backlog -= len(chunk)
+            await self._stt.push_audio(chunk)
+        await settle_transcriber(self._stt, self._config)
+
+
 class PersonListener:
     """One person's audio: to the recording as it arrives, and through a transcriber to ``on_text``.
 
@@ -73,13 +114,10 @@ class PersonListener:
         self._audio = audio
         self._config = config
         self._stt = stt
+        self._feed = TranscriberFeed(stt, config) if stt is not None else None
         self._on_audio = on_audio
         self._on_text = on_text
         self._on_usage = on_usage
-        self._chunks: asyncio.Queue[bytes | None] = asyncio.Queue()
-        self._backlog = 0
-        self._backlog_max = int(_BACKLOG_SECS * config.sample_rate * 2)
-        self._skipped = 0
         self._tasks: list[asyncio.Task[None]] = []
         self._forwarding: asyncio.Task[None] | None = None
         self._transcribed = asyncio.Event()
@@ -87,21 +125,22 @@ class PersonListener:
     def start(self) -> None:
         self._forwarding = asyncio.create_task(self._forward(), name="voice-listen-audio")
         self._tasks.append(self._forwarding)
-        if self._stt is not None:
-            self._tasks.append(asyncio.create_task(self._transcribe(self._stt), name="voice-listen-stt"))
+        if self._stt is not None and self._feed is not None:
+            self._tasks.append(asyncio.create_task(self._transcribe(self._stt, self._feed), name="voice-listen-stt"))
         else:
             self._transcribed.set()
 
     async def finish(self) -> None:
         """The call is over: take the audio on its way, wait for the last words, then let go of everything.
 
-        Audio stops before the end marker goes in, so whatever was recorded was also given to the transcriber.
+        Audio stops before the feed is ended, so whatever was recorded was also given to the transcriber.
         """
         if self._forwarding is not None:
             await asyncio.wait({self._forwarding}, timeout=DRAIN_SECS)
             self._forwarding.cancel()
             await asyncio.wait({self._forwarding})
-        self._chunks.put_nowait(None)
+        if self._feed is not None:
+            self._feed.end()
         with contextlib.suppress(TimeoutError):
             async with asyncio.timeout(_LAST_WORDS_SECS):
                 await self._transcribed.wait()
@@ -117,29 +156,19 @@ class PersonListener:
         try:
             async for chunk in self._audio:
                 self._on_audio(chunk)
-                if self._stt is None or self._transcribed.is_set():
-                    continue
-                if self._backlog + len(chunk) > self._backlog_max:
-                    if not self._skipped:
-                        logger.warning("listening_transcriber_behind", backlog_secs=_BACKLOG_SECS)
-                    self._skipped += len(chunk)
-                    continue
-                self._backlog += len(chunk)
-                self._chunks.put_nowait(chunk)
+                if self._feed is not None and not self._transcribed.is_set():
+                    self._feed.feed(chunk)
         except Exception as e:  # noqa: BLE001 - the call goes on without this side
             logger.error("listening_audio_failed", error=str(e), exc_info=True)
 
-    async def _transcribe(self, stt: SpeechToText) -> None:
+    async def _transcribe(self, stt: SpeechToText, feed: TranscriberFeed) -> None:
         reader: asyncio.Task[None] | None = None
         try:
             if self._on_usage is not None:
                 stt.add_usage_listener(self._on_usage)
             await stt.connect(self._config)
             reader = asyncio.create_task(self._read(stt), name="voice-listen-read")
-            while (chunk := await self._chunks.get()) is not None:
-                self._backlog -= len(chunk)
-                await stt.push_audio(chunk)
-            await settle_transcriber(stt, self._config)
+            await feed.pump()
             # Its last words come through the reader, for as long as `finish` waits.
             await asyncio.wait({reader})
         except Exception as e:  # noqa: BLE001 - the recording goes on

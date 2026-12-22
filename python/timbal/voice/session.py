@@ -147,7 +147,7 @@ from .language import (
     resolve_reply_language,
     with_reply_language,
 )
-from .listening import DRAIN_SECS, LISTENING, SETTLE_SECS, PersonListener, ended_note, settle_transcriber
+from .listening import DRAIN_SECS, LISTENING, SETTLE_SECS, PersonListener, TranscriberFeed, ended_note
 from .metrics import TurnMetrics, TurnMetricsEvent
 from .mic_activity import MicActivity
 from .playback import BufferedPlaybackTracker, PlaybackTracker, map_played_bytes_to_text
@@ -2235,9 +2235,9 @@ class VoiceSession:
         self._listening_ends = False
         #: The caller has words their transcriber has not settled yet, while the session listens.
         self._listened_partial = False
-        # One push at a time to the caller's transcriber while the session listens, and none once their audio is over.
-        self._listened_mic = asyncio.Lock()
-        self._listened_mic_over = False
+        # The caller's audio to their transcriber while the session listens, and the task that pushes it.
+        self._listened_mic: TranscriberFeed | None = None
+        self._listened_mic_task: asyncio.Task[None] | None = None
         # The ready-made lines said this call, each once, by when it was last
         # said (oldest first), so the next turn picks one said long ago.
         self._filler_phrases_said: list[str] = []
@@ -2751,6 +2751,10 @@ class VoiceSession:
             on_usage=self._event_queue.put_nowait,
         )
         self._person.start()
+        self._listened_mic = TranscriberFeed(self.stt, self.audio_input)
+        self._listened_mic_task = self._spawn_session_task(
+            self._transcribe_listened_mic(self._listened_mic), name="voice-listen-mic"
+        )
         self._watch_for_event_turns()
         logger.info("voice_listening", transcribed=stt is not None)
 
@@ -2804,15 +2808,21 @@ class VoiceSession:
         finally:
             await self.close()
 
+    async def _transcribe_listened_mic(self, feed: TranscriberFeed) -> None:
+        try:
+            await feed.pump()
+        except Exception as e:  # noqa: BLE001 - the recording, and the person's words, go on
+            logger.error("listening_caller_transcriber_failed", error=str(e), exc_info=True)
+
     async def _settle_caller_words(self) -> None:
         """The caller's last words: their transcriber may only settle them on a pause it will not hear.
 
-        They may still be on the line, when the person hung up first: their audio stops going in before the pause does.
+        They may still be on the line, when the person hung up first: their audio ends here, before that pause.
         """
         await asyncio.sleep(DRAIN_SECS)
-        async with self._listened_mic:
-            self._listened_mic_over = True
-            await settle_transcriber(self.stt, self.audio_input)
+        if self._listened_mic is not None and self._listened_mic_task is not None:
+            self._listened_mic.end()
+            await asyncio.wait({self._listened_mic_task})
         deadline = time.monotonic() + 1.0
         while self._listened_partial and time.monotonic() < deadline:
             await asyncio.sleep(0.05)
@@ -4833,13 +4843,14 @@ class VoiceSession:
             async for chunk in audio_in:
                 if self._record_audio:
                     self._input_audio_chunks.append(chunk)
+                if self._listened_mic is not None and self._listened_mic.ended:
+                    # The person hung up, and the caller stays until the room is closed. The call is over.
+                    continue
                 if self._recorder is not None:
                     self._recorder.add_mic(chunk)
-                if self.listening:
+                if self._listened_mic is not None:
                     # No turns to detect: only the words.
-                    async with self._listened_mic:
-                        if not self._listened_mic_over:
-                            await self.stt.push_audio(chunk)
+                    self._listened_mic.feed(chunk)
                     continue
                 self.turn_detector.push_audio(chunk)
                 if self._mic_activity is not None:
@@ -10710,6 +10721,8 @@ class VoiceSession:
             cleanup.push_async_callback(self.turn_detector.close)
             if self._person is not None:
                 cleanup.push_async_callback(self._person.aclose)
+            if self._listened_mic_task is not None:
+                self._listened_mic_task.cancel()
             cleanup.push_async_callback(self.tts.close)
             cleanup.push_async_callback(self.stt.close)
             cleanup.push_async_callback(self._cancel_current_turn)

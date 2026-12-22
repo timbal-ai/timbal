@@ -203,10 +203,13 @@ class CallRecorder:
         self._agent_bytes += len(chunk)
         self._agent_pending.extend(chunk)
         if self._person_live and len(self._agent_pending) > self._person_lag_bytes:
-            # The caller's audio paused, or its clock is slower. Keep the newest, or their answers would drift
-            # further and further behind the questions.
+            # The caller's audio paused or is over, or its clock is slower. The person's then carries the clock, over a
+            # silent caller: left queued it would drift further and further behind, and none of it is dropped.
             excess = len(self._agent_pending) - self._person_lag_bytes // 2
-            del self._agent_pending[: excess - excess % 2]
+            excess -= excess % 2
+            person = bytes(self._agent_pending[:excess])
+            del self._agent_pending[:excess]
+            self._write(b"\x00" * excess, person)
 
     def start_person(self) -> None:
         """A person takes the agent's side of the recording: ``add_agent`` is now their voice, live.
@@ -218,7 +221,7 @@ class CallRecorder:
 
     @property
     def _person_lag_bytes(self) -> int:
-        """How far a person's audio may queue behind the caller's before it is trimmed: 400 ms."""
+        """How far a person's audio may queue behind the caller's before it is written without it: 400 ms."""
         return int(self._sample_rate * _PERSON_LAG_SECS) * 2
 
     def drop_agent_tail(self, nbytes: int) -> int:
@@ -229,6 +232,9 @@ class CallRecorder:
         untouched — it was heard.
         """
         if self._closed or self._failed or nbytes <= 0:
+            return 0
+        if self._person_live:
+            # The agent's unheard audio went with ``start_person``. What is queued now is a person speaking.
             return 0
         drop = min(nbytes, len(self._agent_pending))
         drop -= drop % 2

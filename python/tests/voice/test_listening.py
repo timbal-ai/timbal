@@ -328,11 +328,11 @@ async def test_the_caller_losing_their_transcriber_does_not_end_the_listening() 
 class RecordingSTT(DelayedMockSTT):
     """What it was sent, in order. ``overlaps``: a push that began before the last one ended."""
 
-    def __init__(self, *, stalls: bool = False, stalls_closing: bool = False) -> None:
+    def __init__(self, *, stalls: bool = False, stalls_closing: bool = False, first_push_secs: float = 0.002) -> None:
         super().__init__()
         self.pushed: list[bytes] = []
         self.overlaps = 0
-        self.stalls, self.stalls_closing = stalls, stalls_closing
+        self.stalls, self.stalls_closing, self.first_push_secs = stalls, stalls_closing, first_push_secs
         self._pushing = False
 
     async def push_audio(self, chunk: bytes) -> None:
@@ -341,7 +341,7 @@ class RecordingSTT(DelayedMockSTT):
         try:
             if self.stalls:
                 await asyncio.sleep(60)
-            await asyncio.sleep(0.002)
+            await asyncio.sleep(0.002 if self.pushed else self.first_push_secs)
             self.pushed.append(chunk)
         finally:
             self._pushing = False
@@ -389,6 +389,33 @@ async def test_whoever_is_still_on_the_line_is_not_mixed_into_the_ending(still_t
     assert stt.overlaps == 0
     if still_there == "operator":
         assert recorded == [chunk for chunk in stt.pushed if any(chunk)], "recorded and transcribed alike"
+
+
+@pytest.mark.parametrize("who", ["caller", "operator"])
+async def test_a_slow_transcriber_still_gets_everything_said_before_the_end(who: str, tmp_path: Path) -> None:
+    # One push outlasts the time given to audio on its way: what arrived meanwhile must not be left unread.
+    recorder = CallRecorder(tmp_path / "call.mp3", layout="split")
+    call = Call(recorder=recorder)
+    slow = RecordingSTT(first_push_secs=0.6)
+    if who == "caller":
+        call.stt = call.session.stt = slow
+    else:
+        call.person_stt = slow
+    line = call.mic if who == "caller" else call.person_audio
+    words = [bytes([n + 1, 0]) * 320 for n in range(20)]
+
+    async def drive() -> None:
+        await call.hand_over()
+        line.put_nowait(words[0])
+        await _until(lambda: slow._pushing)
+        for word in words[1:]:
+            line.put_nowait(word)
+        await call.session.finish_listening(ended_by=who)
+
+    await call.run(drive)
+    assert [chunk for chunk in slow.pushed if any(chunk)] == words
+    assert slow.overlaps == 0
+    assert recorder.duration_secs == pytest.approx(20 * 0.02, abs=0.01)
 
 
 async def test_audio_on_its_way_at_the_hang_up_is_still_taken() -> None:
@@ -505,15 +532,28 @@ async def test_the_recording_has_the_caller_left_and_the_person_right(tmp_path: 
     assert manifest["meta"]["operator_from_ms"] >= 0
 
 
-def test_a_person_never_falls_far_behind_the_caller(tmp_path: Path) -> None:
+def test_a_person_never_falls_far_behind_the_caller_and_loses_nothing(tmp_path: Path) -> None:
     recorder = CallRecorder(tmp_path / "call.mp3", layout="split")
     recorder.add_agent(CHUNK * 100)
     recorder.start_person()
     assert recorder.agent_pending_bytes == 0, "what the agent had left to say was not heard"
-    # The caller's audio stops for two seconds; the person goes on.
+    recorder.add_mic(CHUNK * 10)
+    # The caller's audio stops, or is over; the person goes on for two seconds.
     for _ in range(100):
         recorder.add_agent(CHUNK)
-    assert recorder.agent_pending_bytes <= 0.4 * recorder.sample_rate * 2
+    waiting = recorder.agent_pending_bytes
+    assert waiting <= 0.4 * recorder.sample_rate * 2
+    assert recorder.duration_secs * recorder.sample_rate * 2 + waiting == 110 * len(CHUNK)
+    recorder.close()
+
+
+def test_cutting_the_agent_off_does_not_cut_the_person(tmp_path: Path) -> None:
+    # Closing the session drops what the agent had not been heard to say. By now that side is somebody else.
+    recorder = CallRecorder(tmp_path / "call.mp3", layout="split")
+    recorder.start_person()
+    recorder.add_agent(CHUNK * 5)
+    assert recorder.drop_agent_tail(10 * len(CHUNK)) == 0
+    assert recorder.agent_pending_bytes == 5 * len(CHUNK)
     recorder.close()
 
 
