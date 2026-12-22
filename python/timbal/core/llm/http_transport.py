@@ -12,9 +12,9 @@ from typing import Any
 
 import httpx
 from httpx_sse import SSEError, aconnect_sse
-from pydantic_core import to_json
 
 from ...collectors.impl import ProviderEvent
+from ...utils.serialization import compact_json_bytes
 
 
 class APIStatusError(Exception):
@@ -42,33 +42,15 @@ class APITimeoutError(APIConnectionError):
     pass
 
 
-def _plain_json(value: Any) -> bool:
-    # Only use the fast encoder for values with identical JSON on the wire.
-    # In particular, keep HTTPX's float formatting and non-finite value rejection.
-    kind = type(value)
-    if value is None or kind is str or kind is bool:
-        return True
-    if kind is int:
-        return value.bit_length() <= 63
-    if kind is dict:
-        return all(type(k) is str and _plain_json(v) for k, v in value.items())
-    if kind is list:
-        return all(_plain_json(v) for v in value)
-    return False
-
-
 def _request_body(http: httpx.AsyncClient, headers: dict[str, str], payload: dict[str, Any]) -> dict[str, Any]:
     # Encoding large histories in one borrower can delay other borrowers between
     # their socket expiry check and their first write. Keep HTTPX's normal path
     # for custom types, cycles, deep nesting and invalid Unicode.
-    try:
-        if _plain_json(payload):
-            body = to_json(payload)
-            if "content-type" not in http.headers and not any(k.lower() == "content-type" for k in headers):
-                headers["Content-Type"] = "application/json"
-            return {"content": body}
-    except (ValueError, RecursionError):
-        pass
+    body = compact_json_bytes(payload)
+    if body is not None:
+        if "content-type" not in http.headers and not any(k.lower() == "content-type" for k in headers):
+            headers["Content-Type"] = "application/json"
+        return {"content": body}
     return {"json": payload}
 
 

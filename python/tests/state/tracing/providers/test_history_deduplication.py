@@ -226,3 +226,27 @@ async def test_negotiation_and_fallback(provider, mode, monkeypatch):
     assert sent == ({"rejected": ["zstd", "gzip", "gzip"], "disabled": [None, None]}.get(mode, ["gzip", "gzip"]))
     assert caps.zstd_rejected == (mode == "rejected")
     assert not caps.gzip_rejected and not caps.delta_rejected
+
+
+def test_compact_history_encoding_matches_the_wire_bytes():
+    from timbal.utils.serialization import compact_json_bytes
+
+    text = "".join(map(chr, range(256))) + "\u2028\u2029雪🎵"
+    data = [None, False, True, 0, -(2**63 - 1), 2**63 - 1, {text: [text * 64, {}, []]}]
+    expected = json.dumps(data, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode()
+    assert compact_json_bytes(data) == _encode(data) == expected
+
+
+def test_history_encoding_preserves_the_standard_encoder_fallbacks():
+    from timbal.utils.serialization import compact_json_bytes
+
+    for value in (1e-7, -0.0, 2**90, {1: "int key"}, (1, 2)):
+        data = [{"messages": [value]}]
+        assert compact_json_bytes(data) is None
+        assert _encode(data) == json.dumps(data, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode()
+    cycle = []
+    cycle.append(cycle)
+    for data in ([float("nan")], [float("-inf")], ["\ud800"], cycle):
+        assert compact_json_bytes(data) is None
+        with pytest.raises(ValueError):
+            _encode(data)

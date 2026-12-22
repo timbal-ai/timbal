@@ -1519,4 +1519,12 @@ if hasattr(os, "register_at_fork"):
 
 
 def _encode(payload) -> bytes:
+    # Shared history slices are lists and can dominate a large snapshot.
+    # Keep metadata, fingerprints and all non-plain values on the original path.
+    if type(payload) is list:
+        from ....utils.serialization import compact_json_bytes
+
+        body = compact_json_bytes(payload)
+        if body is not None:
+            return body
     return json.dumps(payload, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode()
