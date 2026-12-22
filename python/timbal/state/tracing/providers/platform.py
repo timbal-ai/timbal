@@ -31,6 +31,8 @@ from ..trace import Trace
 from .base import TracingProvider, _inputs_changed
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from ...config import PlatformConfig
     from ...context import RunContext
 
@@ -262,7 +264,7 @@ def _keepalive_done(task: asyncio.Task) -> None:
         logger.warning("platform_trace_keepalive_failed", error=str(error))
 
 
-def _flush_at_exit() -> None:
+def _flush_at_exit(loop_factory: Callable[[], asyncio.AbstractEventLoop]) -> None:
     """Scripts: ``asyncio.run`` cancels saves still pending when its coroutine returns. Resend those runs'
     latest state on a fresh loop. A server flushes in its lifespan shutdown, before this runs."""
     if not PlatformTracingProvider._unsaved:
@@ -272,8 +274,10 @@ def _flush_at_exit() -> None:
         return  # still inside a loop in this thread: nothing here can block on it
     except RuntimeError:
         pass
-    with contextlib.suppress(Exception):
-        asyncio.run(PlatformTracingProvider.flush())
+    # At atexit the default thread pool has stopped. Use the platform helper's daemon workers
+    # for DNS and gzip so a stuck lookup cannot hold the process past the flush deadline.
+    with contextlib.suppress(Exception), asyncio.Runner(loop_factory=loop_factory) as runner:
+        runner.run(PlatformTracingProvider.flush())
 
 
 DELTA_MEDIA_TYPE = "application/vnd.timbal.trace-delta+json"
@@ -938,8 +942,11 @@ class PlatformTracingProvider(TracingProvider):
             # A shutdown flush can no longer send or report it.
             logger.error("platform_trace_unsaved_evicted", run_id=dropped.id, max_runs=_UNSAVED_MAX)
         if not PlatformTracingProvider._exit_hook:
+            # Load the executor before shutdown, even if the first sender is cancelled before it starts.
+            from ....platform.utils import _sync_helper_loop
+
             PlatformTracingProvider._exit_hook = True
-            atexit.register(_flush_at_exit)
+            atexit.register(_flush_at_exit, _sync_helper_loop)
         writer = loop.create_future()
         joined = flight.next
         if joined is None or not joined.active():
