@@ -11,8 +11,7 @@ from ._creds import resolve_api_key
 _API_VERSION = "v60.0"
 
 _INSTANCE_URL_DESC = (
-    "Salesforce org URL, e.g. 'https://myorg.my.salesforce.com'. "
-    "Defaults to the one the tool is configured with, if any."
+    "Salesforce org URL, e.g. 'https://myorg.my.salesforce.com'. Required unless the tool has a configured org."
 )
 
 
@@ -20,31 +19,7 @@ def _sf(instance_url: str, path: str) -> str:
     return f"{instance_url}/services/data/{_API_VERSION}/{path}"
 
 
-async def _resolve_credentials(tool: Any, instance_url: str | None) -> tuple[str, str]:
-    """Resolve (org address, token) for a call. `instance_url` is the argument, which the model wrote."""
-    token: Any = tool.security_token
-    own = tool.instance_url
-    if token is None and isinstance(tool.integration, Integration):
-        credentials = await tool.integration.resolve()
-        token = credentials.get("security_token") or None
-        own = credentials.get("instance_url") or own
-    else:
-        own = own or os.getenv("SALESFORCE_INSTANCE_URL")
-    token = await resolve_api_key(
-        provider_name="Salesforce",
-        env_var="SALESFORCE_SECURITY_TOKEN",
-        api_key=token,
-        explicit_attr="security_token",
-    )
-    base = login_address(instance_url, own, ".salesforce.com", provider="Salesforce")
-    if not base:
-        raise ValueError("instance_url required. Pass it, or set it on the tool or in SALESFORCE_INSTANCE_URL.")
-    return base, token
-
-
-class SalesforceCreateCase(Tool):
-    name: str = "salesforce_create_case"
-    description: str | None = "Create a new case in Salesforce."
+class _SalesforceTool(Tool):
     integration: Annotated[str, Integration("salesforce")] | None = None
     security_token: SecretStr | None = None
     instance_url: str | None = None
@@ -62,6 +37,64 @@ class SalesforceCreateCase(Tool):
             ),
         }
 
+    @property
+    def _connection(self) -> Integration | None:
+        if self.security_token is None and isinstance(self.integration, Integration):
+            return self.integration
+        return None
+
+    @property
+    def _default_org(self) -> str | None:
+        return self.instance_url or os.getenv("SALESFORCE_INSTANCE_URL")
+
+    def model_post_init(self, __context: Any) -> None:
+        super().model_post_init(__context)
+        # A connection's org is only known at call time. Keep the argument available
+        # when the caller might need to supply it, even in a required-only schema.
+        known_org = self.instance_url if self._connection is not None else self._default_org
+        if self.schema_params_mode == "required" and not known_org and not self.default_params.get("instance_url"):
+            included = self.schema_include_params or []
+            if "instance_url" not in included:
+                self.schema_include_params = [*included, "instance_url"]
+
+    def _proxy_params(self, validated_input: dict[str, Any]) -> dict[str, Any]:
+        import httpx
+
+        base = login_address(
+            validated_input.get("instance_url"), self._default_org, ".salesforce.com", provider="Salesforce"
+        )
+        if base:
+            # Only the org address belongs in the proxy payload.
+            url = httpx.URL(base)
+            if url.userinfo or url.query or url.fragment:
+                raise ValueError("Salesforce proxy requires an instance_url without userinfo, query or fragment.")
+        return {**validated_input, "instance_url": base}
+
+    async def _resolve_credentials(self, instance_url: str | None) -> tuple[str, str]:
+        key: SecretStr | str | None = self.security_token
+        own = self._default_org
+        if (connection := self._connection) is not None:
+            credentials = await connection.resolve()
+            # Only use the connection's org with the connection's token.
+            if connection_token := credentials.get("security_token"):
+                key = connection_token
+                own = credentials.get("instance_url") or self.instance_url
+        token = await resolve_api_key(
+            provider_name="Salesforce",
+            env_var="SALESFORCE_SECURITY_TOKEN",
+            api_key=key,
+            explicit_attr="security_token",
+        )
+        base = login_address(instance_url, own, ".salesforce.com", provider="Salesforce")
+        if not base:
+            raise ValueError("instance_url required. Pass it, or set it on the tool or in SALESFORCE_INSTANCE_URL.")
+        return base, token
+
+
+class SalesforceCreateCase(_SalesforceTool):
+    name: str = "salesforce_create_case"
+    description: str | None = "Create a new case in Salesforce."
+
     def __init__(self, **kwargs: Any) -> None:
         async def _create_case(
             instance_url: str | None = Field(None, description=_INSTANCE_URL_DESC),
@@ -75,7 +108,7 @@ class SalesforceCreateCase(Tool):
             case_type: str | None = Field(None, description="Case type: e.g. 'Problem', 'Feature Request', 'Question'"),
             reason: str | None = Field(None, description="Case reason: e.g. 'Equipment failure', 'User error'"),
         ) -> Any:
-            base, token = await _resolve_credentials(self, instance_url)
+            base, token = await self._resolve_credentials(instance_url)
 
             payload: dict[str, Any] = {"Subject": subject, "Status": status, "Priority": priority}
             if origin:
@@ -105,25 +138,9 @@ class SalesforceCreateCase(Tool):
         super().__init__(handler=_create_case, **kwargs)
 
 
-class SalesforceUpdateCase(Tool):
+class SalesforceUpdateCase(_SalesforceTool):
     name: str = "salesforce_update_case"
     description: str | None = "Update an existing Salesforce case."
-    integration: Annotated[str, Integration("salesforce")] | None = None
-    security_token: SecretStr | None = None
-    instance_url: str | None = None
-
-    def get_config(self) -> dict[str, Any]:
-        """See base class."""
-        return {
-            **super().get_config(),
-            **self._annotate_config(
-                {
-                    "integration": self.integration,
-                    "security_token": self.security_token,
-                    "instance_url": self.instance_url,
-                }
-            ),
-        }
 
     def __init__(self, **kwargs: Any) -> None:
         async def _update_case(
@@ -139,7 +156,7 @@ class SalesforceUpdateCase(Tool):
             case_type: str | None = Field(None, description="Case type: e.g. 'Problem', 'Feature Request'"),
             reason: str | None = Field(None, description="Case reason: e.g. 'Equipment failure', 'User error'"),
         ) -> Any:
-            base, token = await _resolve_credentials(self, instance_url)
+            base, token = await self._resolve_credentials(instance_url)
 
             payload: dict[str, Any] = {}
             if subject:
@@ -175,32 +192,16 @@ class SalesforceUpdateCase(Tool):
         super().__init__(handler=_update_case, **kwargs)
 
 
-class SalesforceDeleteCase(Tool):
+class SalesforceDeleteCase(_SalesforceTool):
     name: str = "salesforce_delete_case"
     description: str | None = "Delete a Salesforce case."
-    integration: Annotated[str, Integration("salesforce")] | None = None
-    security_token: SecretStr | None = None
-    instance_url: str | None = None
-
-    def get_config(self) -> dict[str, Any]:
-        """See base class."""
-        return {
-            **super().get_config(),
-            **self._annotate_config(
-                {
-                    "integration": self.integration,
-                    "security_token": self.security_token,
-                    "instance_url": self.instance_url,
-                }
-            ),
-        }
 
     def __init__(self, **kwargs: Any) -> None:
         async def _delete_case(
             instance_url: str | None = Field(None, description=_INSTANCE_URL_DESC),
             case_id: str = Field(..., description="Salesforce case ID")
         ) -> Any:
-            base, token = await _resolve_credentials(self, instance_url)
+            base, token = await self._resolve_credentials(instance_url)
 
             import httpx
 
@@ -215,25 +216,9 @@ class SalesforceDeleteCase(Tool):
         super().__init__(handler=_delete_case, **kwargs)
 
 
-class SalesforceCreateComment(Tool):
+class SalesforceCreateComment(_SalesforceTool):
     name: str = "salesforce_create_comment"
     description: str | None = "Create a comment on a Salesforce case."
-    integration: Annotated[str, Integration("salesforce")] | None = None
-    security_token: SecretStr | None = None
-    instance_url: str | None = None
-
-    def get_config(self) -> dict[str, Any]:
-        """See base class."""
-        return {
-            **super().get_config(),
-            **self._annotate_config(
-                {
-                    "integration": self.integration,
-                    "security_token": self.security_token,
-                    "instance_url": self.instance_url,
-                }
-            ),
-        }
 
     def __init__(self, **kwargs: Any) -> None:
         async def _create_comment(
@@ -242,7 +227,7 @@ class SalesforceCreateComment(Tool):
             comment_body: str = Field(..., description="Comment content/body text"),
             is_published: bool = Field(True, description="If True, the comment is visible to the customer portal"),
         ) -> Any:
-            base, token = await _resolve_credentials(self, instance_url)
+            base, token = await self._resolve_credentials(instance_url)
 
             import httpx
 
@@ -258,25 +243,9 @@ class SalesforceCreateComment(Tool):
         super().__init__(handler=_create_comment, **kwargs)
 
 
-class SalesforceUpdateComment(Tool):
+class SalesforceUpdateComment(_SalesforceTool):
     name: str = "salesforce_update_comment"
     description: str | None = "Update a Salesforce case comment."
-    integration: Annotated[str, Integration("salesforce")] | None = None
-    security_token: SecretStr | None = None
-    instance_url: str | None = None
-
-    def get_config(self) -> dict[str, Any]:
-        """See base class."""
-        return {
-            **super().get_config(),
-            **self._annotate_config(
-                {
-                    "integration": self.integration,
-                    "security_token": self.security_token,
-                    "instance_url": self.instance_url,
-                }
-            ),
-        }
 
     def __init__(self, **kwargs: Any) -> None:
         async def _update_comment(
@@ -285,7 +254,7 @@ class SalesforceUpdateComment(Tool):
             comment_body: str | None = Field(None, description="Updated comment content/body text"),
             is_published: bool | None = Field(None, description="Updated visibility status: True if visible to customer portal"),
         ) -> Any:
-            base, token = await _resolve_credentials(self, instance_url)
+            base, token = await self._resolve_credentials(instance_url)
 
             payload: dict[str, Any] = {}
             if comment_body:
@@ -307,32 +276,16 @@ class SalesforceUpdateComment(Tool):
         super().__init__(handler=_update_comment, **kwargs)
 
 
-class SalesforceDeleteComment(Tool):
+class SalesforceDeleteComment(_SalesforceTool):
     name: str = "salesforce_delete_comment"
     description: str | None = "Delete a Salesforce case comment."
-    integration: Annotated[str, Integration("salesforce")] | None = None
-    security_token: SecretStr | None = None
-    instance_url: str | None = None
-
-    def get_config(self) -> dict[str, Any]:
-        """See base class."""
-        return {
-            **super().get_config(),
-            **self._annotate_config(
-                {
-                    "integration": self.integration,
-                    "security_token": self.security_token,
-                    "instance_url": self.instance_url,
-                }
-            ),
-        }
 
     def __init__(self, **kwargs: Any) -> None:
         async def _delete_comment(
             instance_url: str | None = Field(None, description=_INSTANCE_URL_DESC),
             comment_id: str = Field(..., description="Salesforce comment ID")
         ) -> Any:
-            base, token = await _resolve_credentials(self, instance_url)
+            base, token = await self._resolve_credentials(instance_url)
 
             import httpx
 
@@ -347,25 +300,9 @@ class SalesforceDeleteComment(Tool):
         super().__init__(handler=_delete_comment, **kwargs)
 
 
-class SalesforceCreateContact(Tool):
+class SalesforceCreateContact(_SalesforceTool):
     name: str = "salesforce_create_contact"
     description: str | None = "Create a new contact in Salesforce."
-    integration: Annotated[str, Integration("salesforce")] | None = None
-    security_token: SecretStr | None = None
-    instance_url: str | None = None
-
-    def get_config(self) -> dict[str, Any]:
-        """See base class."""
-        return {
-            **super().get_config(),
-            **self._annotate_config(
-                {
-                    "integration": self.integration,
-                    "security_token": self.security_token,
-                    "instance_url": self.instance_url,
-                }
-            ),
-        }
 
     def __init__(self, **kwargs: Any) -> None:
         async def _create_contact(
@@ -380,7 +317,7 @@ class SalesforceCreateContact(Tool):
             mailing_city: str | None = Field(None, description="Contact mailing city"),
             mailing_country: str | None = Field(None, description="Contact mailing country"),
         ) -> Any:
-            base, token = await _resolve_credentials(self, instance_url)
+            base, token = await self._resolve_credentials(instance_url)
 
             payload: dict[str, Any] = {"LastName": last_name}
             if first_name:
@@ -414,25 +351,9 @@ class SalesforceCreateContact(Tool):
         super().__init__(handler=_create_contact, **kwargs)
 
 
-class SalesforceUpdateContact(Tool):
+class SalesforceUpdateContact(_SalesforceTool):
     name: str = "salesforce_update_contact"
     description: str | None = "Update an existing Salesforce contact."
-    integration: Annotated[str, Integration("salesforce")] | None = None
-    security_token: SecretStr | None = None
-    instance_url: str | None = None
-
-    def get_config(self) -> dict[str, Any]:
-        """See base class."""
-        return {
-            **super().get_config(),
-            **self._annotate_config(
-                {
-                    "integration": self.integration,
-                    "security_token": self.security_token,
-                    "instance_url": self.instance_url,
-                }
-            ),
-        }
 
     def __init__(self, **kwargs: Any) -> None:
         async def _update_contact(
@@ -448,7 +369,7 @@ class SalesforceUpdateContact(Tool):
             mailing_city: str | None = Field(None, description="Updated contact mailing city"),
             mailing_country: str | None = Field(None, description="Updated contact mailing country"),
         ) -> Any:
-            base, token = await _resolve_credentials(self, instance_url)
+            base, token = await self._resolve_credentials(instance_url)
 
             payload: dict[str, Any] = {}
             if last_name:
@@ -484,32 +405,16 @@ class SalesforceUpdateContact(Tool):
         super().__init__(handler=_update_contact, **kwargs)
 
 
-class SalesforceDeleteContact(Tool):
+class SalesforceDeleteContact(_SalesforceTool):
     name: str = "salesforce_delete_contact"
     description: str | None = "Delete a Salesforce contact."
-    integration: Annotated[str, Integration("salesforce")] | None = None
-    security_token: SecretStr | None = None
-    instance_url: str | None = None
-
-    def get_config(self) -> dict[str, Any]:
-        """See base class."""
-        return {
-            **super().get_config(),
-            **self._annotate_config(
-                {
-                    "integration": self.integration,
-                    "security_token": self.security_token,
-                    "instance_url": self.instance_url,
-                }
-            ),
-        }
 
     def __init__(self, **kwargs: Any) -> None:
         async def _delete_contact(
             instance_url: str | None = Field(None, description=_INSTANCE_URL_DESC),
             contact_id: str = Field(..., description="Salesforce contact ID")
         ) -> Any:
-            base, token = await _resolve_credentials(self, instance_url)
+            base, token = await self._resolve_credentials(instance_url)
 
             import httpx
 
@@ -524,25 +429,9 @@ class SalesforceDeleteContact(Tool):
         super().__init__(handler=_delete_contact, **kwargs)
 
 
-class SalesforceCreateLead(Tool):
+class SalesforceCreateLead(_SalesforceTool):
     name: str = "salesforce_create_lead"
     description: str | None = "Create a new lead in Salesforce."
-    integration: Annotated[str, Integration("salesforce")] | None = None
-    security_token: SecretStr | None = None
-    instance_url: str | None = None
-
-    def get_config(self) -> dict[str, Any]:
-        """See base class."""
-        return {
-            **super().get_config(),
-            **self._annotate_config(
-                {
-                    "integration": self.integration,
-                    "security_token": self.security_token,
-                    "instance_url": self.instance_url,
-                }
-            ),
-        }
 
     def __init__(self, **kwargs: Any) -> None:
         async def _create_lead(
@@ -560,7 +449,7 @@ class SalesforceCreateLead(Tool):
             country: str | None = Field(None, description="Lead country"),
             description: str | None = Field(None, description="Lead description or notes"),
         ) -> Any:
-            base, token = await _resolve_credentials(self, instance_url)
+            base, token = await self._resolve_credentials(instance_url)
 
             payload: dict[str, Any] = {
                 "LastName": last_name,
@@ -600,25 +489,9 @@ class SalesforceCreateLead(Tool):
         super().__init__(handler=_create_lead, **kwargs)
 
 
-class SalesforceGetLead(Tool):
+class SalesforceGetLead(_SalesforceTool):
     name: str = "salesforce_get_lead"
     description: str | None = "Retrieve a specific Salesforce lead by ID."
-    integration: Annotated[str, Integration("salesforce")] | None = None
-    security_token: SecretStr | None = None
-    instance_url: str | None = None
-
-    def get_config(self) -> dict[str, Any]:
-        """See base class."""
-        return {
-            **super().get_config(),
-            **self._annotate_config(
-                {
-                    "integration": self.integration,
-                    "security_token": self.security_token,
-                    "instance_url": self.instance_url,
-                }
-            ),
-        }
 
     def __init__(self, **kwargs: Any) -> None:
         async def _get_lead(
@@ -626,7 +499,7 @@ class SalesforceGetLead(Tool):
             lead_id: str = Field(..., description="Salesforce Lead ID to retrieve"),
             fields: list[str] | None = Field(None, description="List of API field names to return. Returns all fields if omitted"),
         ) -> Any:
-            base, token = await _resolve_credentials(self, instance_url)
+            base, token = await self._resolve_credentials(instance_url)
 
             url = _sf(base, f"sobjects/Lead/{lead_id}")
             if fields:
@@ -645,25 +518,9 @@ class SalesforceGetLead(Tool):
         super().__init__(handler=_get_lead, **kwargs)
 
 
-class SalesforceUpdateLead(Tool):
+class SalesforceUpdateLead(_SalesforceTool):
     name: str = "salesforce_update_lead"
     description: str | None = "Update an existing Salesforce lead."
-    integration: Annotated[str, Integration("salesforce")] | None = None
-    security_token: SecretStr | None = None
-    instance_url: str | None = None
-
-    def get_config(self) -> dict[str, Any]:
-        """See base class."""
-        return {
-            **super().get_config(),
-            **self._annotate_config(
-                {
-                    "integration": self.integration,
-                    "security_token": self.security_token,
-                    "instance_url": self.instance_url,
-                }
-            ),
-        }
 
     def __init__(self, **kwargs: Any) -> None:
         async def _update_lead(
@@ -680,7 +537,7 @@ class SalesforceUpdateLead(Tool):
             industry: str | None = Field(None, description="Lead industry"),
             description: str | None = Field(None, description="Lead description"),
         ) -> Any:
-            base, token = await _resolve_credentials(self, instance_url)
+            base, token = await self._resolve_credentials(instance_url)
 
             payload: dict[str, Any] = {}
             if last_name:
@@ -718,32 +575,16 @@ class SalesforceUpdateLead(Tool):
         super().__init__(handler=_update_lead, **kwargs)
 
 
-class SalesforceDeleteLead(Tool):
+class SalesforceDeleteLead(_SalesforceTool):
     name: str = "salesforce_delete_lead"
     description: str | None = "Delete a Salesforce lead."
-    integration: Annotated[str, Integration("salesforce")] | None = None
-    security_token: SecretStr | None = None
-    instance_url: str | None = None
-
-    def get_config(self) -> dict[str, Any]:
-        """See base class."""
-        return {
-            **super().get_config(),
-            **self._annotate_config(
-                {
-                    "integration": self.integration,
-                    "security_token": self.security_token,
-                    "instance_url": self.instance_url,
-                }
-            ),
-        }
 
     def __init__(self, **kwargs: Any) -> None:
         async def _delete_lead(
             instance_url: str | None = Field(None, description=_INSTANCE_URL_DESC),
             lead_id: str = Field(..., description="Salesforce lead ID")
         ) -> Any:
-            base, token = await _resolve_credentials(self, instance_url)
+            base, token = await self._resolve_credentials(instance_url)
 
             import httpx
 
@@ -758,25 +599,9 @@ class SalesforceDeleteLead(Tool):
         super().__init__(handler=_delete_lead, **kwargs)
 
 
-class SalesforceSearchLeads(Tool):
+class SalesforceSearchLeads(_SalesforceTool):
     name: str = "salesforce_search_leads"
     description: str | None = "Search for Salesforce leads using a SOSL query."
-    integration: Annotated[str, Integration("salesforce")] | None = None
-    security_token: SecretStr | None = None
-    instance_url: str | None = None
-
-    def get_config(self) -> dict[str, Any]:
-        """See base class."""
-        return {
-            **super().get_config(),
-            **self._annotate_config(
-                {
-                    "integration": self.integration,
-                    "security_token": self.security_token,
-                    "instance_url": self.instance_url,
-                }
-            ),
-        }
 
     def __init__(self, **kwargs: Any) -> None:
         async def _search_leads(
@@ -785,7 +610,7 @@ class SalesforceSearchLeads(Tool):
             fields: list[str] | None = Field(None, description="list of Lead fields to return, e.g. ['Id', 'FirstName', 'LastName', 'Email', 'Status']."),
             limit: int = Field(20, description="Maximum number of leads to return"),
         ) -> Any:
-            base, token = await _resolve_credentials(self, instance_url)
+            base, token = await self._resolve_credentials(instance_url)
 
             returning_fields = ", ".join(fields) if fields else "Id, FirstName, LastName, Email, Company, Status, Phone"
             sosl = f"FIND {{{search_term}}} IN ALL FIELDS RETURNING Lead({returning_fields} LIMIT {limit})"
@@ -804,25 +629,9 @@ class SalesforceSearchLeads(Tool):
         super().__init__(handler=_search_leads, **kwargs)
 
 
-class SalesforceCreateOpportunity(Tool):
+class SalesforceCreateOpportunity(_SalesforceTool):
     name: str = "salesforce_create_opportunity"
     description: str | None = "Create a new opportunity in Salesforce."
-    integration: Annotated[str, Integration("salesforce")] | None = None
-    security_token: SecretStr | None = None
-    instance_url: str | None = None
-
-    def get_config(self) -> dict[str, Any]:
-        """See base class."""
-        return {
-            **super().get_config(),
-            **self._annotate_config(
-                {
-                    "integration": self.integration,
-                    "security_token": self.security_token,
-                    "instance_url": self.instance_url,
-                }
-            ),
-        }
 
     def __init__(self, **kwargs: Any) -> None:
         async def _create_opportunity(
@@ -837,7 +646,7 @@ class SalesforceCreateOpportunity(Tool):
             description: str | None = Field(None, description="Opportunity description or notes"),
             owner_id: str | None = Field(None, description="Salesforce User ID for opportunity owner"),
         ) -> Any:
-            base, token = await _resolve_credentials(self, instance_url)
+            base, token = await self._resolve_credentials(instance_url)
 
             payload: dict[str, Any] = {
                 "Name": name,
@@ -871,25 +680,9 @@ class SalesforceCreateOpportunity(Tool):
         super().__init__(handler=_create_opportunity, **kwargs)
 
 
-class SalesforceUpdateOpportunity(Tool):
+class SalesforceUpdateOpportunity(_SalesforceTool):
     name: str = "salesforce_update_opportunity"
     description: str | None = "Update an existing Salesforce opportunity."
-    integration: Annotated[str, Integration("salesforce")] | None = None
-    security_token: SecretStr | None = None
-    instance_url: str | None = None
-
-    def get_config(self) -> dict[str, Any]:
-        """See base class."""
-        return {
-            **super().get_config(),
-            **self._annotate_config(
-                {
-                    "integration": self.integration,
-                    "security_token": self.security_token,
-                    "instance_url": self.instance_url,
-                }
-            ),
-        }
 
     def __init__(self, **kwargs: Any) -> None:
         async def _update_opportunity(
@@ -904,7 +697,7 @@ class SalesforceUpdateOpportunity(Tool):
             lead_source: str | None = Field(None, description="Lead source: e.g. 'Web', 'Phone', 'Referral'"),
             description: str | None = Field(None, description="Opportunity description or notes"),
         ) -> Any:
-            base, token = await _resolve_credentials(self, instance_url)
+            base, token = await self._resolve_credentials(instance_url)
 
             payload: dict[str, Any] = {}
             if name:
@@ -938,32 +731,16 @@ class SalesforceUpdateOpportunity(Tool):
         super().__init__(handler=_update_opportunity, **kwargs)
 
 
-class SalesforceDeleteOpportunity(Tool):
+class SalesforceDeleteOpportunity(_SalesforceTool):
     name: str = "salesforce_delete_opportunity"
     description: str | None = "Delete a Salesforce opportunity."
-    integration: Annotated[str, Integration("salesforce")] | None = None
-    security_token: SecretStr | None = None
-    instance_url: str | None = None
-
-    def get_config(self) -> dict[str, Any]:
-        """See base class."""
-        return {
-            **super().get_config(),
-            **self._annotate_config(
-                {
-                    "integration": self.integration,
-                    "security_token": self.security_token,
-                    "instance_url": self.instance_url,
-                }
-            ),
-        }
 
     def __init__(self, **kwargs: Any) -> None:
         async def _delete_opportunity(
             instance_url: str | None = Field(None, description=_INSTANCE_URL_DESC),
             opportunity_id: str = Field(..., description="Salesforce opportunity ID")
         ) -> Any:
-            base, token = await _resolve_credentials(self, instance_url)
+            base, token = await self._resolve_credentials(instance_url)
 
             import httpx
 
@@ -978,25 +755,9 @@ class SalesforceDeleteOpportunity(Tool):
         super().__init__(handler=_delete_opportunity, **kwargs)
 
 
-class SalesforceCreateTask(Tool):
+class SalesforceCreateTask(_SalesforceTool):
     name: str = "salesforce_create_task"
     description: str | None = "Create a new task in Salesforce."
-    integration: Annotated[str, Integration("salesforce")] | None = None
-    security_token: SecretStr | None = None
-    instance_url: str | None = None
-
-    def get_config(self) -> dict[str, Any]:
-        """See base class."""
-        return {
-            **super().get_config(),
-            **self._annotate_config(
-                {
-                    "integration": self.integration,
-                    "security_token": self.security_token,
-                    "instance_url": self.instance_url,
-                }
-            ),
-        }
 
     def __init__(self, **kwargs: Any) -> None:
         async def _create_task(
@@ -1011,7 +772,7 @@ class SalesforceCreateTask(Tool):
             owner_id: str | None = Field(None, description="Owner ID"),
             task_type: str | None = Field(None, description="Task type (e.g. Call, Email, Meeting)"),
         ) -> Any:
-            base, token = await _resolve_credentials(self, instance_url)
+            base, token = await self._resolve_credentials(instance_url)
 
             payload: dict[str, Any] = {"Subject": subject, "Status": status, "Priority": priority}
             if what_id:
@@ -1041,25 +802,9 @@ class SalesforceCreateTask(Tool):
         super().__init__(handler=_create_task, **kwargs)
 
 
-class SalesforceGetTask(Tool):
+class SalesforceGetTask(_SalesforceTool):
     name: str = "salesforce_get_task"
     description: str | None = "Retrieve a specific Salesforce task by ID."
-    integration: Annotated[str, Integration("salesforce")] | None = None
-    security_token: SecretStr | None = None
-    instance_url: str | None = None
-
-    def get_config(self) -> dict[str, Any]:
-        """See base class."""
-        return {
-            **super().get_config(),
-            **self._annotate_config(
-                {
-                    "integration": self.integration,
-                    "security_token": self.security_token,
-                    "instance_url": self.instance_url,
-                }
-            ),
-        }
 
     def __init__(self, **kwargs: Any) -> None:
         async def _get_task(
@@ -1067,7 +812,7 @@ class SalesforceGetTask(Tool):
             task_id: str = Field(..., description="Salesforce Task ID to retrieve"),
             fields: list[str] | None = Field(None, description="List of API field names to return. Returns all fields if omitted"),
         ) -> Any:
-            base, token = await _resolve_credentials(self, instance_url)
+            base, token = await self._resolve_credentials(instance_url)
 
             url = _sf(base, f"sobjects/Task/{task_id}")
             if fields:
@@ -1086,25 +831,9 @@ class SalesforceGetTask(Tool):
         super().__init__(handler=_get_task, **kwargs)
 
 
-class SalesforceUpdateTask(Tool):
+class SalesforceUpdateTask(_SalesforceTool):
     name: str = "salesforce_update_task"
     description: str | None = "Update an existing Salesforce task."
-    integration: Annotated[str, Integration("salesforce")] | None = None
-    security_token: SecretStr | None = None
-    instance_url: str | None = None
-
-    def get_config(self) -> dict[str, Any]:
-        """See base class."""
-        return {
-            **super().get_config(),
-            **self._annotate_config(
-                {
-                    "integration": self.integration,
-                    "security_token": self.security_token,
-                    "instance_url": self.instance_url,
-                }
-            ),
-        }
 
     def __init__(self, **kwargs: Any) -> None:
         async def _update_task(
@@ -1117,7 +846,7 @@ class SalesforceUpdateTask(Tool):
             description: str | None = Field(None, description="Updated task description or notes"),
             owner_id: str | None = Field(None, description="Updated Salesforce User ID for task owner"),
         ) -> Any:
-            base, token = await _resolve_credentials(self, instance_url)
+            base, token = await self._resolve_credentials(instance_url)
 
             payload: dict[str, Any] = {}
             if subject:
@@ -1147,32 +876,16 @@ class SalesforceUpdateTask(Tool):
         super().__init__(handler=_update_task, **kwargs)
 
 
-class SalesforceDeleteTask(Tool):
+class SalesforceDeleteTask(_SalesforceTool):
     name: str = "salesforce_delete_task"
     description: str | None = "Delete a Salesforce task."
-    integration: Annotated[str, Integration("salesforce")] | None = None
-    security_token: SecretStr | None = None
-    instance_url: str | None = None
-
-    def get_config(self) -> dict[str, Any]:
-        """See base class."""
-        return {
-            **super().get_config(),
-            **self._annotate_config(
-                {
-                    "integration": self.integration,
-                    "security_token": self.security_token,
-                    "instance_url": self.instance_url,
-                }
-            ),
-        }
 
     def __init__(self, **kwargs: Any) -> None:
         async def _delete_task(
             instance_url: str | None = Field(None, description=_INSTANCE_URL_DESC),
             task_id: str = Field(..., description="Salesforce Task ID to delete"),
         ) -> Any:
-            base, token = await _resolve_credentials(self, instance_url)
+            base, token = await self._resolve_credentials(instance_url)
 
             import httpx
 
@@ -1187,25 +900,9 @@ class SalesforceDeleteTask(Tool):
         super().__init__(handler=_delete_task, **kwargs)
 
 
-class SalesforceSearchTasks(Tool):
+class SalesforceSearchTasks(_SalesforceTool):
     name: str = "salesforce_search_tasks"
     description: str | None = "Search for Salesforce tasks using a SOSL query."
-    integration: Annotated[str, Integration("salesforce")] | None = None
-    security_token: SecretStr | None = None
-    instance_url: str | None = None
-
-    def get_config(self) -> dict[str, Any]:
-        """See base class."""
-        return {
-            **super().get_config(),
-            **self._annotate_config(
-                {
-                    "integration": self.integration,
-                    "security_token": self.security_token,
-                    "instance_url": self.instance_url,
-                }
-            ),
-        }
 
     def __init__(self, **kwargs: Any) -> None:
         async def _search_tasks(
@@ -1214,7 +911,7 @@ class SalesforceSearchTasks(Tool):
             fields: list[str] | None = Field(None, description="List of Task fields to return, e.g. ['Id', 'Subject', 'Status', 'Priority', 'ActivityDate']"),
             limit: int = Field(20, description="Maximum number of tasks to return"),
         ) -> Any:
-            base, token = await _resolve_credentials(self, instance_url)
+            base, token = await self._resolve_credentials(instance_url)
 
             returning_fields = ", ".join(fields) if fields else "Id, Subject, Status, Priority, ActivityDate, OwnerId"
             sosl = f"FIND {{{search_term}}} IN ALL FIELDS RETURNING Task({returning_fields} LIMIT {limit})"
@@ -1233,25 +930,9 @@ class SalesforceSearchTasks(Tool):
         super().__init__(handler=_search_tasks, **kwargs)
 
 
-class SalesforceQuery(Tool):
+class SalesforceQuery(_SalesforceTool):
     name: str = "salesforce_query"
     description: str | None = "Execute a SOQL query against Salesforce and return matching records."
-    integration: Annotated[str, Integration("salesforce")] | None = None
-    security_token: SecretStr | None = None
-    instance_url: str | None = None
-
-    def get_config(self) -> dict[str, Any]:
-        """See base class."""
-        return {
-            **super().get_config(),
-            **self._annotate_config(
-                {
-                    "integration": self.integration,
-                    "security_token": self.security_token,
-                    "instance_url": self.instance_url,
-                }
-            ),
-        }
 
     def __init__(self, **kwargs: Any) -> None:
         async def _query_salesforce(
@@ -1259,7 +940,7 @@ class SalesforceQuery(Tool):
             soql: str = Field(..., description="SOQL query string. Example: 'SELECT Id, Name, Email FROM Contact WHERE CreatedDate = TODAY'"),
             all_rows: bool = Field(False, description="If True, includes deleted and archived records in results"),
         ) -> Any:
-            base, token = await _resolve_credentials(self, instance_url)
+            base, token = await self._resolve_credentials(instance_url)
 
             endpoint = "queryAll/" if all_rows else "query/"
 
@@ -1277,25 +958,9 @@ class SalesforceQuery(Tool):
         super().__init__(handler=_query_salesforce, **kwargs)
 
 
-class SalesforceCreateRecord(Tool):
+class SalesforceCreateRecord(_SalesforceTool):
     name: str = "salesforce_create_record"
     description: str | None = "Create a record for any Salesforce object type."
-    integration: Annotated[str, Integration("salesforce")] | None = None
-    security_token: SecretStr | None = None
-    instance_url: str | None = None
-
-    def get_config(self) -> dict[str, Any]:
-        """See base class."""
-        return {
-            **super().get_config(),
-            **self._annotate_config(
-                {
-                    "integration": self.integration,
-                    "security_token": self.security_token,
-                    "instance_url": self.instance_url,
-                }
-            ),
-        }
 
     def __init__(self, **kwargs: Any) -> None:
         async def _create_record(
@@ -1303,7 +968,7 @@ class SalesforceCreateRecord(Tool):
             object_type: str = Field(..., description="Salesforce API object name, e.g. 'Account', 'CustomObject__c'"),
             fields: dict[str, Any] = Field(..., description="Dict of Salesforce API field names to values. Example: {'Name': 'Acme Corp', 'BillingCity': 'San Francisco'}"),
         ) -> Any:
-            base, token = await _resolve_credentials(self, instance_url)
+            base, token = await self._resolve_credentials(instance_url)
 
             import httpx
 

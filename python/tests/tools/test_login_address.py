@@ -8,6 +8,7 @@ from __future__ import annotations
 import inspect
 from importlib import import_module
 from typing import Any
+from unittest.mock import AsyncMock
 
 import httpx
 import pytest
@@ -168,6 +169,83 @@ class TestSalesforce:
         await call(tool, instance_url=self.ORG)
         assert sent[0].url.host == "acme.my.salesforce.com"
 
+    @pytest.mark.parametrize("credentials", [{}, {"instance_url": "https://other.my.salesforce.com"}])
+    async def test_env_token_uses_env_org_when_connection_has_no_token(
+        self, credentials: dict[str, str], sent: list[httpx.Request], monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from timbal.tools import SalesforceQuery
+
+        monkeypatch.setenv("SALESFORCE_INSTANCE_URL", self.ORG)
+        tool = SalesforceQuery(integration=connection(monkeypatch, "salesforce", **credentials))
+        await call(tool)
+        (request,) = sent
+        assert origin(request.url) == self.ORG
+        assert request.headers["authorization"] == f"Bearer {LOGIN}"
+
+    @pytest.mark.parametrize("held_by", ["setting", "env"])
+    async def test_proxy_receives_the_configured_org(
+        self, held_by: str, sent: list[httpx.Request], monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from timbal.tools import SalesforceQuery
+
+        monkeypatch.delenv("SALESFORCE_SECURITY_TOKEN")
+        proxy = AsyncMock(return_value={"records": []})
+        monkeypatch.setattr("timbal.core.tool.execute_tool_proxy", proxy)
+        if held_by == "setting":
+            tool = SalesforceQuery(instance_url=self.ORG)
+        else:
+            monkeypatch.setenv("SALESFORCE_INSTANCE_URL", self.ORG)
+            tool = SalesforceQuery()
+        soql = "SELECT Id FROM Account"
+        result = await tool(soql=soql).collect()
+        assert result.output == {"records": []}
+        proxy.assert_awaited_once_with(tool.name, {"instance_url": self.ORG, "soql": soql, "all_rows": False})
+        assert sent == []
+
+    @pytest.mark.parametrize(
+        ("configured", "given", "error"),
+        [
+            (ORG, "https://other.my.salesforce.com", "Nothing was sent"),
+            ("https://user:pw@acme.my.salesforce.com", None, "without userinfo"),
+            (f"{ORG}?key=abc", None, "without userinfo"),
+        ],
+    )
+    async def test_proxy_rejects_an_org_mismatch_or_embedded_secrets(
+        self, configured: str, given: str | None, error: str, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from timbal.tools import SalesforceQuery
+
+        monkeypatch.delenv("SALESFORCE_SECURITY_TOKEN")
+        proxy = AsyncMock(return_value={})
+        monkeypatch.setattr("timbal.core.tool.execute_tool_proxy", proxy)
+        tool = SalesforceQuery(instance_url=configured)
+        result = await tool(soql="SELECT Id FROM Account", instance_url=given).collect()
+        proxy.assert_not_awaited()
+        assert error in result.error["message"]
+
+    @taking("salesforce", "instance_url")
+    def test_required_only_schema_keeps_the_org_when_needed(self, cls: type[Tool]) -> None:
+        tool = cls(schema_params_mode="required")
+        assert "instance_url" in tool.openai_responses_schema["parameters"]["properties"]
+        configured = cls(schema_params_mode="required", instance_url=self.ORG)
+        assert "instance_url" not in configured.format_params_model_schema()["properties"]
+
+    def test_required_only_schema_honors_explicit_filters(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        from timbal.tools import SalesforceQuery
+
+        tool = SalesforceQuery(schema_params_mode="required", schema_include_params=["all_rows"])
+        assert set(tool.format_params_model_schema()["properties"]) == {"soql", "all_rows", "instance_url"}
+        tool = SalesforceQuery(
+            schema_params_mode="required", schema_include_params=["all_rows"], schema_exclude_params=["instance_url"]
+        )
+        assert set(tool.format_params_model_schema()["properties"]) == {"soql", "all_rows"}
+        monkeypatch.setenv("SALESFORCE_INSTANCE_URL", self.ORG)
+        tool = SalesforceQuery(schema_params_mode="required")
+        assert set(tool.format_params_model_schema()["properties"]) == {"soql"}
+        # A connection can supply its own token without an org, even when the environment has both.
+        tool = SalesforceQuery(schema_params_mode="required", integration=Integration("salesforce", "1"))
+        assert set(tool.format_params_model_schema()["properties"]) == {"soql", "instance_url"}
+
     async def test_no_org_at_all(self, sent: list[httpx.Request]) -> None:
         with pytest.raises(ValueError, match="instance_url required"):
             await call(tools_in("salesforce")[0]())
@@ -199,7 +277,8 @@ class TestElasticsearch:
     @taking("elasticsearch", "host")
     async def test_without_one_the_argument_names_it(self, cls: type[Tool], sent: list[httpx.Request]) -> None:
         await call(cls(), host=self.OWN)
-        assert sent[0].url.host == "search.client.test"
+        await call(cls(), host="search.client.test:9200/")
+        assert [origin(request.url) for request in sent] == [self.OWN, self.OWN]
 
 
 class TestPinecone:

@@ -108,4 +108,4 @@ def login_address(given: str | None, own: str | None, *hosts: str, provider: str
         return None
     if hosts:
         return origin(provider_url(given, *hosts, provider=provider))
-    return given.rstrip("/")
+    return str(_parse(given)).rstrip("/")
