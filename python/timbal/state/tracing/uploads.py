@@ -90,12 +90,14 @@ def buffered(provider: type[TracingProvider]) -> bool:
     return durability(provider) == "buffered"
 
 
-def metrics_on(provider: type[TracingProvider]) -> bool:
+def metrics_on(provider: type[TracingProvider], mode: str = "") -> bool:
     """Counters go into usage only when asked: they are new usage keys for every run, so a provider's
     default mode does not turn them on."""
-    explicit = _explicit_durability(provider)
-    if explicit is not None and _mode(explicit) != "sync":
-        return True
+    # A resolved sync save can only opt in through TIMBAL_TRACE_METRICS.
+    if mode != "sync":
+        explicit = _explicit_durability(provider)
+        if explicit is not None and _mode(explicit) != "sync":
+            return True
     return os.environ.get(METRICS_ENV, "").strip().lower() in ("1", "true", "yes")
 
 
@@ -445,6 +447,9 @@ async def flush_all(timeout: float | None = None) -> None:
 
 async def _drain(run: _RunUploads) -> None:
     try:
+        # Give an immediate barrier (e.g. a tool resuming after its cancellation
+        # checkpoint) a chance to store the pending snapshot in one write.
+        await asyncio.sleep(0)
         await _upload_while_pending(run)
     finally:
         # Nothing saves a finished run again: once its last change is stored (the retry of a failed end

@@ -696,7 +696,8 @@ class RunContext(BaseModel):
                 return True
             if mode == "buffered" and uploads.schedule(self):
                 return True
-        t0 = time.monotonic()
+        metrics = uploads.metrics_on(self._tracing_provider, mode)
+        t0 = time.monotonic() if metrics else None
         try:
             wrote = await uploads.write_through(self, self._tracing_provider.put, mode)
         except Exception as e:
@@ -710,9 +711,11 @@ class RunContext(BaseModel):
             self.__dict__["_trace_unsaved"] = True
             return False
         finally:
-            uploads.count(self, "tracing:wait_ms", round((time.monotonic() - t0) * 1000))
+            if t0 is not None and (wait_ms := round((time.monotonic() - t0) * 1000)):
+                self.update_usage("tracing:wait_ms", wait_ms)
         # Stored either way. A save another one's write held (overlapping saves of a sync provider) is not a write.
-        uploads.count(self, "tracing:saves_coalesced" if wrote is False else "tracing:saves")
+        if metrics:
+            self.update_usage("tracing:saves_coalesced" if wrote is False else "tracing:saves", 1)
         self.__dict__["_trace_unsaved"] = False
         return True
 
