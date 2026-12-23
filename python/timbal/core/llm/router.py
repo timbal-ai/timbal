@@ -66,7 +66,7 @@ async def _llm_router(
     output_model: type[BaseModel] | None = None,
     base_url: str | SecretStr | None = None,
     api_key: str | SecretStr | None = None,
-    max_retries: int = 0,
+    max_retries: int | None = None,
     retry_delay: float = 1.0,
     fail_fast_rate_limit: bool = False,
     provider_params: dict[str, Any] | None = None,

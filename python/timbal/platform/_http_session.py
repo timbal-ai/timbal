@@ -16,6 +16,8 @@ from http.cookiejar import CookieJar, DefaultCookiePolicy
 
 import httpx
 
+from ..core._http_pool import HTTPPool
+
 
 class _NoResponseCookies(DefaultCookiePolicy):
     def set_ok(self, cookie, request):  # noqa: ARG002 - CookiePolicy interface
@@ -43,14 +45,6 @@ class _Session:
             await client.aclose()
 
 
-class _TracePool:
-    def __init__(self, client: httpx.AsyncClient):
-        self.client = client
-        self.users = 0
-        self.idle_since = 0.0
-        self.start = asyncio.Lock()
-
-
 class _ServerTraceSession(_Session):
     """Loop-owned trace connections. Each call supplies its own URL, credentials and timeout."""
 
@@ -60,11 +54,11 @@ class _ServerTraceSession(_Session):
 
     def __init__(self) -> None:
         super().__init__()
-        self.pools: list[_TracePool] = []
+        self.pools: list[HTTPPool] = []
         self.idle_since = self.loop.time()
         self.verify: ssl.SSLContext | None = None
 
-    def _new_pool(self, timeout: httpx.Timeout, verify: ssl.SSLContext) -> _TracePool:
+    def _new_pool(self, timeout: httpx.Timeout, verify: ssl.SSLContext) -> HTTPPool:
         # Keep HTTP/1.1 idle socket scans small, with 128 connections across eight pools.
         client = httpx.AsyncClient(
             timeout=timeout,
@@ -74,7 +68,7 @@ class _ServerTraceSession(_Session):
                 max_connections=self._CONNECTIONS_PER_POOL, max_keepalive_connections=self._CONNECTIONS_PER_POOL
             ),
         )
-        pool = _TracePool(client)
+        pool = HTTPPool(client)
         self.pools.append(pool)
         return pool
 
@@ -91,11 +85,8 @@ class _ServerTraceSession(_Session):
                 pool = self._new_pool(timeout, self.verify)
             pool.users += 1
             try:
-                # Give httpcore two turns to claim a socket before it assigns the next
-                # request in this pool. Never wait for a response before admitting a peer.
-                await pool.start.acquire()
-                self.loop.call_soon(self.loop.call_soon, pool.start.release)
-                yield pool.client
+                await pool.wait_to_start(self.loop)
+                yield pool.http
             finally:
                 pool.users -= 1
                 if not pool.users:
@@ -112,7 +103,7 @@ class _ServerTraceSession(_Session):
         stale = [p for p in self.pools if not p.users and p.idle_since <= cutoff]
         if stale:
             self.pools = [p for p in self.pools if p not in stale]
-            await asyncio.gather(*(p.client.aclose() for p in stale))
+            await asyncio.gather(*(p.http.aclose() for p in stale))
 
     async def close_if_idle(self) -> None:
         if self.retired and not self.borrowers:

@@ -7,7 +7,7 @@ import random
 
 import httpx
 import pytest
-from timbal import Agent
+from timbal import Agent, Tool
 from timbal.types.events.delta import ToolUse, ToolUseDelta
 
 OPENAI = "openai/gpt-4.1-mini"
@@ -94,6 +94,8 @@ def chat_calls(cities, rng):
                 delayed.remove(i)
             if rng.getrandbits(1):
                 update["id"] = f"c{i}"
+                if rng.getrandbits(1):
+                    del update["index"]  # An existing call can also be identified by its unique id.
             updates.append(update)
             remaining[i] = remaining[i][cut:]
             if not remaining[i]:
@@ -255,6 +257,57 @@ def message_events(text):
     yield {"type": "message_stop"}
 
 
+@pytest.mark.parametrize("model,api", [(OPENAI, "responses"), (OPENAI, "chat_completions"), (ANTHROPIC, "messages")])
+@pytest.mark.parametrize("retries", [None, 0, 1])
+async def test_agent_retry_budget_before_first_event(wire, monkeypatch, model, api, retries):
+    monkeypatch.setattr("timbal.core.llm.router.TIMBAL_OPENAI_API", api)
+    calls, replies = wire
+    replies.extend([httpx.Response(429), httpx.Response(503)])
+    if api == "chat_completions":
+        replies.append(stream(chat({"content": "ok"}), chat({}, "stop"), "[DONE]"))
+    else:
+        events = response_events if api == "responses" else message_events
+        replies.append(stream(*events("ok")))
+    agent = Agent(name="probe", model=model, max_tokens=64, tracing_provider=None)
+    options = {} if retries is None else {"max_retries": retries}
+    result = await agent(prompt="hello", retry_delay=0, **options).collect()
+    if retries is None:
+        assert result.status.code == "success", result.error
+        assert result.output.content[0].text == "ok"
+        assert len(calls) == 3
+    else:
+        assert result.status.code == "error"
+        assert len(calls) == retries + 1
+
+
+async def test_empty_successful_response_is_not_replayed_by_default(wire, monkeypatch):
+    monkeypatch.setattr("timbal.core.llm.router.TIMBAL_OPENAI_API", "responses")
+    calls, replies = wire
+    replies.extend([stream(), stream(*response_events("ok"))])
+    agent = Agent(name="probe", model=OPENAI, tracing_provider=None)
+    result = await agent(prompt="hello", retry_delay=0).collect()
+    assert result.status.code == "error"
+    assert len(calls) == 1
+
+
+async def test_custom_stream_preserves_complete_sdk_response():
+    completion = pytest.importorskip("openai.types.chat").ChatCompletion(
+        id="item",
+        object="chat.completion",
+        created=1,
+        model="example",
+        choices=[{"index": 0, "finish_reason": "stop", "message": {"role": "assistant", "content": "original reply"}}],
+    )
+
+    async def example():
+        yield completion
+
+    tool = Tool(name="example", handler=example, tracing_provider=None)
+    result = await tool().collect()
+    assert result.status.code == "success", result.error
+    assert result.output == [completion]
+
+
 @pytest.mark.usefixtures("decoder")
 @pytest.mark.parametrize(
     "model,events,stop,input_unit,cache_unit,output_unit",
@@ -283,13 +336,19 @@ async def test_text_cache_and_stop(wire, monkeypatch, model, events, stop, input
 
 
 @pytest.mark.parametrize(
-    "fragment",
+    "indices,split,fragment",
     [
-        {"function": {"arguments": '{"city":"ambiguous"}'}},
-        {"index": 2, "function": {"name": "lookup", "arguments": "{}"}},
+        ((0, 1), False, {"index": 2, "function": {"name": "lookup", "arguments": "{}"}}),
+        ((0, 1), False, None),
+        ((None, None), False, None),
+        ((0, 0), False, None),
+        ((0, None), False, None),
+        ((None, 1), False, None),
+        ((0, 0), True, None),
+        ((None, None), True, None),
     ],
 )
-async def test_chat_unidentified_arguments_cannot_execute(wire, monkeypatch, fragment):
+async def test_chat_unidentified_arguments_cannot_execute(wire, monkeypatch, indices, split, fragment):
     monkeypatch.setattr("timbal.core.llm.router.TIMBAL_OPENAI_API", "chat_completions")
     requests, replies = wire
     ran = []
@@ -299,15 +358,17 @@ async def test_chat_unidentified_arguments_cannot_execute(wire, monkeypatch, fra
         ran.append(city)
         return city
 
+    headers = []
+    for i, index in enumerate(indices):
+        header = {"id": str(i), "function": {"name": "lookup", "arguments": ""}}
+        if index is not None:
+            header["index"] = index
+        headers.append(header)
+    chunks = [chat({"tool_calls": [h]}) for h in headers] if split else [chat({"tool_calls": headers})]
+    fragment = fragment or {"function": {"arguments": '{"city":"ambiguous"}'}}
     replies.append(
         stream(
-            chat(
-                {
-                    "tool_calls": [
-                        {"id": str(i), "index": i, "function": {"name": "lookup", "arguments": ""}} for i in range(2)
-                    ]
-                }
-            ),
+            *chunks,
             chat({"tool_calls": [fragment]}),
             chat({}, "tool_calls"),
             "[DONE]",

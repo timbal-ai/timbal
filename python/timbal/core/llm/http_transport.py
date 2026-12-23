@@ -16,6 +16,7 @@ from httpx_sse import EventSource, SSEError
 
 from ...collectors.impl import ProviderEvent
 from ...utils.serialization import compact_json_bytes
+from .._http_pool import HTTPPool
 
 
 class APIStatusError(Exception):
@@ -177,14 +178,6 @@ _GROW_AT = 4
 _KEEPALIVE_EXPIRY = 4.75
 
 
-class _Pool:
-    def __init__(self, http: httpx.AsyncClient):
-        self.http = http
-        self.users = 0
-        self.idle_since = time.monotonic()
-        self.start_gate = asyncio.Lock()
-
-
 class ProviderClient:
     """Reusable HTTP/1.1 pools scoped to one provider, credential and base URL."""
 
@@ -207,7 +200,7 @@ class ProviderClient:
                 keepalive_expiry=_KEEPALIVE_EXPIRY,
             ),
         )
-        self._pools = [_Pool(self._new_http())]
+        self._pools = [HTTPPool(self._new_http())]
         self.base_url = self.http.base_url
         self.models = SimpleNamespace(list=self._list_models)
 
@@ -238,14 +231,11 @@ class ProviderClient:
         # idle pool wins ties, so a warmup and the next request share a socket.
         pool = min(self._pools, key=lambda p: p.users)
         if pool.users >= _GROW_AT and len(self._pools) < _MAX_POOLS:
-            pool = _Pool(self._new_http())
+            pool = HTTPPool(self._new_http())
             self._pools.append(pool)
         pool.users += 1
         try:
-            # Give httpcore two turns to claim a socket before it assigns
-            # the next request in this pool. Other pools start independently.
-            await pool.start_gate.acquire()
-            loop.call_soon(loop.call_soon, pool.start_gate.release)
+            await pool.wait_to_start(loop)
             yield pool.http
         finally:
             pool.users -= 1

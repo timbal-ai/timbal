@@ -178,7 +178,11 @@ class ChatCompletionCollector(BaseCollector):
     @classmethod
     @override
     def can_handle(cls, event: Any) -> bool:
-        return _openai_event(event) and hasattr(event, "choices")
+        # Compatible endpoints may omit the object tag. SDK completions and
+        # chunks both have choices, but only chunks carry streaming deltas.
+        if isinstance(event, OpenAIEvent):
+            return "choices" in event
+        return _openai_event(event) and getattr(event, "object", None) == "chat.completion.chunk"
 
     def pop_pending_stream_item(self) -> Any | None:
         """Return the next queued stream item, if any (used after process() on the peek chunk)."""
@@ -238,8 +242,9 @@ class ChatCompletionCollector(BaseCollector):
         if has_text:
             items.append(self._handle_text_content(event))
         if tool_calls:
+            seen_indices = set() if len(tool_calls) > 1 else None
             for tool_call in tool_calls:
-                items.append(self._handle_tool_call(tool_call))
+                items.append(self._handle_tool_call(tool_call, seen_indices))
         return self._emit_stream_items(items)
 
     def _handle_usage(self, event: OpenAIEvent) -> None:
@@ -295,7 +300,9 @@ class ChatCompletionCollector(BaseCollector):
             run_context.update_usage(f"{billing_id}:output_audio_tokens", output_audio_tokens)
         run_context.update_usage(f"{billing_id}:output_text_tokens{tier}", output_tokens)
 
-    def _handle_tool_call(self, tool_call: Any) -> TimbalToolUse | TimbalToolUseDelta | None:
+    def _handle_tool_call(
+        self, tool_call: Any, seen_indices: set[int] | None
+    ) -> TimbalToolUse | TimbalToolUseDelta | None:
         """Route each fragment by index, even when a chunk updates several calls."""
         if self._active_tools is None:
             self._active_tools = {}
@@ -304,15 +311,24 @@ class ChatCompletionCollector(BaseCollector):
         if index is None:
             # Compatible providers sometimes omit the index on single calls.
             # Never guess where anonymous arguments belong in a parallel batch.
-            if len(self._active_tools) > 1:
-                index = next((i for i, t in self._active_tools.items() if call_id and t["id"] == call_id), None)
-                if index is None:
+            if seen_indices is not None or len(self._active_tools) > 1:
+                matches = [i for i, t in self._active_tools.items() if call_id and t["id"] == call_id]
+                if len(matches) != 1:
                     raise ValueError("Ambiguous tool call fragment without an index")
+                index = matches[0]
             else:
                 index = next(iter(self._active_tools), 0)
 
+        if seen_indices is not None:
+            if index in seen_indices:
+                raise ValueError("Duplicate tool call index in one Chat Completions chunk")
+            seen_indices.add(index)
+
         call = self._active_tools.get(index)
         if call is None or (call_id and call["id"] and call_id != call["id"]):
+            # A displaced header with no arguments would execute using tool defaults.
+            if call is not None and not call["input"].strip():
+                raise ValueError("Tool call index reused before arguments arrived")
             call = {"type": "tool_use", "id": "", "name": "", "input": ""}
             self._active_tools[index] = call
             self._tool_calls.append(call)

@@ -68,7 +68,7 @@ class _IdleWatchdog:
 
 async def _retry_on_error(
     async_gen_func,
-    max_retries: int,
+    max_retries: int | None,
     retry_delay: float,
     context: str,
     fail_fast_rate_limit: bool = False,
@@ -87,7 +87,8 @@ async def _retry_on_error(
 
     Args:
         async_gen_func: Async callable that returns an async generator
-        max_retries: Maximum number of retry attempts
+        max_retries: Explicit retry budget, including empty streams and stalls
+            before output. When omitted, retry transient provider errors twice.
         retry_delay: Base delay for exponential backoff
         context: Description for logging (e.g., "Anthropic API")
         fail_fast_rate_limit: If True, rate-limit errors (RateLimitError / 429)
@@ -105,7 +106,11 @@ async def _retry_on_error(
     Raises:
         Exception: Original exception if not retryable or max retries exceeded
     """
-    last_error = None
+    # The SDKs retried transient requests twice. Empty streams and Timbal's
+    # idle watchdog have always required an explicit budget to replay a call.
+    retry_empty_or_stalled = max_retries is not None
+    if max_retries is None:
+        max_retries = 2
 
     for attempt in range(max_retries + 1):
         async_gen = None
@@ -127,7 +132,8 @@ async def _retry_on_error(
             return  # Successfully completed
 
         except StopAsyncIteration as e:
-            # Empty stream detected
+            if not retry_empty_or_stalled:
+                raise RuntimeError("Empty provider stream") from e
             last_error = e
             error_type = "empty_stream"
             error_msg = "Empty stream"
@@ -138,6 +144,8 @@ async def _retry_on_error(
                 await async_gen.aclose()
             if e.after_output:
                 logger.error("Model stream stalled after output", context=context, idle_timeout=idle_timeout)
+                raise
+            if not retry_empty_or_stalled:
                 raise
             last_error = e
             error_type = "stream_stalled"
