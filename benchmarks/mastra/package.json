@@ -12,6 +12,6 @@
     "@mastra/core": "^1.57.0",
     "@mastra/observability": "^1.16.5",
     "ai": "^7.0.56",
-    "zod": "^4.4.3"
+    "zod": "^4.6.7"
   }
 }
