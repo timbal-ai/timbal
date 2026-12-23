@@ -49,6 +49,10 @@ Only `/stream` keeps a replayable log. A `/run` is read to completion by the one
 
 The server still records the original events for replay and uses their full size for eviction. Trace storage is unchanged. Read `GET /runs/{run_id}/events?after=0` to inspect the full inputs, or pass `include_inputs=false` again to resume the smaller view. The flag only controls response size. It does not redact data or restrict access.
 
+To compress either view, install `timbal[server,zstd]` and request `POST /stream?include_inputs=false&compress=true` with `Accept-Encoding: zstd`. The server flushes each event immediately. It falls back to plain SSE if the codec is unavailable or the client does not advertise Zstd. The default `compress=false` keeps existing streams unchanged even for clients that advertise Zstd automatically.
+
+On busy workers, per-event compression can increase cancellation latency. If you send `POST /cancel/{run_id}` during a stream, leave room in the client pool for that request. An idle keep-alive connection can reduce the delay. On supported systems, Uvicorn can use `uvloop` and `httptools` when installed. Both are optional.
+
 ### Reconnecting
 
 `GET /runs/{run_id}/events`:

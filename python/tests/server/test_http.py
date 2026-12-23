@@ -387,6 +387,46 @@ class TestRunEventsEndpoint:
         assert client.get(replay, params={"include_inputs": False}).json()["expired"]
         assert client.get(replay, params={"after": 1}).json()["events"] == [{"seq": 2, "data": Event().model_dump()}]
 
+    @pytest.mark.parametrize("url", ["/stream", "/stream?include_inputs=false", "/stream?compress=false"])
+    def test_stream_compression_is_opt_in(self, client, url):
+        response = client.post(url, json={"x": "hello"}, headers={"Accept-Encoding": "zstd"})
+        assert response.status_code == 200 and "content-encoding" not in response.headers
+        assert "id: 1\ndata: " in response.text
+
+    @pytest.mark.parametrize("encoding", ["*", "gzip, zstd;q=0", "zstd;q=0.1, identity", "zstd;q=bad", "x-zstd"])
+    def test_compression_requires_explicit_support(self, client, encoding):
+        response = client.post("/stream?compress=true", json={"x": "hello"}, headers={"Accept-Encoding": encoding})
+        assert response.status_code == 200 and "content-encoding" not in response.headers
+        assert "Accept-Encoding" in response.headers["vary"]
+
+    def test_no_optional_encoder_still_streams(self, client, monkeypatch):
+        monkeypatch.setitem(sys.modules, "zstandard", None)
+        response = client.post("/stream?compress=true", json={"x": "hello"}, headers={"Accept-Encoding": "zstd"})
+        assert "content-encoding" not in response.headers
+        assert "id: 1\ndata: " in response.text
+
+    @pytest.mark.parametrize("include_inputs", [True, False])
+    def test_zstd_matches_full_replay(self, client, include_inputs):
+        pytest.importorskip("zstandard")
+        response = client.post(
+            "/stream",
+            params={"compress": True, "include_inputs": include_inputs},
+            json={"x": "hello", "context": {"id": "encoded", "tool_policy": "read_only"}},
+            headers={"Accept-Encoding": "gzip, ZsTd; q=0.8"},
+        )
+        assert response.headers["content-encoding"] == "zstd"
+        assert response.headers["x-timbal-tool-policy"] == "read_only"
+        assert "Accept-Encoding" in response.headers["vary"]
+        events = client.get("/runs/encoded/events").json()["events"]
+        outputs = [e["data"] for e in events if e["data"]["type"] == "OUTPUT"]
+        assert outputs and outputs[-1]["input"]["x"] == "hello"
+        if not include_inputs:
+            for output in outputs:
+                del output["input"]
+        assert events and response.text == "".join(
+            f"id: {event['seq']}\ndata: {json.dumps(event['data'])}\n\n" for event in events
+        )
+
     def test_replay_byte_limit_counts_the_sse_payload(self, tool_app, client):
         payload_size = len(json.dumps({"n": 0}).encode())
         tool_app.state.runnable = _burst
@@ -529,13 +569,20 @@ class TestTruncationIsAnnounced:
         app.state.job_store = JobStore(max_events=1)
         return app
 
-    def test_a_stream_the_log_outran_says_so(self, burst_app):
+    @pytest.mark.parametrize("compress", [False, True])
+    def test_a_stream_the_log_outran_says_so(self, burst_app, compress):
+        if compress:
+            pytest.importorskip("zstandard")
         client = TestClient(burst_app)
-
-        body = client.post("/stream", json={"context": {"id": "outrun-stream"}}).text
-
-        assert "event: expired" in body
-        assert '"expired": true' in body
+        response = client.post(
+            "/stream",
+            params={"compress": compress},
+            headers={"Accept-Encoding": "zstd"},
+            json={"context": {"id": "outrun-stream"}},
+        )
+        assert response.headers.get("content-encoding") == ("zstd" if compress else None)
+        assert "event: expired" in response.text
+        assert '"expired": true' in response.text
 
     def test_a_run_the_log_outran_fails_instead_of_lying(self, burst_app):
         """Returning the last event it happened to see would report a mid-run

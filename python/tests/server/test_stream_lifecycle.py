@@ -1,12 +1,32 @@
 """The HTTP reader can disappear while the underlying job continues to run."""
 
 import asyncio
+import os
 
 import pytest
 from starlette.background import BackgroundTask
+from starlette.requests import Request
 from starlette.responses import StreamingResponse
-from timbal.server.http import _event_streamer
+from timbal.server.http import _compressed_events, _event_streamer, _stream_encoder
 from timbal.server.jobs import Job, JobStore
+
+
+async def test_zstd_flushes_first_token_and_finishes_a_single_frame():
+    zstd = pytest.importorskip("zstandard")
+    request = Request({"type": "http", "headers": [(b"accept-encoding", b"zstd")]})
+    job = Job(compact=True)
+    job.append('{"type": "DELTA", "text": "first"}')
+    stream = _compressed_events(_event_streamer("id", job), _stream_encoder(request))
+    decoder = zstd.ZstdDecompressor().decompressobj()
+    # No second event or EOF to force out a buffered first token.
+    async with asyncio.timeout(2):
+        assert decoder.decompress(await anext(stream)) == b'id: 1\ndata: {"type": "DELTA", "text": "first"}\n\n'
+    assert not decoder.eof
+    large = os.urandom(64000).hex()
+    job.append(f'"{large}"')
+    job.finish()
+    assert b"".join([decoder.decompress(chunk) async for chunk in stream]) == f'id: 2\ndata: "{large}"\n\n'.encode()
+    assert decoder.eof and not decoder.unused_data
 
 
 async def test_compact_replay_across_trim_and_multiple_readers():
@@ -38,7 +58,8 @@ async def test_buffered_follow_never_allocates_a_waiter(monkeypatch):
 @pytest.mark.parametrize(
     "exit_mode", ["disconnect", "blocked_send", "cancel", "receive_failure", "send_failure", "finish"]
 )
-async def test_reader_teardown(exit_mode):
+@pytest.mark.parametrize("compressed", [False, True])
+async def test_reader_teardown(exit_mode, compressed):
     job = Job(compact=True)
     job.append("a")
     listening = asyncio.Event()
@@ -69,7 +90,12 @@ async def test_reader_teardown(exit_mode):
             if exit_mode == "send_failure":
                 raise OSError("send failed")
 
-    response = StreamingResponse(_event_streamer("id", job), background=BackgroundTask(mark, background))
+    events = _event_streamer("id", job)
+    if compressed:
+        zstd = pytest.importorskip("zstandard")
+        request = Request({"type": "http", "headers": [(b"accept-encoding", b"zstd")]})
+        events = _compressed_events(events, _stream_encoder(request))
+    response = StreamingResponse(events, background=BackgroundTask(mark, background))
     reader = asyncio.create_task(response({"asgi": {"spec_version": "2.3"}}, receive, send))
     async with asyncio.timeout(2):
         await started.wait()
@@ -90,7 +116,10 @@ async def test_reader_teardown(exit_mode):
     assert stopped.is_set()
     assert not job._waiters
     assert background.is_set() == (exit_mode in {"disconnect", "blocked_send", "finish"})
-    assert sent[1]["body"] == b"id: 1\ndata: a\n\n"
+    first = sent[1]["body"]
+    if compressed:
+        first = zstd.ZstdDecompressor().decompressobj().decompress(first)
+    assert first == b"id: 1\ndata: a\n\n"
     if exit_mode == "finish":
         assert sent[-1]["more_body"] is False
     else:

@@ -3,6 +3,7 @@ import asyncio
 import contextlib
 import json
 import os
+import re
 import sys
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
@@ -76,6 +77,39 @@ async def _event_streamer(job_id: str, job: Job, include_inputs: bool = True) ->
             }
         )
         yield f"event: expired\ndata: {notice}\n\n"
+
+
+def _stream_encoder(req: Request) -> Any:
+    # Require explicit support. Wildcards are common even on clients without
+    # streaming Zstandard support.
+    weights = {}
+    for header in req.headers.getlist("accept-encoding"):
+        for item in header.lower().split(","):
+            match = re.fullmatch(r"(zstd|identity)(?:\s*;\s*q=(0(?:\.[0-9]{0,3})?|1(?:\.0{0,3})?))?", item.strip())
+            if match:
+                weights[match[1]] = float(match[2] or 1)
+    if not weights.get("zstd") or weights["zstd"] < weights.get("identity", 0):
+        return None
+    try:
+        import zstandard
+    except ImportError:
+        return None
+
+    # Each live stream owns a compressor. Bound its history to 16 KiB.
+    params = zstandard.ZstdCompressionParameters.from_level(1, window_log=14, hash_log=12)
+    return zstandard.ZstdCompressor(compression_params=params).chunker(chunk_size=8192)
+
+
+async def _compressed_events(events: AsyncGenerator[str, None], encoder: Any) -> AsyncGenerator[bytes, None]:
+    # One frame per response. Flush every SSE event so even a short first
+    # token is readable while the provider is still generating.
+    async for event in events:
+        for chunk in encoder.compress(event.encode()):
+            yield chunk
+        for chunk in encoder.flush():
+            yield chunk
+    for chunk in encoder.finish():
+        yield chunk
 
 
 def _stream_payload(event: Any) -> str:
@@ -451,7 +485,7 @@ def create_app() -> FastAPI:
         )
 
     @app.post("/stream")
-    async def stream(req: Request, include_inputs: bool = True) -> Response:
+    async def stream(req: Request, include_inputs: bool = True, compress: bool = False) -> Response:
         req_data = await req.json()
         run_context, require_new = await _request_context(req_data)
         run_id = None
@@ -459,13 +493,20 @@ def create_app() -> FastAPI:
             set_run_context(run_context)
             run_id = run_context.id
 
+        # Clients often advertise Zstd automatically. Keep compression opt-in
+        # because flushing every event can delay dispatch on busy workers.
+        encoder = _stream_encoder(req) if compress else None
         job_id, job = _create_job(run_id, req_data, require_new=require_new)
-
-        return StreamingResponse(
-            _event_streamer(job_id, job, include_inputs),
-            media_type="text/event-stream",
-            headers=_policy_headers(run_context),
-        )
+        events = _event_streamer(job_id, job, include_inputs)
+        headers = _policy_headers(run_context) or {}
+        if compress:
+            headers["Vary"] = "Accept-Encoding"
+        if encoder is not None:
+            headers["Content-Encoding"] = "zstd"
+            return StreamingResponse(
+                _compressed_events(events, encoder), media_type="text/event-stream", headers=headers
+            )
+        return StreamingResponse(events, media_type="text/event-stream", headers=headers)
 
     @app.get("/runs/{run_id}/events")
     async def run_events(
