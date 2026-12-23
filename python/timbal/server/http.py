@@ -39,7 +39,14 @@ logger = structlog.get_logger("timbal.server.http")
 MAX_WAIT_MS = 30_000
 
 
-async def _event_streamer(job_id: str, job: Job) -> AsyncGenerator[str, None]:
+def _event_data(event: str, include_inputs: bool) -> Any:
+    data = json.loads(event)
+    if not include_inputs and isinstance(data, dict) and data.get("type") == "OUTPUT":
+        data.pop("input", None)
+    return data
+
+
+async def _event_streamer(job_id: str, job: Job, include_inputs: bool = True) -> AsyncGenerator[str, None]:
     # `id:` carries the seq so a client reading the stream always knows
     # the cursor to reconnect with, without having to look inside the
     # payload. Reconnection itself goes through
@@ -49,6 +56,10 @@ async def _event_streamer(job_id: str, job: Job) -> AsyncGenerator[str, None]:
     last_seen = 0
     async for seq, event in job.follow():
         last_seen = seq
+        # Project only on the way out. Replay keeps the original snapshot, byte
+        # budget and cursor. Deltas without an input never need a second decode.
+        if not include_inputs and '"input":' in event:
+            event = json.dumps(_event_data(event, include_inputs=False))
         yield f"id: {seq}\ndata: {event}\n\n"
 
     if last_seen < job.last_seq:
@@ -440,7 +451,7 @@ def create_app() -> FastAPI:
         )
 
     @app.post("/stream")
-    async def stream(req: Request) -> Response:
+    async def stream(req: Request, include_inputs: bool = True) -> Response:
         req_data = await req.json()
         run_context, require_new = await _request_context(req_data)
         run_id = None
@@ -451,7 +462,9 @@ def create_app() -> FastAPI:
         job_id, job = _create_job(run_id, req_data, require_new=require_new)
 
         return StreamingResponse(
-            _event_streamer(job_id, job), media_type="text/event-stream", headers=_policy_headers(run_context)
+            _event_streamer(job_id, job, include_inputs),
+            media_type="text/event-stream",
+            headers=_policy_headers(run_context),
         )
 
     @app.get("/runs/{run_id}/events")
@@ -460,6 +473,7 @@ def create_app() -> FastAPI:
         after: int = 0,
         limit: int = DEFAULT_READ_LIMIT,
         wait_ms: int = 0,
+        include_inputs: bool = True,
     ) -> Response:
         """Replay a run's events after a cursor — the reconnect path for `/stream`.
 
@@ -497,7 +511,7 @@ def create_app() -> FastAPI:
             status_code=200,
             content={
                 "run_id": run_id,
-                "events": [{"seq": seq, "data": json.loads(event)} for seq, event in events],
+                "events": [{"seq": seq, "data": _event_data(event, include_inputs)} for seq, event in events],
                 "next_cursor": next_cursor,
                 "done": done,
                 "expired": False,

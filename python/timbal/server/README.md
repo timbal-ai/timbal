@@ -43,6 +43,12 @@ After a stream finishes, a background worker can compress its retained JSON in i
 
 Only `/stream` keeps a replayable log. A `/run` is read to completion by the one request that started it and nothing can reconnect to it, so its events are dropped as they are consumed rather than held — otherwise every non-streaming request would pin a whole run's deltas in memory for five minutes after answering. `/runs/{run_id}/events` reports `expired: true` for a `/run`.
 
+### Smaller live streams
+
+`POST /stream` sends full events by default. For a UI that only needs the result, use `POST /stream?include_inputs=false`. This omits the top-level `input` on each `OUTPUT` event, including repeated model history. Tool results, nested fields, deltas, errors and SSE ids stay intact.
+
+The server still records the original events for replay and uses their full size for eviction. Trace storage is unchanged. Read `GET /runs/{run_id}/events?after=0` to inspect the full inputs, or pass `include_inputs=false` again to resume the smaller view. The flag only controls response size. It does not redact data or restrict access.
+
 ### Reconnecting
 
 `GET /runs/{run_id}/events`:
@@ -51,6 +57,7 @@ Only `/stream` keeps a replayable log. A `/run` is read to completion by the one
 |---|---|
 | `after` | Last `seq` seen (exclusive). Default `0` = from the start. |
 | `limit` | Max events per response, clamped to 1–2000. Default `500`. |
+| `include_inputs` | Include the top-level `input` on `OUTPUT` events. Defaults to `true` for every request. |
 | `wait_ms` | Long-poll budget, clamped to 0–30000. Default `0` (return immediately). When `>0` and nothing is available past `after`, the request blocks until an event arrives, the run ends, or the timeout elapses. |
 
 ```json

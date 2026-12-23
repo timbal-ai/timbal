@@ -344,6 +344,49 @@ class TestRunEventsEndpoint:
         assert events == [{"seq": seq, "data": data} for seq, data in enumerate(expected, 1)]
         assert calls == ["json", "json"]
 
+    @pytest.mark.parametrize("include_inputs", [True, False])
+    def test_output_inputs_are_a_per_reader_choice(self, tool_app, client, include_inputs):
+        class Event(BaseModel):
+            type: str
+            input: dict
+            output: dict
+
+        delta = {"type": "DELTA", "input": {"keep": True}, "output": {}}
+        output = {"type": "OUTPUT", "input": {"messages": ["🌍"]}, "output": {"input": "nested"}}
+
+        async def stream(**_kwargs):
+            yield Event(**delta)
+            yield Event(**output)
+
+        tool_app.state.runnable = stream
+        url = "/stream" if include_inputs else "/stream?include_inputs=false"
+        response = client.post(url, json={"context": {"id": "views"}})
+        compact = {"type": "OUTPUT", "output": {"input": "nested"}}
+        assert response.text == (
+            f"id: 1\ndata: {json.dumps(delta)}\n\nid: 2\ndata: {json.dumps(output if include_inputs else compact)}\n\n"
+        )
+        replay = "/runs/views/events"
+        tail = client.get(replay, params={"after": 1, "limit": 1, "include_inputs": False}).json()
+        assert tail["events"] == [{"seq": 2, "data": compact}]
+        assert tail["next_cursor"] == 2 and tail["done"] and not tail["expired"]
+        assert client.get(replay).json()["events"] == [{"seq": 1, "data": delta}, {"seq": 2, "data": output}]
+
+    def test_omitting_inputs_does_not_change_the_replay_budget(self, tool_app, client):
+        class Event(BaseModel):
+            type: str = "OUTPUT"
+            input: str = "x" * 2048
+
+        async def stream(**_kwargs):
+            yield Event()
+            yield Event()
+
+        tool_app.state.runnable = stream
+        tool_app.state.job_store = JobStore(max_bytes=1024)
+        client.post("/stream?include_inputs=false", json={"context": {"id": "oversized"}})
+        replay = "/runs/oversized/events"
+        assert client.get(replay, params={"include_inputs": False}).json()["expired"]
+        assert client.get(replay, params={"after": 1}).json()["events"] == [{"seq": 2, "data": Event().model_dump()}]
+
     def test_replay_byte_limit_counts_the_sse_payload(self, tool_app, client):
         payload_size = len(json.dumps({"n": 0}).encode())
         tool_app.state.runnable = _burst
