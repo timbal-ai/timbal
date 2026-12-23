@@ -772,6 +772,16 @@ def response_call_cases():
     equivalent = {**final, "arguments": '{"city": "Paris"}', "sequence_number": 2}
 
     yield pytest.param([added, delta, final, changed], ["c"], id="changed-item-id")
+    yield pytest.param([final, added, changed], ["c"], id="late-header-changed-item-id")
+    yield pytest.param([other, added, changed], [], id="late-header-conflict")
+    early = {**final, "item_id": "early"}
+    yield pytest.param([early, done], ["c"], id="no-header-changed-item-id")
+    unindexed = {k: v for k, v in early.items() if k != "output_index"}
+    yield pytest.param([{**unindexed, "call_id": "c"}, done], ["c"], id="match-by-call-id")
+    yield pytest.param([unindexed, done], [], id="no-shared-identifier")
+    yield pytest.param([early, parallel, done], ["d", "c"], id="interleaved-early-arguments")
+    yield pytest.param([{**early, "call_id": "other"}, done], [], id="early-call-id-conflict")
+    yield pytest.param([{**early, "arguments": other["arguments"]}, done], [], id="early-arguments-conflict")
     yield pytest.param([added, delta, final, done, changed], ["c"], id="repeated-call")
     yield pytest.param([added, delta, final, done, parallel], ["c", "d"], id="parallel")
     yield pytest.param([added, final, done], ["c"], id="arguments-done")
@@ -809,9 +819,8 @@ async def test_responses_call_identity_and_final_arguments(wire, monkeypatch, ch
         return
 
     assert events[-1].status.code == "success", events[-1].error
-    expected = {"f": {"city": "Paris"}}
-    if len(call_ids) == 2:
-        expected["g"] = {"city": "Paris"}
+    item_ids = {"c": "f", "d": "g"}
+    expected = {item_ids[call_id]: {"city": "Paris"} for call_id in call_ids}
     assert streamed_tool_inputs(events) == expected
     stops = [e.item.id for e in events if e.type == "DELTA" and e.item.type == "content_block_stop"]
     assert [item_id for item_id in stops if item_id in expected] == list(expected)

@@ -504,11 +504,23 @@ class ResponseCollector(CompletionCollector):
 
     def _handle_function_call_done(self, event: ResponseEvent) -> Any:
         item = event.item
-        item_id = getattr(item, "id", None)
+        reported_id = getattr(item, "id", None)
         call_id = getattr(item, "call_id", None)
-        self._check_pending_arguments(item_id, item)
-        if item_id not in self.content and call_id in self._function_items:
-            item_id = self._function_items[call_id]
+        item_id = reported_id if reported_id in self.content else self._function_items.get(call_id, reported_id)
+        if self._pending_arguments:
+            self._check_pending_arguments(item_id, item)
+            # Without a header, a renamed item can still be identified by its
+            # call_id or output_index. Never borrow another open call's arguments.
+            index = getattr(event, "output_index", None)
+            for key, pending in tuple(self._pending_arguments.items()):
+                if key in self.content:
+                    continue
+                if (
+                    key == reported_id
+                    or (call_id and call_id == getattr(pending, "call_id", None))
+                    or (index is not None and index == getattr(pending, "output_index", None))
+                ):
+                    self._check_pending_arguments(key, item)
 
         if item_id in self.content:
             update = self._finish_function_call(item_id, item)
