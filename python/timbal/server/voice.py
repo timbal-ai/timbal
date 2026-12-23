@@ -1545,6 +1545,8 @@ def build_voice_session(
         model=model_override,
         **session_kwargs,
     )
+    # The same transcriber again, for the person the call may be handed to (``VoiceSession.listen``).
+    session.person_stt_factory = lambda: _resolve_configured_stt(stt_provider, stt_model_requested)
     meta = {
         "session_id": session.session_id,
         "stt_provider": stt_provider,

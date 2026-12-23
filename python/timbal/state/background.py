@@ -551,6 +551,11 @@ _OWN_TURN_LINE = (
     "Nobody said anything new: this turn was started by the update(s) below. Tell the user what matters "
     "about them, briefly. If none of it is worth mentioning, you may reply with nothing."
 )
+# A call the agent handed to a person and only listens to (``VoiceSession.listen``).
+_UNHEARD_TURN_LINE = (
+    "Nobody is talking to you: this turn was started by the update(s) below. Nobody hears or reads what you write "
+    "in it. Only what you do with your tools counts; if there is nothing to do, reply with nothing."
+)
 # Neither note names the tool that messages agents: it may have another name (a tool set has one called
 # send_to_agent) or not be offered at all (a read-only turn, a session in no directory), and a name here would
 # steer the answer into whatever tool has it. The tool's own description says how to answer.
@@ -580,13 +585,18 @@ _AGENT_EVENTS_NOTE = (
 
 
 def format_session_notice(
-    completions: Sequence[dict[str, Any]], events: Sequence[SessionEvent] = (), *, own_turn: bool = False
+    completions: Sequence[dict[str, Any]],
+    events: Sequence[SessionEvent] = (),
+    *,
+    own_turn: bool = False,
+    heard: bool = True,
 ) -> Any:
     """The runtime ``user`` message carrying finished tasks and posted events into a turn.
 
     ``own_turn``: the session started this turn because of them (no new user
     message). Without events and ``own_turn`` this is exactly
     :func:`format_background_completion_notice`.
+    ``heard=False``: nobody hears that turn's reply.
     """
     if not events and not own_turn:
         return format_background_completion_notice(list(completions))
@@ -596,7 +606,10 @@ def format_session_notice(
     sections: list[str] = []
     if own_turn:
         from_agents = bool(events) and not completions and all(event.source == "agent" for event in events)
-        sections.append(_AGENT_OWN_TURN_LINE if from_agents else _OWN_TURN_LINE)
+        if not heard:
+            sections.append(_UNHEARD_TURN_LINE)
+        else:
+            sections.append(_AGENT_OWN_TURN_LINE if from_agents else _OWN_TURN_LINE)
     if completions:
         sections.append(_completion_notice_text(list(completions)))
     if events:

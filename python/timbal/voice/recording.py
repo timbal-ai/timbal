@@ -29,11 +29,14 @@ from __future__ import annotations
 import fractions
 import json
 import time
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
 
 import structlog
+
+from .listening import StreamStart
 
 try:
     import av
@@ -57,6 +60,73 @@ class RecordingResult:
     audio_path: Path
     manifest_path: Path | None
     duration_secs: float
+
+
+class LiveSides:
+    """The live audio of two people, written side by side as they spoke.
+
+    A stream of a call's audio has no holes: what the network loses is filled with silence before it gets here. It can
+    only come late, when this process was held up, and then all of it does. So a stream is written one chunk after the
+    other, and each side waits for the other's audio of the same moment. Where a stream starts is the one thing that
+    is not in the audio, and whoever starts it says so (:meth:`begin`).
+    """
+
+    #: How long one side's audio waits for the other's. Past it there is no stream there.
+    HOLD_SECS = 10.0
+
+    def __init__(
+        self,
+        sample_rate: int,
+        write: Callable[[bytes, bytes], None],
+        *,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
+        self._write = write
+        self._clock = clock
+        self._sample_rate = sample_rate
+        self._hold = int(sample_rate * self.HOLD_SECS) * 2
+        self._began = clock()
+        self._waiting = (bytearray(), bytearray())
+        # Where on the call each side's audio ends, in bytes.
+        self._ends = [0, 0]
+
+    @property
+    def waiting_bytes(self) -> int:
+        """Audio not written yet."""
+        return sum(map(len, self._waiting))
+
+    def begin(self, side: int, marker: bytes = b"") -> None:
+        """Pad up to the stream's start. A plain empty chunk still means it starts now."""
+        now = self._clock()
+        started_at = min(now, marker.started_at) if isinstance(marker, StreamStart) else now
+        self._pad(side, int((started_at - self._began) * self._sample_rate) * 2)
+
+    def add(self, side: int, chunk: bytes) -> None:
+        """``chunk``: whole samples."""
+        self._waiting[side].extend(chunk)
+        self._ends[side] += len(chunk)
+        self._pad(1 - side, self._ends[side] - self._hold)
+        self._write_both()
+
+    def finish(self) -> None:
+        """No more audio. What is left is written, over silence where the other side has none."""
+        for side in (0, 1):
+            self._pad(side, max(self._ends))
+        self._write_both()
+
+    def _pad(self, side: int, until: int) -> None:
+        missing = until - self._ends[side]
+        if missing > 0:
+            self._waiting[side].extend(b"\x00" * missing)
+            self._ends[side] = until
+
+    def _write_both(self) -> None:
+        size = min(map(len, self._waiting))
+        if size:
+            caller, person = (bytes(side[:size]) for side in self._waiting)
+            for side in self._waiting:
+                del side[:size]
+            self._write(caller, person)
 
 
 class CallRecorder:
@@ -99,8 +169,13 @@ class CallRecorder:
         self._mic_rem = b""
         self._agent_pending = bytearray()
         self._mic_bytes = 0
+        self._mic_through: float | None = None
+        self._mic_before_person = 0
         self._agent_bytes = 0
         self._samples_written = 0
+        # The caller and the person who took the agent's side (``start_person``).
+        self._live: LiveSides | None = None
+        self._person_rem = b""
         self._closed = False
         self._failed = False
         self._result: RecordingResult | None = None
@@ -125,8 +200,8 @@ class CallRecorder:
 
     @property
     def agent_pending_bytes(self) -> int:
-        """Agent PCM queued but not yet drained onto the timeline."""
-        return len(self._agent_pending)
+        """Agent PCM queued but not yet drained onto the timeline. With a person on that side, either side's."""
+        return len(self._agent_pending) if self._live is None else self._live.waiting_bytes
 
     @property
     def duration_secs(self) -> float:
@@ -176,8 +251,17 @@ class CallRecorder:
     # -- Feed points -----------------------------------------------------------
 
     def add_mic(self, chunk: bytes) -> None:
-        """Caller audio: advances the call clock and drains the agent queue."""
-        if self._closed or self._failed or not chunk:
+        """Caller audio: advances the call clock and drains the agent queue.
+
+        Next to a person (:meth:`start_person`), an empty chunk marks a new stream. A ``StreamStart`` gives its time.
+        """
+        if self._closed or self._failed:
+            return
+        if not chunk:
+            if self._live is not None:
+                # The old caller stream ended. Its unread time cannot belong to a new one.
+                self._mic_before_person = 0
+                self._live.begin(0, chunk)
             return
         data = self._mic_rem + chunk
         usable = len(data) - (len(data) % 2)
@@ -186,6 +270,17 @@ class CallRecorder:
         if not data:
             return
         self._mic_bytes += len(data)
+        if self._live is not None:
+            if self._mic_before_person:
+                size = min(len(data), self._mic_before_person)
+                self._mic_before_person -= size
+                self._write(data[:size], bytes(size))
+                data = data[size:]
+                if not data:
+                    return
+            self._live.add(0, data)
+            return
+        self._mic_through = time.monotonic()
         agent = bytes(self._agent_pending[: len(data)])
         del self._agent_pending[: len(agent)]
         if len(agent) < len(data):
@@ -193,11 +288,37 @@ class CallRecorder:
         self._write(data, agent)
 
     def add_agent(self, chunk: bytes) -> None:
-        """Agent TTS PCM: queued, drained in real time by the mic clock."""
-        if self._closed or self._failed or not chunk:
+        """Agent TTS PCM: queued, drained in real time by the mic clock.
+
+        After :meth:`start_person`, the person's audio. Empty chunks mark new streams as in :meth:`add_mic`.
+        """
+        if self._closed or self._failed:
+            return
+        if not chunk:
+            if self._live is not None:
+                self._live.begin(1, chunk)
             return
         self._agent_bytes += len(chunk)
+        if self._live is not None:
+            chunk = self._person_rem + chunk
+            usable = len(chunk) - (len(chunk) % 2)
+            self._person_rem = chunk[usable:]
+            self._live.add(1, chunk[:usable])
+            return
         self._agent_pending.extend(chunk)
+
+    def start_person(self, *, mic_blocked: bool = False) -> None:
+        """A person takes the agent's side of the recording: ``add_agent`` is now their voice, live.
+
+        What the agent still had queued was not heard and is dropped.
+        """
+        self._agent_pending.clear()
+        if mic_blocked and self._mic_through is not None:
+            # The continuous mic still owes the PCM between the blocked frame and now. Write it
+            # ahead of the live pair as it arrives, without allocating silence for the whole stall.
+            elapsed = time.monotonic() - self._mic_through
+            self._mic_before_person = max(0, round(elapsed * self._sample_rate)) * 2
+        self._live = LiveSides(self._sample_rate, self._write, clock=time.monotonic)
 
     def drop_agent_tail(self, nbytes: int) -> int:
         """Barge-in: drop the last ``nbytes`` of queued agent audio (unheard).
@@ -207,6 +328,9 @@ class CallRecorder:
         untouched — it was heard.
         """
         if self._closed or self._failed or nbytes <= 0:
+            return 0
+        if self._live is not None:
+            # The agent's unheard audio went with ``start_person``. What is queued now is a person speaking.
             return 0
         drop = min(nbytes, len(self._agent_pending))
         drop -= drop % 2
@@ -228,6 +352,8 @@ class CallRecorder:
         self._closed = True
         if not self._failed:
             try:
+                if self._live is not None:
+                    self._live.finish()
                 if self._agent_pending:
                     tail = bytes(self._agent_pending)
                     self._agent_pending.clear()

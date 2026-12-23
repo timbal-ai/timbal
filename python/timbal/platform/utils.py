@@ -298,6 +298,9 @@ async def _request(
                 timeout=timeout,
                 **payload_kwargs,
             )
+            # The body is read. httpx's stream refers back to its response, whose request holds the
+            # content sent: left in that cycle, a saved trace waits in memory for a full collection.
+            res.stream = httpx.ByteStream(b"")
             res.raise_for_status()
             return res
 

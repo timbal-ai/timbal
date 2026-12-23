@@ -432,6 +432,22 @@ The tool never asks twice: when the request may have reached the platform and no
 
 While it rings, the caller hears what the agent said before the call and your [fillers](/voice/fillers): in the example, a hold line every ten seconds, at most twice.
 
+### Keep the agent listening
+
+By default the agent leaves once the person answers. With `stay_listening=True` it stays, and nobody hears it:
+
+```python
+BridgeCall(destinations={"operator": {"to": "2001"}}, stay_listening=True)
+```
+
+- The recording and the transcript go on to the end of the call. What the person says has the role `operator`. In a [`split` recording](/voice/recording) the caller is on the left, and the person takes the agent's place on the right.
+- The turn that made the bridge goes on, so the agent can still use its tools. `session.notify` starts another turn while they talk. What the two of them say to each other starts none.
+- When either of them hangs up, the agent gets a last turn with who hung up, how long they talked and what was said.
+
+The result's `agent` says what happened: `listening`, or `left` where the platform could not keep it in the call. The caller is handed over either way.
+
+The person is recorded too: tell them, and check that what you tell your callers covers it.
+
 ## Run code when the call is over
 
 `session.on_close(callback)` runs `callback` once when the call ends, however it ends: the caller hung up, the agent did, the call was transferred, or the session failed. Use it to save what the call collected. The callback takes no arguments and may be async. It runs in the context it was registered in, so one registered from a tool can still read that run's context.

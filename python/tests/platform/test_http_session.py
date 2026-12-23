@@ -1,10 +1,14 @@
 """Connection lifetime/isolation through the actual buffered request helper."""
 
 import asyncio
+import contextlib
+import gc
+import weakref
 from types import SimpleNamespace
 
 import httpx
 import pytest
+from timbal.errors import PlatformError
 from timbal.platform._http_session import platform_http_session
 from timbal.platform.utils import _request
 from timbal.state import RunContext, get_run_context, set_run_context
@@ -228,6 +232,30 @@ async def test_runners_reuse_connection_for_both_trace_writes(http, runner, caps
     assert all(r.method == "PATCH" for r in http.requests)
     assert len(http.clients) == 1
     assert http.clients[0].is_closed
+
+
+@pytest.mark.parametrize("status", [204, 404])
+async def test_a_sent_request_is_freed_without_the_cyclic_collector(http, status):
+    """A trace save sends the whole trace: its body must not wait in memory for a full collection."""
+
+    async def handler(_):
+        # A body still to be read, as from the network: httpx closes only what it reads.
+        return httpx.Response(status, stream=httpx.ByteStream(b""))
+
+    async def save():
+        async with platform_http_session():
+            with contextlib.suppress(PlatformError):
+                await _request("PATCH", "runs/1", content=b"the whole trace")
+        return weakref.ref(http.requests.pop())
+
+    http.handler = handler
+    gc.collect()
+    gc.disable()
+    try:
+        request = await save()
+        assert request() is None
+    finally:
+        gc.enable()
 
 
 async def test_http_jobs_share_only_trace_connections(http):
