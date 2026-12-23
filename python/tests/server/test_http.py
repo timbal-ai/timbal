@@ -5,6 +5,7 @@ import sys
 import time
 from pathlib import Path
 
+import httpx
 import pytest
 from fastapi.testclient import TestClient
 from pydantic import BaseModel
@@ -12,6 +13,12 @@ from timbal import __version__
 from timbal.server.http import create_app
 from timbal.server.jobs import JobStore, RunIdInUse
 from timbal.utils import ImportSpec
+
+
+def _stream_client(app) -> httpx.AsyncClient:
+    # Exercise the decoder from timbal[zstd]. Starlette's TestClient may use
+    # httpx2, whose optional zstd decoder is a separate dependency.
+    return httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://testserver")
 
 
 class TestHttpScript:
@@ -429,18 +436,20 @@ class TestRunEventsEndpoint:
         assert "id: 1\ndata: " in response.text
 
     @pytest.mark.parametrize("include_inputs", [True, False])
-    def test_zstd_matches_full_replay(self, client, include_inputs):
+    async def test_zstd_matches_full_replay(self, tool_app, include_inputs):
         pytest.importorskip("zstandard")
-        response = client.post(
-            "/stream",
-            params={"compress": True, "include_inputs": include_inputs},
-            json={"x": "hello", "context": {"id": "encoded", "tool_policy": "read_only"}},
-            headers={"Accept-Encoding": "gzip, ZsTd; q=0.8"},
-        )
+        async with _stream_client(tool_app) as client:
+            response = await client.post(
+                "/stream",
+                params={"compress": True, "include_inputs": include_inputs},
+                json={"x": "hello", "context": {"id": "encoded", "tool_policy": "read_only"}},
+                headers={"Accept-Encoding": "gzip, ZsTd; q=0.8"},
+            )
+            replay = await client.get("/runs/encoded/events")
         assert response.headers["content-encoding"] == "zstd"
         assert response.headers["x-timbal-tool-policy"] == "read_only"
         assert "Accept-Encoding" in response.headers["vary"]
-        events = client.get("/runs/encoded/events").json()["events"]
+        events = replay.json()["events"]
         outputs = [e["data"] for e in events if e["data"]["type"] == "OUTPUT"]
         assert outputs and outputs[-1]["input"]["x"] == "hello"
         if not include_inputs:
@@ -593,16 +602,16 @@ class TestTruncationIsAnnounced:
         return app
 
     @pytest.mark.parametrize("compress", [False, True])
-    def test_a_stream_the_log_outran_says_so(self, burst_app, compress):
+    async def test_a_stream_the_log_outran_says_so(self, burst_app, compress):
         if compress:
             pytest.importorskip("zstandard")
-        client = TestClient(burst_app)
-        response = client.post(
-            "/stream",
-            params={"compress": compress},
-            headers={"Accept-Encoding": "zstd"},
-            json={"context": {"id": "outrun-stream"}},
-        )
+        async with _stream_client(burst_app) as client:
+            response = await client.post(
+                "/stream",
+                params={"compress": compress},
+                headers={"Accept-Encoding": "zstd"},
+                json={"context": {"id": "outrun-stream"}},
+            )
         assert response.headers.get("content-encoding") == ("zstd" if compress else None)
         assert "event: expired" in response.text
         assert '"expired": true' in response.text

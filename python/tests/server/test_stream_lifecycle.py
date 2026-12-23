@@ -96,7 +96,8 @@ async def test_reader_teardown(exit_mode, compressed):
         request = Request({"type": "http", "headers": [(b"accept-encoding", b"zstd")]})
         events = _compressed_events(events, _stream_encoder(request))
     response = StreamingResponse(events, background=BackgroundTask(mark, background))
-    reader = asyncio.create_task(response({"asgi": {"spec_version": "2.3"}}, receive, send))
+    scope = {"type": "http", "asgi": {"spec_version": "2.3"}}
+    reader = asyncio.create_task(response(scope, receive, send))
     async with asyncio.timeout(2):
         await started.wait()
         if exit_mode == "cancel":
