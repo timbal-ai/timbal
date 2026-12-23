@@ -1,12 +1,7 @@
 name: CI
 
-# Two lanes, decided by the `plan` job (scripts/ci_plan.py):
-# - full: every Python on Ubuntu 26.04, macOS and Windows, plus the lowest on Ubuntu 24.04; tests in parallel.
-#   The merge queue, manual runs, and pull requests while the merge queue is not on. It is what has to pass
-#   before anything lands.
-# - fast: Ubuntu 26.04 + the lowest supported Python, tests in parallel. Pull requests into main once the repo
-#   variable CI_MERGE_QUEUE=true (the merge queue then runs the full lane on what is about to land).
-#   Pull requests into release/** always run the full lane: GitHub has no merge queue for a branch pattern.
+# scripts/ci_plan.py runs one Ubuntu job for pull requests into main, including forks.
+# The required merge queue runs the full matrix before merging. Backports run it on the PR.
 # A pull request, or a merge queue group, that touches nothing the tests read runs no tests.
 # Require only `CI result` in branch rules: it passes when every job that ran passed. (No path filter on
 # the trigger: a required check from a workflow that never started would block the pull request.)
@@ -55,7 +50,6 @@ jobs:
           GROUP_BASE: ${{ github.event.merge_group.base_sha }}
           GROUP_HEAD: ${{ github.event.merge_group.head_sha }}
           REPO: ${{ github.repository }}
-          MERGE_QUEUE: ${{ vars.CI_MERGE_QUEUE }}
           OS_INPUT: ${{ github.event.inputs.os }}
         run: python3 scripts/ci_plan.py >> "$GITHUB_OUTPUT"
 
