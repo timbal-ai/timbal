@@ -4,19 +4,16 @@
 Run by the `plan` job of `.github/workflows/ci.yml`; prints `lane=` and `matrix=` for `$GITHUB_OUTPUT`.
 
 - **full**: every Python on Ubuntu 26.04 (what production runs), macOS and Windows, and the lowest Python on
-  Ubuntu 24.04 (`FULL`). The merge queue (`merge_group`), manual runs (`workflow_dispatch`; its `os` input
-  narrows the lane to that OS's jobs in it, so `ubuntu-24.04` alone is one job), and pull requests while the
-  merge queue is not on (`CI_MERGE_QUEUE` repo variable unset).
-- **fast**: Ubuntu 26.04 with the lowest supported Python (what a newer local Python hides most often). Pull
-  requests into main once `CI_MERGE_QUEUE=true`: the merge queue then runs the full matrix before anything
-  lands. Not pull requests into `release/*`: GitHub has no merge queue for a branch pattern, so nothing would
-  run the full matrix before a backport lands. They run it on every push.
+  Ubuntu 24.04 (`FULL`). Runs for the merge queue, pull requests into `release/**` and manual runs.
+  A manual run can select a single OS.
+- **fast**: Ubuntu 26.04 with the lowest supported Python. All pull requests into main use this lane
+  because main requires the merge queue. Forks may lack repository variables, so use the target branch.
 - **none**: a pull request, or a merge queue group, that changes nothing the tests read (docs, other workflows,
   release scripts). `CI result` passes. A merge queue group is judged by everything it would merge (its base to
   its head), so a group holding one PR that does touch tested files runs the full lane.
 
 Environment: EVENT, PR, BASE (the pull request's target branch), GROUP_BASE / GROUP_HEAD (a merge queue
-group's commits), REPO, MERGE_QUEUE, OS_INPUT (from the workflow), GH_TOKEN for `gh`.
+group's commits), REPO, OS_INPUT (from the workflow), GH_TOKEN for `gh`.
 `--files a b c` replaces the PR's changed files (local testing).
 """
 
@@ -78,15 +75,10 @@ def changed_files(argv: list[str], event: str) -> list[str] | None:
     return None
 
 
-def plan(
-    event: str, files: list[str] | None, merge_queue: bool, os_input: str, base: str = ""
-) -> tuple[str, list[dict]]:
+def plan(event: str, files: list[str] | None, os_input: str, base: str = "") -> tuple[str, list[dict]]:
     if event in ("pull_request", "merge_group") and files is not None and not any(TESTED.match(f) for f in files):
         return "none", []
-    if event == "pull_request":
-        lane = "fast" if merge_queue and not base.startswith("release/") else "full"
-    else:  # merge_group, workflow_dispatch
-        lane = "full"
+    lane = "fast" if event == "pull_request" and base == "main" else "full"
     if lane == "fast":
         cells = [FAST]
     else:
@@ -98,8 +90,7 @@ def plan(
 def main(argv: list[str]) -> None:
     event = os.environ.get("EVENT", "")
     files = changed_files(argv, event)
-    merge_queue = os.environ.get("MERGE_QUEUE", "").strip().lower() == "true"
-    lane, matrix = plan(event, files, merge_queue, os.environ.get("OS_INPUT", ""), os.environ.get("BASE", ""))
+    lane, matrix = plan(event, files, os.environ.get("OS_INPUT", ""), os.environ.get("BASE", ""))
     print(f"lane={lane}")
     print(f"matrix={json.dumps(matrix)}")
     print(f"{event}: lane {lane}, {len(matrix)} job(s)", file=sys.stderr)
