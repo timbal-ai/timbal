@@ -2750,7 +2750,9 @@ class VoiceSession:
             from_ms = round((self._listening_since - self.started_at) * 1000)
             self.recording_meta = {**(self.recording_meta or {}), "operator_from_ms": from_ms}
         if self._recorder is not None:
-            self._recorder.start_person()
+            # A direct listen can precede the bridge tool. If capture is still
+            # inside a push, the transport holds caller PCM from before this instant.
+            self._recorder.start_person(mic_blocked=self._sending_mic is not None)
         stt = None
         if self.person_stt_factory is not None:
             try:
@@ -4880,6 +4882,8 @@ class VoiceSession:
 
     async def _forward_audio(self, audio_in: AsyncIterable[bytes]) -> None:
         try:
+            # A replacement reader now owns capture even if the original push is still blocked.
+            self._sending_mic = None
             stream = aiter(audio_in)
             async for chunk in stream:
                 if self._record_audio:

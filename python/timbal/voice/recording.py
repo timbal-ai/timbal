@@ -169,6 +169,8 @@ class CallRecorder:
         self._mic_rem = b""
         self._agent_pending = bytearray()
         self._mic_bytes = 0
+        self._mic_through: float | None = None
+        self._mic_before_person = 0
         self._agent_bytes = 0
         self._samples_written = 0
         # The caller and the person who took the agent's side (``start_person``).
@@ -257,6 +259,8 @@ class CallRecorder:
             return
         if not chunk:
             if self._live is not None:
+                # The old caller stream ended. Its unread time cannot belong to a new one.
+                self._mic_before_person = 0
                 self._live.begin(0, chunk)
             return
         data = self._mic_rem + chunk
@@ -267,8 +271,16 @@ class CallRecorder:
             return
         self._mic_bytes += len(data)
         if self._live is not None:
+            if self._mic_before_person:
+                size = min(len(data), self._mic_before_person)
+                self._mic_before_person -= size
+                self._write(data[:size], bytes(size))
+                data = data[size:]
+                if not data:
+                    return
             self._live.add(0, data)
             return
+        self._mic_through = time.monotonic()
         agent = bytes(self._agent_pending[: len(data)])
         del self._agent_pending[: len(agent)]
         if len(agent) < len(data):
@@ -295,13 +307,18 @@ class CallRecorder:
             return
         self._agent_pending.extend(chunk)
 
-    def start_person(self) -> None:
+    def start_person(self, *, mic_blocked: bool = False) -> None:
         """A person takes the agent's side of the recording: ``add_agent`` is now their voice, live.
 
         What the agent still had queued was not heard and is dropped.
         """
         self._agent_pending.clear()
-        self._live = LiveSides(self._sample_rate, self._write)
+        if mic_blocked and self._mic_through is not None:
+            # The continuous mic still owes the PCM between the blocked frame and now. Write it
+            # ahead of the live pair as it arrives, without allocating silence for the whole stall.
+            elapsed = time.monotonic() - self._mic_through
+            self._mic_before_person = max(0, round(elapsed * self._sample_rate)) * 2
+        self._live = LiveSides(self._sample_rate, self._write, clock=time.monotonic)
 
     def drop_agent_tail(self, nbytes: int) -> int:
         """Barge-in: drop the last ``nbytes`` of queued agent audio (unheard).

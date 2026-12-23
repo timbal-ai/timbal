@@ -11,6 +11,7 @@ import random
 from collections.abc import AsyncIterator
 from contextlib import aclosing
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import numpy as np
@@ -618,11 +619,14 @@ async def test_a_push_failing_during_handover_does_not_strand_queued_audio(
     assert recorder.duration_secs == pytest.approx(0.04)
 
 
+@pytest.mark.parametrize("handover", ["bridge", "direct", "same_tick"])
 async def test_a_blocked_caller_push_does_not_move_speech_across_handover(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, handover: str
 ) -> None:
     recorder = CallRecorder(tmp_path / "call.mp3", layout="split")
     call = Call(recorder=recorder, person_stt=None)
+    now = 100.0
+    monkeypatch.setattr("timbal.voice.recording.time", SimpleNamespace(monotonic=lambda: now, time=lambda: now))
     written: list[tuple[bytes, bytes]] = []
     write = recorder._write
 
@@ -646,11 +650,18 @@ async def test_a_blocked_caller_push_does_not_move_speech_across_handover(
     person = b"\x04\x00" * 320
 
     async def drive() -> None:
+        nonlocal now
         call.mic.put_nowait(CHUNK)
         await asyncio.wait_for(blocked.wait(), timeout=2)
         for _ in range(10):
+            now += 0.02
             call.mic.put_nowait(before)
-        await call.hand_over()
+        if handover == "bridge":
+            await call.hand_over()
+        else:
+            if handover == "same_tick":
+                call.session._note_tool_start("desk.bridge_call", "dial")
+            call.session.listen(call._drain(call.person_audio))
         call.person_audio.put_nowait(person)
         call.mic.put_nowait(after)
         await _until(call.person_audio.empty)
@@ -957,6 +968,22 @@ def test_a_side_with_no_stream_does_not_hold_back_the_other(gone: int) -> None:
     assert call.written[1 - gone] == list(range(3000))
     assert call.written[gone] == [step if step < 50 or step >= 2900 else -1 for step in range(3000)]
     assert call.most_waiting <= 10.1 * 32_000
+
+
+def test_a_rejoined_caller_does_not_inherit_the_stalled_streams_delay(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    now = 100.0
+    monkeypatch.setattr("timbal.voice.recording.time", SimpleNamespace(monotonic=lambda: now, time=lambda: now))
+    recorder = CallRecorder(tmp_path / "call.mp3", layout="split")
+    recorder.add_mic(CHUNK)
+    now += 1
+    recorder.start_person(mic_blocked=True)
+    recorder.add_agent(_said(2))
+    recorder.add_mic(b"")
+    recorder.add_mic(_said(3))
+    recorder.close()
+    assert recorder.duration_secs == pytest.approx(0.04), "the new stream and the operator overlap"
 
 
 def test_the_recorder_writes_what_the_agent_had_left_to_say_for_nobody(tmp_path: Path) -> None:
