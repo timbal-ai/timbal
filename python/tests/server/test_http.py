@@ -344,6 +344,29 @@ class TestRunEventsEndpoint:
         assert events == [{"seq": seq, "data": data} for seq, data in enumerate(expected, 1)]
         assert calls == ["json", "json"]
 
+    def test_bad_snapshot_marks_a_gap_and_does_not_abort_the_run(self, tool_app, client):
+        finished = []
+
+        class BadEvent:
+            def model_dump(self, mode):
+                assert mode == "json"
+                return {"unexpected": object()}
+
+        async def stream(**_kwargs):
+            yield _Tick(n=1)
+            yield BadEvent()
+            finished.append(True)
+            yield _Tick(n=3)
+
+        tool_app.state.runnable = stream
+        response = client.post("/stream", json={"context": {"id": "bad-event"}})
+        assert finished == [True]
+        assert "event: expired" in response.text
+        assert client.get("/runs/bad-event/events?after=1").json()["expired"]
+        tail = client.get("/runs/bad-event/events?after=2").json()
+        assert tail["done"] and not tail["expired"]
+        assert tail["events"] == [{"seq": 3, "data": {"n": 3}}]
+
     @pytest.mark.parametrize("include_inputs", [True, False])
     def test_output_inputs_are_a_per_reader_choice(self, tool_app, client, include_inputs):
         class Event(BaseModel):

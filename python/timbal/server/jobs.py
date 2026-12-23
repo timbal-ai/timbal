@@ -154,6 +154,14 @@ class Job:
         self._trim()
         self._wake()
 
+    def _skip_event(self) -> None:
+        """A missing snapshot breaks the contiguous log just like a trim past its sequence."""
+        self._drop(len(self._entries))
+        self._nbytes = 0
+        self.forgotten_through = self.next_seq
+        self.next_seq += 1
+        self._wake()
+
     def finish(self) -> None:
         self.done = True
         self.finished_at = time.monotonic()
@@ -498,7 +506,16 @@ class JobStore:
         try:
             async with platform_http_session(share_trace_pool=self._share_trace_pool, cache_reads=self._cache_reads):
                 async for event in runnable(**params):
-                    job.append(encode_event(event) if encode_event is not None else event)
+                    if encode_event is not None:
+                        try:
+                            event = encode_event(event)
+                        except Exception as exc:
+                            # Serialization belongs to the reader. A bad event must not
+                            # abort the producer or look like a successful end of stream.
+                            logging.getLogger(__name__).warning("Could not encode stream event: %s", type(exc).__name__)
+                            job._skip_event()
+                            continue
+                    job.append(event)
         finally:
             job.finish()
             self._index_finished(job_id, job)
