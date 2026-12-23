@@ -5,7 +5,8 @@ something it read, so an argument never decides where a login goes: the address 
 settings hold comes first, and one from the arguments has to be the provider's own. Each function returns what to
 call and raises ``ValueError`` before anything is sent.
 
-Check and call the same parsed URL: two parsers can read a different host in one text.
+Check and call the same parsed URL: two parsers can read a different host in one text. The host is read as it is sent,
+``raw_host`` or ``netloc``: ``httpx.URL.host`` is a decoded copy, and decoding fails on some names.
 """
 
 import re
@@ -16,6 +17,7 @@ if TYPE_CHECKING:
 
 __all__ = [
     "login_address",
+    "origin",
     "provider_url",
     "url_on",
 ]
@@ -31,22 +33,24 @@ def _parse(address: str) -> "httpx.URL":
     return httpx.URL(address if _SCHEME.match(address) else f"https://{address}")
 
 
-def _origin(address: str) -> str:
+def origin(url: "httpx.URL") -> str:
+    """The server of `url`, as ``https://<host>[:<port>]``."""
+    return f"{url.scheme}://{url.netloc.decode('ascii')}"
+
+
+def _shown(address: str) -> str:
     """What a message shows of an address: the rest of it can carry a login, a signature or a token."""
     import httpx
 
     try:
         url = _parse(address)
     except httpx.InvalidURL:
-        return ""
-    return f"{url.scheme}://{url.netloc.decode('ascii')}" if url.host else ""
+        return "an invalid address"
+    return origin(url) if url.raw_host else "an invalid address"
 
 
 def _refused(provider: str, allowed: str, asked: str) -> ValueError:
-    return ValueError(
-        f"{provider} tools send their login only to {allowed}, not to {asked or 'an invalid address'}. "
-        "Nothing was sent."
-    )
+    return ValueError(f"{provider} tools send their login only to {allowed}, not to {asked}. Nothing was sent.")
 
 
 def provider_url(address: str, *hosts: str, provider: str) -> "httpx.URL":
@@ -71,13 +75,13 @@ def provider_url(address: str, *hosts: str, provider: str) -> "httpx.URL":
     ):
         return url
     allowed = " or ".join(f"https://{'*' if name.startswith('.') else ''}{name}" for name in hosts)
-    raise _refused(provider, allowed, _origin(address))
+    raise _refused(provider, allowed, _shown(address))
 
 
 def url_on(root: str, path: str, *, provider: str) -> "httpx.URL":
     """`path` on the provider's server `root`. A whole URL is fine as long as it names that server."""
     url = path if _SCHEME.match(path) else f"{root}/{path.lstrip('/')}"
-    return provider_url(url, _parse(root).host, provider=provider)
+    return provider_url(url, _parse(root).raw_host.decode("ascii"), provider=provider)
 
 
 def login_address(given: str | None, own: str | None, *hosts: str, provider: str) -> str | None:
@@ -95,7 +99,7 @@ def login_address(given: str | None, own: str | None, *hosts: str, provider: str
         except httpx.InvalidURL:
             same = False
         if not same:
-            configured, asked = _origin(own), _origin(given)
+            configured, asked = _shown(own), _shown(given)
             if asked == configured:
                 asked = "another path there"
             raise _refused(provider, f"the address they are configured with, {configured}", asked)
@@ -103,5 +107,5 @@ def login_address(given: str | None, own: str | None, *hosts: str, provider: str
     if not given:
         return None
     if hosts:
-        return f"https://{provider_url(given, *hosts, provider=provider).host}"
+        return origin(provider_url(given, *hosts, provider=provider))
     return given.rstrip("/")

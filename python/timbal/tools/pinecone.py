@@ -4,7 +4,7 @@ from pydantic import Field, SecretStr
 
 from ..core.tool import Tool
 from ..platform.integrations import Integration
-from ._address import provider_url
+from ._address import origin, provider_url
 from ._creds import resolve_api_key
 
 _BASE_URL = "https://api.pinecone.io"
@@ -13,7 +13,7 @@ _INDEX_HOST_DESC = 'Index host, e.g. "my-index-xyz.svc.pinecone.io"'
 
 
 def _index_url(index_host: str) -> str:
-    return f"https://{provider_url(index_host, '.pinecone.io', provider='Pinecone').host}"
+    return origin(provider_url(index_host, ".pinecone.io", provider="Pinecone"))
 
 
 class PineconeListIndexes(Tool):

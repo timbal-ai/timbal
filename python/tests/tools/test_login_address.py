@@ -13,7 +13,7 @@ import httpx
 import pytest
 from timbal.core.tool import Tool
 from timbal.platform.integrations import Integration
-from timbal.tools._address import login_address, provider_url, url_on
+from timbal.tools._address import login_address, origin, provider_url, url_on
 
 LOGIN = "made-up-login-0123456789"
 ENV = {
@@ -95,6 +95,7 @@ def lookalikes(right: str) -> list[str]:
         f"https://evil{domain}",
         f"http://{host}",
         f"https://{host}:8443",
+        "https://xn--zzzzzz.test",  # a name that cannot be decoded
         "https://127.0.0.1",
         "https://[::1]",
         "https://",
@@ -328,6 +329,7 @@ class TestAddress:
             ("https://es.test", "https://es.test"),
             ("https://ana:pw@evil.test/a?token=abc", "https://evil.test"),
             ("https://es.test:9200/other", "another path there"),
+            ("https://xn--zzzzzz.test", "https://xn--zzzzzz.test"),
             ("https://", "an invalid address"),
             ("https://es.test:port", "an invalid address"),
         ],
@@ -339,6 +341,14 @@ class TestAddress:
             "Elasticsearch tools send their login only to the address they are configured with, "
             f"https://es.test:9200, not to {asked}. Nothing was sent."
         )
+
+    @pytest.mark.parametrize("name", ["xn--bcher-kva", "xn--zzzzzz"])
+    def test_an_encoded_name_is_called_as_it_was_checked(self, name: str) -> None:
+        """Decoded, the first is another text and the second is an error."""
+        url = f"https://{name}.example.com"
+        assert login_address(url, None, ".example.com", provider="Test") == url
+        assert login_address(url, url, provider="Test") == url
+        assert origin(url_on(url, "/x", provider="Test")) == url
 
     def test_a_url_in_the_query_is_not_the_address(self) -> None:
         url = url_on("https://api.test", "/x?callback=https://client.test/y", provider="Test")
