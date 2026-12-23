@@ -9,6 +9,8 @@ from contextvars import ContextVar
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from pydantic_core import from_json
+
 try:
     from typing import override
 except ImportError:
@@ -19,6 +21,15 @@ from .base import TracingProvider
 
 if TYPE_CHECKING:
     from ...context import RunContext
+
+
+def _load_span(raw: str) -> dict[str, Any]:
+    # As in the platform provider, cache repeated keys without interning
+    # message bodies. Older traces can exceed the native decoder's depth.
+    try:
+        return from_json(raw, cache_strings="keys")
+    except ValueError:
+        return json.loads(raw)
 
 
 class _Writes:
@@ -518,7 +529,7 @@ class SqliteTracingProvider(TracingProvider):
         spans, legacy, grandparent = found
         if not spans and not legacy:
             return None
-        trace = Trace([json.loads(span) for span in spans] if spans else json.loads(legacy), parent_id=grandparent)
+        trace = Trace([_load_span(span) for span in spans] if spans else json.loads(legacy), parent_id=grandparent)
         if read is not None:
             read.rows, read.trace = found, trace
         return trace
