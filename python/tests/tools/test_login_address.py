@@ -294,9 +294,9 @@ async def test_scraperapi_never_in_the_clear(cls: type[Tool], sent: list[httpx.R
 class TestAddress:
     def test_a_host_and_the_names_under_it_are_two_things(self) -> None:
         assert provider_url("https://slack.com/x", "slack.com", provider="Slack").path == "/x"
-        with pytest.raises(ValueError, match=r"only to https://slack\.com, not to 'files\.slack\.com'"):
+        with pytest.raises(ValueError, match=r"only to https://slack\.com, not to https://files\.slack\.com\."):
             provider_url("https://files.slack.com", "slack.com", provider="Slack")
-        with pytest.raises(ValueError, match=r"only to https://\*\.slack\.com, not to 'slack\.com'"):
+        with pytest.raises(ValueError, match=r"only to https://\*\.slack\.com, not to https://slack\.com\."):
             provider_url("https://slack.com", ".slack.com", provider="Slack")
 
     def test_the_message_names_the_host_alone(self) -> None:
@@ -320,9 +320,25 @@ class TestAddress:
     def test_own_address(self, given: str | None, own: str | None, used: str | None) -> None:
         assert login_address(given, own, provider="Elasticsearch") == used
 
-    def test_another_path_on_the_same_server_is_another_address(self) -> None:
-        with pytest.raises(ValueError, match="Nothing was sent"):
-            login_address("https://es.test/b", "https://es.test/a", provider="Elasticsearch")
+    @pytest.mark.parametrize(
+        ("given", "asked"),
+        [
+            ("https://es.test:9201", "https://es.test:9201"),
+            ("http://es.test:9200", "http://es.test:9200"),
+            ("https://es.test", "https://es.test"),
+            ("https://ana:pw@evil.test/a?token=abc", "https://evil.test"),
+            ("https://es.test:9200/other", "another path there"),
+            ("https://", "an invalid address"),
+            ("https://es.test:port", "an invalid address"),
+        ],
+    )
+    def test_the_message_tells_the_two_addresses_apart(self, given: str, asked: str) -> None:
+        with pytest.raises(ValueError) as refused:
+            login_address(given, "https://ana:pw@es.test:9200/prefix", provider="Elasticsearch")
+        assert str(refused.value) == (
+            "Elasticsearch tools send their login only to the address they are configured with, "
+            f"https://es.test:9200, not to {asked}. Nothing was sent."
+        )
 
     def test_a_url_in_the_query_is_not_the_address(self) -> None:
         url = url_on("https://api.test", "/x?callback=https://client.test/y", provider="Test")

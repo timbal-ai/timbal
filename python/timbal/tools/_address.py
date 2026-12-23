@@ -31,14 +31,20 @@ def _parse(address: str) -> "httpx.URL":
     return httpx.URL(address if _SCHEME.match(address) else f"https://{address}")
 
 
-def _refused(provider: str, address: str, allowed: str) -> ValueError:
-    # Only the host: the rest of an address can carry a signature or a token.
+def _origin(address: str) -> str:
+    """What a message shows of an address: the rest of it can carry a login, a signature or a token."""
+    import httpx
+
     try:
-        host = _parse(address).host
-    except Exception:
-        host = ""
+        url = _parse(address)
+    except httpx.InvalidURL:
+        return ""
+    return f"{url.scheme}://{url.netloc.decode('ascii')}" if url.host else ""
+
+
+def _refused(provider: str, allowed: str, asked: str) -> ValueError:
     return ValueError(
-        f"{provider} tools send their login only to {allowed}, not to {host or 'an invalid address'!r}. "
+        f"{provider} tools send their login only to {allowed}, not to {asked or 'an invalid address'}. "
         "Nothing was sent."
     )
 
@@ -65,7 +71,7 @@ def provider_url(address: str, *hosts: str, provider: str) -> "httpx.URL":
     ):
         return url
     allowed = " or ".join(f"https://{'*' if name.startswith('.') else ''}{name}" for name in hosts)
-    raise _refused(provider, address, allowed)
+    raise _refused(provider, allowed, _origin(address))
 
 
 def url_on(root: str, path: str, *, provider: str) -> "httpx.URL":
@@ -89,7 +95,10 @@ def login_address(given: str | None, own: str | None, *hosts: str, provider: str
         except httpx.InvalidURL:
             same = False
         if not same:
-            raise _refused(provider, given, f"the address they are configured with, {_parse(own).host}")
+            configured, asked = _origin(own), _origin(given)
+            if asked == configured:
+                asked = "another path there"
+            raise _refused(provider, f"the address they are configured with, {configured}", asked)
         return address
     if not given:
         return None
