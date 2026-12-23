@@ -5,10 +5,14 @@ from pydantic import Field, SecretStr
 
 from ..core.tool import Tool
 from ..platform.integrations import Integration
+from ._address import login_address
 
 
-async def _resolve_credentials(tool: Any) -> tuple[str, str | None]:
-    """Resolve (api_key, endpoint) from integration, explicit fields, or env vars."""
+async def _resolve_credentials(tool: Any, host: str | None) -> tuple[str, str]:
+    """Resolve (api_key, base URL) from integration, explicit fields, or env vars.
+
+    `host` is the argument, which the model wrote: it only decides when nothing else holds an address.
+    """
     endpoint: str | None = None
     api_key: str
     if isinstance(tool.integration, Integration):
@@ -25,9 +29,11 @@ async def _resolve_credentials(tool: Any) -> tuple[str, str | None]:
             raise ValueError(
                 "Elasticsearch API key not found. Set ELASTICSEARCH_API_KEY, pass api_key, or configure an integration."
             )
-    if endpoint is None:
-        endpoint = os.getenv("ELASTICSEARCH_HOST")
-    return api_key, endpoint
+    endpoint = endpoint or tool.host or os.getenv("ELASTICSEARCH_HOST")
+    base = login_address(host, endpoint, provider="Elasticsearch")
+    if not base:
+        raise ValueError("host required. Set ELASTICSEARCH_HOST or pass host.")
+    return api_key, base
 
 
 class ElasticsearchIngestAttachment(Tool):
@@ -41,11 +47,12 @@ class ElasticsearchIngestAttachment(Tool):
     )
     integration: Annotated[str, Integration("elasticsearch")] | None = None
     api_key: SecretStr | None = None
+    host: str | None = None
 
     def get_config(self) -> dict[str, Any]:
         return {
             **super().get_config(),
-            **self._annotate_config({"integration": self.integration, "api_key": self.api_key}),
+            **self._annotate_config({"integration": self.integration, "api_key": self.api_key, "host": self.host}),
         }
 
     def __init__(self, **kwargs: Any) -> None:
@@ -57,10 +64,7 @@ class ElasticsearchIngestAttachment(Tool):
             pipeline: str = Field("attachment", description="Ingest pipeline name (default 'attachment' requires the ingest-attachment plugin)."),
             fields: dict[str, Any] | None = Field(None, description="Additional document fields to store alongside the attachment."),
         ) -> Any:
-            api_key, default_host = await _resolve_credentials(self)
-            base = host or default_host
-            if not base:
-                raise ValueError("host required. Set ELASTICSEARCH_HOST or pass host.")
+            api_key, base = await _resolve_credentials(self, host)
             import httpx
 
             body: dict[str, Any] = {"data": data}
@@ -87,11 +91,12 @@ class ElasticsearchBulkOperations(Tool):
     )
     integration: Annotated[str, Integration("elasticsearch")] | None = None
     api_key: SecretStr | None = None
+    host: str | None = None
 
     def get_config(self) -> dict[str, Any]:
         return {
             **super().get_config(),
-            **self._annotate_config({"integration": self.integration, "api_key": self.api_key}),
+            **self._annotate_config({"integration": self.integration, "api_key": self.api_key, "host": self.host}),
         }
 
     def __init__(self, **kwargs: Any) -> None:
@@ -101,10 +106,7 @@ class ElasticsearchBulkOperations(Tool):
             host: str | None = Field(None, description="Elasticsearch base URL. Defaults to integration endpoint or ELASTICSEARCH_HOST."),
             refresh: str = Field("false", description="Refresh behavior: 'false'|'true'|'wait_for'."),
         ) -> Any:
-            api_key, default_host = await _resolve_credentials(self)
-            base = host or default_host
-            if not base:
-                raise ValueError("host required. Set ELASTICSEARCH_HOST or pass host.")
+            api_key, base = await _resolve_credentials(self, host)
             import httpx
 
             ndjson = "\n".join(
@@ -134,11 +136,12 @@ class ElasticsearchDeleteDocument(Tool):
     description: str | None = "Delete a document from an Elasticsearch index by ID."
     integration: Annotated[str, Integration("elasticsearch")] | None = None
     api_key: SecretStr | None = None
+    host: str | None = None
 
     def get_config(self) -> dict[str, Any]:
         return {
             **super().get_config(),
-            **self._annotate_config({"integration": self.integration, "api_key": self.api_key}),
+            **self._annotate_config({"integration": self.integration, "api_key": self.api_key, "host": self.host}),
         }
 
     def __init__(self, **kwargs: Any) -> None:
@@ -148,10 +151,7 @@ class ElasticsearchDeleteDocument(Tool):
             host: str | None = Field(None, description="Elasticsearch base URL. Defaults to integration endpoint or ELASTICSEARCH_HOST."),
             refresh: str = Field("false", description="Refresh behavior: 'false'|'true'|'wait_for'."),
         ) -> Any:
-            api_key, default_host = await _resolve_credentials(self)
-            base = host or default_host
-            if not base:
-                raise ValueError("host required. Set ELASTICSEARCH_HOST or pass host.")
+            api_key, base = await _resolve_credentials(self, host)
             import httpx
 
             async with httpx.AsyncClient(timeout=httpx.Timeout(30.0, connect=10.0)) as client:
@@ -171,11 +171,12 @@ class ElasticsearchGetDocument(Tool):
     description: str | None = "Retrieve a document from an Elasticsearch index by ID."
     integration: Annotated[str, Integration("elasticsearch")] | None = None
     api_key: SecretStr | None = None
+    host: str | None = None
 
     def get_config(self) -> dict[str, Any]:
         return {
             **super().get_config(),
-            **self._annotate_config({"integration": self.integration, "api_key": self.api_key}),
+            **self._annotate_config({"integration": self.integration, "api_key": self.api_key, "host": self.host}),
         }
 
     def __init__(self, **kwargs: Any) -> None:
@@ -186,10 +187,7 @@ class ElasticsearchGetDocument(Tool):
             source_includes: list[str] | None = Field(None, description="List of fields to include in _source"),
             source_excludes: list[str] | None = Field(None, description="List of fields to exclude from _source"),
         ) -> Any:
-            api_key, default_host = await _resolve_credentials(self)
-            base = host or default_host
-            if not base:
-                raise ValueError("host required. Set ELASTICSEARCH_HOST or pass host.")
+            api_key, base = await _resolve_credentials(self, host)
             import httpx
 
             params: dict[str, Any] = {}
@@ -215,11 +213,12 @@ class ElasticsearchIndexDocument(Tool):
     description: str | None = "Index (create or replace) a document in an Elasticsearch index."
     integration: Annotated[str, Integration("elasticsearch")] | None = None
     api_key: SecretStr | None = None
+    host: str | None = None
 
     def get_config(self) -> dict[str, Any]:
         return {
             **super().get_config(),
-            **self._annotate_config({"integration": self.integration, "api_key": self.api_key}),
+            **self._annotate_config({"integration": self.integration, "api_key": self.api_key, "host": self.host}),
         }
 
     def __init__(self, **kwargs: Any) -> None:
@@ -230,10 +229,7 @@ class ElasticsearchIndexDocument(Tool):
             host: str | None = Field(None, description="Elasticsearch base URL. Defaults to integration endpoint or ELASTICSEARCH_HOST."),
             refresh: str = Field("false", description="Refresh behavior: 'false'|'true'|'wait_for'."),
         ) -> Any:
-            api_key, default_host = await _resolve_credentials(self)
-            base = host or default_host
-            if not base:
-                raise ValueError("host required. Set ELASTICSEARCH_HOST or pass host.")
+            api_key, base = await _resolve_credentials(self, host)
             import httpx
 
             async with httpx.AsyncClient(timeout=httpx.Timeout(30.0, connect=10.0)) as client:
@@ -262,11 +258,12 @@ class ElasticsearchUpdateDocument(Tool):
     description: str | None = "Partially update a document in an Elasticsearch index."
     integration: Annotated[str, Integration("elasticsearch")] | None = None
     api_key: SecretStr | None = None
+    host: str | None = None
 
     def get_config(self) -> dict[str, Any]:
         return {
             **super().get_config(),
-            **self._annotate_config({"integration": self.integration, "api_key": self.api_key}),
+            **self._annotate_config({"integration": self.integration, "api_key": self.api_key, "host": self.host}),
         }
 
     def __init__(self, **kwargs: Any) -> None:
@@ -279,10 +276,7 @@ class ElasticsearchUpdateDocument(Tool):
             upsert: dict[str, Any] | None = Field(None, description="Document to create if the ID does not exist (used with script)"),
             refresh: str = Field("false", description="Refresh behavior: 'false'|'true'|'wait_for'."),
         ) -> Any:
-            api_key, default_host = await _resolve_credentials(self)
-            base = host or default_host
-            if not base:
-                raise ValueError("host required. Set ELASTICSEARCH_HOST or pass host.")
+            api_key, base = await _resolve_credentials(self, host)
             import httpx
 
             body: dict[str, Any] = {}
@@ -311,11 +305,12 @@ class ElasticsearchCreateIndex(Tool):
     description: str | None = "Create a new Elasticsearch index with optional mappings and settings."
     integration: Annotated[str, Integration("elasticsearch")] | None = None
     api_key: SecretStr | None = None
+    host: str | None = None
 
     def get_config(self) -> dict[str, Any]:
         return {
             **super().get_config(),
-            **self._annotate_config({"integration": self.integration, "api_key": self.api_key}),
+            **self._annotate_config({"integration": self.integration, "api_key": self.api_key, "host": self.host}),
         }
 
     def __init__(self, **kwargs: Any) -> None:
@@ -326,10 +321,7 @@ class ElasticsearchCreateIndex(Tool):
             aliases: dict[str, Any] | None = Field(None, description="Index aliases to create alongside the index"),
             host: str | None = Field(None, description="Elasticsearch base URL. Defaults to integration endpoint or ELASTICSEARCH_HOST."),
         ) -> Any:
-            api_key, default_host = await _resolve_credentials(self)
-            base = host or default_host
-            if not base:
-                raise ValueError("host required. Set ELASTICSEARCH_HOST or pass host.")
+            api_key, base = await _resolve_credentials(self, host)
             import httpx
 
             body: dict[str, Any] = {}
@@ -357,11 +349,12 @@ class ElasticsearchUpdateIndexSettings(Tool):
     description: str | None = "Update dynamic settings on an existing Elasticsearch index."
     integration: Annotated[str, Integration("elasticsearch")] | None = None
     api_key: SecretStr | None = None
+    host: str | None = None
 
     def get_config(self) -> dict[str, Any]:
         return {
             **super().get_config(),
-            **self._annotate_config({"integration": self.integration, "api_key": self.api_key}),
+            **self._annotate_config({"integration": self.integration, "api_key": self.api_key, "host": self.host}),
         }
 
     def __init__(self, **kwargs: Any) -> None:
@@ -370,10 +363,7 @@ class ElasticsearchUpdateIndexSettings(Tool):
             settings: dict[str, Any] = Field(..., description="Dynamic index settings to update, e.g. {'number_of_replicas': 2, 'refresh_interval': '30s'}. Static settings (e.g. number_of_shards) cannot be changed after index creation."),
             host: str | None = Field(None, description="Elasticsearch base URL. Defaults to integration endpoint or ELASTICSEARCH_HOST."),
         ) -> Any:
-            api_key, default_host = await _resolve_credentials(self)
-            base = host or default_host
-            if not base:
-                raise ValueError("host required. Set ELASTICSEARCH_HOST or pass host.")
+            api_key, base = await _resolve_credentials(self, host)
             import httpx
 
             async with httpx.AsyncClient(timeout=httpx.Timeout(30.0, connect=10.0)) as client:
@@ -393,11 +383,12 @@ class ElasticsearchListIndices(Tool):
     description: str | None = "List all indices in the Elasticsearch cluster with health, document count, and size."
     integration: Annotated[str, Integration("elasticsearch")] | None = None
     api_key: SecretStr | None = None
+    host: str | None = None
 
     def get_config(self) -> dict[str, Any]:
         return {
             **super().get_config(),
-            **self._annotate_config({"integration": self.integration, "api_key": self.api_key}),
+            **self._annotate_config({"integration": self.integration, "api_key": self.api_key, "host": self.host}),
         }
 
     def __init__(self, **kwargs: Any) -> None:
@@ -405,10 +396,7 @@ class ElasticsearchListIndices(Tool):
             host: str | None = Field(None, description="Elasticsearch base URL. Defaults to integration endpoint or ELASTICSEARCH_HOST."),
             index_pattern: str | None = Field(None, description="Optional index pattern to filter, e.g. 'test*' or 'logs-*'. Omit to list all."),
         ) -> Any:
-            api_key, default_host = await _resolve_credentials(self)
-            base = host or default_host
-            if not base:
-                raise ValueError("host required. Set ELASTICSEARCH_HOST or pass host.")
+            api_key, base = await _resolve_credentials(self, host)
             import httpx
 
             path = f"/_cat/indices/{index_pattern}" if index_pattern else "/_cat/indices"
@@ -429,11 +417,12 @@ class ElasticsearchListDocuments(Tool):
     description: str | None = "List documents in an index. Returns document IDs and content with optional pagination."
     integration: Annotated[str, Integration("elasticsearch")] | None = None
     api_key: SecretStr | None = None
+    host: str | None = None
 
     def get_config(self) -> dict[str, Any]:
         return {
             **super().get_config(),
-            **self._annotate_config({"integration": self.integration, "api_key": self.api_key}),
+            **self._annotate_config({"integration": self.integration, "api_key": self.api_key, "host": self.host}),
         }
 
     def __init__(self, **kwargs: Any) -> None:
@@ -444,10 +433,7 @@ class ElasticsearchListDocuments(Tool):
             host: str | None = Field(None, description="Elasticsearch base URL. Defaults to integration endpoint or ELASTICSEARCH_HOST."),
             source: list[str] | bool | None = Field(True, description="Fields to return. True for all, False for none, or list of field names."),
         ) -> Any:
-            api_key, default_host = await _resolve_credentials(self)
-            base = host or default_host
-            if not base:
-                raise ValueError("host required. Set ELASTICSEARCH_HOST or pass host.")
+            api_key, base = await _resolve_credentials(self, host)
             import httpx
 
             body: dict[str, Any] = {"size": size, "from": from_, "query": {"match_all": {}}}
@@ -482,12 +468,13 @@ class ElasticsearchSearchDocuments(Tool):
     description: str | None = "Search documents in one or more Elasticsearch indices using a query DSL."
     integration: Annotated[str, Integration("elasticsearch")] | None = None
     api_key: SecretStr | None = None
+    host: str | None = None
 
     def get_config(self) -> dict[str, Any]:
         """See base class."""
         return {
             **super().get_config(),
-            **self._annotate_config({"integration": self.integration, "api_key": self.api_key}),
+            **self._annotate_config({"integration": self.integration, "api_key": self.api_key, "host": self.host}),
         }
 
     def __init__(self, **kwargs: Any) -> None:
@@ -503,10 +490,7 @@ class ElasticsearchSearchDocuments(Tool):
             highlight: dict[str, Any] | None = Field(None, description="Highlight configuration for matched fields."),
             knn: dict[str, Any] | None = Field(None, description="K-nearest neighbor search config for vector similarity search."),
         ) -> Any:
-            api_key, default_host = await _resolve_credentials(self)
-            base = host or default_host
-            if not base:
-                raise ValueError("host required. Set ELASTICSEARCH_HOST or pass host.")
+            api_key, base = await _resolve_credentials(self, host)
             import httpx
 
             body: dict[str, Any] = {"size": size, "from": from_}

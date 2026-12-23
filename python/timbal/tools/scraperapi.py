@@ -6,7 +6,7 @@ from ..core.tool import Tool
 from ..platform.integrations import Integration
 from ._creds import resolve_api_key
 
-_BASE_URL = "http://api.scraperapi.com"
+_BASE_URL = "https://api.scraperapi.com"
 _STRUCTURED_URL = "https://api.scraperapi.com/structured"
 _ASYNC_URL = "https://async.scraperapi.com"
 

@@ -144,7 +144,7 @@ async def test_submit_posts_model_and_arguments():
 
     assert out.output["request_id"] == "req-123"
     call_args = client.post.call_args
-    assert call_args.args[0] == "bytedance/seedream/v4/text-to-image"
+    assert call_args.args[0] == "https://platform.higgsfield.ai/bytedance/seedream/v4/text-to-image"
     assert call_args.kwargs["json"] == {"prompt": "sunset"}
     headers = call_args.kwargs["headers"]
     assert headers["Authorization"] == f"Key {_TEST_KEY}"
@@ -208,7 +208,7 @@ async def test_text_to_image_subscribe_waits_by_default():
 
     assert out.output["status"] == "completed"
     submit_call = client.post.call_args
-    assert submit_call.args[0] == DEFAULT_TEXT_TO_IMAGE_MODEL
+    assert submit_call.args[0] == f"https://platform.higgsfield.ai/{DEFAULT_TEXT_TO_IMAGE_MODEL}"
     assert submit_call.kwargs["json"]["prompt"] == "A red balloon"
 
 

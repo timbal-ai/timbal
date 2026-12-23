@@ -28,6 +28,7 @@ from pydantic import Field, SecretStr
 
 from ..core.tool import Tool
 from ..platform.integrations import Integration
+from ._address import url_on
 from ._creds import resolve_api_key
 
 _HF_BASE = "https://platform.higgsfield.ai"
@@ -68,10 +69,10 @@ def _clean_arguments(**kwargs: Any) -> dict[str, Any]:
     return {key: value for key, value in kwargs.items() if value is not None}
 
 
-def _application_url(application: str, webhook_url: str | None = None) -> str:
-    if not webhook_url:
-        return application
-    return f"{application}?{urlencode({'hf_webhook': webhook_url})}"
+def _application_url(application: str, webhook_url: str | None = None) -> httpx.URL:
+    if webhook_url:
+        application = f"{application}?{urlencode({'hf_webhook': webhook_url})}"
+    return url_on(_HF_BASE, application, provider="Higgsfield")
 
 
 async def _credential_key(tool: Any) -> str:

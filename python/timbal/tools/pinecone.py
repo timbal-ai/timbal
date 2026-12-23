@@ -4,11 +4,16 @@ from pydantic import Field, SecretStr
 
 from ..core.tool import Tool
 from ..platform.integrations import Integration
+from ._address import provider_url
 from ._creds import resolve_api_key
 
 _BASE_URL = "https://api.pinecone.io"
 
 _INDEX_HOST_DESC = 'Index host, e.g. "my-index-xyz.svc.pinecone.io"'
+
+
+def _index_url(index_host: str) -> str:
+    return f"https://{provider_url(index_host, '.pinecone.io', provider='Pinecone').host}"
 
 
 class PineconeListIndexes(Tool):
@@ -103,6 +108,7 @@ class PineconeIndexStats(Tool):
             index_host: str = Field(..., description=_INDEX_HOST_DESC),
             metadata_filter: dict[str, Any] | None = Field(None, description="Filter to count only matching vectors"),
         ) -> Any:
+            base = _index_url(index_host)
             api_key = await resolve_api_key(tool=self, provider_name="Pinecone", env_var="PINECONE_API_KEY")
             import httpx
 
@@ -112,7 +118,7 @@ class PineconeIndexStats(Tool):
 
             async with httpx.AsyncClient(timeout=httpx.Timeout(30.0, connect=10.0)) as client:
                 response = await client.post(
-                    f"https://{index_host}/describe_index_stats",
+                    f"{base}/describe_index_stats",
                     headers={"Api-Key": api_key},
                     json=body,
                 )
@@ -143,12 +149,13 @@ class PineconeUpsertVectors(Tool):
             ),
             namespace: str = Field("", description="Index partition"),
         ) -> Any:
+            base = _index_url(index_host)
             api_key = await resolve_api_key(tool=self, provider_name="Pinecone", env_var="PINECONE_API_KEY")
             import httpx
 
             async with httpx.AsyncClient(timeout=httpx.Timeout(30.0, connect=10.0)) as client:
                 response = await client.post(
-                    f"https://{index_host}/vectors/upsert",
+                    f"{base}/vectors/upsert",
                     headers={"Api-Key": api_key},
                     json={"vectors": vectors, "namespace": namespace},
                 )
@@ -186,6 +193,7 @@ class PineconeQuery(Tool):
             include_values: bool = Field(False, description="Return vector values in results"),
             include_metadata: bool = Field(True, description="Return metadata in results"),
         ) -> Any:
+            base = _index_url(index_host)
             api_key = await resolve_api_key(tool=self, provider_name="Pinecone", env_var="PINECONE_API_KEY")
             import httpx
 
@@ -201,7 +209,7 @@ class PineconeQuery(Tool):
 
             async with httpx.AsyncClient(timeout=httpx.Timeout(30.0, connect=10.0)) as client:
                 response = await client.post(
-                    f"https://{index_host}/query",
+                    f"{base}/query",
                     headers={"Api-Key": api_key},
                     json=body,
                 )
@@ -230,6 +238,7 @@ class PineconeFetchVectors(Tool):
             ids: list[str] = Field(..., description="Vector IDs to fetch"),
             namespace: str = Field("", description="Index partition to fetch from"),
         ) -> Any:
+            base = _index_url(index_host)
             api_key = await resolve_api_key(tool=self, provider_name="Pinecone", env_var="PINECONE_API_KEY")
             import httpx
 
@@ -239,7 +248,7 @@ class PineconeFetchVectors(Tool):
 
             async with httpx.AsyncClient(timeout=httpx.Timeout(30.0, connect=10.0)) as client:
                 response = await client.get(
-                    f"https://{index_host}/vectors/fetch",
+                    f"{base}/vectors/fetch",
                     headers={"Api-Key": api_key},
                     params=params,
                 )
@@ -272,6 +281,7 @@ class PineconeDeleteVectors(Tool):
                 None, description="Metadata filter to select vectors for deletion"
             ),
         ) -> Any:
+            base = _index_url(index_host)
             api_key = await resolve_api_key(tool=self, provider_name="Pinecone", env_var="PINECONE_API_KEY")
             import httpx
 
@@ -285,7 +295,7 @@ class PineconeDeleteVectors(Tool):
 
             async with httpx.AsyncClient(timeout=httpx.Timeout(30.0, connect=10.0)) as client:
                 response = await client.post(
-                    f"https://{index_host}/vectors/delete",
+                    f"{base}/vectors/delete",
                     headers={"Api-Key": api_key},
                     json=body,
                 )
