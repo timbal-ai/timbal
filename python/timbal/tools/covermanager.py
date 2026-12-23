@@ -21,6 +21,7 @@ from pydantic import Field, SecretStr
 
 from ..core.tool import Tool
 from ..platform.integrations import Integration
+from ._address import url_on
 
 _API_ROOT = "https://www.covermanager.com"
 
@@ -81,7 +82,7 @@ async def _covermanager_request(
 ) -> Any:
     import httpx
 
-    url = path if path.startswith("http") else f"{_API_ROOT}{path}"
+    url = url_on(_API_ROOT, path, provider="CoverManager")
     headers: dict[str, str] = {"Accept": "application/json"}
     if method.upper() != "GET":
         headers["apikey"] = await _resolve_api_key(tool)
