@@ -1,11 +1,13 @@
 """Streaming LLM transport. Timbal's retry loop owns retries."""
 
 import asyncio
+import json
 import os
 import ssl
 import time
 from collections.abc import AsyncIterator
 from contextlib import aclosing, asynccontextmanager, suppress
+from datetime import datetime
 from functools import partial
 from types import SimpleNamespace
 from typing import Any
@@ -13,6 +15,7 @@ from typing import Any
 import anyio
 import httpx
 from httpx_sse import EventSource, SSEError
+from pydantic import BaseModel
 
 from ...collectors.impl import ProviderEvent
 from ...utils.serialization import compact_json_bytes
@@ -44,16 +47,27 @@ class APITimeoutError(APIConnectionError):
     pass
 
 
+def _provider_json_default(value: Any) -> Any:
+    # Native content blocks are Pydantic models. Keep explicit nulls and omit unset fields.
+    if isinstance(value, BaseModel):
+        return value.model_dump(mode="json", exclude_unset=True)
+    if isinstance(value, datetime):
+        return value.isoformat()
+    raise TypeError(f"Object of type {type(value).__name__} is not JSON serializable")
+
+
 def _request_body(http: httpx.AsyncClient, headers: dict[str, str], payload: dict[str, Any]) -> dict[str, Any]:
     # Encoding large histories in one borrower can delay other borrowers between
-    # their socket expiry check and their first write. Keep HTTPX's normal path
-    # for custom types, cycles, deep nesting and invalid Unicode.
+    # their socket expiry check and their first write. Match HTTPX's encoding
+    # on the slow path, with support for nested provider models.
     body = compact_json_bytes(payload)
-    if body is not None:
-        if "content-type" not in http.headers and not any(k.lower() == "content-type" for k in headers):
-            headers["Content-Type"] = "application/json"
-        return {"content": body}
-    return {"json": payload}
+    if body is None:
+        body = json.dumps(
+            payload, ensure_ascii=False, allow_nan=False, separators=(",", ":"), default=_provider_json_default
+        ).encode("utf-8")
+    if "content-type" not in http.headers and not any(k.lower() == "content-type" for k in headers):
+        headers["Content-Type"] = "application/json"
+    return {"content": body}
 
 
 @asynccontextmanager

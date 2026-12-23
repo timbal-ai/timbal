@@ -2,7 +2,9 @@
 file loading, and per-API request dispatch through the shared retry loop."""
 
 import asyncio
+from collections.abc import Iterator
 from functools import cache
+from io import IOBase
 from typing import Any
 
 import structlog
@@ -24,6 +26,27 @@ from .responses import prepare_responses_request
 from .retry import _retry_on_error
 
 logger = structlog.get_logger("timbal.core.llm")
+
+
+def _provider_param(value: Any, key: str | None = None) -> Any:
+    """Prepare native overrides once, before tool filtering, effort remapping and retries."""
+    # Raw extensions use wire aliases throughout, including inside nested lists.
+    raw = key == "extra_body"
+    if isinstance(value, BaseModel):
+        return value.model_dump(mode="json", exclude_unset=True, by_alias=True if raw else None)
+    if (key is None or raw) and isinstance(value, dict):
+        return {name: _provider_param(part, key if raw else name) for name, part in value.items()}
+    if raw and isinstance(value, (tuple, list)):
+        return [_provider_param(item, key) for item in value]
+    # Snapshot one-shot iterators only in provider fields that accept sequences.
+    # Tool filtering may also replace entries in these lists.
+    if key in ("messages", "input", "system", "tools", "content", "tool_calls"):
+        if isinstance(value, (list, tuple, Iterator)) and not isinstance(value, IOBase):
+            # Keep native blocks opaque until the Messages adapter has chosen cache breakpoints.
+            if key == "content":
+                return list(value)
+            return [_provider_param(item) for item in value]
+    return value
 
 
 def _set_model_metadata(provider: str, model_name: str, model_api: str) -> None:
@@ -129,6 +152,10 @@ async def _llm_router(
     config = _PROVIDERS.get(provider)
     if config is None:
         raise ValueError(f"Unsupported provider: {provider}")
+
+    # Only caller overrides need conversion. Generated histories go straight to the adapter.
+    if provider_params:
+        provider_params = _provider_param(provider_params)
 
     # model_params outlive the model they were written for (a Studio publish, a
     # per-call override, a provider reroute): send the effort this model takes.

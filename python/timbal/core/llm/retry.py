@@ -194,6 +194,7 @@ async def _retry_on_error(
                 raise
 
             if fail_fast_rate_limit and error_type == "rate_limit":
+                add_provider_detail(e)
                 logger.warning(
                     "Rate limited and a fallback model is configured, failing over without retrying",
                     context=context,
@@ -226,7 +227,7 @@ async def _retry_on_error(
             logger.error(
                 "Max retries exceeded for LLM provider", context=context, error_type=error_type, max_retries=max_retries
             )
-            # Re-raise the last error
+            add_provider_detail(last_error)
             raise last_error
 
 

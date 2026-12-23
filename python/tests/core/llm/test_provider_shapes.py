@@ -257,17 +257,139 @@ def message_events(text):
     yield {"type": "message_stop"}
 
 
+def ok_reply(api):
+    if api == "chat_completions":
+        return stream(chat({"content": "ok"}), chat({}, "stop"), "[DONE]")
+    events = response_events if api == "responses" else message_events
+    return stream(*events("ok"))
+
+
+@pytest.mark.usefixtures("decoder")
+@pytest.mark.parametrize("api", ["messages", "responses", "chat_completions"])
+@pytest.mark.parametrize("option", ["model_params", "provider_params"])
+async def test_sdk_history_on_the_wire(wire, monkeypatch, api, option):
+    monkeypatch.setattr("timbal.core.llm.router.TIMBAL_OPENAI_API", api)
+    calls, replies = wire
+    replies.append(ok_reply(api))
+    if api == "messages":
+        text = pytest.importorskip("anthropic.types").TextBlock
+        blocks = [text(type="text", text="one"), text(type="text", text="two", citations=None)]
+        history = [{"role": "assistant", "content": blocks}]
+        expected = [
+            {
+                "role": "assistant",
+                "content": [{"type": "text", "text": "one"}, {"type": "text", "text": "two", "citations": None}],
+            }
+        ]
+    elif api == "responses":
+        responses = pytest.importorskip("openai.types.responses")
+        block = responses.ResponseInputText(type="input_text", text="one")
+        output = {
+            "type": "message",
+            "id": "msg_1",
+            "role": "assistant",
+            "status": "completed",
+            "content": [{"type": "output_text", "text": "two", "annotations": []}],
+        }
+        history = [{"role": "user", "content": [block]}, responses.ResponseOutputMessage(**output)]
+        expected = [{"role": "user", "content": [{"type": "input_text", "text": "one"}]}, output]
+    else:
+        tool = {"id": "c1", "type": "function", "function": {"name": "lookup", "arguments": "{}"}}
+        assistant = {"role": "assistant", "content": None, "tool_calls": [tool]}
+        answer = {"role": "tool", "tool_call_id": "c1", "content": "found"}
+        history = [pytest.importorskip("openai.types.chat").ChatCompletionMessage(**assistant), answer]
+        expected = [assistant, answer]
+
+    field = "input" if api == "responses" else "messages"
+    prompt = {"role": "user", "content": "Hi"}
+    params = {field: [*history, prompt]}
+    defaults = {"model_params": params} if option == "model_params" else {}
+    overrides = {"provider_params": params} if option == "provider_params" else {}
+    model = ANTHROPIC if api == "messages" else OPENAI
+    agent = Agent(name="probe", model=model, max_tokens=64, tracing_provider=None, **defaults)
+    result = await agent(prompt="Hi", max_retries=0, **overrides).collect()
+    assert result.status.code == "success", result.error
+    assert len(calls) == 1
+    assert json.loads(calls[0].content)[field] == [*expected, prompt]
+    assert params[field] == [*history, prompt]
+
+
+@pytest.mark.parametrize("api", ["messages", "responses", "chat_completions"])
+async def test_one_shot_history_survives_retry(wire, monkeypatch, api):
+    from pydantic import BaseModel
+
+    class TextBlock(BaseModel):
+        type: str
+        text: str
+        optional: str | None = None
+
+    monkeypatch.setattr("timbal.core.llm.router.TIMBAL_OPENAI_API", api)
+    calls, replies = wire
+    replies.append(httpx.Response(503))
+    replies.append(ok_reply(api))
+    field = "input" if api == "responses" else "messages"
+    part = {"type": "input_text" if api == "responses" else "text", "text": "hello"}
+    params = {field: iter([{"role": "user", "content": iter([TextBlock(**part)])}])}
+    model = ANTHROPIC if api == "messages" else OPENAI
+    agent = Agent(name="probe", model=model, max_tokens=64, tracing_provider=None)
+    result = await agent(prompt="Hi", provider_params=params, max_retries=1, retry_delay=0).collect()
+    assert result.status.code == "success", result.error
+    assert len(calls) == 2
+    assert calls[0].content == calls[1].content
+    assert json.loads(calls[0].content)[field] == [{"role": "user", "content": [part]}]
+
+
+@pytest.mark.usefixtures("decoder")
+@pytest.mark.parametrize("api", ["messages", "responses", "chat_completions"])
+async def test_typed_parameters_and_raw_body_use_their_wire_names(wire, monkeypatch, api):
+    from datetime import UTC, datetime
+
+    from pydantic import BaseModel, Field
+
+    class Metadata(BaseModel):
+        user_id: str = Field(serialization_alias="userId")
+        optional: str | None = None
+
+    monkeypatch.setattr("timbal.core.llm.router.TIMBAL_OPENAI_API", api)
+    calls, replies = wire
+    replies.append(ok_reply(api))
+    metadata = Metadata(user_id="alice")
+    extra = {"extension": metadata, "timestamp": datetime(2026, 1, 1, tzinfo=UTC)}
+    params = {"metadata": metadata, "extra_body": extra}
+    model = ANTHROPIC if api == "messages" else OPENAI
+    agent = Agent(name="probe", model=model, max_tokens=64, tracing_provider=None)
+    result = await agent(prompt="Hi", provider_params=params, max_retries=0).collect()
+    assert result.status.code == "success", result.error
+    body = json.loads(calls[0].content)
+    assert body["metadata"] == {"user_id": "alice"}
+    assert body["extension"] == {"userId": "alice"}
+    assert body["timestamp"] == "2026-01-01T00:00:00+00:00"
+
+
+async def test_typed_tools_are_visible_when_filtering_replayed_tool_search(wire, monkeypatch):
+    monkeypatch.setattr("timbal.core.llm.router.TIMBAL_OPENAI_API", "responses")
+    calls, replies = wire
+    replies.append(ok_reply("responses"))
+    tool = {"type": "function", "name": "lookup", "parameters": {"type": "object"}}
+    native = pytest.importorskip("openai.types.responses").FunctionTool(**tool)
+    loaded = {"type": "tool_search_output", "tools": [tool, {**tool, "name": "removed"}]}
+    params = {"input": [loaded], "tools": [native]}
+    agent = Agent(name="probe", model=OPENAI, tracing_provider=None)
+    result = await agent(prompt="Hi", provider_params=params, max_retries=0).collect()
+    assert result.status.code == "success", result.error
+    body = json.loads(calls[0].content)
+    assert body["tools"] == [tool]
+    assert body["input"][0]["tools"] == [tool]
+    assert len(loaded["tools"]) == 2
+
+
 @pytest.mark.parametrize("model,api", [(OPENAI, "responses"), (OPENAI, "chat_completions"), (ANTHROPIC, "messages")])
 @pytest.mark.parametrize("retries", [None, 0, 1])
 async def test_agent_retry_budget_before_first_event(wire, monkeypatch, model, api, retries):
     monkeypatch.setattr("timbal.core.llm.router.TIMBAL_OPENAI_API", api)
     calls, replies = wire
-    replies.extend([httpx.Response(429), httpx.Response(503)])
-    if api == "chat_completions":
-        replies.append(stream(chat({"content": "ok"}), chat({}, "stop"), "[DONE]"))
-    else:
-        events = response_events if api == "responses" else message_events
-        replies.append(stream(*events("ok")))
+    replies.extend(httpx.Response(code, json={"error": {"message": f"detail {code}"}}) for code in (429, 503))
+    replies.append(ok_reply(api))
     agent = Agent(name="probe", model=model, max_tokens=64, tracing_provider=None)
     options = {} if retries is None else {"max_retries": retries}
     result = await agent(prompt="hello", retry_delay=0, **options).collect()
@@ -278,6 +400,7 @@ async def test_agent_retry_budget_before_first_event(wire, monkeypatch, model, a
     else:
         assert result.status.code == "error"
         assert len(calls) == retries + 1
+        assert ("detail 429" if retries == 0 else "detail 503") in str(result.error)
 
 
 async def test_empty_successful_response_is_not_replayed_by_default(wire, monkeypatch):
