@@ -1,5 +1,7 @@
 """One child stream has the same lifetime through a command, a model call and a resumed call."""
 
+import asyncio
+
 import pytest
 from timbal import Agent, Tool
 from timbal.core.test_model import TestModel
@@ -19,6 +21,34 @@ def isolated_context():
     set_run_context(None)
     set_call_id(None)
     set_parent_call_id(None)
+
+
+async def test_queued_cancel_precedes_tool_dispatch():
+    actions = []
+
+    async def work():
+        actions.append("ran")
+        return "ok"
+
+    call = ToolUseContent(id="call", name="work", input={})
+    reply = Message(role="assistant", content=[call], stop_reason="tool_use")
+    model = TestModel(responses=[reply, "done"])
+    agent = Agent(name="bot", model=model, tools=[Tool(handler=work)], tracing_provider=Memory)
+
+    async def run():
+        stream = agent(prompt="go")
+        try:
+            async for event in stream:
+                if event.type == "OUTPUT" and event.path == "bot.llm":
+                    asyncio.get_running_loop().call_soon(asyncio.current_task().cancel)
+            return event
+        finally:
+            await stream.aclose()
+
+    final = await asyncio.create_task(run())
+    assert not actions
+    assert final.path == "bot" and final.status.code == "cancelled"
+    assert model.call_count == 1
 
 
 @pytest.mark.parametrize("command", [True, False], ids=["command", "model"])
