@@ -111,6 +111,11 @@ _HELLO_WAIT_SECS = 2.0
 _SIP_HELLO_WAIT_SECS = 0.0
 
 
+#: The agent's own attribute that tells the platform the session only listens (``VoiceSession.listen``).
+AGENT_MODE_ATTRIBUTE = "timbal.agent_mode"
+AGENT_MODE_LISTENING = "listening"
+
+
 def hello_wait_secs(*, caller_is_sip: bool, defaults: Any = None) -> float:
     """The config-hello window for this caller.
 
@@ -661,6 +666,7 @@ async def _run_livekit_session(
 
     from ..core.agent import Agent
     from ..voice import AudioOutput
+    from ..voice.listening import StreamStart
     from ..voice.livekit import LkPacedSource, audio_stream_to_pcm
     from .livekit_call_control import LivekitCallControl, livekit_call_control_tools, with_call_tools
     from .livekit_sip import (
@@ -724,6 +730,18 @@ async def _run_livekit_session(
     send_q: asyncio.Queue[dict[str, Any] | None] = asyncio.Queue()
     call_control_holder: dict[str, LivekitCallControl | None] = {"c": None}
     pending_disconnect: asyncio.Task | None = None
+    # A bridge can publish before handover. Keep just the current track per line until the platform picks one.
+    other_tracks: dict[str, Any] = {}
+    listened_tracks: asyncio.Queue[Any] | None = None
+    listened_identity: str | None = None
+    listened_call_ended = False
+    # The loop keeps only weak references to its tasks, and the agent's last turn can take a while.
+    listening_tasks: set[asyncio.Task[None]] = set()
+
+    def _spawn_listening(coro: Any, name: str) -> None:
+        task = asyncio.create_task(coro, name=name)
+        listening_tasks.add(task)
+        task.add_done_callback(listening_tasks.discard)
 
     async def _send(payload: dict[str, Any]) -> None:
         dest = [caller_identity] if caller_identity else None
@@ -844,15 +862,20 @@ async def _run_livekit_session(
             call_control_token=dial.call_control_token,
         )
 
-    def _on_sub(track: Any, pub: Any, participant: Any) -> None:
+    def _on_sub(track: Any, _pub: Any, participant: Any) -> None:
         if session_aborted.is_set():
             return
         _note_caller(participant)
-        if caller_participant is not participant:
-            return
         kind = getattr(track, "kind", None)
         audio_kind = getattr(rtc.TrackKind, "KIND_AUDIO", 1)
         if kind != audio_kind:
+            return
+        if caller_participant is not participant:
+            identity = getattr(participant, "identity", "") or ""
+            if identity and listened_identity is None:
+                other_tracks[identity] = track
+            elif identity == listened_identity and listened_tracks is not None and not listened_call_ended:
+                listened_tracks.put_nowait(track)
             return
         mic_tracks.put_nowait(track)
         if guard is not None:
@@ -870,10 +893,76 @@ async def _run_livekit_session(
             return None
         return sess.close()
 
+    def _start_listening(identity: str) -> None:
+        """A person a bridge dialed in has the call now: stay, silent, and listen to both of them.
+
+        The attribute is the answer the platform waits for. Without it the agent is taken out of the room, so every
+        way of not listening ends there: nothing here may set it early, or make up for not setting it.
+        """
+        nonlocal listened_identity, listened_tracks
+        if listened_identity is not None or session_aborted.is_set():
+            return
+        sess = session_holder.get("s")
+        if sess is None or not hasattr(sess, "listen"):
+            logger.warning("voice_livekit_cannot_listen", reason="no_session" if sess is None else "pipeline")
+            return
+        tracks: asyncio.Queue[Any] = asyncio.Queue()
+        if identity in other_tracks:
+            tracks.put_nowait(other_tracks[identity])
+
+        async def _person_pcm() -> Any:
+            # A new track on the same line is still the same person.
+            while True:
+                stream = rtc.AudioStream(await tracks.get(), sample_rate=sess.audio_input.sample_rate, num_channels=1)
+                yield StreamStart(time.monotonic())
+                async for chunk in audio_stream_to_pcm(stream):
+                    yield chunk
+
+        # A participant can leave in the very next room callback, before any task runs.
+        # Register both sides now. Only the network acknowledgement needs to wait.
+        try:
+            sess.listen(_person_pcm())
+        except Exception as e:  # noqa: BLE001 - the platform takes the agent out
+            logger.error("voice_livekit_listen_failed", error=str(e), exc_info=True)
+            return
+        if not sess.listening:
+            return
+        listened_identity = identity
+        listened_tracks = tracks
+        other_tracks.clear()
+
+        async def confirm() -> None:
+            if listened_call_ended or session_aborted.is_set() or sess.closed:
+                return
+            try:
+                await room.local_participant.set_attributes({AGENT_MODE_ATTRIBUTE: AGENT_MODE_LISTENING})
+            except Exception as e:  # noqa: BLE001 - the platform takes the agent out
+                logger.error("voice_livekit_listen_failed", error=str(e), exc_info=True)
+                return
+            logger.info("voice_livekit_listening", identity=identity)
+
+        _spawn_listening(confirm(), "voice-livekit-listen")
+
+    def _listened_call_over(ended_by: str | None) -> bool:
+        """The call the session listens to is over. False when it was not listening to one."""
+        nonlocal listened_call_ended
+        sess = session_holder.get("s")
+        if not getattr(sess, "listening", False):
+            return False
+        # The first one to leave ended it. What follows is the platform closing the room, and changes nothing.
+        if not listened_call_ended:
+            listened_call_ended = True
+            _spawn_listening(sess.finish_listening(ended_by=ended_by), "voice-livekit-listened-call-over")
+        return True
+
     def _on_participant_disconnected(participant: Any) -> None:
         identity = getattr(participant, "identity", "") or ""
+        other_tracks.pop(identity, None)
         if caller_identity and identity == caller_identity:
-            _arm_caller_disconnect(participant)
+            if not _listened_call_over("caller"):
+                _arm_caller_disconnect(participant)
+        elif listened_identity is not None and identity == listened_identity:
+            _listened_call_over("operator")
 
     def _on_participant_connected(participant: Any) -> None:
         identity = getattr(participant, "identity", "") or ""
@@ -889,6 +978,11 @@ async def _run_livekit_session(
         # Terminal: the room was deleted, or the SDK gave up reconnecting.
         # Before the session exists, the startup waits must end too.
         _abort()
+        removed = getattr(getattr(rtc, "DisconnectReason", None), "PARTICIPANT_REMOVED", None)
+        taken_out = removed is not None and bool(args) and args[0] == removed
+        if not taken_out and _listened_call_over(None):
+            # The agent's last turn needs no room.
+            return
         sess = session_holder.get("s")
         if sess is not None:
             asyncio.create_task(sess.close())
@@ -926,6 +1020,18 @@ async def _run_livekit_session(
                 asyncio.create_task(_publish_control_dtmf(), name="voice-livekit-control-dtmf")
             else:
                 logger.warning("voice_livekit_rejected_dtmf_control")
+            return
+        if (
+            getattr(pkt, "topic", "") == "timbal.sip.control"
+            and getattr(pkt, "participant", None) is None
+            and data.get("type") == "timbal.sip.listen"
+        ):
+            # Only the server can send without a participant: nobody in the room can silence the agent.
+            identity = str(data.get("participant_identity") or "")
+            if identity and identity != caller_identity:
+                _start_listening(identity)
+            else:
+                logger.warning("voice_livekit_rejected_listen_control")
             return
         if is_config_hello(data):
             hello_holder["hello"] = data
@@ -1161,6 +1267,7 @@ async def _run_livekit_session(
         async def _mic_pcm() -> Any:
             # Stay open across caller blips: a rejoin publishes a new track and
             # we pick it up here instead of ending the session's audio_in.
+            rejoined = False
             while True:
                 remote = await mic_tracks.get()
                 stream_kwargs: dict[str, Any] = {"sample_rate": session.audio_input.sample_rate, "num_channels": 1}
@@ -1169,6 +1276,9 @@ async def _run_livekit_session(
                     # never produced an input transcript in the playground.
                     stream_kwargs["frame_size_ms"] = 100
                 stream = rtc.AudioStream(remote, **stream_kwargs)
+                if rejoined and not live:
+                    yield StreamStart(time.monotonic())
+                rejoined = True
                 async for chunk in audio_stream_to_pcm(stream):
                     yield chunk
 
