@@ -525,6 +525,65 @@ async def test_chat_usage_without_repeated_model(wire, monkeypatch):
     assert len(requests) == 1
 
 
+async def test_responses_hosted_search_replays_native_items(wire, monkeypatch):
+    monkeypatch.setattr("timbal.core.llm.router.TIMBAL_OPENAI_API", "responses")
+    requests, replies = wire
+    ran = []
+
+    def lookup(city: str) -> str:
+        """Return the requested city."""
+        ran.append(city)
+        return city
+
+    # Hosted search uses an object for arguments and no client call ID, unlike the
+    # local function call that follows. The pinned SDK doesn't describe these items.
+    search = {
+        "type": "tool_search_call",
+        "id": "s",
+        "execution": "server",
+        "call_id": None,
+        "arguments": {"paths": ["lookup"]},
+    }
+    found = {
+        "type": "tool_search_output",
+        "id": "o",
+        "execution": "server",
+        "call_id": None,
+        "tools": [{"type": "function", "name": "lookup", "defer_loading": True}],
+    }
+    call = {"type": "function_call", "id": "f", "name": "lookup", "call_id": "c", "arguments": '{"city":"Lima"}'}
+    created, *_, completed = response_events("")
+    events = [created]
+    for index, item in enumerate((search, found, call)):
+        events.append({"type": "response.output_item.added", "output_index": index, "item": item})
+        events.append({"type": "response.output_item.done", "output_index": index, "item": item})
+    replies.extend([stream(*events, completed), stream(*response_events("ok"))])
+    model = "openai/gpt-5.4-mini"
+    agent = Agent(name="probe", model=model, tools=[Tool(handler=lookup, defer_loading=True)], tracing_provider=None)
+    result = await agent(prompt="Look up Lima", max_retries=0).collect()
+    assert result.status.code == "success", result.error
+    assert ran == ["Lima"]
+    assert result.usage[f"{model}:tool_search_requests"] == 1
+    history = json.loads(requests[1].content)["input"]
+    assert [item for item in history if item.get("type") in ("tool_search_call", "tool_search_output")] == [
+        search,
+        found,
+    ]
+
+
+@pytest.mark.parametrize("event", ["response.output_item.added", "response.output_item.done"])
+@pytest.mark.parametrize("invalid", [{"call_id": None}, {"arguments": {"city": "Lima"}}])
+async def test_responses_function_calls_reject_hosted_search_fields(wire, event, invalid):
+    from timbal.core.llm import _PROVIDERS, _resolve_client
+
+    _, replies = wire
+    item = {"type": "function_call", "id": "f", "name": "lookup", "call_id": "c", "arguments": "{}", **invalid}
+    replies.append(stream({"type": event, "item": item}))
+    client, _ = _resolve_client("openai", _PROVIDERS["openai"], "test", None, None)
+    with pytest.raises(ValueError):
+        await anext(await client.responses.create(stream=True))
+
+
 def limited_chat(args):
     tool = {"id": "c0", "index": 0, "type": "function", "function": {"name": "lookup", "arguments": args}}
     yield chat({"tool_calls": [tool]})

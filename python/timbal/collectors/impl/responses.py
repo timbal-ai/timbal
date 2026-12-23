@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import json
 import time
-from typing import Any
+from typing import Any, Literal, NotRequired
 
 # `override` was introduced in Python 3.12; use `typing_extensions` for compatibility with older versions
 try:
@@ -640,8 +640,17 @@ class _Item(WireFields, total=False):
     arguments: str | None
 
 
+class _HostedSearchItem(WireFields):
+    """Server-side search carries structured arguments and may have no client call ID."""
+
+    type: Literal["tool_search_call", "tool_search_output"]
+    id: str
+    call_id: NotRequired[str | None]
+    arguments: NotRequired[dict[str, Any]]
+
+
 class _ResponseChunk(WireFields, total=False):
-    item: _Item
+    item: _Item | _HostedSearchItem
     type: str
     item_id: str
     output_index: int
