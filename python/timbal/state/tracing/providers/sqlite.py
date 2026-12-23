@@ -16,6 +16,7 @@ try:
 except ImportError:
     from typing_extensions import override
 
+from ....utils.serialization import compact_json_bytes
 from ..trace import Trace
 from .base import TracingProvider
 
@@ -506,19 +507,22 @@ class SqliteTracingProvider(TracingProvider):
         def _query() -> tuple[list[str], str, str | None] | None:
             db = cls._db()
             with db.lock:
-                row = db.conn.execute(
-                    "SELECT spans, parent_id FROM runs WHERE run_id = ?", (str(parent_id),)
-                ).fetchone()
-                if row is None:
-                    return None
-                spans = [
-                    span
-                    for (span,) in db.conn.execute(
-                        "SELECT span FROM spans WHERE run_id = ? ORDER BY seq", (str(parent_id),)
-                    )
-                ]
-            # Once span rows exist they are authoritative. Do not retain the legacy copy too.
-            return spans, "" if spans else row[0], row[1]
+                # New runs have individual spans and may also have a large, older
+                # full trace. Fetch only the authoritative copy in one snapshot.
+                rows = db.conn.execute(
+                    """
+                    SELECT r.parent_id, s.seq, COALESCE(s.span, r.spans)
+                    FROM runs AS r LEFT JOIN spans AS s ON s.run_id = r.run_id
+                    WHERE r.run_id = ? ORDER BY s.seq
+                    """,
+                    (str(parent_id),),
+                ).fetchall()
+            if not rows:
+                return None
+            grandparent, seq, first = rows[0]
+            if seq is None:
+                return [], first, grandparent
+            return [span for _, _, span in rows], "", grandparent
 
         found = await asyncio.to_thread(_query)
         if found is None:
@@ -631,7 +635,10 @@ class SqliteTracingProvider(TracingProvider):
                 seq = order.setdefault(span.call_id, len(order))
                 if not ended and span.call_id in state["stored"]:
                     continue
-                rows.append((run_id, span.call_id, seq, json.dumps(span.model_dump(), default=str)))
+                record = span.model_dump()
+                encoded = compact_json_bytes(record)
+                body = encoded.decode() if encoded is not None else json.dumps(record, default=str)
+                rows.append((run_id, span.call_id, seq, body))
                 if span.t1 is not None:
                     finished.append(span.call_id)
         except BaseException:

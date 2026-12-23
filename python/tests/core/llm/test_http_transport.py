@@ -44,6 +44,43 @@ async def test_platform_stream_without_content_type(provider, path, body, wire, 
     assert calls[0].headers[auth] == "Bearer test-token"
 
 
+@pytest.mark.parametrize("read_body", [True, False])
+async def test_closed_stream_releases_requests_without_cyclic_gc(read_body):
+    import gc
+    import weakref
+
+    from timbal.core.llm.http_transport import _open_stream
+
+    requests = []
+    body = b"data: [DONE]\n\n"
+
+    def reply(request):
+        requests.append(weakref.ref(request))
+        if request.url.path == "/start":
+            return httpx.Response(307, headers={"location": "/chat/completions"}, stream=httpx.ByteStream(b""))
+        return httpx.Response(200, stream=httpx.ByteStream(body))
+
+    async def consume(client):
+        async with _open_stream(client, "/start", content=b"x" * 1_000_000) as response:
+            assert not response.is_closed
+            if read_body:
+                assert await response.aread() == body
+        assert response.is_closed
+        if read_body:
+            assert response.content == body
+
+    async with httpx.AsyncClient(base_url="https://test.invalid", transport=httpx.MockTransport(reply)) as client:
+        enabled = gc.isenabled()
+        gc.disable()
+        try:
+            await consume(client)
+            assert len(requests) == 2
+            assert all(ref() is None for ref in requests)
+        finally:
+            if enabled:
+                gc.enable()
+
+
 @pytest.mark.parametrize("status", [307, 308])
 @pytest.mark.parametrize("provider", ["openai", "anthropic"])
 async def test_same_origin_redirect_preserves_post_without_content_type(wire, status, provider):

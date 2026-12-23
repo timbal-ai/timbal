@@ -6,7 +6,7 @@ import os
 import ssl
 import time
 from collections.abc import AsyncIterator
-from contextlib import aclosing, asynccontextmanager, suppress
+from contextlib import asynccontextmanager, suppress
 from datetime import datetime
 from functools import partial
 from types import SimpleNamespace
@@ -75,7 +75,8 @@ async def _open_stream(http: httpx.AsyncClient, path: str, **kwargs: Any) -> Asy
     """Allow gateways to redirect a POST without forwarding credentials to a different origin."""
     request = http.build_request("POST", path, **kwargs)
     for _ in range(http.max_redirects + 1):
-        async with aclosing(await http.send(request, stream=True, follow_redirects=False)) as response:
+        response = await http.send(request, stream=True, follow_redirects=False)
+        try:
             following = response.next_request
             if response.status_code in (307, 308) and following is not None:
                 current, target = request.url, following.url
@@ -84,6 +85,11 @@ async def _open_stream(http: httpx.AsyncClient, path: str, **kwargs: Any) -> Asy
                     continue
             yield response
             return
+        finally:
+            await response.aclose()
+            # HTTPX's bound stream points back to the response. Break the cycle
+            # after close so a large request body needn't wait for cyclic GC.
+            response.stream = httpx.ByteStream(b"")
     raise httpx.TooManyRedirects("Too many provider redirects", request=request)
 
 
