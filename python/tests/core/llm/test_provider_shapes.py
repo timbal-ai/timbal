@@ -568,6 +568,31 @@ async def test_chat_usage_without_repeated_model(wire, monkeypatch, tail):
 
 
 @pytest.mark.usefixtures("decoder")
+@pytest.mark.parametrize("bad_count", [None, "unknown", -1, True, 1.5])
+async def test_chat_ignores_invalid_usage_after_valid_counts(wire, monkeypatch, bad_count):
+    monkeypatch.setattr("timbal.core.llm.router.TIMBAL_OPENAI_API", "chat_completions")
+    _, replies = wire
+    valid = {"prompt_tokens": 9, "completion_tokens": 3}
+    replies.append(
+        stream(
+            chat({"content": "ok"}),
+            chat({}, "stop"),
+            {"choices": [], "usage": {**valid, "total_tokens": "unknown"}},
+            {"choices": [], "usage": {"prompt_tokens": 8}},
+            {"usage": {**valid, "prompt_tokens": bad_count}},
+            {"choices": [], "usage": {**valid, "completion_tokens": bad_count}},
+            "[DONE]",
+        )
+    )
+    agent = Agent(name="probe", model=OPENAI, tracing_provider=None)
+    result = await agent(prompt="hello", max_retries=0).collect()
+    assert result.status.code == "success", result.error
+    assert result.output.collect_text() == "ok"
+    assert result.usage[f"{OPENAI}:input_text_tokens"] == 9
+    assert result.usage[f"{OPENAI}:output_text_tokens"] == 3
+
+
+@pytest.mark.usefixtures("decoder")
 @pytest.mark.parametrize(
     "invalid",
     [None, {"status": "incomplete"}, {"name": ""}, {"call_id": ""}, {"arguments": None}, {"arguments": ""}],
@@ -734,6 +759,68 @@ def limited_responses(args, *, done_only=False, incomplete=False):
             "usage": {"input_tokens": 10, "output_tokens": 5},
         },
     }
+
+
+def response_call_cases():
+    args = '{"city":"Paris"}'
+    _, added, done, _ = limited_responses(args)
+    _, _, final, _ = limited_responses(args, done_only=True)
+    delta = {"type": "response.function_call_arguments.delta", "item_id": "f", "output_index": 0, "delta": args}
+    changed = {**done, "item": {**done["item"], "id": "g"}}
+    parallel = {**done, "item": {**done["item"], "id": "g", "call_id": "d"}, "output_index": 1}
+    other = {**final, "arguments": '{"city":"London"}'}
+    equivalent = {**final, "arguments": '{"city": "Paris"}', "sequence_number": 2}
+
+    yield pytest.param([added, delta, final, changed], ["c"], id="changed-item-id")
+    yield pytest.param([added, delta, final, done, changed], ["c"], id="repeated-call")
+    yield pytest.param([added, delta, final, done, parallel], ["c", "d"], id="parallel")
+    yield pytest.param([added, final, done], ["c"], id="arguments-done")
+    yield pytest.param([added, done], ["c"], id="item-done")
+    yield pytest.param([equivalent, done], ["c"], id="no-header")
+    yield pytest.param([final, equivalent, done], ["c"], id="repeated-arguments")
+    yield pytest.param([other, done], [], id="conflicting-arguments")
+    yield pytest.param([{**final, "name": "other"}, done], [], id="conflicting-name")
+    yield pytest.param([added, other, changed], [], id="changed-item-conflict")
+    yield pytest.param([final, other, done], [], id="conflicting-arguments-before-header")
+    yield pytest.param([final, parallel], [], id="unmatched-arguments")
+    yield pytest.param([added, {**added, "item": {**added["item"], "id": "g"}}, done], [], id="duplicate-header")
+
+
+@pytest.mark.usefixtures("decoder")
+@pytest.mark.parametrize(("chunks", "call_ids"), list(response_call_cases()))
+async def test_responses_call_identity_and_final_arguments(wire, monkeypatch, chunks, call_ids):
+    monkeypatch.setattr("timbal.core.llm.router.TIMBAL_OPENAI_API", "responses")
+    requests, replies = wire
+    ran = []
+
+    def lookup(city: str) -> str:
+        """Return the requested city."""
+        ran.append(city)
+        return city
+
+    created, *_, completed = response_events("")
+    completed["response"]["output"] = [e["item"] for e in chunks if e["type"] == "response.output_item.done"]
+    replies.extend([stream(created, *chunks, completed), ok_reply("responses")])
+    agent = Agent(name="probe", model=OPENAI, tools=[lookup], tracing_provider=None)
+    events = [event async for event in agent(prompt="lookup", max_retries=0)]
+    if not call_ids:
+        assert events[-1].status.code == "error"
+        assert not ran and len(requests) == 1
+        return
+
+    assert events[-1].status.code == "success", events[-1].error
+    expected = {"f": {"city": "Paris"}}
+    if len(call_ids) == 2:
+        expected["g"] = {"city": "Paris"}
+    assert streamed_tool_inputs(events) == expected
+    stops = [e.item.id for e in events if e.type == "DELTA" and e.item.type == "content_block_stop"]
+    assert [item_id for item_id in stops if item_id in expected] == list(expected)
+    assert ran == ["Paris"] * len(call_ids)
+    history = json.loads(requests[1].content)["input"]
+    calls = [i for i in history if i.get("type") == "function_call"]
+    assert [i["call_id"] for i in calls] == call_ids
+    assert [json.loads(i["arguments"]) for i in calls] == list(expected.values())
+    assert [i["call_id"] for i in history if i.get("type") == "function_call_output"] == call_ids
 
 
 def limited_messages(args):

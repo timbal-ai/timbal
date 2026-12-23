@@ -35,7 +35,13 @@ from ...types.events.delta import (
 from ...types.message import Message
 from .. import register_collector
 from . import ProviderEvent, WireFields
-from ._completion import CompletionCollector, _bounded_usage_detail, _record_input_usage, _usage_tier_suffix
+from ._completion import (
+    CompletionCollector,
+    _bounded_usage_detail,
+    _optional_int,
+    _record_input_usage,
+    _usage_tier_suffix,
+)
 
 
 def _delta_reasoning_content(delta: Any) -> str | None:
@@ -95,11 +101,14 @@ class ChatCompletionCollector(CompletionCollector):
         # ``timbal/auto``: the platform routed this call; the chunk's `model`
         # is the one that served it. Relabel usage + span once (no-op otherwise).
         record_served_model(getattr(event, "model", None))
-        # Stash usage for deferred processing in result().
-        # Some providers (e.g. Gemini) send cumulative usage on every chunk,
-        # not just the final one. By always overwriting _pending_usage and
-        # writing once in result(), we avoid double-counting.
-        if getattr(event, "usage", None):
+        # Some providers send cumulative usage on every chunk. Record the last
+        # valid snapshot once in result(), even if a malformed trailer follows.
+        usage = getattr(event, "usage", None)
+        if (
+            usage
+            and _optional_int(usage, "prompt_tokens") is not None
+            and _optional_int(usage, "completion_tokens") is not None
+        ):
             self._pending_usage = event
         # Usage may trail the final choice. Further output cannot start a new tool call.
         if self._stop_reason is not None or not event.choices:
@@ -153,7 +162,7 @@ class ChatCompletionCollector(CompletionCollector):
         openai_usage = event.usage
         raw_input = int(openai_usage.prompt_tokens)
         raw_output = int(openai_usage.completion_tokens)
-        total_tokens = int(getattr(openai_usage, "total_tokens", 0) or 0)
+        total_tokens = _optional_int(openai_usage, "total_tokens") or 0
         # Long-context tier is decided on the raw prompt size (cache hits included)
         # and applies to every token bucket of this request.
         tier = _usage_tier_suffix(billing_id, raw_input, getattr(event, "service_tier", None))

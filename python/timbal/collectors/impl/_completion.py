@@ -74,21 +74,20 @@ def _usage_field(obj: Any, attr: str) -> Any:
     return obj.get(attr) if isinstance(obj, dict) else getattr(obj, attr, None)
 
 
-def _optional_int(obj: Any, attr: str) -> int:
+def _optional_int(obj: Any, attr: str) -> int | None:
     """Read a non-negative optional integer, tolerating malformed provider extras."""
     value = _usage_field(obj, attr)
-    if value is None or isinstance(value, bool):
-        return 0
-    try:
-        parsed = int(value)
-    except (TypeError, ValueError, OverflowError):
-        return 0
-    return parsed if parsed > 0 else 0
+    if isinstance(value, str):
+        try:
+            value = int(value)
+        except ValueError:
+            return None
+    return value if type(value) is int and value >= 0 else None
 
 
 def _bounded_usage_detail(obj: Any, attr: str, remaining: int) -> int:
     """Read a usage detail without allowing malformed telemetry to make a bucket negative."""
-    return min(_optional_int(obj, attr), max(remaining, 0))
+    return min(_optional_int(obj, attr) or 0, max(remaining, 0))
 
 
 def _extended_cache_writes(billing_id: str, details: Any, writes: int) -> int:

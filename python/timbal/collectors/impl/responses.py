@@ -63,6 +63,16 @@ def _is_first_output_event(event: Any) -> bool:
     return False
 
 
+def _check_arguments(expected: str, actual: str | None) -> None:
+    """Allow equivalent JSON with different spacing or key order."""
+    if expected == actual:
+        return
+    if expected and actual:
+        if json.dumps(json.loads(expected), sort_keys=True) == json.dumps(json.loads(actual), sort_keys=True):
+            return
+    raise ValueError("Conflicting Responses function call arguments")
+
+
 @register_collector
 class ResponseCollector(CompletionCollector):
     """Collector for OpenAI responses streaming events."""
@@ -75,6 +85,9 @@ class ResponseCollector(CompletionCollector):
         self._refusals: dict[str, str] = {}
         self.content_blocks: set[str] = set()
         self.content: dict[str, dict[str, Any]] = {}
+        # Replay and execution use call_id. A gateway can change the stream item ID on .done.
+        self._function_items: dict[str, str] = {}
+        self._pending_arguments: dict[str, Any] = {}
         # `phase` per message item id (`commentary` / `final_answer`), from the
         # item's `.added` / `.done`; the text block is keyed by the same id.
         self._message_phase: dict[str, str | None] = {}
@@ -118,7 +131,12 @@ class ResponseCollector(CompletionCollector):
             case "response.function_call_arguments.delta":
                 return self._handle_function_call_arguments_delta(event)
             case "response.function_call_arguments.done":
-                self._finish_function_call(event.item_id, event)
+                if event.item_id not in self.content:
+                    # No .added header yet. Wait for the item carrying the call_id.
+                    self._check_pending_arguments(event.item_id, event)
+                    self._pending_arguments[event.item_id] = event
+                    return None
+                return self._finish_function_call(event.item_id, event)
             case "response.output_item.done":
                 return self._handle_output_item_done(event)
             case "response.completed" | "response.incomplete":
@@ -149,7 +167,7 @@ class ResponseCollector(CompletionCollector):
             return response_fallback
         return ""
 
-    def _handle_output_item_added(self, event: ResponseEvent) -> None:
+    def _handle_output_item_added(self, event: ResponseEvent) -> Any:
         """Handle output item added events from OpenAI."""
         if getattr(event.item, "type", None) in CustomContent.OPENAI_ITEMS:
             # Hosted tool search and image generation.
@@ -162,8 +180,9 @@ class ResponseCollector(CompletionCollector):
                 return TimbalToolUse(id=event.item.id, name="generate_image", input="", is_server_tool_use=True)
             return None
         if event.item.type == "function_call":
-            if event.item.id in self.content:
+            if event.item.id in self.content or event.item.call_id in self._function_items:
                 raise ValueError("Duplicate Responses function call item")
+            self._function_items[event.item.call_id] = event.item.id
             self.content[event.item.id] = {
                 "type": "tool_use",
                 "id": event.item.call_id,
@@ -299,7 +318,7 @@ class ResponseCollector(CompletionCollector):
         """Handle output text annotation added events from OpenAI."""
         self.content[event.item_id]["citations"].append(event.annotation)
 
-    def _handle_function_call_arguments_delta(self, event: ResponseEvent) -> None:
+    def _handle_function_call_arguments_delta(self, event: ResponseEvent) -> TimbalToolUseDelta:
         """Handle function call arguments delta events from OpenAI."""
         self.content[event.item_id]["input"] += event.delta
         content_block_id = event.item_id
@@ -311,11 +330,19 @@ class ResponseCollector(CompletionCollector):
             input_delta=event.delta,
         )
 
-    def _finish_function_call(self, item_id: str, final: Any) -> None:
-        """Check both done events against the call that was shown to the client."""
-        call = self.content.get(item_id)
-        if call is None:
+    def _check_pending_arguments(self, item_id: str, final: Any) -> None:
+        pending = self._pending_arguments.pop(item_id, None)
+        if pending is None:
             return
+        for field in ("name", "call_id"):
+            value = getattr(pending, field, None)
+            if value and value != getattr(final, field, None):
+                raise ValueError("Conflicting Responses function call identity")
+        _check_arguments(pending.arguments, getattr(final, "arguments", None))
+
+    def _finish_function_call(self, item_id: str, final: Any) -> TimbalToolUseDelta | None:
+        """Check both done events against the call that was shown to the client."""
+        call = self.content[item_id]
         name = getattr(final, "name", None)
         call_id = getattr(final, "call_id", None)
         if (name and name != call["name"]) or (call_id and call_id != call["id"]):
@@ -328,13 +355,12 @@ class ResponseCollector(CompletionCollector):
         if not arguments:
             return
         if not call["input"]:
-            # Some gateways send the full arguments only in the done event.
+            # Some gateways omit every argument delta. Publish the missing input once.
+            if item_id not in self.content_blocks:
+                raise ValueError("Responses arguments arrived after the function call closed")
             call["input"] = arguments
-        elif arguments != call["input"]:
-            # Allow equivalent JSON with different spacing or key order.
-            streamed = json.dumps(json.loads(call["input"]), sort_keys=True)
-            if json.dumps(json.loads(arguments), sort_keys=True) != streamed:
-                raise ValueError("Conflicting Responses function call arguments")
+            return TimbalToolUseDelta(id=item_id, input_delta=arguments)
+        _check_arguments(call["input"], arguments)
 
     def _reasoning_entry(self, item: ResponseEvent | None = None, item_id: str | None = None) -> dict[str, Any]:
         """The content block for a reasoning item, created on first sight.
@@ -402,7 +428,7 @@ class ResponseCollector(CompletionCollector):
             thinking_delta=event.delta,
         )
 
-    def _handle_output_item_done(self, event: ResponseEvent) -> None:
+    def _handle_output_item_done(self, event: ResponseEvent) -> Any:
         """Handle output item done events from OpenAI."""
         if getattr(event.item, "type", None) in CustomContent.OPENAI_ITEMS:
             # Keep hosted search items for replay and convert a completed picture to a persistable File.
@@ -461,29 +487,7 @@ class ResponseCollector(CompletionCollector):
                 return self._emit_stream_items([released, TimbalContentBlockStop(id=content_block_id)])
             return None
         elif event.item.type == "function_call":
-            item = event.item
-            item_id = getattr(item, "id", None)
-            start = None
-            if item_id not in self.content:
-                # A gateway may send the whole call in .done without a preceding .added.
-                args = getattr(item, "arguments", None)
-                if (
-                    not item_id
-                    or not getattr(item, "call_id", None)
-                    or not getattr(item, "name", None)
-                    or getattr(item, "status", None) not in (None, "completed")
-                    or not isinstance(args, str)
-                    or (not args.strip() and not self._is_parameterless_tool(item.name))
-                ):
-                    raise ValueError("Incomplete function call in Responses output_item.done")
-                start = self._handle_output_item_added(event)
-            else:
-                self._finish_function_call(item_id, item)
-            if item_id not in self.content_blocks:
-                return None
-            self.content_blocks.remove(item_id)
-            stop = TimbalContentBlockStop(id=item_id)
-            return self._emit_stream_items([start, stop]) if start else stop
+            return self._handle_function_call_done(event)
         elif event.item.type == "custom_tool_call":
             # Track server-side custom tool requests for cost tracking.
             tool_name = event.item.name
@@ -497,6 +501,35 @@ class ResponseCollector(CompletionCollector):
                 return None
         else:
             logger.warning("Unhandled output item done event", response_output_item_done_event=event)
+
+    def _handle_function_call_done(self, event: ResponseEvent) -> Any:
+        item = event.item
+        item_id = getattr(item, "id", None)
+        call_id = getattr(item, "call_id", None)
+        self._check_pending_arguments(item_id, item)
+        if item_id not in self.content and call_id in self._function_items:
+            item_id = self._function_items[call_id]
+
+        if item_id in self.content:
+            update = self._finish_function_call(item_id, item)
+        else:
+            # A gateway may send the whole call in .done without a preceding .added.
+            args = getattr(item, "arguments", None)
+            if (
+                not item_id
+                or not call_id
+                or not getattr(item, "name", None)
+                or getattr(item, "status", None) not in (None, "completed")
+                or not isinstance(args, str)
+                or (not args.strip() and not self._is_parameterless_tool(item.name))
+            ):
+                raise ValueError("Incomplete function call in Responses output_item.done")
+            update = self._handle_output_item_added(event)
+        if item_id not in self.content_blocks:
+            return None
+        self.content_blocks.remove(item_id)
+        stop = TimbalContentBlockStop(id=item_id)
+        return self._emit_stream_items([update, stop]) if update else stop
 
     def _handle_completed(self, event: ResponseEvent) -> None:
         """Handle completed events from OpenAI."""
@@ -539,6 +572,8 @@ class ResponseCollector(CompletionCollector):
     @override
     def result(self) -> Message:
         """Returns structured OpenAI response."""
+        if self._pending_arguments:
+            raise ValueError("Responses function arguments missing a matching call")
         span = get_run_context().current_span()
         # A response with no output delta never set _first_token — keep metrics defined.
         first = self._first_token if self._first_token is not None else time.perf_counter()
