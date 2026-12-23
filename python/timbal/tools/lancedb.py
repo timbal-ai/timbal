@@ -1,4 +1,5 @@
 import os
+import re
 from typing import Annotated, Any
 
 import lancedb
@@ -8,32 +9,42 @@ from pydantic import Field, SecretStr
 from ..core.tool import Tool
 from ..platform.integrations import Integration
 
+# A database on LanceDB Cloud. The client puts the name in the server's: https://<name>.<region>.api.lancedb.com
+_CLOUD_URI = re.compile(r"db://[A-Za-z0-9._-]+/?")
 
-async def _resolve_api_key(tool: Any) -> str:
-    """Resolve LanceDB API key from integration, explicit field, or env var."""
-    if isinstance(getattr(tool, "integration", None), Integration):
+
+async def _connect(tool: Any, db_uri: str | None) -> Any:
+    """Open the database with the key from integration, explicit field, or env var.
+
+    `db_uri` is the argument, which the model wrote: it can only repeat the connection's own, or name a LanceDB Cloud
+    database when the connection has none.
+    """
+    own: str | None = None
+    if isinstance(tool.integration, Integration):
         credentials = await tool.integration.resolve()
-        return credentials["api_key"]
-    if tool.api_key is not None:
-        return tool.api_key.get_secret_value()
-    env_key = os.getenv("LANCEDB_API_KEY")
-    if env_key:
-        return env_key
-    raise ValueError(
-        "LanceDB API key not found. Set LANCEDB_API_KEY environment variable, "
-        "pass api_key in config, or configure an integration."
-    )
+        api_key = credentials.get("api_key")
+        own = credentials.get("db_uri")
+    elif tool.api_key is not None:
+        api_key = tool.api_key.get_secret_value()
+    else:
+        api_key = os.getenv("LANCEDB_API_KEY")
 
+    if own:
+        if db_uri and db_uri.strip().rstrip("/") != own.strip().rstrip("/"):
+            raise ValueError("db_uri must be the connection's own. Leave it out to use it. Nothing was sent.")
+        db_uri = own
+    elif not db_uri:
+        raise ValueError("db_uri not provided and no integration configured with db_uri.")
+    elif not _CLOUD_URI.fullmatch(db_uri):
+        raise ValueError("db_uri must name a LanceDB Cloud database, e.g. 'db://default-p73jfr'. Nothing was sent.")
 
-async def _resolve_db_uri(tool: Any, db_uri: str | None) -> str:
-    """Resolve LanceDB db_uri from argument or integration credentials."""
-    if db_uri is not None:
-        return db_uri
-    if isinstance(getattr(tool, "integration", None), Integration):
-        credentials = await tool.integration.resolve()
-        if "db_uri" in credentials:
-            return credentials["db_uri"]
-    raise ValueError("db_uri not provided and no integration configured with db_uri.")
+    # A connection's local database or storage bucket does not need a LanceDB Cloud key.
+    if db_uri.startswith("db://") and not api_key:
+        raise ValueError(
+            "LanceDB API key not found. Set LANCEDB_API_KEY environment variable, "
+            "pass api_key in config, or configure an integration."
+        )
+    return lancedb.connect(db_uri, api_key=api_key)
 
 
 class LanceDBListTables(Tool):
@@ -59,9 +70,7 @@ class LanceDBListTables(Tool):
                 description="LanceDB Cloud project URL, e.g. 'db://default-p73jfr'. If not provided, uses integration's db_uri.",
             ),
         ) -> Any:
-            api_key = await _resolve_api_key(self)
-            db_uri = await _resolve_db_uri(self, db_uri)
-            db = lancedb.connect(db_uri, api_key=api_key)
+            db = await _connect(self, db_uri)
             table_names = db.table_names()
             return {"tables": [{"name": name} for name in table_names], "count": len(table_names)}
 
@@ -93,9 +102,7 @@ class LanceDBCreateTable(Tool):
                 description="LanceDB Cloud project URL (optional, uses integration default)",
             ),
         ) -> Any:
-            api_key = await _resolve_api_key(self)
-            db_uri = await _resolve_db_uri(self, db_uri)
-            db = lancedb.connect(db_uri, api_key=api_key)
+            db = await _connect(self, db_uri)
 
             if isinstance(schema, list):
                 schema_dict: dict[str, Any] = {}
@@ -161,9 +168,7 @@ class LanceDBDropTable(Tool):
                 description="LanceDB database URI. If not provided, uses integration default",
             ),
         ) -> Any:
-            api_key = await _resolve_api_key(self)
-            db_uri = await _resolve_db_uri(self, db_uri)
-            db = lancedb.connect(db_uri, api_key=api_key)
+            db = await _connect(self, db_uri)
             db.drop_table(table_name)
             return {"dropped": True, "table": table_name}
 
@@ -196,9 +201,7 @@ class LanceDBInsertRecords(Tool):
                 description="LanceDB database URI. If not provided, uses integration default",
             ),
         ) -> Any:
-            api_key = await _resolve_api_key(self)
-            db_uri = await _resolve_db_uri(self, db_uri)
-            db = lancedb.connect(db_uri, api_key=api_key)
+            db = await _connect(self, db_uri)
             table = db.open_table(table_name)
             if mode == "overwrite":
                 table.add(data, mode="overwrite")
@@ -241,9 +244,7 @@ class LanceDBVectorSearch(Tool):
             nprobes: int | None = Field(None, description="Number of IVF partitions to probe"),
             refine_factor: int | None = Field(None, description="Re-rank top-k using exact distance"),
         ) -> Any:
-            api_key = await _resolve_api_key(self)
-            db_uri = await _resolve_db_uri(self, db_uri)
-            db = lancedb.connect(db_uri, api_key=api_key)
+            db = await _connect(self, db_uri)
             table = db.open_table(table_name)
 
             results = table.search(vector).limit(limit).metric(metric)
@@ -290,9 +291,7 @@ class LanceDBFullTextSearch(Tool):
             limit: int = Field(10, description="Maximum number of results to return"),
             where: str | None = Field(None, description="SQL WHERE clause to pre-filter results"),
         ) -> Any:
-            api_key = await _resolve_api_key(self)
-            db_uri = await _resolve_db_uri(self, db_uri)
-            db = lancedb.connect(db_uri, api_key=api_key)
+            db = await _connect(self, db_uri)
             table = db.open_table(table_name)
 
             results = table.search(query).limit(limit)
@@ -337,9 +336,7 @@ class LanceDBHybridSearch(Tool):
             columns: list[str] | None = Field(None, description="List of columns to return (default all)"),
             where: str | None = Field(None, description="SQL WHERE clause to pre-filter results"),
         ) -> Any:
-            api_key = await _resolve_api_key(self)
-            db_uri = await _resolve_db_uri(self, db_uri)
-            db = lancedb.connect(db_uri, api_key=api_key)
+            db = await _connect(self, db_uri)
             table = db.open_table(table_name)
 
             vector_results = table.search(vector).limit(limit * 2).metric(metric)
@@ -381,9 +378,7 @@ class LanceDBCreateFTSIndex(Tool):
                 description="LanceDB Cloud project URL. If not provided, uses integration default.",
             ),
         ) -> Any:
-            api_key = await _resolve_api_key(self)
-            db_uri = await _resolve_db_uri(self, db_uri)
-            db = lancedb.connect(db_uri, api_key=api_key)
+            db = await _connect(self, db_uri)
             table = db.open_table(table_name)
             table.create_fts_index(column_name)
             return {
@@ -421,9 +416,7 @@ class LanceDBDropFTSIndex(Tool):
                 description="LanceDB Cloud project URL. If not provided, uses integration default.",
             ),
         ) -> Any:
-            api_key = await _resolve_api_key(self)
-            db_uri = await _resolve_db_uri(self, db_uri)
-            db = lancedb.connect(db_uri, api_key=api_key)
+            db = await _connect(self, db_uri)
             table = db.open_table(table_name)
             index_name = f"{column_name}_idx"
             table.drop_index(index_name)
@@ -466,9 +459,7 @@ class LanceDBDeleteRecords(Tool):
                 description="LanceDB Cloud project URL. If not provided, uses integration default.",
             ),
         ) -> Any:
-            api_key = await _resolve_api_key(self)
-            db_uri = await _resolve_db_uri(self, db_uri)
-            db = lancedb.connect(db_uri, api_key=api_key)
+            db = await _connect(self, db_uri)
             table = db.open_table(table_name)
             table.delete(where)
             return {"deleted": True, "table": table_name, "where": where}
@@ -500,9 +491,7 @@ class LanceDBDescribeTable(Tool):
                 description="LanceDB database URI. If not provided, uses integration default",
             ),
         ) -> Any:
-            api_key = await _resolve_api_key(self)
-            db_uri = await _resolve_db_uri(self, db_uri)
-            db = lancedb.connect(db_uri, api_key=api_key)
+            db = await _connect(self, db_uri)
             table = db.open_table(table_name)
             schema = table.schema
             return {

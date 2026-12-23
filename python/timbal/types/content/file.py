@@ -342,6 +342,35 @@ def _safe_file_name(file: File) -> str | None:
     return None
 
 
+def _responses_audio_type(mime: str, data: bytes) -> str:
+    """Choose the canonical audio type for an inline Responses attachment."""
+    # File extensions and HTTP servers can label audio-only recordings as generic containers.
+    # Check the track headers before treating an ambiguous WebM or Ogg file as audio.
+    if mime in {"video/webm", "application/ogg"}:
+        header = data[:65536]
+        if mime == "video/webm":
+            audio = (b"A_OPUS", b"A_VORBIS")
+            video = (b"V_VP8", b"V_VP9", b"V_AV1")
+            media_type = "audio/webm"
+        else:
+            audio = (b"OpusHead", b"\x01vorbis", b"\x7fFLAC", b"Speex   ")
+            video = (b"\x80theora", b"BBCD")
+            media_type = "audio/ogg"
+        if any(codec in header for codec in video) or not any(codec in header for codec in audio):
+            raise ValueError(f"Expected an audio-only recording, got video or unknown tracks in {mime}")
+        return media_type
+
+    media_type = {
+        "audio/x-wav": "audio/wav",
+        "audio/mp3": "audio/mpeg",
+        "audio/mp4a-latm": "audio/mp4",
+        "audio/x-m4a": "audio/mp4",
+    }.get(mime, mime)
+    if media_type not in {"audio/wav", "audio/mpeg", "audio/mp4", "audio/webm", "audio/ogg"}:
+        raise ValueError(f"Unsupported audio format: {mime}")
+    return media_type
+
+
 class FileContent(BaseContent):
     """File content type for chat messages."""
     type: Literal["file"] = "file"
@@ -367,12 +396,14 @@ class FileContent(BaseContent):
         if self._cached_openai_responses_input is not None:
             return self._cached_openai_responses_input
 
-        mime = self.file.__content_type__
-
-        # Ensure the file pointer is at the start of the file if we need to read it.
+        # Accessing the stream loads lazy URLs and can replace the inferred type with the HTTP header.
         current_position = self.file.tell()
         if current_position != 0:
             self.file.seek(0)
+        mime = self.file.__content_type__.partition(";")[0].strip().lower()
+        if mime in {"application/octet-stream", "binary/octet-stream"}:
+            extension = (self.file.__source_extension__ or "").lower()
+            mime = {".webm": "video/webm", ".ogg": "application/ogg"}.get(extension, mime)
 
         if self.file.__source_extension__ == ".xlsx":
             openai_responses_input = {
@@ -448,21 +479,11 @@ class FileContent(BaseContent):
             self._cached_openai_responses_input = openai_responses_input
             return openai_responses_input
 
-        elif mime and mime.startswith("audio/"):
-            # Some gpt models accept audio files as input. If the user is using a model that doesn't have this capability, the sdk will raise an error
-            if self.file.__source_scheme__ == "data":
-                base64_data = self.file.__source__.split(",", 1)[1]
-            else:
-                base64_data = base64.b64encode(self.file.read()).decode("utf-8")
-            if "mp3" not in mime and "wav" not in mime:
-                raise ValueError(f"Unsupported audio format: {mime}. Must be one of: mp3, wav")
-            return {
-                "type": "input_audio",
-                "input_audio": {
-                    "data": base64_data,
-                    "format": "wav" if "wav" in mime else "mp3",
-                },
-            }
+        elif mime.startswith("audio/") or mime in {"video/webm", "application/ogg"}:
+            data = self.file.read()
+            media_type = _responses_audio_type(mime, data)
+            encoded = base64.b64encode(data).decode("ascii")
+            return {"type": "input_audio", "audio_url": f"data:{media_type};base64,{encoded}"}
 
         # Attempt to decode the binary content into a string guessing the encoding.
         raw_bytes = self.file.read()
@@ -489,12 +510,11 @@ class FileContent(BaseContent):
         if self._cached_openai_chat_completions_input is not None:
             return self._cached_openai_chat_completions_input
 
-        mime = self.file.__content_type__
-
-        # Ensure the file pointer is at the start of the file if we need to read it.
+        # A lazy URL can supply a more specific Content-Type when the stream opens.
         current_position = self.file.tell()
         if current_position != 0:
             self.file.seek(0)
+        mime = self.file.__content_type__.partition(";")[0].strip().lower()
 
         if self.file.__source_extension__ == ".xlsx":
             openai_input = {
@@ -645,18 +665,14 @@ class FileContent(BaseContent):
             self._cached_openai_chat_completions_input = openai_input
             return openai_input
 
-        elif mime and mime.startswith("audio/"):
-            # Some gpt models accept audio files as input. If the user is using a model that doesn't have this capability, the sdk will raise an error
-            if self.file.__source_scheme__ == "data":
-                base64_data = self.file.__source__.split(",", 1)[1]
-            else:
-                base64_data = base64.b64encode(self.file.read()).decode("utf-8")
-            if "mp3" not in mime and "wav" not in mime:
+        elif mime.startswith("audio/"):
+            # Chat Completions still takes the separate format and base64 fields.
+            if mime != "audio/mpeg" and "mp3" not in mime and "wav" not in mime:
                 raise ValueError(f"Unsupported audio format: {mime}. Must be one of: mp3, wav")
             return {
                 "type": "input_audio",
                 "input_audio": {
-                    "data": base64_data,
+                    "data": base64.b64encode(self.file.read()).decode("ascii"),
                     "format": "wav" if "wav" in mime else "mp3",
                 },
             }

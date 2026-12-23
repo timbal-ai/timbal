@@ -29,6 +29,19 @@ from ..state import get_or_create_run_context, get_run_context
 
 logger = structlog.get_logger("timbal.types.file")
 
+# The system MIME database can omit even audio/wav, which Responses emits for WAV files.
+_AUDIO_EXTENSIONS = {
+    "audio/wav": ".wav",
+    "audio/x-wav": ".wav",
+    "audio/mpeg": ".mp3",
+    "audio/mp3": ".mp3",
+    "audio/mp4": ".m4a",
+    "audio/mp4a-latm": ".m4a",
+    "audio/x-m4a": ".m4a",
+    "audio/webm": ".webm",
+    "audio/ogg": ".ogg",
+}
+
 
 def _is_local_path(source: str) -> bool:
     """True when ``source`` is a filesystem path rather than a URL.
@@ -541,7 +554,9 @@ class File(io.IOBase):
             if len(parsed_url_mimetype) != 2:
                 raise ValueError("Data url must specify a mimetype.")
             parsed_url_mimetype = parsed_url_mimetype[0]
-            parsed_url_extension = mimetypes.guess_extension(parsed_url_mimetype)
+            parsed_url_extension = mimetypes.guess_extension(parsed_url_mimetype) or _AUDIO_EXTENSIONS.get(
+                parsed_url_mimetype.lower()
+            )
             if parsed_url_extension is None:
                 if not parsed_url_mimetype.startswith("timbal/"):
                     raise ValueError("Custom mimetypes must be specified as 'timbal/<extension>'.")

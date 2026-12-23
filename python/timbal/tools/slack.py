@@ -5,6 +5,7 @@ from pydantic import Field, SecretStr
 
 from ..core.tool import Tool
 from ..platform.integrations import Integration
+from ._address import provider_url
 from ._creds import resolve_api_key
 
 _BASE_URL = "https://slack.com/api"
@@ -1148,6 +1149,8 @@ class SlackDownloadFile(Tool):
 
     def __init__(self, **kwargs: Any) -> None:
         async def _download_file(url_private: str = Field(..., description="Private URL of file to download. (file.url_private or file.url_private_download). Returns the file content as a base64-encoded string alongside the content-type header so callers can reconstruct the file.")) -> Any:
+            # Checked here only: httpx drops `Authorization` from a redirect that leaves this host.
+            url = provider_url(url_private, "slack.com", ".slack.com", provider="Slack")
             api_token = await resolve_api_key(
                 tool=self,
                 provider_name="Slack",
@@ -1161,7 +1164,7 @@ class SlackDownloadFile(Tool):
 
             async with httpx.AsyncClient(timeout=httpx.Timeout(30.0, connect=10.0)) as client:
                 response = await client.get(
-                    url_private,
+                    url,
                     headers={"Authorization": f"Bearer {api_token}"},
                     follow_redirects=True,
                 )

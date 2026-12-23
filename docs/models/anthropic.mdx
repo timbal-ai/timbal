@@ -1,6 +1,6 @@
 ---
 title: "Anthropic"
-description: "Claude Fable 5.2, Opus 5.5, Sonnet 5.5, and Haiku 5.5 models with specs, pricing, and capabilities"
+description: "Claude Fable 5.2, Opus 5.6, Sonnet 5.6, and Haiku 5.5 models with specs, pricing, and capabilities"
 ---
 
 <Note>Source: [Anthropic model docs](https://platform.claude.com/docs/en/about-claude/models/overview) · [Release notes](https://platform.claude.com/docs/en/release-notes/overview) · [Pricing](https://platform.claude.com/docs/en/about-claude/pricing)</Note>
@@ -12,7 +12,7 @@ Claude 4.6 and later models bill the full 1M window at standard rates, except Ha
 | Anthropic `usage` field | Usage key on `OutputEvent.usage` | Rate |
 | --- | --- | --- |
 | `input_tokens` | `input_tokens` | 1x |
-| `cache_read_input_tokens` | `cache_read_input_tokens` | 0.1x (0.05x on Opus 5.5 and Sonnet 5.5; 0.025x on Fable 5.2 and 5.1) |
+| `cache_read_input_tokens` | `cache_read_input_tokens` | 0.1x by default, 0.05x on Opus and Sonnet 5.5 and 5.6, 0.025x on Fable 5.2 and 5.1 |
 | `cache_creation.ephemeral_5m_input_tokens` | `ephemeral_5m_input_tokens` | 1.25x |
 | `cache_creation.ephemeral_1h_input_tokens` | `ephemeral_1h_input_tokens` | 2x |
 | `cache_creation_input_tokens` (only when no valid per-TTL breakdown is reported) | `cache_creation_input_tokens` | 1.25x fallback; assumes 5m TTL |
@@ -65,12 +65,37 @@ The catalog stores global standard input, output, cache-read, and both cache-wri
   - <Icon icon="triangle-exclamation" size={14} /> `tool_choice` `any` / `tool` not supported (400); requires 30-day data retention (no ZDR)
   </Card>
 
+  <Card title="claude-opus-5-6">
+  `anthropic/claude-opus-5-6`
+
+  Use [Opus 5.6](https://platform.claude.com/docs/en/models/opus-5-6/overview) for large refactors, engineering diagrams, and research across long documents.
+
+  - &#36;4 input / &#36;20 output per 1M tokens
+  - Cache reads &#36;0.20, 5-minute writes &#36;5, and 1-hour writes &#36;8 per 1M tokens
+  - 1M context at standard rates and up to 128K output tokens
+  - Text and image input, tool use, and adaptive thinking
+  - Requires 30-day data retention unless your organization qualifies for zero data retention
+  - [Fast mode](https://platform.claude.com/docs/en/build-with-claude/fast-mode) is currently limited to Google Cloud
+  </Card>
+
+  <Card title="claude-sonnet-5-6">
+  `anthropic/claude-sonnet-5-6`
+
+  Use [Sonnet 5.6](https://platform.claude.com/docs/en/models/sonnet-5-6/overview) for focused coding tasks, tool calls, and extracting information from charts or scanned forms.
+
+  - &#36;2 input / &#36;10 output per 1M tokens
+  - Cache reads &#36;0.10, 5-minute writes &#36;2.50, and 1-hour writes &#36;4 per 1M tokens
+  - 1M context at standard rates and up to 128K output tokens
+  - Text and image input, tool use, and adaptive thinking
+  - Default effort changes from `high` in Sonnet 5.5 to `medium` in Sonnet 5.6
+  </Card>
+
   <Card title="claude-opus-5-5">
   <Icon icon="lightbulb" size={14} /> <Icon icon="lightbulb" size={14} /> <Icon icon="lightbulb" size={14} /> <Icon icon="lightbulb" size={14} /> <Icon icon="lightbulb" size={14} /> Reasoning · <Icon icon="bolt" size={14} /> <Icon icon="bolt" size={14} /> Speed
 
   `anthropic/claude-opus-5-5`
 
-  Latest Opus for long-running agentic coding and knowledge work. Lower input, output, and cache-read prices than Opus 5.
+  Previous Opus generation for long-running coding tasks. Opus 5.6 has the same standard token prices.
 
   - &#36;4 / &#36;20 per 1M tokens (input / output); cache reads &#36;0.20; 5m / 1h cache writes &#36;5 / &#36;8
   - Fast mode &#36;8 / &#36;40; cache reads &#36;0.40; 5m / 1h writes &#36;10 / &#36;16 (Claude API research preview, requires access)
@@ -104,7 +129,7 @@ The catalog stores global standard input, output, cache-read, and both cache-wri
 
   `anthropic/claude-sonnet-5-5`
 
-  Latest Sonnet for coding, agents, and professional work. Supersedes Sonnet 5 at the same input/output prices and half the cache-read price.
+  Previous Sonnet generation for coding, agents, and professional work. Sonnet 5.6 has the same token prices.
 
   - &#36;2 / &#36;10 per 1M tokens (input / output); cache reads &#36;0.10; 5m / 1h cache writes &#36;2.50 / &#36;4
   - Provider Batch API input / output &#36;1 / &#36;5; cache reads &#36;0.05; 5m / 1h writes &#36;1.25 / &#36;2
@@ -281,6 +306,27 @@ The catalog stores global standard input, output, cache-read, and both cache-wri
   - <Icon icon="calendar" size={14} /> Knowledge cutoff Jan 2025
   </Card>
 </CardGroup>
+
+## Using Opus 5.6 and Sonnet 5.6
+
+Set `ANTHROPIC_API_KEY` and choose `anthropic/claude-opus-5-6` or `anthropic/claude-sonnet-5-6`.
+
+```python
+from timbal import Agent
+
+agent = Agent(
+    name="coder",
+    model="anthropic/claude-sonnet-5-6",
+    max_tokens=16000,
+    model_params={"output_config": {"effort": "medium"}},
+)
+```
+
+Both models use adaptive thinking and default to `medium` effort. Set effort to `low` for shorter tasks. Thinking consumes part of `max_tokens`. Omit `thinking`, `temperature`, `top_p`, and `top_k`. Both models reject forced tool choices (`any` and `tool`) and Sonnet 5.6 also rejects `between_tools`.
+
+When replaying thinking blocks, keep the system prompt, tool definitions, and preceding messages unchanged. Start a new conversation if you need to change them. See the [Opus 5.6 migration guide](https://platform.claude.com/docs/en/models/opus-5-6/migration-guide) and [Sonnet 5.6 migration guide](https://platform.claude.com/docs/en/models/sonnet-5-6/migration-guide).
+
+The [Claude API prices](https://platform.claude.com/docs/en/about-claude/pricing) above apply to global streaming requests. Batch halves token rates and US-only inference adds 10%. Account for those adjustments separately.
 
 ## Using Haiku 5.5
 

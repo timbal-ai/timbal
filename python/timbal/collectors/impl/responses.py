@@ -45,7 +45,7 @@ from ...types.message import Message
 from .. import register_collector
 from ..harmony_leak import LEAKED_TOOL_CALL_UNRECOVERED, contains_leak, leak_state, parse_leaked_tool_calls
 from . import ProviderEvent, WireFields
-from ._completion import CompletionCollector, _bounded_usage_detail, _cache_write_tokens, _usage_tier_suffix
+from ._completion import CompletionCollector, _bounded_usage_detail, _record_input_usage, _usage_tier_suffix
 
 logger = structlog.get_logger(__name__)
 
@@ -502,21 +502,7 @@ class ResponseCollector(CompletionCollector):
         # and applies to every token bucket of this request.
         tier = _usage_tier_suffix(billing_id, raw_input, getattr(event.response, "service_tier", None))
 
-        input_tokens = raw_input
-        input_tokens_details = getattr(usage, "input_tokens_details", None)
-        input_cached_tokens = _bounded_usage_detail(input_tokens_details, "cached_tokens", input_tokens)
-        if input_cached_tokens:
-            input_tokens -= input_cached_tokens
-            run_context.update_usage(f"{billing_id}:input_cached_tokens{tier}", input_cached_tokens)
-        input_cache_write_tokens = min(_cache_write_tokens(billing_id, input_tokens_details), max(input_tokens, 0))
-        if input_cache_write_tokens:
-            input_tokens -= input_cache_write_tokens
-            run_context.update_usage(f"{billing_id}:input_cache_write_tokens{tier}", input_cache_write_tokens)
-        input_audio_tokens = _bounded_usage_detail(input_tokens_details, "audio_tokens", input_tokens)
-        if input_audio_tokens:
-            input_tokens -= input_audio_tokens
-            run_context.update_usage(f"{billing_id}:input_audio_tokens", input_audio_tokens)
-        run_context.update_usage(f"{billing_id}:input_text_tokens{tier}", input_tokens)
+        _record_input_usage(run_context, billing_id, tier, raw_input, getattr(usage, "input_tokens_details", None))
 
         # See `_handle_usage` in ChatCompletionCollector: collapse all
         # billed-as-output tokens (visible + reasoning + hidden thinking)

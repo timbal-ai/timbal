@@ -17,7 +17,14 @@ LONG_CONTEXT_USAGE_SUFFIX = "_long_context"
 FAST_USAGE_SUFFIX = "_fast"
 FLEX_USAGE_SUFFIX = "_flex"
 ULTRAFAST_USAGE_SUFFIX = "_ultrafast"
-_PRICING_USAGE_SUFFIXES = (ULTRAFAST_USAGE_SUFFIX, FAST_USAGE_SUFFIX, FLEX_USAGE_SUFFIX, LONG_CONTEXT_USAGE_SUFFIX)
+CACHE_WRITE_12H_USAGE_SUFFIX = "_12h"
+_PRICING_USAGE_SUFFIXES = (
+    ULTRAFAST_USAGE_SUFFIX,
+    FAST_USAGE_SUFFIX,
+    FLEX_USAGE_SUFFIX,
+    LONG_CONTEXT_USAGE_SUFFIX,
+    CACHE_WRITE_12H_USAGE_SUFFIX,
+)
 
 
 def base_usage_metric(metric: str) -> str:
@@ -153,9 +160,11 @@ Model = Literal[
     "anthropic/claude-fable-5-2",
     "anthropic/claude-fable-5-1",
     "anthropic/claude-fable-5",
+    "anthropic/claude-opus-5-6",
     "anthropic/claude-opus-5-5",
     "anthropic/claude-opus-5",
     "anthropic/claude-opus-4-8",
+    "anthropic/claude-sonnet-5-6",
     "anthropic/claude-sonnet-5-5",
     "anthropic/claude-sonnet-5",
     "anthropic/claude-opus-4-7",
@@ -165,6 +174,7 @@ Model = Literal[
     "anthropic/claude-sonnet-4-5",
     "anthropic/claude-haiku-5-5",
     "anthropic/claude-haiku-4-5",
+    "openai/gpt-6.3-astra",
     "openai/gpt-6.2-astra",
     "openai/gpt-6.2-sol",
     "openai/gpt-6-astra",

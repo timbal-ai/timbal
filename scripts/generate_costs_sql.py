@@ -4,7 +4,8 @@
 Usage keys match timbal collectors:
   - OpenAI chat completions + Responses API + OpenAI-compatible providers:
       input_text_tokens, output_text_tokens, input_cached_tokens,
-      input_audio_tokens, output_audio_tokens
+      input_audio_tokens, output_audio_tokens, input_cache_write_tokens,
+      input_cache_write_tokens_12h (Responses only)
   - OpenAI / xAI Responses API (ResponseCollector): web_search_requests; xAI also emits
       {tool_name}_requests for ResponseCustomToolCall (e.g. web_fetch_requests, x_keyword_search_requests).
   - Anthropic messages streaming (usage.model_dump() leaves):
@@ -139,9 +140,11 @@ def main(*, output_path: Path | None = None, provider_filter: str | None = None)
             # Each usage unit must have an explicit published rate. No 50% cache heuristic.
             metrics = {
                 "input_price": "input_text_tokens",
+                "audio_input_price": "input_audio_tokens",
                 "output_price": "output_text_tokens",
                 "cached_input_price": "input_cached_tokens",
                 "cache_write_price": "input_cache_write_tokens",
+                "cache_write_12h_price": "input_cache_write_tokens_12h",
             }
             contexts = [("", m)]
             if m.get("long_context"):

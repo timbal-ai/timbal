@@ -15,6 +15,17 @@ from timbal.core.models import (
 
 
 class TestGetContextWindow:
+    @pytest.mark.parametrize(
+        "model_id, window",
+        [
+            ("openai/gpt-6.3-astra", 1_050_000),
+            ("anthropic/claude-opus-5-6", 1_000_000),
+            ("anthropic/claude-sonnet-5-6", 1_000_000),
+        ],
+    )
+    def test_frontier_windows(self, model_id, window):
+        assert get_context_window(model_id) == window
+
     def test_known_anthropic_model(self):
         result = get_context_window("anthropic/claude-sonnet-4-6")
         assert isinstance(result, int)
@@ -56,6 +67,7 @@ class TestGetLongContextThreshold:
         "model_id,expected",
         [
             ("anthropic/claude-haiku-5-5", 100_000),
+            ("openai/gpt-6.3-astra", 272_000),
             ("openai/gpt-6.2-astra", 272_000),
             ("openai/gpt-6.2-sol", 272_000),
             ("openai/gpt-6-astra", 272_000),

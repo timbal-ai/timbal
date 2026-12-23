@@ -3,17 +3,30 @@ title: "OpenAI"
 description: "GPT-6, GPT-5, GPT-4, and o-series models with specs, pricing, and capabilities"
 ---
 
-<Note>Source: [OpenAI model docs](https://platform.openai.com/docs/models) · [API pricing](https://developers.openai.com/api/docs/pricing). Prices are USD per million tokens at Standard tier, checked November 20, 2026. Published post-promotion rates take precedence; promotional rates are retained when no post-promotion rates are published. Processing discounts and premiums are model-specific; see the GPT-6 notes below.</Note>
+<Note>Prices are USD per million tokens at the Standard tier. The catalog uses published post-promotion rates where available. See the [OpenAI model docs](https://developers.openai.com/api/docs/models) and [API pricing](https://developers.openai.com/api/docs/pricing) for processing discounts and premiums.</Note>
 
 ## GPT-6 Series
 
 <CardGroup cols={2}>
+  <Card title="gpt-6.3-astra">
+  `openai/gpt-6.3-astra`
+
+  [GPT-6.3 Astra](https://developers.openai.com/api/docs/models/gpt-6.3-astra) handles complex coding, visual design, and research. The Responses API accepts text, images, and audio and supports tool calls and structured output.
+
+  - &#36;8 input / &#36;40 output per 1M tokens
+  - Cache reads &#36;0.40, 30-minute writes &#36;10, and 12-hour writes &#36;20 per 1M tokens
+  - Above 272K input tokens, the **full request** costs &#36;16 input and &#36;60 output per 1M tokens. Cache reads cost &#36;0.80, 30-minute writes &#36;20, and 12-hour writes &#36;40.
+  - Fast doubles all token rates. Batch halves them. Flex and Ultrafast are unavailable.
+  - 1.05M context with up to 922K input and 128K output tokens
+  - Fixed reasoning effort accepts `low`, `medium`, `high`, `xhigh`, and `max` on Responses. Chat Completions accepts up to `xhigh`.
+  </Card>
+
   <Card title="gpt-6.2-astra">
   <Icon icon="lightbulb" size={14} /> <Icon icon="lightbulb" size={14} /> <Icon icon="lightbulb" size={14} /> <Icon icon="lightbulb" size={14} /> <Icon icon="lightbulb" size={14} /> Reasoning · <Icon icon="bolt" size={14} /> <Icon icon="bolt" size={14} /> <Icon icon="bolt" size={14} /> Speed
 
   `openai/gpt-6.2-astra`
 
-  OpenAI's flagship model for the hardest end-to-end work: complex reasoning, agentic coding, computer use, research, and document creation. Released November 17, 2026, at 20% lower prices than GPT-6 Astra. `reasoning.effort` accepts `low`, `medium`, `high`, `xhigh`, and `max`; `none` is rejected and OpenAI publishes no default (start with `medium`).
+  Previous Astra generation for coding, computer use, research, and document creation. GPT-6.3 Astra has the same standard token prices. `reasoning.effort` accepts `low`, `medium`, `high`, `xhigh`, and `max` on Responses.
 
   - &#36;8 / &#36;40 per 1M tokens (input / output); cached input &#36;0.40 / 1M; cache writes &#36;10 / 1M (30m)
   - <Icon icon="triangle-exclamation" size={14} /> Prompts over 272K input tokens bill the **full request** at long-context rates: &#36;16 / &#36;60, cached &#36;0.80, cache writes &#36;20
@@ -114,42 +127,50 @@ description: "GPT-6, GPT-5, GPT-4, and o-series models with specs, pricing, and 
   </Card>
 </CardGroup>
 
-### Using GPT-6.2 and GPT-6
+### Using GPT-6.3 Astra
 
-Set `OPENAI_API_KEY` and choose `openai/gpt-6.2-sol`:
+Set `OPENAI_API_KEY` and select `openai/gpt-6.3-astra`.
 
 ```python
 from timbal import Agent
 
 agent = Agent(
     name="assistant",
-    model="openai/gpt-6.2-sol",
+    model="openai/gpt-6.3-astra",
     max_tokens=4096,
     model_params={"reasoning": {"effort": "medium"}},
 )
 ```
 
-Use the Responses API (Timbal's default) for reasoning with tools. With `TIMBAL_OPENAI_API=chat_completions`, function calling on the older GPT-6 Sol and GPT-6 Luna requires `model_params={"reasoning_effort": "none"}`. GPT-6.2 Astra/Sol, GPT-6.1 Sol and GPT-6 Astra require Responses for tool calling.
+Use the Responses API (Timbal's default) for tools and [audio input](https://developers.openai.com/api/docs/guides/audio-understanding). Omit fixed effort when using [persistent reasoning](https://developers.openai.com/api/docs/guides/persistent-reasoning). When switching from GPT-6.2 Astra, remove any `ultrafast` setting or switch to `model_params={"service_tier": "fast"}`.
+
+### Using GPT-6.2 and GPT-6
+
+Use the Responses API for reasoning with tools. With `TIMBAL_OPENAI_API=chat_completions`, function calling on the older GPT-6 Sol and GPT-6 Luna requires `model_params={"reasoning_effort": "none"}`. GPT-6.3 Astra, GPT-6.2 Astra/Sol, GPT-6.1 Sol and GPT-6 Astra require Responses for tool calling.
 
 GPT-6.2 Astra/Sol, GPT-6 Astra and GPT-6.1 Sol offer [Ultrafast](https://developers.openai.com/api/docs/guides/ultrafast-mode) at **6x** Standard, including cache and long-context rates, using `model_params={"service_tier": "ultrafast"}`. Usage uses `_ultrafast` units. GPT-6.2 Astra/Sol are promotionally **3x** through February 28, 2027 and 6x from March 1, 2027; the catalog meters at the 6x list rate, so costs are overestimated until then.
 GPT-6.1 Sol's Ultrafast input / output / cached input / cache writes cost **&#36;12 / &#36;60 / &#36;0.60 / &#36;15** per 1M tokens;
 above 272K input tokens they cost **&#36;24 / &#36;90 / &#36;1.20 / &#36;30** for the full request.
 Availability and [rates](https://developers.openai.com/api/docs/pricing) rechecked October 17, 2026.
 
-All GPT-6 prices shown are Standard rates. Batch and Flex cost half the applicable rates (GPT-6.2 Astra/Sol do not support Flex); Fast mode costs twice as much, including cache and long-context rates. Opt into Flex or Fast with `model_params={"service_tier": "flex"}` or `{"service_tier": "fast"}`; metering follows the tier reported by the provider. Regional processing adds 10% where eligible. GPT-6 Sol and Luna support EU data residency with Standard, Flex, and Batch; Fast is unavailable there. GPT-6.1 Sol also supports EU residency without Fast. Regional premiums are not included in the catalog token rates.
+All GPT-6 prices shown are Standard rates. Batch and Flex cost half the applicable rates. GPT-6.3 Astra and GPT-6.2 Astra/Sol do not support Flex. Fast mode doubles the rates, including cache and long-context rates. Opt into Flex or Fast with `model_params={"service_tier": "flex"}` or `{"service_tier": "fast"}`. Metering follows the tier reported by the provider. Regional processing adds 10% where eligible. GPT-6 Sol and Luna support EU data residency with Standard, Flex, and Batch. Fast is unavailable there. GPT-6.1 Sol also supports EU residency without Fast. Regional premiums are excluded from the catalog token rates.
 
 Sol and Luna launched September 22, 2026. Specs and prices verified September 23, 2026 against [Sol's model reference](https://developers.openai.com/api/docs/models/gpt-6-sol), [Luna's model reference](https://developers.openai.com/api/docs/models/gpt-6-luna), and [OpenAI pricing](https://developers.openai.com/api/docs/pricing).
 
 ### How long-context and cache pricing is tracked
 
-GPT-6.2 Astra/Sol, GPT-6.1 Sol/Terra, GPT-6 Astra/Sol/Luna, GPT-5.6 Sol/Terra/Luna, GPT-5.5/Pro, GPT-5.4 and GPT-5.4 Pro bill the **entire request** at long-context rates once the prompt exceeds **272K input tokens** — including cache reads, cache writes, and output. (GPT-5.5 Pro also has a long-context tier in the pricing table, although its model card omits it; no cache discount is published.) Timbal's collectors decide the tier from the raw prompt size reported by OpenAI (cache hits included; exactly 272K is still short context) and emit distinct usage units so each tier can be priced separately:
+GPT-6.3 Astra, GPT-6.2 Astra/Sol, GPT-6.1 Sol/Terra, GPT-6 Astra/Sol/Luna, GPT-5.6 Sol/Terra/Luna, GPT-5.5/Pro, GPT-5.4 and GPT-5.4 Pro bill the **entire request** at long-context rates once the prompt exceeds **272K input tokens**, including cache reads, cache writes, and output. Timbal uses the raw prompt size reported by OpenAI, including cache hits. Exactly 272K still uses short-context rates.
 
 | Request | Usage keys on `OutputEvent.usage` |
 | --- | --- |
 | ≤ 272K input | `input_text_tokens`, `input_cached_tokens`, `input_cache_write_tokens`, `output_text_tokens` |
 | > 272K input | the same units suffixed `_long_context`, e.g. `openai/gpt-6-astra:output_text_tokens_long_context` |
 
-`input_cache_write_tokens` is split out only for models whose catalog entry has a `cache_write_price` (OpenAI bills prompt-cache writes at 1.25x the input rate); on any other model those tokens stay in `input_text_tokens` so they are still billed. Reasoning tokens are folded into `output_text_tokens` (they are billed as output). GPT-6 responses served by Flex or Fast processing additionally use `_flex` or `_fast` (for example, `output_text_tokens_long_context_fast`) so the processing multiplier is preserved. Eval usage assertions treat all pricing tiers as the same underlying tokens. The per-model thresholds and tier rates live in `python/timbal/models.yaml` (`cached_input_price`, `cache_write_price`, `long_context`, `service_tiers`).
+Timbal splits out `input_cache_write_tokens` for models with a published `cache_write_price`. Other models keep writes in `input_text_tokens`. Reasoning tokens count toward `output_text_tokens`. Flex and Fast processing add `_flex` or `_fast` after the context suffix, for example `output_text_tokens_long_context_fast`.
+
+On GPT-6.3 Astra, Timbal uses the [cache lifetime breakdown](https://developers.openai.com/api/docs/guides/prompt-caching#cache-lifetime) to separate 12-hour writes into `input_cache_write_tokens_12h`. The remaining writes use the default 30-minute rate. If the breakdown is missing or inconsistent, Timbal applies the default rate to all writes. Audio uses the input rate and appears in `input_audio_tokens` when reported separately. Both units follow the same context and Fast pricing rules.
+
+Eval usage assertions group pricing tiers under the base token metric. The per-model thresholds and rates live in `python/timbal/models.yaml`.
 
 ---
 

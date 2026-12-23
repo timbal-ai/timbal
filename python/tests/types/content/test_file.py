@@ -371,11 +371,96 @@ class TestFileContentOpenAIResponses:
         assert result["type"] == "input_text"
         assert "[FILE ERROR:" in result["text"]
 
-    def test_audio_wav(self):
-        fc = _make_fc(b"RIFF" + b"\x00" * 40, ".wav")
-        result = fc.to_openai_responses_input()
-        assert result["type"] == "input_audio"
-        assert result["input_audio"]["format"] == "wav"
+    @pytest.mark.parametrize("extension, mime", [(".wav", "audio/wav"), (".mp3", "audio/mpeg")])
+    def test_responses_audio_data_url(self, extension, mime):
+        data = b"RIFF" + b"\x00" * 40
+        fc = _make_fc(data, extension)
+        assert fc.to_openai_responses_input() == {
+            "type": "input_audio",
+            "audio_url": f"data:{mime};base64,{base64.b64encode(data).decode()}",
+        }
+
+    @pytest.mark.parametrize("preloaded", [False, True])
+    @pytest.mark.parametrize(
+        "content_type, expected_mime, data",
+        [
+            ('audio/mp4; codecs="mp4a.40.2"', "audio/mp4", b"\x00\x00\x00\x18ftypM4A "),
+            ("Audio/X-Wav; rate=16000", "audio/wav", b"RIFF\x00\xff"),
+            ('video/webm; codecs="opus"', "audio/webm", b"\x1aE\xdf\xa3webm\x86\x86A_OPUS"),
+            ("application/ogg", "audio/ogg", b"OggS\x00\x02OpusHead\xff"),
+        ],
+    )
+    def test_responses_uses_loaded_audio_content_type(self, preloaded, content_type, expected_mime, data):
+        fc = FileContent(file=File("https://example.com/recording"))
+        with patch("httpx.get") as get:
+            get.return_value.headers = {"Content-Type": content_type}
+            get.return_value.content = data
+            if preloaded:
+                fc.file.read(1)
+            assert fc.to_openai_responses_input() == {
+                "type": "input_audio",
+                "audio_url": f"data:{expected_mime};base64,{base64.b64encode(data).decode()}",
+            }
+            get.assert_called_once()
+
+    def test_responses_strips_parameters_from_inline_audio(self):
+        fc = FileContent(file=File("data:audio/x-wav;rate=16000;base64,UklGRg=="))
+        assert fc.to_openai_responses_input() == {"type": "input_audio", "audio_url": "data:audio/wav;base64,UklGRg=="}
+
+    @pytest.mark.parametrize(
+        "mime, canonical",
+        [
+            ("audio/wav", "audio/wav"),
+            ("audio/mp3", "audio/mpeg"),
+            ("audio/mpeg", "audio/mpeg"),
+            ("audio/x-m4a", "audio/mp4"),
+            ("audio/mp4", "audio/mp4"),
+            ("audio/webm", "audio/webm"),
+            ("audio/ogg", "audio/ogg"),
+        ],
+    )
+    def test_inline_audio_without_system_mime_mapping(self, mime, canonical):
+        with patch("mimetypes.guess_extension", return_value=None):
+            fc = FileContent(file=File(f"data:{mime};base64,UklGRg=="))
+        assert fc.to_openai_responses_input() == {
+            "type": "input_audio",
+            "audio_url": f"data:{canonical};base64,UklGRg==",
+        }
+
+    @pytest.mark.parametrize("mime, fmt", [("audio/wav", "wav"), ("audio/mpeg", "mp3"), ("Audio/X-Wav;rate=16000", "wav")])
+    def test_audio_keeps_chat_completions_shape(self, mime, fmt):
+        fc = FileContent(file=File(f"data:{mime};base64,UklGRg=="))
+        assert fc.to_openai_chat_completions_input() == {
+            "type": "input_audio",
+            "input_audio": {"data": "UklGRg==", "format": fmt},
+        }
+
+    @pytest.mark.parametrize(
+        "extension, mime, data",
+        [(".webm", "audio/webm", b"\x1aE\xdf\xa3webm\x86\x88A_VORBIS"), (".ogg", "audio/ogg", b"OggS\x00\x02OpusHead")],
+    )
+    def test_responses_recording_by_extension(self, extension, mime, data):
+        # Some platforms have no MIME mapping for these extensions.
+        with patch("mimetypes.guess_type", return_value=(None, None)):
+            fc = _make_fc(data, extension)
+        assert fc.to_openai_responses_input() == {
+            "type": "input_audio",
+            "audio_url": f"data:{mime};base64,{base64.b64encode(data).decode()}",
+        }
+
+    @pytest.mark.parametrize(
+        "mime, data",
+        [
+            ("video/webm", b"\x1aE\xdf\xa3webm\x86\x85V_VP9\x86\x86A_OPUS"),
+            ("application/ogg", b"OggS\x00\x02\x80theora"),
+            ("video/webm", b"unrecognized"),
+        ],
+    )
+    def test_responses_rejects_video_or_unknown_tracks(self, mime, data):
+        with patch("mimetypes.guess_type", return_value=(mime, None)):
+            fc = _make_fc(data, ".bin")
+        with pytest.raises(ValueError, match="audio-only"):
+            fc.to_openai_responses_input()
 
     def test_eml_raises_not_implemented(self):
         fc = _make_fc(b"Content-Type: text/plain\r\n\r\nHello", ".eml")

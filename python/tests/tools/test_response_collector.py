@@ -14,7 +14,6 @@ from openai.types.responses import (
     ResponseReasoningTextDeltaEvent,
     ResponseReasoningTextDoneEvent,
 )
-
 from timbal.collectors.impl.responses import ResponseCollector
 from timbal.types.events.delta import (
     ContentBlockStop as TimbalContentBlockStop,
@@ -150,8 +149,9 @@ class TestCustomToolCallEvents:
 class TestIncompleteEvent:
     """Test handling of ResponseIncompleteEvent (e.g. max_output_tokens)."""
 
+    @patch("timbal.collectors.impl.responses.get_billing_id", return_value=None)
     @patch("timbal.collectors.impl.responses.get_run_context")
-    def test_incomplete_sets_stop_reason(self, mock_ctx, collector):
+    def test_incomplete_sets_stop_reason(self, mock_ctx, _billing, collector):
         mock_response = MagicMock()
         mock_response.status = "incomplete"
         mock_response.incomplete_details.reason = "max_output_tokens"
@@ -170,3 +170,5 @@ class TestIncompleteEvent:
 
         collector._handle_completed(event)
         assert collector._stop_reason == "max_output_tokens"
+        mock_ctx().update_usage.assert_any_call("grok-4-fast-reasoning:input_text_tokens", 100)
+        mock_ctx().update_usage.assert_any_call("grok-4-fast-reasoning:output_text_tokens", 256)

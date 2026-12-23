@@ -8,12 +8,14 @@ from timbal import Agent
 from timbal.core.llm.http_transport import AnthropicClient
 
 MODEL = "anthropic/claude-haiku-4-5"
-START = (
-    "message_start",
-    {
+STOP = ("message_stop", {})
+
+
+def start(model=MODEL):
+    return "message_start", {
         "message": {
             "id": "m",
-            "model": "claude-haiku-4-5",
+            "model": model.split("/", 1)[1],
             "usage": {
                 "input_tokens": 9,
                 "cache_read_input_tokens": 8,
@@ -21,9 +23,7 @@ START = (
                 "cache_creation": {"ephemeral_5m_input_tokens": 4, "ephemeral_1h_input_tokens": 2},
             },
         }
-    },
-)
-STOP = ("message_stop", {})
+    }
 
 
 def stream(*events):
@@ -39,9 +39,9 @@ def block(index, content, *deltas):
     yield "content_block_stop", {"index": index}
 
 
-def text_reply():
+def text_reply(model=MODEL):
     return stream(
-        START,
+        start(model),
         ("ping", {}),
         ("future_event", {}),
         *block(0, {"type": "text", "text": ""}, {"type": "text_delta", "text": "hi"}),
@@ -50,12 +50,13 @@ def text_reply():
     )
 
 
-async def test_messages_request_and_cache_usage(wire):
+@pytest.mark.parametrize("model", [MODEL, "anthropic/claude-opus-5-6", "anthropic/claude-sonnet-5-6"])
+async def test_messages_request_and_cache_usage(wire, model):
     calls, replies = wire
-    replies.extend([httpx.Response(429, json={"error": {"message": "busy"}}), text_reply()])
+    replies.extend([httpx.Response(429, json={"error": {"message": "busy"}}), text_reply(model)])
     agent = Agent(
         name="probe",
-        model=MODEL,
+        model=model,
         max_tokens=64,
         tracing_provider=None,
         model_params={
@@ -68,11 +69,11 @@ async def test_messages_request_and_cache_usage(wire):
     assert result.output.content[0].text == "hi"
     assert result.output.stop_reason == "end_turn"
     assert result.usage == {
-        f"{MODEL}:input_tokens": 9,
-        f"{MODEL}:output_tokens": 3,
-        f"{MODEL}:cache_read_input_tokens": 8,
-        f"{MODEL}:ephemeral_5m_input_tokens": 4,
-        f"{MODEL}:ephemeral_1h_input_tokens": 2,
+        f"{model}:input_tokens": 9,
+        f"{model}:output_tokens": 3,
+        f"{model}:cache_read_input_tokens": 8,
+        f"{model}:ephemeral_5m_input_tokens": 4,
+        f"{model}:ephemeral_1h_input_tokens": 2,
     }
     assert len(calls) == 2
     request = calls[1]
@@ -83,6 +84,7 @@ async def test_messages_request_and_cache_usage(wire):
     assert request.headers["x-provider"] == "anthropic"
     assert request.headers["x-timbal-run-id"] == result.run_id
     body = json.loads(request.content)
+    assert body["model"] == model.split("/", 1)[1]
     assert body["stream"] is True and body["max_tokens"] == 64
     assert body["metadata"] == {"user_id": "test"}
     assert body["cache_control"] == {"type": "ephemeral"}
@@ -94,7 +96,7 @@ async def test_streamed_tool_json_and_thinking_round_trip(wire):
     replies.extend(
         [
             stream(
-                START,
+                start(),
                 *block(
                     0,
                     {"type": "thinking", "thinking": ""},
@@ -133,9 +135,9 @@ async def test_streamed_tool_json_and_thinking_round_trip(wire):
 @pytest.mark.parametrize(
     "reply",
     [
-        stream(START),
-        stream(START, ("error", {"error": {"message": "overloaded"}})),
-        stream(START, ("message_delta", {"delta": {"stop_reason": "end_turn"}, "usage": {"output_tokens": 1}})),
+        stream(start()),
+        stream(start(), ("error", {"error": {"message": "overloaded"}})),
+        stream(start(), ("message_delta", {"delta": {"stop_reason": "end_turn"}, "usage": {"output_tokens": 1}})),
     ],
 )
 async def test_incomplete_or_failed_messages_stream(wire, reply):
