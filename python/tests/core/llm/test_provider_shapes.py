@@ -776,8 +776,15 @@ def response_call_cases():
     yield pytest.param([other, added, changed], [], id="late-header-conflict")
     early = {**final, "item_id": "early"}
     yield pytest.param([early, done], ["c"], id="no-header-changed-item-id")
+    omitted = {**done, "item": {k: v for k, v in done["item"].items() if k != "arguments"}}
+    yield pytest.param([added, early, omitted], ["c"], id="arguments-only-on-renamed-event")
+    yield pytest.param([added, delta, early, omitted], ["c"], id="renamed-after-delta")
+    yield pytest.param([added, delta, {**other, "item_id": "early"}, omitted], [], id="renamed-delta-conflict")
+    yield pytest.param([early, omitted], ["c"], id="split-completions-no-header")
+    yield pytest.param([early, parallel, omitted], ["d", "c"], id="split-completions-interleaved")
     unindexed = {k: v for k, v in early.items() if k != "output_index"}
     yield pytest.param([{**unindexed, "call_id": "c"}, done], ["c"], id="match-by-call-id")
+    yield pytest.param([added, {**unindexed, "call_id": "c"}, omitted], ["c"], id="arguments-only-by-call-id")
     yield pytest.param([unindexed, done], [], id="no-shared-identifier")
     yield pytest.param([early, parallel, done], ["d", "c"], id="interleaved-early-arguments")
     yield pytest.param([{**early, "call_id": "other"}, done], [], id="early-call-id-conflict")

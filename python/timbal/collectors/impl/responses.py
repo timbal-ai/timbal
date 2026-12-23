@@ -63,14 +63,12 @@ def _is_first_output_event(event: Any) -> bool:
     return False
 
 
-def _check_arguments(expected: str, actual: str | None) -> None:
+def _check_arguments(expected: str, actual: str) -> None:
     """Allow equivalent JSON with different spacing or key order."""
     if expected == actual:
         return
-    if expected and actual:
-        if json.dumps(json.loads(expected), sort_keys=True) == json.dumps(json.loads(actual), sort_keys=True):
-            return
-    raise ValueError("Conflicting Responses function call arguments")
+    if json.dumps(json.loads(expected), sort_keys=True) != json.dumps(json.loads(actual), sort_keys=True):
+        raise ValueError("Conflicting Responses function call arguments")
 
 
 @register_collector
@@ -87,7 +85,7 @@ class ResponseCollector(CompletionCollector):
         self.content: dict[str, dict[str, Any]] = {}
         # Replay and execution use call_id. A gateway can change the stream item ID on .done.
         self._function_items: dict[str, str] = {}
-        self._pending_arguments: dict[str, Any] = {}
+        self._pending_arguments: list[ResponseEvent] = []
         # `phase` per message item id (`commentary` / `final_answer`), from the
         # item's `.added` / `.done`; the text block is keyed by the same id.
         self._message_phase: dict[str, str | None] = {}
@@ -132,11 +130,10 @@ class ResponseCollector(CompletionCollector):
                 return self._handle_function_call_arguments_delta(event)
             case "response.function_call_arguments.done":
                 if event.item_id not in self.content:
-                    # No .added header yet. Wait for the item carrying the call_id.
-                    self._check_pending_arguments(event.item_id, event)
-                    self._pending_arguments[event.item_id] = event
+                    # The header may be missing, late or under a different item ID.
+                    self._pending_arguments.append(event)
                     return None
-                return self._finish_function_call(event.item_id, event)
+                return self._finish_function_call(event.item_id, event, event.arguments)
             case "response.output_item.done":
                 return self._handle_output_item_done(event)
             case "response.completed" | "response.incomplete":
@@ -180,25 +177,7 @@ class ResponseCollector(CompletionCollector):
                 return TimbalToolUse(id=event.item.id, name="generate_image", input="", is_server_tool_use=True)
             return None
         if event.item.type == "function_call":
-            if event.item.id in self.content or event.item.call_id in self._function_items:
-                raise ValueError("Duplicate Responses function call item")
-            self._function_items[event.item.call_id] = event.item.id
-            self.content[event.item.id] = {
-                "type": "tool_use",
-                "id": event.item.call_id,
-                "name": event.item.name,
-                "input": getattr(event.item, "arguments", None) or "",
-                # Not on older SDK models, so read loosely; set for functions tool search loaded.
-                "namespace": getattr(event.item, "namespace", None),
-            }
-            content_block_id = event.item.id
-            self.content_blocks.add(content_block_id)
-            return TimbalToolUse(
-                id=content_block_id,
-                name=event.item.name,
-                input=self.content[content_block_id]["input"],
-                is_server_tool_use=False,
-            )
+            return self._start_function_call(event.item, getattr(event.item, "arguments", None) or "")
         elif event.item.type == "message":
             self._message_phase[event.item.id] = getattr(event.item, "phase", None)
             return None
@@ -318,6 +297,20 @@ class ResponseCollector(CompletionCollector):
         """Handle output text annotation added events from OpenAI."""
         self.content[event.item_id]["citations"].append(event.annotation)
 
+    def _start_function_call(self, item: Any, arguments: str) -> TimbalToolUse:
+        if item.id in self.content or item.call_id in self._function_items:
+            raise ValueError("Duplicate Responses function call item")
+        self._function_items[item.call_id] = item.id
+        self.content[item.id] = {
+            "type": "tool_use",
+            "id": item.call_id,
+            "name": item.name,
+            "input": arguments,
+            "namespace": getattr(item, "namespace", None),
+        }
+        self.content_blocks.add(item.id)
+        return TimbalToolUse(id=item.id, name=item.name, input=arguments, is_server_tool_use=False)
+
     def _handle_function_call_arguments_delta(self, event: ResponseEvent) -> TimbalToolUseDelta:
         """Handle function call arguments delta events from OpenAI."""
         self.content[event.item_id]["input"] += event.delta
@@ -330,17 +323,38 @@ class ResponseCollector(CompletionCollector):
             input_delta=event.delta,
         )
 
-    def _check_pending_arguments(self, item_id: str, final: Any) -> None:
-        pending = self._pending_arguments.pop(item_id, None)
-        if pending is None:
-            return
-        for field in ("name", "call_id"):
-            value = getattr(pending, field, None)
-            if value and value != getattr(final, field, None):
+    def _resolve_arguments(self, event: ResponseEvent, item_id: str) -> str | None:
+        """Either done event can carry the full input. Reconcile them before publishing it."""
+        item = event.item
+        arguments = getattr(item, "arguments", None)
+        if not self._pending_arguments:
+            return arguments
+        header = self.content.get(item_id, {})
+        call_id = getattr(item, "call_id", None) or header.get("id")
+        name = getattr(item, "name", None) or header.get("name")
+        index = getattr(event, "output_index", None)
+        remaining = []
+        for pending in self._pending_arguments:
+            pending_id = getattr(pending, "call_id", None)
+            pending_name = getattr(pending, "name", None)
+            # A renamed item can still share a call ID or output index. Never
+            # borrow arguments already bound to another open call.
+            same_item = pending.item_id in (item_id, getattr(item, "id", None))
+            same_call = call_id and call_id == pending_id
+            same_index = index is not None and index == getattr(pending, "output_index", None)
+            renamed = pending.item_id not in self.content and (same_call or same_index)
+            if not (same_item or renamed):
+                remaining.append(pending)
+                continue
+            if (pending_name and pending_name != name) or (pending_id and pending_id != call_id):
                 raise ValueError("Conflicting Responses function call identity")
-        _check_arguments(pending.arguments, getattr(final, "arguments", None))
+            if arguments and pending.arguments:
+                _check_arguments(arguments, pending.arguments)
+            arguments = arguments or pending.arguments
+        self._pending_arguments = remaining
+        return arguments
 
-    def _finish_function_call(self, item_id: str, final: Any) -> TimbalToolUseDelta | None:
+    def _finish_function_call(self, item_id: str, final: Any, arguments: str | None) -> TimbalToolUseDelta | None:
         """Check both done events against the call that was shown to the client."""
         call = self.content[item_id]
         name = getattr(final, "name", None)
@@ -351,7 +365,6 @@ class ResponseCollector(CompletionCollector):
             call["namespace"] = namespace
         if getattr(final, "status", None) == "incomplete":
             call["incomplete"] = True
-        arguments = getattr(final, "arguments", None)
         if not arguments:
             return
         if not call["input"]:
@@ -507,26 +520,11 @@ class ResponseCollector(CompletionCollector):
         reported_id = getattr(item, "id", None)
         call_id = getattr(item, "call_id", None)
         item_id = reported_id if reported_id in self.content else self._function_items.get(call_id, reported_id)
-        if self._pending_arguments:
-            self._check_pending_arguments(item_id, item)
-            # Without a header, a renamed item can still be identified by its
-            # call_id or output_index. Never borrow another open call's arguments.
-            index = getattr(event, "output_index", None)
-            for key, pending in tuple(self._pending_arguments.items()):
-                if key in self.content:
-                    continue
-                if (
-                    key == reported_id
-                    or (call_id and call_id == getattr(pending, "call_id", None))
-                    or (index is not None and index == getattr(pending, "output_index", None))
-                ):
-                    self._check_pending_arguments(key, item)
-
+        args = self._resolve_arguments(event, item_id)
         if item_id in self.content:
-            update = self._finish_function_call(item_id, item)
+            update = self._finish_function_call(item_id, item, args)
         else:
             # A gateway may send the whole call in .done without a preceding .added.
-            args = getattr(item, "arguments", None)
             if (
                 not item_id
                 or not call_id
@@ -536,7 +534,7 @@ class ResponseCollector(CompletionCollector):
                 or (not args.strip() and not self._is_parameterless_tool(item.name))
             ):
                 raise ValueError("Incomplete function call in Responses output_item.done")
-            update = self._handle_output_item_added(event)
+            update = self._start_function_call(item, args)
         if item_id not in self.content_blocks:
             return None
         self.content_blocks.remove(item_id)
