@@ -439,7 +439,7 @@ async def test_terminal_deadline_cannot_interrupt_a_pool_release(monkeypatch):
 
     import httpcore
     from httpcore._async.http11 import AsyncHTTP11Connection
-    from timbal.core.llm.openai_http import OpenAIClient
+    from timbal.core.llm.http_transport import OpenAIClient
 
     close = AsyncHTTP11Connection._response_closed
 
@@ -472,7 +472,7 @@ async def test_idle_socket_margin_before_first_write(monkeypatch, chat):
 
     import httpcore
     from httpcore._async import http11
-    from timbal.core.llm.openai_http import OpenAIClient
+    from timbal.core.llm.http_transport import OpenAIClient
 
     body = b'data: {"choices":[{"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n' if chat else _sse_reply().content
     reply = (

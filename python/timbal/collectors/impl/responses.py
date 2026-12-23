@@ -1,6 +1,7 @@
+from __future__ import annotations
+
 import json
 import time
-from collections import deque
 from typing import Any
 
 # `override` was introduced in Python 3.12; use `typing_extensions` for compatibility with older versions
@@ -10,15 +11,9 @@ except ImportError:
     from typing_extensions import override
 
 import structlog
+from pydantic import TypeAdapter
 from uuid_extensions import uuid7
 
-from ...core.llm.auto import record_served_model
-from ...core.models import (
-    LONG_CONTEXT_USAGE_SUFFIX,
-    has_cache_write_pricing,
-    service_tier_usage_suffix,
-    uses_long_context_pricing,
-)
 from ...state import get_billing_id, get_run_context
 from ...types.content.custom import CustomContent
 from ...types.content.hosted_image import responses_content
@@ -48,97 +43,16 @@ from ...types.events.delta import (
 )
 from ...types.message import Message
 from .. import register_collector
-from ..base import BaseCollector
 from ..harmony_leak import LEAKED_TOOL_CALL_UNRECOVERED, contains_leak, leak_state, parse_leaked_tool_calls
-from . import ProviderEvent
+from . import ProviderEvent, WireFields
+from ._completion import CompletionCollector, _bounded_usage_detail, _cache_write_tokens, _usage_tier_suffix
 
-
-def _usage_tier_suffix(billing_id: str, input_tokens: int, service_tier: str | None = None) -> str:
-    """Return the usage-key suffix for this request's pricing tier.
-
-    OpenAI (>272K on 1.05M-context models), xAI (>=200K) and BytePlus (>128K) reprice
-    the *entire* request — input, cache reads/writes and output — once the prompt
-    exceeds the model's threshold. Emitting distinct units (``input_text_tokens_long_context``
-    etc.) lets cost tables bill each tier at its own rate instead of silently applying
-    the short-context rate.
-
-    ``input_tokens`` must be the raw prompt size as reported by the provider (cached and
-    cache-write tokens included) — that is the number the threshold is defined against.
-    """
-    suffix = LONG_CONTEXT_USAGE_SUFFIX if uses_long_context_pricing(billing_id, input_tokens) else ""
-    return f"{suffix}{service_tier_usage_suffix(billing_id, service_tier)}"
-
-
-def _optional_int(obj: Any, attr: str) -> int:
-    """Read a non-negative optional integer, tolerating malformed provider extras."""
-    value = getattr(obj, attr, None) if obj is not None else None
-    if value is None or isinstance(value, bool):
-        return 0
-    try:
-        parsed = int(value)
-    except (TypeError, ValueError, OverflowError):
-        return 0
-    return parsed if parsed > 0 else 0
-
-
-def _bounded_usage_detail(obj: Any, attr: str, remaining: int) -> int:
-    """Read a usage detail without allowing malformed telemetry to make a bucket negative."""
-    return min(_optional_int(obj, attr), max(remaining, 0))
-
-
-def _cache_write_tokens(billing_id: str, input_tokens_details: Any) -> int:
-    """Cache-write tokens to split out of plain input, or 0 when the catalog cannot price them.
-
-    OpenAI bills prompt-cache writes at a premium (1.25x input). The SDK does not declare
-    ``cache_write_tokens`` yet, so it arrives as a pydantic extra. Only models with a
-    ``cache_write_price`` get a dedicated unit — for anything else the tokens must stay in
-    ``input_text_tokens`` so they are still billed (at the input rate) instead of vanishing
-    into a unit with no cost row.
-    """
-    if not has_cache_write_pricing(billing_id):
-        return 0
-    return _optional_int(input_tokens_details, "cache_write_tokens")
-
-
-class OpenAIEvent(ProviderEvent):
-    __slots__ = ()
-
-
-def _openai_event(event: Any) -> bool:
-    # Preserve support for callers yielding SDK objects without importing the SDK.
-    return isinstance(event, OpenAIEvent) or type(event).__module__.startswith("openai.types.")
-
-
-logger = structlog.get_logger("timbal.collectors.impl.openai")
-
-
-def _delta_reasoning_content(delta: Any) -> str | None:
-    """Extract chat-completions reasoning text (Fireworks / DeepSeek / etc.).
-
-    OpenAI's typed ``ChoiceDelta`` does not declare ``reasoning_content``; providers
-    put it on the delta as an extra field (kept in ``model_extra``).
-    """
-    rc = getattr(delta, "reasoning_content", None)
-    if isinstance(rc, str) and rc:
-        return rc
-    extra = delta if isinstance(delta, dict) else getattr(delta, "model_extra", None) or {}
-    if isinstance(extra, dict):
-        for key in ("reasoning_content", "reasoning"):
-            val = extra.get(key)
-            if isinstance(val, str) and val:
-                return val
-    return None
+logger = structlog.get_logger(__name__)
 
 
 def _is_first_output_event(event: Any) -> bool:
     """A Responses event that carries model output: text, reasoning, or a tool call."""
-    if event.type in {
-        "response.output_text.delta",
-        "response.reasoning_summary_text.delta",
-        "response.reasoning_text.delta",
-        "response.function_call_arguments.delta",
-        "response.custom_tool_call_input.delta",
-    }:
+    if event.type in _TEXT_DELTAS or event.type == "response.custom_tool_call_input.delta":
         return bool(event.delta)
     if event.type == "response.output_item.added":
         return event.item.type in {"function_call", "web_search_call", "custom_tool_call"}
@@ -148,295 +62,15 @@ def _is_first_output_event(event: Any) -> bool:
 
 
 @register_collector
-class ChatCompletionCollector(BaseCollector):
-    """Collector for OpenAI chat completions streaming events."""
-
-    # Content block ID for text content (chat completions only have one text block)
-    TEXT_BLOCK_ID = "text_0"
-    THINKING_BLOCK_ID = "thinking_0"
-
-    def __init__(self, start: float, **kwargs: Any):
-        super().__init__(**kwargs)
-        self._start = start
-        self._content: str = ""
-        self._thinking: str = ""
-        # Keep calls in arrival order for replay. Providers may reuse index 0
-        # for sequential calls, so the active indices alone are insufficient.
-        self._tool_calls: list[dict[str, Any]] = []
-        self._active_tools: dict[int, dict[str, Any]] | None = None
-        self._first_token: float | None = None
-        self._output_tokens: int = 0
-        self._text_block_started: bool = False
-        self._thinking_block_started: bool = False
-        self._content_blocks: set[str] = set()
-        self._stop_reason: str | None = None
-        self._pending_usage: Any | None = None  # Last usage event, written once in result()
-        # One source chunk can produce multiple stream items (e.g. reasoning + text).
-        # process() returns the first; the rest drain via __anext__ / pop_pending_stream_item().
-        self._pending_stream_items: deque[Any] = deque()
-
-    @classmethod
-    @override
-    def can_handle(cls, event: Any) -> bool:
-        # Compatible endpoints may omit the object tag. SDK completions and
-        # chunks both have choices, but only chunks carry streaming deltas.
-        if isinstance(event, OpenAIEvent):
-            return "choices" in event
-        return _openai_event(event) and getattr(event, "object", None) == "chat.completion.chunk"
-
-    def pop_pending_stream_item(self) -> Any | None:
-        """Return the next queued stream item, if any (used after process() on the peek chunk)."""
-        if self._pending_stream_items:
-            return self._pending_stream_items.popleft()
-        return None
-
-    async def __anext__(self):
-        pending = self.pop_pending_stream_item()
-        if pending is not None:
-            return pending
-        return await super().__anext__()
-
-    def _emit_stream_items(self, items: list[Any]) -> Any:
-        """Return the first stream item and queue any remaining for later yields."""
-        filtered = [item for item in items if item is not None]
-        if not filtered:
-            return None
-        first, *rest = filtered
-        self._pending_stream_items.extend(rest)
-        return first
-
-    @override
-    def process(self, event: OpenAIEvent) -> Any:
-        """Processes OpenAI streaming events."""
-        # ``timbal/auto``: the platform routed this call; the chunk's `model`
-        # is the one that served it. Relabel usage + span once (no-op otherwise).
-        record_served_model(getattr(event, "model", None))
-        # Stash usage for deferred processing in result().
-        # Some providers (e.g. Gemini) send cumulative usage on every chunk,
-        # not just the final one. By always overwriting _pending_usage and
-        # writing once in result(), we avoid double-counting.
-        if getattr(event, "usage", None):
-            self._pending_usage = event
-        if not len(event.choices):
-            return None
-        # Capture finish_reason from the choice
-        # Possible values: 'stop', 'length', 'tool_calls', 'content_filter', 'function_call'
-        # 'length' indicates max_tokens was reached
-        if getattr(event.choices[0], "finish_reason", None):
-            self._stop_reason = event.choices[0].finish_reason
-        delta = getattr(event.choices[0], "delta", None)
-        if delta is None:  # Some gateways send just a finish reason.
-            return None
-        tool_calls = getattr(delta, "tool_calls", None)
-        reasoning = _delta_reasoning_content(delta)
-        has_text = bool(getattr(delta, "content", None))
-        # Calculate TTFT on first visible / reasoning / tool token
-        if self._first_token is None and (tool_calls or reasoning or has_text):
-            self._first_token = time.perf_counter()
-
-        # Fireworks / Moonshot / DeepSeek-style: reasoning may co-arrive with
-        # visible content or tool_calls on the same chunk. Emit all of them.
-        items: list[Any] = []
-        if reasoning:
-            items.append(self._handle_reasoning_content(reasoning))
-        if has_text:
-            items.append(self._handle_text_content(event))
-        if tool_calls:
-            seen_indices = set() if len(tool_calls) > 1 else None
-            for tool_call in tool_calls:
-                items.append(self._handle_tool_call(tool_call, seen_indices))
-        return self._emit_stream_items(items)
-
-    def _handle_usage(self, event: OpenAIEvent) -> None:
-        """Handle usage statistics from OpenAI events.
-
-        Output rule of thumb: every "billed-as-output" token (visible
-        completion + OpenAI o-series reasoning + Gemini hidden thinking) is
-        collapsed into a single `output_text_tokens` bucket — they are all
-        billed at the output rate and Gemini's hidden thinking is **not**
-        in `completion_tokens` (only visible via `total_tokens`). We
-        compute `output = total_tokens - prompt_tokens` after the input
-        side has been split out, falling back to `completion_tokens` when
-        `total_tokens` is missing/inconsistent.
-        """
-        run_context = get_run_context()
-        # A usage-only tail may omit the model. The router already knows it,
-        # including the resolved provider for timbal/auto.
-        billing_id = get_billing_id() or event.model
-        openai_usage = event.usage
-        raw_input = int(openai_usage.prompt_tokens)
-        raw_output = int(openai_usage.completion_tokens)
-        total_tokens = int(getattr(openai_usage, "total_tokens", 0) or 0)
-        # Long-context tier is decided on the raw prompt size (cache hits included)
-        # and applies to every token bucket of this request.
-        tier = _usage_tier_suffix(billing_id, raw_input, getattr(event, "service_tier", None))
-
-        input_tokens = raw_input
-        input_tokens_details = getattr(openai_usage, "prompt_tokens_details", None)
-        input_cached_tokens = _bounded_usage_detail(input_tokens_details, "cached_tokens", input_tokens)
-        if input_cached_tokens:
-            input_tokens -= input_cached_tokens
-            run_context.update_usage(f"{billing_id}:input_cached_tokens{tier}", input_cached_tokens)
-        input_cache_write_tokens = min(_cache_write_tokens(billing_id, input_tokens_details), max(input_tokens, 0))
-        if input_cache_write_tokens:
-            input_tokens -= input_cache_write_tokens
-            run_context.update_usage(f"{billing_id}:input_cache_write_tokens{tier}", input_cache_write_tokens)
-        input_audio_tokens = _bounded_usage_detail(input_tokens_details, "audio_tokens", input_tokens)
-        if input_audio_tokens:
-            input_tokens -= input_audio_tokens
-            run_context.update_usage(f"{billing_id}:input_audio_tokens", input_audio_tokens)
-        run_context.update_usage(f"{billing_id}:input_text_tokens{tier}", input_tokens)
-
-        # Total-derived output: visible completion + OpenAI o-series
-        # reasoning (already inside completion_tokens) + Gemini hidden
-        # thinking (only visible via total_tokens). max() with raw_output
-        # is a safety net for providers that report total_tokens
-        # inconsistently.
-        output_tokens = max(total_tokens - raw_input, raw_output) if total_tokens > 0 else raw_output
-        self._output_tokens += output_tokens
-        output_audio_tokens = _bounded_usage_detail(getattr(openai_usage, "completion_tokens_details", None), "audio_tokens", output_tokens)
-        if output_audio_tokens:
-            output_tokens -= output_audio_tokens
-            run_context.update_usage(f"{billing_id}:output_audio_tokens", output_audio_tokens)
-        run_context.update_usage(f"{billing_id}:output_text_tokens{tier}", output_tokens)
-
-    def _handle_tool_call(
-        self, tool_call: Any, seen_indices: set[int] | None
-    ) -> TimbalToolUse | TimbalToolUseDelta | None:
-        """Route each fragment by index, even when a chunk updates several calls."""
-        if self._active_tools is None:
-            self._active_tools = {}
-        index = getattr(tool_call, "index", None)
-        call_id = getattr(tool_call, "id", None)
-        if index is None:
-            # Compatible providers sometimes omit the index on single calls.
-            # Never guess where anonymous arguments belong in a parallel batch.
-            if seen_indices is not None or len(self._active_tools) > 1:
-                matches = [i for i, t in self._active_tools.items() if call_id and t["id"] == call_id]
-                if len(matches) != 1:
-                    raise ValueError("Ambiguous tool call fragment without an index")
-                index = matches[0]
-            else:
-                index = next(iter(self._active_tools), 0)
-
-        if seen_indices is not None:
-            if index in seen_indices:
-                raise ValueError("Duplicate tool call index in one Chat Completions chunk")
-            seen_indices.add(index)
-
-        call = self._active_tools.get(index)
-        if call is None or (call_id and call["id"] and call_id != call["id"]):
-            # A displaced header with no arguments would execute using tool defaults.
-            if call is not None and not call["input"].strip():
-                raise ValueError("Tool call index reused before arguments arrived")
-            call = {"type": "tool_use", "id": "", "name": "", "input": ""}
-            self._active_tools[index] = call
-            self._tool_calls.append(call)
-
-        # Fireworks/Kimi can send the id and name separately or repeat the id.
-        started = bool(call["id"] and call["name"])
-        fn = getattr(tool_call, "function", None)
-        if call_id:
-            call["id"] = call_id
-        if name := getattr(fn, "name", None):
-            call["name"] = name
-        args = getattr(fn, "arguments", None)
-        if args is not None:
-            call["input"] += args
-        extra = getattr(tool_call, "extra_content", None)
-        if extra and extra.get("google"):
-            call["thought_signature"] = extra["google"].get("thought_signature")
-
-        if not started and call["id"] and call["name"]:
-            self._content_blocks.add(call["id"])
-            return TimbalToolUse(id=call["id"], name=call["name"], input=call["input"], is_server_tool_use=False)
-        if started and args is not None:
-            return TimbalToolUseDelta(id=call["id"], input_delta=args)
-        return None
-
-    def _handle_reasoning_content(self, reasoning_chunk: str) -> TimbalThinking | TimbalThinkingDelta:
-        """Handle ``delta.reasoning_content`` from OpenAI-compatible reasoning models."""
-        self._thinking += reasoning_chunk
-        if not self._thinking_block_started:
-            self._thinking_block_started = True
-            self._content_blocks.add(self.THINKING_BLOCK_ID)
-            return TimbalThinking(
-                id=self.THINKING_BLOCK_ID,
-                thinking=reasoning_chunk,
-            )
-        return TimbalThinkingDelta(
-            id=self.THINKING_BLOCK_ID,
-            thinking_delta=reasoning_chunk,
-        )
-
-    def _handle_text_content(self, event: OpenAIEvent) -> TimbalText | TimbalTextDelta:
-        """Handle text content from OpenAI events."""
-        text_chunk = event.choices[0].delta.content
-        # Handle citations if present
-        if hasattr(event, "citations"):
-            self.citations = event.citations
-        self._content += text_chunk
-
-        if not self._text_block_started:
-            self._text_block_started = True
-            self._content_blocks.add(self.TEXT_BLOCK_ID)
-            return TimbalText(
-                id=self.TEXT_BLOCK_ID,
-                text=text_chunk,
-            )
-        else:
-            return TimbalTextDelta(
-                id=self.TEXT_BLOCK_ID,
-                text_delta=text_chunk,
-            )
-
-    @override
-    def result(self) -> Message:
-        """Returns structured OpenAI response."""
-        # Write usage once from the last chunk that carried it.
-        if self._pending_usage is not None:
-            self._handle_usage(self._pending_usage)
-
-        span = get_run_context().current_span()
-        # finish_reason-only chunks never set _first_token — keep metrics defined.
-        first = self._first_token if self._first_token is not None else time.perf_counter()
-        ttft = first - self._start
-        span.metadata["ttft"] = ttft
-        elapsed = time.perf_counter() - first
-        tps = self._output_tokens / elapsed if elapsed > 0 else 0.0
-        span.metadata["tps"] = tps
-
-        content: list[Any] = []
-        if self._thinking:
-            content.append({"type": "thinking", "thinking": self._thinking})
-        if self._content:
-            content.append(self._content)
-
-        for call in self._tool_calls:
-            # Empty input normally means a no-argument call. At a token limit
-            # it may just be the header of a call whose arguments never arrived.
-            if self._stop_reason in ("length", "content_filter") and not call["input"].strip():
-                raise ValueError("Chat Completions stopped before the tool arguments arrived")
-            if not call["id"] or not call["name"]:
-                if self._stop_reason == "tool_calls":
-                    raise ValueError("Incomplete tool call in Chat Completions stream")
-                continue
-            # Keep Timbal's unique replay ids even if a provider reused one.
-            content.append({**call, "id": uuid7(as_type="hex")})
-
-        return Message.validate({"role": "assistant", "content": content, "stop_reason": self._stop_reason})
-
-
-@register_collector
-class ResponseCollector(BaseCollector):
+class ResponseCollector(CompletionCollector):
     """Collector for OpenAI responses streaming events."""
 
     def __init__(self, start: float, **kwargs: Any):
-        super().__init__(**kwargs)
-        self._start = start
+        super().__init__(start, **kwargs)
         self._first_token: float | None = None
         self._output_tokens: int = 0
         self._stop_reason: str | None = None
+        self._refusals: dict[str, str] = {}
         self.content_blocks: set[str] = set()
         self.content: dict[str, dict[str, Any]] = {}
         # `phase` per message item id (`commentary` / `final_answer`), from the
@@ -447,35 +81,17 @@ class ResponseCollector(BaseCollector):
         # built…"). It is neither streamed nor kept; the real answer comes after
         # the recovered call has actually run.
         self._leak_seen: bool = False
-        # A `.done` that has to flush held text emits two items; see `_emit_stream_items`.
-        self._pending_stream_items: deque[Any] = deque()
 
     @classmethod
     @override
     def can_handle(cls, event: Any) -> bool:
-        return _openai_event(event) and str(getattr(event, "type", "")).startswith("response.")
-
-    def pop_pending_stream_item(self) -> Any | None:
-        if self._pending_stream_items:
-            return self._pending_stream_items.popleft()
-        return None
-
-    async def __anext__(self):
-        pending = self.pop_pending_stream_item()
-        if pending is not None:
-            return pending
-        return await super().__anext__()
-
-    def _emit_stream_items(self, items: list[Any]) -> Any:
-        filtered = [item for item in items if item is not None]
-        if not filtered:
-            return None
-        first, *rest = filtered
-        self._pending_stream_items.extend(rest)
-        return first
+        return isinstance(event, ResponseEvent) or (
+            type(event).__module__.startswith("openai.types.")
+            and str(getattr(event, "type", "")).startswith("response.")
+        )
 
     @override
-    def process(self, event: OpenAIEvent) -> Any:
+    def process(self, event: ResponseEvent) -> Any:
         """Processes OpenAI responses streaming events."""
         # ``response.created`` arrives with the HTTP headers, before the model has
         # produced anything. TTFT is the first visible / reasoning / tool token, as
@@ -489,6 +105,12 @@ class ResponseCollector(BaseCollector):
                 return self._handle_output_item_added(event)
             case "response.content_part.added":
                 return self._handle_content_part_added(event)
+            case "response.content_part.done" if event.part.type == "refusal":
+                return self._refusal(event.item_id, event.part.refusal, final=True)
+            case "response.refusal.delta":
+                return self._refusal(event.item_id, event.delta)
+            case "response.refusal.done":
+                return self._refusal(event.item_id, event.refusal, final=True)
             case "response.output_text.delta":
                 return self._handle_text_delta(event)
             case "response.function_call_arguments.delta":
@@ -513,7 +135,7 @@ class ResponseCollector(BaseCollector):
         # Progress and redundant done notifications carry no additional output.
         return None
 
-    def _handle_created(self, event: OpenAIEvent) -> None:
+    def _handle_created(self, event: ResponseEvent) -> None:
         """Handle created events from OpenAI."""
         self.model = event.response.model
 
@@ -528,7 +150,7 @@ class ResponseCollector(BaseCollector):
             return response_fallback
         return ""
 
-    def _handle_output_item_added(self, event: OpenAIEvent) -> None:
+    def _handle_output_item_added(self, event: ResponseEvent) -> None:
         """Handle output item added events from OpenAI."""
         if getattr(event.item, "type", None) in CustomContent.OPENAI_ITEMS:
             # Hosted tool search and image generation.
@@ -594,7 +216,7 @@ class ResponseCollector(BaseCollector):
         else:
             logger.warning("Unhandled output item added event", response_output_item_added_event=event)
 
-    def _handle_content_part_added(self, event: OpenAIEvent) -> None:
+    def _handle_content_part_added(self, event: ResponseEvent) -> None:
         """Handle content part added events from OpenAI.
 
         The text block is *held* until its first characters show whether it is prose
@@ -602,6 +224,8 @@ class ResponseCollector(BaseCollector):
         released as one ``Text`` carrying what accumulated meanwhile; a leak is never
         streamed — it is recovered as a tool call in ``result()``.
         """
+        if event.part.type == "refusal":
+            return self._refusal(event.item_id, event.part.refusal)
         if event.part.type == "output_text":
             self.content[event.item_id] = {
                 "type": "text",
@@ -614,6 +238,21 @@ class ResponseCollector(BaseCollector):
             return self._release_text_if_decided(event.item_id)
         else:
             logger.warning("Unhandled content part added event", response_content_part_added_event=event)
+
+    def _refusal(self, item_id: str, text: str, *, final: bool = False):
+        # Keep refusals out of the tool-call recovery parser, even if they quote a call.
+        previous = self._refusals.get(item_id, "")
+        if final:
+            if not text.startswith(previous):
+                raise ValueError("Refusal does not match streamed text")
+            text = text.removeprefix(previous)
+        self._refusals[item_id] = previous + text
+        if not text:
+            return None
+        if item_id in self.content_blocks:
+            return TimbalTextDelta(id=item_id, text_delta=text)
+        self.content_blocks.add(item_id)
+        return TimbalText(id=item_id, text=text)
 
     def _release_text_if_decided(self, item_id: str, *, force: bool = False) -> TimbalText | None:
         """Start the stream block for a held text once it is known not to be a leak.
@@ -640,7 +279,7 @@ class ResponseCollector(BaseCollector):
         self.content_blocks.add(item_id)
         return TimbalText(id=item_id, text=entry["text"])
 
-    def _handle_text_delta(self, event: OpenAIEvent) -> None:
+    def _handle_text_delta(self, event: ResponseEvent) -> None:
         """Handle text delta events from OpenAI."""
         entry = self.content[event.item_id]
         entry["text"] += event.delta
@@ -655,11 +294,11 @@ class ResponseCollector(BaseCollector):
             text_delta=event.delta,
         )
 
-    def _handle_output_text_annotation_added(self, event: OpenAIEvent) -> None:
+    def _handle_output_text_annotation_added(self, event: ResponseEvent) -> None:
         """Handle output text annotation added events from OpenAI."""
         self.content[event.item_id]["citations"].append(event.annotation)
 
-    def _handle_function_call_arguments_delta(self, event: OpenAIEvent) -> None:
+    def _handle_function_call_arguments_delta(self, event: ResponseEvent) -> None:
         """Handle function call arguments delta events from OpenAI."""
         self.content[event.item_id]["input"] += event.delta
         content_block_id = event.item_id
@@ -671,7 +310,7 @@ class ResponseCollector(BaseCollector):
             input_delta=event.delta,
         )
 
-    def _reasoning_entry(self, item: OpenAIEvent | None = None, item_id: str | None = None) -> dict[str, Any]:
+    def _reasoning_entry(self, item: ResponseEvent | None = None, item_id: str | None = None) -> dict[str, Any]:
         """The content block for a reasoning item, created on first sight.
 
         Carries the item id and, once `.done` delivers it, the `encrypted_content` the
@@ -689,12 +328,14 @@ class ResponseCollector(BaseCollector):
                 entry["encrypted_content"] = item.encrypted_content
             # The final item carries the complete summary; prefer it over what streamed
             # in (identical when parts streamed, filled in when they did not).
-            summary = "\n\n".join(part.text for part in (getattr(item, "summary", None) or []) if getattr(part, "text", ""))
+            summary = "\n\n".join(
+                part.text for part in (getattr(item, "summary", None) or []) if getattr(part, "text", "")
+            )
             if summary:
                 entry["thinking"] = summary
         return entry
 
-    def _handle_reasoning_summary_part_added(self, event: OpenAIEvent) -> None:
+    def _handle_reasoning_summary_part_added(self, event: ResponseEvent) -> None:
         """Handle reasoning summary part added events from OpenAI."""
         entry = self._reasoning_entry(item_id=event.item_id)
         # Several summary parts make one thinking block; separate them like paragraphs.
@@ -708,7 +349,7 @@ class ResponseCollector(BaseCollector):
             thinking=event.part.text,
         )
 
-    def _handle_reasoning_summary_text_delta(self, event: OpenAIEvent) -> None:
+    def _handle_reasoning_summary_text_delta(self, event: ResponseEvent) -> None:
         """Handle reasoning summary text delta events from OpenAI."""
         self._reasoning_entry(item_id=event.item_id)["thinking"] += event.delta
         content_block_id = event.item_id
@@ -720,7 +361,7 @@ class ResponseCollector(BaseCollector):
             thinking_delta=event.delta,
         )
 
-    def _handle_reasoning_text_delta(self, event: OpenAIEvent) -> None:
+    def _handle_reasoning_text_delta(self, event: ResponseEvent) -> None:
         """Handle raw reasoning text delta events (e.g. from xAI)."""
         self._reasoning_entry(item_id=event.item_id)["thinking"] += event.delta
         content_block_id = event.item_id
@@ -735,7 +376,7 @@ class ResponseCollector(BaseCollector):
             thinking_delta=event.delta,
         )
 
-    def _handle_output_item_done(self, event: OpenAIEvent) -> None:
+    def _handle_output_item_done(self, event: ResponseEvent) -> None:
         """Handle output item done events from OpenAI."""
         if getattr(event.item, "type", None) in CustomContent.OPENAI_ITEMS:
             # Keep hosted search items for replay and convert a completed picture to a persistable File.
@@ -775,7 +416,13 @@ class ResponseCollector(BaseCollector):
                 if content_block_id in self.content:
                     self.content[content_block_id]["phase"] = phase
             released = None
-            if content_block_id in self.content:
+            if content_block_id not in self.content:
+                # Some gateways send the refusal only on the completed message.
+                for part in getattr(event.item, "content", None) or ():
+                    if part.type == "refusal":
+                        released = self._refusal(content_block_id, part.refusal, final=True)
+                        break
+            else:
                 # A block still held at the end (too short to decide) is prose.
                 released = self._release_text_if_decided(content_block_id, force=True)
             if content_block_id in self.content_blocks:
@@ -809,7 +456,7 @@ class ResponseCollector(BaseCollector):
         else:
             logger.warning("Unhandled output item done event", response_output_item_done_event=event)
 
-    def _handle_completed(self, event: OpenAIEvent) -> None:
+    def _handle_completed(self, event: ResponseEvent) -> None:
         """Handle completed events from OpenAI."""
         # Capture stop reason from the response
         # status can be: 'completed', 'failed', 'in_progress', 'cancelled', 'queued', 'incomplete'
@@ -850,7 +497,9 @@ class ResponseCollector(BaseCollector):
         # into a single bucket via `total - raw_input`.
         output_tokens = max(total_tokens - raw_input, raw_output) if total_tokens > 0 else raw_output
         self._output_tokens += output_tokens
-        output_audio_tokens = _bounded_usage_detail(getattr(usage, "output_tokens_details", None), "audio_tokens", output_tokens)
+        output_audio_tokens = _bounded_usage_detail(
+            getattr(usage, "output_tokens_details", None), "audio_tokens", output_tokens
+        )
         if output_audio_tokens:
             output_tokens -= output_audio_tokens
             run_context.update_usage(f"{billing_id}:output_audio_tokens", output_audio_tokens)
@@ -865,6 +514,10 @@ class ResponseCollector(BaseCollector):
         span.metadata["ttft"] = first - self._start
         elapsed = time.perf_counter() - first
         span.metadata["tps"] = self._output_tokens / elapsed if elapsed > 0 else 0.0
+
+        if self._refusals:
+            refusals = [TextContent(text=text) for text in self._refusals.values()]
+            return Message(role="assistant", content=refusals, stop_reason="refusal")
 
         content = []
         # Leaked tool calls are recovered only when the response produced no structured
@@ -932,8 +585,11 @@ class ResponseCollector(BaseCollector):
                     if prefix:
                         content.append(TextContent(text=prefix, phase=phase))
                     if has_structured_tool_use:
-                        logger.warning("Leaked tool-call text alongside structured tool calls; dropped",
-                                       names=[n for n, _ in calls], text=text[:300])
+                        logger.warning(
+                            "Leaked tool-call text alongside structured tool calls; dropped",
+                            names=[n for n, _ in calls],
+                            text=text[:300],
+                        )
                         continue
                     for name, args in calls:
                         # The model repeats the same call across message items; one run each.
@@ -951,7 +607,9 @@ class ResponseCollector(BaseCollector):
                 # Unreachable
                 raise AssertionError(f"Unknown content block type: {content_block['type']}")
         if recovered:
-            logger.warning("Recovered tool calls from leaked assistant text", count=recovered, model=getattr(self, "model", None))
+            logger.warning(
+                "Recovered tool calls from leaked assistant text", count=recovered, model=getattr(self, "model", None)
+            )
             get_run_context().update_usage("recovered_tool_calls", recovered)
         metadata: dict[str, Any] | None = None
         if leak_recovered_here and not has_structured_tool_use:
@@ -963,10 +621,62 @@ class ResponseCollector(BaseCollector):
                 # and then nothing): nothing to run, nothing to say. The agent loop
                 # re-requests on this flag instead of ending the turn empty.
                 metadata = {"source": "runtime", "kind": LEAKED_TOOL_CALL_UNRECOVERED}
-                logger.warning("Leaked tool call with no recoverable arguments; turn needs a retry",
-                               model=getattr(self, "model", None))
+                logger.warning(
+                    "Leaked tool call with no recoverable arguments; turn needs a retry",
+                    model=getattr(self, "model", None),
+                )
                 get_run_context().update_usage("unrecovered_tool_call_leaks", 1)
 
         if any(isinstance(c, ThinkingContent) and c.encrypted_content for c in content):
             metadata = {**(metadata or {}), "reasoning_model": getattr(self, "model", "")}
         return Message(role="assistant", content=content, stop_reason=self._stop_reason, metadata=metadata)
+
+
+class _Item(WireFields, total=False):
+    type: str
+    id: str
+    call_id: str
+    name: str
+    arguments: str | None
+
+
+class _ResponseChunk(WireFields, total=False):
+    item: _Item
+    type: str
+    item_id: str
+    output_index: int
+    content_index: int
+    sequence_number: int
+    refusal: str
+
+
+_TEXT_DELTAS = {
+    "response.output_text.delta",
+    "response.refusal.delta",
+    "response.reasoning_text.delta",
+    "response.reasoning_summary_text.delta",
+    "response.function_call_arguments.delta",
+}
+
+
+class ResponseEvent(ProviderEvent):
+    __slots__ = ()
+    collector = ResponseCollector
+    decoder = TypeAdapter(_ResponseChunk)
+
+    @classmethod
+    def decode(cls, event, kind):
+        if not kind.startswith("response."):
+            return None, False
+        if kind in _TEXT_DELTAS and (not event.get("item_id") or not isinstance(event.get("delta"), str)):
+            raise ValueError(f"Invalid {kind} fragment")
+        if kind == "response.output_item.added":
+            item = event.get("item", {})
+            if item.get("type") == "function_call" and not all(item.get(k) for k in ("id", "call_id", "name")):
+                raise ValueError("Incomplete function call header")
+        if kind == "response.refusal.done" and (not event.get("item_id") or "refusal" not in event):
+            raise ValueError("Invalid response.refusal.done fragment")
+        if kind == "response.function_call_arguments.done" and not isinstance(event.get("arguments"), str):
+            raise ValueError("Invalid function arguments")
+        event.setdefault("type", kind)
+        return cls(event), kind in ("response.completed", "response.incomplete")

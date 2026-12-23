@@ -19,9 +19,9 @@ def _ensure_sdk_collector_for(event: Any) -> None:
     if _sdk_collectors_loaded.get(root) is False:
         _sdk_collectors_loaded[root] = True
         if root == "anthropic":
-            from .impl import anthropic  # noqa: F811
+            from .impl import messages
         else:
-            from .impl import openai  # noqa: F811
+            from .impl import chat_completions, responses
 
 
 def _ensure_base_collectors_loaded():

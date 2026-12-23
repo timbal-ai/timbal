@@ -26,7 +26,8 @@ Each API module builds the request kwargs once per request and returns a
 ``(create_stream, context_label)`` pair consumed by the router's single retry
 loop, so the split adds zero per-chunk overhead.
 
-Both providers use the pooled HTTPX transport in ``http_transport``.
+The matching modules in collectors.impl validate stream fragments and collect
+the final message. All three APIs use the pooled HTTPX transport in http_transport.
 """
 
 from .clients import _CLIENT_CACHE, _get_client, _resolve_client, warmup_llm_connection

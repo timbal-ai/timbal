@@ -23,8 +23,9 @@ import uvicorn
 from httpx_sse import aconnect_sse
 from pydantic import BaseModel
 from timbal import Agent, FallbackModel, ModelEntry, Tool
-from timbal.collectors.impl.anthropic import AnthropicCollector
-from timbal.collectors.impl.openai import ChatCompletionCollector, ResponseCollector
+from timbal.collectors.impl.chat_completions import ChatCompletionCollector
+from timbal.collectors.impl.messages import MessagesCollector
+from timbal.collectors.impl.responses import ResponseCollector
 from timbal.core.llm import clients
 from timbal.core.llm.prompt_cache import SystemPrompt
 from timbal.core.llm.registry import TIMBAL_OPENAI_API
@@ -456,7 +457,7 @@ def native_tools(probe):
 
 @pytest.fixture
 def upstream(probe, monkeypatch):
-    collector = AnthropicCollector if probe.provider == "anthropic" else ResponseCollector
+    collector = MessagesCollector if probe.provider == "anthropic" else ResponseCollector
     if probe.chat:
         collector = ChatCompletionCollector
     original = collector.process

@@ -5,8 +5,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 from pydantic import BaseModel, SecretStr
 from timbal.core.llm import _PROVIDERS, _get_client, _resolve_client
-from timbal.core.llm.anthropic_http import AnthropicClient
-from timbal.core.llm.openai_http import OpenAIClient
+from timbal.core.llm.http_transport import AnthropicClient, OpenAIClient
 from timbal.errors import APIKeyNotFoundError
 from timbal.state import set_run_context
 from timbal.state.context import RunContext

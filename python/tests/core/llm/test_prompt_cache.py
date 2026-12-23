@@ -10,7 +10,7 @@ import httpx
 import pytest
 from openai.types.chat.chat_completion_chunk import ChatCompletionChunk
 from openai.types.completion_usage import CompletionTokensDetails, CompletionUsage, PromptTokensDetails
-from timbal.collectors.impl.openai import ChatCompletionCollector
+from timbal.collectors.impl.chat_completions import ChatCompletionCollector
 from timbal.core.llm.chat_completions import prepare_chat_completions_request
 from timbal.core.llm.messages import prepare_messages_request
 from timbal.core.llm.prompt_cache import (

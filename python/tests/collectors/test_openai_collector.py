@@ -32,7 +32,8 @@ from openai.types.responses import (
 )
 from openai.types.responses.response_usage import InputTokensDetails, OutputTokensDetails, ResponseUsage
 
-from timbal.collectors.impl.openai import ChatCompletionCollector, ResponseCollector
+from timbal.collectors.impl.chat_completions import ChatCompletionCollector
+from timbal.collectors.impl.responses import ResponseCollector
 from timbal.state import set_billing_id, set_call_id, set_run_context
 from timbal.state.context import RunContext
 from timbal.state.tracing.span import Span

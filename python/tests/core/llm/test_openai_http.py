@@ -6,8 +6,7 @@ import httpx
 import pytest
 from timbal import Agent
 from timbal.core.fallback_model import is_retryable_provider_error
-from timbal.core.llm.http_transport import APIStatusError, RateLimitError
-from timbal.core.llm.openai_http import OpenAIClient
+from timbal.core.llm.http_transport import APIStatusError, OpenAIClient, RateLimitError
 
 HEADERS = {"content-type": "text/event-stream"}
 

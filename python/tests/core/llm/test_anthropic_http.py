@@ -5,7 +5,7 @@ import json
 import httpx
 import pytest
 from timbal import Agent
-from timbal.core.llm.anthropic_http import AnthropicClient
+from timbal.core.llm.http_transport import AnthropicClient
 
 MODEL = "anthropic/claude-haiku-4-5"
 START = (

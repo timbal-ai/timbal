@@ -27,10 +27,10 @@ def decoder(request, monkeypatch):
             return create
 
         monkeypatch.setattr(
-            "timbal.core.llm.openai_http.OpenAIClient", with_transport(pytest.importorskip("openai").AsyncOpenAI)
+            "timbal.core.llm.http_transport.OpenAIClient", with_transport(pytest.importorskip("openai").AsyncOpenAI)
         )
         monkeypatch.setattr(
-            "timbal.core.llm.anthropic_http.AnthropicClient",
+            "timbal.core.llm.http_transport.AnthropicClient",
             with_transport(pytest.importorskip("anthropic").AsyncAnthropic),
         )
 
@@ -499,3 +499,138 @@ async def test_tool_at_limit(wire, monkeypatch, api, state):
         assert ran == []
         assert len(requests) == 1
         assert result.status.code == "error"
+
+
+@pytest.mark.usefixtures("decoder")
+@pytest.mark.parametrize("api,done_only", [("responses", False), ("responses", True), ("chat_completions", False)])
+async def test_refusal_is_streamed_once_and_retained(wire, monkeypatch, api, done_only):
+    from timbal.types.events.delta import Text, TextDelta
+
+    monkeypatch.setattr("timbal.core.llm.router.TIMBAL_OPENAI_API", api)
+    calls, replies = wire
+    chunks = ["I can’t ", "do that."]
+    refusal = "".join(chunks)
+    if api == "responses":
+        created, added, part, done, completed = response_events("")
+        part["part"] = {"type": "refusal", "refusal": ""}
+        done["item"]["content"] = [{"type": "refusal", "refusal": refusal}]
+        ids = {"item_id": "msg_a", "output_index": 0, "content_index": 0}
+        deltas = (
+            []
+            if done_only
+            else [
+                part,
+                *({"type": "response.refusal.delta", **ids, "delta": chunk} for chunk in chunks),
+                {"type": "response.refusal.done", **ids, "refusal": refusal},
+                {"type": "response.content_part.done", **ids, "part": done["item"]["content"][0]},
+            ]
+        )
+        replies.append(stream(created, added, *deltas, done, completed))
+    else:
+        replies.append(stream(*(chat({"refusal": chunk}) for chunk in chunks), chat({}, "stop"), "[DONE]"))
+
+    agent = Agent(name="probe", model=OPENAI, tracing_provider=None)
+    events = [e async for e in agent(prompt="say hello")]
+    result = events[-1]
+    assert result.status.code == "success", result.error
+    assert result.output.collect_text() == refusal
+    assert result.output.stop_reason == "refusal"
+    parts = [e.item for e in events if e.type == "DELTA" and isinstance(e.item, (Text, TextDelta))]
+    assert "".join(item.text if isinstance(item, Text) else item.text_delta for item in parts) == refusal
+    assert len(calls) == 1
+
+
+@pytest.mark.usefixtures("decoder")
+async def test_redacted_thinking_reaches_next_request_in_order(wire):
+    requests, replies = wire
+    opaque = {"type": "redacted_thinking", "data": "opaque+/=="}
+    start, tool, args, stop, delta, end = limited_messages('{"city":"Paris"}')
+    delta["delta"]["stop_reason"] = "tool_use"
+    replies.extend(
+        [
+            stream(
+                start,
+                {"type": "content_block_start", "index": 0, "content_block": opaque},
+                {"type": "content_block_stop", "index": 0},
+                *({**event, "index": 1} for event in (tool, args, stop)),
+                delta,
+                end,
+            ),
+            stream(*message_events("ok")),
+        ]
+    )
+
+    def lookup(city: str) -> str:
+        """Return the requested city."""
+        return city
+
+    agent = Agent(name="probe", model=ANTHROPIC, max_tokens=64, tools=[lookup], tracing_provider=None)
+    events = [e async for e in agent(prompt="check")]
+    assert events[-1].status.code == "success", events[-1].error
+    assert all(opaque["data"] not in str(e.item) for e in events if e.type == "DELTA")
+    blocks = json.loads(requests[1].content)["messages"][-2]["content"]
+    assert blocks[0] == opaque
+    assert blocks[1]["type"] == "tool_use"
+
+
+def test_redacted_thinking_only_replays_to_messages():
+    from timbal.types.content.custom import CustomContent
+    from timbal.types.message import Message
+
+    block = {"type": "redacted_thinking", "data": "opaque+/==", "future_field": "keep"}
+    msg = Message(role="assistant", content=[CustomContent(value=block)])
+    assert msg.to_anthropic_input()["content"] == [block]
+    assert msg.to_openai_chat_completions_input() is None
+    assert msg.to_openai_responses_input() == []
+
+
+@pytest.mark.parametrize(
+    "model,api,invalid",
+    [
+        (OPENAI, "chat_completions", {"choices": [{}]}),
+        (OPENAI, "chat_completions", chat({"content": 23})),
+        (OPENAI, "chat_completions", chat({"tool_calls": [{"index": "0"}]})),
+        (OPENAI, "chat_completions", chat({"tool_calls": [{"function": {"arguments": {}}}]})),
+        (OPENAI, "responses", {"type": "response.output_text.delta", "item_id": "m"}),
+        (OPENAI, "responses", {"type": "response.refusal.delta", "item_id": "m", "delta": 1}),
+        (OPENAI, "responses", {"type": "response.function_call_arguments.delta", "delta": "{}"}),
+        (OPENAI, "responses", {"type": "response.output_item.added", "item": {"type": "function_call", "id": "i"}}),
+        (
+            ANTHROPIC,
+            "messages",
+            {"type": "content_block_delta", "index": "0", "delta": {"type": "text_delta", "text": "x"}},
+        ),
+        (ANTHROPIC, "messages", {"type": "content_block_delta", "index": 0, "delta": {"type": "input_json_delta"}}),
+        (
+            ANTHROPIC,
+            "messages",
+            {"type": "content_block_start", "index": 0, "content_block": {"type": "redacted_thinking"}},
+        ),
+    ],
+)
+async def test_invalid_fragment_rejected_before_yield(wire, model, api, invalid):
+    from timbal.core.llm import _PROVIDERS, _resolve_client
+
+    requests, replies = wire
+    replies.append(stream(invalid))
+    provider = model.split("/")[0]
+    client, _ = _resolve_client(provider, _PROVIDERS[provider], "test", None, None)
+    endpoint = client.chat.completions if api == "chat_completions" else getattr(client, api)
+    with pytest.raises(ValueError):
+        await anext(await endpoint.create(stream=True))
+    assert len(requests) == 1
+
+
+async def test_unknown_fields_preserved_without_changing_collector(wire):
+    from timbal.collectors import get_collector_registry
+    from timbal.collectors.impl.responses import ResponseCollector
+    from timbal.core.llm import _PROVIDERS, _resolve_client
+
+    _, replies = wire
+    extra = {"future": [{"nested": "preserved"}]}
+    event = {"type": "response.completed", "choices": [], "response": extra}
+    replies.append(stream(event))
+    client, _ = _resolve_client("openai", _PROVIDERS["openai"], "test", None, None)
+    events = [e async for e in await client.responses.create(stream=True)]
+    assert events == [event]
+    assert get_collector_registry().get_collector_type(events[0]) is ResponseCollector

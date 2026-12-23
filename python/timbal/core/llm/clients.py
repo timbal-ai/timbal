@@ -131,12 +131,10 @@ def _client_key(
         raise APIKeyNotFoundError(f"{config.env_key} not found.")
 
     # Lazy transport import: after the first call this is a sys.modules lookup (~1µs).
+    from .http_transport import AnthropicClient, OpenAIClient
+
     if config.client_type == "anthropic":
-        from .anthropic_http import AnthropicClient
-
         return (AnthropicClient, api_key, base_url, "anthropic", platform_proxy), base_url
-    from .openai_http import OpenAIClient
-
     return (OpenAIClient, api_key, base_url or config.default_base_url, provider, platform_proxy), base_url
 
 

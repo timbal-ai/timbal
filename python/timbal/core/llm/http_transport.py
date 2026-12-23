@@ -1,7 +1,7 @@
 """Streaming LLM transport. Timbal's retry loop owns retries."""
 
 import asyncio
-import json
+import os
 import ssl
 import time
 from collections.abc import AsyncIterator
@@ -74,18 +74,10 @@ async def _open_stream(http: httpx.AsyncClient, path: str, **kwargs: Any) -> Asy
 
 
 class StreamingEndpoint:
-    event_type: type[ProviderEvent]
-    # Chat Completions may send a final usage chunk after finish_reason.
-    read_after_finish = False
-
-    def decode(self, event: ProviderEvent, kind: str) -> tuple[ProviderEvent | None, bool]:
-        """Return the event to forward (if any) and whether a terminal marker was seen."""
-        raise NotImplementedError
-
-    def __init__(self, client: "ProviderClient", path: str):
+    def __init__(self, client: "ProviderClient", path: str, event_type: type[ProviderEvent]):
         self.client = client
         self.path = path
-        self._decoder = json.JSONDecoder(object_hook=self.event_type)
+        self.event_type = event_type
 
     async def create(
         self,
@@ -126,12 +118,10 @@ class StreamingEndpoint:
                 async for message in messages:
                     if not message.data or message.event == "ping":
                         continue
-                    if self.read_after_finish and message.data.strip() == "[DONE]":
+                    if self.event_type.read_after_finish and message.data.strip() == "[DONE]":
                         finished = True
                         break
-                    event = self._decoder.decode(message.data)
-                    if not isinstance(event, ProviderEvent):
-                        raise ValueError("Expected a JSON object in the provider stream")
+                    event = self.event_type.decoder.validate_json(message.data)
                     kind = event.get("type", message.event)
                     if (
                         event.get("error")
@@ -141,12 +131,12 @@ class StreamingEndpoint:
                         error = event.get("error") or (event.get("response") or {}).get("error") or event
                         detail = error.get("message") if isinstance(error, dict) else str(error)
                         raise RuntimeError(f"Provider stream failed: {detail or kind}")
-                    event, terminal = self.decode(event, kind)
+                    event, terminal = self.event_type.decode(event, kind)
                     finished |= terminal
                     if event is not None:
                         emitted = True
                         yield event
-                    if terminal and not self.read_after_finish:
+                    if terminal and not self.event_type.read_after_finish:
                         break
                 if finished:
                     # Bound the EOF wait but respect httpcore's AnyIO shield while
@@ -256,3 +246,48 @@ class ProviderClient:
 
     async def close(self):
         await asyncio.gather(*(pool.http.aclose() for pool in self._pools))
+
+
+class OpenAIClient(ProviderClient):
+    def __init__(
+        self,
+        *,
+        api_key: str,
+        default_headers: dict[str, str],
+        base_url: str | None = None,
+        verify: ssl.SSLContext | None = None,
+    ):
+        authorization = api_key if api_key.startswith("Bearer ") else f"Bearer {api_key}"
+        headers = {"Authorization": authorization, **default_headers}
+        if default_headers.get("x-provider") == "openai":
+            for env, name in (("OPENAI_ORG_ID", "OpenAI-Organization"), ("OPENAI_PROJECT_ID", "OpenAI-Project")):
+                if value := os.getenv(env):
+                    headers[name] = value
+        super().__init__(
+            api_key, base_url or os.getenv("OPENAI_BASE_URL") or "https://api.openai.com/v1", headers, verify=verify
+        )
+        from ...collectors.impl.chat_completions import ChatCompletionEvent
+        from ...collectors.impl.responses import ResponseEvent
+
+        self.responses = StreamingEndpoint(self, "responses", ResponseEvent)
+        self.chat = SimpleNamespace(completions=StreamingEndpoint(self, "chat/completions", ChatCompletionEvent))
+
+
+class AnthropicClient(ProviderClient):
+    models_path = "v1/models"
+
+    def __init__(
+        self,
+        *,
+        api_key: str,
+        default_headers: dict[str, str],
+        base_url: str | None = None,
+        verify: ssl.SSLContext | None = None,
+    ):
+        headers = {"x-api-key": api_key, "anthropic-version": "2023-06-01", **default_headers}
+        super().__init__(
+            api_key, base_url or os.getenv("ANTHROPIC_BASE_URL") or "https://api.anthropic.com", headers, verify=verify
+        )
+        from ...collectors.impl.messages import MessageEvent
+
+        self.messages = StreamingEndpoint(self, "v1/messages", MessageEvent)

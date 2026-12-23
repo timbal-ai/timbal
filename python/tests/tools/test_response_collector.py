@@ -15,7 +15,7 @@ from openai.types.responses import (
     ResponseReasoningTextDoneEvent,
 )
 
-from timbal.collectors.impl.openai import ResponseCollector
+from timbal.collectors.impl.responses import ResponseCollector
 from timbal.types.events.delta import (
     ContentBlockStop as TimbalContentBlockStop,
 )
@@ -129,8 +129,8 @@ class TestCustomToolCallEvents:
         result = collector.process(event)
         assert result is None
 
-    @patch("timbal.collectors.impl.openai.get_billing_id", return_value=None)
-    @patch("timbal.collectors.impl.openai.get_run_context")
+    @patch("timbal.collectors.impl.responses.get_billing_id", return_value=None)
+    @patch("timbal.collectors.impl.responses.get_run_context")
     def test_output_item_done_tracks_usage(self, mock_ctx, _billing, collector):
         # Register the content block first.
         collector.content_blocks.add("ctc_xs_call_1")
@@ -150,7 +150,7 @@ class TestCustomToolCallEvents:
 class TestIncompleteEvent:
     """Test handling of ResponseIncompleteEvent (e.g. max_output_tokens)."""
 
-    @patch("timbal.collectors.impl.openai.get_run_context")
+    @patch("timbal.collectors.impl.responses.get_run_context")
     def test_incomplete_sets_stop_reason(self, mock_ctx, collector):
         mock_response = MagicMock()
         mock_response.status = "incomplete"
