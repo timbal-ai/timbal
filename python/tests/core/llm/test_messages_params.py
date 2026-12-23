@@ -43,6 +43,7 @@ async def test_image_only_assistant_turn_is_skipped_on_provider_switch():
 
 
 @pytest.mark.parametrize("model_name", [
+    "claude-sonnet-5-6", "claude-opus-5-6",
     "claude-haiku-5-5", "claude-sonnet-5-5", "claude-sonnet-5", "claude-opus-5-5", "claude-opus-5",
     "claude-opus-4-8", "claude-opus-4-7", "claude-fable-5-2", "claude-fable-5-1", "claude-fable-5", "claude-mythos-5-2",
 ])

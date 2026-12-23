@@ -1692,6 +1692,58 @@ class TestResponseCollectorHandleCompleted:
 class TestResponseCollectorPricingTiers:
     """Cache-write accounting and long-context repricing on the Responses path."""
 
+    @pytest.mark.parametrize("tokens, suffix", [(272_000, "_fast"), (272_001, "_long_context_fast")])
+    def test_astra_63_mixed_cache_lifetimes_and_audio(self, tokens, suffix):
+        model = "openai/gpt-6.3-astra"
+        usage = self._run(
+            model, input_tokens=tokens, output_tokens=10, cached=4_000, cache_write=7_000,
+            cache_write_details={"ttl_30m_tokens": 3_000, "ttl_12h_tokens": 4_000},
+            audio=1_200, service_tier="fast",
+        )
+        assert usage == {
+            f"{model}:input_text_tokens{suffix}": tokens - 12_200,
+            f"{model}:input_audio_tokens{suffix}": 1_200,
+            f"{model}:input_cached_tokens{suffix}": 4_000,
+            f"{model}:input_cache_write_tokens{suffix}": 3_000,
+            f"{model}:input_cache_write_tokens_12h{suffix}": 4_000,
+            f"{model}:output_text_tokens{suffix}": 10,
+        }
+
+    @pytest.mark.parametrize(
+        "breakdown",
+        [
+            None,
+            {"ttl_12h_tokens": 30},
+            {"ttl_30m_tokens": -1, "ttl_12h_tokens": 31},
+            {"ttl_30m_tokens": 10, "ttl_12h_tokens": 30},
+        ],
+    )
+    def test_astra_63_missing_or_inconsistent_breakdown_uses_default_write_rate(self, breakdown):
+        model = "openai/gpt-6.3-astra"
+        usage = self._run(model, input_tokens=100, output_tokens=5, cache_write=30, cache_write_details=breakdown)
+        assert usage == {
+            f"{model}:input_text_tokens": 70,
+            f"{model}:input_cache_write_tokens": 30,
+            f"{model}:output_text_tokens": 5,
+        }
+
+    @pytest.mark.parametrize("has_12h_rate, suffix", [(True, "_12h"), (False, "")])
+    def test_extended_writes_only_split_when_priced(self, monkeypatch, has_12h_rate, suffix):
+        from timbal.core.models import _catalog_entry
+
+        model = "openai/gpt-6.3-astra"
+        if not has_12h_rate:
+            monkeypatch.delitem(_catalog_entry(model), "cache_write_12h_price")
+        usage = self._run(
+            model, input_tokens=100, output_tokens=5, cache_write=30,
+            cache_write_details={"ttl_30m_tokens": 0, "ttl_12h_tokens": 30},
+        )
+        assert usage == {
+            f"{model}:input_text_tokens": 70,
+            f"{model}:input_cache_write_tokens{suffix}": 30,
+            f"{model}:output_text_tokens": 5,
+        }
+
     @pytest.mark.parametrize("prompt_tokens,suffix", [(199_999, ""), (200_000, "_long_context"), (200_001, "_long_context")])
     def test_grok_47_cache_hits_count_toward_long_context(self, prompt_tokens, suffix):
         usage = self._run("xai/grok-4.7", input_tokens=prompt_tokens, output_tokens=10, cached=50_000)
@@ -1726,6 +1778,8 @@ class TestResponseCollectorPricingTiers:
         output_tokens: int,
         cached: int = 0,
         cache_write: object = 0,
+        cache_write_details: dict | None = None,
+        audio: int = 0,
         service_tier: str | None = None,
     ):
         api_model = billing_id.split("/", 1)[1]
@@ -1750,7 +1804,10 @@ class TestResponseCollectorPricingTiers:
             output_tokens=output_tokens,
             total_tokens=input_tokens + output_tokens,
             # cache_write_tokens is a pydantic extra — the SDK does not declare it yet.
-            input_tokens_details=InputTokensDetails(cached_tokens=cached, cache_write_tokens=cache_write),
+            input_tokens_details=InputTokensDetails(
+                cached_tokens=cached, cache_write_tokens=cache_write,
+                cache_write_tokens_details=cache_write_details, audio_tokens=audio,
+            ),
             output_tokens_details=OutputTokensDetails(reasoning_tokens=0),
         )
         completed = _make_response(model=api_model, status="completed").model_copy(

@@ -9,6 +9,9 @@ from timbal.state import set_run_context
 from timbal.state.context import RunContext
 
 NEW_MODEL_IDS = [
+    "openai/gpt-6.3-astra",
+    "anthropic/claude-opus-5-6",
+    "anthropic/claude-sonnet-5-6",
     "google/gemini-4-argon",
     "anthropic/claude-haiku-5-5",
     "anthropic/claude-sonnet-5-5",

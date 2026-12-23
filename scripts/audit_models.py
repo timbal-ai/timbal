@@ -214,7 +214,10 @@ def _check_effort_fields(m: dict) -> list[str]:
     return errors
 
 
-_PRICE_FIELDS = ("input_price", "output_price", "cached_input_price", "cache_write_price", "cache_write_1h_price")
+_OPTIONAL_PRICE_FIELDS = (
+    "audio_input_price", "cached_input_price", "cache_write_price", "cache_write_1h_price", "cache_write_12h_price",
+)
+_PRICE_FIELDS = ("input_price", "output_price", *_OPTIONAL_PRICE_FIELDS)
 
 
 def _check_pricing_fields(m: dict) -> list[str]:
@@ -259,14 +262,10 @@ def _check_pricing_fields(m: dict) -> list[str]:
     for field in ("input_price", "output_price"):
         if long_context.get(field) is None:
             errors.append(f"long_context.{field} is required on {mid}")
-    # Collectors split cache writes into their own unit whenever the base tier prices them,
-    # and that unit carries the tier suffix over the threshold — so the long tier must price it too.
-    if m.get("cache_write_price") is not None and long_context.get("cache_write_price") is None:
-        errors.append(f"long_context.cache_write_price is required on {mid} because cache_write_price is set")
-    if m.get("cached_input_price") is not None and long_context.get("cached_input_price") is None:
-        errors.append(f"long_context.cached_input_price is required on {mid} because cached_input_price is set")
-    if m.get("cache_write_1h_price") is not None and long_context.get("cache_write_1h_price") is None:
-        errors.append(f"long_context.cache_write_1h_price is required on {mid} because cache_write_1h_price is set")
+    # Each priced input unit also needs a rate above the threshold.
+    for field in _OPTIONAL_PRICE_FIELDS:
+        if m.get(field) is not None and long_context.get(field) is None:
+            errors.append(f"long_context.{field} is required on {mid} because {field} is set")
     for field in _PRICE_FIELDS:
         value = long_context.get(field)
         if value is not None and (not isinstance(value, (int, float)) or value < 0):

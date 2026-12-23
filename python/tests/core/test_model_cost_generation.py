@@ -54,6 +54,30 @@ def test_sol_61_costs_include_cache_and_combined_tiers(tmp_path):
     assert "web_search_requests" not in rates
 
 
+def test_astra_63_streaming_prices(tmp_path):
+    dest = tmp_path / "costs.sql"
+    costs.main(output_path=dest, provider_filter="openai")
+    model = "openai/gpt-6.3-astra"
+    rates = _rates(dest.read_text(encoding="utf-8"), model)
+    expected = {}
+    for context, prices in [("", (8, 40, 0.4, 10, 20)), ("_long_context", (16, 60, 0.8, 20, 40))]:
+        inp, out, read, write_30m, write_12h = prices
+        for tier, multiplier in [("", 1), ("_fast", 2)]:
+            for unit, price in {
+                "input_text_tokens": inp,
+                "input_audio_tokens": inp,
+                "output_text_tokens": out,
+                "input_cached_tokens": read,
+                "input_cache_write_tokens": write_30m,
+                "input_cache_write_tokens_12h": write_12h,
+            }.items():
+                expected[unit + context + tier] = price * multiplier
+    assert rates == pytest.approx(expected)
+    assert service_tier_usage_suffix(model, "ultrafast") == ""
+    assert service_tier_usage_suffix(model, "flex") == ""
+    assert base_usage_metric("input_cache_write_tokens_12h_long_context_fast") == "input_cache_write_tokens"
+
+
 def test_gpt_62_costs_include_cache_and_supported_tiers(tmp_path):
     dest = tmp_path / "costs.sql"
     costs.main(output_path=dest, provider_filter="openai")
@@ -84,6 +108,26 @@ def test_terra_61_costs_include_cache_and_tiers(tmp_path):
             for unit, price in zip(units, expected, strict=True):
                 assert rates[unit + context + tier] == pytest.approx(price * multiplier)
     assert all(not key.endswith("_ultrafast") for key in rates)
+
+
+def test_claude_56_direct_api_prices(tmp_path):
+    dest = tmp_path / "costs.sql"
+    costs.main(output_path=dest, provider_filter="anthropic")
+    sql = dest.read_text(encoding="utf-8")
+    for model, inp, out, read, write_5m, write_1h in [
+        ("anthropic/claude-opus-5-6", 4, 20, 0.2, 5, 8),
+        ("anthropic/claude-sonnet-5-6", 2, 10, 0.1, 2.5, 4),
+    ]:
+        assert _rates(sql, model) == pytest.approx({
+            "input_tokens": inp,
+            "output_tokens": out,
+            "cache_read_input_tokens": read,
+            "cache_creation_input_tokens": write_5m,
+            "ephemeral_5m_input_tokens": write_5m,
+            "ephemeral_1h_input_tokens": write_1h,
+            "web_fetch_requests": 0,
+            "web_search_requests": 10_000,
+        })
 
 
 def test_fable_52_costs_and_fast_tier(tmp_path):

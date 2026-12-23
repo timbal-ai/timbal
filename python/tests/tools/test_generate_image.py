@@ -573,6 +573,7 @@ def test_a_native_picture_is_replayed_to_responses_and_skipped_elsewhere():
 @pytest.mark.parametrize(
     "provider,model,hosted",
     [
+        ("openai", "gpt-6.3-astra", True),
         ("openai", "gpt-6.2-sol", True),
         ("openai", "gpt-5.5-2026-04-23", True),
         ("openai", "o3", False),

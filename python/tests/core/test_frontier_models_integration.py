@@ -19,6 +19,9 @@ from timbal.types.events import OutputEvent
 PROMPT = "Reply with exactly one word: ok"
 
 LIVE_MODELS = [
+    pytest.param("openai/gpt-6.3-astra", "OPENAI_API_KEY", None, id="openai-gpt-6.3-astra"),
+    pytest.param("anthropic/claude-opus-5-6", "ANTHROPIC_API_KEY", None, id="anthropic-claude-opus-5-6"),
+    pytest.param("anthropic/claude-sonnet-5-6", "ANTHROPIC_API_KEY", None, id="anthropic-claude-sonnet-5-6"),
     pytest.param(
         "google/gemini-4-argon", "GEMINI_API_KEY", None, id="google-gemini-4-argon",
     ),
@@ -159,27 +162,38 @@ async def test_frontier_model_llm_router_streams(model: str, env_key: str, fallb
 
 
 @pytest.mark.integration
-async def test_argon_tool_round_trip():
-    """Exercise Google thought-signature preservation across a real tool round trip."""
-    _skip_if_no_key("GEMINI_API_KEY", None)
+@pytest.mark.parametrize(
+    "model,env_key",
+    [
+        ("google/gemini-4-argon", "GEMINI_API_KEY"),
+        ("openai/gpt-6.3-astra", "OPENAI_API_KEY"),
+        ("anthropic/claude-opus-5-6", "ANTHROPIC_API_KEY"),
+        ("anthropic/claude-sonnet-5-6", "ANTHROPIC_API_KEY"),
+    ],
+)
+async def test_frontier_tool_round_trip(model, env_key):
+    """Exercise replay of reasoning and tool results across two real requests."""
+    _skip_if_no_key(env_key, None)
     calls = []
 
     def lookup_code() -> str:
         """Return the verification code required for the answer."""
         calls.append(True)
-        return "argon-round-trip-47"
+        return "round-trip-47"
 
     agent = Agent(
-        name="argon_tools",
-        model="google/gemini-4-argon",
+        name="frontier_tools",
+        model=model,
         max_tokens=32768,
-        model_params={"reasoning_effort": "low"},
+        model_params=(
+            {"output_config": {"effort": "low"}} if model.startswith("anthropic/") else {"reasoning_effort": "low"}
+        ),
         tools=[lookup_code],
     )
     result = await agent(prompt="Call lookup_code and return its exact code.").collect()
     assert result.status.code == "success", result.error
     assert calls, "the model must actually call the tool"
-    assert "argon-round-trip-47" in result.output.collect_text()
+    assert "round-trip-47" in result.output.collect_text()
 
 
 @pytest.mark.integration
