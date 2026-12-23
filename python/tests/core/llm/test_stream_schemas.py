@@ -76,7 +76,7 @@ def test_messages_schema():
 def test_response_items():
     check(variants(AddedPart), handled={"output_text", "refusal"}, ignored={"reasoning_text"})
     check(variants(DonePart), handled={"refusal"}, ignored={"output_text", "reasoning_text"})
-    check(variants(Content), handled={"refusal"}, ignored={"output_text"})
+    check(variants(Content), handled={"refusal", "output_text"})
     check(
         variants(ResponseOutputItem),
         handled={"function_call", "message", "reasoning", "web_search_call", "custom_tool_call"},

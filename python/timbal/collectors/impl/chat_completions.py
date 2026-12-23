@@ -101,7 +101,8 @@ class ChatCompletionCollector(CompletionCollector):
         # writing once in result(), we avoid double-counting.
         if getattr(event, "usage", None):
             self._pending_usage = event
-        if not len(event.choices):
+        # Usage may trail the final choice. Further output cannot start a new tool call.
+        if self._stop_reason is not None or not event.choices:
             return None
         # Capture finish_reason from the choice
         # Possible values: 'stop', 'length', 'tool_calls', 'content_filter', 'function_call'
@@ -227,6 +228,8 @@ class ChatCompletionCollector(CompletionCollector):
         if call_id:
             call["id"] = call_id
         if name := getattr(fn, "name", None):
+            if call["name"] and call["name"] != name:
+                raise ValueError("Conflicting names for the same Chat Completions tool call")
             call["name"] = name
         args = getattr(fn, "arguments", None)
         if args is not None:

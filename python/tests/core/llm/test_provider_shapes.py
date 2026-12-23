@@ -107,7 +107,7 @@ def chat_calls(cities, rng):
 
 
 @pytest.mark.usefixtures("decoder")
-@pytest.mark.parametrize("tail", ["clean", "text", "tool", "error", "stall"])
+@pytest.mark.parametrize("tail", ["clean", "text", "tool", "tool_after_finish", "error", "stall"])
 async def test_chat_ends_at_done(wire, monkeypatch, tail):
     monkeypatch.setattr("timbal.core.llm.router.TIMBAL_OPENAI_API", "chat_completions")
     requests, replies = wire
@@ -125,11 +125,14 @@ async def test_chat_ends_at_done(wire, monkeypatch, tail):
                 "choices": [],
                 "usage": {"prompt_tokens": 2, "completion_tokens": 1, "total_tokens": 3},
             }
-            yield stream(chat({"content": "hello"}), chat({}, "stop"), usage, "[DONE]").stream.data
+            yield stream(chat({"content": "hello"}), chat({}, "stop")).stream.data
+            call = {"id": "c0", "index": 0, "function": {"name": "lookup", "arguments": '{"city":"Lima"}'}}
+            if tail == "tool_after_finish":
+                yield stream(chat({"tool_calls": [call]})).stream.data
+            yield stream(usage, "[DONE]").stream.data
             if tail == "text":
                 yield stream(chat({"content": "unexpected"})).stream.data
             elif tail == "tool":
-                call = {"id": "c0", "index": 0, "function": {"name": "lookup", "arguments": '{"city":"Lima"}'}}
                 yield stream(chat({"tool_calls": [call]}), chat({}, "tool_calls"), "[DONE]").stream.data
             elif tail == "error":
                 raise httpx.ReadError("Body interrupted after [DONE]")
@@ -137,6 +140,7 @@ async def test_chat_ends_at_done(wire, monkeypatch, tail):
                 await asyncio.Event().wait()
 
     replies.append(httpx.Response(200, headers={"content-type": "text/event-stream"}, stream=Body()))
+    replies.append(ok_reply("chat_completions"))
     agent = Agent(name="probe", model=OPENAI, tools=[lookup], tracing_provider=None, stream_idle_timeout=0.5)
     async with asyncio.timeout(5):
         result = await agent(prompt="hello", max_retries=0).collect()
@@ -145,6 +149,21 @@ async def test_chat_ends_at_done(wire, monkeypatch, tail):
     assert result.status.code == "success", result.error
     assert result.output.content[0].text == "hello"
     assert result.usage[f"{OPENAI}:output_text_tokens"] == 1
+
+
+def streamed_tool_inputs(events):
+    """Reconstruct the arguments the client saw independently of execution and replay."""
+    fragments = {}
+    for event in events:
+        if event.type != "DELTA":
+            continue
+        item = event.item
+        if isinstance(item, ToolUse):
+            assert item.id not in fragments
+            fragments[item.id] = item.input
+        elif isinstance(item, ToolUseDelta):
+            fragments[item.id] += item.input_delta
+    return {key: json.loads(value) for key, value in fragments.items()}
 
 
 @pytest.mark.usefixtures("decoder")
@@ -174,18 +193,7 @@ async def test_parallel_chat_calls_and_replay(wire, monkeypatch):
         events = [event async for event in agent(prompt="compare", max_retries=0)]
         result = events[-1]
         assert result.status.code == "success", (seed, result.error)
-        # Check the client-visible stream independently from the final tool execution.
-        fragments = {}
-        for event in events:
-            if event.type != "DELTA":
-                continue
-            item = event.item
-            if isinstance(item, ToolUse):
-                assert item.id not in fragments
-                fragments[item.id] = item.input
-            elif isinstance(item, ToolUseDelta):
-                fragments[item.id] += item.input_delta
-        assert {k: json.loads(v)["city"] for k, v in fragments.items()} == {f"c{i}": c for i, c in enumerate(cities)}
+        assert streamed_tool_inputs(events) == {f"c{i}": {"city": city} for i, city in enumerate(cities)}
         assert sorted(ran) == sorted(cities), seed
         assert result.output.content[0].text == "ok"
         assert result.usage["lookup:requests"] == len(cities)
@@ -649,7 +657,7 @@ def limited_messages(args):
         for api in ("chat_completions", "responses", "messages")
         for state in ("missing", "complete", "malformed")
     ]
-    + [("responses", "incomplete_item"), ("responses", "arguments_done")],
+    + [("responses", "incomplete_item"), ("responses", "arguments_done"), ("responses", "reformatted")],
 )
 async def test_tool_at_limit(wire, monkeypatch, api, state):
     monkeypatch.setattr("timbal.core.llm.router.TIMBAL_OPENAI_API", api)
@@ -666,6 +674,17 @@ async def test_tool_at_limit(wire, monkeypatch, api, state):
         first, second = limited_chat(args), (chat({"content": "ok"}), chat({}, "stop"), "[DONE]")
     elif api == "responses":
         first = limited_responses(args, done_only=state == "arguments_done", incomplete=state == "incomplete_item")
+        if state == "reformatted":
+            first = list(first)
+            first.insert(
+                2,
+                {
+                    "type": "response.function_call_arguments.delta",
+                    "item_id": "f",
+                    "output_index": 0,
+                    "delta": json.dumps(json.loads(args)),
+                },
+            )
         second = response_events("ok")
     else:
         first, second = limited_messages(args), message_events("ok")
@@ -673,7 +692,7 @@ async def test_tool_at_limit(wire, monkeypatch, api, state):
     model = ANTHROPIC if api == "messages" else OPENAI
     agent = Agent(name="probe", model=model, max_tokens=128, tracing_provider=None, tools=[lookup])
     result = await agent(prompt="compare", max_retries=2, retry_delay=0).collect()
-    if state in ("complete", "arguments_done"):
+    if state in ("complete", "arguments_done", "reformatted"):
         assert result.status.code == "success", result.error
         assert ran == ["Zürich"]
         assert len(requests) == 2
@@ -681,6 +700,132 @@ async def test_tool_at_limit(wire, monkeypatch, api, state):
         assert ran == []
         assert len(requests) == 1
         assert result.status.code == "error"
+
+
+@pytest.mark.usefixtures("decoder")
+@pytest.mark.parametrize("field", ["chat_name", "name", "call_id", "arguments", "done_name"])
+async def test_conflicting_call_cannot_execute(wire, monkeypatch, field):
+    requests, replies = wire
+    ran = []
+
+    def lookup(city: str = "default") -> str:
+        """Return the requested city."""
+        ran.append(city)
+        return city
+
+    args = '{"city":"Paris"}'
+    if field == "chat_name":
+        monkeypatch.setattr("timbal.core.llm.router.TIMBAL_OPENAI_API", "chat_completions")
+        header = {"index": 0, "id": "c", "type": "function", "function": {"name": "other", "arguments": ""}}
+        update = {**header, "function": {"name": "lookup", "arguments": args}}
+        replies.append(
+            stream(chat({"tool_calls": [header]}), chat({"tool_calls": [update]}), chat({}, "tool_calls"), "[DONE]")
+        )
+    else:
+        monkeypatch.setattr("timbal.core.llm.router.TIMBAL_OPENAI_API", "responses")
+        created, added, done, end = limited_responses(args, done_only=field == "done_name")
+        delta = {"type": "response.function_call_arguments.delta", "item_id": "f", "output_index": 0, "delta": args}
+        if field == "done_name":
+            done["name"] = "other"
+        else:
+            done["item"][field] = '{"city":"Tokyo"}' if field == "arguments" else "other"
+        replies.append(stream(created, added, delta, done, end))
+    replies.append(ok_reply("chat_completions" if field == "chat_name" else "responses"))
+    agent = Agent(name="probe", model=OPENAI, tools=[lookup], tracing_provider=None)
+    result = await agent(prompt="check", max_retries=2, retry_delay=0).collect()
+    assert ran == []
+    assert result.status.code == "error"
+    assert len(requests) == 1
+
+
+@pytest.mark.usefixtures("decoder")
+@pytest.mark.parametrize("inline", [False, True])
+async def test_messages_tool_inputs_match_their_blocks(wire, inline):
+    requests, replies = wire
+    ran = []
+
+    def lookup(city: str = "default") -> str:
+        """Return the requested city."""
+        ran.append(city)
+        return city
+
+    start, tool, args, stop, delta, end = limited_messages('{"city":"Paris"}')
+    delta["delta"]["stop_reason"] = "tool_use"
+    if inline:
+        tool["content_block"]["input"] = {"city": "Paris"}
+        blocks = [tool, stop]
+    else:
+        other = {**tool, "index": 1, "content_block": {**tool["content_block"], "id": "c2"}}
+        second = {**args, "index": 1, "delta": {**args["delta"], "partial_json": '{"city":"Tokyo"}'}}
+        blocks = [tool, other, args, stop, second, {**stop, "index": 1}]
+    replies.extend([stream(start, *blocks, delta, end), stream(*message_events("ok"))])
+    agent = Agent(name="probe", model=ANTHROPIC, max_tokens=64, tools=[lookup], tracing_provider=None)
+    events = [e async for e in agent(prompt="check", max_retries=0)]
+    expected = ["Paris"] if inline else ["Paris", "Tokyo"]
+    assert events[-1].status.code == "success", events[-1].error
+    assert sorted(ran) == expected
+    assert streamed_tool_inputs(events) == {f"m-{i}": {"city": city} for i, city in enumerate(expected)}
+    messages = json.loads(requests[1].content)["messages"]
+    calls = next(m["content"] for m in messages if m["role"] == "assistant")
+    assert [call["input"]["city"] for call in calls] == expected
+
+
+@pytest.mark.usefixtures("decoder")
+@pytest.mark.parametrize("missing", [False, True])
+async def test_responses_optional_completion_metadata(wire, monkeypatch, missing):
+    monkeypatch.setattr("timbal.core.llm.router.TIMBAL_OPENAI_API", "responses")
+    requests, replies = wire
+    events = list(response_events("answer"))
+    response = events[-1]["response"]
+    for key in ("usage", "status"):
+        if missing:
+            del response[key]
+        else:
+            response[key] = None
+    replies.append(stream(*events))
+    agent = Agent(name="probe", model=OPENAI, tracing_provider=None)
+    result = await agent(prompt="check", max_retries=0).collect()
+    assert result.status.code == "success", result.error
+    assert result.output.collect_text() == "answer"
+    assert result.output.stop_reason == "completed"
+    assert not any(key.startswith(OPENAI) for key in result.usage)
+    assert len(requests) == 1
+
+
+@pytest.mark.usefixtures("decoder")
+@pytest.mark.parametrize("delivery", ["multipart", "item_only", "empty_part"])
+async def test_responses_preserves_all_text_once(wire, monkeypatch, delivery):
+    from timbal.types.events.delta import Text, TextDelta
+
+    monkeypatch.setattr("timbal.core.llm.router.TIMBAL_OPENAI_API", "responses")
+    requests, replies = wire
+    created, added, part, done, completed = response_events("")
+    parts = ["Hello ", "world"]
+    done["item"]["content"] = [{**part["part"], "text": text} for text in parts]
+    middle = []
+    if delivery == "multipart":
+        for index, text in enumerate(parts):
+            middle.append({**part, "content_index": index})
+            middle.append(
+                {
+                    "type": "response.output_text.delta",
+                    "item_id": "msg_a",
+                    "output_index": 0,
+                    "content_index": index,
+                    "delta": text,
+                }
+            )
+    elif delivery == "empty_part":
+        middle.append(part)
+    replies.append(stream(created, added, *middle, done, completed))
+    agent = Agent(name="probe", model=OPENAI, tracing_provider=None)
+    events = [e async for e in agent(prompt="check", max_retries=0)]
+    assert events[-1].status.code == "success", events[-1].error
+    assert events[-1].output.collect_text() == "Hello world"
+    items = [e.item for e in events if e.type == "DELTA" and isinstance(e.item, (Text, TextDelta))]
+    assert sum(isinstance(item, Text) for item in items) == 1
+    assert "".join(item.text if isinstance(item, Text) else item.text_delta for item in items) == "Hello world"
+    assert len(requests) == 1
 
 
 @pytest.mark.usefixtures("decoder")
@@ -723,16 +868,22 @@ async def test_refusal_is_streamed_once_and_retained(wire, monkeypatch, api, don
 
 
 @pytest.mark.usefixtures("decoder")
-async def test_redacted_thinking_reaches_next_request_in_order(wire):
+@pytest.mark.parametrize(
+    "block",
+    [
+        {"type": "redacted_thinking", "data": "opaque+/=="},
+        {"type": "thinking", "thinking": "Checking", "signature": "opaque+/=="},
+    ],
+)
+async def test_messages_thinking_reaches_next_request_in_order(wire, block):
     requests, replies = wire
-    opaque = {"type": "redacted_thinking", "data": "opaque+/=="}
     start, tool, args, stop, delta, end = limited_messages('{"city":"Paris"}')
     delta["delta"]["stop_reason"] = "tool_use"
     replies.extend(
         [
             stream(
                 start,
-                {"type": "content_block_start", "index": 0, "content_block": opaque},
+                {"type": "content_block_start", "index": 0, "content_block": block},
                 {"type": "content_block_stop", "index": 0},
                 *({**event, "index": 1} for event in (tool, args, stop)),
                 delta,
@@ -749,9 +900,9 @@ async def test_redacted_thinking_reaches_next_request_in_order(wire):
     agent = Agent(name="probe", model=ANTHROPIC, max_tokens=64, tools=[lookup], tracing_provider=None)
     events = [e async for e in agent(prompt="check")]
     assert events[-1].status.code == "success", events[-1].error
-    assert all(opaque["data"] not in str(e.item) for e in events if e.type == "DELTA")
+    assert all("opaque+/==" not in str(e.item) for e in events if e.type == "DELTA")
     blocks = json.loads(requests[1].content)["messages"][-2]["content"]
-    assert blocks[0] == opaque
+    assert blocks[0] == block
     assert blocks[1]["type"] == "tool_use"
 
 

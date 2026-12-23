@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import time
 from typing import Any
 
@@ -83,7 +84,7 @@ class MessagesCollector(BaseCollector):
         self._first_token: float | None = None
         self._output_tokens: int = 0
         self._stop_reason: str | None = None
-        self.content_blocks: set[str] = set()
+        self.content_blocks: dict[int, dict[str, Any]] = {}
         self.content: list[dict[str, Any]] = []
         # ``message_start`` carries the request-side usage (prompt, cache breakdown,
         # ``speed``); ``message_delta`` carries the final cumulative totals. Billing
@@ -123,26 +124,34 @@ class MessagesCollector(BaseCollector):
         self.id = event.message.id
         self.anthropic_model = event.message.model
         self.content = []
+        self.content_blocks.clear()
         self._start_usage = getattr(event.message, "usage", None)
 
     def _handle_content_block_start(self, event: MessageEvent) -> TimbalDeltaItem | None:
         """Handle content block start events."""
         content_block_id = f"{self.id}-{event.index}"
+        if event.index in self.content_blocks:
+            raise ValueError("Messages content block index already in use")
         if event.content_block.type in ("tool_use", "server_tool_use"):
+            # Claude normally starts with {}. Some gateways send the complete input here.
+            initial = getattr(event.content_block, "input", {})
+            if not isinstance(initial, dict):
+                raise ValueError("Messages tool input must be an object")
+            arguments = json.dumps(initial, ensure_ascii=False) if initial else ""
             self.content.append(
                 {
                     "type": event.content_block.type,
                     "id": event.content_block.id,
                     "name": event.content_block.name,
-                    "input": "",  # claude sends an empty object here {}
+                    "input": arguments,
                     "block_id": content_block_id,
                 }
             )
-            self.content_blocks.add(content_block_id)
+            self.content_blocks[event.index] = self.content[-1]
             return TimbalToolUse(
                 id=content_block_id,
                 name=event.content_block.name,
-                input="",  # claude sends an empty object here {}
+                input=arguments,
                 is_server_tool_use=event.content_block.type == "server_tool_use",
             )
         elif event.content_block.type in CustomContent.MESSAGES_ONLY:
@@ -157,10 +166,11 @@ class MessagesCollector(BaseCollector):
                 {
                     "type": "thinking",
                     "thinking": event.content_block.thinking,
+                    "signature": getattr(event.content_block, "signature", None) or None,
                     "block_id": content_block_id,
                 }
             )
-            self.content_blocks.add(content_block_id)
+            self.content_blocks[event.index] = self.content[-1]
             return TimbalThinking(
                 id=content_block_id,
                 thinking=event.content_block.thinking,
@@ -174,7 +184,7 @@ class MessagesCollector(BaseCollector):
                     "block_id": content_block_id,
                 }
             )
-            self.content_blocks.add(content_block_id)
+            self.content_blocks[event.index] = self.content[-1]
             return TimbalText(
                 id=content_block_id,
                 text=event.content_block.text,
@@ -184,9 +194,13 @@ class MessagesCollector(BaseCollector):
 
     def _handle_content_block_delta(self, event: MessageEvent) -> TimbalDeltaItem | None:
         """Handle content block delta events."""
+        content_block = self.content_blocks.get(event.index)
+        if content_block is None:
+            if event.delta.type in _DELTA_FIELDS:
+                raise ValueError("Messages delta without an active content block")
+            return None
         if event.delta.type == "input_json_delta":
             tool_delta = event.delta.partial_json
-            content_block = self.content[-1]
             content_block["input"] += tool_delta
             return TimbalToolUseDelta(
                 id=content_block["block_id"],
@@ -194,7 +208,6 @@ class MessagesCollector(BaseCollector):
             )
         elif event.delta.type == "text_delta":
             text_delta = event.delta.text
-            content_block = self.content[-1]
             content_block["text"] += text_delta
             return TimbalTextDelta(
                 id=content_block["block_id"],
@@ -202,7 +215,6 @@ class MessagesCollector(BaseCollector):
             )
         elif event.delta.type == "thinking_delta":
             thinking_delta = event.delta.thinking
-            content_block = self.content[-1]
             content_block["thinking"] += thinking_delta
             return TimbalThinkingDelta(
                 id=content_block["block_id"],
@@ -210,22 +222,19 @@ class MessagesCollector(BaseCollector):
             )
         elif event.delta.type == "citations_delta":
             if event.delta.citation.type == "web_search_result_location":
-                self.content[-1]["citations"].append(event.delta.citation)  # ? Parse this
+                content_block["citations"].append(event.delta.citation)
             else:
                 logger.warning("Unhandled citation delta event", citation_delta_event=event.delta.citation)
         elif event.delta.type == "signature_delta":
-            self.content[-1]["signature"] = event.delta.signature
+            content_block["signature"] = event.delta.signature
             return None
         else:
             logger.warning("Unhandled content block delta event", raw_content_block_delta_event=event)
 
     def _handle_content_block_stop(self, event: MessageEvent) -> TimbalDeltaItem | None:
         """Handle content block stop events."""
-        content_block_id = f"{self.id}-{event.index}"
-        if content_block_id in self.content_blocks:
-            return TimbalContentBlockStop(id=content_block_id)
-        else:
-            return None
+        block = self.content_blocks.pop(event.index, None)
+        return TimbalContentBlockStop(id=block["block_id"]) if block else None
 
     def _handle_message_delta(self, event: MessageEvent) -> None:
         """Handle message delta events with output usage information."""

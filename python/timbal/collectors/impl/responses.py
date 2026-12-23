@@ -112,14 +112,11 @@ class ResponseCollector(CompletionCollector):
             case "response.refusal.done":
                 return self._refusal(event.item_id, event.refusal, final=True)
             case "response.output_text.delta":
-                return self._handle_text_delta(event)
+                return self._append_text(event.item_id, event.delta)
             case "response.function_call_arguments.delta":
                 return self._handle_function_call_arguments_delta(event)
             case "response.function_call_arguments.done":
-                # Some gateways send the full arguments only in the done event.
-                entry = self.content.get(event.item_id)
-                if entry is not None and not entry.get("input") and getattr(event, "arguments", None):
-                    entry["input"] = event.arguments
+                self._finish_function_call(event.item_id, event)
             case "response.output_item.done":
                 return self._handle_output_item_done(event)
             case "response.completed" | "response.incomplete":
@@ -163,6 +160,8 @@ class ResponseCollector(CompletionCollector):
                 return TimbalToolUse(id=event.item.id, name="generate_image", input="", is_server_tool_use=True)
             return None
         if event.item.type == "function_call":
+            if event.item.id in self.content:
+                raise ValueError("Duplicate Responses function call item")
             self.content[event.item.id] = {
                 "type": "tool_use",
                 "id": event.item.call_id,
@@ -227,17 +226,22 @@ class ResponseCollector(CompletionCollector):
         if event.part.type == "refusal":
             return self._refusal(event.item_id, event.part.refusal)
         if event.part.type == "output_text":
-            self.content[event.item_id] = {
-                "type": "text",
-                "citations": [],
-                "text": event.part.text,
-                "phase": self._message_phase.get(event.item_id),
-                "held": True,
-                "leak": False,
-            }
-            return self._release_text_if_decided(event.item_id)
-        else:
-            logger.warning("Unhandled content part added event", response_content_part_added_event=event)
+            return self._start_text(event.item_id, event.part.text)
+        logger.warning("Unhandled content part added event", response_content_part_added_event=event)
+
+    def _start_text(self, item_id: str, text: str):
+        # A message can have several output_text parts. They share one stream block.
+        if item_id in self.content:
+            return self._append_text(item_id, text) if text else None
+        self.content[item_id] = {
+            "type": "text",
+            "citations": [],
+            "text": text,
+            "phase": self._message_phase.get(item_id),
+            "held": True,
+            "leak": False,
+        }
+        return self._release_text_if_decided(item_id)
 
     def _refusal(self, item_id: str, text: str, *, final: bool = False):
         # Keep refusals out of the tool-call recovery parser, even if they quote a call.
@@ -279,20 +283,15 @@ class ResponseCollector(CompletionCollector):
         self.content_blocks.add(item_id)
         return TimbalText(id=item_id, text=entry["text"])
 
-    def _handle_text_delta(self, event: ResponseEvent) -> None:
-        """Handle text delta events from OpenAI."""
-        entry = self.content[event.item_id]
-        entry["text"] += event.delta
-        content_block_id = event.item_id
+    def _append_text(self, item_id: str, text: str):
+        entry = self.content[item_id]
+        entry["text"] += text
         if entry.get("held"):
-            return self._release_text_if_decided(content_block_id)
+            return self._release_text_if_decided(item_id)
         if entry.get("leak") or entry.get("after_leak"):
             return None
-        assert content_block_id in self.content_blocks, "Text delta event without content block start event"
-        return TimbalTextDelta(
-            id=content_block_id,
-            text_delta=event.delta,
-        )
+        assert item_id in self.content_blocks, "Text delta event without content block start event"
+        return TimbalTextDelta(id=item_id, text_delta=text)
 
     def _handle_output_text_annotation_added(self, event: ResponseEvent) -> None:
         """Handle output text annotation added events from OpenAI."""
@@ -309,6 +308,31 @@ class ResponseCollector(CompletionCollector):
             id=content_block_id,
             input_delta=event.delta,
         )
+
+    def _finish_function_call(self, item_id: str, final: Any) -> None:
+        """Check both done events against the call that was shown to the client."""
+        call = self.content.get(item_id)
+        if call is None:
+            return
+        name = getattr(final, "name", None)
+        call_id = getattr(final, "call_id", None)
+        if (name and name != call["name"]) or (call_id and call_id != call["id"]):
+            raise ValueError("Conflicting Responses function call identity")
+        if namespace := getattr(final, "namespace", None):
+            call["namespace"] = namespace
+        if getattr(final, "status", None) == "incomplete":
+            call["incomplete"] = True
+        arguments = getattr(final, "arguments", None)
+        if not arguments:
+            return
+        if not call["input"]:
+            # Some gateways send the full arguments only in the done event.
+            call["input"] = arguments
+        elif arguments != call["input"]:
+            # Allow equivalent JSON with different spacing or key order.
+            streamed = json.dumps(json.loads(call["input"]), sort_keys=True)
+            if json.dumps(json.loads(arguments), sort_keys=True) != streamed:
+                raise ValueError("Conflicting Responses function call arguments")
 
     def _reasoning_entry(self, item: ResponseEvent | None = None, item_id: str | None = None) -> dict[str, Any]:
         """The content block for a reasoning item, created on first sight.
@@ -416,13 +440,19 @@ class ResponseCollector(CompletionCollector):
                 if content_block_id in self.content:
                     self.content[content_block_id]["phase"] = phase
             released = None
-            if content_block_id not in self.content:
-                # Some gateways send the refusal only on the completed message.
-                for part in getattr(event.item, "content", None) or ():
+            entry = self.content.get(content_block_id)
+            if not entry or not entry["text"]:
+                # Some gateways send the text or refusal only on the completed message.
+                parts = getattr(event.item, "content", None) or ()
+                for part in parts:
                     if part.type == "refusal":
                         released = self._refusal(content_block_id, part.refusal, final=True)
                         break
-            else:
+                else:
+                    text = "".join(part.text for part in parts if part.type == "output_text")
+                    if text:
+                        released = self._start_text(content_block_id, text)
+            if released is None and content_block_id in self.content:
                 # A block still held at the end (too short to decide) is prose.
                 released = self._release_text_if_decided(content_block_id, force=True)
             if content_block_id in self.content_blocks:
@@ -430,14 +460,7 @@ class ResponseCollector(CompletionCollector):
             return None
         elif event.item.type == "function_call":
             content_block_id = event.item.id
-            call = self.content.get(content_block_id)
-            if call is not None:
-                if namespace := getattr(event.item, "namespace", None):
-                    call["namespace"] = namespace
-                if not call["input"] and getattr(event.item, "arguments", None):
-                    call["input"] = event.item.arguments
-                if getattr(event.item, "status", None) == "incomplete":
-                    call["incomplete"] = True
+            self._finish_function_call(content_block_id, event.item)
             if content_block_id in self.content_blocks:
                 return TimbalContentBlockStop(id=content_block_id)
             else:
@@ -461,13 +484,16 @@ class ResponseCollector(CompletionCollector):
         # Capture stop reason from the response
         # status can be: 'completed', 'failed', 'in_progress', 'cancelled', 'queued', 'incomplete'
         # incomplete_details.reason can be: 'max_output_tokens', 'content_filter'
-        if event.response.status == "incomplete" and getattr(event.response, "incomplete_details", None):
+        status = getattr(event.response, "status", None) or event.type.removeprefix("response.")
+        if status == "incomplete" and getattr(event.response, "incomplete_details", None):
             self._stop_reason = event.response.incomplete_details.reason  # 'max_output_tokens' or 'content_filter'
         else:
-            self._stop_reason = event.response.status  # 'completed', 'failed', etc.
+            self._stop_reason = status
 
+        usage = getattr(event.response, "usage", None)
+        if usage is None:
+            return
         run_context = get_run_context()
-        usage = event.response.usage
         billing_id = self._usage_billing_id(response_fallback=getattr(event.response, "model", None))
         raw_input = int(usage.input_tokens)
         raw_output = int(usage.output_tokens)
