@@ -19,21 +19,16 @@ async def _connect(tool: Any, db_uri: str | None) -> Any:
     `db_uri` is the argument, which the model wrote: it can only repeat the connection's own, or name a LanceDB Cloud
     database when the connection has none.
     """
-    credentials: Any = {}
+    own: str | None = None
     if isinstance(tool.integration, Integration):
         credentials = await tool.integration.resolve()
-        api_key = credentials["api_key"]
+        api_key = credentials.get("api_key")
+        own = credentials.get("db_uri")
     elif tool.api_key is not None:
         api_key = tool.api_key.get_secret_value()
     else:
         api_key = os.getenv("LANCEDB_API_KEY")
-    if not api_key:
-        raise ValueError(
-            "LanceDB API key not found. Set LANCEDB_API_KEY environment variable, "
-            "pass api_key in config, or configure an integration."
-        )
 
-    own = credentials.get("db_uri")
     if own:
         if db_uri and db_uri.strip().rstrip("/") != own.strip().rstrip("/"):
             raise ValueError("db_uri must be the connection's own. Leave it out to use it. Nothing was sent.")
@@ -42,6 +37,13 @@ async def _connect(tool: Any, db_uri: str | None) -> Any:
         raise ValueError("db_uri not provided and no integration configured with db_uri.")
     elif not _CLOUD_URI.fullmatch(db_uri):
         raise ValueError("db_uri must name a LanceDB Cloud database, e.g. 'db://default-p73jfr'. Nothing was sent.")
+
+    # A connection's local database or storage bucket does not need a LanceDB Cloud key.
+    if db_uri.startswith("db://") and not api_key:
+        raise ValueError(
+            "LanceDB API key not found. Set LANCEDB_API_KEY environment variable, "
+            "pass api_key in config, or configure an integration."
+        )
     return lancedb.connect(db_uri, api_key=api_key)
 
 

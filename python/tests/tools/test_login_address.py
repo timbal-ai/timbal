@@ -42,12 +42,15 @@ def taking(module: str, argument: str) -> Any:
     return pytest.mark.parametrize("cls", tools_in(module, argument), ids=lambda cls: cls.__name__)
 
 
-async def call(tool: Tool, **arguments: Any) -> Any:
-    """Run the handler with `arguments`, and something in every other required one."""
+def required_arguments(tool: Tool) -> dict[str, Any]:
     some = {"string": "x", "integer": 1, "number": 1, "boolean": True, "array": [], "object": {"a": "b"}}
     schema = tool.params_model.model_json_schema()
-    required = {name: some[schema["properties"][name].get("type", "string")] for name in schema.get("required", ())}
-    params = tool.params_model.model_validate({**required, **arguments})
+    return {name: some[schema["properties"][name].get("type", "string")] for name in schema.get("required", ())}
+
+
+async def call(tool: Tool, **arguments: Any) -> Any:
+    """Run the handler with `arguments`, and something in every other required one."""
+    params = tool.params_model.model_validate({**required_arguments(tool), **arguments})
     return await tool.handler(**{name: getattr(params, name) for name in type(params).model_fields})
 
 
@@ -230,6 +233,17 @@ class TestSalesforce:
         configured = cls(schema_params_mode="required", instance_url=self.ORG)
         assert "instance_url" not in configured.format_params_model_schema()["properties"]
 
+    async def test_callable_org_default_does_not_hide_the_argument(self, sent: list[httpx.Request]) -> None:
+        from timbal.tools import SalesforceQuery
+
+        tool = SalesforceQuery(schema_params_mode="required", default_params={"instance_url": lambda: None})
+        assert "instance_url" in tool.format_params_model_schema()["properties"]
+        result = await tool(soql="SELECT Id FROM Account", instance_url=self.ORG).collect()
+        assert result.error is None
+        assert origin(sent[0].url) == self.ORG
+        fixed = SalesforceQuery(schema_params_mode="required", default_params={"instance_url": self.ORG})
+        assert "instance_url" not in fixed.format_params_model_schema()["properties"]
+
     def test_required_only_schema_honors_explicit_filters(self, monkeypatch: pytest.MonkeyPatch) -> None:
         from timbal.tools import SalesforceQuery
 
@@ -254,6 +268,25 @@ class TestSalesforce:
 
 class TestElasticsearch:
     OWN = "https://search.client.test:9200"
+
+    @pytest.mark.parametrize("held_by", ["setting", "env", "argument"])
+    async def test_connection_without_endpoint(
+        self, held_by: str, sent: list[httpx.Request], monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from timbal.tools import ElasticsearchListIndices
+
+        if held_by == "env":
+            monkeypatch.setenv("ELASTICSEARCH_HOST", self.OWN)
+        tool = ElasticsearchListIndices(
+            integration=connection(monkeypatch, "elasticsearch", api_key="connection-key"),
+            host=self.OWN if held_by == "setting" else None,
+        )
+        if held_by != "argument":
+            await refuses(tool, "host", ["https://other.client.test"], sent)
+        await call(tool, host=self.OWN if held_by == "argument" else None)
+        (request,) = sent
+        assert origin(request.url) == self.OWN
+        assert request.headers["authorization"] == "ApiKey connection-key"
 
     @taking("elasticsearch", "host")
     @pytest.mark.parametrize("held_by", ["connection", "setting", "env"])
@@ -353,6 +386,32 @@ class TestCoverManager:
 
 
 class TestHiggsfield:
+    @taking("higgsfield", "model")
+    async def test_model_checked_before_credentials_or_proxy(
+        self, cls: type[Tool], sent: list[httpx.Request], monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.delenv("HF_KEY")
+        proxy = AsyncMock(return_value={"request_id": "job"})
+        resolve = AsyncMock(return_value={})
+        monkeypatch.setattr("timbal.core.tool.execute_tool_proxy", proxy)
+        monkeypatch.setattr(Integration, "resolve", resolve)
+        tool = cls(integration=Integration("higgsfield", "1"))
+        args = required_arguments(tool)
+        if cls.__name__ == "HiggsfieldLipsync":
+            args["text"] = "hi"
+        args["model"] = "http://platform.higgsfield.ai/vendor/model"
+        result = await tool(**args).collect()
+        resolve.assert_not_awaited()
+        proxy.assert_not_awaited()
+        assert "Nothing was sent" in result.error["message"]
+        assert sent == []
+
+        args["model"] = "vendor/model"
+        result = await tool(**args).collect()
+        assert result.output == {"request_id": "job"}
+        proxy.assert_awaited_once()
+        assert proxy.await_args.args[1]["model"] == "vendor/model"
+
     @taking("higgsfield", "model")
     async def test_only_its_own_server(self, cls: type[Tool], sent: list[httpx.Request]) -> None:
         root = "https://platform.higgsfield.ai"

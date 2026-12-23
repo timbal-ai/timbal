@@ -49,10 +49,13 @@ class _SalesforceTool(Tool):
 
     def model_post_init(self, __context: Any) -> None:
         super().model_post_init(__context)
-        # A connection's org is only known at call time. Keep the argument available
-        # when the caller might need to supply it, even in a required-only schema.
+        # A connection or callable default may supply no org at call time.
         known_org = self.instance_url if self._connection is not None else self._default_org
-        if self.schema_params_mode == "required" and not known_org and not self.default_params.get("instance_url"):
+        if (
+            self.schema_params_mode == "required"
+            and not known_org
+            and not self._default_fixed_params.get("instance_url")
+        ):
             included = self.schema_include_params or []
             if "instance_url" not in included:
                 self.schema_include_params = [*included, "instance_url"]

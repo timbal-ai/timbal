@@ -1,8 +1,9 @@
-"""Which database the LanceDB tools open with their key (no network: the client is a stand-in)."""
+"""Which database the LanceDB tools open. Cloud calls use a stand-in, local calls use a temporary directory."""
 
 from __future__ import annotations
 
 import inspect
+from pathlib import Path
 from typing import Any
 from unittest.mock import MagicMock
 
@@ -32,8 +33,8 @@ def opened(monkeypatch: pytest.MonkeyPatch) -> list[tuple[str, str]]:
     return calls
 
 
-def connection(monkeypatch: pytest.MonkeyPatch, **holds: str) -> Integration:
-    async def resolve(_self: Integration) -> dict[str, str]:
+def connection(monkeypatch: pytest.MonkeyPatch, **holds: str | None) -> Integration:
+    async def resolve(_self: Integration) -> dict[str, str | None]:
         return holds
 
     monkeypatch.setattr(Integration, "resolve", resolve)
@@ -99,3 +100,25 @@ async def test_a_connection_without_a_database(opened: list[tuple[str, str]], mo
     assert opened == [("db://named", "connection-key")]
     with pytest.raises(ValueError, match="db_uri not provided"):
         await call(tool)
+
+
+@pytest.mark.parametrize("credentials", [{}, {"api_key": None}, {"api_key": ""}])
+async def test_connection_can_open_its_local_database_without_a_cloud_key(
+    credentials: dict[str, str | None], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("LANCEDB_API_KEY", raising=False)
+    tool = tools.LanceDBListTables(integration=connection(monkeypatch, db_uri=str(tmp_path), **credentials))
+    assert await call(tool) == {"tables": [], "count": 0}
+    with pytest.raises(ValueError, match="connection's own"):
+        await call(tool, str(tmp_path / "other"))
+
+
+@pytest.mark.parametrize("configured", [True, False])
+async def test_cloud_database_still_requires_the_connections_key(
+    configured: bool, opened: list[tuple[str, str]], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    uri = "db://ours"
+    tool = tools.LanceDBListTables(integration=connection(monkeypatch, db_uri=uri if configured else None))
+    with pytest.raises(ValueError, match="LanceDB API key not found"):
+        await call(tool, None if configured else uri)
+    assert opened == []

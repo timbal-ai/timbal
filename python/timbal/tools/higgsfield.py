@@ -98,14 +98,13 @@ class _HiggsfieldTool(Tool):
 async def _hf_submit(
     *,
     credential_key: str,
-    application: str,
+    url: httpx.URL,
     arguments: dict[str, Any],
-    webhook_url: str | None = None,
     timeout: float = 120.0,
 ) -> dict[str, Any]:
     async with httpx.AsyncClient(base_url=_HF_BASE, timeout=httpx.Timeout(timeout, connect=10.0)) as client:
         response = await client.post(
-            _application_url(application, webhook_url),
+            url,
             headers=_auth_headers(credential_key),
             json=arguments,
         )
@@ -164,17 +163,15 @@ async def _hf_poll_result(
 async def _hf_subscribe(
     *,
     credential_key: str,
-    application: str,
+    url: httpx.URL,
     arguments: dict[str, Any],
-    webhook_url: str | None = None,
     poll_interval: float = 2.0,
     timeout: float = 600.0,
 ) -> dict[str, Any]:
     submit_payload = await _hf_submit(
         credential_key=credential_key,
-        application=application,
+        url=url,
         arguments=arguments,
-        webhook_url=webhook_url,
         timeout=timeout,
     )
     request_id = submit_payload.get("request_id")
@@ -232,13 +229,9 @@ class HiggsfieldSubmit(_HiggsfieldTool):
             arguments: dict[str, Any] = Field(..., description="Model-specific JSON arguments."),
             webhook_url: str | None = Field(None, description="Optional webhook URL notified on completion."),
         ) -> dict[str, Any]:
+            url = _application_url(model, webhook_url)
             credential_key = await _credential_key(self)
-            return await _hf_submit(
-                credential_key=credential_key,
-                application=model,
-                arguments=arguments,
-                webhook_url=webhook_url,
-            )
+            return await _hf_submit(credential_key=credential_key, url=url, arguments=arguments)
 
         super().__init__(handler=_submit, **kwargs)
 
@@ -363,22 +356,17 @@ async def _run_generation(
     poll_interval: float,
     timeout: float,
 ) -> dict[str, Any]:
+    url = _application_url(model, webhook_url)
     credential_key = await _credential_key(tool)
     if wait:
         return await _hf_subscribe(
             credential_key=credential_key,
-            application=model,
+            url=url,
             arguments=arguments,
-            webhook_url=webhook_url,
             poll_interval=poll_interval,
             timeout=timeout,
         )
-    submit_payload = await _hf_submit(
-        credential_key=credential_key,
-        application=model,
-        arguments=arguments,
-        webhook_url=webhook_url,
-    )
+    submit_payload = await _hf_submit(credential_key=credential_key, url=url, arguments=arguments)
     return {"submitted": True, **submit_payload}
 
 

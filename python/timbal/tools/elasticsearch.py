@@ -18,7 +18,7 @@ async def _resolve_credentials(tool: Any, host: str | None) -> tuple[str, str]:
     if isinstance(tool.integration, Integration):
         credentials = await tool.integration.resolve()
         api_key = credentials["api_key"]
-        endpoint = credentials["endpoint"]
+        endpoint = credentials.get("endpoint")
     elif tool.api_key is not None:
         api_key = tool.api_key.get_secret_value()
     else:
