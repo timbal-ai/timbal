@@ -36,6 +36,8 @@ from typing import Any, Literal
 
 import structlog
 
+from .listening import StreamStart
+
 try:
     import av
     import numpy as np
@@ -93,9 +95,11 @@ class LiveSides:
         """Audio not written yet."""
         return sum(map(len, self._waiting))
 
-    def begin(self, side: int) -> None:
-        """A stream of ``side`` (0 the caller, 1 the person) starts now. Until now there was nothing to hear."""
-        self._pad(side, int((self._clock() - self._began) * self._sample_rate) * 2)
+    def begin(self, side: int, marker: bytes = b"") -> None:
+        """Pad up to the stream's start. A plain empty chunk still means it starts now."""
+        now = self._clock()
+        started_at = min(now, marker.started_at) if isinstance(marker, StreamStart) else now
+        self._pad(side, int((started_at - self._began) * self._sample_rate) * 2)
 
     def add(self, side: int, chunk: bytes) -> None:
         """``chunk``: whole samples."""
@@ -247,13 +251,13 @@ class CallRecorder:
     def add_mic(self, chunk: bytes) -> None:
         """Caller audio: advances the call clock and drains the agent queue.
 
-        Next to a person (:meth:`start_person`), an empty chunk says that a new stream starts now.
+        Next to a person (:meth:`start_person`), an empty chunk marks a new stream. A ``StreamStart`` gives its time.
         """
         if self._closed or self._failed:
             return
         if not chunk:
             if self._live is not None:
-                self._live.begin(0)
+                self._live.begin(0, chunk)
             return
         data = self._mic_rem + chunk
         usable = len(data) - (len(data) % 2)
@@ -274,13 +278,13 @@ class CallRecorder:
     def add_agent(self, chunk: bytes) -> None:
         """Agent TTS PCM: queued, drained in real time by the mic clock.
 
-        After :meth:`start_person`, the person's audio. An empty chunk then says that a new stream starts now.
+        After :meth:`start_person`, the person's audio. Empty chunks mark new streams as in :meth:`add_mic`.
         """
         if self._closed or self._failed:
             return
         if not chunk:
             if self._live is not None:
-                self._live.begin(1)
+                self._live.begin(1, chunk)
             return
         self._agent_bytes += len(chunk)
         if self._live is not None:

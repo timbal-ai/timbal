@@ -6,6 +6,7 @@ from __future__ import annotations
 import asyncio
 import json
 import sys
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
@@ -51,7 +52,8 @@ class _Session:
     async def close(self) -> None:
         self.closed = True
 
-    async def run(self, _audio_in: object):
+    async def run(self, audio_in: Any):
+        self.mic = audio_in
         self.running.set()
         await asyncio.Event().wait()
         yield  # pragma: no cover - never reached
@@ -136,6 +138,40 @@ async def test_it_listens_to_the_person_whose_line_had_already_joined(call: _Cal
     await _settle()
     assert call.session.heard == [b"", b"operator"], "a stream, and what is in it"
     assert call.attributes == [{"timbal.agent_mode": "listening"}]
+
+
+async def test_delayed_stream_markers_keep_both_tracks_at_their_start_times(
+    call: _Call, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pytest.importorskip("av")
+    from timbal.voice.recording import CallRecorder, LiveSides
+
+    now = 10.0
+    monkeypatch.setattr("timbal.server.livekit_session.time", SimpleNamespace(monotonic=lambda: now))
+    recorder = CallRecorder(tmp_path / "call.mp3", layout="split")
+    recorded: list[tuple[bytes, bytes]] = []
+    recorder._live = LiveSides(recorder.sample_rate, lambda a, b: recorded.append((a, b)), clock=lambda: now)
+    mic = call.session.mic
+    assert await anext(mic) == b"caller"
+    call.told_to_listen()
+    now += 0.125
+    call.joins(call.operator, b"\x01\x00")
+    await _settle()
+    now += 0.125
+    call.joins(call.caller, b"\x02\x00")
+    caller = [await anext(mic), await anext(mic)]
+
+    # Simulate the consumer being held up after capture. Both markers arrive together.
+    now += 0.25
+    for data in call.session.heard:
+        recorder.add_agent(data)
+    for data in caller:
+        recorder.add_mic(data)
+    recorder.close()
+    left, right = (b"".join(side) for side in zip(*recorded, strict=True))
+    silence = bytes(recorder.sample_rate // 8 * 2)  # 125 ms of PCM16
+    assert left == silence * 2 + b"\x02\x00"
+    assert right == silence + b"\x01\x00" + silence
 
 
 async def test_a_line_whose_audio_comes_late_or_again_is_still_theirs(call: _Call) -> None:

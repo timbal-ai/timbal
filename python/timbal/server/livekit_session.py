@@ -666,6 +666,7 @@ async def _run_livekit_session(
 
     from ..core.agent import Agent
     from ..voice import AudioOutput
+    from ..voice.listening import StreamStart
     from ..voice.livekit import LkPacedSource, audio_stream_to_pcm
     from .livekit_call_control import LivekitCallControl, livekit_call_control_tools, with_call_tools
     from .livekit_sip import (
@@ -908,7 +909,7 @@ async def _run_livekit_session(
             # A new track on the same line is still the same person.
             while True:
                 stream = rtc.AudioStream(await tracks.get(), sample_rate=sess.audio_input.sample_rate, num_channels=1)
-                yield b""  # it starts now (``VoiceSession.listen``)
+                yield StreamStart(time.monotonic())
                 async for chunk in audio_stream_to_pcm(stream):
                     yield chunk
 
@@ -1268,7 +1269,7 @@ async def _run_livekit_session(
                     stream_kwargs["frame_size_ms"] = 100
                 stream = rtc.AudioStream(remote, **stream_kwargs)
                 if rejoined and not live:
-                    yield b""  # it starts now (``VoiceSession.listen``)
+                    yield StreamStart(time.monotonic())
                 rejoined = True
                 async for chunk in audio_stream_to_pcm(stream):
                     yield chunk

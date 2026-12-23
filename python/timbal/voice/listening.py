@@ -41,6 +41,17 @@ SETTLE_SECS = 5.0
 _CLOSE_SECS = 3.0
 
 
+class StreamStart(bytes):
+    """An empty PCM chunk carrying the monotonic time the transport opened the stream."""
+
+    started_at: float
+
+    def __new__(cls, started_at: float) -> StreamStart:
+        marker = super().__new__(cls)
+        marker.started_at = started_at
+        return marker
+
+
 async def wait_for_last_words(transcribed: asyncio.Event) -> None:
     """A commit sends audio. The reader can still receive finals, even without any preceding partial."""
     with contextlib.suppress(TimeoutError):
