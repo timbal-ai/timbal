@@ -15,10 +15,12 @@
 #   notes: "..."              — required when either flag is set (shown in UI/docs)
 #
 # Optional pricing detail (USD per 1M tokens; omit when the provider does not publish it):
+#   audio_input_price   — reported audio input tokens (usage unit `input_audio_tokens`)
 #   cached_input_price  — prompt-cache read rate (usage unit `input_cached_tokens`)
 #   cache_write_price   — prompt-cache write rate (usage unit `input_cache_write_tokens`)
 #                         For Anthropic, this is the 5m write rate.
 #   cache_write_1h_price — Anthropic 1h write rate (usage unit `ephemeral_1h_input_tokens`)
+#   cache_write_12h_price — OpenAI Responses 12h write rate (usage unit `input_cache_write_tokens_12h`)
 #                         Cache rates are independent; missing/null means unpublished, not free.
 #   long_context:       — tier applied to the FULL request once input tokens exceed `threshold`.
 #     threshold: 272000   Collectors emit `<unit>_long_context` usage keys (e.g. `input_text_tokens_long_context`)
@@ -83,11 +85,25 @@ models:
   cache_write_1h_price: 20.0
   context_window: 1000000
   capabilities: [vision, tools, reasoning]
+- id: anthropic/claude-opus-5-6
+  provider: anthropic
+  display_name: Claude Opus 5.6
+  description: Claude for complex coding projects, engineering diagrams, and research across long documents.
+  notes: 'Adaptive thinking is always on and effort defaults to medium. Keep the system prompt, tools, and earlier
+    messages unchanged when replaying thinking blocks. Forced tool choice and non-default sampling are unsupported.
+    128K max output. Standard prices apply across the full window. Batch costs $2/$10 per 1M input/output tokens.
+    Fast mode is currently limited to Google Cloud. Requires 30-day data retention unless approved for ZDR.'
+  input_price: 4.0
+  output_price: 20.0
+  cached_input_price: 0.2
+  cache_write_price: 5.0
+  cache_write_1h_price: 8.0
+  context_window: 1000000
+  capabilities: [vision, tools, reasoning]
 - id: anthropic/claude-opus-5-5
   provider: anthropic
   display_name: Claude Opus 5.5
-  description: Anthropic's latest Opus for long-running agentic coding and knowledge work, with lower token and cache-read
-    prices than Opus 5.
+  description: Previous Opus generation for coding and knowledge work. Opus 5.6 has the same standard token prices.
   notes: 'Adaptive thinking is always on; effort defaults to medium. Disabled/budgeted thinking and forced tool_choice
     any/tool are rejected. 128K max output. Cache writes cost $5/$8 per 1M tokens (5m/1h); cache reads cost $0.20.
     No long-context surcharge. Fast mode (Claude API research preview) is $8/$40 per 1M input/output tokens;
@@ -132,11 +148,25 @@ models:
     fast: 2.0
   context_window: 1000000
   capabilities: [vision, tools, reasoning]
+- id: anthropic/claude-sonnet-5-6
+  provider: anthropic
+  display_name: Claude Sonnet 5.6
+  description: Claude for focused coding tasks, tool use, and analysis of documents and charts.
+  notes: 'Adaptive thinking is always on and effort defaults to medium. The between_tools setting is unsupported.
+    Keep the system prompt, tools, and earlier messages unchanged when replaying thinking blocks. Forced tool
+    choice and non-default sampling are unsupported. 128K max output. Standard prices apply across the full
+    window. Batch costs $1/$5 per 1M input/output tokens.'
+  input_price: 2.0
+  output_price: 10.0
+  cached_input_price: 0.1
+  cache_write_price: 2.5
+  cache_write_1h_price: 4.0
+  context_window: 1000000
+  capabilities: [vision, tools, reasoning]
 - id: anthropic/claude-sonnet-5-5
   provider: anthropic
   display_name: Claude Sonnet 5.5
-  description: Anthropic's latest Sonnet, balancing speed and intelligence for coding, agents, and professional work.
-    Supersedes Sonnet 5 at the same input/output prices and half the cache-read price.
+  description: Previous Sonnet generation for coding and professional work. Sonnet 5.6 has the same token prices.
   notes: 'Adaptive thinking is on by default; effort defaults to high. Use thinking.type=between_tools at high effort
     or below to turn off up-front thinking. Disabled/budgeted thinking, forced tool_choice any/tool, and non-default
     sampling parameters are rejected. 128K max output. Cache writes cost $2.50/$4 per 1M tokens (5m/1h); cache reads
@@ -259,11 +289,40 @@ models:
   cache_write_1h_price: 2.0
   context_window: 200000
   capabilities: [vision, tools, reasoning]
+- id: openai/gpt-6.3-astra
+  provider: openai
+  display_name: GPT-6.3 Astra
+  description: OpenAI reasoning model for complex coding, visual design, and research. Supports audio input
+    and persistent reasoning through the Responses API.
+  notes: '922K max input and 128K max output. Omit fixed effort when using persistent reasoning. Over 272K
+    input tokens the entire request uses long-context prices. Cache writes default to 30 minutes. Optional
+    12-hour writes cost $20 per 1M tokens ($40 for long context). Fast costs 2x and Batch costs 0.5x.
+    Flex and Ultrafast are unsupported.'
+  input_price: 8.0
+  audio_input_price: 8.0
+  output_price: 40.0
+  cached_input_price: 0.4
+  cache_write_price: 10.0
+  cache_write_12h_price: 20.0
+  long_context:
+    threshold: 272000
+    input_price: 16.0
+    audio_input_price: 16.0
+    output_price: 60.0
+    cached_input_price: 0.8
+    cache_write_price: 20.0
+    cache_write_12h_price: 40.0
+  service_tiers:
+    fast: 2.0
+  context_window: 1050000
+  capabilities: [vision, audio, tools, reasoning]
+  reasoning_efforts: [low, medium, high, xhigh]
+  responses_reasoning_efforts: [low, medium, high, xhigh, max]
 - id: openai/gpt-6.2-astra
   provider: openai
   display_name: GPT-6.2 Astra
-  description: OpenAI's flagship model for the hardest end-to-end work — complex reasoning, agentic coding, computer
-    use, research, and document creation. Successor to GPT-6 Astra at 20% lower prices.
+  description: Previous Astra generation for coding, computer use, research, and document creation.
+    GPT-6.3 Astra has the same standard token prices.
   notes: 'Released Nov 17, 2026; verified 2026-11-20 against the model reference and API pricing. Standard short-context
     pricing is $8/$40 per 1M tokens; cached input $0.40, 30m cache writes $10 (12h writes $20). Prompts over 272K input
     tokens bill the full request at long-context rates ($16/$60, cached $0.80, cache writes $20). Batch is 50% of

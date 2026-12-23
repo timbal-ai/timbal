@@ -449,20 +449,17 @@ class FileContent(BaseContent):
             return openai_responses_input
 
         elif mime and mime.startswith("audio/"):
-            # Some gpt models accept audio files as input. If the user is using a model that doesn't have this capability, the sdk will raise an error
-            if self.file.__source_scheme__ == "data":
-                base64_data = self.file.__source__.split(",", 1)[1]
-            else:
-                base64_data = base64.b64encode(self.file.read()).decode("utf-8")
-            if "mp3" not in mime and "wav" not in mime:
-                raise ValueError(f"Unsupported audio format: {mime}. Must be one of: mp3, wav")
-            return {
-                "type": "input_audio",
-                "input_audio": {
-                    "data": base64_data,
-                    "format": "wav" if "wav" in mime else "mp3",
-                },
-            }
+            # Responses takes an inline data URL. Normalize the MIME aliases returned by mimetypes.
+            media_type = {
+                "audio/x-wav": "audio/wav",
+                "audio/mp3": "audio/mpeg",
+                "audio/mp4a-latm": "audio/mp4",
+                "audio/x-m4a": "audio/mp4",
+            }.get(mime, mime)
+            if media_type not in {"audio/wav", "audio/mpeg", "audio/mp4", "audio/webm", "audio/ogg"}:
+                raise ValueError(f"Unsupported audio format: {mime}")
+            url = self.file.to_data_url().replace(f"data:{mime};", f"data:{media_type};", 1)
+            return {"type": "input_audio", "audio_url": url}
 
         # Attempt to decode the binary content into a string guessing the encoding.
         raw_bytes = self.file.read()

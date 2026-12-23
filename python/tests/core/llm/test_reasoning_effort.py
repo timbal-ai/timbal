@@ -202,10 +202,11 @@ class TestRouter:
         with pytest.raises(_BadRequest):
             await _route("google/gemini-99-unknown", {"reasoning_effort": "none"}, lambda _: True)
 
+    @pytest.mark.parametrize("model", ["openai/gpt-6.2-astra", "openai/gpt-6.3-astra"])
     @pytest.mark.parametrize("api, expected", [("chat_completions", "xhigh"), ("responses", "max")])
-    async def test_gpt_62_max_depends_on_endpoint(self, monkeypatch, api, expected):
+    async def test_astra_max_depends_on_endpoint(self, monkeypatch, model, api, expected):
         monkeypatch.setattr("timbal.core.llm.router.TIMBAL_OPENAI_API", api)
-        calls = await _route("openai/gpt-6.2-astra", {"reasoning": {"effort": "max"}}, lambda _: False)
+        calls = await _route(model, {"reasoning": {"effort": "max"}}, lambda _: False)
         [request] = calls
         if api == "responses":
             assert request["reasoning"] == {"effort": expected}

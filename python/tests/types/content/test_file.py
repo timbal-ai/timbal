@@ -371,11 +371,14 @@ class TestFileContentOpenAIResponses:
         assert result["type"] == "input_text"
         assert "[FILE ERROR:" in result["text"]
 
-    def test_audio_wav(self):
-        fc = _make_fc(b"RIFF" + b"\x00" * 40, ".wav")
-        result = fc.to_openai_responses_input()
-        assert result["type"] == "input_audio"
-        assert result["input_audio"]["format"] == "wav"
+    @pytest.mark.parametrize("extension, mime", [(".wav", "audio/wav"), (".mp3", "audio/mpeg")])
+    def test_responses_audio_data_url(self, extension, mime):
+        data = b"RIFF" + b"\x00" * 40
+        fc = _make_fc(data, extension)
+        assert fc.to_openai_responses_input() == {
+            "type": "input_audio",
+            "audio_url": f"data:{mime};base64,{base64.b64encode(data).decode()}",
+        }
 
     def test_eml_raises_not_implemented(self):
         fc = _make_fc(b"Content-Type: text/plain\r\n\r\nHello", ".eml")
