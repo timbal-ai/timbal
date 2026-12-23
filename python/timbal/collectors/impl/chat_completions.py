@@ -203,8 +203,9 @@ class ChatCompletionCollector(CompletionCollector):
 
         call = self._active_tools.get(index)
         if call is None or (call_id and call["id"] and call_id != call["id"]):
-            # A displaced header with no arguments would execute using tool defaults.
-            if call is not None and not call["input"].strip():
+            # Only a parameterless tool is unambiguous here. Even optional parameters
+            # could still have fragments in flight and must not run with defaults.
+            if call is not None and not call["input"].strip() and not self._is_parameterless_tool(call["name"]):
                 raise ValueError("Tool call index reused before arguments arrived")
             call = {"type": "tool_use", "id": "", "name": "", "input": ""}
             self._active_tools[index] = call
@@ -345,7 +346,12 @@ class ChatCompletionEvent(ProviderEvent):
     def decode(cls, event, _kind):
         choices = event.get("choices")
         if choices is None:
-            return None, False
+            # Some gateways omit the empty choices list on the final usage chunk.
+            usage = event.get("usage")
+            if not isinstance(usage, dict) or not {"prompt_tokens", "completion_tokens"} <= usage.keys():
+                return None, False
+            event["choices"] = []
+            return cls(event), False
         finished = False
         for choice in choices:
             if choice.get("finish_reason") is not None:

@@ -9,7 +9,7 @@ from ...core.models import (
     service_tier_usage_suffix,
     uses_long_context_pricing,
 )
-from ...state import RunContext
+from ...state import RunContext, get_run_context
 from ..base import BaseCollector
 
 
@@ -41,6 +41,16 @@ class CompletionCollector(BaseCollector):
         first, *rest = filtered
         self._pending_stream_items.extend(rest)
         return first
+
+    @staticmethod
+    def _is_parameterless_tool(name: str) -> bool:
+        """Only an explicitly empty schema rules out missing argument fragments."""
+        context = get_run_context()
+        params = context.current_span().input if context else None
+        tools = params.get("tools") if isinstance(params, dict) else None
+        return any(
+            tool.name == name and tool.format_params_model_schema().get("properties") == {} for tool in tools or ()
+        )
 
 
 def _usage_tier_suffix(billing_id: str, input_tokens: int, service_tier: str | None = None) -> str:

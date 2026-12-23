@@ -56,6 +56,8 @@ def _is_first_output_event(event: Any) -> bool:
         return bool(event.delta)
     if event.type == "response.output_item.added":
         return event.item.type in {"function_call", "web_search_call", "custom_tool_call"}
+    if event.type == "response.output_item.done":
+        return event.item.type == "function_call"
     if event.type == "response.content_part.added":
         return event.part.type == "output_text" and bool(event.part.text)
     return False
@@ -459,12 +461,29 @@ class ResponseCollector(CompletionCollector):
                 return self._emit_stream_items([released, TimbalContentBlockStop(id=content_block_id)])
             return None
         elif event.item.type == "function_call":
-            content_block_id = event.item.id
-            self._finish_function_call(content_block_id, event.item)
-            if content_block_id in self.content_blocks:
-                return TimbalContentBlockStop(id=content_block_id)
+            item = event.item
+            item_id = getattr(item, "id", None)
+            start = None
+            if item_id not in self.content:
+                # A gateway may send the whole call in .done without a preceding .added.
+                args = getattr(item, "arguments", None)
+                if (
+                    not item_id
+                    or not getattr(item, "call_id", None)
+                    or not getattr(item, "name", None)
+                    or getattr(item, "status", None) not in (None, "completed")
+                    or not isinstance(args, str)
+                    or (not args.strip() and not self._is_parameterless_tool(item.name))
+                ):
+                    raise ValueError("Incomplete function call in Responses output_item.done")
+                start = self._handle_output_item_added(event)
             else:
+                self._finish_function_call(item_id, item)
+            if item_id not in self.content_blocks:
                 return None
+            self.content_blocks.remove(item_id)
+            stop = TimbalContentBlockStop(id=item_id)
+            return self._emit_stream_items([start, stop]) if start else stop
         elif event.item.type == "custom_tool_call":
             # Track server-side custom tool requests for cost tracking.
             tool_name = event.item.name

@@ -512,14 +512,48 @@ async def test_chat_unidentified_arguments_cannot_execute(wire, monkeypatch, ind
     assert len(requests) == 1
 
 
-async def test_chat_usage_without_repeated_model(wire, monkeypatch):
+@pytest.mark.usefixtures("decoder")
+@pytest.mark.parametrize("index", [{"index": 0}, {}], ids=["reused", "omitted"])
+async def test_chat_sequential_parameterless_calls(wire, monkeypatch, index):
+    monkeypatch.setattr("timbal.core.llm.router.TIMBAL_OPENAI_API", "chat_completions")
+    requests, replies = wire
+    ran = []
+
+    def ping() -> str:
+        """Return a short ping."""
+        ran.append("ping")
+        return "pong"
+
+    def call(call_id, args):
+        tool = {**index, "id": call_id, "type": "function", "function": {"name": "ping", "arguments": args}}
+        return chat({"tool_calls": [tool]})
+
+    replies.extend(
+        [
+            stream(call("first", ""), call("second", "{}"), chat({}, "tool_calls"), "[DONE]"),
+            ok_reply("chat_completions"),
+        ]
+    )
+    agent = Agent(name="probe", model=OPENAI, tracing_provider=None, tools=[ping])
+    events = [event async for event in agent(prompt="ping twice", max_retries=0)]
+    assert events[-1].status.code == "success", events[-1].error
+    assert ran == ["ping", "ping"]
+    assert [e.item.id for e in events if e.type == "DELTA" and isinstance(e.item, ToolUse)] == ["first", "second"]
+    messages = json.loads(requests[1].content)["messages"]
+    calls = next(m["tool_calls"] for m in messages if m["role"] == "assistant")
+    assert [json.loads(c["function"]["arguments"]) for c in calls] == [{}, {}]
+    assert len({c["id"] for c in calls}) == 2
+
+
+@pytest.mark.parametrize("tail", [{"choices": []}, {}], ids=["empty", "omitted"])
+async def test_chat_usage_without_repeated_model(wire, monkeypatch, tail):
     monkeypatch.setattr("timbal.core.llm.router.TIMBAL_OPENAI_API", "chat_completions")
     requests, replies = wire
     replies.append(
         stream(
             chat({"content": "ok"}),
             {"choices": [{"index": 0, "finish_reason": "stop"}]},
-            {"choices": [], "usage": {"prompt_tokens": 9, "completion_tokens": 3}},
+            {**tail, "usage": {"prompt_tokens": 9, "completion_tokens": 3}},
             "[DONE]",
         )
     )
@@ -531,6 +565,73 @@ async def test_chat_usage_without_repeated_model(wire, monkeypatch):
     assert result.usage[f"{OPENAI}:input_text_tokens"] == 9
     assert result.usage[f"{OPENAI}:output_text_tokens"] == 3
     assert len(requests) == 1
+
+
+@pytest.mark.usefixtures("decoder")
+@pytest.mark.parametrize(
+    "invalid",
+    [None, {"status": "incomplete"}, {"name": ""}, {"call_id": ""}, {"arguments": None}, {"arguments": ""}],
+    ids=["complete", "incomplete", "no-name", "no-call-id", "missing-args", "ambiguous-args"],
+)
+async def test_responses_done_only_function_call(wire, monkeypatch, invalid):
+    monkeypatch.setattr("timbal.core.llm.router.TIMBAL_OPENAI_API", "responses")
+    requests, replies = wire
+    ran = []
+
+    def lookup(city: str = "default") -> str:
+        """Return the requested city."""
+        ran.append(city)
+        return city
+
+    created, *_, completed = response_events("")
+    item = {
+        "type": "function_call",
+        "id": "f",
+        "call_id": "c",
+        "name": "lookup",
+        "arguments": '{"city":"Lima"}',
+        "status": "completed",
+        **(invalid or {}),
+    }
+    done = {"type": "response.output_item.done", "output_index": 0, "item": item}
+    completed["response"]["output"] = [item]
+    replies.extend([stream(created, done, completed), ok_reply("responses")])
+    agent = Agent(name="probe", model=OPENAI, tracing_provider=None, tools=[lookup])
+    events = [event async for event in agent(prompt="lookup", max_retries=0)]
+    if invalid:
+        assert events[-1].status.code == "error"
+        assert not ran and len(requests) == 1
+        return
+    assert events[-1].status.code == "success", events[-1].error
+    assert ran == ["Lima"]
+    assert streamed_tool_inputs(events) == {"f": {"city": "Lima"}}
+    assert [e.item.type for e in events if e.type == "DELTA" and e.item.id == "f"] == ["tool_use", "content_block_stop"]
+    history = json.loads(requests[1].content)["input"]
+    call, output = [i for i in history if i.get("call_id") == "c"]
+    assert call["name"] == "lookup" and json.loads(call["arguments"]) == {"city": "Lima"}
+    assert output["type"] == "function_call_output"
+
+
+@pytest.mark.usefixtures("decoder")
+async def test_responses_repeated_done_for_parameterless_tool(wire, monkeypatch):
+    monkeypatch.setattr("timbal.core.llm.router.TIMBAL_OPENAI_API", "responses")
+    requests, replies = wire
+    ran = []
+
+    def ping() -> str:
+        """Return a short ping."""
+        ran.append("ping")
+        return "pong"
+
+    created, *_, completed = response_events("")
+    item = {"type": "function_call", "id": "f", "name": "ping", "call_id": "c", "arguments": "", "status": "completed"}
+    done = {"type": "response.output_item.done", "output_index": 0, "item": item}
+    replies.extend([stream(created, done, done, completed), ok_reply("responses")])
+    agent = Agent(name="probe", model=OPENAI, tracing_provider=None, tools=[ping])
+    events = [event async for event in agent(prompt="ping", max_retries=0)]
+    assert events[-1].status.code == "success", events[-1].error
+    assert ran == ["ping"] and len(requests) == 2
+    assert [e.item.type for e in events if e.type == "DELTA" and e.item.id == "f"] == ["tool_use", "content_block_stop"]
 
 
 async def test_responses_hosted_search_replays_native_items(wire, monkeypatch):
