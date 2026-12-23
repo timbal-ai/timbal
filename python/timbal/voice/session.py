@@ -2241,10 +2241,12 @@ class VoiceSession:
         self._person: PersonListener | None = None
         self._listening_since: float | None = None
         self._listening_ends = False
-        self._caller_transcribed = asyncio.Event()
-        # Recorded calls use the same caller feed before and after the handover.
+        self._caller_transcribed: asyncio.Event | None = None
+        # A recorded bridge needs capture to run independently of STT from the start of the ring.
         self._mic_feed: TranscriberFeed | None = None
         self._mic_feed_task: asyncio.Task[None] | None = None
+        self._sending_mic: AsyncIterator[bytes] | None = None
+        self._mic_reader: asyncio.Task[None] | None = None
         # The ready-made lines said this call, each once, by when it was last
         # said (oldest first), so the next turn picks one said long ago.
         self._filler_phrases_said: list[str] = []
@@ -2764,6 +2766,7 @@ class VoiceSession:
             on_usage=self._event_queue.put_nowait,
         )
         self._person.start()
+        self._caller_transcribed = asyncio.Event()
         self._start_mic_feed().release_backpressure()
         self._watch_for_event_turns()
         logger.info("voice_listening", transcribed=stt is not None)
@@ -2821,18 +2824,31 @@ class VoiceSession:
     def _start_mic_feed(self) -> TranscriberFeed:
         if self._mic_feed is None:
             self._mic_feed = TranscriberFeed(self.stt, self.audio_input)
-            self._mic_feed_task = self._spawn_session_task(self._transcribe_mic(self._mic_feed), name="voice-mic-stt")
+            if self._sending_mic is not None:
+                # The reader is inside push_audio. It becomes the STT worker when that push returns.
+                # Only the replacement reader consumes the iterator from here on.
+                self._mic_feed_task = self._mic_reader
+                self._mic_reader = self._spawn_session_task(
+                    self._forward_audio(self._sending_mic), name="voice-bridge-mic"
+                )
+            else:
+                self._mic_feed_task = self._spawn_session_task(
+                    self._transcribe_mic(self._mic_feed), name="voice-mic-stt"
+                )
         return self._mic_feed
 
     async def _transcribe_mic(self, feed: TranscriberFeed) -> None:
         try:
             await feed.pump(before_push=self._detect_caller_audio)
         except Exception as e:  # noqa: BLE001 - the recording, and the person's words, go on
-            if self.listening:
-                logger.error("listening_caller_transcriber_failed", error=str(e), exc_info=True)
-            else:
-                logger.error("audio_forward_error", error=str(e), exc_info=True)
-                await self._emit(SessionError(message=f"Audio input error: {e}"))
+            await self._caller_push_failed(e)
+
+    async def _caller_push_failed(self, error: Exception) -> None:
+        if self.listening:
+            logger.error("listening_caller_transcriber_failed", error=str(error), exc_info=True)
+        else:
+            logger.error("audio_forward_error", error=str(error), exc_info=True)
+            await self._emit(SessionError(message=f"Audio input error: {error}"))
 
     async def _settle_caller_words(self) -> None:
         """The caller's last words: their transcriber may only settle them on a pause it will not hear.
@@ -2843,7 +2859,8 @@ class VoiceSession:
         if self._mic_feed is not None and self._mic_feed_task is not None:
             self._mic_feed.end()
             await asyncio.wait({self._mic_feed_task})
-        await wait_for_last_words(self._caller_transcribed)
+        if self._caller_transcribed is not None:
+            await wait_for_last_words(self._caller_transcribed)
 
     def end_call(self, *, grace_secs: float | None = None) -> None:
         """Hang up once what the agent is saying has been heard.
@@ -4189,16 +4206,12 @@ class VoiceSession:
             # otherwise nothing is consuming mic audio while we speak.
             self._maybe_start_greeting()
 
-            audio_task = asyncio.create_task(self._forward_audio(audio_in))
+            self._mic_reader = asyncio.create_task(self._forward_audio(audio_in))
             stt_task = asyncio.create_task(self._process_stt_events())
             sweep_task = asyncio.create_task(self._sweep_stale_partials())
             self._last_user_activity_at = time.monotonic()
             if self.user_idle is not None:
                 self._idle_task = asyncio.create_task(self._user_idle_watch())
-            background = [
-                t for t in (audio_task, stt_task, sweep_task, self._idle_task, self._backchannel_task) if t is not None
-            ]
-
             try:
                 while True:
                     event = await self._event_queue.get()
@@ -4206,10 +4219,16 @@ class VoiceSession:
                         break
                     yield event
             finally:
+                background = [
+                    t
+                    for t in (self._mic_reader, stt_task, sweep_task, self._idle_task, self._backchannel_task)
+                    if t is not None
+                ]
                 for task in background:
                     if not task.done():
                         task.cancel()
                 await asyncio.gather(*background, return_exceptions=True)
+                self._mic_reader = None
 
         except GeneratorExit:
             # The consumer stopped reading (it left its loop, or failed in it). Clean up below, but there
@@ -4861,11 +4880,8 @@ class VoiceSession:
 
     async def _forward_audio(self, audio_in: AsyncIterable[bytes]) -> None:
         try:
-            # Capture before waiting on STT. Otherwise a blocked push can leave pre-handover
-            # frames in the transport until the recorder has switched to the operator.
-            if self._recorder is not None:
-                self._start_mic_feed()
-            async for chunk in audio_in:
+            stream = aiter(audio_in)
+            async for chunk in stream:
                 if self._record_audio:
                     self._input_audio_chunks.append(chunk)
                 if self._mic_feed is not None and self._mic_feed.ended:
@@ -4876,11 +4892,29 @@ class VoiceSession:
                 if not chunk:
                     # A stream marker is for the recording alone.
                     continue
-                if self._mic_feed is None:
-                    self._detect_caller_audio(chunk)
+                if self._mic_feed is not None:
+                    if self.listening or self._turn_open_tools or not self._mic_feed.idle:
+                        await self._mic_feed.feed_caller(chunk)
+                        continue
+                    # The bridge did not take the call. Once the queue drains, return to direct delivery.
+                    if self._mic_feed_task is not None:
+                        self._mic_feed_task.cancel()
+                    self._mic_feed_task = None
+                    self._mic_feed = None
+                self._detect_caller_audio(chunk)
+                self._sending_mic = stream
+                try:
                     await self.stt.push_audio(chunk)
-                else:
-                    await self._mic_feed.feed_caller(chunk)
+                except Exception as e:
+                    if self._mic_feed is None:
+                        raise
+                    # Handover began during this push. Still take over the queue, without retrying the frame.
+                    await self._caller_push_failed(e)
+                finally:
+                    self._sending_mic = None
+                if self._mic_feed is not None:
+                    await self._transcribe_mic(self._mic_feed)
+                    return
         except asyncio.CancelledError:
             pass
         except Exception as e:
@@ -5523,7 +5557,8 @@ class VoiceSession:
             await self._emit(SessionError(message=f"STT error: {e}"))
         if self.listening:
             # The caller's words stop here. The recording, and the person's words, do not.
-            self._caller_transcribed.set()
+            if self._caller_transcribed is not None:
+                self._caller_transcribed.set()
             logger.warning("listening_caller_transcriber_ended")
             return
         # STT stream ended (exhausted, error, or connection lost).
@@ -6297,10 +6332,13 @@ class VoiceSession:
         name = tool_path.rpartition(".")[2]
         if self._turn_tool_batch_inflight == 0:
             self._tools_busy_since = time.monotonic()
-        if _is_bridge_tool_name(name) and self._turn_deadline is not None:
-            # The ring and the platform's settling, then the reply: the turn's deadline must not end the turn
-            # (and apologize) while the phone still rings.
-            self._turn_deadline = max(self._turn_deadline, time.monotonic() + MAX_BRIDGE_SECS + _BRIDGE_REPLY_SECS)
+        if _is_bridge_tool_name(name):
+            if self._recorder is not None:
+                self._start_mic_feed()
+            if self._turn_deadline is not None:
+                # The ring and the platform's settling, then the reply: the turn's deadline must not end the turn
+                # (and apologize) while the phone still rings.
+                self._turn_deadline = max(self._turn_deadline, time.monotonic() + MAX_BRIDGE_SECS + _BRIDGE_REPLY_SECS)
         mode = self._tool_interruption_mode(name)
         self._turn_open_tools[tool_path] = self._turn_open_tools.get(tool_path, 0) + 1
         self._turn_tool_batch_inflight += 1

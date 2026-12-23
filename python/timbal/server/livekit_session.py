@@ -730,9 +730,9 @@ async def _run_livekit_session(
     send_q: asyncio.Queue[dict[str, Any] | None] = asyncio.Queue()
     call_control_holder: dict[str, LivekitCallControl | None] = {"c": None}
     pending_disconnect: asyncio.Task | None = None
-    # Whoever else is in the room: a person a bridge dialed in. Their audio is only used once the platform says
-    # the call is theirs (``_start_listening``), and is kept by identity because their line joins before that.
-    other_tracks: dict[str, asyncio.Queue[Any]] = {}
+    # A bridge can publish before handover. Keep just the current track per line until the platform picks one.
+    other_tracks: dict[str, Any] = {}
+    listened_tracks: asyncio.Queue[Any] | None = None
     listened_identity: str | None = None
     listened_call_ended = False
     # The loop keeps only weak references to its tasks, and the agent's last turn can take a while.
@@ -872,7 +872,10 @@ async def _run_livekit_session(
             return
         if caller_participant is not participant:
             identity = getattr(participant, "identity", "") or ""
-            other_tracks.setdefault(identity, asyncio.Queue()).put_nowait(track)
+            if identity and listened_identity is None:
+                other_tracks[identity] = track
+            elif identity == listened_identity and listened_tracks is not None and not listened_call_ended:
+                listened_tracks.put_nowait(track)
             return
         mic_tracks.put_nowait(track)
         if guard is not None:
@@ -896,14 +899,16 @@ async def _run_livekit_session(
         The attribute is the answer the platform waits for. Without it the agent is taken out of the room, so every
         way of not listening ends there: nothing here may set it early, or make up for not setting it.
         """
-        nonlocal listened_identity
+        nonlocal listened_identity, listened_tracks
         if listened_identity is not None or session_aborted.is_set():
             return
         sess = session_holder.get("s")
         if sess is None or not hasattr(sess, "listen"):
             logger.warning("voice_livekit_cannot_listen", reason="no_session" if sess is None else "pipeline")
             return
-        tracks = other_tracks.setdefault(identity, asyncio.Queue())
+        tracks: asyncio.Queue[Any] = asyncio.Queue()
+        if identity in other_tracks:
+            tracks.put_nowait(other_tracks[identity])
 
         async def _person_pcm() -> Any:
             # A new track on the same line is still the same person.
@@ -923,6 +928,8 @@ async def _run_livekit_session(
         if not sess.listening:
             return
         listened_identity = identity
+        listened_tracks = tracks
+        other_tracks.clear()
 
         async def confirm() -> None:
             if listened_call_ended or session_aborted.is_set() or sess.closed:
@@ -950,6 +957,7 @@ async def _run_livekit_session(
 
     def _on_participant_disconnected(participant: Any) -> None:
         identity = getattr(participant, "identity", "") or ""
+        other_tracks.pop(identity, None)
         if caller_identity and identity == caller_identity:
             if not _listened_call_over("caller"):
                 _arm_caller_disconnect(participant)

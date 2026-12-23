@@ -26,6 +26,7 @@ from timbal.voice import (
     FillerConfig,
     FillerSpoken,
     SessionEnded,
+    SessionError,
     SessionStarted,
     TranscriptEvent,
     VoiceSession,
@@ -504,6 +505,119 @@ async def test_a_slow_transcriber_still_gets_everything_said_before_the_end(who:
     assert recorder.duration_secs == pytest.approx(20 * 0.02, abs=0.01)
 
 
+@pytest.mark.parametrize("record", [False, True])
+async def test_ordinary_calls_send_each_frame_directly_before_reading_the_next(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, record: bool
+) -> None:
+    recorder = CallRecorder(tmp_path / "ordinary.mp3") if record else None
+    call = Call(recorder=recorder)
+    blocked, release = asyncio.Event(), asyncio.Event()
+    pushed: list[bytes] = []
+    seen = []
+
+    async def push(chunk: bytes) -> None:
+        if not pushed:
+            blocked.set()
+            await asyncio.wait_for(release.wait(), timeout=3)
+        pushed.append(chunk)
+
+    monkeypatch.setattr(call.stt, "push_audio", push)
+    words = [CHUNK, b"\x02\x00" * 320]
+
+    async def drive() -> None:
+        for word in words:
+            call.mic.put_nowait(word)
+        await asyncio.wait_for(blocked.wait(), timeout=2)
+        seen.append((call.mic.qsize(), call.session._mic_feed, call.session._mic_feed_task))
+        release.set()
+        await _until(lambda: len(pushed) == 2)
+        await call.session.close()
+
+    await call.run(drive)
+    assert seen == [(1, None, None)]
+    assert pushed == words
+    if recorder is not None:
+        assert recorder.duration_secs == pytest.approx(0.04)
+
+
+@pytest.mark.parametrize("ring_during_push", [False, True])
+async def test_unsuccessful_bridge_drains_then_resumes_direct_audio(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ring_during_push: bool
+) -> None:
+    recorder = CallRecorder(tmp_path / "call.mp3")
+    call = Call(recorder=recorder)
+    session = call.session
+    blocked, release = asyncio.Event(), asyncio.Event()
+    pushed: list[bytes] = []
+    senders = []
+
+    async def push(chunk: bytes) -> None:
+        senders.append(asyncio.current_task())
+        if chunk == CHUNK:
+            blocked.set()
+            await asyncio.wait_for(release.wait(), timeout=3)
+        pushed.append(chunk)
+
+    monkeypatch.setattr(call.stt, "push_audio", push)
+    words = [CHUNK, b"\x02\x00" * 320, b"\x03\x00" * 320]
+
+    async def drive() -> None:
+        if not ring_during_push:
+            session._note_tool_start("desk.bridge_call", "dial")
+        call.mic.put_nowait(words[0])
+        await asyncio.wait_for(blocked.wait(), timeout=2)
+        if ring_during_push:
+            session._note_tool_start("desk.bridge_call", "dial")
+        call.mic.put_nowait(words[1])
+        await _until(lambda: recorder.duration_secs >= 0.04)
+        session._note_tool_output("desk.bridge_call", paused=False)
+        release.set()
+        await _until(lambda: len(pushed) == 2)
+        call.mic.put_nowait(words[2])
+        await _until(lambda: len(pushed) == 3)
+        await session.close()
+
+    await call.run(drive)
+    assert pushed == words
+    assert senders[0] is senders[1] and senders[2] is not senders[1]
+    assert session._mic_feed is None and session._mic_feed_task is None
+    assert recorder.duration_secs == pytest.approx(0.06)
+
+
+async def test_a_push_failing_during_handover_does_not_strand_queued_audio(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    recorder = CallRecorder(tmp_path / "call.mp3")
+    call = Call(recorder=recorder, person_stt=None)
+    blocked, release = asyncio.Event(), asyncio.Event()
+    pushed: list[bytes] = []
+    after = b"\x02\x00" * 320
+
+    async def push(chunk: bytes) -> None:
+        pushed.append(chunk)
+        if chunk == CHUNK:
+            blocked.set()
+            await asyncio.wait_for(release.wait(), timeout=3)
+            raise RuntimeError("single failed push")
+
+    monkeypatch.setattr(call.stt, "push_audio", push)
+
+    async def drive() -> None:
+        call.mic.put_nowait(CHUNK)
+        await asyncio.wait_for(blocked.wait(), timeout=2)
+        await call.hand_over()
+        call.mic.put_nowait(after)
+        await _until(call.mic.empty)
+        release.set()
+        await _until(lambda: after in pushed or any(isinstance(e, SessionError) for e in call.events))
+        await call.session.close()
+
+    events = await call.run(drive)
+    assert pushed == [CHUNK, after]
+    assert not any(isinstance(e, SessionError) for e in events)
+    assert recorder.duration_secs == pytest.approx(0.04)
+
+
 async def test_a_blocked_caller_push_does_not_move_speech_across_handover(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -570,11 +684,15 @@ async def test_recorded_caller_with_a_full_transcription_queue(
     words = [bytes([n, 0]) * 320 for n in range(1, 5)]
 
     async def drive() -> None:
+        # Only a ringing bridge needs to keep capturing independently of STT.
+        await call.stt.inject(committed(REQUEST))
+        await _until(lambda: call.session._mic_feed is not None)
         for word in words[:3]:
             call.mic.put_nowait(word)
         await _until(lambda: recorder.duration_secs >= 0.06)
         if handover:
-            await call.hand_over()
+            call.session.listen(call._drain(call.person_audio))
+            call.answered.set()
         call.mic.put_nowait(words[3])
         if handover:
             # Keep recording the caller even while STT is still stuck.

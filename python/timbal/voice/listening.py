@@ -86,7 +86,13 @@ class TranscriberFeed:
         self._behind = False
         self._space: asyncio.Event | None = asyncio.Event()
         self._stopped = False
+        self._waiting = False
         self.ended = False
+
+    @property
+    def idle(self) -> bool:
+        """The worker can retire without interrupting or discarding a push."""
+        return self._waiting and self._chunks.empty()
 
     def release_backpressure(self) -> None:
         """Release a caller blocked on a full queue. Neither side waits on STT after handover."""
@@ -130,7 +136,12 @@ class TranscriberFeed:
     async def pump(self, *, before_push: Callable[[bytes], None] | None = None) -> None:
         """Push until :meth:`end`, then settle. The one place that pushes to the transcriber."""
         try:
-            while (chunk := await self._chunks.get()) is not None:
+            while True:
+                self._waiting = True
+                chunk = await self._chunks.get()
+                self._waiting = False
+                if chunk is None:
+                    break
                 self._backlog -= len(chunk)
                 if self._space is not None:
                     self._space.set()
@@ -139,6 +150,7 @@ class TranscriberFeed:
                 await self._stt.push_audio(chunk)
             await settle_transcriber(self._stt, self._config)
         finally:
+            self._waiting = False
             self._stopped = True
             self.release_backpressure()
 

@@ -140,6 +140,20 @@ async def test_it_listens_to_the_person_whose_line_had_already_joined(call: _Cal
     assert call.attributes == [{"timbal.agent_mode": "listening"}]
 
 
+@pytest.mark.parametrize("left", [False, True])
+async def test_before_handover_only_the_current_operator_track_is_retained(call: _Call, left: bool) -> None:
+    call.joins(call.operator, b"old")
+    if left:
+        call.leaves(call.operator)
+        call.told_to_listen()
+        call.joins(call.operator, b"current")
+    else:
+        call.joins(call.operator, b"current")
+        call.told_to_listen()
+    await _settle()
+    assert call.session.heard == [b"", b"current"]
+
+
 async def test_delayed_stream_markers_keep_both_tracks_at_their_start_times(
     call: _Call, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
