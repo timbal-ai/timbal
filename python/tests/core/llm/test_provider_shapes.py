@@ -16,22 +16,24 @@ CASES = max(3, int(os.getenv("TIMBAL_SHAPE_CASES", "3")))
 
 
 @pytest.fixture(params=["timbal", "sdk"])
-def decoder(request, monkeypatch):
+def decoder(request, monkeypatch, wire, mock_provider_http):
     # Both clients see the same HTTP bytes via the wire fixture. SDKs are dev-only.
     if request.param == "sdk":
 
-        def with_transport(sdk):
-            def create(*, verify, **kwargs):
-                return sdk(http_client=httpx.AsyncClient(verify=verify), **kwargs)
+        def with_transport(provider, sdk):
+            def create(**kwargs):
+                kwargs.pop("verify", None)  # The mock transport never negotiates TLS.
+                return sdk(http_client=mock_provider_http(provider, wire.respond), **kwargs)
 
             return create
 
         monkeypatch.setattr(
-            "timbal.core.llm.http_transport.OpenAIClient", with_transport(pytest.importorskip("openai").AsyncOpenAI)
+            "timbal.core.llm.http_transport.OpenAIClient",
+            with_transport("openai", pytest.importorskip("openai").AsyncOpenAI),
         )
         monkeypatch.setattr(
             "timbal.core.llm.http_transport.AnthropicClient",
-            with_transport(pytest.importorskip("anthropic").AsyncAnthropic),
+            with_transport("anthropic", pytest.importorskip("anthropic").AsyncAnthropic),
         )
 
 
@@ -659,6 +661,7 @@ async def test_responses_repeated_done_for_parameterless_tool(wire, monkeypatch)
     assert [e.item.type for e in events if e.type == "DELTA" and e.item.id == "f"] == ["tool_use", "content_block_stop"]
 
 
+@pytest.mark.usefixtures("decoder")
 async def test_responses_hosted_search_replays_native_items(wire, monkeypatch):
     monkeypatch.setattr("timbal.core.llm.router.TIMBAL_OPENAI_API", "responses")
     requests, replies = wire
@@ -670,7 +673,7 @@ async def test_responses_hosted_search_replays_native_items(wire, monkeypatch):
         return city
 
     # Hosted search uses an object for arguments and no client call ID, unlike the
-    # local function call that follows. The pinned SDK doesn't describe these items.
+    # local function call that follows.
     search = {
         "type": "tool_search_call",
         "id": "s",

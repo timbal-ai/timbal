@@ -313,7 +313,9 @@ class TestFallbackRouterIntegration:
         ],
     )
     @pytest.mark.parametrize("override", ["inherit", "native", "empty"])
-    async def test_cross_provider_params_with_real_sdks(self, primary, backup, shared, native, override, monkeypatch):
+    async def test_cross_provider_params_with_real_sdks(
+        self, primary, backup, shared, native, override, monkeypatch, mock_provider_http
+    ):
         """Keep real SDK argument validation and serialization, mocking only HTTP."""
         from timbal.core.llm import router as router_module
         from timbal.state import _call_id, _run_context_var
@@ -346,11 +348,11 @@ class TestFallbackRouterIntegration:
         async with (
             AsyncAnthropic(
                 api_key="test-key", max_retries=0,
-                http_client=httpx.AsyncClient(transport=httpx.MockTransport(respond)),
+                http_client=mock_provider_http("anthropic", respond),
             ) as anthropic,
             AsyncOpenAI(
                 api_key="test-key", max_retries=0,
-                http_client=httpx.AsyncClient(transport=httpx.MockTransport(respond)),
+                http_client=mock_provider_http("openai", respond),
             ) as openai,
         ):
             async def resolve_client(provider, *_args):

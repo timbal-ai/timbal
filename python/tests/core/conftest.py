@@ -10,6 +10,33 @@ from timbal.types.message import Message
 
 
 @pytest.fixture
+def mock_provider_http():
+    """Match the mock transport to each SDK, even when both HTTPX packages are installed."""
+    import httpx
+
+    def create(provider, respond):
+        if provider == "anthropic":
+            from anthropic import DefaultAsyncHttpxClient
+        else:
+            from openai import DefaultAsyncHttpxClient
+
+        if issubclass(DefaultAsyncHttpxClient, httpx.AsyncClient):
+            return httpx.AsyncClient(transport=httpx.MockTransport(respond))
+
+        import httpx2
+
+        def handle(request):
+            reply = respond(request)
+            # Keep SSE chunks intact for the streaming decoder tests.
+            content = reply.content if reply.is_stream_consumed else reply.aiter_raw()
+            return httpx2.Response(reply.status_code, headers=dict(reply.headers), content=content)
+
+        return httpx2.AsyncClient(transport=httpx2.MockTransport(handle))
+
+    return create
+
+
+@pytest.fixture
 def fresh_mcp_logger(monkeypatch):
     # A previous setup_logging() can leave the module logger bound to old
     # processors that bypass structlog.testing.capture_logs() in this test.

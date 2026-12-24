@@ -89,7 +89,7 @@ all = [
 [dependency-groups]
 dev = [
   "anthropic>=0.83.0",  # SDK fixtures and reference benchmarks only
-  "openai>=1.60.0",  # SDK fixtures and reference benchmarks only
+  "openai>=1.99.2",  # SDK fixtures and reference benchmarks only
   "lancedb>=0.25.3",
   "pyngrok>=7.2.3",
   "pytest>=8.3.4",

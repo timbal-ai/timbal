@@ -597,7 +597,7 @@ class TestOpenAIAndGroqRequests:
         for api in (("responses", "chat_completions") if model.startswith(("openai/", "xai/")) else ("responses",))
     ],
 )
-async def test_catalog_models_serialize_pinned_sections(model_id, openai_api, monkeypatch):
+async def test_catalog_models_serialize_pinned_sections(model_id, openai_api, monkeypatch, mock_provider_http):
     """Exercise router dispatch and SDK serialization for each catalog entry without external calls."""
     from anthropic import AsyncAnthropic
     from openai import AsyncOpenAI
@@ -621,7 +621,7 @@ async def test_catalog_models_serialize_pinned_sections(model_id, openai_api, mo
     monkeypatch.setattr("timbal.core.llm.router.TIMBAL_OPENAI_API", openai_api)
     _make_run_context()
     prompt = _render_pinned({"role": "Answer briefly."}, "abcd1234")
-    async with httpx.AsyncClient(transport=httpx.MockTransport(capture)) as http:
+    async with mock_provider_http(provider, capture) as http:
         sdk = AsyncAnthropic if provider == "anthropic" else AsyncOpenAI
         base_url = "https://test.invalid" if provider == "anthropic" else "https://test.invalid/v1"
         client = sdk(api_key="test-key", base_url=base_url, http_client=http)

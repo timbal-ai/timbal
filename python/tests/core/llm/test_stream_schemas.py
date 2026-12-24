@@ -47,10 +47,16 @@ def test_chat_completions_schema():
     check(
         ChatCompletionChunk.model_fields,
         handled={"choices", "model", "service_tier", "usage"},
-        ignored={"id", "created", "object", "system_fingerprint"},
+        ignored={"id", "created", "object", "system_fingerprint", "obfuscation"},
+        unsupported={"moderation"},
     )
     check(Choice.model_fields, handled={"delta", "finish_reason"}, ignored={"index", "logprobs"})
-    check(ChoiceDelta.model_fields, handled=_Delta.__annotations__, ignored={"role"}, unsupported={"function_call"})
+    check(
+        ChoiceDelta.model_fields,
+        handled=_Delta.__annotations__,
+        ignored={"role"},
+        unsupported={"audio", "function_call"},
+    )
     check(ChoiceDeltaToolCall.model_fields, handled={"index", "id", "function"}, ignored={"type"})
     check(ChoiceDeltaToolCallFunction.model_fields, handled={"name", "arguments"})
 
@@ -58,7 +64,12 @@ def test_chat_completions_schema():
 def test_messages_schema():
     check(variants(RawMessageStreamEvent), handled=MESSAGE_EVENTS)
     check(variants(RawContentBlockDelta), handled={*_DELTA_FIELDS, "citations_delta"})
-    check(Delta.model_fields, handled={"stop_reason"}, ignored={"stop_sequence"}, unsupported={"container"})
+    check(
+        Delta.model_fields,
+        handled={"stop_reason"},
+        ignored={"stop_sequence", "stop_details"},
+        unsupported={"container"},
+    )
     check(
         variants(ContentBlock),
         handled={"text", "thinking", "tool_use", "server_tool_use"},
@@ -80,13 +91,25 @@ def test_response_items():
     check(
         variants(ResponseOutputItem),
         handled={"function_call", "message", "reasoning", "web_search_call", "custom_tool_call"},
-        preserved={"image_generation_call"},
+        preserved=CustomContent.OPENAI_ITEMS,
         unsupported={
+            "additional_tools",
+            "clock_call",
+            "clock_call_output",
+            "configuration_update",
+            "current_time_reminder",
+            "custom_tool_call_output",
             "file_search_call",
+            "function_call_output",
             "computer_call",
+            "computer_call_output",
             "compaction",
             "code_interpreter_call",
             "local_shell_call",
+            "local_shell_call_output",
+            "program",
+            "program_output",
+            "reasoning_deadline",
             "shell_call",
             "shell_call_output",
             "apply_patch_call",
@@ -94,6 +117,11 @@ def test_response_items():
             "mcp_call",
             "mcp_list_tools",
             "mcp_approval_request",
+            "mcp_approval_response",
+            "video_metadata_call",
+            "video_metadata_call_output",
+            "video_read_call",
+            "video_read_call_output",
         },
     )
 
@@ -120,6 +148,7 @@ def test_response_stream():
         ignored={
             "response.queued",
             "response.in_progress",
+            "response.compaction.compacting",
             "response.output_text.done",
             "response.reasoning_summary_part.done",
             "response.reasoning_summary_text.done",
@@ -155,5 +184,10 @@ def test_response_stream():
             "response.mcp_list_tools.completed",
             "response.mcp_list_tools.failed",
             "response.mcp_list_tools.in_progress",
+            "response.shell_call_command.added",
+            "response.shell_call_command.delta",
+            "response.shell_call_command.done",
+            "response.shell_call_output_content.delta",
+            "response.shell_call_output_content.done",
         },
     )

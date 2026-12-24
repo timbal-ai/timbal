@@ -446,7 +446,8 @@ class ResponseCollector(CompletionCollector):
         if getattr(event.item, "type", None) in CustomContent.OPENAI_ITEMS:
             # Keep hosted search items for replay and convert a completed picture to a persistable File.
             item = event.item
-            value = item.model_dump(mode="json", exclude_none=True) if hasattr(item, "model_dump") else dict(item)
+            # Hosted search can explicitly return call_id=null. Preserve it on replay.
+            value = item.model_dump(mode="json", exclude_unset=True) if hasattr(item, "model_dump") else dict(item)
             if value.get("type") == "tool_search_output":
                 bid = self._usage_billing_id()
                 if bid:
