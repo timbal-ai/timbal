@@ -238,6 +238,47 @@ agent = Agent(
 )
 ```
 
+### WhatsApp
+
+27 tools for the [Cloud API](https://developers.facebook.com/documentation/business-messaging/whatsapp), the official API of Meta for WhatsApp Business. They import from `timbal.tools`.
+
+- **Answer someone who wrote in the last 24 hours**: `WhatsAppSendText`, `WhatsAppSendImage`, `WhatsAppSendDocument`, `WhatsAppSendAudio`, `WhatsAppSendVideo`, `WhatsAppSendLocation`, `WhatsAppSendContacts`, `WhatsAppSendButtons`, `WhatsAppSendList`, `WhatsAppSendLinkButton` and `WhatsAppRequestInfo`, which asks for a location or a phone number. `WhatsAppSendReaction` and `WhatsAppMarkAsRead` work on a message received, and the second can show that an answer is being written.
+- **Write to anyone else**: `WhatsAppSendTemplate`, with a template Meta has approved.
+- **Templates**: `WhatsAppListTemplates`, `WhatsAppGetTemplate`, `WhatsAppCreateTemplate`, `WhatsAppUpdateTemplate` and `WhatsAppDeleteTemplate`.
+- **Files**: `WhatsAppGetMedia`, `WhatsAppDownloadMedia`, `WhatsAppUploadMedia` and `WhatsAppDeleteMedia`.
+- **Account**: `WhatsAppListPhoneNumbers`, `WhatsAppGetPhoneNumber`, `WhatsAppGetBusinessProfile` and `WhatsAppUpdateBusinessProfile`.
+
+```python
+from timbal import Agent
+from timbal.tools import WhatsAppDownloadMedia, WhatsAppListTemplates, WhatsAppSendTemplate, WhatsAppSendText
+
+agent = Agent(
+    name="support_agent",
+    model="openai/gpt-6.1-terra",
+    tools=[
+        WhatsAppSendText(),
+        WhatsAppDownloadMedia(),
+        WhatsAppListTemplates(),
+        WhatsAppSendTemplate(requires_approval=True),
+    ],
+)
+```
+
+`access_token`, `phone_number_id` and `business_account_id` each resolve tool field → `Integration("whatsapp")` → env: `WHATSAPP_ACCESS_TOKEN`, `WHATSAPP_PHONE_NUMBER_ID` and `WHATSAPP_BUSINESS_ACCOUNT_ID`. The environment is not read when there is an integration. The token is a system user token with `whatsapp_business_messaging` for messages and files, and `whatsapp_business_management` for templates, numbers and profile. `phone_number_id` is the id Meta gives to the number that writes, not the number. `business_account_id` is the account of the templates. When it is set, messages are also charged to it.
+
+<Warning>
+A message reaches a real person, and Meta charges for it. The accounts and permissions of the token are the real boundary, and the tools can write to any number the model gives them. Put them behind `requires_approval` unless the agent only answers people who write first. See [Approval gates](/human-in-the-loop/approval-gates).
+</Warning>
+
+- **Accepted is not delivered.** Sending returns `status: "accepted"` and a `message_id`. Whether the message is delivered, read or fails later only arrives at the [webhook](https://developers.facebook.com/documentation/business-messaging/whatsapp/webhooks/reference/messages/status) of your app, which these tools do not receive. A closed 24-hour window can also be reported there.
+- **Nothing is sent twice.** Only reads are repeated after a failure. If the connection is cut while sending, the error says that the message may have been sent.
+- **Phone numbers** need `+` and the country code. Without it, WhatsApp adds the country code of the business and may write to someone else, so the tools refuse it. The number of an incoming message has its country code already: put `+` in front. People who hide their number behind a username have a user id instead, such as `US.13491208655302741918`, which works the same way.
+- **Files to send** are an `https://` link that WhatsApp fetches itself, a data URL, a `File` or the id of an uploaded file. If WhatsApp cannot fetch a link, only the webhook says so. A model cannot name a path of the machine. To send a local file, pass `File("invoice.pdf")`, from `timbal.types.file`, in your code.
+- **Downloads** return the details of the file and, for images, PDF, Word, Excel and text up to 10 MB, the file itself, which the model sees. For audio, video and the rest they return the address of a saved copy in `file`, for example to transcribe it with another tool.
+- **Limits**: one number can write to the same person about once every 6 seconds, and to a limited number of people every 24 hours, which `WhatsAppGetPhoneNumber` returns.
+
+Receiving messages, creating templates with media, authentication or carousel templates, stickers, catalogs, flows, groups, calls and registering numbers are not covered. [WhatsApp assistant](/examples/guides/whatsapp-assistant) shows how to receive messages with a webhook.
+
 ### SAP
 
 Connect workflows and agents to HANA Cloud, published application APIs, CDS, SAP-managed agents and deterministic GUI scripts. [SAP framework tools](/agents/sap)
