@@ -2241,6 +2241,7 @@ class VoiceSession:
         # The person's side while the session listens (see ``listen``), and since when (wall clock).
         self._person: PersonListener | None = None
         self._listening_since: float | None = None
+        self._listening_tick = 0.0
         self._caller_line = LineStart()  # the caller's line being transcribed while listening
         self._listening_ends = False
         self._caller_transcribed: asyncio.Event | None = None
@@ -2748,11 +2749,13 @@ class VoiceSession:
         self._hangup_committed = False
         self._block_hangup_filler()
         self._listening_since = time.time()
+        # Both speakers share one high-resolution clock. The wall clock can tick slower than their replies.
+        self._listening_tick = time.perf_counter()
         # Carry only an unfinished caption. Preserve its age for the stale-partial check.
         caller = self._caller
         if caller.pending_partial and caller.partial_at > max(caller.arrived_at, caller.empty_at):
             age = max(0.0, time.monotonic() - caller.partial_at)
-            self._caller_line.note_words(caller.partial_text, self._listening_since - age)
+            self._caller_line.note_words(caller.partial_text, self._listening_tick - age)
         if self.started_at is not None:
             from_ms = round((self._listening_since - self.started_at) * 1000)
             self.recording_meta = {**(self.recording_meta or {}), "operator_from_ms": from_ms}
@@ -2785,7 +2788,8 @@ class VoiceSession:
 
         Each side has its own transcriber, so an answer can arrive before the question it answers.
         """
-        entry = TranscriptEntry(role=role, text=text, timestamp=max(said_at, self._listening_since or 0.0))
+        elapsed = max(0.0, said_at - self._listening_tick)
+        entry = TranscriptEntry(role=role, text=text, timestamp=(self._listening_since or 0.0) + elapsed)
         at = len(self._transcript)
         while (
             at and (last := self._transcript[at - 1]).role in ("user", "operator") and last.timestamp > entry.timestamp
@@ -6125,7 +6129,7 @@ class VoiceSession:
             # A bridge handed the caller over, or may have: what is said now is for the person, not the agent.
             if self.listening:
                 # Heard before the handover, settled after it.
-                self._add_heard_line("user", final_text, self._listening_since or 0.0)
+                self._add_heard_line("user", final_text, self._listening_tick)
             logger.info("stt_turn_dropped_handed_over", status=self._handover_status, text_preview=final_text[:80])
             return
         if self._queue_unheard_tail(final_text):

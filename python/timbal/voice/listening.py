@@ -13,8 +13,8 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import time
 from collections.abc import AsyncIterable, Callable
+from time import perf_counter
 from typing import Any
 
 import structlog
@@ -183,14 +183,14 @@ class LineStart:
         self._heard_at, self._partial = at, text
 
     def read(self, event: TranscriptEvent) -> tuple[str, float] | None:
-        """Only a nonempty final produces a line, but every final ends the previous partial."""
+        """Return the line and its perf_counter start. Even an empty final ends the previous partial."""
         if event.type not in ("partial", "committed"):
             return None
         if getattr(event, "_after_empty", False):
             self._partial = ""
         text = event.text.strip()
         if text:
-            self.note_words(text, time.time())
+            self.note_words(text, perf_counter())
         if event.type == "committed":
             self._partial = ""
             if text:

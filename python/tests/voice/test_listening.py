@@ -235,19 +235,20 @@ async def test_both_sides_are_transcribed_and_open_no_turn() -> None:
     assert call.person_stt._closed
 
 
-async def test_an_answer_transcribed_first_still_comes_after_the_question() -> None:
+async def test_an_answer_transcribed_first_still_comes_after_the_question(monkeypatch: pytest.MonkeyPatch) -> None:
     """The operator pauses, so their line is passed on after the caller's reply to it."""
     call = Call()
-    began: list[float] = []
 
     async def drive() -> None:
         await call.hand_over()
-        began.append(time.time())
+        now = call.session._listening_tick + 1
+        monkeypatch.setattr("timbal.voice.listening.perf_counter", lambda: now)
         await call.person_stt.inject(partial("Hello, car park"))
-        await asyncio.sleep(0.4)
-        began.append(time.time())
+        await _until(call.person_stt._queue.empty)
+        now += 1
         await call.stt.inject(partial("Hello, I am"))
-        await asyncio.sleep(0.4)
+        await _until(call.stt._queue.empty)
+        now += 1
         await call.person_stt.inject(partial("Hello, car park. Right."))
         await call.stt.inject(partial("Hello, I am locked in."))
         await call.stt.inject(committed("Hello, I am locked in."))
@@ -262,8 +263,9 @@ async def test_an_answer_transcribed_first_still_comes_after_the_question() -> N
         ("operator", "Hello, car park. Right."),
         ("user", "Hello, I am locked in."),
     ]
-    for entry, at in zip(call.session._transcript[1:], began, strict=True):
-        assert at <= entry.timestamp < at + 0.3
+    _, question, answer = call.session._transcript
+    assert question.timestamp == call.session._listening_since + 1
+    assert answer.timestamp == call.session._listening_since + 2
 
 
 async def test_a_line_is_never_dated_before_the_handover() -> None:
@@ -281,7 +283,7 @@ async def test_a_line_is_never_dated_before_the_handover() -> None:
 
 def test_a_line_is_dated_by_its_first_partial(monkeypatch: pytest.MonkeyPatch) -> None:
     now = [100.0]
-    monkeypatch.setattr("timbal.voice.listening.time", SimpleNamespace(time=lambda: now[0]))
+    monkeypatch.setattr("timbal.voice.listening.perf_counter", lambda: now[0])
     line = LineStart()
 
     def hear(at: float, text: str) -> None:
@@ -310,6 +312,7 @@ class _TimedWs:
 
     def __init__(self, frames: list[tuple[float, dict[str, Any]]]) -> None:
         self._frames, self._closed = list(frames), asyncio.Event()
+        self.sent_at: list[float] = []
 
     async def send(self, _data: Any) -> None: ...
 
@@ -325,6 +328,7 @@ class _TimedWs:
             raise StopAsyncIteration
         delay, frame = self._frames.pop(0)
         await asyncio.sleep(delay)
+        self.sent_at.append(time.perf_counter())
         return json.dumps(frame)
 
 
@@ -369,11 +373,10 @@ async def test_each_provider_dates_a_line_by_its_first_word(
     module: str, transcriber: str, frames: list[tuple[float, dict[str, Any]]], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     provider = importlib.import_module(f"timbal.voice.{module}")
-    connected: list[float] = []
+    socket = _TimedWs(frames)
 
     async def connect(_uri: str, **_kw: Any) -> _TimedWs:
-        connected.append(time.time())
-        return _TimedWs(frames)
+        return socket
 
     monkeypatch.setattr(provider, "ws_connect", connect)
     lines: list[tuple[str, float]] = []
@@ -383,15 +386,16 @@ async def test_each_provider_dates_a_line_by_its_first_word(
         config=AudioInputConfig(),
         stt=getattr(provider, transcriber)(api_key="test-key"),
         on_audio=lambda _chunk: None,
-        on_text=lambda text, said_at: lines.append((text, said_at - connected[0])),
+        on_text=lambda text, said_at: lines.append((text, said_at)),
     )
     person.start()
     await _until(lambda: len(lines) == 2)
     await person.aclose()
     assert [text for text, _ in lines] == ["Hello, car park.", "Which floor?"]
-    # Said at 0.1 s and 0.8 s, passed on at 0.7 s and 1.3 s.
-    assert 0.1 <= lines[0][1] < 0.5
-    assert 0.8 <= lines[1][1] < 1.2
+    # Use actual frame delivery times. An asyncio timer can wake before its requested deadline.
+    hello, revision, _, which, final = socket.sent_at[-5:]
+    assert hello <= lines[0][1] < revision
+    assert which <= lines[1][1] < final
 
 
 @pytest.mark.parametrize("provider", ["nova", "flux", "elevenlabs", "munsit", "openai"])
@@ -489,7 +493,9 @@ async def test_talking_does_not_cut_a_turn_that_is_still_running() -> None:
 
 
 @pytest.mark.parametrize("more_partials", [False, True])
-async def test_a_sentence_begun_before_the_handover_is_kept_once(more_partials: bool) -> None:
+async def test_a_sentence_begun_before_the_handover_is_kept_once(
+    more_partials: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
     call = Call()
     # The watchdog that settles words a transcriber forgot, without its usual wait.
     call.session._stale_partial_commit_secs = call.session._stale_partial_poll_secs = 0.05
@@ -499,9 +505,13 @@ async def test_a_sentence_begun_before_the_handover_is_kept_once(more_partials: 
         await _until(lambda: call.session._current_turn_task is not None)
         await call.stt.inject(partial("so as I was saying"))
         await _until(lambda: call.session._caller.pending_partial)
-        call.session.listen(call._drain(call.person_audio))
-        await call.person_stt.inject(committed("Go on."))
-        await _until(lambda: len(call.said) == 2)
+        # On a coarse wall clock, the operator can reply in the same tick as the handover.
+        with monkeypatch.context() as clock:
+            tick = time.time()
+            clock.setattr(time, "time", lambda: tick)
+            call.session.listen(call._drain(call.person_audio))
+            await call.person_stt.inject(committed("Go on."))
+            await _until(lambda: len(call.said) == 2)
         if more_partials:
             await call.stt.inject(partial("so as I was saying it is"))
         await asyncio.sleep(0.8)
@@ -519,13 +529,11 @@ async def test_a_discarded_partial_does_not_date_a_later_final_without_partials(
     empty_commit: bool, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     call = Call()
-    now = 0.0
 
     async def drive() -> None:
-        nonlocal now
         await call.hand_over()
-        now = time.time()
-        monkeypatch.setattr("timbal.voice.listening.time", SimpleNamespace(time=lambda: now))
+        now = call.session._listening_tick
+        monkeypatch.setattr("timbal.voice.listening.perf_counter", lambda: now)
         await call.person_stt.inject(partial("Uh"))
         if empty_commit:
             await call.person_stt.inject(committed(""))
@@ -540,7 +548,7 @@ async def test_a_discarded_partial_does_not_date_a_later_final_without_partials(
 
     await call.run(drive)
     assert call.said == [("user", REQUEST), ("user", "Are you there?"), ("operator", "Yes.")]
-    assert call.session._transcript[-1].timestamp == now
+    assert call.session._transcript[-1].timestamp == call.session._listening_since + (2 if empty_commit else 11)
 
 
 async def test_the_project_can_still_ask_for_work_while_they_talk() -> None:
