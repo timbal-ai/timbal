@@ -774,6 +774,12 @@ def response_call_cases():
     other = {**final, "arguments": '{"city":"London"}'}
     equivalent = {**final, "arguments": '{"city": "Paris"}', "sequence_number": 2}
 
+    first, last = ({**delta, "delta": part} for part in (args[:9], args[9:]))
+    yield pytest.param([first, added, last, final, done], ["c"], id="delta-before-header")
+    yield pytest.param([first, last, added, done], ["c"], id="all-deltas-before-header")
+    yield pytest.param([first, last, done], ["c"], id="deltas-without-header")
+    yield pytest.param([first, last, added, other, done], [], id="early-delta-conflict")
+    yield pytest.param([first, parallel], [], id="unmatched-delta")
     yield pytest.param([added, delta, final, changed], ["c"], id="changed-item-id")
     yield pytest.param([final, added, changed], ["c"], id="late-header-changed-item-id")
     yield pytest.param([other, added, changed], [], id="late-header-conflict")
@@ -978,6 +984,46 @@ async def test_messages_tool_inputs_match_their_blocks(wire, inline):
 
 
 @pytest.mark.usefixtures("decoder")
+@pytest.mark.parametrize("created", [{}, {"response": {}}, {"response": {"model": None}}])
+async def test_responses_created_without_model(wire, monkeypatch, created):
+    monkeypatch.setattr("timbal.core.llm.router.TIMBAL_OPENAI_API", "responses")
+    _, replies = wire
+    _, *events = response_events("hello")
+    replies.append(stream({"type": "response.created", **created}, *events))
+    result = await Agent(name="probe", model=OPENAI, tracing_provider=None)(prompt="test", max_retries=0).collect()
+    assert result.status.code == "success", result.error
+    assert result.output.collect_text() == "hello"
+    assert result.usage[f"{OPENAI}:output_text_tokens"] == 5
+
+
+@pytest.mark.usefixtures("decoder")
+@pytest.mark.parametrize(
+    "usage",
+    [
+        {"input_tokens": 2},
+        {"output_tokens": 3},
+        {"input_tokens": "unknown", "output_tokens": 3},
+        {"input_tokens": 2, "output_tokens": None},
+        {"input_tokens": 2, "output_tokens": 3, "total_tokens": "unknown"},
+    ],
+)
+async def test_responses_malformed_usage_preserves_answer(wire, monkeypatch, usage):
+    monkeypatch.setattr("timbal.core.llm.router.TIMBAL_OPENAI_API", "responses")
+    _, replies = wire
+    events = list(response_events("answer"))
+    events[-1]["response"]["usage"] = usage
+    replies.append(stream(*events))
+    result = await Agent(name="probe", model=OPENAI, tracing_provider=None)(prompt="test", max_retries=0).collect()
+    assert result.status.code == "success", result.error
+    assert result.output.collect_text() == "answer"
+    if "total_tokens" in usage:
+        assert result.usage[f"{OPENAI}:input_text_tokens"] == 2
+        assert result.usage[f"{OPENAI}:output_text_tokens"] == 3
+    else:
+        assert not any(key.startswith(OPENAI) for key in result.usage)
+
+
+@pytest.mark.usefixtures("decoder")
 @pytest.mark.parametrize("missing", [False, True])
 async def test_responses_optional_completion_metadata(wire, monkeypatch, missing):
     monkeypatch.setattr("timbal.core.llm.router.TIMBAL_OPENAI_API", "responses")
@@ -1000,7 +1046,7 @@ async def test_responses_optional_completion_metadata(wire, monkeypatch, missing
 
 
 @pytest.mark.usefixtures("decoder")
-@pytest.mark.parametrize("delivery", ["multipart", "item_only", "empty_part"])
+@pytest.mark.parametrize("delivery", ["multipart", "item_only", "empty_part", "delta_only", "late_part"])
 async def test_responses_preserves_all_text_once(wire, monkeypatch, delivery):
     from timbal.types.events.delta import Text, TextDelta
 
@@ -1010,9 +1056,10 @@ async def test_responses_preserves_all_text_once(wire, monkeypatch, delivery):
     parts = ["Hello ", "world"]
     done["item"]["content"] = [{**part["part"], "text": text} for text in parts]
     middle = []
-    if delivery == "multipart":
+    if delivery in ("multipart", "delta_only", "late_part"):
         for index, text in enumerate(parts):
-            middle.append({**part, "content_index": index})
+            if delivery == "multipart":
+                middle.append({**part, "content_index": index})
             middle.append(
                 {
                     "type": "response.output_text.delta",
@@ -1022,6 +1069,8 @@ async def test_responses_preserves_all_text_once(wire, monkeypatch, delivery):
                     "delta": text,
                 }
             )
+            if delivery == "late_part" and index == 0:
+                middle.append(part)
     elif delivery == "empty_part":
         middle.append(part)
     replies.append(stream(created, added, *middle, done, completed))
@@ -1033,6 +1082,31 @@ async def test_responses_preserves_all_text_once(wire, monkeypatch, delivery):
     assert sum(isinstance(item, Text) for item in items) == 1
     assert "".join(item.text if isinstance(item, Text) else item.text_delta for item in items) == "Hello world"
     assert len(requests) == 1
+
+
+@pytest.mark.usefixtures("decoder")
+async def test_responses_refusal_preserves_encrypted_reasoning_without_tools(wire, monkeypatch):
+    monkeypatch.setattr("timbal.core.llm.router.TIMBAL_OPENAI_API", "responses")
+    calls, replies = wire
+    created, _, _, done, completed = response_events("")
+    created["response"]["model"] = completed["response"]["model"] = "gpt-5"
+    reasoning = {"type": "reasoning", "id": "rs_test", "encrypted_content": "opaque", "summary": []}
+    _, _, tool, _ = limited_responses('{"city":"Paris"}')
+    done["item"]["content"] = [{"type": "refusal", "refusal": "I can't help."}]
+    items = [reasoning, tool["item"], done["item"]]
+    completed["response"]["output"] = items
+    chunks = [{"type": "response.output_item.done", "output_index": i, "item": item} for i, item in enumerate(items)]
+    replies.append(stream(created, *chunks, completed))
+    agent = Agent(name="probe", model="openai/gpt-5", tracing_provider=None)
+    result = await agent(prompt="check", max_retries=0).collect()
+    assert result.status.code == "success", result.error
+    assert result.output.stop_reason == "refusal"
+    assert result.output.collect_text() == "I can't help."
+    assert result.output.metadata["reasoning_model"] == "gpt-5"
+    thought, message = result.output.to_openai_responses_input()
+    assert thought == reasoning
+    assert message["role"] == "assistant"
+    assert len(calls) == 1
 
 
 @pytest.mark.usefixtures("decoder")

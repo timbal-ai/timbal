@@ -45,7 +45,13 @@ from ...types.message import Message
 from .. import register_collector
 from ..harmony_leak import LEAKED_TOOL_CALL_UNRECOVERED, contains_leak, leak_state, parse_leaked_tool_calls
 from . import ProviderEvent, WireFields
-from ._completion import CompletionCollector, _bounded_usage_detail, _record_input_usage, _usage_tier_suffix
+from ._completion import (
+    CompletionCollector,
+    _bounded_usage_detail,
+    _optional_int,
+    _record_input_usage,
+    _usage_tier_suffix,
+)
 
 logger = structlog.get_logger(__name__)
 
@@ -77,6 +83,7 @@ class ResponseCollector(CompletionCollector):
 
     def __init__(self, start: float, **kwargs: Any):
         super().__init__(start, **kwargs)
+        self.model = ""
         self._first_token: float | None = None
         self._output_tokens: int = 0
         self._stop_reason: str | None = None
@@ -126,13 +133,13 @@ class ResponseCollector(CompletionCollector):
                 return self._refusal(event.item_id, event.refusal, final=True)
             case "response.output_text.delta":
                 return self._append_text(event.item_id, event.delta)
-            case "response.function_call_arguments.delta":
-                return self._handle_function_call_arguments_delta(event)
-            case "response.function_call_arguments.done":
+            case "response.function_call_arguments.delta" | "response.function_call_arguments.done":
                 if event.item_id not in self.content:
                     # The header may be missing, late or under a different item ID.
                     self._pending_arguments.append(event)
                     return None
+                if event.type == "response.function_call_arguments.delta":
+                    return self._handle_function_call_arguments_delta(event)
                 return self._finish_function_call(event.item_id, event, event.arguments)
             case "response.output_item.done":
                 return self._handle_output_item_done(event)
@@ -151,18 +158,10 @@ class ResponseCollector(CompletionCollector):
 
     def _handle_created(self, event: ResponseEvent) -> None:
         """Handle created events from OpenAI."""
-        self.model = event.response.model
+        self.model = getattr(getattr(event, "response", None), "model", None) or self.model
 
-    def _usage_billing_id(self, *, response_fallback: str | None = None) -> str:
-        bid = get_billing_id()
-        if bid:
-            return bid
-        m = getattr(self, "model", None)
-        if m:
-            return m
-        if response_fallback:
-            return response_fallback
-        return ""
+    def _usage_billing_id(self) -> str:
+        return get_billing_id() or self.model
 
     def _handle_output_item_added(self, event: ResponseEvent) -> Any:
         """Handle output item added events from OpenAI."""
@@ -177,7 +176,7 @@ class ResponseCollector(CompletionCollector):
                 return TimbalToolUse(id=event.item.id, name="generate_image", input="", is_server_tool_use=True)
             return None
         if event.item.type == "function_call":
-            return self._start_function_call(event.item, getattr(event.item, "arguments", None) or "")
+            return self._start_function_call(event.item, self._resolve_arguments(event, event.item.id) or "")
         elif event.item.type == "message":
             self._message_phase[event.item.id] = getattr(event.item, "phase", None)
             return None
@@ -284,7 +283,9 @@ class ResponseCollector(CompletionCollector):
         return TimbalText(id=item_id, text=entry["text"])
 
     def _append_text(self, item_id: str, text: str):
-        entry = self.content[item_id]
+        entry = self.content.get(item_id)
+        if entry is None:
+            return self._start_text(item_id, text)
         entry["text"] += text
         if entry.get("held"):
             return self._release_text_if_decided(item_id)
@@ -324,7 +325,7 @@ class ResponseCollector(CompletionCollector):
         )
 
     def _resolve_arguments(self, event: ResponseEvent, item_id: str) -> str | None:
-        """Either done event can carry the full input. Reconcile them before publishing it."""
+        """Reconcile fragments and final arguments received before the item header."""
         item = event.item
         arguments = getattr(item, "arguments", None)
         if not self._pending_arguments:
@@ -334,6 +335,7 @@ class ResponseCollector(CompletionCollector):
         name = getattr(item, "name", None) or header.get("name")
         index = getattr(event, "output_index", None)
         remaining = []
+        fragments = []
         for pending in self._pending_arguments:
             pending_id = getattr(pending, "call_id", None)
             pending_name = getattr(pending, "name", None)
@@ -348,10 +350,18 @@ class ResponseCollector(CompletionCollector):
                 continue
             if (pending_name and pending_name != name) or (pending_id and pending_id != call_id):
                 raise ValueError("Conflicting Responses function call identity")
+            if pending.type == "response.function_call_arguments.delta":
+                fragments.append(pending.delta)
+                continue
             if arguments and pending.arguments:
                 _check_arguments(arguments, pending.arguments)
             arguments = arguments or pending.arguments
         self._pending_arguments = remaining
+        if fragments:
+            prefix = "".join(fragments)
+            if arguments and not arguments.startswith(prefix):
+                _check_arguments(prefix, arguments)
+            return arguments or prefix
         return arguments
 
     def _finish_function_call(self, item_id: str, final: Any, arguments: str | None) -> TimbalToolUseDelta | None:
@@ -553,14 +563,17 @@ class ResponseCollector(CompletionCollector):
         else:
             self._stop_reason = status
 
+        self.model = self.model or getattr(event.response, "model", None) or ""
         usage = getattr(event.response, "usage", None)
         if usage is None:
             return
+        raw_input = _optional_int(usage, "input_tokens")
+        raw_output = _optional_int(usage, "output_tokens")
+        if raw_input is None or raw_output is None:
+            return
+        total_tokens = _optional_int(usage, "total_tokens") or 0
         run_context = get_run_context()
-        billing_id = self._usage_billing_id(response_fallback=getattr(event.response, "model", None))
-        raw_input = int(usage.input_tokens)
-        raw_output = int(usage.output_tokens)
-        total_tokens = int(getattr(usage, "total_tokens", 0) or 0)
+        billing_id = self._usage_billing_id()
         # Long-context tier is decided on the raw prompt size (cache hits included)
         # and applies to every token bucket of this request.
         tier = _usage_tier_suffix(billing_id, raw_input, getattr(event.response, "service_tier", None))
@@ -592,10 +605,6 @@ class ResponseCollector(CompletionCollector):
         elapsed = time.perf_counter() - first
         span.metadata["tps"] = self._output_tokens / elapsed if elapsed > 0 else 0.0
 
-        if self._refusals:
-            refusals = [TextContent(text=text) for text in self._refusals.values()]
-            return Message(role="assistant", content=refusals, stop_reason="refusal")
-
         content = []
         # Leaked tool calls are recovered only when the response produced no structured
         # one: next to real function_calls the leaked text is a duplicate or a
@@ -605,6 +614,9 @@ class ResponseCollector(CompletionCollector):
         recovered_keys: set[tuple[str, str]] = set()
         leak_recovered_here = False  # a leaked block has been seen in this response (content order)
         for content_block in self.content.values():  # Python dicts are ordered
+            # A refusal keeps reasoning for replay but cannot dispatch or recover tools.
+            if self._refusals and content_block["type"] != "thinking":
+                continue
             if content_block["type"] == "tool_use":
                 if content_block.get("incomplete") or (
                     self._stop_reason in ("max_output_tokens", "content_filter", "incomplete")
@@ -704,9 +716,12 @@ class ResponseCollector(CompletionCollector):
                 )
                 get_run_context().update_usage("unrecovered_tool_call_leaks", 1)
 
+        if self._refusals:
+            content.extend(TextContent(text=text) for text in self._refusals.values())
         if any(isinstance(c, ThinkingContent) and c.encrypted_content for c in content):
-            metadata = {**(metadata or {}), "reasoning_model": getattr(self, "model", "")}
-        return Message(role="assistant", content=content, stop_reason=self._stop_reason, metadata=metadata)
+            metadata = {**(metadata or {}), "reasoning_model": self.model}
+        stop_reason = "refusal" if self._refusals else self._stop_reason
+        return Message(role="assistant", content=content, stop_reason=stop_reason, metadata=metadata)
 
 
 class _Item(WireFields, total=False):
