@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import time
 from collections.abc import AsyncIterable, Callable
 from typing import Any
 
@@ -39,6 +40,9 @@ DRAIN_SECS = 0.3
 SETTLE_SECS = 5.0
 #: Closing the person's transcriber.
 _CLOSE_SECS = 3.0
+
+#: Silence after which a partial that begins with another word is taken for a new line.
+_STALE_PARTIAL_SECS = 3.0
 
 
 class StreamStart(bytes):
@@ -155,6 +159,34 @@ class TranscriberFeed:
             self.release_backpressure()
 
 
+class LineStart:
+    """When the line a transcriber is working on began to be said.
+
+    A transcriber passes a line on once it is sure that it is over, seconds after its first word when the speaker
+    pauses. Its partials come while the words are being said, so the first one tells when that was.
+    """
+
+    def __init__(self) -> None:
+        self._at: float | None = None
+        self._heard_at = 0.0
+        self._first_word = ""
+
+    def partial(self, text: str) -> None:
+        words = text.split()
+        if not words:
+            return
+        now, first = time.time(), words[0].strip(".,;:!?¡¿…\"'").casefold()
+        # A partial that never became a line (a noise taken for a word) must not date the next one.
+        if self._at is None or (now - self._heard_at > _STALE_PARTIAL_SECS and first != self._first_word):
+            self._at = now
+        self._heard_at, self._first_word = now, first
+
+    def take(self) -> float:
+        """For the line passed on now. A transcriber without partials leaves only the present moment."""
+        at, self._at = self._at, None
+        return time.time() if at is None else at
+
+
 class PersonListener:
     """One person's audio: to the recording as it arrives, and through a transcriber to ``on_text``.
 
@@ -168,7 +200,7 @@ class PersonListener:
         config: AudioInputConfig,
         stt: SpeechToText | None,
         on_audio: Callable[[bytes], None],
-        on_text: Callable[[str], None],
+        on_text: Callable[[str, float], None],
         on_usage: Callable[[Any], None] | None = None,
     ) -> None:
         self._audio = audio
@@ -243,9 +275,12 @@ class PersonListener:
                 stt.remove_usage_listener(self._on_usage)
 
     async def _read(self, stt: SpeechToText) -> None:
+        line = LineStart()
         async for event in stt.events():
-            if event.type == "committed" and (text := event.text.strip()):
-                self._on_text(text)
+            if event.type == "partial":
+                line.partial(event.text)
+            elif event.type == "committed" and (text := event.text.strip()):
+                self._on_text(text, line.take())
 
 
 def ended_note(*, ended_by: str | None, talked_secs: float, said: list[tuple[str, str]]) -> str:
