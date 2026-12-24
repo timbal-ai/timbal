@@ -55,7 +55,7 @@ from ..core.llm.prompt_cache import (
     system_prompt_text,
 )
 from ..core.session_scheduler import Followup, OnBusy, SessionScheduler, apply_message_options, is_parked
-from ..core.voice_context import CURRENT_VOICE_SESSION, CallControl
+from ..core.voice_context import CURRENT_VOICE_SESSION, CallControl, get_call_control
 from ..guardrails.types import GuardrailContext, GuardrailStage
 from ..state import get_run_context, set_run_context
 from ..state.background import (
@@ -168,6 +168,7 @@ from .providers import (
     TranscriptEvent,
     TTSStream,
 )
+from .remote_session import RemoteVoiceSession
 from .segments import clause_boundary_ends, sentence_boundary_ends, word_count
 from .speculative import (
     AudioHold,
@@ -586,14 +587,21 @@ def _extra_float(extra: dict, key: str, default: float | None) -> float | None:
 CallTransferOutcome = Literal["transferred", "failed", "cancelled", "closed"]
 
 
-def current_voice_session() -> VoiceSession | None:
+def current_voice_session() -> VoiceSession | RemoteVoiceSession | None:
     """The :class:`VoiceSession` running the calling code, or ``None`` outside a call.
 
     Set for everything a running session starts — its turns, the tools those
     turns call, and tasks spawned from either — so a tool can hand the live
     call to work that reports back later through :meth:`VoiceSession.notify`.
+
+    On a phone call whose audio the platform runs, the session is in another
+    process: this returns a :class:`~timbal.voice.remote_session.RemoteVoiceSession`,
+    which passes the main requests on to it.
     """
-    return _current_voice_session.get()
+    session = _current_voice_session.get()
+    if session is None and (control := get_call_control()) is not None:
+        return RemoteVoiceSession(control)
+    return session
 
 
 async def _no_audio_score() -> float | None:
@@ -7885,7 +7893,7 @@ class VoiceSession:
             # Direct ``_run_turn`` callers (and anything that did not enter
             # through ``run``) still need this session current so the
             # reply-language line and the greeting note are applied.
-            if current_voice_session() is None:
+            if _current_voice_session.get() is None:
                 voice_token = _current_voice_session.set(self)
             if speculative and self._speculative_gate is not None:
                 speculative_token = install_speculative_gate(self._speculative_gate)

@@ -315,6 +315,21 @@ async def end_call() -> str:
 
 If the goodbye never finishes playing, the call ends after 20 seconds, without an extra wait. Calling `end_call` again changes nothing. For a bare `end_call()`, speech that cancels the close is any new transcript, or a partial that is not an echo of the goodbye, in whatever language the caller is speaking. After `commit_hangup()` returned True, a late acknowledgement or another goodbye does not cancel it; a real follow-up ("wait", a new request) still does. Audible speech counts too when local VAD endpointing is on. The assistant can call the tool again on a later turn. `session.end_call(grace_secs=1.5)` sets the window for that one call; `grace_secs=0` hangs up as soon as the goodbye has been heard, even when the session configured a window. Allowed values are from 0 to 30 seconds. A client hello may set `hangup_grace_secs` the same way it sets `tool_beat_secs`. Unset is the default. `commit_hangup()` still speaks a farewell when the reply has not, then calls `end_call()`. That is not the same as calling `end_call()` alone.
 
+## The session on calls the platform runs
+
+On a deployed agent's phone calls, the platform runs the audio and the session in a process of its own, and your agent answers the turns in another. `current_voice_session()` still returns the call's session there. It passes these on to it, with the same meaning:
+
+| Method | Returns |
+|---|---|
+| `end_call()` | Nothing, at once |
+| `await commit_hangup()` | Whether the call is ending |
+| `await set_language(tag)` | Whether the open transcriber took it. The reply uses it from the next turn on, unless `reply_language` is set |
+| `await notify(text)` | A receipt with the event's `id`. It cannot tell when the event was delivered |
+
+Anything else on the session raises `AttributeError` there, and `hasattr(session, "on_close")` is false. A request after the call has ended raises `RuntimeError`, except for `end_call()`, which does nothing, and `commit_hangup()`, which returns `False`.
+
+A tool named `end_call` that finishes without asking the session also hangs up on those calls, once the goodbye has been heard.
+
 ## Transfer the call to a person
 
 On a phone call, `session.transfer_call(number)` hands the caller to another number. Call it from the tool the model uses with its "I'll put you through", in the same reply. It returns at once. The session lets that reply finish and its audio play out, asks the carrier to dial, and closes: the agent's part of the call is over.

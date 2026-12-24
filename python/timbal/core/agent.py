@@ -1182,10 +1182,7 @@ If the file is relevant for the user query, USE the `read_skill` tool to get its
         Greeting and filler agents are different instances, so they do not pick
         up the call's caller, clock, or customer block.
         """
-        # Lazy: voice.session imports Agent. Only a live call pays for it.
-        from ..voice.session import current_voice_session
-
-        session = current_voice_session()
+        session = CURRENT_VOICE_SESSION.get()
         if session is None or session.agent is not self:
             return system_prompt
         return session.prompt_for_turn(system_prompt)
