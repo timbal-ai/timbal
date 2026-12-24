@@ -78,7 +78,8 @@ async def test_nothing_of_a_refused_call_is_kept(refused: bool, recording: Recor
 
     async def drive(events: list[Any]) -> None:
         await stt.inject(TranscriptEvent(type="committed", text="Please do not record me."))
-        await _until(lambda: "Of course." in _texts(events))
+        # The reply over, not only written: words said during it are joined to the caller's last ones.
+        await _until(lambda: "Of course." in _texts(events) and not session._assistant_active)
         if refused:
             assert await session.refuse_recording() is True
             assert recording.files == []  # now, not when the call ends
