@@ -440,7 +440,7 @@ By default the agent leaves once the person answers. With `stay_listening=True` 
 BridgeCall(destinations={"operator": {"to": "2001"}}, stay_listening=True)
 ```
 
-- The recording and the transcript go on to the end of the call. What the person says has the role `operator`. In a [`split` recording](/voice/recording) the caller is on the left, and the person takes the agent's place on the right.
+- The recording and the transcript go on to the end of the call. What the person says has the role `operator`. From the handover on, each line has the time it began to be said, and the lines are in that order. In a [`split` recording](/voice/recording) the caller is on the left, and the person takes the agent's place on the right.
 - The turn that made the bridge goes on, so the agent can still use its tools. `session.notify` starts another turn while they talk. What the two of them say to each other starts none.
 - When either of them hangs up, the agent gets a last turn with who hung up, how long they talked and what was said.
 
