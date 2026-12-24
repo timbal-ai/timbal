@@ -242,6 +242,54 @@ agent = Agent(
 
 Connect workflows and agents to HANA Cloud, published application APIs, CDS, SAP-managed agents and deterministic GUI scripts. [SAP framework tools](/agents/sap)
 
+### Google Ads
+
+36 tools for the [Google Ads API](https://developers.google.com/google-ads/api/docs/get-started/introduction). They import from `timbal.tools`.
+
+- **Read** (20): `GoogleAdsListAccounts`, `GoogleAdsGetAccount`, `GoogleAdsListCampaigns`, `GoogleAdsListBudgets`, `GoogleAdsListBiddingStrategies`, `GoogleAdsListAdGroups`, `GoogleAdsListAds`, `GoogleAdsListKeywords`, `GoogleAdsListNegativeKeywords`, `GoogleAdsListSearchTerms`, `GoogleAdsListAssetGroups`, `GoogleAdsListConversionActions`, `GoogleAdsListAudiences`, `GoogleAdsListChanges`, `GoogleAdsListRecommendations`, `GoogleAdsGetKeywordIdeas`, `GoogleAdsSearchLocations`, `GoogleAdsGetUploadStatus`, and `GoogleAdsQuery` for any other question in the [Google Ads Query Language](https://developers.google.com/google-ads/api/docs/query/overview), with `GoogleAdsListFields` to find its fields.
+- **Create and change** (10): `GoogleAdsCreateCampaign`, `GoogleAdsUpdateCampaign`, `GoogleAdsUpdateBudget`, `GoogleAdsCreateAdGroup`, `GoogleAdsUpdateAdGroup`, `GoogleAdsCreateAd`, `GoogleAdsUpdateAd`, `GoogleAdsAddKeywords`, `GoogleAdsUpdateKeywordBids` and `GoogleAdsAddNegativeKeywords`.
+- **Turn on, off and remove** (3): `GoogleAdsEnable`, `GoogleAdsPause` and `GoogleAdsRemove`.
+- **Recommendations and conversions** (3): `GoogleAdsApplyRecommendation`, `GoogleAdsDismissRecommendations` and `GoogleAdsUploadConversions`.
+
+```python
+from timbal import Agent
+from timbal.tools import GoogleAdsCreateCampaign, GoogleAdsEnable, GoogleAdsListCampaigns, GoogleAdsUpdateBudget
+
+agent = Agent(
+    name="ads_agent",
+    model="openai/gpt-6.1-terra",
+    tools=[
+        GoogleAdsListCampaigns(),
+        GoogleAdsCreateCampaign(max_daily_budget=100),
+        GoogleAdsUpdateBudget(max_daily_budget=100, requires_approval=True),
+        GoogleAdsEnable(requires_approval=True),
+    ],
+)
+```
+
+The login is a Google OAuth access token with the scope `https://www.googleapis.com/auth/adwords`. Uploading conversions also needs `https://www.googleapis.com/auth/datamanager`. Each value resolves tool field → `Integration("google_ads")` → env. The environment is not read when there is an integration.
+
+| Value | Tool field | Integration | Environment |
+|---|---|---|---|
+| Access token | `token` | `token` | `GOOGLE_ADS_ACCESS_TOKEN` |
+| Account, if the call names none | `default_customer_id` | `customer_id` | `GOOGLE_ADS_CUSTOMER_ID` |
+| Manager account, if the login enters through one | `login_customer_id` | `login_customer_id` | `GOOGLE_ADS_LOGIN_CUSTOMER_ID` |
+
+There is no developer token to set: Google [retired them](https://developers.google.com/google-ads/api/docs/api-policy/developer-token) in September 2026. What the tools may do depends on the [access level](https://developers.google.com/google-ads/api/docs/api-policy/access-levels) of the Google Cloud project that issued the access token. That project also has to enable the Google Ads API, and the Data Manager API for conversions. `GoogleAdsGetKeywordIdeas` needs Basic access.
+
+<Warning>
+`GoogleAdsEnable` is the only tool that starts anything, and `GoogleAdsUpdateBudget` and `GoogleAdsApplyRecommendation` can raise what a running campaign spends. Bids of a running campaign take effect at once too. Put them behind `requires_approval`. See [Approval gates](/human-in-the-loop/approval-gates).
+</Warning>
+
+- **Amounts** go in and come out in the currency of the account, never in micros, and every answer says which currency it is. Budgets need `currency_code`, so an amount in another currency is refused.
+- **New campaigns, ad groups, ads and keywords** are always paused. Raising a budget needs `allow_increase`. `max_daily_budget` sets the most a tool may set. Without it, raising a budget over 10 times in one call is refused. So is a bid over 10 times the budget of its campaign.
+- **`validate_only`** asks Google whether it would accept a change, without making it. Recommendations have no such check.
+- **Queries** give averages such as `metrics.average_cpc` as Google sent them, because its reference does not say their unit. The other tools work out the cost per click and per conversion from the cost.
+- **Conversions** go through the [Data Manager API](https://developers.google.com/data-manager/api), to a conversion action of the type `UPLOAD_CLICKS`. Emails, phones and names are normalized and hashed with SHA-256 before they leave. Google processes an upload later: `GoogleAdsGetUploadStatus` says how it went. The trace of the run keeps the arguments as they came: to leave personal data out of it, pass the values already hashed.
+- **Not covered**: creating campaigns other than search ones, editing the assets of Performance Max, audience uploads, labels and total budgets.
+
+The tools use version 26 of the API, which Google [stops serving](https://developers.google.com/google-ads/api/docs/sunset-dates) in November 2027. Update Timbal before then.
+
 ### Snowflake
 
 `SnowflakeQuery`, `SnowflakeExecute`, `SnowflakeListTables`, `SnowflakeDescribeTable`, and `SnowflakeInsertRows` run against Snowflake. `SnowflakeQuery` is read-only (`SELECT`, `WITH`, `SHOW`, `DESCRIBE`, `EXPLAIN`, `LIST`). `SnowflakeExecute` runs writes and DDL — prefer `SnowflakeQuery` for reads. `SnowflakeListTables` and `SnowflakeDescribeTable` inspect tables and views. `SnowflakeInsertRows` inserts rows.
