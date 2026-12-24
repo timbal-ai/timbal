@@ -157,7 +157,7 @@ class OpenAIRealtimeSTT(SpeechToText):
         self._usage_scope = uuid4().hex
         key = _resolve_api_key(self._api_key_explicit)
         self._resampler = PcmResampler(config.sample_rate, WIRE_RATE) if config.sample_rate != WIRE_RATE else None
-        self._queue = asyncio.Queue()
+        self._queue = _TranscriptQueue()
         self._order.clear()
         self._partials.clear()
         self._completed.clear()

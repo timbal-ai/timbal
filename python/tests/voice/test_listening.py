@@ -395,7 +395,9 @@ async def test_each_provider_dates_a_line_by_its_first_word(
 
 
 @pytest.mark.parametrize("provider", ["nova", "flux", "elevenlabs", "munsit", "openai"])
-async def test_an_empty_final_dropped_by_the_provider_ends_the_pending_caption(provider: str) -> None:
+async def test_an_empty_final_dropped_by_the_provider_ends_the_pending_caption(
+    provider: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
     from timbal.voice import DeepgramFluxSTT, DeepgramNovaSTT, ElevenLabsRealtimeSTT, MunsitStreamSTT, OpenAIRealtimeSTT
 
     # Queue the frames before reading. A provider-wide "last empty" time cannot tell which events it separates.
@@ -424,13 +426,27 @@ async def test_an_empty_final_dropped_by_the_provider_ends_the_pending_caption(p
         for text, final in [("Uh", False), ("", True), ("Yes.", True)]:
             await stt._handle_message({"type": "Results", "transcript": text, "is_final": final, "speech_final": final})
     else:
-        stt = OpenAIRealtimeSTT()
+        stt = OpenAIRealtimeSTT(api_key="test-key")
         prefix = "conversation.item.input_audio_transcription."
-        for item, text in [("a", ""), ("b", "Yes.")]:
-            stt._handle_message({"type": "input_audio_buffer.committed", "item_id": item})
-            if not text:
-                stt._handle_message({"type": prefix + "delta", "item_id": item, "delta": "Uh"})
-            stt._handle_message({"type": prefix + "completed", "item_id": item, "transcript": text})
+
+        async def connect(_uri: str, **_kw: Any) -> _TimedWs:
+            return _TimedWs(
+                [
+                    (0, {"type": "session.updated"}),
+                    (0, {"type": "input_audio_buffer.committed", "item_id": "a"}),
+                    (0, {"type": prefix + "delta", "item_id": "a", "delta": "Uh"}),
+                    (0, {"type": prefix + "completed", "item_id": "a", "transcript": ""}),
+                    (0, {"type": "input_audio_buffer.committed", "item_id": "b"}),
+                    (0, {"type": prefix + "completed", "item_id": "b", "transcript": "Yes."}),
+                ]
+            )
+
+        monkeypatch.setattr("timbal.voice.openai.ws_connect", connect)
+        await stt.connect(AudioInputConfig())
+        try:
+            await _until(lambda: stt._queue.qsize() >= 2)
+        finally:
+            await stt.close()
     stt._queue.put_nowait(None)
     events = [event async for event in stt.events()]
     assert events == [partial("Uh"), committed("Yes.")]
