@@ -1105,7 +1105,8 @@ async def _run_livekit_session(
         identity = sender or caller_identity or ""
         if not digit:
             return
-        logger.info("voice_livekit_dtmf_received", digit=digit, identity=identity)
+        # Never the key itself: it can be part of a card number or a PIN.
+        logger.info("voice_livekit_dtmf_received", identity=identity)
         payload = dtmf_event_payload(
             digit=str(digit),
             code=int(code) if code is not None else 0,

@@ -16,6 +16,7 @@ import hmac
 import json
 from collections.abc import AsyncIterator
 from pathlib import Path
+from unittest.mock import MagicMock, call
 from urllib.parse import parse_qsl
 
 import httpx
@@ -278,6 +279,8 @@ class TestTwilioBridge:
 
         pressed: list[str] = []
         monkeypatch.setattr(VoiceSession, "submit_dtmf", lambda self, digit: pressed.append(digit) or True)
+        logger = MagicMock()
+        monkeypatch.setattr("timbal.server.telephony.logger", logger)
         app = _setup_app(monkeypatch, tmp_path, _make_manual_stt_class(), _make_tts_class(_TTS_CHUNK))
         with TestClient(app) as client, client.websocket_connect("/voice/twilio/stream") as ws:
             ws.send_json({"event": "connected"})
@@ -287,6 +290,9 @@ class TestTwilioBridge:
             ws.send_json({"event": "stop", "streamSid": "MZ_test_stream", "stop": {}})
             _collect_frames(ws)
         assert pressed == ["1", "2", "#"]
+        # That a key was pressed, never which: it can be part of a card number or a PIN.
+        logged = [line for line in logger.info.mock_calls if line.args[0] == "telephony_dtmf"]
+        assert logged == [call("telephony_dtmf", provider="twilio")] * 3
 
     def test_live_pipeline_resamples_to_the_session_rate(self, monkeypatch, tmp_path) -> None:
         # Bugbot: build_voice_session pins a paced live session to 24 kHz (as

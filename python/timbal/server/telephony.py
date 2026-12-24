@@ -815,7 +815,7 @@ async def serve_media_ws(
                     break
                 elif event == "dtmf":
                     digit = dialect.dtmf_digit(frame)
-                    logger.info("telephony_dtmf", provider=dialect.name, digit=digit)
+                    logger.info("telephony_dtmf", provider=dialect.name)  # never the key itself
                     submit = getattr(session, "submit_dtmf", None)
                     if digit and callable(submit):
                         submit(str(digit))
