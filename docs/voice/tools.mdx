@@ -315,6 +315,14 @@ async def end_call() -> str:
 
 If the goodbye never finishes playing, the call ends after 20 seconds, without an extra wait. Calling `end_call` again changes nothing. For a bare `end_call()`, speech that cancels the close is any new transcript, or a partial that is not an echo of the goodbye, in whatever language the caller is speaking. After `commit_hangup()` returned True, a late acknowledgement or another goodbye does not cancel it; a real follow-up ("wait", a new request) still does. Audible speech counts too when local VAD endpointing is on. The assistant can call the tool again on a later turn. `session.end_call(grace_secs=1.5)` sets the window for that one call; `grace_secs=0` hangs up as soon as the goodbye has been heard, even when the session configured a window. Allowed values are from 0 to 30 seconds. A client hello may set `hangup_grace_secs` the same way it sets `tool_beat_secs`. Unset is the default. `commit_hangup()` still speaks a farewell when the reply has not, then calls `end_call()`. That is not the same as calling `end_call()` alone.
 
+## On the Live pipeline
+
+With `pipeline="live"`, a voice model listens and speaks, and your agent answers what it hands over. `end_call()`, `commit_hangup()`, `set_language()` and `notify()` are for the same things, with these differences:
+
+- **`commit_hangup()` answers before the goodbye is heard.** The voice model says it after your tool returns. `True` means the call is ending: once the goodbye has been said and the line has stayed quiet, it hangs up. The caller can still take it back by asking for something else, so do not record the call as closed there.
+- **`set_language(tag)` changes the whole call**: what the voice model speaks and what your agent answers in, also over a configured `reply_language`. There is no transcriber to set. `None` goes back to following the caller.
+- **`notify(text)` runs your agent on the event**, and the voice model relays its answer in its own words. An empty answer says nothing. An `interrupt` event does not wait for a quiet line, but it does wait for the request that is running. An event the call never delivered settles as `"undelivered"` when it ends.
+
 ## The session on calls the platform runs
 
 On a deployed agent's phone calls, the platform runs the audio and the session in a process of its own, and your agent answers the turns in another. `current_voice_session()` still returns the call's session there. It passes these on to it, with the same meaning:
@@ -326,7 +334,7 @@ On a deployed agent's phone calls, the platform runs the audio and the session i
 | `await set_language(tag)` | Whether the open transcriber took it. The reply uses it from the next turn on, unless `reply_language` is set |
 | `await notify(text)` | A receipt with the event's `id`. It cannot tell when the event was delivered |
 
-With `pipeline="live"`, the voice model's session has only `end_call()`. The other three raise `RuntimeError`.
+They work with `pipeline="live"` too. See [On the Live pipeline](#on-the-live-pipeline).
 
 Anything else on the session raises `AttributeError` there, and `hasattr(session, "on_close")` is false. A request after the call has ended raises `RuntimeError`, except for `end_call()`, which does nothing, and `commit_hangup()`, which returns `False`.
 
@@ -346,7 +354,7 @@ SUPPORT_LINE = "+34930000000"
 async def transfer_to_a_person() -> str:
     """Put the caller through to a person. Say you are doing so in this same reply."""
     session = current_voice_session()
-    if session is None or not session.can_transfer:
+    if not getattr(session, "can_transfer", False):
         return "This call cannot be transferred. Offer to take a message instead."
     session.transfer_call(SUPPORT_LINE)
     return "The call is transferred once you have said so. Say it in one short sentence."
@@ -382,7 +390,7 @@ async def tell_if_it_failed(session, outcome) -> None:
 async def transfer_to_a_person() -> str:
     """Put the caller through to a person. Say you are doing so in this same reply."""
     session = current_voice_session()
-    if session is None or not session.can_transfer:
+    if not getattr(session, "can_transfer", False):
         return "This call cannot be transferred. Offer to take a message instead."
     task = asyncio.create_task(tell_if_it_failed(session, session.transfer_call(SUPPORT_LINE)))
     watching.add(task)

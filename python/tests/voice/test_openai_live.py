@@ -2704,12 +2704,6 @@ class TestCallIntegration:
         with pytest.raises(ValueError):
             s.transfer_call("  ")
 
-    async def test_notify_is_refused_by_name(self):
-        s = LiveSession(FakeLiveTransport([CLOSED]), on_delegation=None)
-        assert s.client_events is False
-        with pytest.raises(NotImplementedError):
-            await s.notify("Background task finished")
-
 
 class _DeadSocket:
     def __init__(self):
