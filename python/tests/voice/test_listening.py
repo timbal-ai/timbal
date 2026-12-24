@@ -341,6 +341,8 @@ def _nova(text: str, *, final: bool = False, end: bool = False) -> dict[str, Any
             "ElevenLabsRealtimeSTT",
             [
                 (0.0, {"message_type": "session_started", "session_id": "s"}),
+                (0.0, {"message_type": "partial_transcript", "text": "Uh"}),
+                (0.0, {"message_type": "committed_transcript", "text": ""}),
                 (0.1, {"message_type": "partial_transcript", "text": "Hello,"}),
                 (0.2, {"message_type": "partial_transcript", "text": "Hello, car park."}),
                 (0.4, {"message_type": "committed_transcript", "text": "Hello, car park."}),
@@ -352,6 +354,8 @@ def _nova(text: str, *, final: bool = False, end: bool = False) -> dict[str, Any
             "deepgram",
             "DeepgramNovaSTT",
             [
+                (0.0, _nova("Uh")),
+                (0.0, _nova("", final=True, end=True)),
                 (0.1, _nova("Hello,")),
                 (0.2, _nova("Hello, car", final=True)),
                 (0.4, _nova("park.", final=True, end=True)),
@@ -388,6 +392,66 @@ async def test_each_provider_dates_a_line_by_its_first_word(
     # Said at 0.1 s and 0.8 s, passed on at 0.7 s and 1.3 s.
     assert 0.1 <= lines[0][1] < 0.5
     assert 0.8 <= lines[1][1] < 1.2
+
+
+@pytest.mark.parametrize("provider", ["nova", "flux", "elevenlabs", "munsit", "openai"])
+async def test_an_empty_final_dropped_by_the_provider_ends_the_pending_caption(provider: str) -> None:
+    from timbal.voice import DeepgramFluxSTT, DeepgramNovaSTT, ElevenLabsRealtimeSTT, MunsitStreamSTT, OpenAIRealtimeSTT
+
+    # Queue the frames before reading. A provider-wide "last empty" time cannot tell which events it separates.
+    stt: Any
+    if provider == "nova":
+        stt = DeepgramNovaSTT()
+        for frame in [_nova("Uh"), _nova("", final=True, end=True), _nova("Yes.", final=True, end=True)]:
+            await stt._handle_message(frame)
+    elif provider == "flux":
+        stt = DeepgramFluxSTT()
+        for kind, text in [("Update", "Uh"), ("EndOfTurn", ""), ("EndOfTurn", "Yes.")]:
+            await stt._handle_message({"type": "TurnInfo", "event": kind, "transcript": text})
+    elif provider == "elevenlabs":
+        stt = ElevenLabsRealtimeSTT()
+        stt._ws = _TimedWs(
+            [
+                (0, {"message_type": "partial_transcript", "text": "Uh"}),
+                (0, {"message_type": "committed_transcript", "text": ""}),
+                (0, {"message_type": "committed_transcript", "text": "Yes."}),
+            ]
+        )
+        await stt._ws.close()
+        await stt._receive_loop()
+    elif provider == "munsit":
+        stt = MunsitStreamSTT()
+        for text, final in [("Uh", False), ("", True), ("Yes.", True)]:
+            await stt._handle_message({"type": "Results", "transcript": text, "is_final": final, "speech_final": final})
+    else:
+        stt = OpenAIRealtimeSTT()
+        prefix = "conversation.item.input_audio_transcription."
+        for item, text in [("a", ""), ("b", "Yes.")]:
+            stt._handle_message({"type": "input_audio_buffer.committed", "item_id": item})
+            if not text:
+                stt._handle_message({"type": prefix + "delta", "item_id": item, "delta": "Uh"})
+            stt._handle_message({"type": prefix + "completed", "item_id": item, "transcript": text})
+    stt._queue.put_nowait(None)
+    events = [event async for event in stt.events()]
+    assert events == [partial("Uh"), committed("Yes.")]
+    assert events[1].model_dump() == committed("Yes.").model_dump()
+
+    call = Call()
+
+    async def drive() -> None:
+        await call.stt.inject(committed(REQUEST))
+        await _until(lambda: call.session._current_turn_task is not None)
+        await call.stt.inject(events[0])
+        await _until(lambda: call.session._caller.pending_partial)
+        call.session.listen(call._drain(call.person_audio))
+        await call.person_stt.inject(committed("Are you there?"))
+        await _until(lambda: len(call.said) == 2)
+        await call.stt.inject(events[1])
+        await _until(lambda: len(call.said) == 3)
+        await call.session.close()
+
+    await call.run(drive)
+    assert call.said == [("user", REQUEST), ("operator", "Are you there?"), ("user", "Yes.")]
 
 
 async def test_talking_does_not_cut_a_turn_that_is_still_running() -> None:

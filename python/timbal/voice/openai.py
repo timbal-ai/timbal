@@ -25,7 +25,14 @@ from websockets.exceptions import ConnectionClosed
 from .._openai_audio import STT_MODELS, TTS_MODELS, VOICES, is_openai_stt_model, validate_speech
 from ._tasks import reap
 from .events import VoiceUsageEvent
-from .providers import AudioInputConfig, AudioOutputConfig, SpeechToText, TextToSpeech, TranscriptEvent
+from .providers import (
+    AudioInputConfig,
+    AudioOutputConfig,
+    SpeechToText,
+    TextToSpeech,
+    TranscriptEvent,
+    _TranscriptQueue,
+)
 from .telephony import PcmResampler
 
 DEFAULT_STT_MODEL = "gpt-transcribe"
@@ -122,7 +129,7 @@ class OpenAIRealtimeSTT(SpeechToText):
         self._ws: Any = None
         self._receiver: asyncio.Task[None] | None = None
         self._wire_lock = asyncio.Lock()
-        self._queue: asyncio.Queue[TranscriptEvent | None] = asyncio.Queue()
+        self._queue = _TranscriptQueue()
         self._closed = True
         self._resampler: PcmResampler | None = None
         self._remainder = b""
@@ -273,6 +280,7 @@ class OpenAIRealtimeSTT(SpeechToText):
             if text.strip():
                 self._queue.put_nowait(TranscriptEvent(type="committed", text=text))
             else:
+                self._queue.after_empty = True
                 self._answered_empty()
         if self._order and self._order[0] != previous_head:
             text = self._partials.get(self._order[0])

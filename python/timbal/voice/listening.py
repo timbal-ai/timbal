@@ -186,6 +186,8 @@ class LineStart:
         """Only a nonempty final produces a line, but every final ends the previous partial."""
         if event.type not in ("partial", "committed"):
             return None
+        if getattr(event, "_after_empty", False):
+            self._partial = ""
         text = event.text.strip()
         if text:
             self.note_words(text, time.time())

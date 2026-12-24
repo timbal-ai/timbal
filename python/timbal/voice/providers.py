@@ -6,10 +6,11 @@ Implement these to plug a new speech provider into
 
 from __future__ import annotations
 
+import asyncio
 import time
 from abc import ABC, abstractmethod
 from collections.abc import AsyncIterator, Callable
-from typing import Any, Literal
+from typing import Any, ClassVar, Literal
 
 import structlog
 from pydantic import BaseModel, ConfigDict, Field, SecretStr
@@ -90,6 +91,8 @@ class SpeakerSegment(BaseModel):
 class TranscriptEvent(BaseModel):
     """Single event from an STT provider."""
 
+    _after_empty: ClassVar[bool] = False
+
     type: Literal["partial", "committed", "error", "eager", "resumed", "diarized", "language"]
     text: str = ""
     confidence: float | None = None
@@ -132,6 +135,19 @@ class TranscriptEvent(BaseModel):
         # payload and event equality (Pydantic includes PrivateAttr values in equality).
         if self.type == "committed":
             object.__setattr__(self, "_created_ns", time.perf_counter_ns())
+
+
+class _TranscriptQueue(asyncio.Queue[TranscriptEvent | None]):
+    """Keep empty finals out of events(), but preserve their position for listened line timing."""
+
+    after_empty = False
+
+    def put_nowait(self, item: TranscriptEvent | None) -> None:
+        # Mark the next words at enqueue time. A slow reader may still be processing the discarded caption.
+        if self.after_empty and item is not None and item.type in ("partial", "committed") and item.text.strip():
+            object.__setattr__(item, "_after_empty", True)
+            self.after_empty = False
+        super().put_nowait(item)
 
 
 def reported_language(value: Any) -> str | None:
