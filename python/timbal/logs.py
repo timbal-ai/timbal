@@ -49,6 +49,18 @@ def _event_filter(_: Any, __: str, event_dict: dict[str, Any]) -> dict[str, Any]
     return event_dict
 
 
+def _refused_words_filter(_: Any, __: str, event_dict: dict[str, Any]) -> dict[str, Any]:
+    """Leave out what is said on a call whose caller refused to be recorded (``refuse_recording()``)."""
+    previews = [key for key in event_dict if key.endswith("_preview")]
+    if previews:
+        from .core.voice_context import CURRENT_VOICE_SESSION
+
+        if getattr(CURRENT_VOICE_SESSION.get(), "recording_refused", False):
+            for key in previews:
+                del event_dict[key]
+    return event_dict
+
+
 def setup_logging() -> None:
     """Configures the logging system using `structlog`.
 
@@ -79,6 +91,7 @@ def _setup_logging() -> None:
         structlog.processors.StackInfoRenderer(),
         structlog.processors.TimeStamper(fmt="iso"),
         _event_filter,  # Filter suppressed events
+        _refused_words_filter,
     ]
 
     if dev_logs:

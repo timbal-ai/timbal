@@ -2512,6 +2512,8 @@ class VoiceSession:
         # Distinct from the in-memory record_audio seam above.
         self._session_id = session_id or uuid7(as_type="hex")
         self._recorder = recorder
+        #: The caller refused to be recorded (:meth:`refuse_recording`).
+        self.recording_refused = False
         #: Wall-clock session start (set when run() begins); transcript offsets
         #: in the recording manifest and session_transcript are relative to it.
         self.started_at: float | None = None
@@ -2558,6 +2560,25 @@ class VoiceSession:
                 # failed reopen — in all cases the recorder is left as it was.
                 recorder.retarget(current.with_name(f"{value}{current.suffix}"))
         self._session_id = value
+
+    async def refuse_recording(self) -> bool:
+        """The caller does not want to be recorded: stop, and delete what was recorded so far.
+
+        True once the file is gone. Nothing is saved when the call ends either: no audio, and no transcript, which
+        travels with it. The call goes on as before, and the logs leave out what is said in it from here on. It
+        cannot be taken back; asked again, or on a call that is not recorded, it is True.
+
+        ``RuntimeError`` when the recording had already been saved, or its file could not be deleted: do not tell
+        the caller it was. Deleting is tried once more when the call ends.
+
+        What the agent's own runs, your tools and the client of the call keep is not touched.
+        """
+        from .recording import refuse
+
+        self._record_audio = False
+        self._input_audio_chunks.clear()
+        self._output_audio_chunks.clear()
+        return refuse(self)
 
     @property
     def transcript(self) -> list[TranscriptEntry]:
@@ -3750,6 +3771,8 @@ class VoiceSession:
         for provider in (self.stt, self.tts):
             if add_listener := getattr(provider, "add_usage_listener", None):
                 add_listener(self._event_queue.put_nowait)
+        # The tasks a provider starts here belong to this call, also when a transport prepares it before ``run()``.
+        token = _current_voice_session.set(self)
         try:
             await self.stt.connect(self.audio_input)
             await self.tts.connect(self.audio_output)
@@ -3758,6 +3781,8 @@ class VoiceSession:
             # coming to close it.
             await self._close_prepared_adapters()
             raise
+        finally:
+            _current_voice_session.reset(token)
         self._prepared = True
 
     async def set_language(self, language: str | None) -> bool:
@@ -10927,6 +10952,11 @@ class VoiceSession:
     async def _finalize_recording(self) -> None:
         """Flush the call recording and fire the on_saved hook. Never raises."""
         if self._recorder is None:
+            return
+        if self.recording_refused:
+            from .recording import discard_refused
+
+            discard_refused(self._recorder)
             return
         try:
             from .recording import build_manifest

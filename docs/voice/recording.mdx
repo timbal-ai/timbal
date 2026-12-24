@@ -41,6 +41,37 @@ The default bitrate is 32 kbps. Recordings contain the session audio, including 
 
 `recording.on_saved` accepts a Python async callback receiving the recording result. Use it for your storage integration after the files are written. Recordings are local files until your application uploads them; configure access, retention, and any required caller notice in your host application.
 
+## When a caller refuses
+
+Give the agent a tool for the caller who does not want to be recorded:
+
+```python
+from timbal.voice import current_voice_session
+
+
+async def refuse_recording() -> str:
+    """The caller does not want this call to be recorded."""
+    session = current_voice_session()
+    if session is None:
+        return "There is no call."
+    try:
+        await session.refuse_recording()
+    except RuntimeError:
+        return "It could not be confirmed. Do not say that the recording was deleted."
+    return "The recording has stopped and what there was is deleted. Tell the caller, and go on."
+```
+
+The recording stops and its file is deleted at that moment, with what was recorded before. When the call ends `on_saved` is not called, so the transcript in it is not saved either. The call goes on as before. It works on the cascaded and the Live pipelines, and on [calls the platform runs](/voice/tools#the-session-on-calls-the-platform-runs). It cannot be taken back.
+
+It returns `True` once the file is gone, also when the call was not being recorded. `RuntimeError` means it is not known to be: the file could not be deleted, or the recording had already been saved.
+
+What it does not reach:
+
+- **The agent's own runs.** Their traces and memory have what the caller said, wherever your tracing provider keeps them. So does what your tools save.
+- **The caller's client**, which still gets the transcript of the call over its connection.
+- **The other people who record**: a carrier, or the phone system you hand the call to.
+- **Logs from before.** From then on, timbal's logs leave out the previews of what is said. If your application sets up `structlog` itself, that is for you to do.
+
 Operator defaults use `TIMBAL_VOICE_RECORDING_DIR`, `TIMBAL_VOICE_RECORDING_LAYOUT`, and `TIMBAL_VOICE_RECORDING_BITRATE_KBPS`. Agent recording fields override them. File paths and callbacks are server-only settings and cannot be supplied by a browser hello.
 
 Direct `VoiceSession(record_audio=True)` keeps raw PCM in memory; it does not enable this file recorder. See [Custom pipelines](/voice/custom-pipelines) when embedding a session directly.

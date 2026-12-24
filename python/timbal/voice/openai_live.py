@@ -959,6 +959,8 @@ class LiveSession:
         self.started_at: float | None = None
         """Wall clock (``time.time()``) of ``session.started``; transcript offsets are relative to it."""
         self._recorder = recorder
+        #: The caller refused to be recorded (:meth:`refuse_recording`).
+        self.recording_refused = False
         self.recording_meta: dict[str, Any] | None = None
         self.session_run = session_run
         """Persist one ``voice_live_session`` run at close (usage seconds, summary,
@@ -1314,6 +1316,18 @@ class LiveSession:
         if self._user_fragment_at is not None and now - self._user_fragment_at < self._row_quiet_secs:
             return "caller_speaking"
         return None
+
+    async def refuse_recording(self) -> bool:
+        """The caller does not want to be recorded. See :meth:`VoiceSession.refuse_recording`.
+
+        The call's own run (:attr:`session_run`) keeps its seconds and its ids, and nothing that was said.
+        """
+        from .recording import refuse
+
+        self._record_audio = False
+        self._in_chunks.clear()
+        self._out_chunks.clear()
+        return refuse(self)
 
     async def set_language(self, language: str | None) -> bool:
         """Change the language of the call: what the voice model speaks and the backend agent answers in.
@@ -2849,8 +2863,10 @@ class LiveSession:
     def est_usd(self) -> float | None:
         return None if self.usage_seconds is None else round(self.usage_seconds / 60 * PRICE_PER_MINUTE_USD, 4)
 
-    def _delegations_brief(self) -> dict[str, dict[str, Any]]:
-        keep = ("status", "run_id", "error", "stale", "stale_reason", "spoken", "backend_ms", "offset_ms")
+    def _delegations_brief(self, *, words: bool = True) -> dict[str, dict[str, Any]]:
+        keep = ("status", "run_id", "stale", "spoken", "backend_ms", "offset_ms")
+        if words:
+            keep += ("error", "stale_reason")  # what the caller had said since; an error can quote them too
         return {did: {k: rec[k] for k in keep if k in rec} for did, rec in self._delegations.items()}
 
     async def _finalize_recording(self) -> dict[str, Any] | None:
@@ -2859,6 +2875,11 @@ class LiveSession:
         Returns ``{"file", "duration_secs", "layout"}`` for the session run, or None.
         """
         if self._recorder is None:
+            return None
+        if self.recording_refused:
+            from .recording import discard_refused
+
+            discard_refused(self._recorder)
             return None
         try:
             from .recording import build_manifest
@@ -2997,6 +3018,8 @@ class LiveSessionSummary(BaseModel):
     session_run_id: str | None = None
     recording: dict[str, Any] | None = None
     """``{"file", "duration_secs", "layout"}`` when a recorder was attached."""
+    recording_refused: bool = False
+    """The caller refused to be recorded: no transcript, and no words in ``delegations``."""
     transcript: list[TranscriptEntry]
     delegations: dict[str, dict[str, Any]] = Field(default_factory=dict)
     metrics: list[TurnMetrics] = Field(default_factory=list)
@@ -3017,7 +3040,8 @@ class LiveSessionSummary(BaseModel):
             last_run_id=s.last_run_id,
             session_run_id=s.session_run_id,
             recording=recording,
-            transcript=s.transcript,
-            delegations=s.delegations,
+            recording_refused=s.recording_refused,
+            transcript=[] if s.recording_refused else s.transcript,
+            delegations=s._delegations_brief(words=False) if s.recording_refused else s.delegations,
             metrics=s.metrics,
         )

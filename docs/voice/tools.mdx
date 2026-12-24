@@ -333,6 +333,7 @@ On a deployed agent's phone calls, the platform runs the audio and the session i
 | `await commit_hangup()` | Whether the call is ending |
 | `await set_language(tag)` | Whether the open transcriber took it. The reply uses it from the next turn on, unless `reply_language` is set |
 | `await notify(text)` | A receipt with the event's `id`. It cannot tell when the event was delivered |
+| `await refuse_recording()` | `True` once nothing recorded is left. See [When a caller refuses](/voice/recording#when-a-caller-refuses) |
 
 They work with `pipeline="live"` too. See [On the Live pipeline](#on-the-live-pipeline).
 

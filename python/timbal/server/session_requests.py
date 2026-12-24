@@ -7,12 +7,15 @@ send one, so each carries the token of the call, which only the platform and the
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import hmac
 import json
 from collections.abc import Callable
 from typing import Any
 
 import structlog
+
+from ..core.voice_context import CURRENT_VOICE_SESSION
 
 logger = structlog.get_logger("timbal.server.session_requests")
 
@@ -24,6 +27,7 @@ _ARGUMENTS: dict[str, dict[str, tuple[type, ...]]] = {
     "commit_hangup": {"call_ids": (list,), "run_id": (str,)},
     "end_call": {"grace_secs": (int, float), "call_ids": (list,), "run_id": (str,)},
     "notify": {"text": (str,), "key": (str,), "announce": (str,)},
+    "refuse_recording": {},
     "set_language": {"language": (str,)},
 }
 
@@ -95,7 +99,10 @@ async def answer_session_request(session: Any, raw: Any, *, token: str) -> dict[
         if getattr(session, method, None) is None:
             return _refused("unsupported", f"this call's session has no {method}")
         logger.info("voice_session_request", method=method)
-        task = asyncio.create_task(_carry_out(session, method, args), name=f"voice-remote-{method}")
+        # In the session's name, as in a turn: what it logs is the call's.
+        context = contextvars.copy_context()
+        context.run(CURRENT_VOICE_SESSION.set, session)
+        task = asyncio.create_task(_carry_out(session, method, args), name=f"voice-remote-{method}", context=context)
         started[request_id] = task
     await asyncio.wait({task}, timeout=_HOLD_SECS)
     if not task.done():
@@ -123,6 +130,8 @@ async def _carry_out(session: Any, method: str, args: dict[str, Any]) -> dict[st
         if method == "notify":
             event = await run(args.pop("text"), **args)
             return {"result": {"id": getattr(event, "id", None), "key": getattr(event, "key", None)}}
+        if method == "refuse_recording":
+            return {"result": bool(await run())}
         if method == "set_language":
             applied = bool(await run(args.get("language") or None))
             # The platform tells the agent's process to answer in it from the next turn on.

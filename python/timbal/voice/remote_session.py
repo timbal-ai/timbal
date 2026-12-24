@@ -23,7 +23,7 @@ from .config import HANGUP_GRACE_MAX_SECS, normalize_hangup_grace_secs
 logger = structlog.get_logger("timbal.voice.remote_session")
 
 #: What the session does for an agent in another process. ``timbal.server.session_requests`` carries them out.
-REMOTE_METHODS = ("commit_hangup", "end_call", "notify", "set_language")
+REMOTE_METHODS = ("commit_hangup", "end_call", "notify", "refuse_recording", "set_language")
 
 #: Longer than the platform waits for the session, so that it is the one to say what went wrong.
 _TIMEOUT_SECS = 20.0
@@ -194,6 +194,16 @@ class RemoteVoiceSession:
             return await self._ask_yes_or_no("commit_hangup", **_note_hangup_request())
         except CallOver:
             return False
+
+    async def refuse_recording(self) -> bool:
+        """The caller does not want to be recorded. See :meth:`VoiceSession.refuse_recording`.
+
+        True only once the platform says that nothing is left. ``RuntimeError`` for all else, a call that has
+        ended included.
+        """
+        if not await self._ask_yes_or_no("refuse_recording"):
+            raise RuntimeError("refuse_recording: the platform did not do it.")
+        return True
 
     async def set_language(self, language: str | None) -> bool:
         """Change the language of the call. See :meth:`VoiceSession.set_language`."""

@@ -388,7 +388,7 @@ async def test_an_answer_that_is_not_one_is_an_error(
 
 def test_what_is_not_offered_says_so(remote: RemoteVoiceSession) -> None:
     assert not hasattr(remote, "on_close")
-    with pytest.raises(AttributeError, match="commit_hangup, end_call, notify, set_language"):
+    with pytest.raises(AttributeError, match="commit_hangup, end_call, notify, refuse_recording, set_language"):
         remote.transcript  # noqa: B018
 
 
