@@ -38,6 +38,30 @@ class CallControl(BaseModel):
         return report_call_outcome_tool(self)
 
 
+#: Calls run elsewhere whose caller refused to be recorded, as this process was told. The latest ones.
+_REFUSED_CALLS: dict[str, None] = {}
+
+
+def note_recording_refused(control: CallControl) -> None:
+    _REFUSED_CALLS[control.url] = None
+    while len(_REFUSED_CALLS) > 1000:
+        del _REFUSED_CALLS[next(iter(_REFUSED_CALLS))]
+
+
+def recording_refused() -> bool:
+    """Whether what runs here belongs to a call whose caller refused to be recorded (``refuse_recording()``)."""
+    if (session := CURRENT_VOICE_SESSION.get()) is not None:
+        return getattr(session, "recording_refused", False)
+    context = get_run_context() if _REFUSED_CALLS else None
+    while context is not None:
+        control = get_call_control(context)
+        if control is not None:
+            return control.url in _REFUSED_CALLS
+        invoker = context.__dict__.get("_invoker")  # an agent that a tool of the call's agent runs by itself
+        context = invoker[0] if invoker else None
+    return False
+
+
 def raw_outcome_schema(control: Any) -> Any:
     """Check for reporting on a wire or session handle before loading voice tools."""
     return control.get("outcome_schema") if isinstance(control, Mapping) else getattr(control, "outcome_schema", None)

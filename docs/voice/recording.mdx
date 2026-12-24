@@ -70,7 +70,7 @@ What it does not reach:
 - **The agent's own runs.** Their traces and memory have what the caller said, wherever your tracing provider keeps them. So does what your tools save.
 - **The caller's client**, which still gets the transcript of the call over its connection.
 - **The other people who record**: a carrier, or the phone system you hand the call to.
-- **Logs from before.** From then on, timbal's logs leave out the previews of what is said. If your application sets up `structlog` itself, that is for you to do.
+- **Logs from before.** From then on, timbal's logs leave out what is said: the session's previews, and the inputs and outputs of the agent's runs. Not what your code or a library logs, and if your application sets up `structlog` itself, the previews are for you to leave out. An agent in another process forgets it if that process restarts during the call.
 
 Operator defaults use `TIMBAL_VOICE_RECORDING_DIR`, `TIMBAL_VOICE_RECORDING_LAYOUT`, and `TIMBAL_VOICE_RECORDING_BITRATE_KBPS`. Agent recording fields override them. File paths and callbacks are server-only settings and cannot be supplied by a browser hello.
 

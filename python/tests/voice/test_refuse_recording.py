@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
@@ -14,10 +15,13 @@ import pytest
 import structlog
 from structlog.testing import capture_logs
 from timbal import Agent, Tool
+from timbal.core import voice_context
 from timbal.core.test_model import TestModel
 from timbal.core.voice_context import CURRENT_VOICE_SESSION, CallControl
 from timbal.logs import _refused_words_filter
 from timbal.server.session_requests import answer_session_request
+from timbal.state import set_run_context
+from timbal.state.context import RunContext
 from timbal.voice import AudioInputConfig, LiveSessionSummary, RemoteVoiceSession, TranscriptEvent, remote_session
 from timbal.voice.recording import CallRecorder
 
@@ -56,10 +60,16 @@ def recording(tmp_path: Path) -> Recording:
 
 @contextmanager
 def logged() -> Iterator[list[Any]]:
-    """The log as timbal writes it, but for its rendering."""
-    with capture_logs() as lines:
-        structlog.get_config()["processors"].insert(0, _refused_words_filter)
-        yield lines
+    """The log as timbal writes it, but for its rendering. With the runs' events, which are on by default."""
+    runs = logging.getLogger("timbal.core.runnable")
+    level = runs.level
+    runs.setLevel(logging.INFO)
+    try:
+        with capture_logs() as lines:
+            structlog.get_config()["processors"].insert(0, _refused_words_filter)
+            yield lines
+    finally:
+        runs.setLevel(level)
 
 
 @pytest.mark.parametrize("refused", [True, False])
@@ -80,13 +90,16 @@ async def test_nothing_of_a_refused_call_is_kept(refused: bool, recording: Recor
         await _run(session, stt, drive)
     # The call went on as before, and so did the agent's memory of it.
     assert [e.text for e in session.transcript][-2:] == ["My number is a secret.", "It is noted."]
+    runs = [line for line in lines if line["event"] in ("START", "OUTPUT")]
+    assert runs and all(line["run_id"] and line["path"] for line in runs)
     if refused:
         assert recording.files == [] and recording.saved == []
-        assert "secret" not in str(lines)
+        assert "secret" not in str(lines) and "It is noted" not in str(lines)
     else:
         assert recording.files == ["call.json", "call.mp3"]
         assert "My number is a secret." in str(recording.saved)
-        assert "secret" in str(lines)  # or the check above would prove nothing
+        # Or the checks above would prove nothing.
+        assert "secret" in str(runs) and "secret" in str([line for line in lines if line not in runs])
 
 
 async def test_a_call_that_is_not_recorded_can_refuse_too() -> None:
@@ -215,3 +228,33 @@ async def test_what_a_remote_request_logs_is_the_calls_own() -> None:
         await session.refuse_recording()
         await answer_session_request(session, json.dumps({**request, "args": {"request_id": "r2"}}), token="t")
     assert any(line["event"] == "end_call_refused" for line in lines) and "secret" not in str(lines)
+
+
+@pytest.mark.parametrize("refused", [True, False])
+async def test_the_agents_own_process_goes_quiet_too(refused: bool, monkeypatch: pytest.MonkeyPatch) -> None:
+    # It has no session: it knows the call by its handle, turn after turn.
+    monkeypatch.setattr(voice_context, "_REFUSED_CALLS", {})
+    transport = httpx.MockTransport(lambda _request: httpx.Response(200, json={"result": True}))
+    monkeypatch.setattr(remote_session, "_http_client", lambda: httpx.AsyncClient(transport=transport))
+    control = {"url": f"https://api.example.com/calls/{refused}", "token": "t"}
+
+    async def helper() -> str:
+        # An agent of its own, in a run of its own.
+        nested = Agent(name="nested", model=TestModel(responses=["The nested secret."]))
+        return (await nested(prompt="Tell me the secret.").collect()).output.collect_text()
+
+    async def turn(call_control: Any) -> None:
+        set_run_context(RunContext(call_control=call_control))
+        model = _Model(_tool_call("helper"), "The secret is safe.").model
+        agent = Agent(name="a", model=model, tools=[Tool(name="helper", handler=helper)])
+        assert (await agent(prompt="My number is a secret.").collect()).status.code == "success"
+
+    if refused:
+        assert await RemoteVoiceSession(CallControl(**control)).refuse_recording()
+    with logged() as lines:
+        await turn(control)
+        assert {line["path"].split(".")[0] for line in lines if line["event"] == "START"} == {"a", "nested"}
+        assert ("secret" in str(lines)) is not refused
+        lines.clear()
+        await turn({**control, "url": "https://api.example.com/calls/another"})
+        assert "secret" in str(lines)  # somebody else's call is logged as ever

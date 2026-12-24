@@ -53,9 +53,9 @@ def _refused_words_filter(_: Any, __: str, event_dict: dict[str, Any]) -> dict[s
     """Leave out what is said on a call whose caller refused to be recorded (``refuse_recording()``)."""
     previews = [key for key in event_dict if key.endswith("_preview")]
     if previews:
-        from .core.voice_context import CURRENT_VOICE_SESSION
+        from .core.voice_context import recording_refused
 
-        if getattr(CURRENT_VOICE_SESSION.get(), "recording_refused", False):
+        if recording_refused():
             for key in previews:
                 del event_dict[key]
     return event_dict

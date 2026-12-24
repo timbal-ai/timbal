@@ -17,7 +17,7 @@ from typing import Any
 
 import structlog
 
-from ..core.voice_context import CALL_TOKEN_HEADER, CallControl
+from ..core.voice_context import CALL_TOKEN_HEADER, CallControl, note_recording_refused
 from .config import HANGUP_GRACE_MAX_SECS, normalize_hangup_grace_secs
 
 logger = structlog.get_logger("timbal.voice.remote_session")
@@ -203,6 +203,7 @@ class RemoteVoiceSession:
         """
         if not await self._ask_yes_or_no("refuse_recording"):
             raise RuntimeError("refuse_recording: the platform did not do it.")
+        note_recording_refused(self._control)
         return True
 
     async def set_language(self, language: str | None) -> bool:
