@@ -74,14 +74,15 @@ def _note_hangup_asked(session: Any, call_ids: list[Any]) -> None:
     session.hangup_call_ids = getattr(session, "hangup_call_ids", frozenset()) | {str(call_id) for call_id in call_ids}
 
 
-def _end_with_the_turn(session: Any) -> None:
-    """Cut the current task when the turn that asked ends or is cut, as a tool of that turn is in the same process.
+def _cut_with_the_turn(session: Any, run_id: str) -> None:
+    """Cut the current task when the caller cuts the turn that asked, as a tool of that turn is in the same process.
 
-    ``commit_hangup`` may be saying a goodbye of its own, which must not come out after the reply that follows.
+    ``commit_hangup`` may be saying a goodbye of its own, which must not come out after the reply that follows. A turn
+    that just ends cuts nothing: a job it left behind may have asked.
     """
     turn, task = getattr(session, "_current_turn_task", None), asyncio.current_task()
     if turn is not None and task is not None and not turn.done():
-        turn.add_done_callback(lambda _turn: task.cancel())
+        turn.add_done_callback(lambda _turn: task.cancel() if session.superseded(run_id) else None)
 
 
 async def answer_session_request(session: Any, raw: Any, *, token: str) -> dict[str, Any]:
@@ -127,7 +128,7 @@ async def _carry_out(session: Any, method: str, args: dict[str, Any]) -> dict[st
                 _note_hangup_asked(session, call_ids)
                 return {"result": False if method == "commit_hangup" else None}
             if method == "commit_hangup":
-                _end_with_the_turn(session)
+                _cut_with_the_turn(session, run_id)
         if method == "end_call":
             run(**args)
             _note_hangup_asked(session, call_ids)

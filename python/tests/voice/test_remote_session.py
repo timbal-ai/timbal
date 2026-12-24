@@ -468,6 +468,26 @@ async def test_a_job_left_behind_by_a_turn_can_hang_up_later(monkeypatch: pytest
     await _run(line.session, line.stt, drive)
 
 
+async def test_a_job_that_asks_during_its_turn_outlives_it(monkeypatch: pytest.MonkeyPatch) -> None:
+    line, jobs = Line(monkeypatch), []
+    line.go.set()
+    line.session.hangup_grace_secs = 0.5  # the turn is over long before
+
+    async def ask(remote: RemoteVoiceSession) -> None:
+        jobs.append(asyncio.create_task(remote.commit_hangup()))
+        await asyncio.sleep(0)
+
+    line.ask = ask  # type: ignore[method-assign]
+
+    async def drive(events: list[Any]) -> None:
+        await line.says("Goodbye.")
+        await _until(lambda: "Bye!" in _texts(events))
+        assert await asyncio.wait_for(jobs[0], 5) is True
+        await _until(lambda: line.session.closed)
+
+    await _run(line.session, line.stt, drive)
+
+
 async def test_a_goodbye_cut_short_does_not_come_out_later(monkeypatch: pytest.MonkeyPatch) -> None:
     class Held(MockTTS):
         go, started = asyncio.Event(), asyncio.Event()
