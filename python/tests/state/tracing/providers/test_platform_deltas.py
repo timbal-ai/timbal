@@ -415,10 +415,11 @@ class TestDeltas:
         assert [s["span"]["call_id"] for s in last["spans"]] == [step.call_id]
         assert next(s for s in stored.as_records() if s.call_id == step.call_id).output == "late real output"
 
-    @pytest.mark.parametrize("clock", ["clock", "coarse_clock"])
+    @pytest.mark.parametrize("clock", ["clock", "coarse_clock", "clock_behind"])
     async def test_snapshots_keep_rising_in_a_new_process(self, clock, monkeypatch):
         from timbal.state.tracing.providers import platform as platform_module
 
+        monkeypatch.setattr(platform_module, "_epoch_offset_ns", None)
         if clock == "coarse_clock":
             # time_ns() in 15.6 ms ticks, as on Windows before Python 3.13: the new process's first number
             # used to be that tick, equal to what the first process last sent (the platform drops it).
@@ -435,6 +436,13 @@ class TestDeltas:
             platform_module._last_snapshot = 0
             platform_module._epoch_offset_ns = None
             PlatformTracingProvider._delta_runs.clear()
+            # A fresh process won't mistake the previous writer's newer snapshot
+            # for one of its own concurrent saves and suppress the stale-save retry.
+            PlatformTracingProvider._own_snapshots.clear()
+            PlatformTracingProvider._recent.clear()
+            if clock == "clock_behind":
+                # The second process starts 2 ms behind the last acknowledged save.
+                monkeypatch.setattr(platform_module, "_epoch_ns", lambda: first - 2_000_000)
             step = next(s for s in ctx._trace.as_records() if s.path == "agent.step")
             step._output_dump = "resumed elsewhere"
             await provider._store(ctx)
