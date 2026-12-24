@@ -103,6 +103,41 @@ async def test_nothing_of_a_refused_call_is_kept(refused: bool, recording: Recor
         assert "secret" in str(runs) and "secret" in str([line for line in lines if line not in runs])
 
 
+@pytest.mark.parametrize("protected", [False, True])
+async def test_keypad_from_the_carrier_obeys_recording_refusal(protected: bool) -> None:
+    active, release = asyncio.Event(), asyncio.Event()
+
+    async def lookup() -> str:
+        """Check status."""
+        active.set()
+        await release.wait()
+        return "ok"
+
+    tool = Tool(handler=lookup, interruption_mode="disable_during_tool")
+    model = _Model(_tool_call("lookup"), "Done.", "Noted.") if protected else _Model("Noted.")
+    session, stt, _ = _session(model, tools=[tool], dtmf_timeout_secs=0.05)
+
+    async def drive(events: list[Any]) -> None:
+        assert await session.refuse_recording()
+        if protected:
+            await stt.inject(TranscriptEvent(type="committed", text="Check my order please."))
+            await asyncio.wait_for(active.wait(), 5)
+        # Like the carrier, this task runs outside the session. Exercise both ways an entry ends.
+        assert CURRENT_VOICE_SESSION.get() is None
+        digits = "482931#" if protected else "482931"
+        for key in digits:
+            assert session.submit_dtmf(key)
+        if protected:
+            await _until(lambda: bool(session._deferred_user_text))
+            release.set()
+        await _until(lambda: "Noted." in _texts(events))
+
+    with logged() as lines:
+        await _run(session, stt, drive)
+    assert any(e.text.startswith("Keypad: 482931") for e in session.transcript)
+    assert "Keypad: 482931" not in str(lines)
+
+
 async def test_a_call_that_is_not_recorded_can_refuse_too() -> None:
     session, _, _ = _session(_Model())
     assert await session.refuse_recording() is True
