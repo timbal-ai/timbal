@@ -273,7 +273,7 @@ The login resolves tool field → `Integration("factorial")` → env. The enviro
 
 - **API key**: `api_key` or `FACTORIAL_API_KEY`.
 - **OAuth token**: `token` or `FACTORIAL_TOKEN`. It lasts an hour. To renew it without the platform, set `refresh_token`, `client_id` and `client_secret` (env `FACTORIAL_REFRESH_TOKEN`, `FACTORIAL_CLIENT_ID` and `FACTORIAL_CLIENT_SECRET`). Each renewal replaces the refresh token, so point `token_file` (env `FACTORIAL_TOKEN_FILE`) at a file that keeps the newest one.
-- **Demo companies**: `environment="demo"` or `FACTORIAL_ENVIRONMENT=demo`.
+- **Demo companies**: `environment="demo"` or `FACTORIAL_ENVIRONMENT=demo`. Once an environment is named, a missing login is an error: the platform does not lend its own connection, which could belong to the other environment.
 
 <Warning>
 An API key reaches everything in the company, salaries and medical leaves included, and Factorial cannot narrow it. Prefer OAuth when the agent serves employees: a user token sees only what its scopes and that employee's permissions allow. Put the tools that change data behind `requires_approval`. See [Approval gates](/human-in-the-loop/approval-gates).

@@ -607,7 +607,7 @@ async def _log_in(tool: Any, *, rejected: str | None = None) -> _Login | None:
         )
     if source["api_key"]:
         return _Login(server, "api_key", source["api_key"], False)
-    raise _no_login(replaceable=not linked and not own["environment"])
+    raise _no_login(replaceable=not linked and not (own["environment"] or shared["environment"]))
 
 
 async def _refreshed(
@@ -1992,6 +1992,8 @@ class FactorialUploadDocument(_FactorialTool):
                 leave_id=leave_id,
                 file_filename=filename,
             )
+            # The reference requires signee_ids[], but a form has no empty list: without signees nothing is sent, as in
+            # the official SDKs.
             if signees:
                 form["signee_ids[]"] = signees
             kind = mimetypes.guess_type(filename)[0] or "application/octet-stream"

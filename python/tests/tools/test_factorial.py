@@ -279,6 +279,28 @@ class TestConnection:
             await call(fh.FactorialListTeams(environment="demo"))
         assert not isinstance(caught.value, CredentialNotAvailable)
 
+    @pytest.mark.parametrize(
+        ("field", "env", "replaced"),
+        [(None, None, True), ("demo", None, False), (None, "demo", False), (None, "production", False)],
+    )
+    async def test_the_platform_does_not_step_in_for_a_named_environment(
+        self, monkeypatch: pytest.MonkeyPatch, field: Any, env: str | None, replaced: bool
+    ) -> None:
+        """Its connection could belong to the other environment: a demo run would reach real employees."""
+        asked: list[str] = []
+
+        async def platform(name: str, _params: dict[str, Any]) -> dict[str, Any]:
+            asked.append(name)
+            return {"items": []}
+
+        monkeypatch.setattr("timbal.core.tool.execute_tool_proxy", platform)
+        monkeypatch.delenv("FACTORIAL_API_KEY")
+        if env:
+            monkeypatch.setenv("FACTORIAL_ENVIRONMENT", env)
+        output = await fh.FactorialListTeams(environment=field, tracing_provider=None)().collect()
+        assert asked == (["factorial_list_teams"] if replaced else [])
+        assert output.status.code == ("success" if replaced else "error")
+
 
 class TestOAuth:
     async def test_refresh_token(self, api: Factorial) -> None:
@@ -1271,6 +1293,27 @@ class TestDocuments:
             "file_filename": "contract.pdf",
             "signee_ids[]": "103",
             "file": "%PDF-1.4",
+        }
+
+    async def test_upload_without_signatures(self, api: Factorial) -> None:
+        """No signees is an empty list, which a form can only say by leaving the field out, as the official SDKs do."""
+        api.answers(page({"id": "2", "access_id": "102"}), page({"company_id": "1"}), one(201, id="9"))
+        await call(
+            fh.FactorialUploadDocument(),
+            file=File(b"x", extension=".pdf"),
+            filename="rules.pdf",
+            author_employee_id="2",
+            space="company_public",
+        )
+        assert multipart(api.requests[-1]) == {
+            "public": "false",
+            "space": "company_public",
+            "is_pending_assignment": "false",
+            "request_esignature": "false",
+            "author_id": "102",
+            "company_id": "1",
+            "file_filename": "rules.pdf",
+            "file": "x",
         }
 
     @pytest.mark.parametrize(
