@@ -475,7 +475,7 @@ The person is recorded too: tell them, and check that what you tell your callers
 
 ## Run code when the call is over
 
-`session.on_close(callback)` runs `callback` once when the call ends, however it ends: the caller hung up, the agent did, the call was transferred, or the session failed. Use it to save what the call collected. The callback takes no arguments and may be async. It runs in the context it was registered in, so one registered from a tool can still read that run's context.
+`session.on_close(callback)` runs `callback` once when the call ends, however it ends: the caller hung up, the agent did, the call was transferred, or the session failed. Use it to save what the call collected. The callback takes no arguments and may be async. It runs in the context it was registered in, so one registered from a tool can still read that run's context. It is not there on [a call the platform runs](#the-session-on-calls-the-platform-runs), whose session is in another process.
 
 ```python agent.py
 from timbal.voice import current_voice_session
