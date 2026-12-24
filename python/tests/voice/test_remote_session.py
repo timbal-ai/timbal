@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import json
+import threading
+from collections.abc import AsyncIterator
 from types import SimpleNamespace
 from typing import Any
 
@@ -15,11 +17,20 @@ from timbal.server import session_requests
 from timbal.server.session_requests import SESSION_RPC_METHOD, answer_session_request, serve_session_requests
 from timbal.state import set_run_context
 from timbal.state.context import RunContext
-from timbal.voice import RemoteVoiceSession, VoiceSession, current_voice_session, remote_session
+from timbal.voice import (
+    AudioOutput,
+    RemoteVoiceSession,
+    TranscriptEvent,
+    VoiceSession,
+    current_voice_session,
+    remote_session,
+)
 from timbal.voice.config import HANGUP_GRACE_MAX_SECS
 from timbal.voice.openai_live import LiveSession
 
 from .test_openai_live import FakeLiveTransport
+from .test_session import MockTTS
+from .test_voice_events import _Model, _run, _session, _texts, _tool_call, _until
 
 TOKEN = "call-token"
 CONTROL = {"url": "https://api.example.com/orgs/1/voice/calls/c1", "token": TOKEN}
@@ -29,6 +40,9 @@ class Session:
     """The real session's side, with what it was asked."""
 
     closed = False
+
+    def superseded(self, _run_id: str) -> bool:
+        return False
 
     def __init__(self) -> None:
         self.asked: list[tuple[str, Any]] = []
@@ -104,7 +118,7 @@ async def test_the_session_does_what_the_agent_asks(session: Session, remote: Re
     event = await remote.notify("The report is ready.", key="report")
     assert (event.id, event.key, event.text) == ("ev1", "report", "The report is ready.")
     assert remote.end_call(grace_secs=2) is None
-    await asyncio.gather(*remote._sending)
+    await asyncio.gather(*remote_session._SENDING)
     assert session.asked == [
         ("commit_hangup", None),
         ("commit_hangup", None),
@@ -137,16 +151,34 @@ async def test_a_hang_up_is_tied_to_the_tool_call_that_asked(session: Session) -
     assert asked == {"end_call": True, "hang_up_now": True, "other": False}
 
 
-async def test_a_tool_that_is_not_async_can_end_the_call(session: Session, remote: RemoteVoiceSession) -> None:
-    await asyncio.to_thread(remote.end_call)
-    assert session.asked == [("end_call", None)]
+async def test_a_tool_in_a_worker_thread_does_not_wait_for_the_answer(
+    remote: RemoteVoiceSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    asked, answer = threading.Event(), threading.Event()
+
+    async def platform(_request: httpx.Request) -> httpx.Response:
+        asked.set()
+        while not answer.is_set():
+            await asyncio.sleep(0.01)
+        return httpx.Response(200, json={"result": None})
+
+    monkeypatch.setattr(
+        remote_session, "_http_client", lambda: httpx.AsyncClient(transport=httpx.MockTransport(platform))
+    )
+    try:
+        await asyncio.wait_for(asyncio.to_thread(remote.end_call), 2)
+        assert await asyncio.to_thread(asked.wait, 2) and not answer.is_set()
+        [sending] = remote_session._SENDING
+    finally:
+        answer.set()  # a thread that does wait must not hang the test run
+    await asyncio.wait_for(asyncio.wrap_future(sending), 2)  # type: ignore[arg-type]
 
 
 async def test_a_window_out_of_range_is_refused_at_once(session: Session, remote: RemoteVoiceSession) -> None:
     # As on the session itself. Only logged, the tool would succeed and the call would stay up.
     with pytest.raises(ValueError, match="between 0 and"):
         remote.end_call(grace_secs=60)
-    assert session.asked == [] and not remote._sending
+    assert session.asked == [] and not remote_session._SENDING
 
 
 async def test_a_refused_hang_up_is_not_noted() -> None:
@@ -173,7 +205,7 @@ async def test_what_the_session_refuses_is_said(session: Session, remote: Remote
         await remote.notify("Done.")
     assert await remote.commit_hangup() is False
     remote.end_call()
-    await asyncio.gather(*remote._sending)
+    await asyncio.gather(*remote_session._SENDING)
 
 
 @pytest.mark.parametrize(
@@ -187,23 +219,50 @@ async def test_an_older_or_broken_platform_is_an_error(
     with pytest.raises(RuntimeError, match=says):
         await remote.commit_hangup()
     remote.end_call()  # logged, not raised: nobody waits for it
-    await asyncio.gather(*remote._sending)
+    await asyncio.gather(*remote_session._SENDING)
 
 
-async def test_a_live_call_takes_only_end_call() -> None:
-    live = LiveSession(FakeLiveTransport([]))
+async def test_a_live_call_takes_them_too() -> None:
+    async def backend(_session: Any, _id: str, _prompt: str) -> str:
+        return ""
+
+    live = LiveSession(FakeLiveTransport([]), on_delegation=backend)
     codes = {}
-    for method, args in (("end_call", {}), ("commit_hangup", {}), ("set_language", {}), ("notify", {"text": "x"})):
+    asked = {"set_language": {"language": "ca"}, "notify": {"text": "x"}, "end_call": {}, "commit_hangup": {}}
+    for method, args in asked.items():
         request = {"token": TOKEN, "method": method, "args": {**args, "request_id": method}}
-        answer = await answer_session_request(live, json.dumps(request), token=TOKEN)
-        codes[method] = answer.get("error", {}).get("code")
+        codes[method] = await answer_session_request(live, json.dumps(request), token=TOKEN)
+    event_id = live._events.pending_events()[0].id
     assert codes == {
-        "end_call": None,
-        "commit_hangup": "unsupported",
-        "set_language": "unsupported",
-        "notify": "unsupported",
+        "set_language": {"result": True},
+        "notify": {"result": {"id": event_id, "key": None}},
+        "end_call": {"result": None},
+        "commit_hangup": {"result": True},
     }
     live._end_call_task.cancel()  # type: ignore[union-attr]
+
+
+@pytest.mark.parametrize(
+    ("ask", "result"),
+    [
+        (lambda r: r.commit_hangup(), {"result": "false"}),
+        (lambda r: r.commit_hangup(), {"result": None}),
+        (lambda r: r.commit_hangup(), {"error": {"code": "failed"}}),
+        (lambda r: r.set_language("ca"), {"result": 1}),
+        (lambda r: r.notify("Done."), {"error": {"code": "failed"}}),
+        (lambda r: r.notify("Done."), {"result": {"id": None, "key": None}}),
+        (lambda r: r.notify("Done."), {"result": True}),
+        (lambda r: r.notify("Done."), ["result"]),
+    ],
+)
+async def test_an_answer_that_is_not_one_is_an_error(
+    ask: Any, result: Any, remote: RemoteVoiceSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Taken for a yes, a tool would do what it keeps for a call that has really ended.
+    transport = httpx.MockTransport(lambda _request: httpx.Response(200, json=result))
+    monkeypatch.setattr(remote_session, "_http_client", lambda: httpx.AsyncClient(transport=transport))
+    with pytest.raises(RuntimeError):
+        await ask(remote)
 
 
 def test_what_is_not_offered_says_so(remote: RemoteVoiceSession) -> None:
@@ -314,3 +373,130 @@ async def test_requests_arrive_by_rpc_and_need_a_token() -> None:
     payload = json.dumps({"token": TOKEN, "method": "set_language", "args": {"language": "gl", "request_id": "r1"}})
     assert json.loads(await methods[SESSION_RPC_METHOD](SimpleNamespace(payload=payload))) == {"result": True}
     assert real.asked == [("set_language", "gl")]
+
+
+# -- Against a real session, with the caller speaking while a request is on its way ----------------
+
+
+class Line:
+    """A call whose agent asks through the platform, which holds the requests until the test lets them go."""
+
+    def __init__(self, monkeypatch: pytest.MonkeyPatch, *, tts: Any = None) -> None:
+        self.go = asyncio.Event()
+        self.answers: list[Any] = []
+
+        async def ask() -> str:
+            self.answers.append(await self.ask(RemoteVoiceSession(CallControl(**CONTROL))))
+            return "ok"
+
+        async def platform(request: httpx.Request) -> httpx.Response:
+            await self.go.wait()
+            body = json.dumps({**json.loads(request.content), "token": TOKEN})
+            return httpx.Response(200, json=await answer_session_request(self.session, body, token=TOKEN))
+
+        monkeypatch.setattr(
+            remote_session, "_http_client", lambda: httpx.AsyncClient(transport=httpx.MockTransport(platform))
+        )
+        model = (
+            _Model(_tool_call("ask"), "How can I help?")
+            if tts
+            else _Model(_tool_call("ask"), "Bye!", "How can I help?")
+        )
+        self.session, self.stt, self.tts = _session(model, tts=tts, tools=[Tool(name="ask", handler=ask)])
+
+    async def ask(self, remote: RemoteVoiceSession) -> Any:
+        return remote.end_call()
+
+    async def says(self, text: str) -> None:
+        await self.stt.inject(TranscriptEvent(type="committed", text=text))
+
+
+@pytest.mark.parametrize("on_its_way", [True, False])
+async def test_a_hang_up_that_arrives_after_the_caller_went_on_is_ignored(
+    on_its_way: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    line = Line(monkeypatch)
+    if not on_its_way:
+        line.go.set()
+
+    async def drive(events: list[Any]) -> None:
+        await line.says("Goodbye.")
+        await _until(lambda: "Bye!" in _texts(events))
+        await line.says("Wait, I need more help.")
+        await _until(lambda: "How can I help?" in _texts(events))
+        line.go.set()
+        await asyncio.gather(*remote_session._SENDING)
+        await asyncio.sleep(0.6)
+        assert not line.session.closed and line.session._end_call_task is None
+
+    await _run(line.session, line.stt, drive)
+
+
+async def test_a_hang_up_that_arrives_late_to_a_quiet_line_still_counts(monkeypatch: pytest.MonkeyPatch) -> None:
+    line = Line(monkeypatch)
+
+    async def drive(events: list[Any]) -> None:
+        await line.says("Goodbye.")
+        await _until(lambda: "Bye!" in _texts(events))
+        line.go.set()
+        await _until(lambda: line.session.closed)
+
+    await _run(line.session, line.stt, drive)
+
+
+async def test_a_job_left_behind_by_a_turn_can_hang_up_later(monkeypatch: pytest.MonkeyPatch) -> None:
+    line, jobs, done = Line(monkeypatch), [], asyncio.Event()
+    line.go.set()
+
+    async def ask(remote: RemoteVoiceSession) -> None:
+        async def job() -> None:
+            await done.wait()
+            remote.end_call()
+
+        jobs.append(asyncio.create_task(job()))
+
+    line.ask = ask  # type: ignore[method-assign]
+
+    async def drive(events: list[Any]) -> None:
+        await line.says("I need a taxi, please.")
+        await _until(lambda: "Bye!" in _texts(events))
+        await line.says("Thank you very much.")
+        await _until(lambda: "How can I help?" in _texts(events))
+        done.set()  # it asks for itself, after all the caller has said
+        await _until(lambda: line.session.closed)
+
+    await _run(line.session, line.stt, drive)
+
+
+async def test_a_goodbye_cut_short_does_not_come_out_later(monkeypatch: pytest.MonkeyPatch) -> None:
+    class Held(MockTTS):
+        go, started = asyncio.Event(), asyncio.Event()
+
+        async def synthesize(self, text: str) -> AsyncIterator[bytes]:
+            if text == "Goodbye.":
+                self.started.set()
+                await self.go.wait()
+            async for chunk in super().synthesize(text):
+                yield chunk
+
+    tts = Held()
+    line = Line(monkeypatch, tts=tts)
+    line.go.set()
+
+    async def ask(remote: RemoteVoiceSession) -> bool:
+        return await remote.commit_hangup()
+
+    line.ask = ask  # type: ignore[method-assign]
+
+    async def drive(events: list[Any]) -> None:
+        await line.says("Goodbye.")
+        await asyncio.wait_for(tts.started.wait(), 5)  # the session's own farewell is being made
+        await line.says("Wait, I need more help.")
+        await _until(lambda: "How can I help?" in _texts(events))
+        audio = len([e for e in events if isinstance(e, AudioOutput)])
+        tts.go.set()
+        await asyncio.sleep(0.4)
+        assert len([e for e in events if isinstance(e, AudioOutput)]) == audio
+        assert [e.text for e in line.session.transcript][-1] == "How can I help?" and not line.session.closed
+
+    await _run(line.session, line.stt, drive)

@@ -9,8 +9,10 @@ case, so a tool is written once and works in both places.
 from __future__ import annotations
 
 import asyncio
+import threading
 import time
 import uuid
+from concurrent.futures import Future
 from typing import Any
 
 import structlog
@@ -36,15 +38,40 @@ def _http_client() -> Any:
     return httpx.AsyncClient(timeout=httpx.Timeout(_TIMEOUT_SECS, connect=5.0))
 
 
-def _asking_calls() -> list[str]:
-    """The tool call this runs in, then the calls around it, by the ids their events carry."""
+#: Hang-ups on their way, which nobody else holds on to.
+_SENDING: set[asyncio.Task[None] | Future[None]] = set()
+_loop: asyncio.AbstractEventLoop | None = None
+_loop_thread: threading.Thread | None = None
+_loop_lock = threading.Lock()
+
+
+def _sending_loop() -> asyncio.AbstractEventLoop:
+    """The loop that sends for a tool that runs in a worker thread, which has none and must not wait for the answer."""
+    global _loop, _loop_thread
+    with _loop_lock:
+        if _loop is None or _loop_thread is None or not _loop_thread.is_alive():
+            _loop = asyncio.new_event_loop()
+            _loop_thread = threading.Thread(target=_loop.run_forever, name="voice-remote-session", daemon=True)
+            _loop_thread.start()
+        return _loop
+
+
+def _who_asks() -> dict[str, Any]:
+    """The tool call this runs in and the calls around it, by the ids their events carry, and the turn's run.
+
+    No run once the turn is over: a job it left behind asks for itself, whatever the caller has said since.
+    """
     from ..state import get_run_context
 
     context = get_run_context()
     try:
-        return [] if context is None else [span.call_id for _, span in context.call_stack()]
+        stack = [] if context is None else list(context.call_stack())
     except RuntimeError:  # not inside a call
-        return []
+        stack = []
+    if not stack:
+        return {}
+    top, root = stack[-1]
+    return {"call_ids": [span.call_id for _, span in stack], "run_id": top.id if root.t1 is None else None}
 
 
 def _endpoint(control: CallControl) -> tuple[str, dict[str, str]]:
@@ -59,7 +86,7 @@ def _endpoint(control: CallControl) -> tuple[str, dict[str, str]]:
 class RemoteEvent:
     """Receipt of an event sent to the call. Whether a turn delivered it is only known where the session runs."""
 
-    def __init__(self, id: str | None, key: str | None, text: str) -> None:
+    def __init__(self, id: str, key: str | None, text: str) -> None:
         self.id, self.key, self.text = id, key, text
 
     async def settled(self) -> str:
@@ -75,7 +102,6 @@ class RemoteVoiceSession:
 
     def __init__(self, control: CallControl) -> None:
         self._control = control
-        self._sending: set[asyncio.Task[None]] = set()
 
     def __getattr__(self, name: str) -> Any:
         if name.startswith("_"):
@@ -113,8 +139,8 @@ class RemoteVoiceSession:
         status = response.status_code
         if status == 200:
             try:
-                return response.json().get("result")
-            except (ValueError, AttributeError) as e:
+                return response.json()["result"]
+            except (ValueError, LookupError, TypeError) as e:
                 raise RuntimeError(f"{method}: the platform's answer could not be read.") from e
         if status == 409:
             raise CallOver("The call has ended.")
@@ -126,6 +152,12 @@ class RemoteVoiceSession:
             raise RuntimeError(f"{method}: the platform that runs this call does not support it yet.")
         raise RuntimeError(f"{method}: the platform answered {status}. {_error_detail(response)[:300]}")
 
+    async def _ask_yes_or_no(self, method: str, **args: Any) -> bool:
+        answer = await self._ask(method, **args)
+        if not isinstance(answer, bool):
+            raise RuntimeError(f"{method}: the platform answered {str(answer)[:100]!r}, not whether it did it.")
+        return answer
+
     def end_call(self, *, grace_secs: float | None = None) -> None:
         """Hang up once what the agent is saying has been heard. See :meth:`VoiceSession.end_call`.
 
@@ -133,42 +165,42 @@ class RemoteVoiceSession:
         """
         if grace_secs is not None:
             grace_secs = normalize_hangup_grace_secs(grace_secs)
-        call_ids = _asking_calls()
+        who = _who_asks()
 
         async def send() -> None:
             try:
-                await self._ask("end_call", grace_secs=grace_secs, call_ids=call_ids)
+                await self._ask("end_call", grace_secs=grace_secs, **who)
             except CallOver:
                 pass
             except Exception as e:  # noqa: BLE001 - nobody is waiting for it
                 logger.error("remote_end_call_failed", error=str(e))
 
+        sending: asyncio.Task[None] | Future[None]
         try:
-            loop = asyncio.get_running_loop()
+            sending = asyncio.get_running_loop().create_task(send(), name="voice-remote-end-call")
         except RuntimeError:
-            asyncio.run(send())  # a tool that is not async runs in a thread of its own
-            return
-        task = loop.create_task(send(), name="voice-remote-end-call")
-        self._sending.add(task)
-        task.add_done_callback(self._sending.discard)
+            sending = asyncio.run_coroutine_threadsafe(send(), _sending_loop())
+        _SENDING.add(sending)
+        sending.add_done_callback(_SENDING.discard)
 
     async def commit_hangup(self) -> bool:
         """Hang up only if the caller wants to and stays quiet. See :meth:`VoiceSession.commit_hangup`."""
         try:
-            return bool(await self._ask("commit_hangup", call_ids=_asking_calls()))
+            return await self._ask_yes_or_no("commit_hangup", **_who_asks())
         except CallOver:
             return False
 
     async def set_language(self, language: str | None) -> bool:
         """Change the language of the call. See :meth:`VoiceSession.set_language`."""
         # "" clears it there too, and an absent argument is not sent.
-        return bool(await self._ask("set_language", language="" if language is None else str(language)))
+        return await self._ask_yes_or_no("set_language", language="" if language is None else str(language))
 
     async def notify(self, text: str, *, key: str | None = None, announce: str | None = None) -> RemoteEvent:
         """Tell the agent something happened, so that it can speak up. See :meth:`VoiceSession.notify`."""
         event = await self._ask("notify", text=text, key=key, announce=announce)
-        event = event if isinstance(event, dict) else {}
-        return RemoteEvent(event.get("id"), event.get("key"), text)
+        if not isinstance(event, dict) or not isinstance(event.get("id"), str) or not event["id"]:
+            raise RuntimeError(f"notify: the platform answered {str(event)[:100]!r}, not the event's receipt.")
+        return RemoteEvent(event["id"], event.get("key"), text)
 
 
 class CallOver(RuntimeError):

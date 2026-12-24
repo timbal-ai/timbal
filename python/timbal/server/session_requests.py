@@ -21,8 +21,8 @@ SESSION_RPC_METHOD = "timbal.voice.session"
 #: Each method's arguments and their types. All of them may be left out, except ``notify``'s text. A request also has a
 #: ``request_id``: with the same one, it is the same request.
 _ARGUMENTS: dict[str, dict[str, tuple[type, ...]]] = {
-    "commit_hangup": {"call_ids": (list,)},
-    "end_call": {"grace_secs": (int, float), "call_ids": (list,)},
+    "commit_hangup": {"call_ids": (list,), "run_id": (str,)},
+    "end_call": {"grace_secs": (int, float), "call_ids": (list,), "run_id": (str,)},
     "notify": {"text": (str,), "key": (str,), "announce": (str,)},
     "set_language": {"language": (str,)},
 }
@@ -74,6 +74,16 @@ def _note_hangup_asked(session: Any, call_ids: list[Any]) -> None:
     session.hangup_call_ids = getattr(session, "hangup_call_ids", frozenset()) | {str(call_id) for call_id in call_ids}
 
 
+def _end_with_the_turn(session: Any) -> None:
+    """Cut the current task when the turn that asked ends or is cut, as a tool of that turn is in the same process.
+
+    ``commit_hangup`` may be saying a goodbye of its own, which must not come out after the reply that follows.
+    """
+    turn, task = getattr(session, "_current_turn_task", None), asyncio.current_task()
+    if turn is not None and task is not None and not turn.done():
+        turn.add_done_callback(lambda _turn: task.cancel())
+
+
 async def answer_session_request(session: Any, raw: Any, *, token: str) -> dict[str, Any]:
     """``{"result": ...}``, or ``{"error": {"code", "message"}}`` with ``forbidden``, ``invalid``, ``unsupported``,
     ``closed`` or ``failed``. Never raises.
@@ -108,8 +118,16 @@ async def answer_session_request(session: Any, raw: Any, *, token: str) -> dict[
 
 async def _carry_out(session: Any, method: str, args: dict[str, Any]) -> dict[str, Any]:
     run = getattr(session, method)
-    call_ids = args.pop("call_ids", [])
+    call_ids, run_id = args.pop("call_ids", []), args.pop("run_id", None)
     try:
+        if method in ("commit_hangup", "end_call") and run_id is not None:
+            if session.superseded(run_id):
+                # It was on its way while the caller went on: here, their words would have called it off.
+                logger.info("voice_session_request_late", method=method, run_id=run_id)
+                _note_hangup_asked(session, call_ids)
+                return {"result": False if method == "commit_hangup" else None}
+            if method == "commit_hangup":
+                _end_with_the_turn(session)
         if method == "end_call":
             run(**args)
             _note_hangup_asked(session, call_ids)
@@ -126,8 +144,6 @@ async def _carry_out(session: Any, method: str, args: dict[str, Any]) -> dict[st
         return {"result": bool(await run())}
     except (TypeError, ValueError) as e:
         return _refused("invalid", str(e))
-    except NotImplementedError:  # ``LiveSession.notify``
-        return _refused("unsupported", f"this call's session has no {method}")
     except Exception as e:  # noqa: BLE001 - a request must not end the call
         if getattr(session, "closed", False):
             return _refused("closed", "the call has ended")

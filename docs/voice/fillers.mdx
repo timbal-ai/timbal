@@ -132,7 +132,7 @@ from timbal.voice import current_voice_session
 def note_language(text: str) -> None:
     """Call it with the turn: from the system prompt callable, or a tool."""
     session = current_voice_session()
-    if session is not None:
+    if hasattr(session, "set_spoken_language"):  # not on a call the platform runs
         session.set_spoken_language(my_detector(text))  # "es" | "ca"
 ```
 

@@ -299,8 +299,8 @@ async def set_transcription_terms(terms: list[str]) -> str:
     Pass [] to clear them.
     """
     session = current_voice_session()
-    if session is None:
-        return "No active call."
+    if not hasattr(session, "set_keyterms"):  # no call, or one the platform runs
+        return "The terms cannot be changed on this call."
     try:
         await session.set_keyterms(terms)
     except ValueError as exc:

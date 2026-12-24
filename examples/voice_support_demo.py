@@ -387,8 +387,7 @@ class _PhoneSupport(Agent):
         session = current_voice_session()
         prompt = kwargs.get("prompt")
         if (
-            session is not None
-            and session.agent is self
+            getattr(session, "agent", None) is self
             and isinstance(prompt, Message)
             and prompt.role == "user"
             and len(prompt.content) == 1

@@ -2421,6 +2421,8 @@ class VoiceSession:
         self._event_task: asyncio.Task[None] | None = None
         # The in-flight turn's run, from its first event until the turn ends.
         self._turn_run_context: RunContext | None = None
+        # Where the caller was when each of the latest runs began (see :meth:`superseded`).
+        self._run_marks: dict[str, tuple[float, int]] = {}
         # A store notify() made before any turn had a run to hang it on; the
         # first turn's run adopts it.
         self._unbound_store: BackgroundTaskStore | None = None
@@ -6932,6 +6934,8 @@ class VoiceSession:
         self._turn_stt_latency = self._pending_stt_latency
         self._pending_stt_latency = None
         self._caller.take(segment)
+        if self._turn_run_context is not None:
+            self._mark_run(self._turn_run_context.id)  # it began before the words it answers were taken
         # The headline clocks start at confirmation, not at the eager start.
         self._turn_eou_at = time.monotonic()
         self._active_turn_user_text = final_text
@@ -7582,12 +7586,27 @@ class VoiceSession:
         ctx = self._session_context.run(get_run_context)
         return ctx if ctx is not None and not ctx._trace else None
 
+    def _mark_run(self, run_id: str) -> None:
+        self._run_marks[run_id] = (self._caller.taken_at, self._interrupt_serial)
+        while len(self._run_marks) > 32:
+            del self._run_marks[next(iter(self._run_marks))]
+
+    def superseded(self, run_id: str) -> bool:
+        """The caller has moved on since the turn of ``run_id``: they cut it, or a later turn of theirs began.
+
+        For a request that turn made from another process, which can arrive after it: made here, it would have been
+        cancelled with the turn, or by what the caller said since. False for a run this call does not know (yet).
+        """
+        mark = self._run_marks.get(run_id)
+        return mark is not None and mark != (self._caller.taken_at, self._interrupt_serial)
+
     def _on_turn_run_started(self, followup: Followup | None) -> None:
         """The turn's run exists: mark it the call's own, hang the call's store on it, stamp an event turn."""
         ctx = get_run_context()
         if ctx is None or not ctx._trace:
             return
         self._turn_run_context = ctx
+        self._mark_run(ctx.id)
         # Before the run resumes: its session admission check must see it as the call's own.
         self._scheduler.mark_own(ctx)
         self._scheduler.note_run(ctx.id)
