@@ -11,12 +11,14 @@ from typing import Any
 
 import httpx
 import pytest
-from timbal import Tool
+from timbal import Agent, Tool, Workflow
 from timbal.core.voice_context import CALL_TOKEN_HEADER, CURRENT_VOICE_SESSION, CallControl
 from timbal.server import session_requests
 from timbal.server.session_requests import SESSION_RPC_METHOD, answer_session_request, serve_session_requests
 from timbal.state import set_run_context
 from timbal.state.context import RunContext
+from timbal.state.tracing.providers import InMemoryTracingProvider
+from timbal.types.message import SESSION_EVENT_KIND
 from timbal.voice import (
     AudioOutput,
     RemoteVoiceSession,
@@ -35,6 +37,72 @@ from .test_voice_events import _Model, _run, _session, _texts, _tool_call, _unti
 
 TOKEN = "call-token"
 CONTROL = {"url": "https://api.example.com/orgs/1/voice/calls/c1", "token": TOKEN}
+
+
+@pytest.mark.parametrize("announce", ["silent", "when_idle"])
+async def test_the_caller_speaks_before_a_remote_notice(announce: str) -> None:
+    host, _, _ = _session(_Model())
+    event = await host.notify("The order is ready.", key="order", announce=announce)
+    held = host.take_remote_turn_notice()
+    assert held is not None
+    wire = {"text": held.prompt.collect_text(), "event_ids": [e.id for e in held.events]}
+    provider = InMemoryTracingProvider.configured(_storage={})
+    model = _Model("It is ready.", "Goodbye.")
+    agent = Agent(name="shop", model=model.model, tracing_provider=provider)
+    ctx = RunContext(modality="voice", call_control=CONTROL, voice_session_notice=wire, tracing_provider=provider)
+    set_run_context(ctx)
+    answer = await agent(prompt="What is the status?").collect()
+    assert answer.status.code == "success", answer.error
+    held.started(ctx, own_turn=False)
+    held.release()
+    assert event.state == "delivered" and event.run_id == answer.run_id
+    assert ctx.trigger is None and host.take_remote_turn_notice() is None
+    assert "voice_session_notice" not in ctx.model_dump()
+    notice, caller = model.calls[0][-2:]
+    assert notice.is_runtime() and notice.metadata["kind"] == SESSION_EVENT_KIND
+    assert notice.metadata["event_ids"] == [event.id]
+    assert "The order is ready." in notice.collect_text()
+    assert caller.collect_text() == "What is the status?" and not caller.is_runtime()
+
+    set_run_context(
+        RunContext(modality="voice", call_control=CONTROL, parent_id=answer.run_id, tracing_provider=provider)
+    )
+    result = await agent(prompt="Thanks.").collect()
+    assert result.status.code == "success", result.error
+    assert sum("The order is ready." in msg.collect_text() for msg in model.calls[1]) == 1
+
+
+async def test_a_remote_notice_reaches_the_workflow_speaker_but_not_its_tool() -> None:
+    wire = {"text": "Status changed.", "event_ids": ["evt"]}
+    set_run_context(RunContext(modality="voice", call_control=CONTROL, voice_session_notice=wire))
+    helper = _Model("A1")
+    tool = Agent(name="lookup", model=helper.model)
+    lookup = _tool_call("lookup")
+    lookup.content[0].input = {"prompt": "Check stock."}
+    speaker = _Model(lookup, "In stock.")
+    workflow = Workflow(name="reception").step(Agent(name="shop", model=speaker.model, tools=[tool]))
+    result = await workflow(prompt="Hello").collect()
+    assert result.status.code == "success", result.error
+    assert speaker.calls[0][-2].collect_text() == wire["text"]
+    assert all(wire["text"] not in msg.collect_text() for msg in helper.calls[0])
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"modality": "text"},
+        {"call_control": None},
+        {"voice_session_notice": {"text": "Status changed.", "event_ids": "evt"}},
+    ],
+)
+async def test_only_a_remote_call_takes_a_well_formed_notice(overrides: dict[str, Any]) -> None:
+    wire = {"text": "Status changed.", "event_ids": ["evt"]}
+    context = {"modality": "voice", "call_control": CONTROL, "voice_session_notice": wire}
+    set_run_context(RunContext.model_validate({**context, **overrides}))
+    model = _Model("Hello.")
+    result = await Agent(name="shop", model=model.model)(prompt="Hi").collect()
+    assert result.status.code == "success", result.error
+    assert all(wire["text"] not in msg.collect_text() for msg in model.calls[0])
 
 
 class Session:
@@ -147,9 +215,42 @@ async def test_a_hang_up_is_tied_to_the_tool_call_that_asked(session: Session) -
         set_run_context(RunContext(call_control=CONTROL))
         output = await Tool(name=handler.__name__, handler=handler)().collect()
         assert output.status.code == "success", output.error
+        if handler is end_call:
+            assert output.metadata["voice_hangup_call_id"] == output.call_id
+        else:
+            assert "voice_hangup_call_id" not in output.metadata
         await asyncio.sleep(0.05)  # ``end_call()`` does not wait for the request
         asked[handler.__name__] = output.call_id in getattr(session, "hangup_call_ids", ())
     assert asked == {"end_call": True, "hang_up_now": True, "other": False}
+
+
+async def test_end_call_output_identifies_the_request_before_the_rpc_arrives(monkeypatch: pytest.MonkeyPatch) -> None:
+    release = asyncio.Event()
+    received = []
+
+    async def platform(request: httpx.Request) -> httpx.Response:
+        await release.wait()
+        received.append(json.loads(request.content)["args"])
+        return httpx.Response(200, json={"result": None})
+
+    async def end_call() -> str:
+        current_voice_session().end_call(grace_secs=5)  # type: ignore[union-attr]
+        return "Goodbye."
+
+    monkeypatch.setattr(
+        remote_session, "_http_client", lambda: httpx.AsyncClient(transport=httpx.MockTransport(platform))
+    )
+    set_run_context(RunContext(call_control=CONTROL))
+    try:
+        output = await asyncio.wait_for(Tool(name="end_call", handler=end_call)().collect(), 2)
+        wire = output.model_dump(mode="json")
+        assert wire["metadata"]["voice_hangup_call_id"] == wire["call_id"]
+        assert not received
+    finally:
+        release.set()
+        await asyncio.gather(*remote_session._SENDING)
+    [args] = received
+    assert args["grace_secs"] == 5 and output.call_id in args["call_ids"]
 
 
 async def test_a_tool_in_a_worker_thread_does_not_wait_for_the_answer(
@@ -173,6 +274,19 @@ async def test_a_tool_in_a_worker_thread_does_not_wait_for_the_answer(
     finally:
         answer.set()  # a thread that does wait must not hang the test run
     await asyncio.wait_for(asyncio.wrap_future(sending), 2)  # type: ignore[arg-type]
+
+
+async def test_call_over_does_not_turn_a_declined_hangup_into_a_legacy_hangup(session: Session) -> None:
+    session.closed = True  # 409 before the request can record a call id on the session
+
+    async def end_call() -> str:
+        return "ending" if await current_voice_session().commit_hangup() else "stay"  # type: ignore[union-attr]
+
+    set_run_context(RunContext(call_control=CONTROL))
+    result = await Tool(name="end_call", handler=end_call)().collect()
+    assert result.status.code == "success" and result.output == "stay"
+    assert result.metadata["voice_hangup_call_id"] == result.call_id
+    assert not hasattr(session, "hangup_call_ids")
 
 
 async def test_a_window_out_of_range_is_refused_at_once(session: Session, remote: RemoteVoiceSession) -> None:
@@ -210,7 +324,13 @@ async def test_what_the_session_refuses_is_said(session: Session, remote: Remote
 
 
 @pytest.mark.parametrize(
-    ("status", "says"), [(404, "does not support it yet"), (501, "not supported on this call"), (502, "answered 502")]
+    ("status", "says"),
+    [
+        (404, "does not support it yet"),
+        (501, "not supported on this call"),
+        (502, "answered 502"),
+        (503, "answered 503"),
+    ],
 )
 async def test_an_older_or_broken_platform_is_an_error(
     status: int, says: str, remote: RemoteVoiceSession, monkeypatch: pytest.MonkeyPatch

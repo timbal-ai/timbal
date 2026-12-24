@@ -188,9 +188,13 @@ class Followup:
             trigger["options"], trigger["options_from"] = options, source
         return trigger
 
-    def started(self, run_context: "RunContext") -> None:
+    def started(self, run_context: "RunContext", *, own_turn: bool = True) -> None:
         """The receiving run exists: stamp it, and settle the events as delivered."""
         self.is_started = True
+        if not own_turn:
+            # A caller's turn took the notice. The caller remains the trigger.
+            record_delivery(run_context, run_context.root_span(), self.events)
+            return
         trigger = self.trigger
         if getattr(run_context, "trigger", None) is None:  # (a caller may hand in any object with a root span)
             # A channel that does not build the run's context (a continuation, a voice event turn): what

@@ -56,7 +56,7 @@ def _sending_loop() -> asyncio.AbstractEventLoop:
         return _loop
 
 
-def _who_asks() -> dict[str, Any]:
+def _note_hangup_request() -> dict[str, Any]:
     """The tool call this runs in and the calls around it, by the ids their events carry, and the turn's run.
 
     No run once the turn is over: a job it left behind asks for itself, whatever the caller has said since.
@@ -70,6 +70,11 @@ def _who_asks() -> dict[str, Any]:
         stack = []
     if not stack:
         return {}
+    # The tool's OUTPUT can reach the media host before the RPC (end_call never waits).
+    # Stamp the live invocation, including an enclosing end_call tool, before scheduling it.
+    for _, span in stack:
+        if span.t1 is None and span.path.rsplit(".", 1)[-1] == "end_call":
+            span.metadata["voice_hangup_call_id"] = span.call_id
     top, root = stack[-1]
     return {"call_ids": [span.call_id for _, span in stack], "run_id": top.id if root.t1 is None else None}
 
@@ -165,7 +170,7 @@ class RemoteVoiceSession:
         """
         if grace_secs is not None:
             grace_secs = normalize_hangup_grace_secs(grace_secs)
-        who = _who_asks()
+        who = _note_hangup_request()
 
         async def send() -> None:
             try:
@@ -186,7 +191,7 @@ class RemoteVoiceSession:
     async def commit_hangup(self) -> bool:
         """Hang up only if the caller wants to and stays quiet. See :meth:`VoiceSession.commit_hangup`."""
         try:
-            return await self._ask_yes_or_no("commit_hangup", **_who_asks())
+            return await self._ask_yes_or_no("commit_hangup", **_note_hangup_request())
         except CallOver:
             return False
 

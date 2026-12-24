@@ -7553,6 +7553,23 @@ class VoiceSession:
         context = self._session_context.copy() if self._session_context is not None else None
         return asyncio.create_task(coro, name=name, context=context)
 
+    def take_remote_turn_notice(self) -> Followup | None:
+        """Hold app notifications for a caller turn whose agent runs in another process.
+
+        A local agent drains them while assembling its memory. The media host sends the notice
+        alongside the prompt, calls started(own_turn=False) on the first event and releases it
+        on exit so a request that never reached the agent leaves the notifications pending.
+        """
+        if self._turn_is_event or self._last_run_paused():
+            return None
+        store = self._session_store()
+        if store is None:
+            return None
+        events = store.drain_events(settle=False, where=lambda event: event.source == "app")
+        if not events:
+            return None
+        return Followup(format_session_notice([], events), store, completions=[], events=events)
+
     def _session_store(self, *, create: bool = False) -> BackgroundTaskStore | None:
         """The background store of this call's conversation; made on demand with ``create``."""
         store = None

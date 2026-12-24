@@ -65,7 +65,7 @@ from ..types.content import (
     ToolUseContent,
 )
 from ..types.events import BaseEvent, DeltaEvent, OutputEvent
-from ..types.message import Message
+from ..types.message import SESSION_EVENT_KIND, Message
 from ..types.run_status import RunStatus
 from ..utils import coerce_to_dict, invalidate_message_dump_caches
 from ..utils.serialization import dump_trace as dump
@@ -140,7 +140,7 @@ from .tool_set import ToolSet
 from .turn_memory import INTERRUPTED_TOOL_RESULT as INTERRUPTED_TOOL_RESULT
 from .turn_memory import _answer_every_call as _answer_every_call
 from .turn_memory import append_memory, pop_memory, repair_history, snapshot_memory
-from .voice_context import CURRENT_VOICE_SESSION
+from .voice_context import CURRENT_VOICE_SESSION, get_call_control
 
 logger = structlog.get_logger("timbal.core.agent")
 
@@ -340,6 +340,44 @@ def _notice(kind: str, text: str) -> Message:
     return Message(role="user", content=[TextContent(text=text)], metadata={"source": "runtime", "kind": kind})
 
 
+def _remote_voice_speaker(run_context: Any, span: Any) -> bool:
+    """The media host speaks a root agent or a workflow's steps, never an agent called as a tool."""
+    if CURRENT_VOICE_SESSION.get() is not None or getattr(run_context, "modality", None) != "voice":
+        return False
+    if span.parent_call_id is None:
+        return True
+    from .workflow import Workflow
+
+    # A workflow called as a tool also has steps, so check the whole path.
+    while span.parent_call_id is not None:
+        parent = run_context.parent_of(span)
+        if parent is None or not isinstance(parent.runnable, Workflow):
+            return False
+        if parent.runnable._steps.get(span.runnable.name) is not span.runnable:
+            return False
+        span = parent
+    return True
+
+
+def _inject_voice_notice(run_context: Any, span: Any) -> None:
+    """A remote session drained these events for this caller turn. Keep them out of the caller's words."""
+    raw = getattr(run_context, "voice_session_notice", None)
+    if not isinstance(raw, dict) or not _remote_voice_speaker(run_context, span) or not get_call_control(run_context):
+        return
+    text, ids = raw.get("text"), raw.get("event_ids")
+    if not isinstance(text, str) or not text or not isinstance(ids, list) or not ids:
+        return
+    if not all(isinstance(item, str) and item for item in ids) or resume.pending_calls(span.memory):
+        return
+    notice = _notice(SESSION_EVENT_KIND, text)
+    notice.metadata["event_ids"] = ids
+    span.metadata.setdefault("session_events", []).extend(ids)
+    if span.memory and span.memory[-1].role == "user":
+        span.memory.insert(-1, notice)
+    else:
+        span.memory.append(notice)
+
+
 def _stores_before_acting(run_context: Any) -> bool:
     """Whether the run's provider buffers mid-run saves and asks for the run stored before acting tools run."""
     provider = run_context._tracing_provider
@@ -383,30 +421,11 @@ class _AgentTurn:
     def model_system_prompt(self) -> str | SystemPrompt | None:
         """Apply the media host's reply policy to this request, after any prompt refresh."""
         prompt = self.system_prompt
-        # A local VoiceSession already composed the prompt.
-        if CURRENT_VOICE_SESSION.get() is not None:
-            return prompt
-        if getattr(self.run_context, "modality", None) != "voice":
-            return prompt
         # A caller's call_context can contain a business field named reply_language.
         # Only the media host's separate, per-turn setting controls the reply.
         raw_policy = getattr(self.run_context, "voice_reply_language", None)
-        if raw_policy is None:
+        if raw_policy is None or not _remote_voice_speaker(self.run_context, self.span):
             return prompt
-
-        # The host speaks a root agent's replies or a workflow's agent steps.
-        # A workflow called as a tool also has steps, so check the whole path.
-        if self.span.parent_call_id is not None:
-            from .workflow import Workflow
-
-            span = self.span
-            while span.parent_call_id is not None:
-                parent = self.run_context.parent_of(span)
-                if parent is None or not isinstance(parent.runnable, Workflow):
-                    return prompt
-                if parent.runnable._steps.get(span.runnable.name) is not span.runnable:
-                    return prompt
-                span = parent
 
         from ..voice.language import parse_reply_language, with_reply_language
 
@@ -2248,6 +2267,7 @@ If the file is relevant for the user query, USE the `read_skill` tool to get its
         # The model and stored history must see the same completions and section updates.
         self._apply_background_limits(run_context)
         self._inject_background_completions(current_span)
+        _inject_voice_notice(run_context, current_span)
         sections = None
         if isinstance(system_prompt, dict):
             system_prompt, sections = await prepare_sections(
