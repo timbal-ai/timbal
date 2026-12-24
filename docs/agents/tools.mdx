@@ -242,6 +242,70 @@ agent = Agent(
 
 Connect workflows and agents to HANA Cloud, published application APIs, CDS, SAP-managed agents and deterministic GUI scripts. [SAP framework tools](/agents/sap)
 
+### Microsoft Teams
+
+31 tools over [Microsoft Graph](https://learn.microsoft.com/en-us/graph/teams-concept-overview), in the name of the person who signs in. They import from `timbal.tools`.
+
+- **Teams and channels**: `TeamsListTeams`, `TeamsGetTeam`, `TeamsListChannels`, `TeamsCreateChannel`, `TeamsListMembers` and `TeamsAddMember`. The last two also work with chats.
+- **Channel messages**: `TeamsListChannelMessages`, `TeamsListReplies` and `TeamsSendChannelMessage`, which starts a thread or replies to one.
+- **Chats**: `TeamsListChats`, `TeamsGetChat`, `TeamsCreateChat`, `TeamsListChatMessages`, `TeamsSendChatMessage`, which can quote others, and `TeamsCreateDraftLink`, which leaves a message ready for a person to send.
+- **Any message**: `TeamsGetMessage`, `TeamsSearchMessages`, `TeamsReact`, `TeamsEditMessage`, `TeamsDeleteMessage` and `TeamsGetMessageImage`.
+- **People**: `TeamsFindPeople`, `TeamsGetPresence` and `TeamsSetPresence`.
+- **Meetings**: `TeamsListMeetings`, `TeamsGetMeeting`, `TeamsCreateMeeting`, `TeamsUpdateMeeting`, `TeamsCancelMeeting`, `TeamsListTranscripts` and `TeamsGetTranscript`.
+
+```python
+from timbal import Agent
+from timbal.tools import TeamsFindPeople, TeamsListChannelMessages, TeamsListChannels, TeamsSendChannelMessage
+
+agent = Agent(
+    name="teams_agent",
+    model="openai/gpt-6.1-terra",
+    tools=[
+        TeamsListChannels(),
+        TeamsListChannelMessages(),
+        TeamsFindPeople(),
+        TeamsSendChannelMessage(requires_approval=True),
+    ],
+)
+```
+
+The access token resolves tool field `token` → `Integration("teams")` → env `TEAMS_ACCESS_TOKEN`. The environment is not read when there is an integration. A token lasts about an hour. The integration renews it, one in the environment has to be replaced.
+
+The token has to be the sign-in of a person with a work or school account, with [delegated permissions](https://learn.microsoft.com/en-us/graph/permissions-reference). Microsoft does not let an application send messages on its own. Ask only for the permissions of the tools you use:
+
+| To | Permission | Administrator |
+|---|---|---|
+| List teams and channels | `Team.ReadBasic.All`, `Channel.ReadBasic.All` | No |
+| Write and react | `ChannelMessage.Send`, `ChatMessage.Send` | No |
+| List and open chats | `Chat.ReadBasic`, `Chat.Create`, `User.Read` | No |
+| Read chat messages | `Chat.Read` | No |
+| Edit and delete chat messages, add people to a chat | `Chat.ReadWrite`, `User.Read` | No |
+| Find people, read and set presence | `User.ReadBasic.All`, `Presence.Read.All`, `Presence.ReadWrite`, `User.Read` | No |
+| List and get meetings | `Calendars.ReadBasic`, `OnlineMeetings.Read` | No |
+| Create, change and cancel meetings | `Calendars.ReadWrite` | No |
+| Read channel messages, and search | `ChannelMessage.Read.All`, and `Chat.Read` to search | Yes |
+| Edit and delete channel messages | `ChannelMessage.ReadWrite` | Yes |
+| List members | `TeamMember.Read.All`, `ChannelMember.Read.All` | Yes |
+| Add members | `TeamMember.ReadWriteNonOwnerRole.All`, `ChannelMember.ReadWrite.All` | Yes |
+| Create channels | `Channel.Create` | Yes |
+| Read transcripts | `OnlineMeetingTranscript.Read.All` | Yes |
+
+An administrator has to approve those marked "Yes" for the organization. Some organizations ask for it for all of them. When one is missing, the error names it.
+
+<Warning>
+A message goes out in the name of the person who signed in, and an invitation reaches everyone in the meeting by email. Put the tools that write behind `requires_approval` unless a person reviews what they do. See [Approval gates](/human-in-the-loop/approval-gates).
+</Warning>
+
+- **Text and HTML.** Messages are read as text, with links, quotes, files and cards. What the model writes is escaped, so Markdown and tags show as written. With `format="html"` it is sent as HTML.
+- **Mentions** need the name after an `@` in the text and the id of the person in `mentions`. Without the second, nobody is notified, and without the first the message is refused before sending it.
+- **Files** go as the link of a file that is already in SharePoint or OneDrive for work. Sending it does not give anyone access to the file.
+- **Nothing is sent twice.** Only reads are repeated after a failure. If the connection is cut while sending, the error says that the message may have been sent.
+- **Pages.** `next_cursor` is the address Microsoft gives for the next page. It is only accepted by the list it came from.
+- **Meetings** are created in the calendar, because Microsoft gives no transcript of those that are not in one. Transcripts need `meeting_id`, which `TeamsGetMeeting` returns from the link to join, and somebody to turn on the transcription during the meeting.
+- **Limits.** Microsoft allows about one message per second in each conversation, and does not allow [checking for new messages](https://learn.microsoft.com/en-us/graph/api/resources/teams-api-overview) more than once a day. Do not run these tools in a loop to wait for an answer.
+
+Creating or archiving teams, changing or deleting channels, removing members, sending cards, tabs and apps, recordings, recurring meetings, change notifications, personal Microsoft accounts and national clouds are not covered.
+
 ### Snowflake
 
 `SnowflakeQuery`, `SnowflakeExecute`, `SnowflakeListTables`, `SnowflakeDescribeTable`, and `SnowflakeInsertRows` run against Snowflake. `SnowflakeQuery` is read-only (`SELECT`, `WITH`, `SHOW`, `DESCRIBE`, `EXPLAIN`, `LIST`). `SnowflakeExecute` runs writes and DDL — prefer `SnowflakeQuery` for reads. `SnowflakeListTables` and `SnowflakeDescribeTable` inspect tables and views. `SnowflakeInsertRows` inserts rows.
