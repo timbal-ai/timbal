@@ -2422,7 +2422,8 @@ class VoiceSession:
         # The in-flight turn's run, from its first event until the turn ends.
         self._turn_run_context: RunContext | None = None
         # Where the caller was when each of the latest runs began (see :meth:`superseded`).
-        self._run_marks: dict[str, tuple[float, int]] = {}
+        self._run_marks: dict[str, tuple[float, int] | None] = {}
+        self._remote_hangups: dict[asyncio.Task, str] = {}
         # A store notify() made before any turn had a run to hang it on; the
         # first turn's run adopts it.
         self._unbound_store: BackgroundTaskStore | None = None
@@ -3212,6 +3213,24 @@ class VoiceSession:
         task = self._turn_filler_task
         if task is not None and not task.done() and task is not asyncio.current_task():
             task.cancel()
+
+    async def _commit_hangup_for_run(self, run_id: str) -> bool:
+        """A remote farewell runs outside the turn task. Cancel it only if its own turn is aborted."""
+        task = asyncio.current_task()
+        assert task is not None
+        self._remote_hangups[task] = run_id
+        try:
+            return await self.commit_hangup()
+        finally:
+            del self._remote_hangups[task]
+
+    def _abort_turn_hangups(self) -> None:
+        if (ctx := self._turn_run_context) is None:
+            return
+        self._run_marks[ctx.id] = None  # Also refuse a request still on its way.
+        for task, run_id in self._remote_hangups.items():
+            if run_id == ctx.id:
+                task.cancel()
 
     async def commit_hangup(self) -> bool:
         """Perform the hangup only if the caller stays quiet through the grace window.
@@ -7592,13 +7611,12 @@ class VoiceSession:
             del self._run_marks[next(iter(self._run_marks))]
 
     def superseded(self, run_id: str) -> bool:
-        """The caller has moved on since the turn of ``run_id``: they cut it, or a later turn of theirs began.
+        """The turn of ``run_id`` was aborted, or the caller has moved on since it ran.
 
         For a request that turn made from another process, which can arrive after it: made here, it would have been
         cancelled with the turn, or by what the caller said since. False for a run this call does not know (yet).
         """
-        mark = self._run_marks.get(run_id)
-        return mark is not None and mark != (self._caller.taken_at, self._interrupt_serial)
+        return run_id in self._run_marks and self._run_marks[run_id] != (self._caller.taken_at, self._interrupt_serial)
 
     def _on_turn_run_started(self, followup: Followup | None) -> None:
         """The turn's run exists: mark it the call's own, hang the call's store on it, stamp an event turn."""
@@ -7934,8 +7952,13 @@ class VoiceSession:
             )
             reply.phase = "creating_agent_generator"
             options = await self._reply_options(user_text, followup)
-            await self._stream_reply(reply, options)
-            await self._finish_reply(reply)
+            try:
+                await self._stream_reply(reply, options)
+                await self._finish_reply(reply)
+            finally:
+                # An interruption can end the stream normally. Cut a remote goodbye before any timeout fallback.
+                if not reply.completed:
+                    self._abort_turn_hangups()
         except asyncio.CancelledError:
             logger.debug(
                 "turn_cancelled_error",

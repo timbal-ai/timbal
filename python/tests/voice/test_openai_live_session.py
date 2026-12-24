@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from collections.abc import AsyncIterator, Callable
 from typing import Any
 
 import pytest
 from timbal import Agent
 from timbal.core.test_model import TestModel
+from timbal.server.session_requests import answer_session_request
 from timbal.voice import DelegationCreated, EventTurnStarted, LiveSession, openai_live
 from timbal.voice.openai_live import OpenAILiveClient
 
@@ -169,6 +171,13 @@ async def test_an_event_does_not_keep_an_ending_call_up() -> None:
             await call.session.notify("Later still.")
 
 
+async def test_close_before_start_settles_an_accepted_notification() -> None:
+    session = Call(says).session
+    event = await session.notify("The report is ready.")
+    await session.close()
+    assert await asyncio.wait_for(event.settled(), 1) == "undelivered"
+
+
 async def test_the_callers_device_cannot_post_events() -> None:
     async with Call(says) as call:
         with pytest.raises(PermissionError):
@@ -245,8 +254,17 @@ async def test_words_said_over_the_goodbye_are_waited_for() -> None:
         assert not call.session.closed
 
 
+async def test_a_quick_correction_in_the_same_sentence_cancels_the_goodbye() -> None:
+    async with Call(says, row_gap_ms=800) as call:
+        assert await hang_up(call, user(" Adiós.", 1000, 1300), delegation("d1", 1300)) == [True]
+        await until(call.said)
+        call.model.put(user(" Espere, tengo otra pregunta.", 1600, 2300))
+        await until(lambda: call.session._end_call_task.done())
+        assert not call.session.closed
+
+
 async def test_the_end_of_the_goodbye_arriving_late_is_not_more_speech() -> None:
-    async with Call(says) as call:
+    async with Call(says, row_gap_ms=800) as call:
         assert await hang_up(call, user(" Adiós, y gracias", 1000, 1500), delegation("d1", 1500)) == [True]
         call.model.put(user(" por todo.", 1510, 1800))
         assert call.task is not None
@@ -265,6 +283,21 @@ async def test_a_hang_up_knows_when_the_caller_has_asked_for_more() -> None:
         await until(lambda: len(call.said()) == 3)
         assert call.session.superseded(first) and not call.session.superseded("another call's")
         assert not call.session.superseded(call.session.delegations["d2"]["run_id"])
+
+
+@pytest.mark.parametrize("continued", [False, True])
+async def test_delayed_hangup_checks_the_original_request_even_without_a_new_delegation(continued: bool) -> None:
+    async with Call(agent=Agent(name="a", model=TestModel(responses=["Goodbye."]))) as call:
+        call.model.put(user(" Goodbye.", 1000, 1300), delegation("d1", 1300))
+        await until(lambda: call.said() == ["Goodbye."])
+        run_id = call.session.delegations["d1"]["run_id"]
+        if continued:
+            call.model.put(user(" Wait, I have another question.", 3000, 4600))
+            await until(lambda: len(call.session._fragments) == 2)
+        request = {"token": "test", "method": "commit_hangup", "args": {"request_id": "r1", "run_id": run_id}}
+        answer = await answer_session_request(call.session, json.dumps(request), token="test")
+        assert answer == {"result": not continued}
+        assert (call.session._end_call_task is None) == continued
 
 
 async def test_an_event_can_end_the_call() -> None:
@@ -299,6 +332,21 @@ async def test_the_voice_model_and_the_agent_change_language() -> None:
         assert await call.session.set_language("multi") is True
         assert call.session.reply_language is None
         assert "the caller is speaking" in call.model.commands("session.instructions.append")[-1]["content"]
+
+
+async def test_language_change_while_the_replacement_socket_connects() -> None:
+    async with Call(says, reply_language="es", reconnect_backoff_secs=(0.0,)) as call:
+        reconnect = call.model.reconnect
+
+        async def change_while_connecting(*, input: Any = None) -> dict:
+            assert await call.session.set_language("ca")
+            return await reconnect(input=input)
+
+        call.model.reconnect = change_while_connecting  # type: ignore[method-assign]
+        call.model.put("drop")
+        await until(lambda: call.session.reconnects)
+        [instruction] = call.model.commands("session.instructions.append")
+        assert "Speak Catalan" in instruction["content"]
 
 
 async def test_a_language_set_before_the_call_starts_goes_with_it() -> None:

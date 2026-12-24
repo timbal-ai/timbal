@@ -20,6 +20,7 @@ from timbal.state.context import RunContext
 from timbal.voice import (
     AudioOutput,
     RemoteVoiceSession,
+    SessionError,
     TranscriptEvent,
     VoiceSession,
     current_voice_session,
@@ -488,7 +489,8 @@ async def test_a_job_that_asks_during_its_turn_outlives_it(monkeypatch: pytest.M
     await _run(line.session, line.stt, drive)
 
 
-async def test_a_goodbye_cut_short_does_not_come_out_later(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("timeout", [False, True])
+async def test_a_goodbye_cut_short_does_not_come_out_later(monkeypatch: pytest.MonkeyPatch, timeout: bool) -> None:
     class Held(MockTTS):
         go, started = asyncio.Event(), asyncio.Event()
 
@@ -502,6 +504,9 @@ async def test_a_goodbye_cut_short_does_not_come_out_later(monkeypatch: pytest.M
     tts = Held()
     line = Line(monkeypatch, tts=tts)
     line.go.set()
+    if timeout:
+        line.session.turn_timeout_secs = 0.4
+        line.session.turn_timeout_fallback = "Sorry, try again."
 
     async def ask(remote: RemoteVoiceSession) -> bool:
         return await remote.commit_hangup()
@@ -511,12 +516,17 @@ async def test_a_goodbye_cut_short_does_not_come_out_later(monkeypatch: pytest.M
     async def drive(events: list[Any]) -> None:
         await line.says("Goodbye.")
         await asyncio.wait_for(tts.started.wait(), 5)  # the session's own farewell is being made
-        await line.says("Wait, I need more help.")
-        await _until(lambda: "How can I help?" in _texts(events))
+        if timeout:
+            await _until(lambda: any(isinstance(e, SessionError) and "timed out" in e.message for e in events))
+            expected = "Sorry, try again."
+        else:
+            await line.says("Wait, I need more help.")
+            expected = "How can I help?"
+        await _until(lambda: expected in _texts(events))
         audio = len([e for e in events if isinstance(e, AudioOutput)])
         tts.go.set()
         await asyncio.sleep(0.4)
         assert len([e for e in events if isinstance(e, AudioOutput)]) == audio
-        assert [e.text for e in line.session.transcript][-1] == "How can I help?" and not line.session.closed
+        assert line.session.transcript[-1].text == expected and not line.session.closed
 
     await _run(line.session, line.stt, drive)

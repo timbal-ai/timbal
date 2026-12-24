@@ -74,17 +74,6 @@ def _note_hangup_asked(session: Any, call_ids: list[Any]) -> None:
     session.hangup_call_ids = getattr(session, "hangup_call_ids", frozenset()) | {str(call_id) for call_id in call_ids}
 
 
-def _cut_with_the_turn(session: Any, run_id: str) -> None:
-    """Cut the current task when the caller cuts the turn that asked, as a tool of that turn is in the same process.
-
-    ``commit_hangup`` may be saying a goodbye of its own, which must not come out after the reply that follows. A turn
-    that just ends cuts nothing: a job it left behind may have asked.
-    """
-    turn, task = getattr(session, "_current_turn_task", None), asyncio.current_task()
-    if turn is not None and task is not None and not turn.done():
-        turn.add_done_callback(lambda _turn: task.cancel() if session.superseded(run_id) else None)
-
-
 async def answer_session_request(session: Any, raw: Any, *, token: str) -> dict[str, Any]:
     """``{"result": ...}``, or ``{"error": {"code", "message"}}`` with ``forbidden``, ``invalid``, ``unsupported``,
     ``closed`` or ``failed``. Never raises.
@@ -127,8 +116,6 @@ async def _carry_out(session: Any, method: str, args: dict[str, Any]) -> dict[st
                 logger.info("voice_session_request_late", method=method, run_id=run_id)
                 _note_hangup_asked(session, call_ids)
                 return {"result": False if method == "commit_hangup" else None}
-            if method == "commit_hangup":
-                _cut_with_the_turn(session, run_id)
         if method == "end_call":
             run(**args)
             _note_hangup_asked(session, call_ids)
@@ -142,6 +129,8 @@ async def _carry_out(session: Any, method: str, args: dict[str, Any]) -> dict[st
             session.language_requests = getattr(session, "language_requests", 0) + 1
             return {"result": applied}
         _note_hangup_asked(session, call_ids)
+        if run_id is not None and (for_run := getattr(session, "_commit_hangup_for_run", None)) is not None:
+            return {"result": bool(await for_run(run_id))}
         return {"result": bool(await run())}
     except (TypeError, ValueError) as e:
         return _refused("invalid", str(e))

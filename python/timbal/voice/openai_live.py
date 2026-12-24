@@ -1118,8 +1118,7 @@ class LiveSession:
         line = self._language_line
         told = line is None or self.transport.add_startup_input(self._language_items())
         started = await self.transport.connect()
-        if self._language_line is not None and (not told or self._language_line != line):
-            await self.instruct(self._language_line)
+        await self._sync_language(line if told else None)
         self._generation_started_at = time.monotonic()
         self.started_at = time.time()
         self.live_session_id = (started.get("session") or {}).get("id")
@@ -1197,6 +1196,8 @@ class LiveSession:
         async with self._prepare_lock:
             if self._prepared or self._recorder is not None:
                 await self._cleanup()
+            else:
+                self._settle_pending_events()
 
     async def say(self, text: str) -> None:
         """Have the voice model say (paraphrase) ``text`` now — outside any delegation."""
@@ -1344,6 +1345,12 @@ class LiveSession:
             logger.warning("voice_language_not_sent", language=tag, error=str(e), pipeline="live")
         return True
 
+    async def _sync_language(self, sent: str | None) -> None:
+        """Catch up with language changes made while opening the socket or sending an instruction."""
+        while self._language_line is not None and self._language_line != sent:
+            sent = self._language_line
+            await self.instruct(sent)
+
     def _language_items(self) -> list[dict[str, Any]]:
         if self._language_line is None:
             return []
@@ -1411,25 +1418,25 @@ class LiveSession:
         and the line drops. On this pipeline the goodbye comes *after* the tool, so it answers before that, and
         the caller can still take it back: a request, or anything said that is not one more goodbye or an "okay".
         """
+        return await self._commit_hangup_for_run(None)
+
+    async def _commit_hangup_for_run(self, run_id: str | None) -> bool:
         if self._closed:
             return False
         if self._end_call_task is not None and not self._end_call_task.done():
             return self._transfer_to is None
-        request = self._running_request()
+        # A remote request can arrive after its delegation finished. Keep the original speech boundary.
+        request = self._request_for_run(run_id) if run_id else None
+        request = request or self._running_request()
         deadline = time.monotonic() + _CALLER_TRANSCRIPT_LAG_SECS
         while not (words := self._caller_words(request))[0] and time.monotonic() < deadline and not self._closed:
             if request is None or request["from_app"]:
                 break  # nobody said anything to ask for this: an event, a tap
             await asyncio.sleep(0.05)
-        said, asked = words
         if self._closed:
             return False
         start = len(self._fragments)
-        since, line = self._said_since(request, start)
-        ends = not said or _caller_ends_call(said, asked)
-        if not ends or (since and not _answers_farewell(since, line)):
-            reason = "caller_spoke" if ends else "not_a_goodbye"
-            logger.info("end_call_refused", reason=reason, text_preview=(since or said)[:80], pipeline="live")
+        if self._hangup_refused(request, start, words):
             return False
         self._hang_up(self.hangup_grace_secs, request, words_from=start)
         return True
@@ -1456,17 +1463,22 @@ class LiveSession:
         ]
         return " ".join(row.delta for row in reversed(said)), before[-1] if before else ""
 
-    def _said_since(self, request: dict[str, Any] | None, start: int) -> tuple[str, str]:
-        """What the caller has said since they made ``request``, and the assistant's last line.
-
-        The rest of the request's own sentence, which often arrives late, is not. ``start`` (a fragment) counts
-        instead for a request the caller did not make.
-        """
+    def _hangup_refused(self, request: dict[str, Any] | None, start: int, words: tuple[str, str]) -> bool:
+        """A late continuation can change the goodbye itself. Check later replies separately."""
         if request is not None and not request["from_app"]:
+            said, asked = words
+            if said and not _caller_ends_call(said, asked):
+                logger.info("end_call_refused", reason="not_a_goodbye", text_preview=said[:80], pipeline="live")
+                return True
             start = self._new_speech_start(request)
-        text = "".join(f.delta for f in self._fragments[start:] if f.role == "user")
+        text = _tidy_row_text("".join(f.delta for f in self._fragments[start:] if f.role == "user"))
+        if not text:
+            return False
         lines = [row.delta for row in self._timeline_rows(self._fragments) if row.role == "assistant"]
-        return _tidy_row_text(text), lines[-1] if lines else ""
+        if _answers_farewell(text, lines[-1] if lines else ""):
+            return False
+        logger.info("end_call_refused", reason="caller_spoke", text_preview=text[:80], pipeline="live")
+        return True
 
     @property
     def can_transfer(self) -> bool:
@@ -1527,10 +1539,13 @@ class LiveSession:
         )
         return self._transfer_outcome
 
+    def _request_for_run(self, run_id: str) -> dict[str, Any] | None:
+        return next((r for r in self._delegations.values() if r.get("run_id") == run_id), None)
+
     def superseded(self, run_id: str) -> bool:
         """The caller has asked for something else since the request ``run_id`` answers. See ``VoiceSession``."""
-        asked = next((r["seq"] for r in self._delegations.values() if r.get("run_id") == run_id), None)
-        return asked is not None and any(r["seq"] > asked and not r["event"] for r in self._delegations.values())
+        asked = self._request_for_run(run_id)
+        return asked is not None and any(r["seq"] > asked["seq"] and not r["event"] for r in self._delegations.values())
 
     def _running_request(self) -> dict[str, Any] | None:
         # A tool can ask to leave after another request has already queued
@@ -1572,6 +1587,7 @@ class LiveSession:
                 return
             # 2. The voice model says it (or never starts), then falls quiet.
             handed_at = time.monotonic()
+            checked = words_from
             while not self._closed:
                 if len(self._delegations) > asked:
                     logger.info("end_call_cancelled", reason="new_request", pipeline="live")
@@ -1582,12 +1598,14 @@ class LiveSession:
                 quiet_secs = _GOODBYE_QUIET_SECS + grace
                 if words_from is not None:
                     quiet_secs = max(quiet_secs, _CALLER_TRANSCRIPT_LAG_SECS)
-                    said, line = self._said_since(hangup_request, words_from)
-                    caller_active = bool(said) and now - (self._user_fragment_at or 0.0) < self._row_quiet_secs
-                    # Judged once the sentence is whole: its first words ("no") can read as either.
-                    if said and not caller_active and not _answers_farewell(said, line):
-                        logger.info("end_call_cancelled", reason="caller_spoke", pipeline="live")
-                        return
+                    # Recheck once a new sentence or a late correction settles, not on every poll.
+                    if any(f.role == "user" for f in self._fragments[checked:]):
+                        caller_active = now - (self._user_fragment_at or 0.0) < self._row_quiet_secs
+                        if not caller_active:
+                            words = self._caller_words(hangup_request)
+                            if self._hangup_refused(hangup_request, words_from, words):
+                                return
+                            checked = len(self._fragments)
                 if now - handed_at >= _GOODBYE_MAX_SECS:
                     if caller_active:
                         settle("cancelled")
@@ -1732,7 +1750,9 @@ class LiveSession:
             if delay:
                 await asyncio.sleep(delay)
             try:
+                line = self._language_line
                 started = await self.transport.reconnect(input=[*seed, *self._language_items()])
+                await self._sync_language(line)
             except NotImplementedError:
                 await self._emit(SessionError(message="GPT-Live connection lost (transport cannot reconnect)"))
                 return False
@@ -2760,6 +2780,10 @@ class LiveSession:
     async def _emit(self, ev: VoiceSessionEvent | None) -> None:
         await self._event_queue.put(ev)
 
+    def _settle_pending_events(self) -> None:
+        for event in self._events.drain_events(settle=False):
+            event._settle("undelivered")
+
     async def _cleanup(self) -> None:
         for role in ("user", "assistant"):
             with contextlib.suppress(Exception):
@@ -2782,8 +2806,7 @@ class LiveSession:
             await asyncio.gather(*self._delegation_tasks, return_exceptions=True)
         for turn in self._event_turns.values():
             turn.release()
-        for event in self._events.drain_events(settle=False):
-            event._settle("undelivered")
+        self._settle_pending_events()
         usage = None
         try:
             usage = await self.transport.close()
