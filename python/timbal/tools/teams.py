@@ -80,6 +80,7 @@ _OPAQUE = re.compile(r"(?!.*\.\.)[A-Za-z0-9_=+/:@.-]{8,2048}")
 _EMAIL = re.compile(r"[^\s@/\\?#%\"<>]+@[^\s@/\\?#%\"<>]+\.[^\s@/\\?#%\"<>.]+")
 _LINK = re.compile(r"https?://[^\s<>\"]+")
 _TAG = re.compile(r"<[^<>]*>")
+_PARENT = re.compile(r"[?&]parentMessageId=([0-9]+)")
 _HOSTED = re.compile(r"/hostedContents/([^/]+)/\$value")
 #: ``teams('<id>')`` is how an address of Graph can write ``teams/<id>``.
 _KEY = re.compile(r"\('([^'/]*)'\)")
@@ -894,6 +895,8 @@ _ALL_KINDS = {"Prefer": "include-unknown-enum-members"}
 
 
 _OPENS = {")": "(", "]": "["}
+#: Ana is not the one named in "@Anabel", "@Ana-Maria" or "@Ana.Ruiz", and is in "@Ana." and "@Ana's".
+_NAME_END = r"(?![-.\u2010\u2011]?\w)"
 
 
 def _escaped(text: str) -> str:
@@ -934,14 +937,17 @@ def _content(text: str, format: _Format, mentions: list[TeamsMention], is_chat: 
     for mention in sorted(mentions, key=lambda mention: -len(mention.name)):
         name = mention.name.strip().removeprefix("@")
         written = html.escape(name, quote=False) if is_html else name
-        for match in re.finditer(rf"(?<![\w/])@{re.escape(written)}(?!\w)", text):
+        for match in re.finditer(rf"(?<![\w/])@{re.escape(written)}{_NAME_END}", text):
             start, end = match.span()
             if all(end <= other_start or start >= other_end for other_start, other_end in taken):
                 taken.append((start, end))
                 spots.append((start, end, mention))
                 break
         else:
-            raise ValueError(f'The text has to say "@{name}" where the mention goes, once for each mention.')
+            raise ValueError(
+                f'The text has to say "@{name}" where the mention goes, once for each mention, and not as the start of '
+                "a longer name."
+            )
     pieces, listed, at = [], [], 0
     for index, (start, end, mention) in enumerate(sorted(spots, key=lambda spot: spot[0])):
         name = mention.name.strip().removeprefix("@")
@@ -1759,12 +1765,15 @@ def _hit(hit: dict[str, Any]) -> dict[str, Any]:
     email = sender.get("emailAddress") if isinstance(sender, dict) else None
     # The words that matched come between tags.
     fragment, _ = _read_html(str(hit.get("summary") or ""))
+    # A search does not say which thread a reply is of, and it cannot be read without it. Its link does.
+    parent = _PARENT.search(str(message.get("webUrl") or ""))
+    thread = message.get("replyToId") or (parent.group(1) if parent else None)
     return _compact(
         id=message.get("id"),
         chat_id=message.get("chatId"),
         team_id=channel.get("teamId"),
         channel_id=channel.get("channelId"),
-        reply_to_id=message.get("replyToId"),
+        reply_to_id=None if thread == message.get("id") else thread,
         **{"from": _compact(name=email.get("name"), email=email.get("address")) if isinstance(email, dict) else None},
         created=message.get("createdDateTime"),
         subject=message.get("subject"),
@@ -2430,23 +2439,25 @@ class TeamsGetTranscript(_TeamsReadTool):
 def _transcript(vtt: str) -> str:
     """A WebVTT transcript as a line for each turn: ``[00:00:16] Ana Ruiz: ...``."""
     turns: list[tuple[str, str, list[str]]] = []
-    moment = None
+    moment, speaker, begun = None, "", False
     for line in vtt.splitlines():
         cue = _CUE.match(line)
         if cue:
-            moment = cue.group(1)
+            moment, speaker, begun = cue.group(1), "", False
         elif not line.strip():
             moment = None
         elif moment is not None:
+            # Only the first line of a cue says who speaks.
             voice = _VOICE.search(line)
-            speaker = html.unescape(voice.group(1)).strip() if voice else ""
+            speaker = html.unescape(voice.group(1)).strip() if voice else speaker
             words = html.unescape(_TAG.sub("", line)).strip()
-            if turns and voice is None and turns[-1][0] == moment:
-                turns[-1][2].append(words)  # a cue of several lines
-            elif turns and speaker and turns[-1][1] == speaker:
+            if not words:
+                continue
+            if turns and turns[-1][1] == speaker and (speaker or begun):
                 turns[-1][2].append(words)
-            elif words:
+            else:
                 turns.append((moment, speaker, [words]))
+            begun = True
     return "\n".join(
         f"[{moment}] {f'{speaker}: ' if speaker else ''}{' '.join(words)}" for moment, speaker, words in turns
     )

@@ -1408,6 +1408,15 @@ class TestWriting:
             },
         ]
 
+    @pytest.mark.parametrize("after", ["", ".", ". Hi", ", hi", "- hi", "...", "'s turn", ")", "?", ":\nhi"])
+    async def test_what_can_follow_a_mention(self, graph: Graph, after: str) -> None:
+        message = await written(graph, f"@Ana{after}", mentions=[{"name": "Ana", "id": JANE}])
+        assert message["body"]["content"] == f'<at id="0">Ana</at>{after}'.replace("\n", "<br>")
+
+    async def test_a_mention_skips_the_longer_name_of_someone_else(self, graph: Graph) -> None:
+        message = await written(graph, "@Ana-Maria told @Ana", mentions=[{"name": "Ana", "id": JANE}])
+        assert message["body"]["content"] == '@Ana-Maria told <at id="0">Ana</at>'
+
     async def test_mentions_of_a_channel_and_a_team(self, graph: Graph) -> None:
         both = [{"name": "General", "id": CHANNEL, "type": "channel"}, {"name": "R&D", "id": TEAM, "type": "team"}]
         message = await written(graph, "<p>@General and @R&amp;D</p>", format="html", mentions=both)
@@ -1427,6 +1436,9 @@ class TestWriting:
         [
             ("Hi Ana", {"name": "Ana", "id": JANE}, 'has to say "@Ana"'),
             ("Hi @Anabel", {"name": "Ana", "id": JANE}, 'has to say "@Ana"'),
+            ("Hi @Ana-Maria", {"name": "Ana", "id": JANE}, "not as the start of a longer name"),
+            ("Hi @Ana\u2011Maria", {"name": "Ana", "id": JANE}, "not as the start of a longer name"),
+            ("Hi @Ana.Ruiz", {"name": "Ana", "id": JANE}, "not as the start of a longer name"),
             ("Hi @Ana", {"name": "Ana", "id": "ana@contoso.com"}, "teams_find_people"),
             ("Hi @all", {"name": "all", "id": TEAM, "type": "team"}, "only people can be mentioned"),
         ],
@@ -1672,6 +1684,17 @@ class TestSearch:
             "link": "https://outlook.office365.com/owa/?ItemID=AAMk",
         }
         assert (found["messages"][1]["team_id"], found["messages"][1]["channel_id"]) == (TEAM, CHANNEL)
+
+    @pytest.mark.parametrize(("parent", "reply_to"), [("1657782000000", "1657782000000"), ("1657782060227", None)])
+    async def test_the_thread_of_a_reply_comes_from_its_link(
+        self, graph: Graph, parent: str, reply_to: str | None
+    ) -> None:
+        """A search leaves out `replyToId`, and a reply cannot be read without the first message of its thread."""
+        link = f"https://teams.microsoft.com/l/message/{CHANNEL}/1657782060227?groupId={TEAM}&parentMessageId={parent}"
+        message = {"id": "1657782060227", "webUrl": link, "channelIdentity": {"teamId": TEAM, "channelId": CHANNEL}}
+        graph.answers(items({"hitsContainers": [{"hits": [{"resource": message}]}]}))
+        found = (await call(teams.TeamsSearchMessages(), query="test"))["messages"][0]
+        assert (found["id"], found.get("reply_to_id"), found["link"]) == ("1657782060227", reply_to, link)
 
     async def test_nothing_found(self, graph: Graph) -> None:
         graph.answers(items({"hitsContainers": [{"total": 0, "moreResultsAvailable": False}]}))
@@ -1932,6 +1955,23 @@ class TestTranscripts:
         said = await call(teams.TeamsGetTranscript(), meeting_id=MEETING, transcript_id=TRANSCRIPT)
         text = "[00:00:01] Ana Ruiz: Hello, thanks for joining. Shall we <start>?\n[01:02:08] Luis: Yes."
         assert said == {"text": text, "total_chars": len(text), "has_more": False, "next_offset": None}
+
+    @pytest.mark.parametrize(
+        ("cues", "text"),
+        [
+            (["<v Ana>One.</v>", "<v Ana>Two\nthree.</v>"], "[00:00:00] Ana: One. Two three."),
+            (["<v Ana>One.</v>", "<v Luis>Two\nthree.</v>"], "[00:00:00] Ana: One.\n[00:00:10] Luis: Two three."),
+            (["<v Ana>\nOne.</v>"], "[00:00:00] Ana: One."),
+            (["<v Ana>One.</v>\n<v Luis>Two\nthree.</v>"], "[00:00:00] Ana: One.\n[00:00:00] Luis: Two three."),
+            (["<v Ana>One.</v>", "Two."], "[00:00:00] Ana: One.\n[00:00:10] Two."),
+            (["One", "two\nthree."], "[00:00:00] One\n[00:00:10] two three."),
+        ],
+    )
+    async def test_turns_of_several_lines(self, graph: Graph, cues: list[str], text: str) -> None:
+        vtt = "\n\n".join(f"00:00:{index}0.000 --> 00:00:{index}9.000\n{cue}" for index, cue in enumerate(cues))
+        graph.answers(httpx.Response(200, text=f"WEBVTT\n\n{vtt}\n"))
+        said = await call(teams.TeamsGetTranscript(), meeting_id=MEETING, transcript_id=TRANSCRIPT)
+        assert said["text"] == text
 
     async def test_in_parts(self, graph: Graph) -> None:
         cues = "".join(
