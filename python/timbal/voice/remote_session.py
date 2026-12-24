@@ -120,7 +120,9 @@ class RemoteVoiceSession:
             raise CallOver("The call has ended.")
         if status == 422:
             raise ValueError(_error_detail(response))
-        if status in (404, 405, 501):
+        if status == 501:
+            raise RuntimeError(f"{method}: not supported on this call. {_error_detail(response)[:300]}")
+        if status in (404, 405):
             raise RuntimeError(f"{method}: the platform that runs this call does not support it yet.")
         raise RuntimeError(f"{method}: the platform answered {status}. {_error_detail(response)[:300]}")
 

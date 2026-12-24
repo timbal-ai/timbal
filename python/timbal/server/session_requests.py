@@ -126,6 +126,8 @@ async def _carry_out(session: Any, method: str, args: dict[str, Any]) -> dict[st
         return {"result": bool(await run())}
     except (TypeError, ValueError) as e:
         return _refused("invalid", str(e))
+    except NotImplementedError:  # ``LiveSession.notify``
+        return _refused("unsupported", f"this call's session has no {method}")
     except Exception as e:  # noqa: BLE001 - a request must not end the call
         if getattr(session, "closed", False):
             return _refused("closed", "the call has ended")

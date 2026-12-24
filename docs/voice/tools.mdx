@@ -326,6 +326,8 @@ On a deployed agent's phone calls, the platform runs the audio and the session i
 | `await set_language(tag)` | Whether the open transcriber took it. The reply uses it from the next turn on, unless `reply_language` is set |
 | `await notify(text)` | A receipt with the event's `id`. It cannot tell when the event was delivered |
 
+With `pipeline="live"`, the voice model's session has only `end_call()`. The other three raise `RuntimeError`.
+
 Anything else on the session raises `AttributeError` there, and `hasattr(session, "on_close")` is false. A request after the call has ended raises `RuntimeError`, except for `end_call()`, which does nothing, and `commit_hangup()`, which returns `False`.
 
 A tool named `end_call` that finishes without asking the session also hangs up on those calls, once the goodbye has been heard.

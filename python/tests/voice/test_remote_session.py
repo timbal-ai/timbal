@@ -17,6 +17,9 @@ from timbal.state import set_run_context
 from timbal.state.context import RunContext
 from timbal.voice import RemoteVoiceSession, VoiceSession, current_voice_session, remote_session
 from timbal.voice.config import HANGUP_GRACE_MAX_SECS
+from timbal.voice.openai_live import LiveSession
+
+from .test_openai_live import FakeLiveTransport
 
 TOKEN = "call-token"
 CONTROL = {"url": "https://api.example.com/orgs/1/voice/calls/c1", "token": TOKEN}
@@ -174,7 +177,7 @@ async def test_what_the_session_refuses_is_said(session: Session, remote: Remote
 
 
 @pytest.mark.parametrize(
-    ("status", "says"), [(404, "does not support it yet"), (501, "does not"), (502, "answered 502")]
+    ("status", "says"), [(404, "does not support it yet"), (501, "not supported on this call"), (502, "answered 502")]
 )
 async def test_an_older_or_broken_platform_is_an_error(
     status: int, says: str, remote: RemoteVoiceSession, monkeypatch: pytest.MonkeyPatch
@@ -185,6 +188,22 @@ async def test_an_older_or_broken_platform_is_an_error(
         await remote.commit_hangup()
     remote.end_call()  # logged, not raised: nobody waits for it
     await asyncio.gather(*remote._sending)
+
+
+async def test_a_live_call_takes_only_end_call() -> None:
+    live = LiveSession(FakeLiveTransport([]))
+    codes = {}
+    for method, args in (("end_call", {}), ("commit_hangup", {}), ("set_language", {}), ("notify", {"text": "x"})):
+        request = {"token": TOKEN, "method": method, "args": {**args, "request_id": method}}
+        answer = await answer_session_request(live, json.dumps(request), token=TOKEN)
+        codes[method] = answer.get("error", {}).get("code")
+    assert codes == {
+        "end_call": None,
+        "commit_hangup": "unsupported",
+        "set_language": "unsupported",
+        "notify": "unsupported",
+    }
+    live._end_call_task.cancel()  # type: ignore[union-attr]
 
 
 def test_what_is_not_offered_says_so(remote: RemoteVoiceSession) -> None:
