@@ -131,7 +131,7 @@ def _make_response_usage(input_tokens=10, output_tokens=5, cached_tokens=0):
         input_tokens=input_tokens,
         output_tokens=output_tokens,
         total_tokens=input_tokens + output_tokens,
-        input_tokens_details=InputTokensDetails(cached_tokens=cached_tokens),
+        input_tokens_details=InputTokensDetails(cached_tokens=cached_tokens, cache_write_tokens=0),
         output_tokens_details=OutputTokensDetails(reasoning_tokens=0),
     )
 
@@ -933,14 +933,16 @@ def _cc_usage_chunk(
     cache_write: object = 0,
     service_tier: str | None = None,
 ):
-    """Build a usage-only chunk; ``cache_write_tokens`` is a pydantic extra (SDK does not declare it yet)."""
+    """Keep malformed cache counts intact so the collector handles them before any SDK coercion."""
     from openai.types.completion_usage import CompletionTokensDetails, CompletionUsage, PromptTokensDetails
 
     usage = CompletionUsage(
         completion_tokens=completion_tokens,
         prompt_tokens=prompt_tokens,
         total_tokens=prompt_tokens + completion_tokens,
-        prompt_tokens_details=PromptTokensDetails(cached_tokens=cached, audio_tokens=None, cache_write_tokens=cache_write),
+        prompt_tokens_details=PromptTokensDetails.model_construct(
+            cached_tokens=cached, audio_tokens=None, cache_write_tokens=cache_write,
+        ),
         completion_tokens_details=CompletionTokensDetails(audio_tokens=None, reasoning_tokens=0),
     )
     # Match SDK response parsing, which accepts new provider values such as "fast"
@@ -1266,7 +1268,7 @@ class TestResponseCollectorAnnotationAndReasoning:
         result = collector.process(ResponseOutputTextAnnotationAddedEvent(
             type="response.output_text.annotation.added",
             item_id=item_id, output_index=0, content_index=0,
-            annotation_index=0, annotation=annotation, sequence_number=2,
+            annotation_index=0, annotation=annotation.model_dump(), sequence_number=2,
         ))
         assert result is None
         assert len(collector.content[item_id]["citations"]) == 1
@@ -1590,7 +1592,7 @@ class TestResponseCollectorHandleCompleted:
         ))
 
         completed_response = _make_response(model="gpt-4o", status="completed")
-        input_details = InputTokensDetails(cached_tokens=7)
+        input_details = InputTokensDetails(cached_tokens=7, cache_write_tokens=0)
         output_details = OutputTokensDetails(reasoning_tokens=0)
         usage = ResponseUsage(
             input_tokens=20,
@@ -1670,7 +1672,7 @@ class TestResponseCollectorHandleCompleted:
         ))
 
         completed_response = _make_response(model="gpt-4o", status="completed")
-        input_details = InputTokensDetails(cached_tokens=0)
+        input_details = InputTokensDetails(cached_tokens=0, cache_write_tokens=0)
         output_details = OutputTokensDetails.model_construct(reasoning_tokens=0, audio_tokens=3)
         usage = ResponseUsage(
             input_tokens=20,
@@ -1803,8 +1805,8 @@ class TestResponseCollectorPricingTiers:
             input_tokens=input_tokens,
             output_tokens=output_tokens,
             total_tokens=input_tokens + output_tokens,
-            # cache_write_tokens is a pydantic extra — the SDK does not declare it yet.
-            input_tokens_details=InputTokensDetails(
+            # Include partial cache breakdowns even when the SDK requires both lifetime counts.
+            input_tokens_details=InputTokensDetails.model_construct(
                 cached_tokens=cached, cache_write_tokens=cache_write,
                 cache_write_tokens_details=cache_write_details, audio_tokens=audio,
             ),
@@ -1881,7 +1883,7 @@ class TestResponseCollectorPricingTiers:
             input_tokens=300_000,
             output_tokens=1_200,  # 200 visible + 1_000 reasoning, all billed as output
             total_tokens=301_200,
-            input_tokens_details=InputTokensDetails(cached_tokens=0),
+            input_tokens_details=InputTokensDetails(cached_tokens=0, cache_write_tokens=0),
             output_tokens_details=OutputTokensDetails(reasoning_tokens=1_000),
         )
         completed = _make_response(model="gpt-6-astra", status="completed").model_copy(update={"usage": usage})

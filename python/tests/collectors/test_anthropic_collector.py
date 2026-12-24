@@ -4,6 +4,7 @@ import time
 import pytest
 from anthropic.types import (
     InputJSONDelta,
+    MessageDeltaUsage,
     RawContentBlockDeltaEvent,
     RawContentBlockStartEvent,
     RawContentBlockStopEvent,
@@ -17,6 +18,7 @@ from anthropic.types import (
     ThinkingBlock,
     ThinkingDelta,
     ToolUseBlock,
+    Usage,
     WebSearchToolResultBlock,
 )
 from anthropic.types.beta import (
@@ -515,7 +517,9 @@ class TestAnthropicCollectorContentBlockStop:
         assert item is None
 
 
-def _usage_message_start(usage: dict, *, model: str = "claude-sonnet-5", msg_id: str = "msg_usage") -> RawMessageStartEvent:
+def _usage_message_start(
+    usage: dict | Usage, *, model: str = "claude-sonnet-5", msg_id: str = "msg_usage"
+) -> RawMessageStartEvent:
     """message_start with a caller-supplied usage payload (shape copied from live API captures)."""
     return RawMessageStartEvent(**{
         "type": "message_start",
@@ -532,7 +536,7 @@ def _usage_message_start(usage: dict, *, model: str = "claude-sonnet-5", msg_id:
     })
 
 
-def _usage_message_delta(usage: dict) -> RawMessageDeltaEvent:
+def _usage_message_delta(usage: dict | MessageDeltaUsage) -> RawMessageDeltaEvent:
     return RawMessageDeltaEvent(**{
         "type": "message_delta",
         "delta": {"type": "message_delta", "stop_reason": "end_turn", "stop_sequence": None},
@@ -550,7 +554,10 @@ class TestAnthropicCollectorUsageAccounting:
     a subset of ``output_tokens``).
     """
 
-    def _run(self, start_usage: dict, delta_usage: dict | None, *, billing_id: str = "anthropic/claude-sonnet-5"):
+    def _run(
+        self, start_usage: dict | Usage, delta_usage: dict | MessageDeltaUsage | None,
+        *, billing_id: str = "anthropic/claude-sonnet-5",
+    ):
         ctx = _make_context()
         set_billing_id(billing_id)
         collector = _make_collector()
@@ -750,14 +757,17 @@ class TestAnthropicCollectorUsageAccounting:
             "anthropic/claude-sonnet-5:output_tokens": 12,
         }
 
-    def test_malformed_undeclared_extras_are_ignored(self):
-        """``speed`` / ``output_tokens_details`` are pydantic extras (undeclared by the SDK), so
-        nothing validates them upstream; garbage there must not crash or skew billing."""
+    def test_malformed_usage_details_are_ignored(self):
+        """Pass malformed fields through to the collector even when the SDK validates them."""
         usage = self._run(
-            {"input_tokens": 40, "output_tokens": 1, "cache_creation_input_tokens": 0, "cache_read_input_tokens": 0,
-             "cache_creation": None, "speed": 42},
-            {"input_tokens": 40, "output_tokens": 12, "cache_creation_input_tokens": 0, "cache_read_input_tokens": 0,
-             "output_tokens_details": {"thinking_tokens": "bad"}, "server_tool_use": None},
+            Usage.model_construct(
+                input_tokens=40, output_tokens=1, cache_creation_input_tokens=0, cache_read_input_tokens=0,
+                cache_creation=None, speed=42,
+            ),
+            MessageDeltaUsage.model_construct(
+                input_tokens=40, output_tokens=12, cache_creation_input_tokens=0, cache_read_input_tokens=0,
+                output_tokens_details={"thinking_tokens": "bad"}, server_tool_use=None,
+            ),
         )
         assert usage == {
             "anthropic/claude-sonnet-5:input_tokens": 40,
