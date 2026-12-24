@@ -21,8 +21,8 @@ SESSION_RPC_METHOD = "timbal.voice.session"
 #: Each method's arguments and their types. All of them may be left out, except ``notify``'s text. A request also has a
 #: ``request_id``: with the same one, it is the same request.
 _ARGUMENTS: dict[str, dict[str, tuple[type, ...]]] = {
-    "commit_hangup": {},
-    "end_call": {"grace_secs": (int, float)},
+    "commit_hangup": {"call_ids": (list,)},
+    "end_call": {"grace_secs": (int, float), "call_ids": (list,)},
     "notify": {"text": (str,), "key": (str,), "announce": (str,)},
     "set_language": {"language": (str,)},
 }
@@ -68,10 +68,10 @@ def _read(raw: Any, token: str) -> tuple[str, dict[str, Any]] | dict[str, Any]:
     return method, args
 
 
-def _count_hangup_request(session: Any) -> None:
-    """The agent decides on this hang-up itself: a platform that hangs up when a tool named ``end_call`` succeeds must
-    not, since the tool also succeeds when the caller chose to stay."""
-    session.hangup_requests = getattr(session, "hangup_requests", 0) + 1
+def _note_hangup_asked(session: Any, call_ids: list[Any]) -> None:
+    """These tool calls decide on their hang-up themselves: a platform that hangs up when a tool named ``end_call``
+    succeeds must not for them, since the tool also succeeds when the caller chose to stay."""
+    session.hangup_call_ids = getattr(session, "hangup_call_ids", frozenset()) | {str(call_id) for call_id in call_ids}
 
 
 async def answer_session_request(session: Any, raw: Any, *, token: str) -> dict[str, Any]:
@@ -108,10 +108,11 @@ async def answer_session_request(session: Any, raw: Any, *, token: str) -> dict[
 
 async def _carry_out(session: Any, method: str, args: dict[str, Any]) -> dict[str, Any]:
     run = getattr(session, method)
+    call_ids = args.pop("call_ids", [])
     try:
         if method == "end_call":
             run(**args)
-            _count_hangup_request(session)
+            _note_hangup_asked(session, call_ids)
             return {"result": None}
         if method == "notify":
             event = await run(args.pop("text"), **args)
@@ -121,7 +122,7 @@ async def _carry_out(session: Any, method: str, args: dict[str, Any]) -> dict[st
             # The platform tells the agent's process to answer in it from the next turn on.
             session.language_requests = getattr(session, "language_requests", 0) + 1
             return {"result": applied}
-        _count_hangup_request(session)
+        _note_hangup_asked(session, call_ids)
         return {"result": bool(await run())}
     except (TypeError, ValueError) as e:
         return _refused("invalid", str(e))

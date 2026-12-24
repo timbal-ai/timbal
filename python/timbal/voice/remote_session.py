@@ -36,6 +36,17 @@ def _http_client() -> Any:
     return httpx.AsyncClient(timeout=httpx.Timeout(_TIMEOUT_SECS, connect=5.0))
 
 
+def _asking_calls() -> list[str]:
+    """The tool call this runs in, then the calls around it, by the ids their events carry."""
+    from ..state import get_run_context
+
+    context = get_run_context()
+    try:
+        return [] if context is None else [span.call_id for _, span in context.call_stack()]
+    except RuntimeError:  # not inside a call
+        return []
+
+
 def _endpoint(control: CallControl) -> tuple[str, dict[str, str]]:
     url, headers = f"{control.url.rstrip('/')}/session", {CALL_TOKEN_HEADER: control.token}
     if url.lower().startswith(("https://", "http://")):
@@ -120,10 +131,11 @@ class RemoteVoiceSession:
         """
         if grace_secs is not None:
             grace_secs = normalize_hangup_grace_secs(grace_secs)
+        call_ids = _asking_calls()
 
         async def send() -> None:
             try:
-                await self._ask("end_call", grace_secs=grace_secs)
+                await self._ask("end_call", grace_secs=grace_secs, call_ids=call_ids)
             except CallOver:
                 pass
             except Exception as e:  # noqa: BLE001 - nobody is waiting for it
@@ -141,7 +153,7 @@ class RemoteVoiceSession:
     async def commit_hangup(self) -> bool:
         """Hang up only if the caller wants to and stays quiet. See :meth:`VoiceSession.commit_hangup`."""
         try:
-            return bool(await self._ask("commit_hangup"))
+            return bool(await self._ask("commit_hangup", call_ids=_asking_calls()))
         except CallOver:
             return False
 

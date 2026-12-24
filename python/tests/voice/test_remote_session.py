@@ -9,6 +9,7 @@ from typing import Any
 
 import httpx
 import pytest
+from timbal import Tool
 from timbal.core.voice_context import CALL_TOKEN_HEADER, CURRENT_VOICE_SESSION, CallControl
 from timbal.server import session_requests
 from timbal.server.session_requests import SESSION_RPC_METHOD, answer_session_request, serve_session_requests
@@ -109,7 +110,28 @@ async def test_the_session_does_what_the_agent_asks(session: Session, remote: Re
         ("notify", ("The report is ready.", "report", None)),
         ("end_call", 2),
     ]
-    assert (session.hangup_requests, session.language_requests) == (3, 2)
+    assert session.language_requests == 2
+
+
+async def test_a_hang_up_is_tied_to_the_tool_call_that_asked(session: Session) -> None:
+    async def end_call() -> str:
+        return "ending" if await current_voice_session().commit_hangup() else "stay"  # type: ignore[union-attr]
+
+    def hang_up_now() -> str:
+        current_voice_session().end_call()  # type: ignore[union-attr]
+        return "ending"
+
+    async def other() -> str:
+        return "nothing to do with it"
+
+    asked = {}
+    for handler in (end_call, hang_up_now, other):
+        set_run_context(RunContext(call_control=CONTROL))
+        output = await Tool(name=handler.__name__, handler=handler)().collect()
+        assert output.status.code == "success", output.error
+        await asyncio.sleep(0.05)  # ``end_call()`` does not wait for the request
+        asked[handler.__name__] = output.call_id in getattr(session, "hangup_call_ids", ())
+    assert asked == {"end_call": True, "hang_up_now": True, "other": False}
 
 
 async def test_a_tool_that_is_not_async_can_end_the_call(session: Session, remote: RemoteVoiceSession) -> None:
@@ -124,15 +146,15 @@ async def test_a_window_out_of_range_is_refused_at_once(session: Session, remote
     assert session.asked == [] and not remote._sending
 
 
-async def test_a_refused_hang_up_is_not_counted() -> None:
+async def test_a_refused_hang_up_is_not_noted() -> None:
     class Strict(Session):
         def end_call(self, *, grace_secs: float | None = None) -> None:
             raise ValueError(f"{grace_secs} is out of range")
 
     real = Strict()
-    request = {"token": TOKEN, "method": "end_call", "args": {"grace_secs": 60, "request_id": "r1"}}
+    request = {"token": TOKEN, "method": "end_call", "args": {"grace_secs": 60, "request_id": "r1", "call_ids": ["c1"]}}
     assert (await answer_session_request(real, json.dumps(request), token=TOKEN))["error"]["code"] == "invalid"
-    assert not hasattr(real, "hangup_requests")
+    assert not hasattr(real, "hangup_call_ids")
 
 
 async def test_what_the_session_refuses_is_said(session: Session, remote: RemoteVoiceSession) -> None:
@@ -191,7 +213,7 @@ async def test_a_hang_up_can_take_longer_than_one_request(
     decided.set()
     assert await answer is stays
     # Asked for many times, and it was the same hang-up.
-    assert session.asked == [("commit_hangup", None)] and session.hangup_requests == 1
+    assert session.asked == [("commit_hangup", None)]
 
 
 async def test_a_request_is_not_waited_for_forever(
@@ -258,7 +280,7 @@ async def test_a_request_is_checked_before_the_session_sees_it(request_: Any, sa
     real = Session()
     answer = await answer_session_request(real, json.dumps(request_), token=TOKEN)
     assert says in answer["error"]["message"]
-    assert real.asked == [] and not hasattr(real, "hangup_requests")
+    assert real.asked == [] and not hasattr(real, "hangup_call_ids")
 
 
 async def test_requests_arrive_by_rpc_and_need_a_token() -> None:
