@@ -20,7 +20,7 @@ from typing import Any
 import structlog
 
 from ..state.background import MAX_SESSION_EVENT_CHARS
-from .providers import AudioInputConfig, SpeechToText
+from .providers import AudioInputConfig, SpeechToText, TranscriptEvent
 
 logger = structlog.get_logger("timbal.voice.listening")
 
@@ -41,7 +41,7 @@ SETTLE_SECS = 5.0
 #: Closing the person's transcriber.
 _CLOSE_SECS = 3.0
 
-#: Silence after which a partial that begins with another word is taken for a new line.
+#: Silence after which a different first word signals a new line, even if only the final arrives.
 _STALE_PARTIAL_SECS = 3.0
 
 
@@ -159,6 +159,10 @@ class TranscriberFeed:
             self.release_backpressure()
 
 
+def _first_word(text: str) -> str:
+    return text.split(maxsplit=1)[0].strip(".,;:!?¡¿…\"'").casefold()
+
+
 class LineStart:
     """When the line a transcriber is working on began to be said.
 
@@ -167,24 +171,29 @@ class LineStart:
     """
 
     def __init__(self) -> None:
-        self._at: float | None = None
-        self._heard_at = 0.0
-        self._first_word = ""
+        self._at = self._heard_at = 0.0
+        self._partial = ""
 
-    def partial(self, text: str) -> None:
-        words = text.split()
-        if not words:
-            return
-        now, first = time.time(), words[0].strip(".,;:!?¡¿…\"'").casefold()
+    def note_words(self, text: str, at: float) -> None:
         # A partial that never became a line (a noise taken for a word) must not date the next one.
-        if self._at is None or (now - self._heard_at > _STALE_PARTIAL_SECS and first != self._first_word):
-            self._at = now
-        self._heard_at, self._first_word = now, first
+        if not self._partial or (
+            at - self._heard_at > _STALE_PARTIAL_SECS and _first_word(text) != _first_word(self._partial)
+        ):
+            self._at = at
+        self._heard_at, self._partial = at, text
 
-    def take(self) -> float:
-        """For the line passed on now. A transcriber without partials leaves only the present moment."""
-        at, self._at = self._at, None
-        return time.time() if at is None else at
+    def read(self, event: TranscriptEvent) -> tuple[str, float] | None:
+        """Only a nonempty final produces a line, but every final ends the previous partial."""
+        if event.type not in ("partial", "committed"):
+            return None
+        text = event.text.strip()
+        if text:
+            self.note_words(text, time.time())
+        if event.type == "committed":
+            self._partial = ""
+            if text:
+                return text, self._at
+        return None
 
 
 class PersonListener:
@@ -277,10 +286,8 @@ class PersonListener:
     async def _read(self, stt: SpeechToText) -> None:
         line = LineStart()
         async for event in stt.events():
-            if event.type == "partial":
-                line.partial(event.text)
-            elif event.type == "committed" and (text := event.text.strip()):
-                self._on_text(text, line.take())
+            if heard := line.read(event):
+                self._on_text(*heard)
 
 
 def ended_note(*, ended_by: str | None, talked_secs: float, said: list[tuple[str, str]]) -> str:

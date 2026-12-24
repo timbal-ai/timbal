@@ -2748,6 +2748,11 @@ class VoiceSession:
         self._hangup_committed = False
         self._block_hangup_filler()
         self._listening_since = time.time()
+        # Carry only an unfinished caption. Preserve its age for the stale-partial check.
+        caller = self._caller
+        if caller.pending_partial and caller.partial_at > max(caller.arrived_at, caller.empty_at):
+            age = max(0.0, time.monotonic() - caller.partial_at)
+            self._caller_line.note_words(caller.partial_text, self._listening_since - age)
         if self.started_at is not None:
             from_ms = round((self._listening_since - self.started_at) * 1000)
             self.recording_meta = {**(self.recording_meta or {}), "operator_from_ms": from_ms}
@@ -5454,10 +5459,8 @@ class VoiceSession:
         try:
             async for event in self.stt.events():
                 if self.listening:
-                    if event.type == "partial":
-                        self._caller_line.partial(event.text)
-                    elif event.type == "committed" and (text := event.text.strip()):
-                        self._add_heard_line("user", text, self._caller_line.take())
+                    if heard := self._caller_line.read(event):
+                        self._add_heard_line("user", *heard)
                     continue
                 if event.type == "partial" and self._is_clipped_replay(event.text):
                     logger.debug("stt_partial_clipped_replay")

@@ -209,6 +209,8 @@ async def test_both_sides_are_transcribed_and_open_no_turn() -> None:
     call = Call()
 
     async def drive() -> None:
+        # A partial settled by the bridge request must not date the caller's next line.
+        await call.stt.inject(partial("put me through"))
         await call.hand_over()
         await _until(lambda: call.session._current_turn_task.done())
         turn = call.session._current_turn_task
@@ -284,21 +286,21 @@ def test_a_line_is_dated_by_its_first_partial(monkeypatch: pytest.MonkeyPatch) -
 
     def hear(at: float, text: str) -> None:
         now[0] = at
-        line.partial(text)
+        assert line.read(partial(text)) is None
 
     hear(100.0, "Hello")
     hear(101.0, "Hello, car")
     hear(107.0, "Hello, car park. Right.")  # a long pause inside one line
-    now[0] = 109.0
-    assert line.take() == 100.0
+    now[0] = 111.0  # A late final with the same first word still belongs to this line.
+    assert line.read(committed("Hello, car park. Right.")) == ("Hello, car park. Right.", 100.0)
 
-    assert line.take() == 109.0  # no partials: only the present moment is known
+    assert line.read(committed("Yes.")) == ("Yes.", 111.0)  # Only the present moment is known.
 
-    hear(110.0, "Uh")  # a noise that never became a line
+    hear(112.0, "Uh")  # a noise that never became a line
     hear(140.0, "Is anyone")
     hear(140.5, "")
     hear(141.0, "¿Is anyone there?")
-    assert line.take() == 140.0
+    assert line.read(committed("Is anyone there?")) == ("Is anyone there?", 140.0)
 
 
 class _TimedWs:
@@ -406,7 +408,8 @@ async def test_talking_does_not_cut_a_turn_that_is_still_running() -> None:
     await call.run(drive)
 
 
-async def test_a_sentence_begun_before_the_handover_is_kept_once() -> None:
+@pytest.mark.parametrize("more_partials", [False, True])
+async def test_a_sentence_begun_before_the_handover_is_kept_once(more_partials: bool) -> None:
     call = Call()
     # The watchdog that settles words a transcriber forgot, without its usual wait.
     call.session._stale_partial_commit_secs = call.session._stale_partial_poll_secs = 0.05
@@ -414,16 +417,50 @@ async def test_a_sentence_begun_before_the_handover_is_kept_once() -> None:
     async def drive() -> None:
         await call.stt.inject(committed(REQUEST))
         await _until(lambda: call.session._current_turn_task is not None)
-        await call.stt.inject(TranscriptEvent(type="partial", text="so as I was saying"))
+        await call.stt.inject(partial("so as I was saying"))
         await _until(lambda: call.session._caller.pending_partial)
         call.session.listen(call._drain(call.person_audio))
+        await call.person_stt.inject(committed("Go on."))
+        await _until(lambda: len(call.said) == 2)
+        if more_partials:
+            await call.stt.inject(partial("so as I was saying it is"))
         await asyncio.sleep(0.8)
         await call.stt.inject(committed("so as I was saying it is broken"))
         await _until(lambda: any("broken" in text for _, text in call.said))
         await call.session.close()
 
     await call.run(drive)
-    assert call.said == [("user", REQUEST), ("user", "so as I was saying it is broken")]
+    assert call.said == [("user", REQUEST), ("user", "so as I was saying it is broken"), ("operator", "Go on.")]
+    assert call.session._transcript[1].timestamp == call.session._listening_since
+
+
+@pytest.mark.parametrize("empty_commit", [False, True])
+async def test_a_discarded_partial_does_not_date_a_later_final_without_partials(
+    empty_commit: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    call = Call()
+    now = 0.0
+
+    async def drive() -> None:
+        nonlocal now
+        await call.hand_over()
+        now = time.time()
+        monkeypatch.setattr("timbal.voice.listening.time", SimpleNamespace(time=lambda: now))
+        await call.person_stt.inject(partial("Uh"))
+        if empty_commit:
+            await call.person_stt.inject(committed(""))
+        await _until(call.person_stt._queue.empty)
+        now += 1 if empty_commit else 10
+        await call.stt.inject(committed("Are you there?"))
+        await _until(lambda: len(call.said) == 2)
+        now += 1
+        await call.person_stt.inject(committed("Yes."))
+        await _until(lambda: len(call.said) == 3)
+        await call.session.close()
+
+    await call.run(drive)
+    assert call.said == [("user", REQUEST), ("user", "Are you there?"), ("operator", "Yes.")]
+    assert call.session._transcript[-1].timestamp == now
 
 
 async def test_the_project_can_still_ask_for_work_while_they_talk() -> None:
