@@ -336,9 +336,9 @@ On Odoo Online the external API is only part of the [Custom plan](https://www.od
 `OdooPostInvoice` enters an invoice in the accounts with its final number and, depending on the country and the company's settings, reports it to the tax agency. These tools cannot undo it. `OdooSendQuotation`, `OdooSendInvoice` and `OdooSendMessage` email people outside the company. Put these tools, and the ones that confirm orders, behind `requires_approval`. See [Approval gates](/human-in-the-loop/approval-gates).
 </Warning>
 
-The tools for any model do not open users, groups, keys, settings, server code or messages, even if the key could. That includes going through a relation, as in `partner_id.user_ids.login`, and fields that hold a secret or that only administrators see. They cannot call methods, change the status of a document, delete anything or write the bank accounts of a contact. To limit them further, list the models: `OdooSearchRecords(models=["sale.order", "stock.picking"])`. Do it if Odoo has modules that keep secrets under names of their own.
+The tools for any model do not open users, groups, keys, settings, server code or messages, even if the key could. That includes going through a relation, as in `partner_id.user_ids.login`, and fields that hold a secret or that only administrators see. They cannot call methods, change the status of a document, delete anything or write the bank accounts of a contact. To limit them further, list the models: `OdooSearchRecords(models=["sale.order", "stock.picking"])`. A link to a record of any other model then shows its id and not its name. Do it if Odoo has modules that keep secrets under names of their own.
 
-- **Companies**: `company_id` on a tool pins it to one company. Otherwise a call can choose one, and changes to a record are made in the company of the record.
+- **Companies**: `company_id` on a tool pins it to one company. Otherwise a call can choose one, and changes to a record are made in the company of the record. Those of a record shared by all, such as the cost of a product, in the user's own.
 - **Dates** go out and come in with the time zone of the user. On Windows, install the `tzdata` package.
 - **Languages**: names come in the user's language, or in the one a call asks for with `language`.
 - **Fields** such as `tax_ids` keep one name in these tools whatever the version calls them.

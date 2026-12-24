@@ -115,7 +115,8 @@ FIELDS = {
         company_id:many2one/res.company""",
     "stock.location": "complete_name:char usage:selection company_id:many2one/res.company",
     "stock.quant": """product_id:many2one/product.product location_id:many2one/stock.location
-        lot_id:many2one/stock.lot quantity:float reserved_quantity:float""",
+        lot_id:many2one/stock.lot package_id:many2one/stock.package owner_id:many2one/res.partner quantity:float
+        reserved_quantity:float""",
     "purchase.order": """name:char state:selection! partner_id:many2one/res.partner partner_ref:char
         date_order:datetime amount_total:monetary! origin:char notes:html<18 note:html>19
         company_id:many2one/res.company order_line:one2many/purchase.order.line""",
@@ -127,6 +128,7 @@ FIELDS = {
     "project.task": """name:char project_id:many2one/project.project stage_id:many2one/project.task.type
         state:selection>17 kanban_state:selection<16 user_ids:many2many/res.users partner_id:many2one/res.partner
         date_deadline:datetime>17 date_deadline:date<16 priority:selection tag_ids:many2many/project.tags
+        task_properties:properties
         parent_id:many2one/project.task child_ids:one2many/project.task description:html active:boolean
         company_id:many2one/res.company""",
     "mail.message": """date:datetime author_id:many2one/res.partner message_type:selection body:html subject:char
@@ -1175,6 +1177,50 @@ class TestBoundary:
         page = await call(o.OdooSummarizeRecords, model="project.task", group_by=["user_ids"])
         assert page["items"] == [{"user_ids": {"id": 7, "name": "Bot"}, "count": 3}]
 
+    @pytest.mark.parametrize("cls", [o.OdooSearchRecords, o.OdooGetRecords], ids=lambda cls: cls.__name__)
+    async def test_names_of_closed_models(self, every: Server, cls: type[Tool]) -> None:
+        """Odoo gives the name of what a record leads to, which is not open to these tools."""
+        links = {"view_id": [3, "Secret page"], "user_id": [7, "Bot"], "country_id": [68, "Spain"]}
+        every.records("res.partner", {"id": 1, **links})
+        extra = {"record_ids": [1]} if cls is o.OdooGetRecords else {}
+        reading = {"model": "res.partner", "fields": [*links, "parent_id"], **extra}
+        [found] = (await call(cls, **reading))["items"]
+        user = {"id": 7, "name": "Bot"}
+        assert found["view_id"] == {"id": 3, "name": None}
+        assert (found["user_id"], found["country_id"]) == (user, {"id": 68, "name": "Spain"})
+        assert found["parent_id"] is None
+        [found] = (await call(cls, {"models": ["res.partner"]}, **reading))["items"]
+        assert (found["user_id"], found["country_id"]) == (user, {"id": 68, "name": None})
+
+    @pytest.mark.parametrize("cls", [o.OdooSearchRecords, o.OdooGetRecords], ids=lambda cls: cls.__name__)
+    async def test_names_in_the_properties_of_a_task(self, server: Server, cls: type[Tool]) -> None:
+        properties = [
+            {"name": "a", "type": "many2one", "comodel": "ir.attachment", "value": [3, "secret.pdf"]},
+            {"name": "b", "type": "many2many", "comodel": "ir.attachment", "value": [[3, "secret.pdf"], [4, "x.pdf"]]},
+            {"name": "c", "type": "many2one", "comodel": "ir.attachment", "value": False, "default": [3, "secret.pdf"]},
+            {"name": "d", "type": "many2one", "comodel": "res.partner", "value": [5, "Acme"]},
+            {"name": "e", "type": "char", "value": "text"},
+        ]
+        server.records("project.task", {"id": 1, "task_properties": properties})
+        extra = {"record_ids": [1]} if cls is o.OdooGetRecords else {}
+        page = await call(cls, model="project.task", fields=["task_properties"], **extra)
+        shown = page["items"][0]["task_properties"]
+        assert [entry["value"] for entry in shown] == [[3, None], [[3, None], [4, None]], False, [5, "Acme"], "text"]
+        assert shown[2]["default"] == [3, None]
+
+    @pytest.mark.parametrize("major", [18, 19])
+    async def test_names_of_closed_models_in_a_summary(self, server: Server, major: int) -> None:
+        server.major = major
+        row = {"view_id": [3, "Secret page"], "country_id": [68, "Spain"], "__count": 1, "record_count": 1}
+        method = "formatted_read_group" if major >= 19 else "read_group"
+        server.answers(f"res.partner.{method}", [row, {**row, "view_id": False}])
+        grouping = {"model": "res.partner", "group_by": ["view_id", "country_id"]}
+        first, second = (await call(o.OdooSummarizeRecords, **grouping))["items"]
+        assert first == {"view_id": {"id": 3, "name": None}, "country_id": {"id": 68, "name": "Spain"}, "count": 1}
+        assert second["view_id"] is None
+        first, _ = (await call(o.OdooSummarizeRecords, {"models": ["res.partner"]}, **grouping))["items"]
+        assert first["country_id"] == {"id": 68, "name": None}
+
     @pytest.mark.parametrize(
         ("values", "text"),
         [
@@ -1573,6 +1619,62 @@ class TestWrite:
             await call(o.OdooUpdateRecords, model="res.partner", record_ids=[1, 2], values={"name": "x"})
         assert "res.partner.write" not in server.names
 
+    @pytest.mark.parametrize(
+        ("cls", "args", "method"),
+        [
+            (o.OdooUpdateRecords, {"values": {"name": "x"}}, "write"),
+            (o.OdooArchiveRecords, {}, "action_archive"),
+        ],
+        ids=["update", "archive"],
+    )
+    async def test_changes_are_made_in_the_company_of_the_records(
+        self, every: Server, cls: type[Tool], args: dict[str, Any], method: str
+    ) -> None:
+        """Odoo keeps the cost of a product, for example, apart for each company."""
+        changing = {"model": "product.product", "record_ids": [1, 2], **args}
+        two, shared = [2, "Other"], False
+        every.records("product.product", {"id": 1, "company_id": two}, {"id": 2, "company_id": two})
+        await call(cls, **changing)
+        assert every.call(f"product.product.{method}").context["allowed_company_ids"] == [2, 1]
+
+        every.records("product.product", {"id": 1, "company_id": [1, "Mine"]}, {"id": 2, "company_id": shared})
+        await call(cls, **changing)
+        assert every.call(f"product.product.{method}").context["allowed_company_ids"] == [1, 2]
+
+        every.calls.clear()
+        every.records("product.product", {"id": 1, "company_id": two}, {"id": 2, "company_id": shared})
+        with refuses("Nothing was changed. These records belong to different companies (1, 2)"):
+            await call(cls, **changing)
+        assert every.names == ["product.product.search_read"]
+        # What the tool or the call say goes first.
+        await call(cls, {"company_id": 2}, **changing)
+        assert every.call(f"product.product.{method}").context["allowed_company_ids"] == [2]
+
+    async def test_changes_to_a_model_without_companies(self, server: Server) -> None:
+        server.records("crm.stage", {"id": 1})
+        await call(o.OdooUpdateRecords, model="crm.stage", record_ids=[1], values={"name": "x"})
+        assert "allowed_company_ids" not in server.call("crm.stage.write").context
+
+    @pytest.mark.parametrize(
+        ("cls", "model", "args", "method"),
+        [
+            (o.OdooUpdateContact, "res.partner", {"contact_id": 5, "name": "x"}, "write"),
+            (o.OdooUpdateOpportunity, "crm.lead", {"opportunity_id": 5, "name": "x"}, "write"),
+            (o.OdooCloseOpportunity, "crm.lead", {"opportunity_id": 5, "outcome": "won"}, "action_set_won"),
+            (o.OdooUpdateProduct, "product.product", {"product_id": 5, "cost": 9}, "write"),
+            (o.OdooUpdateTask, "project.task", {"task_id": 5, "name": "x"}, "write"),
+        ],
+        ids=lambda value: value.__name__ if isinstance(value, type) else "",
+    )
+    async def test_named_changes_are_made_in_the_company_of_the_record(
+        self, server: Server, cls: type[Tool], model: str, args: dict[str, Any], method: str
+    ) -> None:
+        server.records(model, {"id": 5, "company_id": [2, "Other"]})
+        await call(cls, **args)
+        assert server.call(f"{model}.{method}").context["allowed_company_ids"] == [2, 1]
+        # And read again there, or the answer would show the cost of the other company.
+        assert server.call(f"{model}.search_read").context["allowed_company_ids"] == [2, 1]
+
     async def test_fields_writable_in_some_status(self, server: Server) -> None:
         """Until 16 a read-only field can be writable while the document is a draft."""
         server.major = 16
@@ -1928,6 +2030,20 @@ class TestSales:
             ],
         }
         assert server.call("sale.order.write").context["allowed_company_ids"] == [2, 1]
+
+    async def test_update_past_the_lines_that_are_shown(self, server: Server, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr(o, "_MAX_LINES", 2)
+        server.records("sale.order", order())
+
+        def lines(call: Call) -> list[dict[str, Any]]:
+            wanted = [number for name, _, ids in call.args["domain"] if name == "id" for number in ids]
+            found = [{**dict.fromkeys(call.args["fields"], False), "id": number} for number in range(1, 6)]
+            return [line for line in found if not wanted or line["id"] in wanted][: call.args["limit"]]
+
+        server.answers("sale.order.line.search_read", lines)
+        await call(o.OdooUpdateQuotation, order_id=5, change_lines=[{"line_id": 4, "quantity": 3}], remove_line_ids=[5])
+        assert server.domain("sale.order.line", 0) == [["order_id", "=", 5], ["id", "in", [4, 5]]]
+        assert server.written("sale.order") == {"order_line": [[1, 4, {"product_uom_qty": 3}], [2, 5, 0]]}
 
     @pytest.mark.parametrize(
         ("state", "args", "text"),
@@ -2399,13 +2515,29 @@ class TestSetStock:
         with refuses("Customers is not a location with stock of the company"):
             await call(o.OdooSetStock, product_id=8, location_id=6, quantity=25)
 
+    @pytest.mark.parametrize(
+        "apart",
+        [{"package_id": [1, "PACK1"]}, {"owner_id": [3, "Acme"]}, {"lot_id": [2, "L2"]}],
+        ids=lambda it: [*it][0],
+    )
+    async def test_stock_the_count_would_leave_out(self, server: Server, apart: dict[str, Any]) -> None:
+        """Odoo counts apart what is in a package or belongs to someone else: 25 would be 35 in the location."""
+        loose = {"id": 40, "quantity": 4.0}
+        server.records("stock.quant", loose, {"id": 41, "quantity": 10.0, **apart})
+        with refuses("Nothing was changed. 10 of Chair in WH/Stock are in a package, belong to someone else or have a"):
+            await call(o.OdooSetStock, product_id=8, location_id=6, quantity=25)
+        assert "stock.quant.create" not in server.names
+        server.records("stock.quant", loose, {"id": 41, "quantity": 0.0, **apart})  # an empty one is not in the way
+        await call(o.OdooSetStock, product_id=8, location_id=6, quantity=25)
+        assert "stock.quant.create" in server.names
+
     async def test_conflict(self, server: Server) -> None:
         server.answers("stock.quant.action_apply_inventory", {"res_model": "stock.inventory.conflict"})
         with refuses("Odoo did not apply the count of Chair", OdooError):
             await call(o.OdooSetStock, product_id=8, location_id=6, quantity=25)
 
     async def test_applied_and_not_read(self, server: Server) -> None:
-        server.answers("stock.quant.search_read", Refusal(ACCESS, "No", 403))
+        server.answers("stock.quant.search_read", [], Refusal(ACCESS, "No", 403))
         done = await call(o.OdooSetStock, product_id=8, location_id=6, quantity=25)
         assert done["note"].startswith("The count was applied, but not read afterwards")
 

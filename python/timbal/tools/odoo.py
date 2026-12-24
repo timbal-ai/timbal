@@ -25,7 +25,7 @@ the source of 16 to 20: a tool asks for the fields the server has before reading
 What the generic tools refuse, whatever the key may do (``_open_model``, ``_open_field`` and ``_path``):
 
 - Models that hold users, groups, keys, settings, server code or other people's messages, and any path that goes
-  through one (``partner_id.user_ids.login``).
+  through one (``partner_id.user_ids.login``). A record that leads to one shows its id and not its name.
 - Fields that hold a secret, or that Odoo shows to administrators only.
 - Writing fields that Odoo marks as read-only: a document's status changes with the tool for it.
 - Methods. No tool takes one, and the only ones ever called are the literals in this file.
@@ -463,6 +463,11 @@ class _Odoo:
             if self._language not in installed:
                 raise ValueError(f"Odoo does not have the language {self._language!r}, only: {', '.join(installed)}.")
 
+    @property
+    def company_is_given(self) -> bool:
+        """Whether the tool or the call already said which company to work in."""
+        return self._company_id is not None
+
     def work_in(self, company: Any) -> None:
         """Act as in `company`, the ``company_id`` of the record: its journals, taxes and currency."""
         if self._company_id is None and company:
@@ -740,6 +745,11 @@ def _searchable(model: str, name: str, fields: dict[str, dict[str, Any]]) -> dic
 def _may_open(tool: Any, model: str) -> bool:
     allowed = getattr(tool, "models", None)
     return not _is_closed(model) and (allowed is None or model in allowed)
+
+
+def _may_name(tool: Any, model: str) -> bool:
+    """Whether to show the name of a record of `model` that another one leads to. Those of users are open."""
+    return model == "res.users" or _may_open(tool, model)
 
 
 async def _domain(odoo: _Odoo, tool: Any, model: str, domain: OdooDomain | None) -> list[Any]:
@@ -1099,6 +1109,15 @@ async def _one(odoo: _Odoo, model: str, wanted: Columns, record_id: int, what: s
     if not found:
         raise OdooError(f"Odoo does not have {what} {record_id}, or the user of the key cannot see it.")
     return found[0]
+
+
+async def _to_change(odoo: _Odoo, model: str, wanted: Columns, record_id: int, what: str) -> dict[str, Any]:
+    """The same as `_one`, for a record about to be changed. What follows is done in its company: Odoo keeps some
+    values, such as the cost of a product, apart for each one."""
+    record = await _one(odoo, model, tuple(dict.fromkeys((*wanted, "company_id"))), record_id, what)
+    if isinstance(record.get("company_id"), dict):
+        odoo.work_in(record["company_id"]["id"])
+    return record
 
 
 async def _after(odoo: _Odoo, model: str, wanted: Columns, record_id: int, what: str) -> dict[str, Any]:
@@ -1491,6 +1510,26 @@ async def _asked_columns(odoo: _Odoo, tool: Any, model: str, names: list[str]) -
     return columns
 
 
+def _hide_names(tool: Any, columns: list[_Column], records: list[dict[str, Any]]) -> None:
+    """Leave the id alone of what leads to a model closed to this tool. Odoo always gives the name with it."""
+    for record in records:
+        for column in columns:
+            value = record[column.shown_as]
+            if not value:
+                continue
+            if column.kind == "many2one" and not _may_name(tool, str(column.relation)):
+                value["name"] = None
+            elif column.kind in ("properties", "properties_definition"):
+                # Fields that users add to a project or a team, each with a model of its own.
+                for entry in value:
+                    if entry.get("comodel") and not _may_name(tool, entry["comodel"]):
+                        for key in ("value", "default"):
+                            if entry.get(key):
+                                linked = entry[key] if entry["type"] == "many2many" else [entry[key]]
+                                ids = [[item[0] if isinstance(item, list) else item, None] for item in linked]
+                                entry[key] = ids if entry["type"] == "many2many" else ids[0]
+
+
 def _fields_to_return() -> Any:
     return Field(
         ...,
@@ -1521,16 +1560,19 @@ class OdooSearchRecords(_OdooReadTool, _AnyModel):
         ) -> Any:
             _open_model(self, model)
             async with _Odoo(self, company_id=company_id, language=language) as odoo:
-                return await _page(
+                columns = await _asked_columns(odoo, self, model, fields)
+                page = await _page(
                     odoo,
                     model,
-                    await _asked_columns(odoo, self, model, fields),
+                    columns,
                     await _domain(odoo, self, model, domain),
                     order=await _order(odoo, model, order),
                     archived=include_archived,
                     limit=limit,
                     offset=offset,
                 )
+            _hide_names(self, columns, page["items"])
+            return page
 
         super().__init__(handler=_search_records, **kwargs)
 
@@ -1552,6 +1594,7 @@ class OdooGetRecords(_OdooReadTool, _AnyModel):
                 columns = await _asked_columns(odoo, self, model, fields)
                 domain = [["id", "in", record_ids]]
                 records = await _records(odoo, model, columns, domain, archived=True, what=f"reading {model}")
+            _hide_names(self, columns, records)
             found = {record["id"]: record for record in records}
             missing = [record_id for record_id in record_ids if record_id not in found]
             items = [found[record_id] for record_id in dict.fromkeys(record_ids) if record_id in found]
@@ -1595,6 +1638,7 @@ class OdooSummarizeRecords(_OdooReadTool, _AnyModel):
             async with _Odoo(self, company_id=company_id) as odoo:
                 return await _summary(
                     odoo,
+                    self,
                     model,
                     domain=await _domain(odoo, self, model, domain),
                     groups=list(dict.fromkeys(group_by or [])),
@@ -1610,6 +1654,7 @@ class OdooSummarizeRecords(_OdooReadTool, _AnyModel):
 
 async def _summary(
     odoo: _Odoo,
+    tool: Any,
     model: str,
     *,
     domain: list[Any],
@@ -1622,6 +1667,7 @@ async def _summary(
 ) -> dict[str, Any]:
     fields = await odoo.describe(model)
     kinds: dict[str, str] = {}
+    nameless = set()
     for group in groups:
         name, _, step = group.partition(":")
         meta = _open_field(model, name, fields)
@@ -1630,9 +1676,11 @@ async def _summary(
             raise ValueError(f"group_by {group!r}: a date takes one of {', '.join(_GRANULARITIES)}, the rest nothing.")
         if kind in ("one2many", "binary", "html", "text"):
             raise ValueError(f"Records cannot be grouped by {name!r}: it is a field of type {kind}.")
-        # Each group shows the name of a record: the one of a user, such as who has a task, is open.
-        if kind == "many2many" and _is_closed(meta["relation"]) and meta["relation"] != "res.users":
-            raise ValueError(f"The field {name!r} leads to {meta['relation']}, which is closed to this tool.")
+        # The same as when they are read, except for users: tasks are grouped by who has them.
+        if kind in ("many2one", "many2many") and not _may_name(tool, meta["relation"]):
+            if kind == "many2many":
+                raise ValueError(f"The field {name!r} leads to {meta['relation']}, which is closed to this tool.")
+            nameless.add(group)
     for measure in measures:
         name, _, function = measure.partition(":")
         kind = _open_field(model, name, fields)["type"]
@@ -1689,6 +1737,9 @@ async def _summary(
     records = []
     for row in rows:
         record = {group: _group_value(row, group, kinds[group], zone) for group in groups}
+        for group in nameless:
+            if record[group]:
+                record[group]["name"] = None
         record["count"] = row[counter]
         for measure, alias in aliases.items():
             value = row.get(alias)
@@ -1761,7 +1812,7 @@ class OdooUpdateRecords(_AnyModel):
             _open_model(self, model, write=True)
             async with _Odoo(self, company_id=company_id, language=language) as odoo:
                 stored = await _stored(odoo, self, model, values)
-                await _check_exist(odoo, model, record_ids)
+                await _all_to_change(odoo, model, record_ids)
                 await odoo.call(
                     model, "write", record_ids, vals=stored, writes=True, what=f"changing {model} {record_ids}"
                 )
@@ -1770,13 +1821,31 @@ class OdooUpdateRecords(_AnyModel):
         super().__init__(handler=_update_records, **kwargs)
 
 
-async def _check_exist(odoo: _Odoo, model: str, record_ids: list[int]) -> None:
-    """Refuse ids that are not there: Odoo does not always say so."""
+async def _check_exist(odoo: _Odoo, model: str, record_ids: list[int]) -> list[dict[str, Any]]:
+    """The company of each record. Refuses ids that are not there: Odoo does not always say so."""
     columns = [_Column("name", "display_name", "char", None, False)]
+    columns += [column for column in await _columns(odoo, model, ("company_id",)) if column.relation == "res.company"]
     rows = await _records(odoo, model, columns, [["id", "in", record_ids]], archived=True, what=f"reading {model}")
     missing = sorted(set(record_ids) - {row["id"] for row in rows})
     if missing:
         raise OdooError(f"Nothing was changed. {model} has no record {', '.join(map(str, missing))} the user can see.")
+    return rows
+
+
+async def _all_to_change(odoo: _Odoo, model: str, record_ids: list[int]) -> None:
+    """The same as `_to_change`, for several records."""
+    rows = await _check_exist(odoo, model, record_ids)
+    of = {row["id"]: row["company_id"]["id"] if row.get("company_id") else None for row in rows}
+    if any(of.values()) and not odoo.company_is_given:
+        # Those of no company are changed as in the user's own.
+        companies = {company or odoo.session.company_id for company in of.values()}
+        if len(companies) > 1:
+            several = ", ".join(map(str, sorted(companies)))
+            raise ValueError(
+                f"Nothing was changed. These records belong to different companies ({several}) and Odoo keeps some "
+                "values apart for each: change those of one company at a time."
+            )
+        odoo.work_in(companies.pop())
 
 
 class OdooArchiveRecords(_AnyModel):
@@ -1797,7 +1866,7 @@ class OdooArchiveRecords(_AnyModel):
                 fields = await odoo.describe(model)
                 if not {"active", "x_active"} & fields.keys():
                     raise ValueError(f"The records of {model} cannot be archived.")
-                await _check_exist(odoo, model, record_ids)
+                await _all_to_change(odoo, model, record_ids)
                 what = f"{'restoring' if restore else 'archiving'} {model} {record_ids}"
                 if restore:
                     await odoo.call(model, "action_unarchive", record_ids, writes=True, what=what)
@@ -2075,7 +2144,7 @@ class OdooUpdateContact(_OdooTool):
             async with _Odoo(self) as odoo:
                 given |= await _place(odoo, country_code, state)
                 values = await _named_values(odoo, "res.partner", given)
-                contact = await _one(odoo, "res.partner", ("is_company", "parent_id"), contact_id, "contact")
+                contact = await _to_change(odoo, "res.partner", ("is_company", "parent_id"), contact_id, "contact")
                 has_company = contact["parent_id"] or company_contact_id is not None
                 if vat is not None and has_company and not contact["is_company"]:
                     raise ValueError(_SHARED_VAT)
@@ -2271,7 +2340,7 @@ class OdooUpdateOpportunity(_OdooTool):
             _changes(given)
             async with _Odoo(self) as odoo:
                 values = await _named_values(odoo, "crm.lead", _opportunity_values(given))
-                lead = await _one(odoo, "crm.lead", ("type",), opportunity_id, "opportunity")
+                lead = await _to_change(odoo, "crm.lead", ("type",), opportunity_id, "opportunity")
                 if make_opportunity and lead["type"] == "lead":
                     # What the button does: it also sets the stage and the date.
                     values.pop("type")
@@ -2312,7 +2381,7 @@ class OdooCloseOpportunity(_OdooTool):
             if lost_reason_id is not None and outcome != "lost":
                 raise ValueError("lost_reason_id only goes with outcome 'lost'.")
             async with _Odoo(self) as odoo:
-                await _one(odoo, "crm.lead", ("name",), opportunity_id, "opportunity")
+                await _to_change(odoo, "crm.lead", ("name",), opportunity_id, "opportunity")
                 ids = [opportunity_id]
                 if outcome == "won":
                     what = f"winning opportunity {opportunity_id}"
@@ -2550,15 +2619,14 @@ class OdooUpdateQuotation(_OdooTool):
             }
             _changes({**details, "lines": add_lines or change_lines or remove_line_ids or None})
             async with _Odoo(self) as odoo:
-                order = await _sales_order(odoo, order_id)
+                order = await _to_change(odoo, "sale.order", _SALES_ORDER, order_id, "sales order")
                 if order["state"] not in ("draft", "sent"):
                     raise ValueError(f"{order['name']} is not a quotation any more: its status is {order['state']!r}.")
                 touched = [line.line_id for line in change_lines or []] + (remove_line_ids or [])
-                unknown = sorted(set(touched) - {line["id"] for line in order["lines"]})
+                unknown = sorted(set(touched) - await _lines_of(odoo, order_id, touched))
                 if unknown or len(set(touched)) < len(touched):
                     problem = f"has no line {', '.join(map(str, unknown))}" if unknown else "has a line given twice"
                     raise ValueError(f"{order['name']} {problem}. The ids are in odoo_get_sales_order.")
-                odoo.work_in(order["company_id"] and order["company_id"]["id"])
                 values = await _named_values(odoo, "sale.order", details)
                 commands: list[Any] = []
                 for change in change_lines or []:
@@ -2574,6 +2642,18 @@ class OdooUpdateQuotation(_OdooTool):
                 return await _done(odoo, _sales_order, order_id)
 
         super().__init__(handler=_update_quotation, **kwargs)
+
+
+async def _lines_of(odoo: _Odoo, order_id: int, line_ids: list[int]) -> set[int]:
+    """Which of these lines are in a sales order."""
+    if not line_ids:
+        return set()
+    columns = await _columns(odoo, "sale.order.line", ("order_id",))
+    domain = [["order_id", "=", order_id], ["id", "in", line_ids]]
+    lines = await _records(
+        odoo, "sale.order.line", columns, domain, what=f"reading the lines of sales order {order_id}"
+    )
+    return {line["id"] for line in lines}
 
 
 async def _email_of(odoo: _Odoo, partner: dict[str, Any] | None) -> str:
@@ -3319,7 +3399,7 @@ class OdooUpdateProduct(_OdooTool):
             _changes(given)
             async with _Odoo(self, language=language) as odoo:
                 values = await _named_values(odoo, "product.product", _product_values(odoo, given))
-                await _one(odoo, "product.product", ("name",), product_id, "product")
+                await _to_change(odoo, "product.product", ("name",), product_id, "product")
                 await _write(odoo, "product.product", product_id, values, "product")
                 return await _product(odoo, product_id)
 
@@ -3374,7 +3454,7 @@ class OdooSetStock(_OdooTool):
     description: str | None = (
         "Correct the stock of a product in one location to the quantity counted, as an inventory adjustment. Odoo "
         "records the difference as a stock move, which changes the value of the inventory. It is not the way to "
-        "receive or deliver an order."
+        "receive or deliver an order. It refuses stock in packages or that belongs to someone else."
     )
 
     def __init__(self, **kwargs: Any) -> None:
@@ -3394,6 +3474,25 @@ class OdooSetStock(_OdooTool):
                 if product["tracking"] not in (None, "none") and lot_id is None:
                     raise ValueError(f"{product['display_name']} is tracked by lot or serial number: give lot_id.")
                 odoo.work_in(location["company_id"] and location["company_id"]["id"])
+                columns = await _columns(odoo, "stock.quant", _QUANT)
+                domain = _all_of(
+                    ["product_id", "=", product_id], ["location_id", "=", location_id], _is("lot_id", lot_id)
+                )
+                held = await _records(odoo, "stock.quant", columns, domain, what="reading the stock")
+                # Odoo counts each of these apart, so the total would not be the quantity given.
+                apart = [
+                    quant
+                    for quant in held
+                    if quant["quantity"]
+                    and (quant.get("package_id") or quant.get("owner_id") or quant.get("lot_id") and lot_id is None)
+                ]
+                if apart:
+                    raise ValueError(
+                        f"Nothing was changed. {sum(quant['quantity'] for quant in apart):g} of "
+                        f"{product['display_name']} in {location['complete_name']} are in a package, belong to someone "
+                        "else or have a lot, and this count would leave them out. Count them in Odoo, in the physical "
+                        "inventory."
+                    )
                 counting = {"inventory_mode": True}
                 values = {"product_id": product_id, "location_id": location_id, "inventory_quantity": quantity}
                 if lot_id is not None:
@@ -3409,11 +3508,7 @@ class OdooSetStock(_OdooTool):
                         f"Odoo did not apply {counted}: something else moved it meanwhile. The count is waiting in "
                         "Inventory, under physical inventory."
                     )
-                domain = _all_of(
-                    ["product_id", "=", product_id], ["location_id", "=", location_id], _is("lot_id", lot_id)
-                )
                 try:
-                    columns = await _columns(odoo, "stock.quant", _QUANT)
                     stock = await _records(odoo, "stock.quant", columns, domain, what="reading the stock")
                 except OdooError as exc:
                     return {"applied": quantity, "note": f"The count was applied, but not read afterwards: {exc}"}
@@ -3790,7 +3885,7 @@ class OdooUpdateTask(_OdooTool):
                 if status is not None and "state" not in await odoo.describe("project.task"):
                     raise ValueError("The tasks of this Odoo have no status, only a stage: give stage_id.")
                 values = await _named_values(odoo, "project.task", given)
-                await _one(odoo, "project.task", ("name",), task_id, "task")
+                await _to_change(odoo, "project.task", ("name",), task_id, "task")
                 await _write(odoo, "project.task", task_id, values, "task")
                 return await _after(odoo, "project.task", (*_TASK, "description"), task_id, "task")
 
@@ -3806,11 +3901,7 @@ async def _with_history(odoo: _Odoo, model: str, record_id: int) -> dict[str, An
     """The name of a record that has a history. What follows is done in its company."""
     if "message_ids" not in await odoo.describe(model):
         raise ValueError(f"The records of {model} have no history of messages.")
-    record = await _one(odoo, model, ("display_name", "company_id"), record_id, f"{model} record")
-    company = record.get("company_id")
-    if isinstance(company, dict):
-        odoo.work_in(company["id"])
-    return record
+    return await _to_change(odoo, model, ("display_name",), record_id, f"{model} record")
 
 
 class OdooListMessages(_OdooReadTool, _AnyModel):
